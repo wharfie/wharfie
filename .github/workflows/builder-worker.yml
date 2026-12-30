@@ -22,6 +22,7 @@ jobs:
           persist-credentials: false
       - run: python3 -B experiments/builders/worker_test.py
       - run: python3 -B experiments/builders/serverless/provision_test.py
+      - run: python3 -B experiments/builders/codebuild_supervisor_test.py
       - run: python3 -B experiments/builders/latency/measure_test.py
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - name: Build the recording client on the runner
@@ -40,3 +41,8 @@ jobs:
         run: |
           python3 -B experiments/builders/ssh_proof.py \
             experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")"
+      - name: Run the CodeBuild supervisor with an offline nested worker and a fixture bucket
+        run: |
+          python3 -B experiments/builders/codebuild_proof.py \
+            experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")" \
+            ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09

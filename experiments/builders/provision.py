@@ -1,7 +1,8 @@
 """Preview, create, inspect and remove one disposable CodeBuild proof. Never launches a build."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,21 @@ class ProviderError(ValueError):
     def __init__(self, code, message):
         super().__init__(f'{code}: provider result unverified; run inventory')
         self.code, self.message = code, message
+
+
+@contextmanager
+def controller_lock(directory, *, exclusive=False):
+    """One private controller. Never race teardown with a new reservation."""
+    fd = os.open(private(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('controller busy; retry after the current operation') from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def gate():
@@ -422,6 +438,10 @@ class Setup:
 
     def teardown(self, approved):
         """Delete one idle, empty stack by ID. Close only on separate evidence of absence."""
+        with controller_lock(self.root, exclusive=True):
+            return self._teardown(approved)
+
+    def _teardown(self, approved):
         row = self.record()
         require(row, 'no setup is recorded for this project')
         require(approved == self.digest, 'approve the recorded digest from inventory')

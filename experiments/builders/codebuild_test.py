@@ -67,6 +67,7 @@ class Protocol(Recorded):
         self.port = Mock()
         self.port.start_build.side_effect = self.start
         self.port.result.return_value = None
+        self.port.uploaded.return_value = True
         self.port.inventory.side_effect = lambda arn, dispatch: dict(
             arn=arn, dispatch=dispatch, objects=[], uploads=[], logs=[])
 
@@ -241,9 +242,15 @@ class Protocol(Recorded):
     def test_cancel_during_staging_fences_a_later_start(self):
         """A cancel that beats the launch record must keep the staged upload from launching."""
         first = self.controller()
+        self.port.uploaded.return_value = False
 
         def staging(*_):
-            self.assertEqual(self.controller().recover(self.port, cancel=True)['status'], 'expired')
+            row = self.controller().recover(self.port, cancel=True)
+            self.assertEqual((row['status'], row['pending'], row['micros']),
+                             ('withdrawing', ['upload confirmation'], 600))
+            self.port.discard.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'slot'):
+                self.controller('second').submit(self.port)
             (first.job / 'cancelled').unlink()  # the ledger alone must still fence it
 
         self.port.put_once.side_effect = staging
@@ -251,8 +258,9 @@ class Protocol(Recorded):
             first.submit(self.port)
         self.port.put_once.assert_called_once()
         self.port.start_build.assert_not_called()
-        # The upload that finished after the cancel's cleanup is removed again.
-        self.assertEqual(self.port.discard.call_count, 2)
+        self.port.uploaded.return_value = True
+        first.recover(self.port)
+        self.port.discard.assert_called_once()
         self.assertEqual(first.ledger.inspect('first')['status'], 'expired')
 
 
@@ -276,6 +284,12 @@ class Cloud(Fake):
             raise ProviderError('NoSuchKey', 'missing')
         Path(params['outfile']).write_bytes(self.objects[params['Key']][:MAX_REPLY + 1])
         return {}
+
+    def head_object(self, params):
+        assert params['ExpectedBucketOwner'] == ACCOUNT and params['ChecksumMode'] == 'ENABLED'
+        if params['Key'] not in self.objects:
+            raise ProviderError('404', 'missing')
+        return dict(ChecksumSHA256=codebuild.checksum(self.objects[params['Key']]))
 
     def delete_object(self, params):
         self.objects.pop(params['Key'], None)
@@ -349,6 +363,18 @@ class Vertical(Recorded):
         self.assertEqual(self.cloud.count('start-build'), 2)
         self.assertEqual(self.setup.teardown(self.setup.digest)['state'], 'closed')
 
+    def test_teardown_cannot_race_a_ready_but_not_yet_reserved_submission(self):
+        ready = self.port.ready
+
+        def race():
+            ready()
+            with self.assertRaisesRegex(ValueError, 'controller busy'):
+                self.setup.teardown(self.setup.digest)
+
+        with patch.object(self.port, 'ready', side_effect=race):
+            self.controller().submit(self.port)
+        self.assertEqual(self.cloud.count('delete-stack'), 0)
+
     def test_source_never_enters_a_command_or_build_configuration(self):
         self.controller().submit(self.port)
         source = (FIXTURE / 'src/main.rs').read_text()
@@ -396,6 +422,8 @@ class Vertical(Recorded):
         actual = decode(self.cloud.objects[key])
         job = actual['job']
         for wrong in [dict(build=actual['build'][:-1] + '9'), dict(dispatch='0' * 64), dict(stopped=1),
+                      dict(job=dict(job, releases=True)), dict(job=dict(job, extra='unexpected')),
+                      dict(reason='cancelled'), dict(job=dict(job, state='stopping', releases=0)),
                       dict(kind='other'), dict(extra=1), dict(job=dict(job, attempt='0' * 32)),
                       dict(job=dict(job, digest='0' * 64)), dict(job=dict(job, submission='second')),
                       dict(job=dict(job, check=dict(job['check'], fresh=True))),
@@ -413,6 +441,33 @@ class Vertical(Recorded):
         self.assertIsNone(controller.ledger.result(row['dispatch']))
         self.cloud.objects[key] = encode(actual)
         self.assertEqual(controller.recover(self.port)['status'], 'stopped')
+
+    def test_failed_provider_never_publishes_a_passing_check(self):
+        controller = self.controller()
+        controller.submit(self.port)
+        self.cloud.run()
+        self.cloud.build['buildStatus'] = 'FAILED'
+        report = controller.recover(self.port)
+        self.assertEqual((report['status'], report['result']['job']), ('stopped', None))
+        self.assertIsNone(self.controller().recover(Mock())['result']['job'])
+
+    def test_late_upload_must_match_before_delete_and_release(self):
+        controller = self.controller()
+        self.cloud.lose = 'put-object'
+        with self.assertRaises(TimeoutError):
+            controller.submit(self.port)
+        key, packet = self.cloud.objects.popitem()
+        self.assertEqual(controller.recover(self.port, cancel=True)['pending'], ['upload confirmation'])
+        self.cloud.objects[key] = b'another input'
+        with self.assertRaisesRegex(ValueError, 'unverified staged input'):
+            controller.recover(self.port)
+        self.assertEqual(self.cloud.count('delete-object'), 0)
+        self.cloud.objects[key] = packet
+        self.cloud.lose = 'delete-object'
+        with self.assertRaises(TimeoutError):
+            controller.recover(self.port)
+        self.assertEqual(self.controller().recover(self.port)['status'], 'expired')
+        self.assertEqual((self.cloud.objects, self.cloud.count('start-build')), ({}, 0))
 
     def test_cancel_reaches_the_supervisor_and_leaves_nothing(self):
         controller = self.controller()
@@ -446,7 +501,9 @@ class Vertical(Recorded):
         self.cloud.run()
         self.cloud.streams = [dict(logStreamName='leak')]
         self.cloud.uploads = [dict(UploadId='partial')]
-        self.assertEqual(controller.recover(self.port)['pending'], ['uploads', 'logs'])
+        pending = controller.recover(self.port)
+        self.assertEqual(pending['pending'], ['uploads', 'logs'])
+        self.assertIsNone(pending['result'])
         self.cloud.streams, self.cloud.uploads = [], []
         self.assertEqual(controller.recover(self.port)['status'], 'stopped')
 

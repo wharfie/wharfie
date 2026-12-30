@@ -107,12 +107,15 @@ passed.** Only `result.job` with `complete` + `success` and its `check` receipt 
   limits, disabled logs and dispatch variables all match.
 - **Cancel** creates `<dispatch>/cancel`. The supervisor polls for it, removes
   the worker container and reports. If StartBuild was never requested, cancel
-  fences it, removes the input and refunds the reservation. `--force` also calls
+  fences it, verifies the upload by checksum, removes the input and refunds
+  the reservation only after inventory is clear. `--force` also calls
   StopBuild, which can destroy the evidence needed to settle.
 
 Reservations move from `unknown` (staging) through `launching` and `accepted` to
-`stopped`, or from `unknown` through `withdrawn` to `expired`. Upgrade the
-controller only while no reservation is open.
+`stopped`, or from `unknown` through `withdrawing` and `withdrawn` to
+`expired`. A lost upload reply with no matching object stays `withdrawing`:
+an empty listing cannot rule out a late write. Keep the controller database
+and repeat inspection. Upgrade only while no reservation is open.
 
 ### Result contract
 
@@ -128,6 +131,8 @@ or null. `reason` is null, `cancelled`, `deadline`, `supervisor-error` or
 `result-limit`. `stopped` means the build's own engine never started, or listed
 no container and then exited. The controller binds the reply to the build,
 dispatch, request, source and attempt, and saves it before deleting the object.
+It only reports results after settlement. A failed outer build cannot
+publish a successful check, even if the nested compiler finished first.
 Protect and back up `~/.wharfie-builder/codebuild.sqlite`, which holds it.
 
 Capacity returns only when all of these hold: a terminal provider status, a
@@ -141,20 +146,12 @@ prefer 15 minutes. A recording also expires ten minutes after it is made.
 
 ## Checks
 
-`provision_test.py`, `codebuild_supervisor_test.py` and `codebuild_test.py` inject
-a fake provider and engine. The last one also needs the debug recording client.
-To exercise the real image on a disposable hosted runner, after the
-[worker workflow](../../../.github/workflows/builder-worker.yml) seeds its image:
-
-```sh
-python3 -B experiments/builders/codebuild_supervisor_test.py
-python3 -B experiments/builders/codebuild_proof.py \
-  experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")" \
-  ubuntu@sha256:REVIEWED_24_04_DIGEST
-```
-
-The proof runs a broken edit and its fix through the nested engine with no
-network and a directory in place of S3. It says nothing about AWS.
+The [worker workflow](../../../.github/workflows/builder-worker.yml) runs
+`provision_test.py`, `codebuild_supervisor_test.py` and `codebuild_test.py`
+against a fake provider and engine. It then runs `codebuild_proof.py` on
+a disposable Linux runner. This builds the supervisor around the job's
+own worker and runs a broken edit and its fix through the nested engine
+with no network and a directory in place of S3. It says nothing about AWS.
 
 ## Remaining blockers
 

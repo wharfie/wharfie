@@ -1,4 +1,4 @@
-"""Offline dispatch ledger for the CodeBuild feasibility experiment."""
+"""Private dispatch ledger for the CodeBuild feasibility experiment."""
 
 import hashlib
 import json
@@ -32,6 +32,8 @@ class Reservations:
             micros INTEGER NOT NULL, build TEXT UNIQUE, dispatch TEXT UNIQUE NOT NULL)''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS results (
             dispatch TEXT PRIMARY KEY, data BLOB NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS uploads (
+            dispatch TEXT PRIMARY KEY, checksum TEXT NOT NULL)''')
         limits = [destination, slots, allowance, quantum, minimum, rate]
         config = json.dumps(limits if scope is None else limits + [scope], sort_keys=True)
         with self.db:
@@ -49,7 +51,7 @@ class Reservations:
         units = (max(seconds, self.minimum) + self.quantum - 1) // self.quantum
         return units * self.quantum * self.rate
 
-    def submit(self, submission, request, start):
+    def submit(self, submission, request, start, *, checksum=None):
         """Commit a single launch right before the call. Never repeat even on timeout."""
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,79}', submission):
             raise ValueError('invalid submission')
@@ -84,6 +86,8 @@ class Reservations:
             dispatch = hashlib.sha256((submission + ':' + digest).encode()).hexdigest()
             self.db.execute("INSERT INTO jobs VALUES(?,?,'unknown',?,NULL,?)",
                             (submission, digest, charge, dispatch))
+            if checksum is not None:
+                self.db.execute('INSERT INTO uploads VALUES(?,?)', (dispatch, checksum))
         # The commit itself can wait for readers. Only this first caller can
         # prove that the port has not been invoked; replay must retain unknowns.
         if time.time() >= plan['expires']:
@@ -98,9 +102,17 @@ class Reservations:
         """Record launch intent before the provider call. After this only a build ID resolves it."""
         self.move(dispatch, 'unknown', 'launching')
 
+    def checksum(self, dispatch):
+        row = self.db.execute('SELECT checksum FROM uploads WHERE dispatch=?', (dispatch,)).fetchone()
+        return row[0] if row else None
+
     def withdraw(self, dispatch):
-        """Fence a launch that never recorded its intent. The slot stays held until release."""
-        self.move(dispatch, 'unknown', 'withdrawn')
+        """Fence the submitter before looking for an upload that may still be in flight."""
+        self.move(dispatch, 'unknown', 'withdrawing')
+
+    def uploaded(self, dispatch):
+        """Persist positive evidence of the upload before requesting deletion."""
+        self.move(dispatch, 'withdrawing', 'withdrawn')
 
     def release(self, dispatch):
         """Free a proven non-start after its private inputs are confirmed absent."""

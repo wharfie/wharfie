@@ -10,11 +10,13 @@ import subprocess
 import sys
 import time
 
-from codebuild_port import Port
+from codebuild_port import Port, checksum
 from codebuild_supervisor import REASONS, RESULT
-from dispatch import CHECK, check_receipt, decode, identity, pack, recording, regular, require, unpack
-from provision import TEMPLATE, gate
+from dispatch import (CHECK, MAX_REPLY, check_receipt, decode, encode, identity, pack, recording,
+                      regular, require, unpack)
+from provision import TEMPLATE, controller_lock, gate
 from serverless.reservations import Reservations
+from worker import OUTCOMES
 
 
 TERMINAL = ('SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT')
@@ -88,6 +90,10 @@ class CodeBuild:
     def submit(self, port):
         """Upload and launch at most once. Any uncertain reply is resolved by `recover`, never here."""
         require(not self.preview_only, 'preview cannot dispatch')
+        with controller_lock(self.job.parent):
+            return self._submit(port)
+
+    def _submit(self, port):
         packet = pack(self.job, self.receipt, self.profile, 'serverless')
         _, content, _, _ = unpack(self.job.parent, packet, self.profile, 'serverless')
         if self.ledger.inspect(self.key) is None:
@@ -95,18 +101,14 @@ class CodeBuild:
 
         def once(dispatch, digest):
             port.put_once(self.config['bucket'], dispatch + '/input', packet)
-            try:
-                require(time.time() < self.plan['expires'] and not self.withdrawn(),
-                        'expired or cancelled during staging; reconcile')
-                self.ledger.begin(dispatch)
-            except ValueError:
-                port.discard(dispatch, ['input'])
-                raise
+            require(time.time() < self.plan['expires'] and not self.withdrawn(),
+                    'expired or cancelled during staging; reconcile')
+            self.ledger.begin(dispatch)
             build = port.start_build(**self.parameters(dispatch, digest))['build']
             self.verify(build, dispatch, digest)
             return build['id']
 
-        return self.ledger.submit(self.key, content['request'].encode(), once)
+        return self.ledger.submit(self.key, content['request'].encode(), once, checksum=checksum(packet))
 
     def arn(self, build):
         return f'arn:aws:codebuild:{self.region}:{self.account}:build/{build}'
@@ -140,6 +142,7 @@ class CodeBuild:
 
     def accept(self, data, row):
         """Bind a reply to this build, request and attempt. Refuse it rather than guess an outcome."""
+        require(len(data) <= MAX_REPLY, 'oversized result')
         reply = decode(data)
         require(set(reply) == {'kind', 'build', 'dispatch', 'stopped', 'reason', 'job'}
                 and reply['kind'] == RESULT and reply['build'] == self.arn(row['build'])
@@ -147,15 +150,31 @@ class CodeBuild:
                 and reply['reason'] in REASONS, 'result is not from this build')
         job = reply['job']
         if job is None:
+            require(reply['reason'] in ('result-limit', 'supervisor-error'), 'missing worker result')
             return reply
-        require(job['submission'] == self.key and job['digest'] == row['digest']
+        state, outcome = job['state'], job['outcome']
+        require(set(job) - {'check'} == {'submission', 'digest', 'placement', 'deadline', 'attempt',
+                                         'state', 'outcome', 'releases', 'diagnostics'}
+                and state in ('queued', 'claimed', 'stopping', 'complete', 'expired', 'cancelled')
+                and (outcome in OUTCOMES if state == 'complete' else outcome is None)
+                and (reply['reason'] in ('cancelled', 'deadline') if state == 'cancelled'
+                     else reply['reason'] is None)
+                and type(job['releases']) is int
+                and job['releases'] == int(state in ('complete', 'cancelled', 'expired'))
+                and job['submission'] == self.key and job['digest'] == row['digest']
                 and job['placement'] == 'serverless' and job['deadline'] == self.plan['expires']
                 and re.fullmatch('[0-9a-f]{32}', job['attempt'])
-                and len(job['diagnostics']) <= MAX_DIAGNOSTICS, 'result is for another attempt')
+                and isinstance(job['diagnostics'], list) and len(job['diagnostics']) <= MAX_DIAGNOSTICS,
+                'result is for another attempt or has an inconsistent state')
         source = identity(self.plan, self.key, job['attempt'])['source']
         for event in job['diagnostics']:
-            require(all(event[k] == job[k] for k in ('attempt', 'submission', 'digest'))
-                    and event['sourceDigest'] == source and len(event['message']) <= 480
+            require(set(event) == {'attempt', 'submission', 'digest', 'sourceDigest', 'message',
+                                   'path', 'line', 'column', 'code'}
+                    and all(event[k] == job[k] for k in ('attempt', 'submission', 'digest'))
+                    and all(type(event[k]) is int and event[k] > 0 for k in ('line', 'column'))
+                    and (event['code'] is None or isinstance(event['code'], str) and len(event['code']) <= 64)
+                    and event['sourceDigest'] == source
+                    and isinstance(event['message'], str) and len(event['message']) <= 480
                     and event['path'] in self.plan['manifest']['files'], 'stale diagnostic')
         if job['state'] == 'complete' and job['outcome'] in ('success', 'compile-error'):
             check_receipt(self.plan, job)
@@ -168,7 +187,7 @@ class CodeBuild:
         """`status` is the reservation. Only `result.job` can say whether the check passed."""
         data = self.ledger.result(row['dispatch'])
         return dict(row, provider=provider, pending=list(pending),
-                    result=self.accept(data, row) if data else None)
+                    result=self.accept(data, row) if data and row['status'] == 'stopped' else None)
 
     def find(self, port, row):
         """Read every page. A partial or ambiguous match cannot identify the launch."""
@@ -205,6 +224,13 @@ class CodeBuild:
 
     def recover(self, port, *, cancel=False, force=False):
         """Inspect, or cancel. Capacity returns only with a stop receipt and confirmed cleanup."""
+        require(not self.preview_only and (cancel or not force), 'invalid recovery operation')
+        # A stale second inspector must not recreate a cancellation object
+        # after the first inspector has observed empty storage and settled.
+        with controller_lock(self.job.parent), controller_lock(self.job, exclusive=True):
+            return self._recover(port, cancel, force)
+
+    def _recover(self, port, cancel, force):
         row = self.ledger.inspect(self.key)
         require(row and row['digest'] == self.receipt['digest'], 'unknown reservation')
         dispatch = row['dispatch']
@@ -215,9 +241,19 @@ class CodeBuild:
             # Fence a still-staging submit even if the provider has no visible
             # launch yet. A later inventory pass must honor this intent too.
             (self.job / 'cancelled').touch(mode=0o600, exist_ok=True)
-        if row['status'] == 'unknown':
+        # Legacy unknowns could already have launched. Only the new, atomic
+        # upload record proves that a launch must first acquire begin().
+        expected = self.ledger.checksum(dispatch)
+        if row['status'] == 'unknown' and expected:
             require(self.withdrawn(), 'launch was not requested; submit may still be staging, or cancel it')
             self.ledger.withdraw(dispatch)
+            row = self.ledger.inspect(self.key)
+        if row['status'] == 'withdrawing':
+            # An empty inventory could precede an in-flight PutObject. Observe
+            # the exact object once, then remember that across lost deletes.
+            if not port.uploaded(dispatch, expected):
+                return self.report(row, ['upload confirmation'])
+            self.ledger.uploaded(dispatch)
             row = self.ledger.inspect(self.key)
         if row['status'] == 'withdrawn':
             port.discard(dispatch, ['input'])
@@ -239,7 +275,11 @@ class CodeBuild:
         if data is None:
             data = port.result(dispatch)
             if data is not None:
-                self.accept(data, row)
+                reply = self.accept(data, row)
+                if status != 'SUCCEEDED' and reply['job'] and 'check' in reply['job']:
+                    # A failed or forcibly stopped outer build cannot publish
+                    # a passing check. Retain its stop evidence for cleanup.
+                    data = encode(dict(reply, job=None, reason='supervisor-error'))
                 self.ledger.result(dispatch, data)
         port.discard(dispatch, ['input', 'cancel'] + (['result'] if data is not None else []))
         # The provider's terminal status is necessary but not sufficient. The supervisor separately

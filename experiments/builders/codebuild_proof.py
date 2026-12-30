@@ -28,6 +28,20 @@ from pathlib import Path
 sys.path.insert(0, '/opt/wharfie/experiments/builders')
 from codebuild_supervisor import Engine, launch, spawn, supervise
 
+class ObservedEngine(Engine):
+    def start(self):
+        super().start()
+        print('private engine ready', flush=True)
+
+    def load(self, worker):
+        super().load(worker)
+        print('embedded image verified', flush=True)
+
+    def clear(self):
+        stopped = super().clear()
+        print('private engine stopped', flush=True)
+        return stopped
+
 class Files:
     def get(self, key, limit):
         return (Path('/proof') / key).read_bytes()
@@ -38,7 +52,7 @@ class Files:
             stream.write(data)
 
 with tempfile.TemporaryDirectory() as root:
-    status = supervise(launch(os.environ), Files(), Engine(), spawn, Path(root))
+    status = supervise(launch(os.environ), Files(), ObservedEngine(), spawn, Path(root))
 sys.exit(status)
 '''
 
@@ -133,9 +147,11 @@ def prove(root, client, image, base):
         controller, port = CodeBuild(state, key), Local(bucket, supervisor)
         controller.submit(port)
         report = controller.recover(port)
-        print(json.dumps(report))
-        job = report['result'] and report['result']['job']
-        require(report['status'] == 'stopped' and not report['pending'] and job['outcome'] == outcome,
+        result = report['result'] or {}
+        job = result.get('job') or {}
+        print('nested worker:', key, report['provider'], report['status'], report['pending'],
+              result.get('reason'), job.get('outcome'), flush=True)
+        require(report['status'] == 'stopped' and not report['pending'] and job.get('outcome') == outcome,
                 'unexpected result')
         require(outcome == 'success' or any(d['path'] == 'src/main.rs' and d['code'] == 'E0599'
                                             for d in job['diagnostics']), 'missing diagnostic')

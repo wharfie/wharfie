@@ -9,6 +9,10 @@ from dispatch import MAX_PACKET, MAX_REPLY, encode, regular, require, sha
 from provision import ProviderError, Setup, configured
 
 
+def checksum(data):
+    return base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
 class Port:
     """Single calls without retries. Constructing it with a profile requires both gate records."""
 
@@ -41,13 +45,24 @@ class Port:
     def put_once(self, bucket, key, data):
         """Create one private object. S3 checks its digest and refuses to replace an existing key."""
         require(bucket == self.scope['Bucket'] and len(data) <= MAX_PACKET, 'unexpected upload')
-        checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()
+        digest = checksum(data)
         with tempfile.NamedTemporaryFile(dir=self.root) as stream:  # mode 0600, never an argument
             stream.write(data)
             stream.flush()
             reply = self.aws('s3api', 'put-object', body=stream.name, Key=key, IfNoneMatch='*',
-                             ChecksumSHA256=checksum, **self.scope)
-        require(reply.get('ChecksumSHA256') == checksum, 'unverified upload')
+                             ChecksumSHA256=digest, **self.scope)
+        require(reply.get('ChecksumSHA256') == digest, 'unverified upload')
+
+    def uploaded(self, dispatch, expected):
+        try:
+            head = self.aws('s3api', 'head-object', Key=dispatch + '/input',
+                            ChecksumMode='ENABLED', **self.scope)
+        except ProviderError as error:
+            if error.code == '404':
+                return False
+            raise
+        require(head.get('ChecksumSHA256') == expected, 'unverified staged input')
+        return True
 
     def cancel(self, dispatch):
         """Ask the supervisor to stop its own worker. Repeat until the reservation settles."""

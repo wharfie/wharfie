@@ -244,9 +244,8 @@ def work(root):
     (root / 'reply').write_bytes(encode(row))
 
 
-def watch(child, job, cancelled, deadline, clock, pause=5):
+def watch(child, job, cancelled, deadline, clock, pause=5, reason=None):
     """Withdraw through the worker's own marker, so it removes the container before settling."""
-    reason = None
     while True:
         if reason is None:
             reason = 'cancelled' if cancelled() else 'deadline' if clock() >= deadline else None
@@ -270,15 +269,25 @@ def supervise(spec, storage, engine, start, root, clock=time.time):
         job, plan = stage(root, storage.get(prefix + 'input', MAX_PACKET), spec)
         engine.start()
         engine.load(spec['worker'])
+        deadline = spec['started'] + plan['profile']['max_seconds'] - RESERVE
+
+        def cancelled():
+            return storage.exists(prefix + 'cancel')
+
+        # A cancellation already present during queueing must be visible
+        # before the child can claim. The child still records the non-start.
+        reason = 'cancelled' if cancelled() else 'deadline' if clock() >= deadline else None
+        if reason:
+            (job / 'cancelled').touch()
         child = start(root)
         try:
-            reason = watch(child, job, lambda: storage.exists(prefix + 'cancel'),
-                           spec['started'] + plan['profile']['max_seconds'] - RESERVE, clock)
+            reason = watch(child, job, cancelled, deadline, clock, reason=reason)
         finally:
             if child.poll() is None:
                 child.kill()
                 child.wait()
-        reply.update(job=decode(regular(root / 'reply', MAX_REPLY)), reason=reason)
+        row = decode(regular(root / 'reply', MAX_REPLY))
+        reply.update(job=row, reason=reason if row['state'] == 'cancelled' else None)
     except Exception:
         pass  # Do not report text that could quote a path or the source.
     try:

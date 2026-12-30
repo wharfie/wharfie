@@ -51,8 +51,9 @@ cheaper. `defer` therefore means "no warm lease", not "use remote checks".
 
 This needs a registered [named host](../remote.md) with two free slots, an
 approved image and authorization to use it. `measure.py` has no default host
-or local fallback, and never runs Cargo. There is no serverless harness
-because that placement has no live provider. On the laptop to be judged:
+or local fallback, and never runs Cargo. The [gated CodeBuild
+adapter](../serverless/README.md) is not a measurement backend for this
+harness. On the laptop to be judged:
 
 1. Use the unchanged `benchmark.py --pairs 5` output for this laptop as the baseline.
 2. Use a prebuilt [native recorder](../client/README.md) and leave the laptop

@@ -170,8 +170,8 @@ resident revision, signature, deployment or proof that the app runs.
 
 ## Serverless preview
 
-`--remote` selects serverless. **Only offline planning and injected
-provider fixtures are available.** Use [serverless.json](client/README.md)
+`--remote` selects serverless. **Live operations are disabled.** Use
+[serverless.json](client/README.md)
 with a whole 5–15 minute timeout and positive rate, plus `codebuild.json`
 in the same private directory (illustrative limits, not a quote):
 
@@ -201,9 +201,9 @@ separate matched stop and cleanup evidence even after a terminal response.
 An interrupted staging call with no matching build remains unresolved.
 
 Preview [disposable setup and teardown](serverless/README.md) separately with
-`python3 -B "$tools/provision.py" preview`. The AWS adapter is disabled and
-there is no live submission port. The [roadmap gate](README.md#gate-before-remote-work),
-credential separation inside CodeBuild, independent stop and private
-inventory evidence, and real two-worktree [measurements](latency/README.md)
-remain prerequisites. The SSH proof uses loopback; it cannot measure a
-laptop-to-host network or settle a warm lease decision.
+`python3 -B "$tools/provision.py" preview`. The submission adapter shares
+the [roadmap gate](README.md#gate-before-remote-work) with setup. Neither
+preview contacts AWS. Adoption requires live evidence of credential
+separation, physical stop and private cleanup, plus real two-worktree
+[measurements](latency/README.md). The SSH proof uses loopback; it cannot
+measure a laptop-to-host network or settle a warm lease decision.

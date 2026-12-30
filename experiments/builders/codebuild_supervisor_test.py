@@ -94,13 +94,13 @@ class Child:
         self.code = -9
 
 
-def simulate(env, files, output=SUCCESS, *, engine=None, before=None, clock=time.time):
+def simulate(env, files, output=SUCCESS, *, engine=None, before=None, clock=time.time, child=Child):
     """One whole supervisor run, with the same inputs that StartBuild and CodeBuild would give it."""
     env = dict(env, CODEBUILD_BUILD_ARN=env.get('CODEBUILD_BUILD_ARN', ARN), AWS_REGION='us-east-1',
                CODEBUILD_START_TIME=str(int(time.time() * 1000)))
     with tempfile.TemporaryDirectory() as root:
         return cloud.supervise(cloud.launch(env), files, engine or Engine(),
-                               lambda path: Child(path, output, before), Path(root), clock)
+                               lambda path: child(path, output, before), Path(root), clock)
 
 
 class Supervision(unittest.TestCase):
@@ -163,7 +163,13 @@ class Supervision(unittest.TestCase):
 
     def test_cancellation_and_deadline_use_the_worker_marker(self):
         self.files[self.dispatch + '/cancel'] = b'cancel'
-        status, reply = self.run_build()
+        # A real child may run immediately, before its parent's first poll.
+        class EagerChild(Child):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.wait()
+
+        status, reply = self.run_build(child=EagerChild)
         self.assertEqual((status, reply['reason'], reply['job']['state'], reply['job']['outcome']),
                          (0, 'cancelled', 'cancelled', None))
         del self.files[self.dispatch + '/cancel']
