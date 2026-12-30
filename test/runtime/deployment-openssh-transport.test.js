@@ -228,33 +228,31 @@ describe('deployment OpenSSH transport', () => {
     });
   });
 
-  itOnHostedRunner('parses one pinned known-hosts path', async () => {
+  async function checkPinnedPath() {
     // Doubled spaces distinguish a literal path even on clients that join
     // separate list entries with one space in the configuration dump.
-    const spacedPath =
-      '/Users/example/Library/Application  Support/wharfie/known_hosts';
-    const literalPath =
-      "/Users/example/Ada's  #1 $HOME dir\\data/wharfie/known_hosts";
+    const spacedPath = '/tmp/Application  Support/wharfie/known_hosts';
+    const literalPath = "/tmp/Ada's  #1 $HOME dir\\data/known_hosts";
+    const prefix = 'UserKnownHostsFile=';
     for (const knownHostsPath of [spacedPath, literalPath]) {
       const { run, transport } = makeFixture({ knownHostsPath });
       await transport.runRemoteArgv(makeRequest());
-      const { args } = /** @type {{args: string[]}} */ (run.mock.calls[0][0]);
-      const options = args.filter((arg) =>
-        arg.startsWith('UserKnownHostsFile='),
-      );
+      const call = run.mock.calls[0][0];
+      const { args } = /** @type {{args: string[]}} */ (call);
+      const options = args.filter((arg) => arg.startsWith(prefix));
       expect(options).toHaveLength(1);
       const parsed = await parseKnownHostsOption(options[0]);
       expect(parsed).toEqual([`userknownhostsfile ${knownHostsPath}`]);
       if (knownHostsPath === spacedPath) {
         // Detect the original split without assuming how lists are printed.
-        const unquoted = await parseKnownHostsOption(
-          `UserKnownHostsFile=${knownHostsPath}`,
-        );
+        const unquoted = await parseKnownHostsOption(prefix + spacedPath);
         expect(unquoted.length).toBeGreaterThan(0);
         expect(unquoted).not.toEqual(parsed);
       }
     }
-  }, 45_000);
+  }
+
+  itOnHostedRunner('parses one pinned path', checkPinnedPath, 45_000);
 
   it('snapshots the injected process method at construction', async () => {
     const { run, runProcess, transport } = makeFixture();
