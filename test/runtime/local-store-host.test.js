@@ -1573,6 +1573,93 @@ describeOnUnix('local store host', () => {
     expect(await connectLocalStoreHost({ storePath })).toBeUndefined();
   }, 30_000);
 
+  // Los Angeles and Tokyo are on opposite sides of UTC, so a start time read
+  // in the wrong zone fails one check or the other. On Linux the child runs
+  // its own /proc lookup, then takes the macOS branch against the local ps.
+  test.each(['America/Los_Angeles', 'Asia/Tokyo'])(
+    'dates the process behind a refused endpoint with an empty PATH and a foreign locale in %s',
+    async (timeZone) => {
+      const storePath = join(createRoot(), 'control');
+      const host = await startHostChild(storePath);
+      host.child.kill('SIGKILL');
+      await host.exited;
+      const heldEndpoint = host.endpoint.replace(
+        /-\d+-([0-9a-f]+\.sock)$/,
+        `-${process.pid}-$1`,
+      );
+      renameSync(host.endpoint, heldEndpoint);
+      cleanups.push(async () => rmSync(heldEndpoint, { force: true }));
+
+      /**
+       * @param {string} platform - Platform whose lookup runs in the child.
+       * @param {string} [failure] - Statement that replaces the ps query.
+       * @returns {string | null} - Endpoint still treated as held, if any.
+       */
+      const find = (platform, failure = '') => {
+        const result = spawnSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '--eval',
+            `import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const { findLocalStoreHost } = await import(process.argv[1]);
+Object.defineProperty(process, 'platform', { value: process.argv[3] });
+if (process.argv[4]) {
+  childProcess.execFileSync = new Function(process.argv[4]);
+  syncBuiltinESMExports();
+}
+const endpoint = await findLocalStoreHost({ storePath: process.argv[2] });
+process.stdout.write(JSON.stringify(endpoint ?? null));`,
+            new URL(
+              '../../src/core/runtime/local-store-host.js',
+              import.meta.url,
+            ).href,
+            storePath,
+            platform,
+            failure,
+          ],
+          {
+            cwd: REPO_ROOT,
+            encoding: 'utf8',
+            timeout: 10_000,
+            env: {
+              ...process.env,
+              PATH: '',
+              LC_ALL: 'de_DE.UTF-8',
+              TZ: timeZone,
+            },
+          },
+        );
+        expect(result).toMatchObject({ status: 0, signal: null });
+        return JSON.parse(result.stdout);
+      };
+
+      const platforms = [...new Set([process.platform, 'darwin'])];
+      const now = new Date();
+      utimesSync(heldEndpoint, now, now);
+      for (const platform of platforms) {
+        expect(find(platform)).toBe(heldEndpoint);
+      }
+
+      // Bound a minute before this process started, so its pid was reused.
+      const earlier = new Date(Date.now() - process.uptime() * 1000 - 60_000);
+      utimesSync(heldEndpoint, earlier, earlier);
+      for (const platform of platforms) {
+        expect(find(platform)).toBeNull();
+      }
+      // An unknown start time never releases the store.
+      for (const failure of [
+        "throw new Error('ps is unavailable');",
+        "return '';",
+        "return 'unknown';",
+      ]) {
+        expect(find('darwin', failure)).toBe(heldEndpoint);
+      }
+    },
+    60_000,
+  );
+
   test("answers a read from the resident's own child while the resident waits for it", async () => {
     const storePath = join(createRoot(), 'control');
     const host = await startHostChild(storePath);

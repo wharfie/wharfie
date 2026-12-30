@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { promises as fsp, readFileSync, realpathSync } from 'node:fs';
 import net from 'node:net';
@@ -522,11 +522,21 @@ function processStartedAtMs(pid) {
       const startedAt = (bootSeconds + startTicks / 100) * 1000;
       return Number.isFinite(startedAt) ? startedAt : undefined;
     }
-    const result = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf8',
-      timeout: 2_000,
-    });
-    const startedAt = Date.parse(result.stdout.trim());
+    // Like local supervision, use the system ps with a fixed locale and clock,
+    // never the caller's PATH. A failed query leaves the start time unknown.
+    const started = execFileSync(
+      '/bin/ps',
+      ['-o', 'lstart=', '-p', String(pid)],
+      {
+        env: { LC_ALL: 'C', TZ: 'UTC', PATH: '' },
+        encoding: 'utf8',
+        timeout: 2_000,
+        killSignal: 'SIGKILL',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
+    );
+    // lstart names no zone, and Date.parse would assume this process's own.
+    const startedAt = Date.parse(`${started.trim()} UTC`);
     return Number.isFinite(startedAt) ? startedAt : undefined;
   } catch {
     return undefined;

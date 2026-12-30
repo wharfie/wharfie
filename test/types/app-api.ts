@@ -415,6 +415,32 @@ const shorthandWithExtraKey = {
 // @ts-expect-error Shorthand accepts only its exact supported source fields.
 defineApp(shorthandWithExtraKey);
 
+const emptyActivityMapApp = {
+  schemaVersion: 4,
+  app: { id: 'empty-activity-map' },
+  cli: {
+    entrypoint: {
+      kind: 'node',
+      path: './src/cli.ts',
+      export: 'main',
+    },
+  },
+  activities: {},
+} as const;
+// @ts-expect-error A declared activity map must be nonempty.
+defineApp(emptyActivityMapApp);
+// @ts-expect-error A declared activity map must not be undefined.
+defineApp({ ...emptyActivityMapApp, activities: undefined });
+
+// One activity is enough. cliOnlyApp covers a map that is left out.
+const oneActivityApp = defineApp({
+  ...emptyActivityMapApp,
+  activities: { greet: { entrypoint: emptyActivityMapApp.cli.entrypoint } },
+});
+const oneActivityExport: 'main' =
+  oneActivityApp.activities.greet.entrypoint.export;
+void oneActivityExport;
+
 const emptyWorkflowMapApp = {
   schemaVersion: 4,
   app: { id: 'empty-workflow-map' },

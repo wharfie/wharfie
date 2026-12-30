@@ -1519,6 +1519,9 @@ Wharfie still verifies the executable bytes, canonical `.artifact.json`
 sidecar, and embedded revision association at the boundaries that consume
 them. Repeating an exact package operation may create or reuse the immutable
 destination; the receipt deliberately makes no `created` or `reused` claim.
+If the existing executable has lost its owner's execute permission, packaging
+stops before it publishes anything. Restore it with `chmod 755`, then package
+again.
 
 ### Prepare package inputs
 

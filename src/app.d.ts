@@ -633,6 +633,7 @@ export declare function defineApp<const App>(
   definition: App &
     WharfieAppDefinition &
     StrictShape<App, WharfieAppDefinition> &
+    NonEmptyWhenDeclared<App, 'activities'> &
     NonEmptyWhenDeclared<App, 'workflows'> &
     NonEmptyWhenDeclared<App, 'schedules'> &
     NonEmptyWhenDeclared<App, 'webhooks'> &
