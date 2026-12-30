@@ -8,7 +8,7 @@ import { parse as parseJavaScript } from '@babel/parser';
 import { build } from '../../../core/lib/esbuild.js';
 import { portableSource } from './source-files.js';
 
-/** @typedef {{file: string, lines: string[], app: {file: string, exports: Record<string, string>}}} Wrapper */
+/** @typedef {{file: string, lines: string[], app: {file: string, exports: Record<string, string>, receiver?: string}}} Wrapper */
 
 const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const APP_SPECIFIER = '@wharfie/wharfie/app';
@@ -178,7 +178,11 @@ function createConfinementPlugin(work) {
           'Cannot resolve outside declared inputs.',
         );
         if (pathError) return pathError;
-        return resolved;
+        // A path returned from a plugin loses its package's "type", which
+        // decides how a default import reads CommonJS. Let esbuild repeat the
+        // same resolution itself. onLoad still checks each file it opens, and
+        // auditGraph checks the finished graph.
+        return null;
       });
 
       buildContext.onLoad({ filter: /.*/u }, (args) => {
@@ -364,15 +368,22 @@ export async function bundleInputs(work, inputs, wrappers) {
     new URL('../../../core/runtime/package-input-helpers.js', import.meta.url),
     path.join(work, 'entry/runtime.mjs'),
   );
+  // `app package` selects exports from a module with no declared type, so
+  // `default` from compiled CommonJS is `exports.default`. An .mjs file or a
+  // "type" inherited from a directory above would select `module.exports`.
+  await fs.writeFile(path.join(work, 'entry/package.json'), '{}\n');
   for (const { file, lines, app } of wrappers) {
     // Keep missing exports a build error. Use fixed aliases so the lazy
     // import's promise never calls an application export named `then`.
+    const source = JSON.stringify(`../app/${app.file}`);
     const specifiers = Object.entries(app.exports)
       .map(([alias, authored]) => `${authored} as ${alias}`)
       .join(', ');
     await fs.writeFile(
-      path.join(work, `entry/${file}.app.mjs`),
-      `export { ${specifiers} } from ${JSON.stringify(`../app/${app.file}`)};\n`,
+      path.join(work, `entry/${file}.app.js`),
+      `export { ${specifiers} } from ${source};\n${
+        app.receiver ? `export * as ${app.receiver} from ${source};\n` : ''
+      }`,
     );
     await fs.writeFile(
       path.join(work, `entry/${file}.mjs`),

@@ -484,6 +484,57 @@ describe('compileApplicationRevision', () => {
     }
   });
 
+  it.each([
+    "import { Module } from 'node:module'; export const load = Module.createRequire('/x');",
+    "import { default as M } from 'node:module'; export const load = M.createRequire('/x');",
+    "import * as ns from 'module'; export const load = ns.Module.createRequire('/x');",
+    "import { Module } from 'node:module'; const { createRequire: make } = Module; export const load = make('/x');",
+    "const { Module } = require('node:module'); exports.load = Module.createRequire('/x');",
+    "const { Module: M } = require('module'); exports.load = M['createRequire']('/x');",
+    "let m; m = require('node:module'); exports.load = m.createRequire('/x');",
+    "let m; m = require('node:module'); let make; ({ createRequire: make } = m); exports.load = make('/x');",
+    "let make; ({ createRequire: make } = require('node:module')); exports.load = make('/x');",
+    "exports.load = module.constructor.createRequire('/x');",
+  ])('refuses createRequire however Module is reached: %s', (source) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/activity.js', prepared),
+      ).toThrow(/createRequire from 'node:module'/);
+    }
+  });
+
+  it.each([
+    'function load() {} export { load as require };',
+    "import { require as load } from './loader.js'; export const greet = load;",
+    "export { require } from './loader.js';",
+    "export { require as load } from './loader.js';",
+    "export * as require from './loader.js';",
+    'export type Hook = (require: string) => void;',
+    'export interface Hook { run(require: string): void; [require: string]: unknown; }',
+    'export function on(require: string): void; export function on(hook: any) { return hook; }',
+    'export const on = (hook: unknown) => hook as (require: string) => void;',
+    'const factory = { createRequire() {} }; export const made = factory.createRequire();',
+  ])('allows names that are not references to a loader: %s', (source) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/activity.ts', prepared),
+      ).not.toThrow();
+    }
+  });
+
+  it.each([
+    'export type Hook = (require: string) => void; export const load = require as Hook;',
+    "export { require } from './loader.js'; export const load = (id: string) => require(id);",
+    "import { require as load } from './loader.js'; export const greet = () => load(require);",
+    'function load() {} export { load as require }; export const native = [require];',
+  ])('still audits native require beside such a name: %s', (source) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/activity.ts', prepared),
+      ).toThrow(/native require as a value|runtime-computed require/);
+    }
+  });
+
   it('allows graph-visible literal imports and locally shadowed loader names', async () => {
     const appDir = await makeAppFixture();
     const runtimeRoot = await makeRuntimeFixture();

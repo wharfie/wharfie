@@ -37,7 +37,7 @@ function lowerApp(inputs) {
    * @param {string} label - Public manifest field.
    * @param {string} file - Wrapper name.
    * @param {string} name - Generated export.
-   * @returns {{file: string, exports: Record<string, string>}} - Selected application module and authored export for each role.
+   * @returns {import('./bundle.js').Wrapper['app']} - Selected application module and authored export for each role.
    */
   function select(entrypoint, label, file, name) {
     const source = String(entrypoint?.path).replace(/^\.\//u, '');
@@ -56,13 +56,16 @@ function lowerApp(inputs) {
   }
 
   const cli = select(manifest.cli?.entrypoint, 'app main', 'cli', 'main');
+  // `app package` calls a CLI function as a method of its module. Reading the
+  // namespace from `app` avoids resolving a promise with an exported `then`.
+  cli.receiver = 'receiver';
   const lines = [
     'export async function main(argv) {',
-    "  const app = await import('./cli.app.mjs');",
+    "  const app = await import('./cli.app.js');",
     '  const command = app.main;',
     "  return typeof command?.parseAsync === 'function'",
     '    ? command.parseAsync(argv)',
-    '    : command(argv);',
+    '    : Reflect.apply(command, app.receiver, [argv]);',
     '}',
   ];
   const { durable } = manifest.cli;
@@ -74,7 +77,7 @@ function lowerApp(inputs) {
     cli.exports.toDurableInput = mapper;
     lines.push(
       'export async function toDurableInput(args) {',
-      "  const app = await import('./cli.app.mjs');",
+      "  const app = await import('./cli.app.js');",
       '  return app.toDurableInput(args);',
       '}',
     );
@@ -97,7 +100,7 @@ function lowerApp(inputs) {
         "import { withHelpers } from './runtime.mjs';",
         'export async function run(input, runtime) {',
         '  const attempt = withHelpers(runtime, inputs.install);',
-        `  const app = await import('./${file}.app.mjs');`,
+        `  const app = await import('./${file}.app.js');`,
         '  return app.run(input, attempt);',
         '}',
       ],

@@ -459,6 +459,156 @@ describe('application modules', () => {
     expect(runStaged('Ada')).toBe('select 1; Ada\n');
   });
 
+  test('import compiled CommonJS as Node does in a type: module project', async () => {
+    project.write(
+      'src/legacy.cjs',
+      `exports.__esModule = true; exports.default = 'inner';`,
+    );
+    project.write(
+      'src/relay.js',
+      `import legacy from './legacy.cjs'; export const relayed = legacy;`,
+    );
+    project.write(
+      'src/cli.ts',
+      `import legacy from './legacy.cjs';
+       import { relayed } from './relay.js';
+       export const main = () =>
+         console.log(typeof legacy, legacy.default, relayed === legacy);
+       if (import.meta.main) main();`,
+    );
+    project.declaration.assets = {};
+    project.declaration.sources.push('src/legacy.cjs', 'src/relay.js');
+    project.save();
+    const expected = 'object inner true\n';
+    expect(
+      execFileSync(process.execPath, ['src/cli.ts'], {
+        cwd: project.dir,
+        encoding: 'utf8',
+      }),
+    ).toBe(expected);
+    await prepare('prepared');
+    expect(runStaged('')).toBe(expected);
+  });
+
+  test('select default exports of compiled CommonJS entrypoints as app package does', async () => {
+    // A package type above the private build directory must not matter.
+    const parent = path.join(project.root, 'module-parent');
+    mkdirSync(parent);
+    writeFileSync(path.join(parent, 'package.json'), '{"type":"module"}');
+    jest.spyOn(os, 'tmpdir').mockReturnValue(parent);
+    project.write(
+      'src/cli.cjs',
+      `exports.__esModule = true;
+       exports.prefix = 'Hello';
+       exports.then = () => { throw new Error('then called'); };
+       exports.default = function (argv) { console.log(this.prefix, argv[2]); };`,
+    );
+    project.write(
+      'src/work.cjs',
+      `exports.__esModule = true;
+       exports.default = (input) => 'Work: ' + input.name;`,
+    );
+    project.declaration.app = {
+      schemaVersion: 4,
+      app: { id: 'compiled' },
+      cli: {
+        entrypoint: { kind: 'node', path: './src/cli.cjs', export: 'default' },
+      },
+      activities: {
+        work: {
+          entrypoint: {
+            kind: 'node',
+            path: './src/work.cjs',
+            export: 'default',
+          },
+        },
+      },
+    };
+    project.declaration.sources = ['src/cli.cjs', 'src/work.cjs'];
+    project.declaration.assets = {};
+    project.save();
+    await prepare('prepared');
+    expect(runStaged('Ada')).toBe('Hello Ada\n');
+    const activity = pathToFileURL(
+      path.join(project.dir, 'prepared/activity-work.cjs'),
+    ).href;
+    expect(
+      execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `const { run } = await import(${JSON.stringify(activity)});
+           console.log(await run({ name: 'Ada' }, {}));`,
+        ],
+        { cwd: project.root, encoding: 'utf8' },
+      ),
+    ).toBe('Work: Ada\n');
+  });
+
+  test('call a CLI function as a method of its module', async () => {
+    project.write(
+      'src/cli.ts',
+      `export const prefix = 'Hello';
+       export function then() { throw new Error('then called'); }
+       export function main(this: any, argv: string[]) { console.log(this.prefix, argv[2]); }`,
+    );
+    project.declaration.assets = {};
+    project.save();
+    await prepare('prepared');
+    expect(runStaged('Ada')).toBe('Hello Ada\n');
+  });
+
+  test.each([
+    [
+      'export const __dirname = dirname(fileURLToPath(import.meta.url));',
+      /src\/paths\.ts:3 exports __dirname/u,
+    ],
+    [
+      'export const __dirname = import.meta.dirname;',
+      /src\/paths\.ts:3 exports __dirname/u,
+    ],
+    [
+      'export const __filename = fileURLToPath(import.meta.url);',
+      /src\/paths\.ts:3 exports __filename/u,
+    ],
+    [
+      'const __filename = import.meta.filename;\nexport const __dirname = dirname(__filename);',
+      /src\/paths\.ts:4 exports __dirname/u,
+    ],
+    [
+      'const __dirname = import.meta.dirname;\nexport { __dirname };',
+      /src\/paths\.ts:4 uses __dirname/u,
+    ],
+    [
+      'const __dirname = import.meta.dirname;\nexport { __dirname as root };',
+      /src\/paths\.ts:4 uses __dirname/u,
+    ],
+    [
+      'const __dirname = import.meta.dirname;\nexport default __dirname;',
+      /src\/paths\.ts:4 uses __dirname/u,
+    ],
+  ])(
+    'refuse a module that shares its own location: %s',
+    async (text, message) => {
+      project.write(
+        'src/paths.ts',
+        `import { dirname } from 'node:path';\nimport { fileURLToPath } from 'node:url';\n${text}\n`,
+      );
+      project.write(
+        'src/cli.ts',
+        `import { readFileSync } from 'node:fs';
+         import { join } from 'node:path';
+         import * as paths from './paths.ts';
+         export const main = () => readFileSync(join(paths.__dirname, '../sql/query.sql'), 'utf8');`,
+      );
+      project.declaration.sources.push('src/paths.ts');
+      project.save();
+      await expect(prepare('prepared')).rejects.toThrow(message);
+      expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
+    },
+  );
+
   test('refuse a missing export, an unused asset and an unlisted entrypoint', async () => {
     project.write('src/cli.ts', 'export function main() {}');
     await expect(prepare()).rejects.toThrow(/Nothing in the app uses: query/u);

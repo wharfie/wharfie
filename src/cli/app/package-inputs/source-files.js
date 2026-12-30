@@ -261,6 +261,14 @@ export function portableSource(text, file, embed) {
       ['__dirname', '__filename'].includes(node.id.name) &&
       resolve(node.id) === node.id.name
     ) {
+      // Uses in this module are checked below. Another module could read an
+      // exported binding through a namespace, where the use has no such check.
+      if (grandparent?.type === 'ExportNamedDeclaration') {
+        refuse(
+          node,
+          `exports ${node.id.name}, but a packaged app has no source directory. Keep it private to this module, and export a function that reads the declared asset instead.`,
+        );
+      }
       edits.push({ start: node.init.start, end: node.init.end, text: '""' });
       return;
     }

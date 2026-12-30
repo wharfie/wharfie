@@ -112,7 +112,7 @@ Preparation won't replace custom readers or the callback form of `readFile`.
 The file name must be a literal. Use `utf8`, or leave out the encoding to get a
 `Buffer`. `import.meta.dirname` works too. A packaged app has no source
 directory, so preparation stops with a file and line if a module uses its own
-location in any other way. If your CLI module also starts itself, end it with
+location in any other way, or exports it to another module. If your CLI module also starts itself, end it with
 `if (import.meta.main) main();`.
 
 ### What cannot be prepared
