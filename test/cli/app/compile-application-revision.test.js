@@ -495,6 +495,8 @@ describe('compileApplicationRevision', () => {
     "let m; m = require('node:module'); let make; ({ createRequire: make } = m); exports.load = make('/x');",
     "let make; ({ createRequire: make } = require('node:module')); exports.load = make('/x');",
     "exports.load = module.constructor.createRequire('/x');",
+    "const createRequire = 'createRequire'; const { [createRequire]: make } = require('module'); exports.make = make;",
+    "export { createRequire as require } from 'node:module';",
   ])('refuses createRequire however Module is reached: %s', (source) => {
     for (const prepared of [false, true]) {
       expect(() =>
@@ -510,6 +512,11 @@ describe('compileApplicationRevision', () => {
     "export { require as load } from './loader.js';",
     "export * as require from './loader.js';",
     'export type Hook = (require: string) => void;',
+    'type require = string; export type { require };',
+    "import type { createRequire } from 'node:module'; export type Factory = typeof createRequire;",
+    "import { type createRequire, builtinModules } from 'node:module'; export const names = builtinModules;",
+    "export { type createRequire as require } from 'node:module';",
+    'declare const require: (name: string) => unknown; export const fs = require("node:fs");',
     'export interface Hook { run(require: string): void; [require: string]: unknown; }',
     'export function on(require: string): void; export function on(hook: any) { return hook; }',
     'export const on = (hook: unknown) => hook as (require: string) => void;',
@@ -527,6 +534,11 @@ describe('compileApplicationRevision', () => {
     "export { require } from './loader.js'; export const load = (id: string) => require(id);",
     "import { require as load } from './loader.js'; export const greet = () => load(require);",
     'function load() {} export { load as require }; export const native = [require];',
+    'declare const require: (name: string) => unknown; export const load = (id: string) => require(id);',
+    "import type { require } from './loader.js'; export const native = require;",
+    "import { type require } from './loader.js'; export const load = (id: string) => require(id);",
+    'export enum Values { Value = require(name) }',
+    'export namespace Commands { export const load = require; }',
   ])('still audits native require beside such a name: %s', (source) => {
     for (const prepared of [false, true]) {
       expect(() =>
