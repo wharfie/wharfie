@@ -28,7 +28,10 @@ const shorthandApp = defineApp({
   activities: {
     prepare: {},
     'say-hello': { export: 'sayHello' },
-    finish: { path: './src/finish.ts' },
+    finish: {
+      path: './src/finish.ts',
+      externalPackages: [{ name: 'finish-package', version: '1.0.0' }],
+    },
   },
   workflows: {
     'greet-later': {
@@ -60,6 +63,11 @@ void mcpActivity;
 void mcpWorkflow;
 // @ts-expect-error An omitted policy stays absent from the expanded activity.
 void shorthandApp.activities.prepare.uncertainty;
+const finishPackage: 'finish-package' =
+  shorthandApp.activities.finish.externalPackages[0].name;
+void finishPackage;
+// @ts-expect-error External packages alone do not declare a policy.
+void shorthandApp.activities.finish.uncertainty;
 defineApp(shorthandApp);
 
 // The manifest requires a policy for every activity once one declares it.
