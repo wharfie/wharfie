@@ -3,17 +3,20 @@
 This is Wharfie's version-matched AWS deployment companion. Wharfie's preview
 workflow quarantines the core package on npm, requires registry proof and
 reviewed promotion to the `preview` channel, and attaches this companion
-tarball to the matching [GitHub prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.20).
-After verifying the release checksums, install both into the same clean builder:
+tarball to the matching GitHub prerelease. For the published v0.0.20 pair,
+see the [installation guide](https://github.com/wharfie/wharfie/blob/master/docs/guides/installation.md#aws-deployment-companion).
+
+To test the **0.0.21 candidate**, verify both tarballs against the same
+candidate manifest and checksums, then install them in a clean builder:
 
 ```bash
-npm install --save-dev @wharfie/wharfie@0.0.20 \
-  /absolute/path/to/wharfie-aws-0.0.20.tgz --save-exact
+npm install --save-dev /absolute/path/to/wharfie-wharfie-0.0.21.tgz \
+  /absolute/path/to/wharfie-aws-0.0.21.tgz --save-exact
 ```
 
 For a future release that publishes both packages to npm, check the release
 manifest for `npm-preview` on both tarballs. Install both at the same exact
-version. v0.0.20 still requires the tarball above.
+version. The v0.0.20 companion is a GitHub download only.
 
 Wharfie validates the package identity and its exact SDK binding contract
 before use. Only the outer operator produced by `app package
