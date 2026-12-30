@@ -43,21 +43,24 @@ export async function createEmbeddedAppManifestAsset(manifest) {
   const assetDir = await fsp.mkdtemp(
     path.join(tmpdir(), 'wharfie-app-manifest-'),
   );
-  await fsp.chmod(assetDir, 0o700);
-
-  const assetPath = path.join(assetDir, 'manifest.json');
-  await fsp.writeFile(
-    assetPath,
-    `${stringifyEmbeddedAppManifest(manifest, { pretty: true })}
-`,
-    { encoding: 'utf8', flag: 'wx', mode: 0o600 },
-  );
-  return {
-    path: assetPath,
-    cleanup: async () => {
-      await fsp.rm(assetDir, { force: true, recursive: true });
-    },
+  const cleanup = async () => {
+    await fsp.rm(assetDir, { force: true, recursive: true });
   };
+  const assetPath = path.join(assetDir, 'manifest.json');
+  try {
+    await fsp.chmod(assetDir, 0o700);
+    await fsp.writeFile(
+      assetPath,
+      `${stringifyEmbeddedAppManifest(manifest, { pretty: true })}
+`,
+      { encoding: 'utf8', flag: 'wx', mode: 0o600 },
+    );
+  } catch (error) {
+    // The caller has no handle yet. A failed cleanup must not hide the cause.
+    await cleanup().catch(() => {});
+    throw error;
+  }
+  return { path: assetPath, cleanup };
 }
 
 /**

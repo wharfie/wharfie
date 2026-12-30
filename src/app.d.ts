@@ -413,7 +413,10 @@ type ExpandedShorthandActivity<
   };
 } & (Activity extends { readonly externalPackages: infer Packages }
   ? { readonly externalPackages: Packages }
-  : unknown);
+  : unknown) &
+  (Activity extends { readonly uncertainty: infer Uncertainty }
+    ? { readonly uncertainty: Uncertainty }
+    : unknown);
 
 type ExpandedShorthandActivities<App extends WharfieAppShorthand> =
   App extends {
