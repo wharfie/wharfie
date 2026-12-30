@@ -8,6 +8,7 @@ import {
   createCanonicalJsonSha256Id,
 } from '../../../runtime/content-id.js';
 import {
+  assertWellFormedJsonText,
   cloneJsonObject,
   cloneJsonValue,
 } from '../../../runtime/json-value.js';
@@ -1945,6 +1946,9 @@ export function createApplicationStateTable(options) {
    */
   async function putIfAbsent(input) {
     input = normalizeMutationInput(input);
+    // Resolution and recovery retain only digests of this text, so they must
+    // still accept a contract written before this check existed.
+    assertWellFormedJsonText(input, 'application-state mutation input');
     const identity = await assertStoreIdentity(input.storeId);
     const businessRecord = createApplicationStateBusinessRecord({
       storeId: input.storeId,

@@ -10,10 +10,12 @@ import {
   createMutableDBTestFacade,
   getAdapterMatrix,
 } from '../helpers/db-adapters.js';
+import { ActivityEffectCancelledBeforeStartError } from '../../src/core/runtime/activity-attempt.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
 import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
 import {
   AttemptStatus,
+  EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS,
   EffectStatus,
   ExecutionLedgerConflictError,
   ExecutionLedgerProjectionError,
@@ -297,6 +299,108 @@ function withLostResponses(ledger, method, count) {
   return {
     ...ledger,
     [method]: wrapped,
+  };
+}
+
+/**
+ * Hold the first call of every effect at one method until all siblings have
+ * chosen their expected version, so all but one must hit a version conflict.
+ * @param {Record<string, any>} ledger - Real or wrapped ledger store.
+ * @param {string} method - Transition method.
+ * @param {number} siblings - Number of parallel effects.
+ * @returns {{ledger: Record<string, any>, conflicts: () => number}} - Gated store and observed conflicts.
+ */
+function withSharedExpectedVersion(ledger, method, siblings) {
+  const base = ledger[method];
+  let waiting = 0;
+  let conflicts = 0;
+  let release = () => {};
+  /** @type {Promise<void>} */
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  /** @type {(...args: any[]) => Promise<any>} */
+  const wrapped = async (...args) => {
+    waiting += 1;
+    if (waiting <= siblings) {
+      if (waiting === siblings) release();
+      await gate;
+    }
+    try {
+      return await base(...args);
+    } catch (error) {
+      if (error instanceof ExecutionLedgerConflictError) conflicts += 1;
+      throw error;
+    }
+  };
+  return {
+    ledger: { ...ledger, [method]: wrapped },
+    conflicts: () => conflicts,
+  };
+}
+
+const CANCELLATION_REASON = Object.freeze({
+  code: 'operator-cancel-requested',
+  name: 'CancellationRequested',
+  message: 'The operator requested cancellation.',
+  details: {},
+});
+
+/**
+ * Save one durable cancellation for the harness's running attempt.
+ * @param {Record<string, any>} harness - Managed-effect harness.
+ * @returns {Promise<void>}
+ */
+async function saveCancellation(harness) {
+  const current = await harness.ledger.rebuildRun(RUN_ID);
+  if (!current) throw new Error('Expected a run to cancel.');
+  await harness.ledger.requestManualRunCancellation({
+    runId: RUN_ID,
+    invocationId: INVOCATION_ID,
+    attemptId: harness.started.attempt.attemptId,
+    fencingToken: FENCING_TOKEN,
+    expectedVersion: current.run.version,
+    expectedGeneration: 1,
+    transitionId: 'cancel-during-effect',
+    requestId: 'cancel-during-effect',
+    reason: CANCELLATION_REASON,
+  });
+}
+
+/**
+ * @param {Record<string, any>} startFrame - Exact persisted start frame.
+ * @param {Record<string, any>} request - Effect request.
+ * @param {Record<string, any>} [resultFrame] - Only a started write has a result.
+ * @returns {Record<string, any>} - Evidence interrupted while its effect settled.
+ */
+function cancelledEvidence(startFrame, request, resultFrame) {
+  const transcript = new ActivityProtocolTranscriptValidator();
+  const frames = [
+    transcript.acceptHostFrame(startFrame),
+    transcript.acceptComponentFrame(request),
+    transcript.acceptHostFrame({
+      protocol: 'wharfie.activity',
+      protocolVersion: 1,
+      type: 'cancel',
+      attemptId: request.attemptId,
+      reason: CANCELLATION_REASON,
+    }),
+    ...(resultFrame ? [transcript.acceptHostFrame(resultFrame)] : []),
+    transcript.acceptComponentFrame({
+      protocol: 'wharfie.activity',
+      protocolVersion: 1,
+      type: 'cancelled',
+      attemptId: request.attemptId,
+      sequence: 2,
+      error: CANCELLATION_REASON,
+    }),
+  ];
+  return {
+    status: 'cancelled',
+    start: frames[0],
+    terminal: frames[frames.length - 1],
+    frames,
+    transcript: transcript.snapshot(),
   };
 }
 
@@ -708,6 +812,531 @@ for (const dbAdapter of getAdapterMatrix()) {
         ).resolves.toMatchObject({ status: EffectStatus.COMPLETED });
       } finally {
         await outcomeLoss.cleanup();
+      }
+    });
+
+    test('completes parallel effects that conflict at every transition', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        const effectIds = ['write-a', 'write-b', 'write-c', 'write-d'];
+        const recorded = withSharedExpectedVersion(
+          harness.ledger,
+          'recordManagedEffectRequest',
+          effectIds.length,
+        );
+        const begun = withSharedExpectedVersion(
+          recorded.ledger,
+          'markManagedEffectStarted',
+          effectIds.length,
+        );
+        const committed = withSharedExpectedVersion(
+          begun.ledger,
+          'commitManagedEffectOutcome',
+          effectIds.length,
+        );
+        const execute = jest.fn(
+          async (
+            /** @type {{destinationEffectId: string}} */ {
+              destinationEffectId,
+            },
+          ) => ({
+            ok: true,
+            result: { destinationEffectId },
+            evidence: { destinationEffectId, operation: 'put' },
+          }),
+        );
+
+        const frames = await Promise.all(
+          effectIds.map((effectId, index) =>
+            executeManagedEffect({
+              ledger: /** @type {any} */ (committed.ledger),
+              runId: RUN_ID,
+              invocationId: INVOCATION_ID,
+              request: effectRequest(harness.started.attempt.attemptId, {
+                effectId,
+                sequence: index + 1,
+                input: { key: effectId, value: index },
+              }),
+              adapter: managedAdapter(execute),
+            }),
+          ),
+        );
+
+        expect(frames.map((frame) => [frame.effectId, frame.ok])).toEqual(
+          effectIds.map((effectId) => [effectId, true]),
+        );
+        expect(
+          new Set(
+            execute.mock.calls.map(([input]) => input.destinationEffectId),
+          ).size,
+        ).toBe(effectIds.length);
+        expect(execute).toHaveBeenCalledTimes(effectIds.length);
+        for (const phase of [recorded, begun, committed]) {
+          expect(phase.conflicts()).toBeGreaterThanOrEqual(
+            effectIds.length - 1,
+          );
+        }
+        const rebuilt = await harness.ledger.rebuildRun(RUN_ID);
+        expect(rebuilt?.run.status).toBe(RunStatus.RUNNING);
+        expect(
+          rebuilt?.effects.map(
+            (/** @type {Record<string, any>} */ effect) => effect.status,
+          ),
+        ).toEqual(effectIds.map(() => EffectStatus.COMPLETED));
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    for (const method of [
+      'recordManagedEffectRequest',
+      'markManagedEffectStarted',
+      'commitManagedEffectOutcome',
+    ]) {
+      test(`settles as cancelled when cancellation is saved before ${method}`, async () => {
+        const harness = await createHarness(dbAdapter);
+        try {
+          let calls = 0;
+          const interruptedLedger = {
+            ...harness.ledger,
+            [method]: async (/** @type {Record<string, any>} */ options) => {
+              calls += 1;
+              if (calls === 1) await saveCancellation(harness);
+              return await harness.ledger[method](options);
+            },
+          };
+          const execute = jest.fn(
+            async (
+              /** @type {{destinationEffectId: string}} */ {
+                destinationEffectId,
+              },
+            ) => ({
+              ok: true,
+              result: { written: true },
+              evidence: { destinationEffectId, operation: 'put' },
+            }),
+          );
+          const request = effectRequest(harness.started.attempt.attemptId);
+
+          const delivery = executeManagedEffect({
+            ledger: /** @type {any} */ (interruptedLedger),
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            request,
+            adapter: managedAdapter(execute),
+          });
+
+          const begun = method === 'commitManagedEffectOutcome';
+          let frame;
+          if (begun) {
+            frame = await delivery;
+            expect(frame).toMatchObject({ type: 'effect-result', ok: true });
+          } else {
+            await expect(delivery).rejects.toBeInstanceOf(
+              ActivityEffectCancelledBeforeStartError,
+            );
+          }
+          expect(calls).toBe(method === 'markManagedEffectStarted' ? 1 : 2);
+          expect(execute).toHaveBeenCalledTimes(begun ? 1 : 0);
+          const settled = await harness.ledger.rebuildRun(RUN_ID);
+          await expect(
+            harness.ledger.commitVerifiedAttemptTerminal({
+              runId: RUN_ID,
+              invocationId: INVOCATION_ID,
+              attemptId: harness.started.attempt.attemptId,
+              fencingToken: FENCING_TOKEN,
+              generation: 1,
+              expectedVersion: settled?.run.version,
+              transitionId: 'cancelled-terminal',
+              evidence: cancelledEvidence(
+                harness.started.startFrame,
+                request,
+                frame,
+              ),
+            }),
+          ).resolves.toMatchObject({
+            run: { status: RunStatus.CANCELLED },
+            invocation: { status: InvocationStatus.CANCELLED },
+          });
+          const effect = await harness.ledger.getEffect(
+            RUN_ID,
+            INVOCATION_ID,
+            EFFECT_ID,
+          );
+          if (begun) {
+            expect(effect.status).toBe(EffectStatus.COMPLETED);
+          } else {
+            expect(effect.status).toBe(EffectStatus.CANCELLED);
+            expect(effect.startedBy).toBeUndefined();
+            expect(effect.outcomeRef).toBeUndefined();
+          }
+        } finally {
+          await harness.cleanup();
+        }
+      });
+    }
+
+    test('refuses a fresh request and a pending restart after cancellation', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        const { request, requested } = await retainManagedEffect(harness, {
+          status: 'PENDING',
+        });
+        await saveCancellation(harness);
+        const cancelled = await harness.ledger.rebuildRun(RUN_ID);
+        await expect(
+          harness.ledger.markManagedEffectStarted({
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            attemptId: request.attemptId,
+            effectId: EFFECT_ID,
+            fencingToken: FENCING_TOKEN,
+            generation: 1,
+            expectedVersion: cancelled.run.version,
+            expectedEffectVersion: requested.effect.version,
+            transitionId: 'late-start',
+          }),
+        ).rejects.toBeInstanceOf(ExecutionLedgerConflictError);
+        const execute = jest.fn();
+        const options = {
+          ledger: harness.ledger,
+          runId: RUN_ID,
+          invocationId: INVOCATION_ID,
+          adapter: managedAdapter(execute),
+        };
+        await expect(
+          executeManagedEffect({ ...options, request }),
+        ).rejects.toBeInstanceOf(ActivityEffectCancelledBeforeStartError);
+        await expect(
+          executeManagedEffect({
+            ...options,
+            request: { ...request, effectId: 'later', sequence: 2 },
+          }),
+        ).rejects.toBeInstanceOf(ManagedEffectDispatchNotAuthorizedError);
+        expect(execute).not.toHaveBeenCalled();
+        const view = await harness.ledger.rebuildRun(RUN_ID);
+        expect(view.effects).toMatchObject([
+          { effectId: EFFECT_ID, status: EffectStatus.PENDING },
+        ]);
+        await expect(
+          harness.ledger.commitVerifiedAttemptTerminal({
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            attemptId: request.attemptId,
+            fencingToken: FENCING_TOKEN,
+            generation: 1,
+            expectedVersion: view.run.version,
+            transitionId: 'mismatched-cancel',
+            evidence: cancelledEvidence(harness.started.startFrame, {
+              ...request,
+              input: { key: 'changed', value: 42 },
+            }),
+          }),
+        ).rejects.toThrow(/request mismatch/);
+        await expect(
+          harness.ledger.getEffect(RUN_ID, INVOCATION_ID, EFFECT_ID),
+        ).resolves.toMatchObject({ status: EffectStatus.PENDING });
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('reports cancellation at the start conflict limit', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        const { request } = await retainManagedEffect(harness, {
+          status: 'PENDING',
+        });
+        const conflictLimit =
+          EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS * 4;
+        const initial = await harness.ledger.rebuildRun(RUN_ID);
+        if (!initial) {
+          throw new Error('Expected a pending managed-effect run.');
+        }
+        let calls = 0;
+        let versionOffset = 0;
+        const contendedLedger = {
+          ...harness.ledger,
+          async readManagedEffectDelivery(
+            /** @type {string} */ runId,
+            /** @type {string} */ invocationId,
+            /** @type {string} */ effectId,
+          ) {
+            const delivery = await harness.ledger.readManagedEffectDelivery(
+              runId,
+              invocationId,
+              effectId,
+            );
+            if (!delivery) return null;
+            return {
+              ...delivery,
+              run: {
+                ...delivery.run,
+                version: delivery.run.version + versionOffset,
+              },
+            };
+          },
+          async markManagedEffectStarted(
+            /** @type {Record<string, any>} */ options,
+          ) {
+            calls += 1;
+            if (calls < conflictLimit) {
+              versionOffset += 1;
+              throw new ExecutionLedgerConflictError(
+                RUN_ID,
+                'stale run version',
+              );
+            }
+            await saveCancellation(harness);
+            return await harness.ledger.markManagedEffectStarted({
+              ...options,
+              expectedVersion: initial.run.version,
+            });
+          },
+        };
+        const execute = jest.fn();
+        await expect(
+          executeManagedEffect({
+            ledger: /** @type {any} */ (contendedLedger),
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            request,
+            adapter: managedAdapter(execute),
+          }),
+        ).rejects.toBeInstanceOf(ActivityEffectCancelledBeforeStartError);
+        expect(calls).toBe(conflictLimit);
+        expect(execute).not.toHaveBeenCalled();
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('cannot cancel a STARTED write without its verified result', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        const { request } = await retainManagedEffect(harness);
+        await saveCancellation(harness);
+        const current = await harness.ledger.rebuildRun(RUN_ID);
+        await expect(
+          harness.ledger.commitVerifiedAttemptTerminal({
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            attemptId: request.attemptId,
+            fencingToken: FENCING_TOKEN,
+            generation: 1,
+            expectedVersion: current.run.version,
+            transitionId: 'missing-result',
+            evidence: cancelledEvidence(harness.started.startFrame, request),
+          }),
+        ).rejects.toThrow(/unresolved/);
+        await expect(
+          harness.ledger.getEffect(RUN_ID, INVOCATION_ID, EFFECT_ID),
+        ).resolves.toMatchObject({ status: EffectStatus.STARTED });
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('does not retry a fence conflict even if a sibling advanced the run', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        const conflict = new ExecutionLedgerConflictError(
+          RUN_ID,
+          'stale attempt fence',
+        );
+        const start = jest.fn(async () => {
+          await retainManagedEffect(harness, {
+            effectId: 'sibling',
+            sequence: 2,
+            status: 'PENDING',
+          });
+          throw conflict;
+        });
+        const execute = jest.fn();
+        await expect(
+          executeManagedEffect({
+            ledger: /** @type {any} */ ({
+              ...harness.ledger,
+              markManagedEffectStarted: start,
+            }),
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            request: effectRequest(harness.started.attempt.attemptId),
+            adapter: managedAdapter(execute),
+          }),
+        ).rejects.toBe(conflict);
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(execute).not.toHaveBeenCalled();
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('does not retry a conflict that no newer run version explains', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        const conflict = new ExecutionLedgerConflictError(
+          RUN_ID,
+          'stale run version',
+        );
+        const markManagedEffectStarted = jest.fn(async () => {
+          throw conflict;
+        });
+        const execute = jest.fn();
+        await expect(
+          executeManagedEffect({
+            ledger: /** @type {any} */ ({
+              ...harness.ledger,
+              markManagedEffectStarted,
+            }),
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            request: effectRequest(harness.started.attempt.attemptId),
+            adapter: managedAdapter(execute),
+          }),
+        ).rejects.toBe(conflict);
+        expect(markManagedEffectStarted).toHaveBeenCalledTimes(1);
+        expect(execute).not.toHaveBeenCalled();
+        await expect(
+          harness.ledger.getEffect(RUN_ID, INVOCATION_ID, EFFECT_ID),
+        ).resolves.toMatchObject({ status: EffectStatus.PENDING });
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('keeps a competing uncertainty instead of retrying the outcome over it', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        let commits = 0;
+        const execute = jest.fn(
+          async (
+            /** @type {{destinationEffectId: string}} */ {
+              destinationEffectId,
+            },
+          ) => ({
+            ok: true,
+            result: { written: true },
+            evidence: { destinationEffectId, operation: 'put' },
+          }),
+        );
+        const racingLedger = {
+          ...harness.ledger,
+          async commitManagedEffectOutcome(
+            /** @type {Record<string, any>} */ options,
+          ) {
+            commits += 1;
+            if (commits === 1) {
+              await harness.ledger.markManagedEffectUncertain({
+                runId: RUN_ID,
+                invocationId: INVOCATION_ID,
+                attemptId: options.attemptId,
+                effectId: EFFECT_ID,
+                fencingToken: options.fencingToken,
+                generation: options.generation,
+                expectedVersion: options.expectedVersion,
+                expectedEffectVersion: options.expectedEffectVersion,
+                transitionId: 'competing-uncertainty',
+                reason: { kind: 'competing-uncertainty' },
+              });
+            }
+            return await harness.ledger.commitManagedEffectOutcome(options);
+          },
+        };
+        await expect(
+          executeManagedEffect({
+            ledger: /** @type {any} */ (racingLedger),
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            request: effectRequest(harness.started.attempt.attemptId),
+            adapter: managedAdapter(execute),
+          }),
+        ).rejects.toBeInstanceOf(ManagedEffectUncertainError);
+        expect(commits).toBe(1);
+        expect(execute).toHaveBeenCalledTimes(1);
+        await expect(harness.ledger.rebuildRun(RUN_ID)).resolves.toMatchObject({
+          run: { status: RunStatus.BLOCKED },
+          effects: [
+            expect.objectContaining({ status: EffectStatus.UNCERTAIN }),
+          ],
+        });
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('does not resubmit an unconfirmed outcome on a non-version failure', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        const commitManagedEffectOutcome = jest.fn(async () => {
+          throw new Error('outcome unavailable');
+        });
+        const execute = jest.fn(
+          async (/** @type {{destinationEffectId: string}} */ input) => ({
+            ok: true,
+            result: { written: true },
+            evidence: {
+              destinationEffectId: input.destinationEffectId,
+              operation: 'put',
+            },
+          }),
+        );
+        await expect(
+          executeManagedEffect({
+            ledger: { ...harness.ledger, commitManagedEffectOutcome },
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            request: effectRequest(harness.started.attempt.attemptId),
+            adapter: managedAdapter(execute),
+          }),
+        ).rejects.toBeInstanceOf(ManagedEffectUncertainError);
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(commitManagedEffectOutcome).toHaveBeenCalledTimes(1);
+        await expect(harness.ledger.rebuildRun(RUN_ID)).resolves.toMatchObject({
+          run: { status: RunStatus.BLOCKED },
+          effects: [{ status: EffectStatus.UNCERTAIN }],
+        });
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('records uncertainty after a saved cancellation moves the run version', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        let marks = 0;
+        const interruptedLedger = {
+          ...harness.ledger,
+          async markManagedEffectUncertain(
+            /** @type {Record<string, any>} */ options,
+          ) {
+            marks += 1;
+            if (marks === 1) await saveCancellation(harness);
+            return await harness.ledger.markManagedEffectUncertain(options);
+          },
+        };
+        const execute = jest.fn(async () => {
+          throw new Error('connection closed after send');
+        });
+        await expect(
+          executeManagedEffect({
+            ledger: /** @type {any} */ (interruptedLedger),
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            request: effectRequest(harness.started.attempt.attemptId),
+            adapter: managedAdapter(execute),
+          }),
+        ).rejects.toBeInstanceOf(ManagedEffectUncertainError);
+        expect(marks).toBe(2);
+        expect(execute).toHaveBeenCalledTimes(1);
+        await expect(harness.ledger.rebuildRun(RUN_ID)).resolves.toMatchObject({
+          run: { status: RunStatus.BLOCKED },
+          effects: [
+            expect.objectContaining({ status: EffectStatus.UNCERTAIN }),
+          ],
+        });
+      } finally {
+        await harness.cleanup();
       }
     });
 

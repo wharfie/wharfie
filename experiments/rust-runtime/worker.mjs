@@ -19,7 +19,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { runDeveloperCli } from '../../src/core/resources/builds/packaged-app-entry.js';
 import {
-  ActivityEffectRefusedError,
+  ActivityEffectCancelledBeforeStartError,
   runNodeActivityAttempt,
 } from '../../src/core/runtime/activity-attempt.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
@@ -352,10 +352,8 @@ async function run() {
   const logs = [];
   let lastRequest = 0;
   let dispatched = 0;
-  const cancellation = new AbortController();
   const evidence = await runNodeActivityAttempt({
     startFrame: request,
-    signal: cancellation.signal,
     handler: await binding(activities[request.activityId].entrypoint),
     onComponentFrame: manual
       ? (frame) => {
@@ -383,8 +381,7 @@ async function run() {
           const reply = receive();
           if (reply.type !== 'cancel') return reply;
           // The ledger refused this write before recording or starting it.
-          cancellation.abort(reply.reason);
-          throw new ActivityEffectRefusedError();
+          throw new ActivityEffectCancelledBeforeStartError(reply.reason);
         }
       : undefined,
   });

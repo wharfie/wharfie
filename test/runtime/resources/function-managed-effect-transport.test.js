@@ -6,7 +6,10 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { getActivityAttemptProtocolSymbol } from '../../../src/core/runtime/activity-attempt.js';
+import {
+  ActivityEffectCancelledBeforeStartError,
+  getActivityAttemptProtocolSymbol,
+} from '../../../src/core/runtime/activity-attempt.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
@@ -181,6 +184,69 @@ describe('Function managed-effect worker transport', () => {
       status: 'completed',
       terminal: { result: { stored: { key: 'stored-42' } } },
       transcript: { pendingEffectIds: [], terminalType: 'completed' },
+    });
+  });
+
+  it('delivers effect results and cancellation details with integer-like keys', async () => {
+    const activityId = `managed-effect-integer-keys-${Date.now()}-${Math.floor(
+      Math.random() * 1e9,
+    )}`;
+    const bundle = await buildPreparedActivity(
+      activityId,
+      [
+        'export async function execute(_input, runtime) {',
+        '  const value = await runtime.effects.request({',
+        "    effectId: 'integer-keys',",
+        "    capability: 'test-store',",
+        "    operation: 'get',",
+        '    input: { key: 1 },',
+        "    requestedReplayProperties: ['idempotent'],",
+        '  });',
+        "  runtime.logger.info('received', { value });",
+        '  await new Promise((resolve) =>',
+        "    runtime.signal.addEventListener('abort', resolve, { once: true }),",
+        '  );',
+        '}',
+      ].join('\n'),
+    );
+    const controller = new AbortController();
+    const result = {
+      2: 'two',
+      10: [
+        { 2: 'nested two', 10: 'nested ten' },
+        { 1: 'one', $ref: 'ref' },
+      ],
+      $ref: { '01': 'text', 1: { 9: 9, 80: 80, 700: 700 } },
+    };
+    /** @type {any} */
+    let received;
+    const evidence = await WharfieFunction.runPreparedActivityAttempt(
+      activityId,
+      bundle,
+      startFrame(activityId, { deadlineUnixMs: Date.now() + 10_000 }),
+      {
+        signal: controller.signal,
+        cancellationGraceMs: 3000,
+        onComponentFrame: (frame) => {
+          if (frame.type !== 'log') return;
+          received = frame.fields;
+          controller.abort(
+            Object.assign(new Error('stop after delivery'), {
+              code: 'integer-key-cancel',
+              details: { 2: 'two', 10: 'ten', $ref: 'ref' },
+            }),
+          );
+        },
+        handleEffect: (request) =>
+          successfulEffectResult(request, result, { 2: 'a', 10: 'b' }),
+      },
+    );
+
+    expect(received).toEqual({ value: result });
+    expect(evidence.status).toBe('cancelled');
+    expect(evidence.terminal.error).toMatchObject({
+      code: 'integer-key-cancel',
+      details: { 2: 'two', 10: 'ten', $ref: 'ref' },
     });
   });
 
@@ -745,6 +811,72 @@ describe('Function managed-effect worker transport', () => {
       'cancelled',
     ]);
     expect(evidence.status).toBe('cancelled');
+  });
+
+  it('delivers a verified pre-start cancellation before rejecting the worker request', async () => {
+    const activityId = 'managed-effect-cancel-before-start';
+    const bundle = await buildPreparedActivity(
+      activityId,
+      `export async function execute(_input, runtime) {
+        await runtime.effects.request({
+          effectId: 'pending', capability: 'test-store', operation: 'put',
+          input: {}, requestedReplayProperties: ['idempotent'],
+        });
+      }`,
+    );
+    const reason = {
+      code: 'cancel-requested',
+      name: 'Error',
+      message: 'Saved before the cancellation writer replied',
+      details: { 2: 'a', 10: 'b' },
+    };
+    const evidence = await WharfieFunction.runPreparedActivityAttempt(
+      activityId,
+      bundle,
+      startFrame(activityId, { deadlineUnixMs: Date.now() + 10_000 }),
+      {
+        cancellationGraceMs: 3000,
+        handleEffect: () => {
+          throw new ActivityEffectCancelledBeforeStartError(reason);
+        },
+      },
+    );
+    expect(evidence.frames.map((frame) => frame.type)).toEqual([
+      'start',
+      'effect-request',
+      'cancel',
+      'cancelled',
+    ]);
+    expect(evidence.frames[2].reason).toEqual(reason);
+    expect(evidence.terminal.error).toEqual(reason);
+  });
+
+  it('fails closed on undeliverable pre-start cancellation', async () => {
+    const activityId = 'managed-effect-invalid-cancel-before-start';
+    const bundle = await buildPreparedActivity(
+      activityId,
+      `export async function execute(_input, runtime) {
+        await runtime.effects.request({
+          effectId: 'pending', capability: 'test-store', operation: 'put',
+          input: {}, requestedReplayProperties: ['idempotent'],
+        });
+      }`,
+    );
+    await expect(
+      WharfieFunction.runPreparedActivityAttempt(
+        activityId,
+        bundle,
+        startFrame(activityId, { deadlineUnixMs: Date.now() + 10_000 }),
+        {
+          cancellationGraceMs: 3000,
+          handleEffect: () => {
+            throw new ActivityEffectCancelledBeforeStartError(
+              /** @type {any} */ (null),
+            );
+          },
+        },
+      ),
+    ).rejects.toBeInstanceOf(ActivityAttemptEvidenceError);
   });
 
   it('turns a rejected host handler into protocol-failed evidence', async () => {

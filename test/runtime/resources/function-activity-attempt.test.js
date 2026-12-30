@@ -148,6 +148,31 @@ afterEach(async () => {
 });
 
 describe('Function Activity Protocol v1 attempt execution', () => {
+  it('delivers numeric object keys in worker inputs and caller metadata', async () => {
+    const activityId = 'numeric-object-keys';
+    const symbol = JSON.stringify(getActivityAttemptProtocolSymbol(activityId));
+    const codeString = `
+      globalThis[Symbol.for(${symbol})] = async ({ startFrame, transport }) => {
+        await transport.onComponentFrame({
+          protocol: 'wharfie.activity', protocolVersion: 1, type: 'completed',
+          attemptId: startFrame.attemptId, sequence: 1,
+          result: [startFrame.input, startFrame.caller.metadata],
+        });
+      };`;
+    const input = [{ 2: 'two', 10: 'ten' }];
+    const metadata = { 1: 'one', $ref: 'ref' };
+    const evidence = await WharfieFunction.runPreparedActivityAttempt(
+      activityId,
+      { codeString },
+      startFrame(activityId, {
+        input,
+        caller: { metadata },
+        deadlineUnixMs: Date.now() + 10_000,
+      }),
+    );
+    expect(evidence.terminal.result).toEqual([input, metadata]);
+  });
+
   it('rejects prepared external archive drift before opening a worker', async () => {
     const activityId = `prepared-archive-drift-${Date.now()}-${Math.floor(
       Math.random() * 1e9,

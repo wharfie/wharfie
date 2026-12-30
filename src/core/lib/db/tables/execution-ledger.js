@@ -13,6 +13,7 @@ import {
   encodeCanonicalJsonPayload,
 } from '../../../runtime/execution-payload.js';
 import {
+  assertWellFormedJsonText,
   cloneBoundedJsonObject,
   cloneJsonObject,
 } from '../../../runtime/json-value.js';
@@ -248,6 +249,10 @@ const RUN_DIRECTORY_DEFAULT_PAGE_SIZE = 50;
 const RUN_DIRECTORY_MAX_PAGE_SIZE = 100;
 const RUN_DIRECTORY_MAX_ROW_RETRIES = 10;
 const RUN_READ_MAX_ATTEMPTS = 3;
+// A caller that misses its own commit can lose dispatch authority for good.
+// Outlast every transition that parallel managed effects can append meanwhile.
+const COMMITTED_RUN_READ_MAX_ATTEMPTS =
+  EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS * 4;
 const READY_WORK_DEFAULT_PAGE_SIZE = 50;
 const READY_WORK_MAX_PAGE_SIZE = 100;
 const READY_WORK_CURSOR_SCHEMA_VERSION = 1;
@@ -9134,28 +9139,6 @@ async function applyEvent(
         await createLedgerAttemptStart(run, invocation, attempt, payloadReader),
         'persisted attempt evidence',
       );
-      await assertAttemptEvidenceMatchesManagedEffects(
-        verifiedEvidence.evidence,
-        attempt,
-        state,
-        payloadReader,
-        effectVerifierRegistry,
-        runId,
-      );
-      try {
-        await assertManagedEffectSuccessorTerminal({
-          run: currentRun,
-          invocation: currentInvocation,
-          terminal: verifiedEvidence.terminal,
-          effects: state.effects,
-          payloadReader,
-        });
-      } catch {
-        throw new ExecutionLedgerProjectionError(
-          runId,
-          'invalid effect successor terminal',
-        );
-      }
       try {
         assertSupportedManualTerminal(
           verifiedEvidence.terminal,
@@ -9167,6 +9150,35 @@ async function applyEvent(
         throw new ExecutionLedgerProjectionError(
           runId,
           'unsupported or unauthorized manual terminal type',
+        );
+      }
+      const settlement = pendingEffectCancellation(
+        state.effects,
+        attempt,
+        verifiedEvidence.terminal,
+        event.sequence,
+        event.observed_at,
+      );
+      await assertAttemptEvidenceMatchesManagedEffects(
+        verifiedEvidence.evidence,
+        attempt,
+        settlement,
+        payloadReader,
+        effectVerifierRegistry,
+        runId,
+      );
+      try {
+        await assertManagedEffectSuccessorTerminal({
+          run: currentRun,
+          invocation: currentInvocation,
+          terminal: verifiedEvidence.terminal,
+          effects: settlement.effects,
+          payloadReader,
+        });
+      } catch {
+        throw new ExecutionLedgerProjectionError(
+          runId,
+          'invalid effect successor terminal',
         );
       }
       if (
@@ -9193,6 +9205,7 @@ async function applyEvent(
         );
       }
       assertAttemptAdvance(currentAttempt, attempt, event, runId);
+      state.effects = settlement.effects;
     } else if (event.type === 'attempt-abandoned-before-start') {
       if (
         currentRun.status !== RunStatus.RUNNING ||
@@ -10897,6 +10910,70 @@ function validateLedgerAttemptEvidence(value, expectedStart, label) {
     terminal,
     evidence,
   };
+}
+
+/**
+ * Check new writes only. Retained requests (including receipt replays) must
+ * still be verifiable against the original bytes.
+ * @param {Record<string, any>} request - Normalized logical request.
+ * @returns {void}
+ */
+function assertNewManagedEffectText(request) {
+  if (
+    request.capability === 'application-state' &&
+    request.operation === 'put-if-absent'
+  ) {
+    assertWellFormedJsonText(
+      request.input,
+      'application-state effect request.input',
+    );
+  }
+}
+
+/**
+ * A verified cancelled terminal closes the exact attempt's PENDING requests
+ * in the same CAS. Derive the same projections on replay from the prior fold;
+ * the transcript cannot invent a request, cancel a STARTED effect or supply
+ * a destination result. A competing start must win the run head first.
+ * @param {Map<string, Record<string, any>>} retained - Verified prior effects.
+ * @param {Record<string, any>} attempt - Fenced physical attempt.
+ * @param {Record<string, any>} terminal - Physical terminal.
+ * @param {number} sequence - Terminal event sequence.
+ * @param {number} observedAt - Terminal observation.
+ * @returns {{effects: Map<string, Record<string, any>>, effectTransitions: Array<{currentEffect: Record<string, any>, nextEffect: Record<string, any>}>}} - Projections and conditional writes.
+ */
+function pendingEffectCancellation(
+  retained,
+  attempt,
+  terminal,
+  sequence,
+  observedAt,
+) {
+  if (terminal.type !== 'cancelled' || !attempt.cancellationRequest) {
+    return { effects: retained, effectTransitions: [] };
+  }
+  const effects = new Map(retained);
+  const effectTransitions = [];
+  for (const [key, currentEffect] of retained) {
+    if (
+      currentEffect.invocationId !== attempt.invocationId ||
+      currentEffect.requestedBy.attemptId !== attempt.attemptId ||
+      currentEffect.status !== EffectStatus.PENDING
+    ) {
+      continue;
+    }
+    const nextEffect = {
+      ...currentEffect,
+      status: EffectStatus.CANCELLED,
+      cancellation: DEFAULT_PRE_START_EFFECT_CANCELLATION,
+      version: currentEffect.version + 1,
+      lastSequence: sequence,
+      updatedAt: observedAt,
+    };
+    effects.set(key, nextEffect);
+    effectTransitions.push({ currentEffect, nextEffect });
+  }
+  return { effects, effectTransitions };
 }
 
 /**
@@ -15248,6 +15325,7 @@ export function createExecutionLedger({
 
     const existing = await readExisting(state);
     if (existing) return existing;
+    assertNewManagedEffectText(request);
     const publicIdentity = await readSuccessorIdentityRecord(
       db,
       resolvedTableName,
@@ -15666,6 +15744,9 @@ export function createExecutionLedger({
         common.runId,
         'managed-effect successor verifier is unavailable',
       );
+    }
+    if (invocation.status === InvocationStatus.RUNNABLE) {
+      assertNewManagedEffectText(targetInput.request);
     }
     const requestRef = await putVerifiedPayload(payloadStore, {
       value: targetInput.request,
@@ -16734,10 +16815,19 @@ export function createExecutionLedger({
         );
       }
       await assertCurrentCoordinatorAuthority();
-      throw new ExecutionLedgerConflictError(input.runId);
+      throw new ExecutionLedgerConflictError(
+        input.runId,
+        raced.head.version > input.state.head.version
+          ? 'stale run version'
+          : undefined,
+      );
     }
 
-    const next = await readVerifiedRun(input.runId);
+    const next = await readVerifiedRun(
+      input.runId,
+      undefined,
+      COMMITTED_RUN_READ_MAX_ATTEMPTS,
+    );
     if (!next) {
       throw new ExecutionLedgerProjectionError(
         input.runId,
@@ -20176,6 +20266,7 @@ export function createExecutionLedger({
       ],
       label: 'recordManagedEffectRequest',
     });
+    assertNewManagedEffectText(logicalRequest);
     const requestRef = await putVerifiedPayload(payloadStore, {
       value: logicalRequest,
       payloadSchema: MANAGED_EFFECT_REQUEST_PAYLOAD_SCHEMA,
@@ -20359,6 +20450,7 @@ export function createExecutionLedger({
       state.run.status !== RunStatus.RUNNING ||
       invocation.status !== InvocationStatus.RUNNING ||
       attempt.status !== AttemptStatus.STARTED ||
+      state.run.cancellationRequest ||
       effect.status !== EffectStatus.PENDING ||
       effect.version !== expectedEffectVersion ||
       effect.requestedBy.attemptId !== attemptId
@@ -21398,10 +21490,17 @@ export function createExecutionLedger({
     );
     const terminal = verifiedEvidence.terminal;
     const evidence = verifiedEvidence.evidence;
+    const settlement = pendingEffectCancellation(
+      state.effects,
+      attempt,
+      terminal,
+      state.head.sequence + 1,
+      common.observedAt,
+    );
     await assertAttemptEvidenceMatchesManagedEffects(
       evidence,
       attempt,
-      state,
+      settlement,
       payloadReader,
       effectVerifierRegistry,
       common.runId,
@@ -21410,7 +21509,7 @@ export function createExecutionLedger({
       run: state.run,
       invocation,
       terminal,
-      effects: state.effects,
+      effects: settlement.effects,
       payloadReader,
     });
     if (
@@ -21592,6 +21691,7 @@ export function createExecutionLedger({
       nextInvocation,
       nextAttempt,
       currentAttempt: attempt,
+      effectTransitions: settlement.effectTransitions,
     });
   }
 

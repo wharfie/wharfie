@@ -75,6 +75,16 @@ Response-loss handling is phase-specific:
 - if a destination outcome committed but its response was lost, that retained
   terminal outcome is authoritative.
 
+Parallel effects and a saved cancellation advance the same run version. A
+transition rejected only because that version moved did not commit, so the
+driver rereads and submits it again, up to a fixed limit, while the same fenced
+attempt is still running. This applies to the request, start, outcome and
+uncertainty transitions and never invokes the adapter again. A saved
+cancellation prevents a new start. The ledger retains accepted requests as
+attempt evidence and cancels any still `PENDING` when it commits the verified
+`CANCELLED` terminal. An effect that already reached `STARTED` must settle
+with a verified outcome or follow the uncertainty path.
+
 V5 does not yet recover the liveness of a `STARTED` effect whose adapter never
 actually ran. Refusing an automatic second dispatch is the safe result until a
 destination-specific recovery contract exists.

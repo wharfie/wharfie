@@ -899,6 +899,16 @@ function receiveActivityAttemptEffectRejection(msg) {
     return;
   }
   pending.settled = true;
+  if (msg.cancelledBeforeStart === true && session.cancelled) {
+    // The wrapper bundles its own copy of the runtime. Use an isolate-local
+    // marker, never a string that could be mistaken for an adapter failure.
+    pending.reject(
+      new Error('Managed effect cancelled before dispatch.', {
+        cause: Symbol.for('wharfie.effect-cancelled-before-start'),
+      }),
+    );
+    return;
+  }
   pending.reject(
     new Error(
       typeof msg.error === 'string'

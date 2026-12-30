@@ -9,6 +9,7 @@ import {
 import { validateApplicationStateCoordinatorAuthorityRecord } from '../../lib/db/tables/application-state-authority.js';
 import { assertCoordinatorAuthorityToken } from '../../lib/db/tables/coordinator-authority.js';
 import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
+import { RETAINS_CANCELLED_EFFECT_REQUESTS } from '../activity-attempt.js';
 import { assertDomainSeparatedSha256Id } from '../content-id.js';
 import { executeManagedEffect } from '../managed-effect.js';
 import { assertLogicalId } from '../logical-id.js';
@@ -24,6 +25,7 @@ import {
   createApplicationStateOutcomeFromReceipt,
   normalizeApplicationStateDestination,
   normalizeApplicationStatePutIfAbsentRequest,
+  normalizeRetainedPutIfAbsentRequest,
 } from './application-state.js';
 
 const CATALOG_OPTION_KEYS = new Set([
@@ -242,9 +244,7 @@ function createApplicationStateRecoverySurface(options) {
       'Application-state recovery input',
     );
     assertSameDestination(input.destination, options.destination);
-    const normalized = normalizeApplicationStatePutIfAbsentRequest(
-      input.request,
-    );
+    const normalized = normalizeRetainedPutIfAbsentRequest(input.request);
     const contractDigest = createApplicationStateEffectContractDigest({
       destinationEffectId: input.destinationEffectId,
       identity: input.identity,
@@ -283,9 +283,7 @@ function createApplicationStateReconciliationSurface(options) {
       'Application-state reconciliation input',
     );
     assertSameDestination(input.destination, options.destination);
-    const normalized = normalizeApplicationStatePutIfAbsentRequest(
-      input.request,
-    );
+    const normalized = normalizeRetainedPutIfAbsentRequest(input.request);
     const contractDigest = createApplicationStateEffectContractDigest({
       destinationEffectId: input.destinationEffectId,
       identity: input.identity,
@@ -758,7 +756,8 @@ export function createBuiltinManagedEffectHandler(options) {
       ),
     });
   }
-  return async (request, controls) => {
+  /** @type {ReturnType<typeof createBuiltinManagedEffectHandler>} */
+  const handleEffect = async (request, controls) => {
     assertExactObject(
       controls,
       ['signal'],
@@ -772,10 +771,15 @@ export function createBuiltinManagedEffectHandler(options) {
       invocationId,
       request,
       adapter: catalog.resolve(request),
+      acceptedRequest: true,
       ...(actor ? { actor } : {}),
       ...(controls?.signal ? { signal: controls.signal } : {}),
     });
   };
+  Object.defineProperty(handleEffect, RETAINS_CANCELLED_EFFECT_REQUESTS, {
+    value: true,
+  });
+  return handleEffect;
 }
 
 export default createBuiltinManagedEffectCatalog;

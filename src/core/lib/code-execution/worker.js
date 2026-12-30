@@ -16,8 +16,10 @@ import { buffer as streamToBuffer } from 'node:stream/consumers';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import {
+  ActivityEffectCancelledBeforeStartError,
   DEFAULT_ACTIVITY_CANCELLATION_GRACE_MS,
   DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS,
+  RETAINS_CANCELLED_EFFECT_REQUESTS,
   serializeActivityAttemptError,
 } from '../../runtime/activity-attempt.js';
 import {
@@ -128,17 +130,32 @@ const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
 const workers = new Map();
 
 /**
+ * Write the exact text runner.worker.js authenticates. Sorted text cannot go
+ * through a rebuilt object: JavaScript always enumerates integer-like keys
+ * first and in numeric order, whatever order they were inserted in.
  * @param {any} value - JSON control value.
- * @returns {any} - Canonically ordered JSON value.
+ * @returns {string} - Canonical JSON text.
  */
-function canonicalizeHostControl(value) {
-  if (Array.isArray(value)) return value.map(canonicalizeHostControl);
-  if (value === null || typeof value !== 'object') return value;
-  return Object.fromEntries(
-    Object.keys(value)
-      .sort()
-      .map((key) => [key, canonicalizeHostControl(value[key])]),
-  );
+function stringifyCanonicalHostControl(value) {
+  if (Array.isArray(value)) {
+    let output = '[';
+    for (let index = 0; index < value.length; index += 1) {
+      if (index > 0) output += ',';
+      output += stringifyCanonicalHostControl(value[index]);
+    }
+    return `${output}]`;
+  }
+  if (value !== null && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    let output = '{';
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index];
+      if (index > 0) output += ',';
+      output += `${JSON.stringify(key)}:${stringifyCanonicalHostControl(value[key])}`;
+    }
+    return `${output}}`;
+  }
+  return JSON.stringify(value);
 }
 
 /**
@@ -157,7 +174,7 @@ function sendAuthenticatedActivityAttemptControl(attempt, message) {
   };
   const transportAuth = createHmac('sha256', attempt.transportAuth)
     .update('wharfie-activity-host-control-v1\0')
-    .update(JSON.stringify(canonicalizeHostControl(unsigned)))
+    .update(stringifyCanonicalHostControl(unsigned))
     .digest('base64url');
   attempt.port.postMessage({ ...unsigned, transportAuth });
   attempt.nextHostControlSequence += 1;
@@ -696,6 +713,16 @@ function armActivityAttemptDeadlineWatchdog(state, id, attempt) {
  */
 function armActivityAttemptForcedTermination(state, id, attempt, message) {
   if (attempt.terminal || attempt.cancellationTimer) return;
+  // The wrapper awaits its host-owned ledger operation before it can answer.
+  // Charge the worker its grace once that operation has actually settled.
+  if (
+    attempt.cancelRequested &&
+    attempt.effectOperations.size > 0 &&
+    attempt.handleEffect &&
+    Object.hasOwn(attempt.handleEffect, RETAINS_CANCELLED_EFFECT_REQUESTS)
+  ) {
+    return;
+  }
   attempt.cancellationTimer = setTimeout(() => {
     attempt.cancellationTimer = null;
     if (state.activityAttempts.get(id) !== attempt || attempt.terminal) return;
@@ -897,10 +924,14 @@ function acknowledgeActivityAttemptComponent(state, id, attempt, frame) {
     ok: true,
   });
   if (frame.type !== 'effect-request') return;
+  const retainCancelled =
+    attempt.cancelRequested &&
+    attempt.handleEffect &&
+    Object.hasOwn(attempt.handleEffect, RETAINS_CANCELLED_EFFECT_REQUESTS);
   if (
     attempt.effectHandlerFailed ||
-    attempt.cancelRequested ||
-    attempt.effectController.signal.aborted
+    (!retainCancelled &&
+      (attempt.cancelRequested || attempt.effectController.signal.aborted))
   ) {
     attempt.effectRequests.delete(frame.effectId);
     sendAuthenticatedActivityAttemptControl(attempt, {
@@ -1077,6 +1108,13 @@ function settleActivityAttemptEffectOperations(state, id, attempt) {
   }
   if (attempt.closeRequested) {
     closeVerifiedActivityAttempt(state, id, attempt);
+  } else if (attempt.cancelRequested && !attempt.terminal) {
+    armActivityAttemptForcedTermination(
+      state,
+      id,
+      attempt,
+      'The activity attempt did not produce a verified terminal frame after cancellation.',
+    );
   }
 }
 
@@ -1126,15 +1164,32 @@ function beginActivityAttemptEffect(state, id, attempt, request) {
         frame,
       });
     })
-    .catch(() => {
+    .catch((error) => {
       if (state.activityAttempts.get(id) !== attempt) return;
-      attempt.effectHandlerFailed = true;
+      // The verified ledger read can beat the cancellation writer's reply.
+      // Deliver that same durable reason before releasing the pending request.
+      const cancelled =
+        error instanceof ActivityEffectCancelledBeforeStartError;
+      if (cancelled) {
+        requestActivityAttemptCancellation(state, id, error.reason);
+        if (
+          state.activityAttempts.get(id) !== attempt ||
+          attempt.deferredFailure
+        ) {
+          return;
+        }
+      }
+      const cancelledBeforeStart = cancelled && attempt.cancelRequested;
+      if (!cancelledBeforeStart) {
+        attempt.effectHandlerFailed = true;
+      }
       attempt.effectRequests.delete(effectId);
       try {
         sendAuthenticatedActivityAttemptControl(attempt, {
           kind: 'activity-attempt-effect-rejected',
           id,
           effectId,
+          ...(cancelledBeforeStart ? { cancelledBeforeStart: true } : {}),
           error: 'The host managed-effect handler failed.',
         });
       } catch (cause) {

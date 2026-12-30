@@ -1,4 +1,8 @@
-import { cloneJsonObject } from './json-value.js';
+import {
+  assertWellFormedJsonText,
+  cloneJsonObject,
+  cloneJsonValue,
+} from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
 import {
   ACTIVITY_PROTOCOL_MAX_OPAQUE_ID_BYTES,
@@ -9,6 +13,11 @@ import {
 } from './activity-protocol.js';
 
 export const DEFAULT_ACTIVITY_CANCELLATION_GRACE_MS = 250;
+// Only a durable host can retain a request whose sink ACK lost to cancellation.
+// Ordinary handlers must never be entered with an already aborted signal.
+export const RETAINS_CANCELLED_EFFECT_REQUESTS = Symbol(
+  'retains-cancelled-effect-requests',
+);
 // Component sinks may include a durable append or a worker MessagePort round
 // trip. Keep the boundary finite, but expiry leaves an uncertain attempt, so
 // allow for a host that is swapping or waiting for its disk.
@@ -84,6 +93,16 @@ export class ActivityEffectError extends Error {
   }
 }
 
+/** A verified cancellation won the race with durable effect start. */
+export class ActivityEffectCancelledBeforeStartError extends Error {
+  /** @param {Record<string, any>} reason - Exact retained cancellation reason. */
+  constructor(reason) {
+    super('Managed effect cancelled before dispatch.');
+    this.name = 'ActivityEffectCancelledBeforeStartError';
+    this.reason = reason;
+  }
+}
+
 /**
  * A component requested a managed effect that this host does not support.
  * This is deliberately catchable by activity code; it is not malformed
@@ -98,19 +117,6 @@ export class ActivityEffectUnavailableError extends Error {
     this.name = 'ActivityEffectUnavailableError';
     this.code = 'effect-handler-unavailable';
     this.details = {};
-  }
-}
-
-/**
- * Thrown by a host effect handler that cancelled this attempt instead of
- * starting the requested effect. Only use it with proof that the destination
- * was not and will not be touched: any other handler failure leaves the effect
- * unknown and stays a protocol failure, even after a cancellation.
- */
-export class ActivityEffectRefusedError extends Error {
-  constructor() {
-    super('The activity was cancelled before this effect started.');
-    this.name = 'ActivityEffectRefusedError';
   }
 }
 
@@ -906,6 +912,26 @@ export async function runNodeActivityAttempt(options) {
         latchProtocolFailure(error);
         throw error;
       }
+      if (
+        logicalRequest.capability === 'application-state' &&
+        logicalRequest.operation === 'put-if-absent'
+      ) {
+        // Check and emit the same snapshot. Invalid JSON is still a protocol
+        // failure; unstorable text is catchable before consuming a sequence.
+        const label = 'application-state effect request.input';
+        try {
+          logicalRequest.input = cloneJsonValue(logicalRequest.input, label);
+        } catch (cause) {
+          throw latchProtocolFailure(
+            asProtocolError(
+              cause,
+              'component-frame-invalid',
+              'The activity emitted an invalid component frame.',
+            ),
+          );
+        }
+        assertWellFormedJsonText(logicalRequest.input, label);
+      }
 
       const effectRequest = acceptComponentFrame({
         protocol: ACTIVITY_PROTOCOL_NAME,
@@ -927,19 +953,32 @@ export async function runNodeActivityAttempt(options) {
             'Activity component-frame delivery failed.',
           ),
         );
-      if (controller.signal.aborted) throw controller.signal.reason;
-
+      const retainCancelled =
+        abortState?.type === 'cancelled' &&
+        Object.hasOwn(effectHandler, RETAINS_CANCELLED_EFFECT_REQUESTS);
+      if (controller.signal.aborted && !retainCancelled) {
+        throw controller.signal.reason;
+      }
       let rawResponse;
       try {
         rawResponse = await effectHandler(effectRequest, {
           signal: controller.signal,
         });
       } catch (cause) {
+        if (cause instanceof ActivityEffectCancelledBeforeStartError) {
+          requestAbort('cancelled', cause.reason);
+          if (controller.signal.aborted) throw controller.signal.reason;
+        }
+        // The authenticated worker rejection follows the exact host cancel.
         if (
-          cause instanceof ActivityEffectRefusedError &&
-          abortState?.type === 'cancelled'
-        )
+          abortState?.type === 'cancelled' &&
+          options.signal?.aborted &&
+          cause instanceof Error &&
+          readProperty(cause, 'cause') ===
+            Symbol.for('wharfie.effect-cancelled-before-start')
+        ) {
           throw controller.signal.reason;
+        }
         const error = asProtocolError(
           cause,
           'effect-handler-failed',
@@ -1238,7 +1277,6 @@ export default {
   ActivityAttemptDeliveryError,
   ActivityAttemptProtocolError,
   ActivityEffectError,
-  ActivityEffectRefusedError,
   ActivityEffectUnavailableError,
   ACTIVITY_ATTEMPT_PROTOCOL_SYMBOL_PREFIX,
   DEFAULT_ACTIVITY_CANCELLATION_GRACE_MS,

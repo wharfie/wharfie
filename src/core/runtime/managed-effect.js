@@ -3,12 +3,24 @@ import {
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolComponentFrame,
 } from './activity-protocol.js';
+import { ActivityEffectCancelledBeforeStartError } from './activity-attempt.js';
 import { createCanonicalJsonSha256Id } from './content-id.js';
-import { cloneJsonObject, cloneJsonValue } from './json-value.js';
+import {
+  isRetryableVersionConflict,
+  readSettledView,
+} from './effect-contention.js';
+import {
+  cloneBoundedJsonObject,
+  cloneJsonObject,
+  cloneJsonValue,
+} from './json-value.js';
 import {
   AttemptStatus,
+  EXECUTION_LEDGER_MAX_REFERENCED_PAYLOAD_BYTES,
   EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS,
   EffectStatus,
+  ExecutionLedgerConflictError,
+  ExecutionLedgerTransitionConflictError,
   InvocationStatus,
   RunStatus,
 } from '../lib/db/tables/execution-ledger.js';
@@ -331,78 +343,166 @@ function getCurrentAttempt(view, invocationId, attemptId, effectId) {
 }
 
 /**
+ * @typedef {{attemptId: string, fencingToken: string, generation: number, coordinatorEpoch: number}} AttemptFence
+ */
+
+/**
+ * @param {Record<string, any>} attempt - Verified physical attempt.
+ * @returns {Readonly<AttemptFence>} - Exact authority this call may use.
+ */
+function createAttemptFence(attempt) {
+  return Object.freeze({
+    attemptId: attempt.attemptId,
+    fencingToken: attempt.fencingToken,
+    generation: attempt.generation,
+    coordinatorEpoch: attempt.coordinatorEpoch,
+  });
+}
+
+/**
+ * @param {Record<string, any> | undefined} candidate - Retained attempt or effect authority.
+ * @param {Readonly<AttemptFence>} fence - Authority this call first observed.
+ * @returns {boolean} - Whether both name the same fenced physical attempt.
+ */
+function hasSameAttemptFence(candidate, fence) {
+  return (
+    candidate?.attemptId === fence.attemptId &&
+    candidate.fencingToken === fence.fencingToken &&
+    candidate.generation === fence.generation &&
+    candidate.coordinatorEpoch === fence.coordinatorEpoch
+  );
+}
+
+/**
+ * Cancellation leaves the attempt live for request evidence and settlement,
+ * but is checked separately before granting any new dispatch.
+ * @param {Record<string, any>} state - Verified run, invocation and attempt.
+ * @param {Readonly<AttemptFence>} fence - Authority this call first observed.
+ * @returns {boolean} - Whether the attempt is current, running, and unchanged.
+ */
+function isLiveAttempt({ run, invocation, attempt }, fence) {
+  const cancellation = run?.cancellationRequest ?? null;
+  return (
+    run?.status === RunStatus.RUNNING &&
+    invocation?.status === InvocationStatus.RUNNING &&
+    attempt?.status === AttemptStatus.STARTED &&
+    invocation.runId === run.runId &&
+    attempt.runId === run.runId &&
+    invocation.invocationId === attempt.invocationId &&
+    invocation.generation === attempt.generation &&
+    hasSameAttemptFence(attempt, fence) &&
+    hasSameCanonicalJson(invocation.cancellationRequest ?? null, cancellation) &&
+    hasSameCanonicalJson(attempt.cancellationRequest ?? null, cancellation)
+  );
+}
+
+/**
  * Convert a post-start local failure into the only conservative durable state.
  * If the uncertainty write loses its response, a second verified read accepts
  * the retained blocked state rather than inventing another adapter delivery.
  * If the outcome write actually committed before losing its response, the
  * rehashed and reverified terminal frame is authoritative and is redelivered.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, attemptId: string, effectId: string, transitionId: string, actor: Record<string, any>, cause: unknown}} options - Ambiguous begun delivery.
+ * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, fence: Readonly<AttemptFence>, effectId: string, startedVersion: number, readDelivery: () => Promise<Record<string, any> | null>, transitionId: string, actor: Record<string, any>, cause: unknown}} options - Ambiguous begun delivery.
  * @returns {Promise<Readonly<Record<string, any>>>} - Authoritative terminal redelivery, or throws after blocking.
  */
 async function blockUncertainManagedEffect(options) {
   let current;
   try {
-    current = await options.ledger.readManagedEffectDelivery(
-      options.runId,
-      options.invocationId,
-      options.effectId,
-    );
+    current = await options.readDelivery();
   } catch (readError) {
     throw new AggregateError(
       [options.cause, readError],
       `Could not verify managed effect state after failure: ${options.effectId}`,
     );
   }
-  if (!current) {
-    throw new AggregateError(
-      [options.cause],
-      `Managed effect run disappeared after durable start: ${options.runId}`,
-    );
-  }
-  if (current.resultFrame) return current.resultFrame;
-  if (
-    current.effect.status === EffectStatus.UNCERTAIN &&
-    current.run.status === RunStatus.BLOCKED
-  ) {
-    throw new ManagedEffectUncertainError(
-      options.effectId,
-      current,
-      options.cause,
-    );
-  }
-  if (current.effect.status !== EffectStatus.STARTED) {
-    throw new AggregateError(
-      [options.cause],
-      `Managed effect no longer has an outcome that this call can settle: ${options.effectId}`,
-    );
-  }
-  const { invocation, attempt, effect } = current;
-  if (
-    current.run.status !== RunStatus.RUNNING ||
-    invocation.status !== InvocationStatus.RUNNING ||
-    attempt.status !== AttemptStatus.STARTED
-  ) {
-    throw new AggregateError(
-      [options.cause],
-      `Managed effect aggregate changed before uncertainty could be recorded: ${options.effectId}`,
-    );
-  }
+  for (let conflicts = 1; ; conflicts += 1) {
+    if (!current) {
+      throw new AggregateError(
+        [options.cause],
+        `Managed effect run disappeared after durable start: ${options.runId}`,
+      );
+    }
+    if (current.resultFrame) return current.resultFrame;
+    if (
+      current.effect.status === EffectStatus.UNCERTAIN &&
+      current.run.status === RunStatus.BLOCKED
+    ) {
+      throw new ManagedEffectUncertainError(
+        options.effectId,
+        current,
+        options.cause,
+      );
+    }
+    if (current.effect.status !== EffectStatus.STARTED) {
+      throw new AggregateError(
+        [options.cause],
+        `Managed effect no longer has an outcome that this call can settle: ${options.effectId}`,
+      );
+    }
+    const { run, effect } = current;
+    if (
+      effect.version !== options.startedVersion ||
+      !hasSameAttemptFence(effect.startedBy, options.fence) ||
+      !isLiveAttempt(current, options.fence)
+    ) {
+      throw new AggregateError(
+        [options.cause],
+        `Managed effect aggregate changed before uncertainty could be recorded: ${options.effectId}`,
+      );
+    }
 
-  try {
-    const blocked = await options.ledger.markManagedEffectUncertain({
-      runId: options.runId,
-      invocationId: options.invocationId,
-      attemptId: options.attemptId,
-      effectId: options.effectId,
-      fencingToken: attempt.fencingToken,
-      generation: attempt.generation,
-      expectedVersion: current.run.version,
-      expectedEffectVersion: effect.version,
-      transitionId: options.transitionId,
-      reason: UNCERTAINTY_REASON,
-      actor: options.actor,
-      coordinatorEpoch: attempt.coordinatorEpoch,
-    });
+    let blocked;
+    try {
+      blocked = await options.ledger.markManagedEffectUncertain({
+        runId: options.runId,
+        invocationId: options.invocationId,
+        effectId: options.effectId,
+        ...options.fence,
+        expectedVersion: run.version,
+        expectedEffectVersion: effect.version,
+        transitionId: options.transitionId,
+        reason: UNCERTAINTY_REASON,
+        actor: options.actor,
+      });
+    } catch (markError) {
+      let after;
+      try {
+        after = await options.readDelivery();
+      } catch (readError) {
+        throw new AggregateError(
+          [options.cause, markError, readError],
+          `Could not durably record or verify managed effect uncertainty: ${options.effectId}`,
+        );
+      }
+      if (after?.resultFrame) return after.resultFrame;
+      if (
+        after &&
+        after.effect.status === EffectStatus.UNCERTAIN &&
+        after.run.status === RunStatus.BLOCKED
+      ) {
+        throw new ManagedEffectUncertainError(
+          options.effectId,
+          after,
+          new AggregateError([options.cause, markError]),
+        );
+      }
+      if (
+        !isRetryableVersionConflict(
+          markError,
+          options.runId,
+          conflicts,
+          run.version,
+          after?.run.version,
+        )
+      ) {
+        throw new AggregateError(
+          [options.cause, markError],
+          `Could not durably record managed effect uncertainty: ${options.effectId}`,
+        );
+      }
+      current = after;
+      continue;
+    }
     throw new ManagedEffectUncertainError(
       options.effectId,
       {
@@ -412,37 +512,6 @@ async function blockUncertainManagedEffect(options) {
         effects: blocked.effect ? [blocked.effect] : [],
       },
       options.cause,
-    );
-  } catch (markError) {
-    if (markError instanceof ManagedEffectUncertainError) throw markError;
-    let after;
-    try {
-      after = await options.ledger.readManagedEffectDelivery(
-        options.runId,
-        options.invocationId,
-        options.effectId,
-      );
-    } catch (readError) {
-      throw new AggregateError(
-        [options.cause, markError, readError],
-        `Could not durably record or verify managed effect uncertainty: ${options.effectId}`,
-      );
-    }
-    if (after?.resultFrame) return after.resultFrame;
-    if (
-      after &&
-      after.effect.status === EffectStatus.UNCERTAIN &&
-      after.run.status === RunStatus.BLOCKED
-    ) {
-      throw new ManagedEffectUncertainError(
-        options.effectId,
-        after,
-        new AggregateError([options.cause, markError]),
-      );
-    }
-    throw new AggregateError(
-      [options.cause, markError],
-      `Could not durably record managed effect uncertainty: ${options.effectId}`,
     );
   }
 }
@@ -933,7 +1002,7 @@ export async function recoverStoppedManagedEffects(options) {
  * This remains an internal runtime primitive. Public source and SEA workers
  * reach it only through the finite host catalog and their complete framed
  * attempt transcript lifecycle.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, request: Record<string, any>, adapter: {descriptor: {id: string, version: number}, destination: {kind: string, version: number, bindingId: string, configuration: Record<string, any>}, verifier: {kind: string, version: number}, substantiatedReplayProperties: string[], execute: (input: {destinationEffectId: string, destination: Readonly<Record<string, any>>, identity: Readonly<Record<string, any>>, request: Readonly<Record<string, any>>, signal?: AbortSignal}) => Promise<unknown>|unknown}, actor?: {kind: string, id: string}, signal?: AbortSignal}} options - Managed delivery inputs.
+ * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, request: Record<string, any>, adapter: {descriptor: {id: string, version: number}, destination: {kind: string, version: number, bindingId: string, configuration: Record<string, any>}, verifier: {kind: string, version: number}, substantiatedReplayProperties: string[], execute: (input: {destinationEffectId: string, destination: Readonly<Record<string, any>>, identity: Readonly<Record<string, any>>, request: Readonly<Record<string, any>>, signal?: AbortSignal}) => Promise<unknown>|unknown}, actor?: {kind: string, id: string}, signal?: AbortSignal, acceptedRequest?: boolean}} options - Managed delivery inputs.
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable verifier-backed effect-result host frame.
  */
 export async function executeManagedEffect(options) {
@@ -972,6 +1041,7 @@ export async function executeManagedEffect(options) {
   const adapter = normalizeManagedEffectAdapter(options.adapter);
   const signal = options.signal;
   assertOptionalAbortSignal(signal);
+  const acceptedRequest = options.acceptedRequest === true;
   const actor = normalizeManagedEffectActor(options.actor);
   const identity = Object.freeze({
     runId,
@@ -983,42 +1053,81 @@ export async function executeManagedEffect(options) {
     /** @type {'request'|'start'|'outcome'|'uncertain'} */ phase,
   ) => createManagedEffectTransitionId(phase, identity);
 
+  /** @type {Readonly<AttemptFence> | undefined} */
+  let fence;
   const readDelivery = async () => {
-    const delivery = await ledger.readManagedEffectDelivery(
-      runId,
-      invocationId,
-      effectId,
+    const delivery = await readSettledView(runId, () =>
+      ledger.readManagedEffectDelivery(runId, invocationId, effectId),
     );
     if (delivery) {
       assertMatchingRetainedDelivery(delivery, identity, request, adapter);
+      fence ??= createAttemptFence(delivery.attempt);
+      if (
+        !hasSameAttemptFence(delivery.attempt, fence) ||
+        !hasSameAttemptFence(delivery.effect.requestedBy, fence) ||
+        (delivery.effect.startedBy &&
+          !hasSameAttemptFence(delivery.effect.startedBy, fence))
+      ) {
+        throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+      }
     }
     return delivery;
   };
 
-  let delivery = await readDelivery();
-  if (delivery?.resultFrame) return delivery.resultFrame;
-  if (delivery?.effect.status === EffectStatus.UNCERTAIN) {
-    throw new ManagedEffectUncertainError(effectId, delivery, undefined);
-  }
-  if (delivery?.effect.status === EffectStatus.STARTED) {
-    throw new ManagedEffectDispatchNotAuthorizedError(effectId);
-  }
+  /**
+   * @param {Record<string, any>} current - Verified retained delivery.
+   * @param {unknown} [cause] - Failure that prompted this read.
+   * @returns {Readonly<Record<string, any>> | null} - Terminal result, or null while the effect has not started.
+   */
+  const settledResult = (current, cause) => {
+    if (current.resultFrame) return current.resultFrame;
+    if (current.effect.status === EffectStatus.UNCERTAIN) {
+      throw new ManagedEffectUncertainError(effectId, current, cause);
+    }
+    if (current.effect.status !== EffectStatus.PENDING) {
+      throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+    }
+    return null;
+  };
 
-  if (!delivery) {
-    const initial = await ledger.rebuildRun(runId);
-    if (!initial) {
+  let delivery = await readDelivery();
+
+  const readRun = () => readSettledView(runId, () => ledger.rebuildRun(runId));
+  /** @type {{error: unknown, version: number} | undefined} */
+  let requestConflict;
+  for (let conflicts = 0; !delivery; ) {
+    let view = await readRun();
+    if (signal?.aborted && !view?.run.cancellationRequest) {
+      view = await readRun();
+    }
+    if (!view || view.run.runId !== runId) {
       throw new Error(`Execution ledger run was not found: ${runId}`);
     }
+    if (
+      requestConflict &&
+      !isRetryableVersionConflict(
+        requestConflict.error,
+        runId,
+        conflicts,
+        requestConflict.version,
+        view.run.version,
+      )
+    ) {
+      throw requestConflict.error;
+    }
     const { invocation, attempt } = getCurrentAttempt(
-      initial,
+      view,
       invocationId,
       request.attemptId,
       effectId,
     );
+    fence ??= createAttemptFence(attempt);
+    // Only an already accepted frame (or a record that lost its CAS) needs
+    // request evidence after cancellation. It still cannot acquire STARTED.
     if (
-      initial.run.status !== RunStatus.RUNNING ||
-      invocation.status !== InvocationStatus.RUNNING ||
-      attempt.status !== AttemptStatus.STARTED
+      !isLiveAttempt({ run: view.run, invocation, attempt }, fence) ||
+      (signal?.aborted && !view.run.cancellationRequest) ||
+      (!acceptedRequest && !requestConflict && view.run.cancellationRequest)
     ) {
       throw new ManagedEffectDispatchNotAuthorizedError(effectId);
     }
@@ -1026,10 +1135,8 @@ export async function executeManagedEffect(options) {
       await ledger.recordManagedEffectRequest({
         runId,
         invocationId,
-        attemptId: attempt.attemptId,
-        fencingToken: attempt.fencingToken,
-        generation: attempt.generation,
-        expectedVersion: initial.run.version,
+        ...fence,
+        expectedVersion: view.run.version,
         transitionId: transition('request'),
         request,
         adapter: adapter.descriptor,
@@ -1037,7 +1144,6 @@ export async function executeManagedEffect(options) {
         verifier: adapter.verifier,
         substantiatedReplayProperties: adapter.substantiatedReplayProperties,
         actor,
-        coordinatorEpoch: attempt.coordinatorEpoch,
       });
     } catch (requestError) {
       try {
@@ -1048,142 +1154,237 @@ export async function executeManagedEffect(options) {
           `Could not verify managed effect request persistence: ${effectId}`,
         );
       }
-      if (!delivery) throw requestError;
+      if (delivery) {
+        // A matching terminal is authoritative, but an explicit admission
+        // rejection is not a lost response authorizing a pending dispatch.
+        if (
+          delivery.effect.status === EffectStatus.PENDING &&
+          (requestError instanceof ExecutionLedgerTransitionConflictError ||
+            (requestError instanceof ExecutionLedgerConflictError &&
+              !isRetryableVersionConflict(
+                requestError,
+                runId,
+                conflicts,
+                view.run.version,
+                delivery.run.version,
+              )))
+        ) {
+          throw requestError;
+        }
+        break;
+      }
+      if (!(requestError instanceof ExecutionLedgerConflictError)) {
+        throw requestError;
+      }
+      conflicts += 1;
+      requestConflict = { error: requestError, version: view.run.version };
+      continue;
     }
-    delivery = delivery ?? (await readDelivery());
+    delivery = await readDelivery();
+    if (!delivery) {
+      throw new Error(`Managed effect request disappeared: ${effectId}`);
+    }
   }
 
-  if (!delivery) {
-    throw new Error(`Managed effect request disappeared: ${effectId}`);
-  }
-  if (delivery.resultFrame) return delivery.resultFrame;
-  if (delivery.effect.status === EffectStatus.UNCERTAIN) {
-    throw new ManagedEffectUncertainError(effectId, delivery, undefined);
-  }
-  if (delivery.effect.status === EffectStatus.STARTED) {
-    throw new ManagedEffectDispatchNotAuthorizedError(effectId);
-  }
-  if (
-    delivery.effect.status !== EffectStatus.PENDING ||
-    delivery.run.status !== RunStatus.RUNNING ||
-    delivery.invocation.status !== InvocationStatus.RUNNING ||
-    delivery.attempt.status !== AttemptStatus.STARTED
-  ) {
-    throw new ManagedEffectDispatchNotAuthorizedError(effectId);
-  }
-
+  /** @type {Record<string, any> | undefined} */
   let started;
-  try {
-    started = await ledger.markManagedEffectStarted({
-      runId,
-      invocationId,
-      attemptId: delivery.attempt.attemptId,
-      effectId,
-      fencingToken: delivery.attempt.fencingToken,
-      generation: delivery.attempt.generation,
-      expectedVersion: delivery.run.version,
-      expectedEffectVersion: delivery.effect.version,
-      transitionId: transition('start'),
-      actor,
-      coordinatorEpoch: delivery.attempt.coordinatorEpoch,
-    });
-  } catch (startError) {
-    let afterStart;
-    try {
-      afterStart = await readDelivery();
-    } catch (readError) {
-      throw new AggregateError(
-        [startError, readError],
-        `Could not verify managed effect start persistence: ${effectId}`,
-      );
+  for (let conflicts = 0; ; ) {
+    const retained = settledResult(delivery);
+    if (retained) return retained;
+    if (signal?.aborted && !delivery.run.cancellationRequest) {
+      // The cancellation may have committed while the pending read folded.
+      const current = await readDelivery();
+      if (!current) throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+      const result = settledResult(current);
+      if (result) return result;
+      delivery = current;
     }
-    if (afterStart?.resultFrame) return afterStart.resultFrame;
-    if (afterStart?.effect.status === EffectStatus.UNCERTAIN) {
-      throw new ManagedEffectUncertainError(effectId, afterStart, startError);
-    }
-    if (afterStart?.effect.status === EffectStatus.STARTED) {
+    if (!fence || !isLiveAttempt(delivery, fence)) {
       throw new ManagedEffectDispatchNotAuthorizedError(effectId);
     }
-    throw startError;
+    if (delivery.run.cancellationRequest) {
+      throw new ActivityEffectCancelledBeforeStartError(
+        delivery.run.cancellationRequest.reason,
+      );
+    }
+    if (signal?.aborted) {
+      throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+    }
+    try {
+      started = await ledger.markManagedEffectStarted({
+        runId,
+        invocationId,
+        effectId,
+        ...fence,
+        expectedVersion: delivery.run.version,
+        expectedEffectVersion: delivery.effect.version,
+        transitionId: transition('start'),
+        actor,
+      });
+      break;
+    } catch (startError) {
+      let afterStart;
+      try {
+        afterStart = await readDelivery();
+      } catch (readError) {
+        throw new AggregateError(
+          [startError, readError],
+          `Could not verify managed effect start persistence: ${effectId}`,
+        );
+      }
+      if (!afterStart) throw startError;
+      // A STARTED effect stays unauthorized here even when this call's own
+      // response was lost: only an applied response permits the one dispatch.
+      const settled = settledResult(afterStart, startError);
+      if (settled) return settled;
+      if (
+        afterStart.effect.version === delivery.effect.version &&
+        afterStart.run.cancellationRequest &&
+        isLiveAttempt(afterStart, fence) &&
+        isRetryableVersionConflict(
+          startError,
+          runId,
+          0,
+          delivery.run.version,
+          afterStart.run.version,
+        )
+      ) {
+        throw new ActivityEffectCancelledBeforeStartError(
+          afterStart.run.cancellationRequest.reason,
+        );
+      }
+      conflicts += 1;
+      if (
+        afterStart.effect.version !== delivery.effect.version ||
+        !isRetryableVersionConflict(
+          startError,
+          runId,
+          conflicts,
+          delivery.run.version,
+          afterStart.run.version,
+        )
+      ) {
+        throw startError;
+      }
+      delivery = afterStart;
+    }
   }
   if (
-    !started.applied ||
+    started?.applied !== true ||
     !started.effect ||
     started.effect.status !== EffectStatus.STARTED ||
-    started.attempt?.status !== AttemptStatus.STARTED
+    started.effect.version !== delivery.effect.version + 1 ||
+    started.effect.effectId !== effectId ||
+    started.effect.destinationEffectId !== delivery.effect.destinationEffectId ||
+    started.run?.runId !== runId ||
+    started.invocation?.invocationId !== invocationId ||
+    !hasSameAttemptFence(started.effect.startedBy, fence) ||
+    !isLiveAttempt(started, fence)
   ) {
     const afterStart = await readDelivery();
-    if (afterStart?.resultFrame) return afterStart.resultFrame;
-    if (afterStart?.effect.status === EffectStatus.UNCERTAIN) {
-      throw new ManagedEffectUncertainError(effectId, afterStart, undefined);
-    }
+    const settled = afterStart ? settledResult(afterStart) : null;
+    if (settled) return settled;
     throw new ManagedEffectDispatchNotAuthorizedError(effectId);
   }
+  const startedFence = fence;
+  const startedEffect = started.effect;
+
+  /**
+   * @param {unknown} cause - Reason the begun delivery has no durable outcome.
+   * @returns {Promise<Readonly<Record<string, any>>>} - Retained terminal result, or throws.
+   */
+  const blockUncertain = async (cause) =>
+    await blockUncertainManagedEffect({
+      ledger,
+      runId,
+      invocationId,
+      fence: startedFence,
+      effectId,
+      startedVersion: startedEffect.version,
+      readDelivery,
+      transitionId: transition('uncertain'),
+      actor,
+      cause,
+    });
 
   let outcome;
   try {
-    outcome = await adapter.execute({
-      destinationEffectId: started.effect.destinationEffectId,
+    const result = await adapter.execute({
+      destinationEffectId: startedEffect.destinationEffectId,
       destination: adapter.destination,
       identity,
       request,
       ...(signal ? { signal } : {}),
     });
+    outcome = deepFreezeJson(
+      cloneBoundedJsonObject(
+        result,
+        EXECUTION_LEDGER_MAX_REFERENCED_PAYLOAD_BYTES,
+        'managed effect outcome',
+      ),
+    );
   } catch (error) {
-    return await blockUncertainManagedEffect({
-      ledger,
-      runId,
-      invocationId,
-      attemptId: started.attempt.attemptId,
-      effectId,
-      transitionId: transition('uncertain'),
-      actor,
-      cause: error,
-    });
+    return await blockUncertain(error);
   }
 
-  const commitAndRead = async () => {
-    await ledger.commitManagedEffectOutcome({
-      runId,
-      invocationId,
-      attemptId: started.attempt.attemptId,
-      effectId,
-      fencingToken: started.attempt.fencingToken,
-      generation: started.attempt.generation,
-      expectedVersion: started.run.version,
-      expectedEffectVersion: started.effect.version,
-      transitionId: transition('outcome'),
-      outcome,
-      actor,
-      coordinatorEpoch: started.attempt.coordinatorEpoch,
-    });
-    const terminal = await readDelivery();
-    if (!terminal?.resultFrame) {
-      throw new Error(
-        `Managed effect outcome was not durably readable: ${effectId}`,
-      );
-    }
-    return terminal.resultFrame;
-  };
-
-  try {
-    return await commitAndRead();
-  } catch (firstError) {
+  // The adapter has run. From here on only its durable outcome is retried.
+  let expectedVersion = started.run.version;
+  let outcomeConflicts = 0;
+  /** @type {unknown[]} */
+  const failures = [];
+  for (;;) {
     try {
-      return await commitAndRead();
-    } catch (secondError) {
-      return await blockUncertainManagedEffect({
-        ledger,
+      await ledger.commitManagedEffectOutcome({
         runId,
         invocationId,
-        attemptId: started.attempt.attemptId,
         effectId,
-        transitionId: transition('uncertain'),
+        ...startedFence,
+        expectedVersion,
+        expectedEffectVersion: startedEffect.version,
+        transitionId: transition('outcome'),
+        outcome,
         actor,
-        cause: new AggregateError([firstError, secondError]),
       });
+      const terminal = await readDelivery();
+      if (!terminal?.resultFrame) {
+        throw new Error(
+          `Managed effect outcome was not durably readable: ${effectId}`,
+        );
+      }
+      return terminal.resultFrame;
+    } catch (commitError) {
+      failures.push(commitError);
+      let current;
+      try {
+        current = await readDelivery();
+      } catch (readError) {
+        failures.push(readError);
+      }
+      if (current?.resultFrame) return current.resultFrame;
+      outcomeConflicts += 1;
+      if (
+        current &&
+        current.effect.status === EffectStatus.STARTED &&
+        current.effect.version === startedEffect.version &&
+        hasSameAttemptFence(current.effect.startedBy, startedFence) &&
+        isLiveAttempt(current, startedFence) &&
+        isRetryableVersionConflict(
+          commitError,
+          runId,
+          outcomeConflicts,
+          expectedVersion,
+          current.run.version,
+        )
+      ) {
+        expectedVersion = current.run.version;
+        continue;
+      }
+      // The verified read above already handles a lost response. Never turn
+      // a different rejection into a fresh opportunity to commit.
+      break;
     }
   }
+  return await blockUncertain(new AggregateError(failures));
 }
 
 export default executeManagedEffect;

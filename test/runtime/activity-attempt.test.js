@@ -7,8 +7,8 @@ import {
 import {
   ActivityAttemptDeliveryError,
   ActivityAttemptProtocolError,
+  ActivityEffectCancelledBeforeStartError,
   ActivityEffectError,
-  ActivityEffectRefusedError,
   runNodeActivityAttempt,
   serializeActivityAttemptError,
 } from '../../src/core/runtime/activity-attempt.js';
@@ -404,6 +404,111 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
     },
   );
 
+  it('lets activity code catch unstorable application-state text and write again', async () => {
+    /** @type {unknown[]} */
+    const errors = [];
+    const handleEffect = jest.fn(
+      (/** @type {Readonly<Record<string, any>>} */ request) =>
+        effectResultFrame(request.effectId, { inserted: true }),
+    );
+    const write = (/** @type {Record<string, any>} */ input) =>
+      effectRequest({
+        capability: 'application-state',
+        operation: 'put-if-absent',
+        input,
+      });
+    const evidence = await runNodeActivityAttempt({
+      startFrame: startFrame(),
+      handleEffect,
+      handler: async (_input, runtime) => {
+        for (const input of [
+          { key: 'name\ud800', value: 1 },
+          { key: 'name', value: { nested: ['ok', '\udc00'] } },
+          { key: 'name', value: [{ 'field\ud800': 1 }] },
+        ]) {
+          try {
+            await runtime.effects.request(write(input));
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+        return await runtime.effects.request(
+          write({ key: 'name', value: { '😀': '😀' } }),
+        );
+      },
+    });
+
+    expect(errors).toEqual([
+      expect.objectContaining({
+        message: expect.stringMatching(/input at \$\.key .*unpaired UTF-16/),
+      }),
+      expect.objectContaining({
+        message: expect.stringMatching(
+          /input at \$\.value\.nested\[1\] .*unpaired UTF-16/,
+        ),
+      }),
+      expect.objectContaining({
+        message: expect.stringMatching(
+          /input at \$\.value\[0\] .*property name .*unpaired UTF-16/,
+        ),
+      }),
+    ]);
+    expect(handleEffect).toHaveBeenCalledTimes(1);
+    expect(evidence.status).toBe('completed');
+    expect(evidence.frames.map((frame) => frame.type)).toEqual([
+      'start',
+      'effect-request',
+      'effect-result',
+      'completed',
+    ]);
+  });
+
+  it('emits the same application-state input snapshot that passed text validation', async () => {
+    let reads = 0;
+    const input = new Proxy(
+      { key: 'name', value: 'valid' },
+      {
+        getOwnPropertyDescriptor(target, key) {
+          const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+          if (key === 'value') reads += 1;
+          if (key === 'value' && reads > 1) {
+            return { ...descriptor, value: '\ud800' };
+          }
+          return descriptor;
+        },
+      },
+    );
+    const evidence = await runNodeActivityAttempt({
+      startFrame: startFrame(),
+      handleEffect: (request) =>
+        effectResultFrame(request.effectId, request.input),
+      handler: async (_input, runtime) =>
+        await runtime.effects.request(
+          effectRequest({
+            capability: 'application-state',
+            operation: 'put-if-absent',
+            input,
+          }),
+        ),
+    });
+    expect(evidence.terminal.result).toEqual({ key: 'name', value: 'valid' });
+  });
+
+  it('fails closed on invalid pre-start cancellation reason', async () => {
+    const evidence = await runNodeActivityAttempt({
+      startFrame: startFrame(),
+      handleEffect: () => {
+        throw new ActivityEffectCancelledBeforeStartError(
+          /** @type {any} */ (null),
+        );
+      },
+      handler: async (_input, runtime) =>
+        await runtime.effects.request(effectRequest()),
+    });
+    expect(evidence.status).toBe('protocol-failed');
+    expect(evidence.terminal.error.code).toBe('effect-handler-failed');
+  });
+
   it('reports an unavailable handler before inspecting the logical effect request', async () => {
     let caught;
     const request = effectRequest({ unsupported: true });
@@ -651,7 +756,15 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
       });
     };
 
-    const refused = await attempt(true, new ActivityEffectRefusedError());
+    const refused = await attempt(
+      false,
+      new ActivityEffectCancelledBeforeStartError({
+        code: 'cancel-requested',
+        name: 'CancellationError',
+        message: 'Cancelled before dispatch.',
+        details: {},
+      }),
+    );
     expect(refused.status).toBe('cancelled');
     expect(refused.frames.map((frame) => frame.type)).toEqual([
       'start',
@@ -668,7 +781,7 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
     // cancelled the second attempt.
     for (const unknown of [
       await attempt(true, new Error('connection lost')),
-      await attempt(false, new ActivityEffectRefusedError()),
+      await attempt(false, new ActivityEffectCancelledBeforeStartError({})),
     ]) {
       expect(unknown.status).toBe('protocol-failed');
       expect(unknown.terminal.error).toMatchObject({
