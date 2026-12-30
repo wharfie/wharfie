@@ -37,6 +37,22 @@ a placement to developers:
    cancellation, private cleanup and teardown independently. Collect
    provider-specific timing and billing evidence before comparing placements.
 
+### Hosted observations, 2026-12-30
+
+The [private bridge trial](https://github.com/wharfie/wharfie/actions/runs/52819590521)
+recovered one overlapping attempt, cancelled the other, checked the broken
+edit and fix, then linked and retrieved the same source twice. The two
+attempts took 72.62 and 72.93 seconds including download. Both files were
+10,527,720 bytes with SHA-256
+`5e5fbf9f635982f1de507ae9b8a04a8dcab9301bd53a9e51336a209fd4ae9c8e`.
+The client container and SSH host shared one runner.
+
+In a [separate workflow run](https://github.com/wharfie/wharfie/actions/runs/52818804375),
+a second Linux runner verified its SSH handoff against the same digest and
+replayed revision `wrv1_qudPYXt1vZYx0AS0qRR-NDcztyUcu3TMKSG_sYuhqK4` with
+new admissions paused. These observations establish neither general
+reproducibility nor laptop-to-host latency.
+
 ## Local baseline
 
 Start with [the standalone fixture](../../test/fixtures/apps/builder-count-words)
