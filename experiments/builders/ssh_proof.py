@@ -84,6 +84,7 @@ ForceCommand {force}
         subprocess.check_call(['sudo', '-n', 'kill', '-TERM', str(int(pid))])
 
 
+@contextmanager
 def register(service, state, pin, image, seed, slots):
     """Pin the same profile on both ends and initialize a private ledger."""
     profile = dict(destination=pin, image=image, target=TARGET, max_seconds=900,
@@ -91,7 +92,24 @@ def register(service, state, pin, image, seed, slots):
     (state / 'host-forge.json').write_bytes(encode(profile))
     config = dict(placement='host-forge', profile=profile, slots=slots, builds=True, seed=seed)
     (service / 'config.json').write_bytes(encode(config))
-    return profile, Supervisor(service, initialize=True)
+    ledger = Supervisor(service, initialize=True)
+
+    def pending():
+        return ledger.db.execute('SELECT 1 FROM jobs WHERE releases=0 LIMIT 1').fetchone()
+
+    try:
+        yield profile, ledger
+        require(not pending(), 'proof left an unsettled attempt')
+    finally:
+        # All daemon contexts have exited, including on failure between restarts.
+        # Use the same exact-ID recovery before the temporary ledger disappears.
+        try:
+            if pending():
+                ledger.ledger.retire(revoke=True)
+                ledger.recover(ledger.engine())
+                require(not pending(), 'unresolved attempt after proof teardown')
+        finally:
+            ledger.db.close()
 
 
 def recording(root, client, name, *, broken=False, recipe='check', seed=None):
@@ -313,8 +331,8 @@ def prove_transport_loss(root, client, image, seed):
     for gate in GATES:
         (evidence / gate).touch()
 
-    with transport(root, service, state, seed, slots=1, evidence=evidence) as pin:
-        _, ledger = register(service, state, pin, image, seed, slots=1)
+    with transport(root, service, state, seed, slots=1, evidence=evidence) as pin, \
+            register(service, state, pin, image, seed, slots=1) as (_, ledger):
         with daemon(service, ledger, evidence), drained(ledger, evidence):
             # Unseeded, so the dependency graph is still compiling when SSH dies.
             first = recording(root, client, 'flight')
@@ -380,7 +398,6 @@ def prove_transport_loss(root, client, image, seed):
             print('one-slot transport loss:', encode(dict(
                 attempt=attempt, cargoStarts=starts.count(attempt),
                 refusals=len(notes(evidence, 'refused')), next=row['attempt'])).decode(), flush=True)
-        ledger.db.close()
 
 
 def dependency_seed(image):
@@ -397,8 +414,8 @@ def prove(root, client, image, seed):
     service.mkdir(mode=0o700)
     record = partial(recording, root, client)
 
-    with transport(root, service, state, seed) as pin:
-        profile, ledger = register(service, state, pin, image, seed, slots=2)
+    with transport(root, service, state, seed) as pin, \
+            register(service, state, pin, image, seed, slots=2) as (profile, ledger):
         with daemon(service, ledger):
             lost = record('lost')
             # Send all bytes and close the channel without consuming the acknowledgement.
@@ -442,17 +459,28 @@ def prove(root, client, image, seed):
         # job still has a live process tree for the new supervisor to remove.
         subprocess.check_call(['docker', 'rm', '-f', removed_name])
         require(removed.request('inspect')['releases'] == 0, 'unobserved removal released slot')
-        require(interrupted.request('inspect')['releases'] == 0, 'early release after daemon loss')
+        stopping = Host(state, 'restart').request('cancel')
+        require(('wf-' + stopping['attempt'], stopping['state'], stopping['releases'])
+                == (name, 'stopping', 0), 'early release or wrong attempt after daemon loss')
         with daemon(service, ledger):
-            require(settled(interrupted)['outcome'] == 'worker-error', 'restart lost claim')
-            require(settled(removed)['outcome'] == 'worker-error', 'removal not reconciled')
+            stopped = settled(interrupted)
+            require(stopped['attempt'] == stopping['attempt'] and stopped['state'] == 'cancelled'
+                    and stopped['outcome'] is None and 'check' not in stopped, 'restart lost cancellation')
+            reconciled = settled(removed)
+            require('wf-' + reconciled['attempt'] == removed_name and reconciled['outcome'] == 'worker-error',
+                    'removal not reconciled')
             require(name not in subprocess.check_output(['docker', 'ps', '-a', '--format', '{{.Names}}'],
                                                         text=True).splitlines(), 'container leaked')
             linked = record('link', recipe='build')
-            linked.request('submit')
-            require(settled(linked)['outcome'] == 'success', 'link failed')
+            submitted = linked.request('submit')
+            winner = settled(linked)
+            require(winner['attempt'] == submitted['attempt'] and winner['outcome'] == 'success'
+                    and winner.get('artifact'), 'link failed')
+        with daemon(service, ledger):
+            linked = Host(state, 'link')
             dest = root / 'moved'
             receipt = linked.download(dest)
+            require(receipt == winner['artifact'], 'restart changed the linked winner')
             # Only this compatible CI target exercises the downloaded binary.
             subprocess.check_call([sys.executable, '-B', HERE / 'artifact/receive_test.py'],
                                   env=dict(os.environ, BUILDER_BINARY=str(dest), BUILDER_IMAGE=image))
@@ -460,7 +488,6 @@ def prove(root, client, image, seed):
             ledger.ledger.retire(revoke=True)
             require('artifact' not in linked.request('inspect'), 'revocation ignored')
             require(not list(service.glob('source-*')), 'source leaked')
-        ledger.db.close()
 
 
 if __name__ == '__main__':

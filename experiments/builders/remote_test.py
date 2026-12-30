@@ -19,6 +19,7 @@ from artifact.receive import HEADER, LOADER, PROGRAM
 from dispatch import BUILD, check_receipt, decode, encode, identity, job_path, pack, recording
 from host.placement import preflight, probe
 from remote import Host
+from ssh_proof import register
 from supervisor import Supervisor
 from worker import CHECK, DISPATCH, FIXTURE, MIB, TARGET, sha, snapshot
 
@@ -330,6 +331,30 @@ class Dispatch(unittest.TestCase):
             self.service.execute(row['attempt'])
         start.assert_not_called()
         self.assertEqual(self.service.ledger.inspect('Job')['outcome'], 'worker-error')
+
+    def test_aborted_proof_reconciles_recorded_container_before_losing_ledger(self):
+        service = self.root / 'proof'
+        service.mkdir(mode=0o700)
+        profile = self.config['profile']
+        container = 'd' * 64
+        with patch('supervisor.subprocess.check_output', side_effect=['original', container]) as docker, \
+                self.assertRaisesRegex(RuntimeError, 'proof interrupted'), \
+                register(service, self.state, profile['destination'], profile['image'], None, 2) as (_, svc):
+            receipt = dict(submission='lost', digest='c' * 64, placement='host-forge')
+            attempt = svc.ledger.reserve(receipt, int(time.time()) + 600)['attempt']
+            self.assertTrue(svc.ledger.claim('lost', attempt))
+            svc.db.execute("INSERT INTO payloads(attempt,container,engine) VALUES(?,?,'original')",
+                           (attempt, container))
+            staged = service / ('source-' + attempt + '-stage')
+            staged.mkdir()
+            raise RuntimeError('proof interrupted')
+        self.assertFalse(staged.exists())
+        self.assertEqual(docker.call_args.args[0], ['docker', 'rm', '-f', container])
+        reopened = Supervisor(service)
+        self.addCleanup(reopened.db.close)
+        result = reopened.ledger.inspect('lost')
+        self.assertEqual((result['attempt'], result['state'], result['releases']),
+                         (attempt, 'cancelled', 1))
 
     @unittest.skipIf(os.getuid() == 0, 'requires ordinary directory permissions')
     def test_restart_must_confirm_inventory_and_engine_before_releasing(self):
