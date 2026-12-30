@@ -2,7 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { checkDependencies, domain } from './layout/dependencies.js';
+import {
+  checkDependencies,
+  checkLaunchers,
+  domain,
+} from './layout/dependencies.js';
 import { checkPaths } from './layout/paths.js';
 
 /**
@@ -44,7 +48,7 @@ function inventory(root, report) {
       }
       if (!lstatSync(dir).isFile()) throw new Error('not a regular file');
       const text =
-        /\.(?:[cm]?[jt]s|md|json|ya?ml|py|sh|rs|toml|html|m?ts|txt|ps1|bash)$/iu.test(
+        /\.(?:[cm]?[jt]s|md|json|ya?ml|py|sh|rs|toml|html|txt|ps1|bash)$/iu.test(
           file,
         ) || file === 'bin/wharfie';
       files.set(file, text ? readFileSync(dir, 'utf8') : '');
@@ -88,7 +92,8 @@ export function checkLayout(root = process.cwd()) {
   const report = sink(errors);
   const files = inventory(root, report);
   checkPaths(files, root, report);
-  checkDependencies(files, report, sink(notes));
+  const edges = checkDependencies(files, report, sink(notes));
+  checkLaunchers(edges, report);
   return { errors, notes };
 }
 

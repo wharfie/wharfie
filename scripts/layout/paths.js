@@ -98,6 +98,9 @@ function programs(files, root, report) {
       !parsed.options.allowJs ||
       !parsed.options.checkJs ||
       !parsed.options.strict ||
+      (config !== configs[3] &&
+        (parsed.options.noImplicitAny === false ||
+          parsed.options.strictNullChecks === false)) ||
       parsed.options.skipLibCheck
     )
       report(config, 1, 'type-options', 'strict checked JS and declarations');
@@ -177,6 +180,11 @@ export function selectors(files, report) {
   }
   if (pkg.workspaces?.length !== 1 || pkg.workspaces[0] !== 'packages/aws')
     report(file, line('workspaces'), 'workspace', 'packages/aws');
+  if (
+    pkg.exports?.['./package.json'] !== './package.json' ||
+    Object.keys(pkg.exports ?? {}).length !== 4
+  )
+    report(file, line('exports'), 'public-entry', 'exports');
   const pack = new Set([
     ...entries,
     ...roots.map((root) => `src/${root}/**`),
@@ -263,8 +271,15 @@ export function selectors(files, report) {
       !/^(?:\.github\/workflows|\.rwx)\/.*\.ya?ml$/u.test(caller)
     )
       continue;
+    let cwd = '';
+    const commands = new Set();
     for (const [i, row] of source.split('\n').entries()) {
+      if (/^\s*#/u.test(row)) continue;
+      if (/^\s*-\s+(?:name|uses|run):/u.test(row)) cwd = '';
+      const working = /^\s*working-directory:\s*['"]?([\w./-]+)/u.exec(row);
+      if (working) cwd = working[1];
       for (const match of row.matchAll(/\bnpm run\s+([\w:-]+)/gu)) {
+        commands.add(match[1]);
         if (!Object.hasOwn(scripts, match[1]))
           report(caller, i + 1, 'npm-script', match[1]);
       }
@@ -274,13 +289,39 @@ export function selectors(files, report) {
         if (!files.has(match[1]))
           report(caller, i + 1, 'command-path', match[1]);
       }
-      if (
-        /\bexperiments\/rust-runtime\/Cargo\.toml\b.*\bresident-apps\b/u.test(
-          row,
-        )
-      )
-        report(caller, i + 1, 'rust-selector', 'sdk/rust/Cargo.toml');
+      if (caller === '.github/workflows/ci.yml') {
+        if (/\bcargo\b.*(?:-p|--package)\s+resident-apps\b/u.test(row)) {
+          const manifest =
+            /--manifest-path\s+(\S+)/u.exec(row)?.[1] ?? 'Cargo.toml';
+          if (path.posix.join(cwd, manifest) !== 'sdk/rust/Cargo.toml')
+            report(caller, i + 1, 'rust-selector', 'sdk/rust/Cargo.toml');
+        }
+        if (/\bnode\s+--test\b/u.test(row)) {
+          for (const match of row.matchAll(/\s([\w./*-]+\.mjs)\b/gu)) {
+            const target = path.posix.join(cwd, match[1]);
+            if (
+              ![...files.keys()].some((file) => path.matchesGlob(file, target))
+            )
+              report(caller, i + 1, 'rust-selector', target);
+          }
+        }
+      }
     }
+    const gates =
+      caller === '.github/workflows/ci.yml'
+        ? [
+            'lint',
+            'typecheck',
+            'test:coverage',
+            'test:replacement-input',
+            'test:replacement-process-death',
+          ]
+        : caller === '.rwx/push.yaml'
+          ? ['lint', 'test', 'typecheck']
+          : [];
+    for (const command of gates)
+      if (!commands.has(command))
+        report(caller, 1, 'workflow-selector', command);
   }
 }
 
@@ -293,12 +334,15 @@ function layout(files, report) {
     ...entries,
     ...testFiles,
     'bin/wharfie',
+    'wharfie.app.js',
     'src/README.md',
     'src/cli/README.md',
     'src/cli/entry.js',
     'src/packaging/builds/actor-system.js',
     'src/packaging/builds/sea-build.js',
     'src/packaging/bundle/function-resource.js',
+    'src/packaging/bundle/esbuild.js',
+    'src/packaging/revision/native-adapters.js',
     'src/packaging/builds/assets/core-lmdb.package-lock.json',
     'src/execution/activities/worker.js',
     'src/execution/batch/types.d.ts',
@@ -306,6 +350,8 @@ function layout(files, report) {
     'packages/aws/src/index.js',
     'test/types/lmdb-esm.d.ts',
     'test/storage/lmdb-open-choke-point.test.js',
+    'test/recovery/ops-workflow-sigkill.test.js',
+    'quarantine/aws-controller/src/deployment-controller.js',
     'test/quarantine/aws-controller/managed-namespaces.test.js',
     'test/deployment/managed-namespaces.test.js',
     'quarantine/unreferenced/src/promises.js',
@@ -350,7 +396,9 @@ function layout(files, report) {
     if (
       tree === 'test' &&
       !testFiles.includes(file) &&
-      (!testRoots.has(dir) || file.startsWith('test/cli/app/'))
+      (!testRoots.has(dir) ||
+        file.startsWith('test/cli/app/') ||
+        (file.endsWith('-crash-subprocess.test.js') && dir !== 'recovery'))
     )
       report(file, 1, 'test-location', file);
     if (
@@ -535,6 +583,10 @@ const history =
   /^(?:docs\/plans\/agent-reorg(?:-(?:map|checks|evidence))?\.md$|docs\/plans\/agent-reorg-map\.json$|llm\/(?:checkpoints\/\d{4}-\d{2}-\d{2}-|design\/)|llm_artifacts\/)/u;
 const retired =
   /\b(?:src\/\s*(?:core|cli\/\s*app)|test\/\s*(?:db|runtime|cli\/\s*app|cli\/\s*cmds\/\s*ops-workflow-sigkill\.test\.js)|experiments\/\s*rust-runtime\/\s*(?:\{,)?apps|sdk\/\s*rust\/\s*apps\/\s*src\/\s*bin\/\s*steady-file)(?=\/|[^\w.-]|$)/giu;
+const domainPath = new RegExp(
+  `\\b(?:src|test)/\\s*(?:${roots.join('|')}|recovery)/(?:\\s*[\\w-]+/)*\\s*[\\w.-]+\\.(?:[cm]?js|d\\.ts)\\b`,
+  'giu',
+);
 
 /**
  * Include paths in fixture strings, escaped regular expressions, argv arrays,
@@ -561,38 +613,49 @@ export function references(files, report) {
         (s) => '/' + s.replace(/[^\n]/gu, ''),
       )
       .replace(/['"`]\s*\+\s*['"`]/gu, (s) => s.replace(/[^\n]/gu, ''));
-    let last = 0;
-    let line = 1;
-    for (const match of normalized.matchAll(retired)) {
-      line += normalized.slice(last, match.index).split('\n').length - 1;
-      last = match.index;
-      const row = normalized.slice(
-        normalized.lastIndexOf('\n', last) + 1,
-        normalized.indexOf('\n', last) === -1
-          ? undefined
-          : normalized.indexOf('\n', last),
-      );
-      if (
-        /\b(?:not\.to(?:Contain|Match|Equal|Be)|doesNotMatch|notEqual)\b/u.test(
-          row,
+    for (const pattern of [retired, domainPath]) {
+      let last = 0;
+      let line = 1;
+      for (const match of normalized.matchAll(pattern)) {
+        const target = match[0].replace(/\s/gu, '');
+        if (
+          pattern === domainPath &&
+          (files.has(target) || /^(?:src|test)\/cli\/app\//u.test(target))
         )
-      )
-        continue;
-      if (
-        file === 'scripts/package-verification.js' &&
-        /src\/core\/(?:lib\/(?:aws\/athena|duckdb)|resources\/aws\/athena-workgroup\.js)/u.test(
-          row,
+          continue;
+        line += normalized.slice(last, match.index).split('\n').length - 1;
+        last = match.index;
+        const prefix = normalized.slice(
+          normalized.lastIndexOf('\n', last) + 1,
+          last,
+        );
+        if (
+          /\b(?:not\.to(?:Contain|Match|Equal|Be)|doesNotMatch|notEqual)\([^;]*$/u.test(
+            prefix,
+          )
         )
-      )
-        continue;
-      if (
-        file.endsWith('.md') &&
-        /(?:github\.com\/wharfie\/wharfie\/(?:blob|tree)\/[a-f0-9]{7,40}\/|^\d{4}-\d\d-\d\d\s+`?[a-f0-9]{7,40}\b)/u.test(
-          row,
+          continue;
+        if (
+          file === 'scripts/package-verification.js' &&
+          /^src\/core\/(?:lib\/(?:aws\/athena|duckdb)|resources\/aws\/athena-workgroup\.js)/u.test(
+            normalized.slice(last),
+          )
         )
-      )
-        continue;
-      report(file, line, 'stale-path', match[0].replace(/\s/gu, ''));
+          continue;
+        if (
+          file.endsWith('.md') &&
+          /(?:github\.com\/wharfie\/wharfie\/(?:blob|tree)\/[a-f0-9]{7,40}\/$|^\d{4}-\d\d-\d\d\s+`?[a-f0-9]{7,40}\b)/u.test(
+            prefix,
+          )
+        )
+          continue;
+        report(
+          file,
+          line,
+          pattern === retired ? 'stale-path' : 'missing-path',
+          target,
+        );
+      }
     }
     if (/\.(?:py|sh|rs|mjs|yaml|yml)$/u.test(file)) {
       for (const [i, row] of text.split('\n').entries()) {

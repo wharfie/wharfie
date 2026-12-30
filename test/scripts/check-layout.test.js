@@ -111,7 +111,36 @@ describe('direct product edges', () => {
       expect.stringContaining(':10 unclassified-load'),
       expect.stringContaining(':11 untracked-or-wrong-case'),
       expect.stringContaining(':12 commander'),
-      expect.stringContaining(':13 dependency import → src/app.js'),
+      expect.stringContaining(':13 dependency eager-import → src/app.js'),
+    ]);
+  });
+
+  it('follows require aliases and does not confer transitive storage access on deployment', () => {
+    const tree = {
+      'src/storage/db.js': '',
+      'src/ledger/store.js': "export { open } from '../storage/db.js';",
+      'src/deployment/command.js': "import { open } from '../ledger/store.js';",
+    };
+    expect(graph(tree)).toEqual([]);
+    expect(
+      graph({
+        ...tree,
+        'src/deployment/command.js': `
+        import { createRequire as make } from 'node:module';
+        const req = make(import.meta.url);
+        const locate = req.resolve;
+        locate('../storage/db.js');
+        req(moduleName);
+        const dynamic = () => import(\`../\${'storage'}/db.js\`);
+        /** @import { DB } from '../storage/db.js' */
+        const example = "/** @type {import('./fixture.js').DB} */";
+      `,
+      }),
+    ).toEqual([
+      expect.stringContaining(':5 dependency resolve → src/storage/db.js'),
+      expect.stringContaining(':6 unclassified-load'),
+      expect.stringContaining(':7 dependency lazy-import → src/storage/db.js'),
+      expect.stringContaining(':8 dependency type → src/storage/db.js'),
     ]);
   });
 
@@ -150,20 +179,40 @@ describe('direct product edges', () => {
     });
     expect(errors).toEqual(
       expect.arrayContaining([
-        expect.stringContaining('eager-cycle import → src/ledger/a.js'),
+        expect.stringContaining('eager-cycle eager-import → src/ledger/a.js'),
         expect.stringContaining('lazy-cycle lazy-import → src/ledger/c.js'),
         expect.stringContaining('type-cycle type → src/ledger/d.js'),
       ]),
     );
   });
 
+  it('does not grandfather a runtime cycle between existing type peers', () => {
+    const scope = 'src/packaging/bundle/resources/resource-scope.js';
+    const runtime = 'src/packaging/bundle/resources/runtime-config.js';
+    expect(
+      graph({
+        [scope]: "/** @typedef {import('./runtime-config.js').C} C */",
+        [runtime]: "/** @typedef {import('./resource-scope.js').S} S */",
+      }),
+    ).toEqual([]);
+    expect(
+      graph({
+        [scope]: "(() => require('./runtime-config.js'))();",
+        [runtime]: "import './resource-scope.js';",
+      }),
+    ).toEqual([
+      expect.stringContaining('eager-cycle'),
+      expect.stringContaining('eager-cycle'),
+    ]);
+  });
+
   it('requires the local boundary proof and rejects an extra load even in a loader', () => {
     const file = 'src/host/module-namespace.js';
     const code =
-      'async function load(url) { return import(moduleNamespaceUrl(url.href)); }';
+      'async function importModuleNamespace(url) { return import(moduleNamespaceUrl(url.href)); }';
     const proof = {
       'test/packaging/then-export-loading.test.js':
-        "it('checks file URLs', run);",
+        "it('checks file URLs', () => importModuleNamespace(url));",
     };
     expect(graph({ [file]: code, ...proof })).toEqual([]);
     expect(graph({ [file]: code })).toEqual([
@@ -172,6 +221,37 @@ describe('direct product edges', () => {
     expect(graph({ [file]: `${code}\nimport(input);`, ...proof })).toEqual([
       expect.stringContaining('unclassified-load'),
     ]);
+    expect(
+      graph({
+        [file]: code.replace(
+          'function importModuleNamespace',
+          'function unrelated',
+        ),
+        ...proof,
+      }),
+    ).toEqual([expect.stringContaining('unclassified-load')]);
+  });
+
+  it('restricts the optional companion to the tested lazy fixed-package loader', () => {
+    const file = 'src/host/aws-provider-module.js';
+    const proof = {
+      'test/host/aws-provider-module.test.js':
+        "test('bindings', () => validateAwsProviderModule(provider));",
+    };
+    const code = `const name = '@wharfie/aws'; function load() { const specifier = name; return import(specifier); }`;
+    expect(graph({ ...proof, [file]: code })).toEqual([]);
+    expect(
+      graph({
+        ...proof,
+        [file]: code.replace('import(specifier)', "import('@wharfie/aws')"),
+      }),
+    ).toEqual([expect.stringContaining('provider-boundary')]);
+    expect(
+      graph({ 'src/deployment/aws.js': "import '@wharfie/aws';" }),
+    ).toEqual([expect.stringContaining('provider-boundary')]);
+    expect(
+      graph({ [file]: code.replace('specifier = name', 'specifier = input') }),
+    ).toEqual([expect.stringContaining('unclassified-load')]);
   });
 
   it('follows both generated CLI choices independently of the direct operator import', () => {
@@ -258,6 +338,7 @@ describe('checkout references', () => {
           `root.join("experiments").join("rust-runtime").join("apps")`,
         ],
         ['.rwx/push.yaml', 'run: node scripts/missing.js'],
+        ['scripts/install.js', `path.join(root, 'src', 'host', 'gone.js')`],
       ]),
       report,
     );
@@ -272,6 +353,7 @@ describe('checkout references', () => {
         'experiments/rust-runtime/apps',
       ],
       ['.rwx/push.yaml', 1, 'caller-path', 'scripts/missing.js'],
+      ['scripts/install.js', 1, 'missing-path', 'src/host/gone.js'],
     ]);
   });
 
@@ -292,7 +374,10 @@ describe('checkout references', () => {
         'package.json',
         JSON.stringify({ scripts: { [script]: command } }),
       );
-      files.set('.github/workflows/ci.yml', 'run: npm run test:missing');
+      files.set(
+        '.github/workflows/ci.yml',
+        `run: npm run ${script}\nrun: npm run test:missing`,
+      );
       /** @type {import('../../scripts/layout/dependencies.js').Report} */
       const collect = () => {};
       const report = jest.fn(collect);
