@@ -709,7 +709,10 @@ describe('single-node deployment status receipt', () => {
     // Pin that behavior instead of depending on the host's locale or ICU data.
     const collator = new Intl.Collator('en', { ignorePunctuation: true });
     expect(collator.compare(canonical[0], canonical[1])).toBeGreaterThan(0);
-    /** @this {string} @param {string} other */
+    /**
+     * @this {string}
+     * @param {string} other
+     */
     function compareIgnoringPunctuation(other) {
       return collator.compare(String(this), other);
     }
