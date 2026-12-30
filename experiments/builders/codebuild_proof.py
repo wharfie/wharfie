@@ -7,6 +7,7 @@ CodeBuild's role, metadata endpoint, network, stop or cleanup.
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from codebuild import CodeBuild
 from codebuild_image import stage
 from dispatch import encode
 from provision import TEMPLATE
+from ssh_proof import dependency_seed
 from worker import FIXTURE, MIB, TARGET, require
 
 
@@ -29,12 +31,12 @@ sys.path.insert(0, '/opt/wharfie/experiments/builders')
 from codebuild_supervisor import Engine, launch, spawn, supervise
 
 class ObservedEngine(Engine):
-    def start(self):
-        super().start()
+    def start(self, timeout):
+        super().start(timeout)
         print('private engine ready', flush=True)
 
-    def load(self, worker):
-        super().load(worker)
+    def load(self, worker, timeout):
+        super().load(worker, timeout)
         print('embedded image verified', flush=True)
 
     def clear(self):
@@ -58,12 +60,12 @@ sys.exit(status)
 
 
 class Local:
-    """A directory for the bucket and one synchronous privileged container per build."""
+    """A directory for the bucket and a one-build queue with a deliberately lost launch reply."""
 
     def __init__(self, bucket, image):
         self.bucket, self.image, self.build = bucket, image, None
 
-    def ready(self):
+    def ready(self, digest):
         pass
 
     owned = ready
@@ -75,27 +77,44 @@ class Local:
             stream.write(data)
 
     def start_build(self, **params):
+        require(self.build is None, 'duplicate launch')
         key = f'{PROJECT}:{uuid.uuid4()}'
         arn = f'arn:aws:codebuild:{REGION}:{ACCOUNT}:build/{key}'
-        env = {v['name']: v['value'] for v in params['environmentVariablesOverride']}
-        env.update(CODEBUILD_BUILD_ARN=arn, AWS_REGION=REGION,
-                   CODEBUILD_START_TIME=str(int(time.time() * 1000)))
-        status = subprocess.run(
-            ['docker', 'run', '--rm', '--privileged', '--network=none', '--volume', f'{self.bucket}:/proof',
-             *(f'--env={k}={v}' for k, v in env.items()), '--entrypoint=/usr/bin/python3', self.image,
-             '-E', '-s', '-B', '-c', INSIDE], timeout=1000).returncode
         source = json.loads(TEMPLATE.read_bytes())['Resources']['Project']['Properties']['Source']
         off = dict(status='DISABLED')
         self.build = dict(
-            id=key, arn=arn, projectName=PROJECT, buildComplete=True,
-            buildStatus='FAILED' if status else 'SUCCEEDED', logs=dict(cloudWatchLogs=off, s3Logs=off),
+            id=key, arn=arn, projectName=PROJECT, buildComplete=False,
+            buildStatus='IN_PROGRESS', logs=dict(cloudWatchLogs=off, s3Logs=off),
             serviceRole=f'arn:aws:iam::{ACCOUNT}:role/{PROJECT}-supervisor',
+            cache=dict(type='NO_CACHE'),
             source=dict(type='NO_SOURCE', buildspec=source['BuildSpec']),
             queuedTimeoutInMinutes=5, timeoutInMinutes=params['timeoutInMinutesOverride'],
             environment=dict(image=params['imageOverride'], type='LINUX_CONTAINER', privilegedMode=True,
-                             computeType='BUILD_GENERAL1_MEDIUM',
+                             computeType='BUILD_GENERAL1_MEDIUM', imagePullCredentialsType='SERVICE_ROLE',
                              environmentVariables=params['environmentVariablesOverride']))
-        return dict(build=self.build)
+        raise TimeoutError('lost launch reply')
+
+    def cancel(self, dispatch):
+        (self.bucket / dispatch / 'cancel').touch()
+
+    def execute(self):
+        env = {v['name']: v['value'] for v in self.build['environment']['environmentVariables']}
+        env.update(CODEBUILD_BUILD_ARN=self.build['arn'], AWS_REGION=REGION,
+                   CODEBUILD_START_TIME=str(int(time.time() * 1000)))
+        container = subprocess.check_output(
+            ['docker', 'create', '--pull=never', '--privileged', '--network=none',
+             '--volume', f'{self.bucket}:/proof',
+             *(f'--env={k}={v}' for k, v in env.items()), '--entrypoint=/usr/bin/python3', self.image,
+             '-E', '-s', '-B', '-c', INSIDE], text=True, timeout=60).strip()
+        require(re.fullmatch('[0-9a-f]{64}', container), 'unknown supervisor container')
+        try:
+            status = subprocess.run(['docker', 'start', '-a', container], timeout=1000).returncode
+        finally:
+            # Killing a timed-out CLI does not remove its privileged container or anonymous volume.
+            removed = subprocess.check_output(['docker', 'rm', '-f', '-v', container],
+                                              text=True, timeout=60).strip()
+            require(removed == container, 'unconfirmed supervisor removal')
+        self.build.update(buildComplete=True, buildStatus='FAILED' if status else 'SUCCEEDED')
 
     def list_builds_for_project(self, **_):
         return dict(ids=[self.build['id']])
@@ -117,6 +136,7 @@ class Local:
 
 
 def prove(root, client, image, base):
+    seed = dependency_seed(image.removeprefix('sha256:'))
     worker = stage(image, root / 'context')
     subprocess.check_call(['docker', 'build', '--file', Path(__file__).parent / 'serverless/Supervisorfile',
                            '--build-arg', 'BASE=' + base, '--iidfile', root / 'image', root / 'context'])
@@ -135,26 +155,46 @@ def prove(root, client, image, base):
     # The digest names no registry image here: Local runs the image built above.
     (state / 'codebuild.json').write_bytes(encode(dict(
         project=PROJECT, supervisor=supervisor.removeprefix('sha256:'), bucket='local-fixture', slots=1,
-        allowance=1800, quantum=60, minimum=60)))
+        allowance=2700, quantum=60, minimum=60, seed=seed)))
     main = app / 'src/main.rs'
     original = main.read_text()
     require(original.count('input.words.len()') == 1, 'unexpected fixture')
     for key, text, outcome in [('broken', original.replace('words.len()', 'words.lun()'), 'compile-error'),
-                               ('fixed', original, 'success')]:
+                               ('fixed', original, 'success'), ('cancel', original, None)]:
         main.write_text(text)
-        subprocess.check_call([client, 'check', '--remote', '--for-dispatch', '--submission', key],
+        flags = ['--seed', seed] if key == 'fixed' else []
+        subprocess.check_call([client, 'check', '--remote', '--for-dispatch', '--submission', key, *flags],
                               cwd=app, env={'HOME': str(root), 'PATH': ''}, stdout=subprocess.DEVNULL)
         controller, port = CodeBuild(state, key), Local(bucket, supervisor)
-        controller.submit(port)
+        try:
+            controller.submit(port)
+        except TimeoutError:
+            require(port.build is not None, 'expected an accepted launch')
+        else:
+            raise AssertionError('launch was not interrupted')
+        controller.ledger.db.close()
+        controller = CodeBuild(state, key)
+        queued = controller.recover(port, cancel=key == 'cancel')
+        require(queued['build'] == port.build['id'] and queued['pending'] == ['build']
+                and queued['result'] is None, 'did not reconcile the queued build')
+        port.execute()
         report = controller.recover(port)
         result = report['result'] or {}
         job = result.get('job') or {}
         print('nested worker:', key, report['provider'], report['status'], report['pending'],
               result.get('reason'), job.get('outcome'), flush=True)
-        require(report['status'] == 'stopped' and not report['pending'] and job.get('outcome') == outcome,
+        require(report['status'] == 'stopped' and not report['pending'] and result['stopped']
+                and job.get('outcome') == outcome and report['micros'] == 900,
                 'unexpected result')
-        require(outcome == 'success' or any(d['path'] == 'src/main.rs' and d['code'] == 'E0599'
-                                            for d in job['diagnostics']), 'missing diagnostic')
+        if key == 'cancel':
+            require(job['state'] == result['reason'] == 'cancelled' and 'check' not in job
+                    and not job['diagnostics'], 'queued cancellation lost')
+        elif key == 'broken':
+            require(any(d['path'] == 'src/main.rs' and d['code'] == 'E0599'
+                        for d in job['diagnostics']), 'missing diagnostic')
+        else:
+            require(job['check']['reused_dependency'] is True and job['check']['fresh'] is False,
+                    'expected a reused dependency and rebuilt app')
         controller.ledger.db.close()
 
 

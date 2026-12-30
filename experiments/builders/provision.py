@@ -29,7 +29,7 @@ BLOCKERS = [
     'a supervisor image built from serverless/Supervisorfile, reviewed and pushed by digest',
     'live proof that the nested worker cannot reach the role or network',
     'live proof of the submission port, result permission, stop receipt and cleanup',
-    'a decision on what settles a build that ended without a stop receipt',
+    'a decision on what settles a build without a stop receipt, or an upload or launch that AWS refused',
 ]
 
 
@@ -103,9 +103,18 @@ def configured(root):
     private(root)
     profile = decode(regular(root / 'serverless.json', 8192))
     config = decode(regular(root / 'codebuild.json', 8192))
+    return setup_plan(profile, config)
+
+
+def setup_plan(profile, config):
+    """Validate and bind the exact configuration snapshot used by a caller."""
     seconds = profile['max_seconds']
-    require(set(config) - {'seed'} == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
-                                       'quantum', 'minimum'}
+    require(set(profile) == {'destination', 'image', 'target', 'max_seconds', 'max_bytes',
+                             'micros_per_second'}
+            and re.fullmatch('[0-9]{12}/[a-z]{2}-(?:[a-z]+-)+[0-9]+', profile['destination'])
+            and type(profile['micros_per_second']) is int and profile['micros_per_second'] < 2**32
+            and set(config) - {'seed'} == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
+                                           'quantum', 'minimum'}
             and re.fullmatch('wharfie-[a-z0-9][a-z0-9-]{0,30}', config['project'])
             and re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', config['bucket'])
             and re.fullmatch('[0-9a-f]{64}', config['supervisor'])
@@ -135,6 +144,19 @@ def configured(root):
                                 SupervisorDigest=config['supervisor'],
                                 MaxBuilds=str(config['slots']), TimeoutMinutes=str(seconds // 60)),
                 template=decode(regular(TEMPLATE, 51200)))
+
+
+def disabled_logs(logs, project, build_id=None):
+    """The only stream inventory we can verify is the default project group and build ID prefix."""
+    cloud = logs.get('cloudWatchLogs', {})
+    storage = logs.get('s3Logs', {})
+    group = '/aws/codebuild/' + project
+    stream = logs.get('streamName')
+    return (cloud.get('status') == storage.get('status') == 'DISABLED'
+            and not storage.get('location') and not logs.get('s3LogsArn')
+            and not cloud.get('streamName')
+            and all(not item.get('groupName') or item['groupName'] == group for item in (logs, cloud))
+            and (not stream or (build_id is not None and stream.startswith(build_id.rpartition(':')[2]))))
 
 
 class Setup:
@@ -257,38 +279,55 @@ class Setup:
                     bucket=self.optional('404', 's3api', 'head-bucket', Bucket=self.plan['bucket'],
                                          ExpectedBucketOwner=self.account))
 
-    def builds(self):
+    def build_pages(self):
         """Read every page account-wide: builds can outlive their deleted project."""
-        found, seen, args = {}, set(), {}
+        seen, args = set(), {}
         for _ in range(MAX_PAGES):
             page = self.port('codebuild', 'list-builds', **args)
-            ids = [i for i in page['ids'] if i.startswith(self.plan['project'] + ':')]
-            if ids:
-                reply = self.port('codebuild', 'batch-get-builds', ids=ids)
-                require(not reply.get('buildsNotFound')
-                        and sorted(b['id'] for b in reply['builds']) == sorted(ids),
-                        'partial build inventory')
-                for build in reply['builds']:
-                    key = build['id']
-                    require(key not in found and build['projectName'] == self.plan['project']
-                            and build['arn'] == f'arn:aws:codebuild:{self.region}:{self.account}:build/{key}',
-                            'ambiguous build identity')
-                    found[key] = build['buildComplete'] is True and build['buildStatus'] in (
-                        'SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT')
+            yield [i for i in page['ids'] if i.startswith(self.plan['project'] + ':')]
             token = page.get('nextToken')
             if not token:
-                with self.db:
-                    self.db.execute('BEGIN IMMEDIATE')
-                    row = self.record()
-                    known = set(decode(row['builds']))
-                    self.db.execute('UPDATE setups SET builds=? WHERE token=?',
-                                    (encode(sorted(known.union(found))).decode(), row['token']))
-                require(known <= found.keys(), 'incomplete build inventory')
-                return found
+                return
             require(token not in seen, 'incomplete build inventory')
             seen.add(token)
             args = dict(nextToken=token)
         raise ValueError('incomplete build inventory')
+
+    def remember(self, ids):
+        """A later failed batch or page cannot undo sighting a build."""
+        require(all(i.startswith(self.plan['project'] + ':') for i in ids), 'wrong project inventory')
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row = self.record()
+            known = set(decode(row['builds']))
+            if not known.issuperset(ids):
+                known.update(ids)
+                self.db.execute('UPDATE setups SET builds=? WHERE token=?',
+                                (encode(sorted(known)).decode(), row['token']))
+        return known
+
+    def builds(self):
+        found = {}
+        for ids in self.build_pages():
+            if not ids:
+                continue
+            self.remember(ids)
+            reply = self.port('codebuild', 'batch-get-builds', ids=ids)
+            require(not reply.get('buildsNotFound')
+                    and sorted(b['id'] for b in reply['builds']) == sorted(ids),
+                    'partial build inventory')
+            for build in reply['builds']:
+                key = build['id']
+                require(key not in found and build['projectName'] == self.plan['project']
+                        and build['arn'] == f'arn:aws:codebuild:{self.region}:{self.account}:build/{key}',
+                        'ambiguous build identity')
+                found[key] = build['buildComplete'] is True and build['buildStatus'] in (
+                    'SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT')
+        # The submission ledger can know a build before any account-wide list includes it.
+        reserved = [build for _, _, build in self.reservations()
+                    if build and build.startswith(self.plan['project'] + ':')]
+        require(self.remember(reserved) <= found.keys(), 'incomplete build inventory')
+        return found
 
     def stored(self):
         args = dict(Bucket=self.plan['bucket'], ExpectedBucketOwner=self.account)
@@ -299,14 +338,16 @@ class Setup:
         kinds = dict(objects=(objects, ('Versions', 'DeleteMarkers')), uploads=(uploads, ('Uploads',)))
         return [kind for kind, (page, keys) in kinds.items() if any(page.get(k) for k in keys)]
 
-    def unsettled(self):
-        """Recovery needs the project to exist, so look for reservations it still holds."""
+    def reservations(self):
         path = self.root / 'codebuild.sqlite'
         if not os.path.lexists(path):
             return []
         with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
-            return [r[0] for r in db.execute(
-                "SELECT submission FROM jobs WHERE status NOT IN ('stopped','expired')")]
+            return db.execute('SELECT submission, status, build FROM jobs').fetchall()
+
+    def unsettled(self):
+        """Recovery needs the project to exist, so look for reservations it still holds."""
+        return [key for key, status, _ in self.reservations() if status not in ('stopped', 'expired')]
 
     def conforms(self, project):
         env = project.get('environment', {})
@@ -318,19 +359,21 @@ class Setup:
                     env.get('image'), env.get('type'), env.get('computeType'),
                     env.get('imagePullCredentialsType'), env.get('privilegedMode'),
                     project.get('source', {}).get('type'), project.get('source', {}).get('buildspec'),
-                    project.get('artifacts', {}).get('type'),
-                    logs.get('cloudWatchLogs', {}).get('status'), logs.get('s3Logs', {}).get('status')]
+                    project.get('artifacts', {}).get('type')]
         return (observed == [f"arn:aws:iam::{self.account}:role/{self.plan['role']}",
                              int(limits['TimeoutMinutes']), 5, int(limits['MaxBuilds']),
                              self.plan['supervisor'], 'LINUX_CONTAINER', 'BUILD_GENERAL1_MEDIUM',
                              'SERVICE_ROLE', True, 'NO_SOURCE', properties['Source']['BuildSpec'],
-                             'NO_ARTIFACTS', 'DISABLED', 'DISABLED']
+                             'NO_ARTIFACTS']
+                and disabled_logs(logs, self.plan['project'])
                 and project.get('cache', {}).get('type') == 'NO_CACHE'
                 and project.get('projectVisibility') == 'PRIVATE'
-                and not any((env.get('fleet'), env.get('environmentVariables'), project.get('webhook'),
-                              project.get('vpcConfig', {}).get('vpcId'), project.get('autoRetryLimit'),
-                             project.get('buildBatchConfig'), project.get('secondarySources'),
-                             project.get('secondaryArtifacts'))))
+                and not project.get('vpcConfig', {}).get('vpcId')
+                and not any(env.get(k) for k in ('fleet', 'environmentVariables', 'registryCredential',
+                                                 'certificate', 'dockerServer'))
+                and not any(project.get(k) for k in ('webhook', 'autoRetryLimit', 'buildBatchConfig',
+                                                     'secondarySources', 'secondaryArtifacts',
+                                                     'fileSystemLocations')))
 
     def render(self, value):
         """Resolve the few substitutions that the template's role uses."""
@@ -417,6 +460,7 @@ class Setup:
             require(self.describe(name) is None
                     and all(v is None for v in self.resources().values()),
                     'a stack or resource name is already in use; nothing was created')
+            require(not any(self.build_pages()), 'project name has prior builds; choose a new name')
             image = 'sha256:' + self.plan['parameters']['SupervisorDigest']
             images = self.port('ecr', 'describe-images', registryId=self.account,
                                repositoryName='wharfie-supervisor', imageIds=[dict(imageDigest=image)])

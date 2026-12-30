@@ -11,10 +11,10 @@ import sys
 import time
 
 from codebuild_port import Port, checksum
-from codebuild_supervisor import REASONS, RESULT
+from codebuild_supervisor import BUILD_ARN, REASONS, RESULT
 from dispatch import (CHECK, MAX_REPLY, check_receipt, decode, encode, identity, pack, recording,
-                      regular, require, unpack)
-from provision import TEMPLATE, controller_lock, gate
+                      regular, require, sha, unpack)
+from provision import TEMPLATE, controller_lock, disabled_logs, gate, setup_plan
 from serverless.reservations import Reservations
 from worker import OUTCOMES
 
@@ -34,20 +34,14 @@ class CodeBuild:
         require(self.plan['placement'] == 'serverless' and self.plan['recipe'] == CHECK
                 and self.plan['profile'] == profile, 'not a matching serverless check')
         config = self.config = decode(regular(root / 'codebuild.json', 8192))
+        setup = setup_plan(profile, config)
+        self.setup_digest = sha(encode(setup))
         self.account, self.region = profile['destination'].split('/')
         self.project = config['project']
         self.seconds = profile['max_seconds']
-        require(set(config) - {'seed'} == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
-                                'quantum', 'minimum'}
-                and ('seed' not in config or re.fullmatch('[0-9a-f]{64}', config['seed']))
-                and ('seed' not in self.plan or self.plan['seed'] == config.get('seed'))
-                and re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{1,149}', self.project)
-                and re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', config['bucket'])
-                and re.fullmatch('[0-9a-f]{64}', config['supervisor'])
-                and type(self.seconds) is int and 300 <= self.seconds <= 900
-                and self.seconds % 60 == 0, 'need fixed CodeBuild policy and whole 5–15 minutes')
-        self.image = (f"{self.account}.dkr.ecr.{self.region}.amazonaws.com/"
-                      f"wharfie-supervisor@sha256:{config['supervisor']}")
+        require('seed' not in self.plan or self.plan['seed'] == config.get('seed'),
+                'unregistered dependency seed')
+        self.image = setup['supervisor']
         self.ledger = Reservations(':memory:' if preview_only else root / 'codebuild.sqlite',
                                    profile['destination'],
                                    config['slots'], config['allowance'], config['quantum'],
@@ -97,7 +91,7 @@ class CodeBuild:
         packet = pack(self.job, self.receipt, self.profile, 'serverless')
         _, content, _, _ = unpack(self.job.parent, packet, self.profile, 'serverless')
         if self.ledger.inspect(self.key) is None:
-            port.ready()
+            port.ready(self.setup_digest)
 
         def once(dispatch, digest):
             port.put_once(self.config['bucket'], dispatch + '/input', packet)
@@ -122,14 +116,21 @@ class CodeBuild:
         source = build['source']
         spec = decode(regular(TEMPLATE, 51200))['Resources']['Project']['Properties']['Source']['BuildSpec']
         require(build['projectName'] == self.project and build['arn'] == self.arn(build['id'])
-                and build['id'].startswith(self.project + ':') and env['image'] == self.image
+                and BUILD_ARN.fullmatch(build['arn']) and build['id'].startswith(self.project + ':')
+                and env['image'] == self.image
                 and env['type'] == expected['environmentTypeOverride']
                 and env['computeType'] == expected['computeTypeOverride']
                 and env['privilegedMode'] is True
+                and env.get('imagePullCredentialsType') == 'SERVICE_ROLE'
+                and not any(env.get(k) for k in ('registryCredential', 'certificate', 'dockerServer'))
                 and build['serviceRole'] == f'arn:aws:iam::{self.account}:role/{self.project}-supervisor'
                 and source['type'] == 'NO_SOURCE' and source['buildspec'] == spec
-                and not build.get('secondarySources')
-                and all(build['logs'][k]['status'] == 'DISABLED' for k in ('cloudWatchLogs', 's3Logs'))
+                and build.get('cache', {}).get('type') == 'NO_CACHE'
+                and not build.get('artifacts', {}).get('location')
+                and not build.get('vpcConfig', {}).get('vpcId')
+                and not any(build.get(k) for k in ('secondarySources', 'secondaryArtifacts',
+                                                   'fileSystemLocations'))
+                and disabled_logs(build['logs'], self.project, build['id'])
                 and build['timeoutInMinutes'] == self.seconds // 60
                 and build['queuedTimeoutInMinutes'] == 5
                 and not env.get('fleet') and not build.get('buildBatchArn')
@@ -162,32 +163,42 @@ class CodeBuild:
                 and type(job['releases']) is int
                 and job['releases'] == int(state in ('complete', 'cancelled', 'expired'))
                 and job['submission'] == self.key and job['digest'] == row['digest']
-                and job['placement'] == 'serverless' and job['deadline'] == self.plan['expires']
+                and job['placement'] == 'serverless' and type(job['deadline']) is int
+                and job['deadline'] == self.plan['expires']
                 and re.fullmatch('[0-9a-f]{32}', job['attempt'])
                 and isinstance(job['diagnostics'], list) and len(job['diagnostics']) <= MAX_DIAGNOSTICS,
                 'result is for another attempt or has an inconsistent state')
-        source = identity(self.plan, self.key, job['attempt'])['source']
+        expected = identity(self.plan, self.key, job['attempt'])
         for event in job['diagnostics']:
             require(set(event) == {'attempt', 'submission', 'digest', 'sourceDigest', 'message',
                                    'path', 'line', 'column', 'code'}
                     and all(event[k] == job[k] for k in ('attempt', 'submission', 'digest'))
                     and all(type(event[k]) is int and event[k] > 0 for k in ('line', 'column'))
                     and (event['code'] is None or isinstance(event['code'], str) and len(event['code']) <= 64)
-                    and event['sourceDigest'] == source
+                    and event['sourceDigest'] == expected['source']
                     and isinstance(event['message'], str) and len(event['message']) <= 480
                     and event['path'] in self.plan['manifest']['files'], 'stale diagnostic')
-        if job['state'] == 'complete' and job['outcome'] in ('success', 'compile-error'):
-            check_receipt(self.plan, job)
-            require(job['outcome'] == 'success' or job['diagnostics'], 'compile error without a diagnostic')
+        if state == 'complete' and outcome in ('success', 'compile-error'):
+            check = check_receipt(self.plan, job)
+            require(set(check) == set(expected) | {'kind', 'digest', 'seed', 'exit_code', 'fresh',
+                                                  'reused_dependency'}, 'unexpected check fields')
+            # worker.Evidence emits only error diagnostics, never warnings.
+            require(bool(job['diagnostics']) == (outcome == 'compile-error'),
+                    'diagnostics disagree with check outcome')
         else:
             require('check' not in job, 'receipt without a completed check')
         return reply
 
     def report(self, row, pending=(), provider=None):
         """`status` is the reservation. Only `result.job` can say whether the check passed."""
-        data = self.ledger.result(row['dispatch'])
-        return dict(row, provider=provider, pending=list(pending),
-                    result=self.accept(data, row) if data and row['status'] == 'stopped' else None)
+        result = None
+        if row['status'] == 'stopped':
+            provider = self.ledger.terminal(row['dispatch'])
+            result = self.accept(self.ledger.result(row['dispatch']), row)
+            if provider != 'SUCCEEDED' and result['job'] and 'check' in result['job']:
+                # Preserve the original stop receipt, but never publish a check from a failed build.
+                result = dict(result, job=None, reason='supervisor-error')
+        return dict(row, provider=provider, pending=list(pending), result=result)
 
     def find(self, port, row):
         """Read every page. A partial or ambiguous match cannot identify the launch."""
@@ -236,7 +247,7 @@ class CodeBuild:
         dispatch = row['dispatch']
         if row['status'] in ('expired', 'stopped'):
             return self.report(row)
-        port.owned()
+        port.owned(self.setup_digest)
         if cancel:
             # Fence a still-staging submit even if the provider has no visible
             # launch yet. A later inventory pass must honor this intent too.
@@ -261,27 +272,31 @@ class CodeBuild:
             if not pending:
                 self.ledger.release(dispatch)
             return self.report(self.ledger.inspect(self.key), pending)
-        if self.withdrawn() and self.ledger.result(dispatch) is None:
+        terminal = self.ledger.terminal(dispatch)
+        if self.withdrawn() and terminal is None:
             # Even a launch that is not visible yet must find this before it starts work.
             port.cancel(dispatch)
         build = self.find(port, row)
         status = build['buildStatus']
         row = self.ledger.reconcile(self.key, dispatch, row['digest'], build['id'])
         if build['buildComplete'] is not True or status not in TERMINAL:
+            require(terminal is None, 'terminal build appears active; retain reservation')
             if force:
                 port.stop_build(id=build['id'])
             return self.report(row, ['build'], status)
-        data = self.ledger.result(dispatch)
-        if data is None:
-            data = port.result(dispatch)
-            if data is not None:
-                reply = self.accept(data, row)
-                if status != 'SUCCEEDED' and reply['job'] and 'check' in reply['job']:
-                    # A failed or forcibly stopped outer build cannot publish
-                    # a passing check. Retain its stop evidence for cleanup.
-                    data = encode(dict(reply, job=None, reason='supervisor-error'))
-                self.ledger.result(dispatch, data)
-        port.discard(dispatch, ['input', 'cancel'] + (['result'] if data is not None else []))
+        try:
+            self.ledger.terminal(dispatch, status)
+            data = self.ledger.result(dispatch)
+            if data is None:
+                data = port.result(dispatch)
+                if data is not None:
+                    self.accept(data, row)
+                    self.ledger.result(dispatch, data)
+        finally:
+            # A verified terminal build needs no source, even if its result is unreadable.
+            port.discard(dispatch, ['input', 'cancel'])
+        if data is not None:
+            port.discard(dispatch, ['result'])
         # The provider's terminal status is necessary but not sufficient. The supervisor separately
         # accounts for every container on this build's engine.
         stopped = data is not None and self.accept(data, row)['stopped']

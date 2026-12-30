@@ -32,19 +32,24 @@ class Reservations:
             micros INTEGER NOT NULL, build TEXT UNIQUE, dispatch TEXT UNIQUE NOT NULL)''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS results (
             dispatch TEXT PRIMARY KEY, data BLOB NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS terminal (
+            dispatch TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(dispatch,status))''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS uploads (
             dispatch TEXT PRIMARY KEY, checksum TEXT NOT NULL)''')
         limits = [destination, slots, allowance, quantum, minimum, rate]
-        config = json.dumps(limits if scope is None else limits + [scope], sort_keys=True)
-        with self.db:
-            self.db.execute('INSERT OR IGNORE INTO policy VALUES(1,?)', (config,))
-            if self.db.execute('SELECT config FROM policy').fetchone()[0] != config:
-                raise ValueError('existing budget policy differs')
+        self.config = json.dumps(limits if scope is None else limits + [scope], sort_keys=True)
+        self.check_policy()
         self.destination, self.slots, self.allowance = destination, slots, allowance
         self.quantum, self.minimum, self.rate = quantum, minimum, rate
 
+    def check_policy(self):
+        policy = self.db.execute('SELECT config FROM policy').fetchone()
+        if policy and policy[0] != self.config:
+            raise ValueError('existing budget policy differs')
+
     def inspect(self, submission):
         row = self.db.execute('SELECT * FROM jobs WHERE submission=?', (submission,)).fetchone()
+        self.check_policy()  # another controller may have made the first reservation since open
         return dict(row) if row else None
 
     def charge(self, seconds):
@@ -70,6 +75,8 @@ class Reservations:
         charge = self.charge(seconds)
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
+            # A refused preflight must not permanently bind the budget to an unapproved plan.
+            self.db.execute('INSERT OR IGNORE INTO policy VALUES(1,?)', (self.config,))
             prior = self.inspect(submission)
             if prior:
                 if prior['digest'] != digest:
@@ -134,6 +141,16 @@ class Reservations:
         if data is not None and row[0] != data:
             raise ValueError('another result is recorded')
         return row[0] if row else None
+
+    def terminal(self, dispatch, status=None):
+        """Remember even conflicting terminal observations across receipt or cleanup failures."""
+        with self.db:
+            if status is not None:
+                self.db.execute('INSERT OR IGNORE INTO terminal VALUES(?,?)', (dispatch, status))
+            rows = self.db.execute('SELECT status FROM terminal WHERE dispatch=?', (dispatch,)).fetchall()
+        if len(rows) > 1:
+            raise ValueError('conflicting terminal build statuses; retain reservation')
+        return rows[0][0] if rows else None
 
     def reconcile(self, submission, dispatch, digest, build):
         """A trusted observation must bind all three identities, even after token expiry."""

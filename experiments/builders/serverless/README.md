@@ -138,7 +138,10 @@ Protect and back up `~/.wharfie-builder/codebuild.sqlite`, which holds it.
 Capacity returns only when all of these hold: a terminal provider status, a
 `stopped` receipt, and separate reads showing no objects, uploads or log streams
 for the dispatch. A forced, timed-out or failed build with no receipt keeps its
-slot and blocks teardown. The input is still deleted.
+slot and blocks teardown. The input is still deleted. An upload or StartBuild
+that AWS refuses outright, for example over the account build quota, is treated
+like a lost reply: it also keeps its slot and blocks teardown. A staged input
+then waits for the bucket's expiry.
 
 The supervisor withdraws work 75 seconds before the build timeout to leave time
 to report. Pulling the image and loading the worker use the same budget, so
@@ -150,8 +153,11 @@ The [worker workflow](../../../.github/workflows/builder-worker.yml) runs
 `provision_test.py`, `codebuild_supervisor_test.py` and `codebuild_test.py`
 against a fake provider and engine. It then runs `codebuild_proof.py` on
 a disposable Linux runner. This builds the supervisor around the job's
-own worker and runs a broken edit and its fix through the nested engine
-with no network and a directory in place of S3. It says nothing about AWS.
+own worker. The local queue loses each launch reply; a reopened controller
+must find the queued build and retain its reservation. The nested engine
+runs a cold broken edit, a seeded fix and a queued cancellation without
+network access, with a directory in place of S3. Each needs a stop receipt,
+empty inventory and the original charge. This does not exercise AWS.
 
 ## Remaining blockers
 
@@ -159,4 +165,5 @@ with no network and a directory in place of S3. It says nothing about AWS.
 - Live proof of the trust policy, role and metadata isolation, nested engine,
   conditional result permission, account build quota, CLI options and error
   codes, and cleanup.
-- A decision on what evidence may settle a build that left no stop receipt.
+- A decision on what evidence may settle a build that left no stop receipt, or
+  an upload or launch that AWS refused.
