@@ -12,7 +12,7 @@ trials are still required before considering a warm lease.
 From the repository root with Python 3.9+:
 
 ```sh
-python3 -B experiments/builders/latency/decide_test.py
+python3 -B experiments/builders/latency/decide_test.py # includes measure_test.py
 python3 -B experiments/builders/latency/parity_test.py # needs Cargo; offline
 python3 experiments/builders/latency/decide.py \
   --baseline experiments/builders/macos-arm64.jsonl [TRIAL.jsonl ...]
@@ -48,24 +48,90 @@ cheaper. `defer` therefore means "no warm lease", not "use remote checks".
 
 ## Collect a trial
 
-This needs #363's executor, an approved image and authorization to spend. On
-the laptop to be judged:
+This needs a registered [named host](../remote.md) with two free slots, an
+approved image and authorization to use it. `measure.py` has no default host
+or local fallback, and never runs Cargo. There is no serverless harness
+because that placement has no live provider. On the laptop to be judged:
 
 1. Run `benchmark.py --pairs 5` and keep its output unchanged as the baseline.
-2. For each placement, run a cold trial (no build outputs) and a seeded trial
-   (the same read-only seed for every check, no writable state kept between
-   checks). For a [named host](../remote.md), omit `--seed` for cold and use
-   `--seed SHA256` for seeded. The recorded request must bind the same
-   digest as the trial header. Make the benchmark's edits in two worktrees,
-   starting each edit together.
-3. Time from just before the client captures the edit until the laptop has the
-   mapped diagnostic and the final result. Use a monotonic clock on the laptop,
-   and `wait4` for client CPU and RSS.
-4. Take charges from billing records after they settle. Include all idle time
-   until the resources stopped. Write 0 only for something checked.
-5. Keep failed trials and the raw billing export. Do not drop slow edits.
+2. Build the [native recorder](../client/README.md) and leave the laptop
+   otherwise idle. Use the Python that wrote the baseline; the system
+   strings must match.
+3. Run each mode in turn with the same `--wait` and `--poll`. Use a private
+   directory for one comparison and keep every raw file in it:
 
-Write one JSONL file per placement and mode. The first line identifies the trial:
+```sh
+m=experiments/builders/latency/measure.py
+mkdir -m 700 trials
+python3 -B "$m" run --host forge --mode cold --client "$builder" \
+  --baseline baseline.jsonl --output trials/cold-1.raw.jsonl
+python3 -B "$m" run --host forge --mode seeded --client "$builder" \
+  --baseline baseline.jsonl --output trials/seeded-1.raw.jsonl
+```
+
+`cold` sends no seed, so the worker starts without build outputs. `seeded`
+uses the read-only seed registered in `host-forge.ssh.json` for every check.
+Neither keeps writable state between checks. Both modes make the benchmark's
+edits in two disposable fixture copies and release each edit together, for
+one initial pair and `--pairs` warm pairs.
+Each check is one process that records, submits once and polls:
+
+- Elapsed time starts before the recorder and ends with the settled reply.
+  Diagnostic time ends with the first reply that has the expected E0599,
+  path and line. Any other diagnostic fails the check. Both times include
+  the poll delay and a new SSH connection per poll.
+- `wait4` covers the process, recorder and `ssh`, including Python startup
+  (also recorded as `startup_cpu_s`). Peak RSS is the largest single
+  process, not their sum.
+- Bytes are the protocol data exchanged with the host. They exclude SSH
+  framing, handshakes and TCP. Take network charges from billing.
+
+A check stops polling after `--wait` seconds (default 960). A stalled last
+exchange can add two minutes before the process group is killed. The run
+stops after the first failed edit, `INT`, `TERM` or `HUP`. It fences each
+unsettled submission under its own ID and prints any it could not confirm.
+Repeat `remote.py cancel ID` for those. A lost reply also fails the run;
+there are no retries under a new ID. The raw file names each submission
+before it can start and keeps all events, partial checks and cancellations.
+Without a final `complete` record a run is incomplete. If the harness itself
+was killed, cancel the planned submissions that have no settled reply. Exit
+status is 0 for a complete run, 1 for an incomplete one and 2 for a refusal.
+
+## Add observed charges
+
+Wait for billing to settle, including idle time until the resources stopped.
+Write the charges in millionths of a dollar. List **every** planned submission
+from this run and from incomplete runs of the same mode in its directory.
+Write 0 only for something checked, and do not estimate. If a host has no
+usable compute charge, the answer stays absent data.
+
+```json
+{
+  "kind": "wharfie.builder.latency-billing", "schemaVersion": 1, "evidence": "observed",
+  "raw": "SHA256_OF_THE_COMPLETE_RAW_FILE", "source": "billing export name and period",
+  "compute_micros": {"latency-RUN-worktree-0-0": "OBSERVED_INTEGER"},
+  "waste_micros": {"idle": "OBSERVED_INTEGER", "cancelled": "OBSERVED_INTEGER", "failed_launches": "OBSERVED_INTEGER"},
+  "other_micros": {"storage": "OBSERVED_INTEGER", "network": "OBSERVED_INTEGER", "logs": "OBSERVED_INTEGER"}
+}
+```
+
+Save the output of `rustc -vV` from the exact worker image too; the host only
+reports the version and target. Then:
+
+```sh
+python3 -B "$m" bind trials/cold-1.raw.jsonl --baseline baseline.jsonl \
+  --billing cold-billing.json --rustc worker-rustc.txt --output cold.jsonl
+```
+
+`bind` adds checks from incomplete runs to `cancelled` when the host confirmed
+the cancellation and to `failed_launches` otherwise. Do not include them in
+`waste_micros` yourself. It refuses a second complete run of the same mode in
+the directory, so a slow run cannot be quietly replaced. It writes nothing
+that `decide.py` would refuse. Keep the raw files and billing export.
+
+## Trial format
+
+`bind` writes one JSONL file per placement and mode. The first line identifies the trial:
 
 ```text
 kind             "wharfie.builder.latency-trial", schemaVersion 1

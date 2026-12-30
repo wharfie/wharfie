@@ -21,8 +21,28 @@ def message(stream, limit):
     return decode(data)
 
 
+class Counted:
+    """Count the protocol bytes read, not SSH framing or its handshake."""
+
+    def __init__(self, stream, host):
+        self.stream = stream
+        self.host = host
+
+    def count(self, data):
+        self.host.received += len(data)
+        return data
+
+    def read(self, size):
+        return self.count(self.stream.read(size))
+
+    def readline(self, limit):
+        return self.count(self.stream.readline(limit))
+
+
 class Host:
     def __init__(self, root, key):
+        # Totals over every exchange by this object. Only latency/measure.py reads them.
+        self.sent = self.received = 0
         self.job, self.receipt, self.plan = recording(root, key)
         self.key = key
         self.digest = self.receipt['digest']
@@ -52,9 +72,10 @@ class Host:
                                   stdout=subprocess.PIPE) as ssh:
                 timer = threading.Timer(120, ssh.kill)
                 timer.start()
+                replies = Counted(ssh.stdout, self)
                 try:
                     # The greeting and the transfer use the same authenticated channel.
-                    self.verify(pin, message(ssh.stdout, 8192), op)
+                    self.verify(pin, message(replies, 8192), op)
                     if op == 'submit':
                         data = pack(self.job, self.receipt, self.profile, self.placement)
                     else:
@@ -62,8 +83,9 @@ class Host:
                                            attempt=attempt))
                     ssh.stdin.write(data + b'\n')
                     ssh.stdin.close()
-                    yield ssh.stdout, ssh
-                    require(ssh.stdout.read(1) == b'' and ssh.wait() == 0,
+                    self.sent += len(data) + 1
+                    yield replies, ssh
+                    require(replies.read(1) == b'' and ssh.wait() == 0,
                             'uncertain SSH result; inspect by ID')
                 finally:
                     timer.cancel()
