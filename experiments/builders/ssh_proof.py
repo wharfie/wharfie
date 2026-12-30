@@ -453,7 +453,7 @@ def prove(root, client, image, seed):
             require(settled(linked)['outcome'] == 'success', 'link failed')
             dest = root / 'moved'
             receipt = linked.download(dest)
-            # Only this compatible CI target exercises the downloaded binary.
+            # Exercise the received bytes here and hand the same file to a fresh runner.
             subprocess.check_call([sys.executable, '-B', HERE / 'artifact/receive_test.py'],
                                   env=dict(os.environ, BUILDER_BINARY=str(dest), BUILDER_IMAGE=image))
             require(linked.request('inspect')['artifact'] == receipt, 'winner changed')
@@ -461,6 +461,7 @@ def prove(root, client, image, seed):
             require('artifact' not in linked.request('inspect'), 'revocation ignored')
             require(not list(service.glob('source-*')), 'source leaked')
         ledger.db.close()
+    return dest, receipt
 
 
 if __name__ == '__main__':
@@ -469,5 +470,10 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
         builder, digest = Path(sys.argv[1]).resolve(), sys.argv[2].removeprefix('sha256:')
         dependencies = dependency_seed(digest)
-        prove(Path(tmp), builder, digest, dependencies)
+        binary, winner = prove(Path(tmp), builder, digest, dependencies)
         prove_transport_loss(Path(tmp) / 'one-slot', builder, digest, dependencies)
+        if len(sys.argv) == 4:
+            with Path(sys.argv[3]).open('xb') as output, binary.open('rb') as source:
+                shutil.copyfileobj(source, output)
+            with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+                print('sha256=' + winner['sha256'], file=outputs)
