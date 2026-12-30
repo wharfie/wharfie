@@ -4,11 +4,13 @@ import { readFileSync } from 'node:fs';
 
 /**
  * Read the actual modes and objects, not the diff's rename guesses.
+ * @param {string} root - Checkout holding the index.
  * @param {string[]} args - Git plumbing command.
  * @returns {Map<string, {mode: string, blob: string}>} - Repository paths.
  */
-function inventory(args) {
+function inventory(root, args) {
   const raw = execFileSync('git', args, {
+    cwd: root,
     encoding: 'utf8',
     maxBuffer: 8 << 20,
   });
@@ -29,23 +31,34 @@ function inventory(args) {
  * Historical proof only. Ordinary lint must work without F or a full clone.
  * @param {string} base - Frozen revision.
  * @param {string} mapPath - Reviewed manifest for this cutover.
+ * @param {string} [root] - Integration checkout.
  */
-export function verifyFreeze(base, mapPath) {
+export function verifyFreeze(base, mapPath, root = process.cwd()) {
   assert.match(base, /^[0-9a-f]{40}$/);
   const map = JSON.parse(readFileSync(mapPath, 'utf8'));
   assert.equal(map.base, base, 'wrong frozen revision');
-  const before = inventory(['ls-tree', '-rz', base]);
-  const after = inventory(['ls-files', '--stage', '-z']);
+  const before = inventory(root, ['ls-tree', '-rz', base]);
+  const after = inventory(root, ['ls-files', '--stage', '-z']);
+  const remaining = new Set(after.keys());
+  /** @type {Map<string, {file:string, owner:string, merge:boolean}>} */
   const claimed = new Map();
+  const unpaired = new Set();
   const retired = [];
-  /** @type {(file: string, owner: string, mode?: string) => void} */
-  const claim = (file, owner, mode) => {
+  /** @type {(file: string, owner: string, mode?: string, merge?: boolean) => void} */
+  const claim = (file, owner, mode, merge = false) => {
     const key = file.normalize('NFC').toLowerCase();
-    assert(
-      !claimed.has(key),
-      `${file}: already claimed by ${claimed.get(key)}`,
-    );
-    claimed.set(key, owner);
+    const previous = claimed.get(key);
+    if (previous) {
+      // Only exact, explicitly shared destinations may have several inputs.
+      assert(
+        merge && previous.merge && previous.file === file,
+        `${file}: already claimed by ${previous.owner}`,
+      );
+      unpaired.delete(file);
+    } else {
+      claimed.set(key, { file, owner, merge });
+      if (merge) unpaired.add(file);
+    }
     const target = after.get(file);
     assert(target, `${owner}: missing destination ${file}`);
     assert(
@@ -54,7 +67,7 @@ export function verifyFreeze(base, mapPath) {
     );
     if (mode)
       assert.equal(target.mode, mode, `${owner}: mode changed at ${file}`);
-    after.delete(file);
+    remaining.delete(file);
   };
   for (const entry of map.files) {
     const { old, blob, mode, destinations, disposition } = entry;
@@ -70,8 +83,10 @@ export function verifyFreeze(base, mapPath) {
       continue;
     }
     assert(destinations.length, `${old}: dropped input`);
+    if (disposition === 'merge')
+      assert.equal(destinations.length, 1, `${old}: ambiguous merge`);
     for (const file of destinations) {
-      claim(file, old, mode);
+      claim(file, old, mode, disposition === 'merge');
       if (old.startsWith('src/') && old.endsWith('.js')) {
         assert(
           file.endsWith('.js'),
@@ -93,5 +108,6 @@ export function verifyFreeze(base, mapPath) {
   assert.deepEqual(retired, ['src/core/README.md']);
   assert.deepEqual([...before.keys()], [], 'unmapped inputs');
   for (const file of map.additions) claim(file, 'addition');
-  assert.deepEqual([...after.keys()], [], 'unrecorded outputs');
+  assert.deepEqual([...unpaired], [], 'merge with only one input');
+  assert.deepEqual([...remaining], [], 'unrecorded outputs');
 }

@@ -22,7 +22,9 @@ verify the CI merge tree is the candidate tree on F.
   `docs/plans/agent-reorg-map.json` in the implementation PR. One record per
   tracked input: `old, blob, mode, destinations[], disposition, writer,
   pack, typePrograms[], suites[], faultIds[]`. Record new files separately,
-  including splits, symbol/case correspondence and explicit merges. Compare
+  including splits, symbol/case correspondence and explicit merges. For a
+  merge, mark **each** input `merge` with the same single destination,
+  including the input whose path survives. Compare
   against the Git index and a new checkout. Cross-check: 407 source renames
   including quarantine, one doc retirement and 365 test-tree renames
   (358 suites) at the planning snapshot.
