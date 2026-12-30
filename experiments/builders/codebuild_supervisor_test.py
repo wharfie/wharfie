@@ -2,6 +2,7 @@
 
 import base64
 import io
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import codebuild_supervisor as cloud
 from codebuild_image import pinned, stage as stage_image
+from codebuild_proof import Local
 from dispatch import CHECK, MAX_REPLY, check_receipt, decode, encode
 from worker import DISPATCH, FIXTURE, MIB, TARGET, sha
 
@@ -55,10 +57,12 @@ class Engine:
             raise subprocess.TimeoutExpired('docker', 30)
         return True
 
-    def start(self):
+    def start(self, timeout):
+        self.start_budget = timeout
         return self.step('start')
 
-    def load(self, _):
+    def load(self, _, timeout):
+        self.load_budget = timeout
         return self.step('load')
 
     def clear(self):
@@ -80,10 +84,11 @@ class Child:
             path.write_bytes(b''.join(encode(event) + b'\n' for event in events))
             popen = subprocess.Popen
             replay = ['/bin/sh', '-c', 'cat "$1"; exit "$2"', 'sh', str(path), str(status)]
-            with patch.object(cloud, 'qualify'), \
+            with patch.object(cloud, 'qualify') as qualify, \
                     patch('worker.subprocess.check_output', return_value='d' * 64), \
                     patch('worker.subprocess.Popen', side_effect=lambda _, **kw: popen(replay, **kw)):
                 cloud.work(self.root)
+                self.qualified = qualify.called
             self.code = 0
         return self.code
 
@@ -169,25 +174,37 @@ class Supervision(unittest.TestCase):
 
     def test_cancellation_and_deadline_use_the_worker_marker(self):
         self.files[self.dispatch + '/cancel'] = b'cancel'
+        children = []
         # A real child may run immediately, before its parent's first poll.
         class EagerChild(Child):
             def __init__(self, *args):
                 super().__init__(*args)
                 self.wait()
+                children.append(self)
 
-        status, reply = self.run_build(child=EagerChild)
+        engine = Engine()
+        status, reply = self.run_build(child=EagerChild, engine=engine)
         self.assertEqual((status, reply['reason'], reply['job']['state'], reply['job']['outcome']),
                          (0, 'cancelled', 'cancelled', None))
         del self.files[self.dispatch + '/cancel']
-        status, reply = self.run_build(clock=lambda: time.time() + 300 - cloud.RESERVE + 1)
+        status, reply = self.run_build(clock=lambda: time.time() + 300 - cloud.RESERVE + 1,
+                                       child=EagerChild, engine=engine)
         self.assertEqual((status, reply['reason'], reply['job']['state']), (0, 'deadline', 'cancelled'))
+        self.assertEqual(engine.steps, ['clear', 'clear'])
+        self.assertEqual([child.qualified for child in children], [False, False])
+
+    def test_slow_start_reduces_the_archive_load_budget(self):
+        engine = Engine()
+        status, _ = self.run_build(engine=engine, clock=lambda: time.time() + (200 if engine.steps else 170))
+        self.assertEqual(status, 0)
+        self.assertTrue(0 < engine.load_budget <= 25 < engine.start_budget <= 55)
 
     def test_a_hung_worker_is_killed_before_the_provider_timeout(self):
         child = Mock()
         child.wait.side_effect = [subprocess.TimeoutExpired('work', 5)] * 3 + [-9]
         with tempfile.TemporaryDirectory() as job:
             reason = cloud.watch(child, Path(job), lambda: False, 100,
-                                 Mock(side_effect=[99, 100, 120, 100 + cloud.GRACE]))
+                                 Mock(side_effect=[99, 99, 100, 120, 100 + cloud.GRACE]))
             self.assertTrue((Path(job) / 'cancelled').exists())
         self.assertEqual(reason, 'deadline')
         child.kill.assert_called_once()
@@ -282,6 +299,17 @@ class Store(unittest.TestCase):
 
 
 class Image(unittest.TestCase):
+    def test_proof_removes_the_exact_supervisor_and_volume_on_timeout(self):
+        container = 'b' * 64
+        with patch('codebuild_proof.subprocess.check_output', return_value=container) as docker, \
+                patch('codebuild_proof.subprocess.run',
+                      side_effect=subprocess.TimeoutExpired('start', 1000)) as start, \
+                self.assertRaises(subprocess.TimeoutExpired):
+            Local(Path('bucket'), 'image').start_build(environmentVariablesOverride=[])
+        self.assertEqual(docker.call_args_list[0].args[0][:2], ['docker', 'create'])
+        self.assertEqual(start.call_args.args[0], ['docker', 'start', '-a', container])
+        self.assertEqual(docker.call_args.args[0], ['docker', 'rm', '-f', '-v', container])
+
     def archive(self, path, *, tags=None, name=None, os='linux'):
         config = encode(dict(os=os, architecture='amd64', rootfs={}))
         name = name or 'blobs/sha256/' + sha(config)
@@ -309,11 +337,19 @@ class Image(unittest.TestCase):
             context = Path(directory) / 'context'
             with self.assertRaisesRegex(ValueError, 'not a tag'):
                 stage_image('worker:latest', context)
-            with patch('codebuild_image.subprocess.check_call',
-                       side_effect=lambda command, **_: self.archive(command[3])) as save:
-                digest = stage_image('sha256:' + 'f' * 64, context)
+            old = os.umask(0o077)
+            try:
+                with patch('codebuild_image.subprocess.check_call',
+                           side_effect=lambda command, **_: self.archive(command[3])) as save:
+                    digest = stage_image('sha256:' + 'f' * 64, context)
+            finally:
+                os.umask(old)
             self.assertEqual(save.call_args.args[0][-1], 'sha256:' + 'f' * 64)
             home = context / 'wharfie'
+            self.assertFalse(context.stat().st_mode & 0o077)
+            for path in [home, *home.rglob('*')]:
+                if path.is_dir():
+                    self.assertTrue(path.stat().st_mode & 0o001, path)
             self.assertEqual((home / 'worker').read_text().strip(), digest)
             self.assertTrue((home / 'codebuild-supervisor').stat().st_mode & 0o111)
             self.assertEqual({p.name for p in (home / 'experiments/builders').rglob('*.py')},

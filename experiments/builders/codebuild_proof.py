@@ -7,6 +7,7 @@ CodeBuild's role, metadata endpoint, network, stop or cleanup.
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -30,12 +31,12 @@ sys.path.insert(0, '/opt/wharfie/experiments/builders')
 from codebuild_supervisor import Engine, launch, spawn, supervise
 
 class ObservedEngine(Engine):
-    def start(self):
-        super().start()
+    def start(self, timeout):
+        super().start(timeout)
         print('private engine ready', flush=True)
 
-    def load(self, worker):
-        super().load(worker)
+    def load(self, worker, timeout):
+        super().load(worker, timeout)
         print('embedded image verified', flush=True)
 
     def clear(self):
@@ -100,10 +101,19 @@ class Local:
         env = {v['name']: v['value'] for v in self.build['environment']['environmentVariables']}
         env.update(CODEBUILD_BUILD_ARN=self.build['arn'], AWS_REGION=REGION,
                    CODEBUILD_START_TIME=str(int(time.time() * 1000)))
-        status = subprocess.run(
-            ['docker', 'run', '--rm', '--privileged', '--network=none', '--volume', f'{self.bucket}:/proof',
+        container = subprocess.check_output(
+            ['docker', 'create', '--pull=never', '--privileged', '--network=none',
+             '--volume', f'{self.bucket}:/proof',
              *(f'--env={k}={v}' for k, v in env.items()), '--entrypoint=/usr/bin/python3', self.image,
-             '-E', '-s', '-B', '-c', INSIDE], timeout=1000).returncode
+             '-E', '-s', '-B', '-c', INSIDE], text=True, timeout=60).strip()
+        require(re.fullmatch('[0-9a-f]{64}', container), 'unknown supervisor container')
+        try:
+            status = subprocess.run(['docker', 'start', '-a', container], timeout=1000).returncode
+        finally:
+            # Killing a timed-out CLI does not remove its privileged container or anonymous volume.
+            removed = subprocess.check_output(['docker', 'rm', '-f', '-v', container],
+                                              text=True, timeout=60).strip()
+            require(removed == container, 'unconfirmed supervisor removal')
         self.build.update(buildComplete=True, buildStatus='FAILED' if status else 'SUCCEEDED')
 
     def list_builds_for_project(self, **_):
