@@ -69,6 +69,23 @@ class Engine:
         return self.step('clear')
 
 
+class Unusable(cloud.Engine):
+    """Inject a private daemon that exits or hangs before it answers info."""
+
+    def __init__(self, script='exit 1'):
+        self.script, self.asked = script, []
+
+    def docker(self, *args, **_):
+        self.asked.append(args[0])
+        raise subprocess.CalledProcessError(1, 'docker')
+
+    def start(self, timeout):
+        daemon = subprocess.Popen(['/bin/sh', '-c', self.script])
+        with patch.object(cloud, 'delegate'), \
+                patch('codebuild_supervisor.subprocess.Popen', return_value=daemon):
+            super().start(min(timeout, 1))
+
+
 class Child:
     """Run the real unprivileged half in this process, against Cargo output replayed by /bin/sh."""
 
@@ -218,6 +235,28 @@ class Supervision(unittest.TestCase):
         self.assertEqual((status, reply['stopped'], reply['job']), (1, True, None))
         self.assertEqual(engine.steps, ['start', 'load', 'clear'])
 
+    def test_startup_failure_requires_daemon_exit_before_stop_credit(self):
+        for script in ('exit 1', 'exec sleep 60'):
+            engine = Unusable(script)
+            try:
+                status, reply = self.run_build(engine=engine)
+                self.assertEqual((status, reply['stopped'], reply['job'], reply['reason']),
+                                 (1, True, None, 'supervisor-error'))
+                self.assertIsNotNone(engine.process.poll())
+                self.assertLessEqual(set(engine.asked), {'info'})
+            finally:
+                if engine.process and engine.process.poll() is None:
+                    engine.process.kill()
+                    engine.process.wait()
+        engine = Unusable()
+        engine.starting, engine.process = True, Mock()
+        engine.process.wait.side_effect = subprocess.TimeoutExpired('dockerd', 30)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            engine.clear()
+        engine.starting = False
+        with self.assertRaises(subprocess.CalledProcessError):
+            engine.clear()
+
     def test_expired_or_oversized_work_is_reported_without_a_job(self):
         def expired(root):
             raise ValueError(f'private path {root}')
@@ -278,6 +317,7 @@ class Store(unittest.TestCase):
     def test_result_is_conditional_and_survives_a_lost_reply(self):
         for replies, accepted in [([200], True), ([412], False), ([403], False), ([500, 412], True),
                                   ([TimeoutError(), 412], True), ([TimeoutError(), 200], True),
+                                  ([ValueError('no role data'), 200], True), ([KeyError('Token'), 412], False),
                                   ([TimeoutError()] * 3, False)]:
             effects = [r if isinstance(r, Exception) else (r, b'') for r in replies]
             with self.subTest(replies), patch.object(self.store, 'call', side_effect=effects) as call:

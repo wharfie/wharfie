@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import codebuild
 from codebuild import CodeBuild
 from codebuild_port import Port
-from codebuild_supervisor_test import BROKEN, SUCCESS, Engine, Files, fixture_request, simulate
+from codebuild_supervisor_test import BROKEN, SUCCESS, Engine, Files, Unusable, fixture_request, simulate
 from dispatch import MAX_REPLY, decode, encode
 import provision
 from provision import ProviderError, Setup
@@ -433,6 +433,15 @@ class Offline(Connected):
         self.assertEqual((report['status'], report['provider'], report['result']['job']),
                          ('stopped', 'FAILED', None))
         self.assertEqual(controller.ledger.result(row['dispatch']), original)
+
+    def test_engine_start_failure_retains_charge_but_allows_teardown_after_exit(self):
+        controller = self.controller()
+        controller.submit(self.port)
+        self.cloud.run(engine=Unusable())
+        report = controller.recover(self.port)
+        self.assertEqual((report['status'], report['provider'], report['micros'], report['result']['job']),
+                         ('stopped', 'FAILED', 600, None))
+        self.assertEqual(self.setup.teardown(self.setup.digest)['state'], 'closed')
 
     def test_invalid_terminal_evidence_keeps_the_result_and_slot_but_not_source(self):
         controller = self.controller()

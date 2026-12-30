@@ -362,6 +362,11 @@ class Lifecycle(unittest.TestCase):
     def test_teardown_waits_for_builds_inputs_and_reservations(self):
         tool = self.created()
 
+        # A failed inventory of local reservations must not look like an empty ledger.
+        with patch.object(Path, 'lstat', side_effect=PermissionError('unavailable')), \
+                self.assertRaises(PermissionError):
+            tool.reservations()
+
         def refused(reason):
             with self.assertRaisesRegex(ValueError, reason):
                 tool.teardown(tool.digest)

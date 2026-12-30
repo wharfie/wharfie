@@ -340,7 +340,9 @@ class Setup:
 
     def reservations(self):
         path = self.root / 'codebuild.sqlite'
-        if not os.path.lexists(path):
+        try:
+            path.lstat()
+        except FileNotFoundError:
             return []
         with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
             return db.execute('SELECT submission, status, build FROM jobs').fetchall()

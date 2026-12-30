@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from dispatch import CHECK, MAX_PACKET, MAX_REPLY, decode, encode, identity, regular, require, sha, unpack
-from worker import Ledger, qualify, run
+from worker import Ledger, qualify, run, withdrawal_requested
 
 
 RESULT = 'wharfie.builder.codebuild-result.v1'
@@ -109,11 +109,14 @@ class Storage:
             return False
 
     def put_once(self, key, data):
-        """Repeat only an uncertain write. The condition admits at most one stored result."""
+        """Retry unsent or uncertain writes. The condition admits at most one stored result."""
         uncertain = False
         for _ in range(3):
             try:
                 status = self.call('PUT', key, data, **{'if-none-match': '*'})[0]
+            except (ValueError, KeyError):
+                # Missing role data before sending does not explain a later 412.
+                continue
             except (OSError, http.client.HTTPException):
                 status = 500
             if status == 200 or (status == 412 and uncertain):
@@ -141,6 +144,7 @@ class Engine:
     """This build's own Docker daemon: a local socket, no bridge and only the embedded image."""
 
     process = None
+    starting = False
 
     def docker(self, *args, timeout=30):
         return subprocess.check_output(['docker', *args], text=True, timeout=timeout, env=dict(PATH=PATH),
@@ -150,6 +154,7 @@ class Engine:
         deadline = time.monotonic() + min(60, timeout)
         delegate()
         require(time.monotonic() < deadline, 'engine startup budget exhausted')
+        self.starting = True
         # `container` tells the daemon that the host's AppArmor profiles are not its own to load.
         self.process = subprocess.Popen(['dockerd', '--config-file', str(HOME / 'daemon.json')],
                                         env=dict(PATH=PATH, container='docker'), stdin=subprocess.DEVNULL,
@@ -164,6 +169,7 @@ class Engine:
                 info = decode(self.docker('info', '--format', '{{json .}}', timeout=min(30, remaining)))
             except subprocess.SubprocessError:
                 pass
+        self.starting = False
         # Docker drops an unsupported limit with only a warning.
         require(all(info.get(k) is True for k in ('MemoryLimit', 'SwapLimit', 'CpuCfsQuota', 'PidsLimit'))
                 and any('seccomp' in option for option in info['SecurityOptions']),
@@ -185,10 +191,13 @@ class Engine:
         """Nothing else can reach this engine, so its complete inventory proves the stop."""
         if self.process is None:
             return True
-        left = self.docker('ps', '-aq', '--no-trunc').split()
-        if left:
-            self.docker('rm', '-f', *left)
-        require(not self.docker('ps', '-aq', '--no-trunc'), 'container remains')
+        # A fresh private daemon that never answered info has received no load
+        # or launch request. Even then, its exit must be observed before credit.
+        if not self.starting:
+            left = self.docker('ps', '-aq', '--no-trunc').split()
+            if left:
+                self.docker('rm', '-f', *left)
+            require(not self.docker('ps', '-aq', '--no-trunc'), 'container remains')
         self.process.terminate()
         self.process.wait(timeout=30)
         return True
@@ -229,7 +238,7 @@ def work(root):
     profile = decode(decode(payload)['request'])['profile']  # stage() bound this to the launch
     job, packet, receipt, plan = unpack(root, payload, profile, 'serverless')
     # A pre-start withdrawal only needs a ledger row. Its engine may never have started.
-    withdrawn = os.path.lexists(job / 'cancelled')
+    withdrawn = withdrawal_requested(job / 'cancelled')
     if not withdrawn:
         qualify(profile['image'], plan.get('seed'))
     ledger = Ledger(root / 'jobs.sqlite', 1)

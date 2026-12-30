@@ -128,8 +128,9 @@ The supervisor creates one `<dispatch>/result` of at most 256 KiB:
 
 `job` is the worker's ledger row with its mapped diagnostics and `check` receipt,
 or null. `reason` is null, `cancelled`, `deadline`, `supervisor-error` or
-`result-limit`. `stopped` means the build's own engine never started, or listed
-no container and then exited. The controller binds the reply to the build,
+`result-limit`. `stopped` means the build's own engine never started, exited
+before it became ready for a launch, or listed no containers and then exited.
+The controller binds the reply to the build,
 dispatch, request, source and attempt, and saves it before deleting the object.
 It only reports results after settlement. A failed outer build cannot
 publish a successful check, even if the nested compiler finished first.
