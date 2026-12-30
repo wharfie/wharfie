@@ -226,7 +226,12 @@ can report cancellation without a write taking place.
 
 Choose a distinct effect ID per call. Each direct attempt allows 16 writes.
 Keys and effect IDs are 1–512 UTF-8 bytes; `{key, value}` must fit in 256 KiB
-of JSON. Workflow steps, ordinary `.activity` handlers and the Node package
+of JSON. Logs, write requests and replies share an 8 MiB budget. The SDK
+refuses a write with `effect-limit` if the request would take the total
+above 7 MiB, reserving 1 MiB for the reply. After the reply arrives, only
+its actual size counts. The terminal frame has its own 1 MiB budget.
+
+Workflow steps, ordinary `.activity` handlers and the Node package
 host return `effect-handler-unavailable` on a managed-write request.
 `ctx.effects().is_available()` reports support for the current attempt.
 For recovery see [settle unknown outcomes](rust-operations.md#protect-writers-and-settle-unknown-outcomes).
@@ -616,7 +621,8 @@ empty one. A mapper's stdin isn't, so don't read it there.
   [check that a result fits](#check-that-a-result-fits).
 - The Node-free resident refuses a result, error or log with more than 64 levels
   of nesting. That leaves the attempt uncertain.
-- One attempt can log 256 entries and 8 MiB. After that `ctx.log` returns an
+- One attempt can log 256 entries and 8 MiB, sharing the byte limit with
+  [managed writes](#write-application-state). After that `ctx.log` returns an
   error, and the handler can still finish.
 - The Node host doesn't offer `runtime.effects` to native activities.
 - Pass per-run data through the input. Activities have a private working
