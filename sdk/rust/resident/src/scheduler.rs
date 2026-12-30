@@ -152,11 +152,7 @@ fn coordinate<'scope>(
             let turned = triggers.turn(db, epoch).and_then(|()| {
                 db.turn_job(host, root, epoch, now_ms()?)?;
                 let slot = active.len() < limit && retry.is_none_or(|at| at <= Instant::now());
-                Ok(slot
-                    && matches!(
-                        db.repeat(host, root, epoch, now_ms()?, false)?,
-                        Repeat::Ready
-                    ))
+                Ok(slot && matches!(db.repeat(host, root, epoch, now_ms, false)?, Repeat::Ready))
             });
             match turned {
                 Ok(ready) => repeats = ready,
@@ -226,8 +222,7 @@ fn coordinate<'scope>(
         let mut work = None;
         if repeats
             && launch.is_some()
-            && let Repeat::Claimed(session, frame) =
-                db.repeat(host, root, epoch, now_ms()?, true)?
+            && let Repeat::Claimed(session, frame) = db.repeat(host, root, epoch, now_ms, true)?
         {
             work = Some(Work::Attempt(session, frame));
         }

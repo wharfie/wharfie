@@ -214,9 +214,10 @@ impl Ledger {
         host: &dyn Host,
         root: &Path,
         epoch: i64,
-        now: u64,
+        clock: impl Fn() -> Result<u64>,
         claim: bool,
     ) -> Result<Repeat> {
+        let now = clock()?;
         if due(&self.0, now, &self.3)?.is_none() {
             return Ok(Repeat::Nothing);
         }
@@ -268,8 +269,15 @@ impl Ledger {
                     nonce: nonce(&tx)?,
                     uncertainty_event_id: run.uncertainty_id().context("missing attempt")?,
                 };
-                append(&tx, &mut run, event, now)?;
-                commit(tx, run, now)
+                // The eligibility check can predate a sleep, the locked wake
+                // query and replay. Start the new attempt's budget only now.
+                let claimed_at = clock()?;
+                if claimed_at < now {
+                    // Recheck backoff next turn if the wall clock went back.
+                    return Ok(Repeat::Nothing);
+                }
+                append(&tx, &mut run, event, claimed_at)?;
+                commit(tx, run, claimed_at)
             }
             Interrupted::Job(id) => {
                 let entry = jobs::load(&tx, &self.1.app_id, &id)?.context("missing due job")?;
@@ -409,7 +417,7 @@ mod tests {
         }
 
         fn again(&mut self, app: &App, epoch: i64, now: u64) -> Result<Option<Claim>> {
-            match self.repeat(app, Path::new(""), epoch, now, true)? {
+            match self.repeat(app, Path::new(""), epoch, || Ok(now), true)? {
                 Repeat::Claimed(session, frame) => Ok(Some((session, frame))),
                 _ => Ok(None),
             }
@@ -466,7 +474,7 @@ mod tests {
         assert_eq!(db.summary("first")?, waiting);
         now += 1100;
         assert!(matches!(
-            db.repeat(&app, root.path(), epoch, now, false)?,
+            db.repeat(&app, root.path(), epoch, || Ok(now), false)?,
             Repeat::Ready
         ));
         assert_eq!(db.summary("first")?, waiting, "a look must change nothing");
@@ -746,25 +754,60 @@ mod tests {
         service.schedules[0].wait_for_full_wake = true;
         db.3.wake = || Wake::Full;
         service.bind(&mut db, epoch, START)?;
-        service.observe(&mut db, epoch, START + HOUR)?;
-        let (mut attempt, _) = db.first(epoch)?;
-        db.abandon(&mut attempt, START + HOUR)?;
-        let now = START + HOUR + 100;
+        let at = START + HOUR;
+        service.observe(&mut db, epoch, at)?;
+        let first = db.next_work_with_clock(epoch, true, || Ok(at))?;
+        let Work::Attempt(mut attempt, original) = first else {
+            anyhow::bail!("missing scheduled attempt");
+        };
+        db.abandon(&mut attempt, at)?;
+        let now = at + 100;
         assert!(matches!(
-            db.repeat(&app, root.path(), epoch, now, false)?,
+            db.repeat(&app, root.path(), epoch, || Ok(now), false)?,
             Repeat::Ready
         ));
         db.3.wake = || Wake::Maintenance;
         assert!(db.again(&app, epoch, now)?.is_none());
         assert!(matches!(
-            db.repeat(&app, root.path(), epoch, now, false)?,
+            db.repeat(&app, root.path(), epoch, || Ok(now), false)?,
             Repeat::Nothing
         ));
-        assert_eq!(db.summary(attempt.run.name())?["status"], "UNCERTAIN");
+        let waiting = db.summary(attempt.run.name())?;
+        assert_eq!(waiting["status"], "UNCERTAIN");
+        assert_eq!(waiting["deadlineUnixMs"], original["deadlineUnixMs"]);
+
+        // A clock correction back inside the backoff cannot start a retry.
         db.3.wake = || Wake::Full;
-        let (mut retry, _) = db.again(&app, epoch, now)?.context("missing retry")?;
+        let time = Cell::new(now);
+        let clock = || Ok(time.replace(now - 1));
+        assert!(matches!(
+            db.repeat(&app, root.path(), epoch, clock, true)?,
+            Repeat::Nothing
+        ));
+        assert_eq!(db.summary(attempt.run.name())?, waiting);
+
+        // Sleep longer than timeoutMs between the unlocked and locked
+        // selections. Both see full wake, but only the latter sees the new time.
+        thread_local! {
+            static WAKE_CHECKS: Cell<u32> = const { Cell::new(0) };
+        }
+        db.3.wake = || {
+            WAKE_CHECKS.set(WAKE_CHECKS.get() + 1);
+            Wake::Full
+        };
+        let awake = now + HOUR;
+        let clock = || Ok(if WAKE_CHECKS.get() >= 2 { awake } else { now });
+        let claimed = db.repeat(&app, root.path(), epoch, clock, true)?;
+        let Repeat::Claimed(mut retry, frame) = claimed else {
+            anyhow::bail!("missing retry");
+        };
+        assert_eq!(frame["deadlineUnixMs"], awake + 1000);
+        let running = db.summary(attempt.run.name())?;
+        assert_eq!(running["deadlineUnixMs"], frame["deadlineUnixMs"]);
+        assert_eq!(running["interruptedAttempts"], 1);
+        assert_eq!(running["holdsWriterGroup"], true);
         db.3.wake = || Wake::Unknown;
-        db.commit(&mut retry, completed(json!("written")), now)?;
+        db.commit(&mut retry, completed(json!("written")), awake)?;
         assert!(!db.has_ready_work(epoch)?);
         assert!(matches!(
             db.next_work(epoch, true)?,

@@ -594,7 +594,7 @@ fn hold(root: &Path, session: &Session) -> Result<std::fs::File> {
 }
 
 fn repeat(jobs: &Jobs, db: &mut Ledger, epoch: i64, now: u64) -> Result<Option<Session>> {
-    Ok(match db.repeat(&jobs.host, &jobs.root, epoch, now, true)? {
+    Ok(match db.repeat(&jobs.host, &jobs.root, epoch, || Ok(now), true)? {
         Repeat::Claimed(session, _) => Some(*session),
         _ => None,
     })
