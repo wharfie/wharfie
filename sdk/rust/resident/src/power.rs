@@ -53,61 +53,117 @@ mod mac {
     use std::{
         ffi::{CStr, c_char, c_void},
         ptr::{null, null_mut},
+        sync::OnceLock,
     };
 
     type CF = *const c_void;
 
-    #[link(name = "IOKit", kind = "framework")]
+    // Linking these frameworks at startup lets CoreFoundation add
+    // __CF_USER_TEXT_ENCODING even in a tool launched with a clean environment.
+    // Resolve them only on the first wake query, never when constructing Source.
     unsafe extern "C" {
-        fn IOServiceMatching(name: *const c_char) -> CF;
-        fn IOServiceGetMatchingService(port: u32, matching: CF) -> u32;
-        fn IORegistryEntryCreateCFProperty(entry: u32, key: CF, allocator: CF, options: u32) -> CF;
-        fn IOObjectRelease(object: u32) -> i32;
+        fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFStringCreateWithCString(allocator: CF, string: *const c_char, encoding: u32) -> CF;
-        fn CFGetTypeID(value: CF) -> usize;
-        fn CFNumberGetTypeID() -> usize;
-        fn CFNumberIsFloatType(number: CF) -> u8;
-        fn CFNumberGetValue(number: CF, kind: isize, output: *mut i64) -> u8;
-        fn CFRelease(value: CF);
+    macro_rules! framework {
+        ($api:ident, $path:literal, $($field:ident: $symbol:literal => $ty:ty;)+) => {
+            struct $api {
+                $($field: $ty,)+
+            }
+
+            impl $api {
+                fn get() -> Option<&'static Self> {
+                    static API: OnceLock<Option<$api>> = OnceLock::new();
+                    API.get_or_init(Self::load).as_ref()
+                }
+
+                fn load() -> Option<Self> {
+                    const RTLD_NOW: i32 = 2;
+                    const RTLD_LOCAL: i32 = 4;
+                    let path = $path.as_ptr();
+                    // SAFETY: absolute, nul-terminated system framework path.
+                    // Keep the handle open for the lifetime of the function pointers.
+                    let handle = unsafe { dlopen(path, RTLD_NOW | RTLD_LOCAL) };
+                    if handle.is_null() {
+                        return None;
+                    }
+                    Some(Self {
+                        $($field: {
+                            let name = $symbol.as_ptr();
+                            // SAFETY: live handle and a nul-terminated symbol name.
+                            let ptr = unsafe { dlsym(handle, name) };
+                            if ptr.is_null() {
+                                return None;
+                            }
+                            // SAFETY: signatures match IOKitLib.h and CoreFoundation.
+                            unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+                        },)+
+                    })
+                }
+            }
+        };
+    }
+
+    framework! {
+        IoKit, c"/System/Library/Frameworks/IOKit.framework/IOKit",
+        matching: c"IOServiceMatching" => unsafe extern "C" fn(*const c_char) -> CF;
+        service: c"IOServiceGetMatchingService" => unsafe extern "C" fn(u32, CF) -> u32;
+        property: c"IORegistryEntryCreateCFProperty" => unsafe extern "C" fn(u32, CF, CF, u32) -> CF;
+        release: c"IOObjectRelease" => unsafe extern "C" fn(u32) -> i32;
+    }
+
+    framework! {
+        Foundation, c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+        string: c"CFStringCreateWithCString" => unsafe extern "C" fn(CF, *const c_char, u32) -> CF;
+        type_id: c"CFGetTypeID" => unsafe extern "C" fn(CF) -> usize;
+        number_type: c"CFNumberGetTypeID" => unsafe extern "C" fn() -> usize;
+        is_float: c"CFNumberIsFloatType" => unsafe extern "C" fn(CF) -> u8;
+        number: c"CFNumberGetValue" => unsafe extern "C" fn(CF, isize, *mut c_void) -> u8;
+        release: c"CFRelease" => unsafe extern "C" fn(CF);
+    }
+
+    #[test]
+    fn system_frameworks_export_the_wake_query_functions() {
+        assert!(IoKit::get().is_some());
+        assert!(Foundation::get().is_some());
     }
 
     // Public registry accessors; the root domain property itself isn't
     // guaranteed to be present on every OS release or machine.
     pub(super) fn capabilities() -> Option<u32> {
+        let io = IoKit::get()?;
+        let cf = Foundation::get()?;
         // SAFETY: nul-terminated static strings, default port/allocator.
         // GetMatchingService consumes the matching dictionary. Release each
         // owned handle after its last use; check CF type before conversion.
         unsafe {
-            let matching = IOServiceMatching(c"IOPMrootDomain".as_ptr());
+            let matching = (io.matching)(c"IOPMrootDomain".as_ptr());
             if matching.is_null() {
                 return None;
             }
-            let root = IOServiceGetMatchingService(0, matching);
+            let root = (io.service)(0, matching);
             if root == 0 {
                 return None;
             }
             const UTF8: u32 = 0x0800_0100;
-            let key = CFStringCreateWithCString(null(), c"System Capabilities".as_ptr(), UTF8);
+            let key = (cf.string)(null(), c"System Capabilities".as_ptr(), UTF8);
             if key.is_null() {
-                IOObjectRelease(root);
+                (io.release)(root);
                 return None;
             }
-            let value = IORegistryEntryCreateCFProperty(root, key, null(), 0);
-            CFRelease(key);
-            IOObjectRelease(root);
+            let value = (io.property)(root, key, null(), 0);
+            (cf.release)(key);
+            (io.release)(root);
             if value.is_null() {
                 return None;
             }
             const SINT64: isize = 4;
-            let mut bits = 0;
-            let valid = CFGetTypeID(value) == CFNumberGetTypeID()
-                && CFNumberIsFloatType(value) == 0
-                && CFNumberGetValue(value, SINT64, &mut bits) != 0;
-            CFRelease(value);
+            let mut bits = 0i64;
+            let valid = (cf.type_id)(value) == (cf.number_type)()
+                && (cf.is_float)(value) == 0
+                && (cf.number)(value, SINT64, (&raw mut bits).cast()) != 0;
+            (cf.release)(value);
             valid.then(|| u32::try_from(bits).ok()).flatten()
         }
     }
