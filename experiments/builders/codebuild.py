@@ -162,32 +162,42 @@ class CodeBuild:
                 and type(job['releases']) is int
                 and job['releases'] == int(state in ('complete', 'cancelled', 'expired'))
                 and job['submission'] == self.key and job['digest'] == row['digest']
-                and job['placement'] == 'serverless' and job['deadline'] == self.plan['expires']
+                and job['placement'] == 'serverless' and type(job['deadline']) is int
+                and job['deadline'] == self.plan['expires']
                 and re.fullmatch('[0-9a-f]{32}', job['attempt'])
                 and isinstance(job['diagnostics'], list) and len(job['diagnostics']) <= MAX_DIAGNOSTICS,
                 'result is for another attempt or has an inconsistent state')
-        source = identity(self.plan, self.key, job['attempt'])['source']
+        expected = identity(self.plan, self.key, job['attempt'])
         for event in job['diagnostics']:
             require(set(event) == {'attempt', 'submission', 'digest', 'sourceDigest', 'message',
                                    'path', 'line', 'column', 'code'}
                     and all(event[k] == job[k] for k in ('attempt', 'submission', 'digest'))
                     and all(type(event[k]) is int and event[k] > 0 for k in ('line', 'column'))
                     and (event['code'] is None or isinstance(event['code'], str) and len(event['code']) <= 64)
-                    and event['sourceDigest'] == source
+                    and event['sourceDigest'] == expected['source']
                     and isinstance(event['message'], str) and len(event['message']) <= 480
                     and event['path'] in self.plan['manifest']['files'], 'stale diagnostic')
-        if job['state'] == 'complete' and job['outcome'] in ('success', 'compile-error'):
-            check_receipt(self.plan, job)
-            require(job['outcome'] == 'success' or job['diagnostics'], 'compile error without a diagnostic')
+        if state == 'complete' and outcome in ('success', 'compile-error'):
+            check = check_receipt(self.plan, job)
+            require(set(check) == set(expected) | {'kind', 'digest', 'seed', 'exit_code', 'fresh',
+                                                  'reused_dependency'}, 'unexpected check fields')
+            # worker.Evidence emits only error diagnostics, never warnings.
+            require(bool(job['diagnostics']) == (outcome == 'compile-error'),
+                    'diagnostics disagree with check outcome')
         else:
             require('check' not in job, 'receipt without a completed check')
         return reply
 
     def report(self, row, pending=(), provider=None):
         """`status` is the reservation. Only `result.job` can say whether the check passed."""
-        data = self.ledger.result(row['dispatch'])
-        return dict(row, provider=provider, pending=list(pending),
-                    result=self.accept(data, row) if data and row['status'] == 'stopped' else None)
+        result = None
+        if row['status'] == 'stopped':
+            provider = self.ledger.terminal(row['dispatch'])
+            result = self.accept(self.ledger.result(row['dispatch']), row)
+            if provider != 'SUCCEEDED' and result['job'] and 'check' in result['job']:
+                # Preserve the original stop receipt, but never publish a check from a failed build.
+                result = dict(result, job=None, reason='supervisor-error')
+        return dict(row, provider=provider, pending=list(pending), result=result)
 
     def find(self, port, row):
         """Read every page. A partial or ambiguous match cannot identify the launch."""
@@ -261,27 +271,31 @@ class CodeBuild:
             if not pending:
                 self.ledger.release(dispatch)
             return self.report(self.ledger.inspect(self.key), pending)
-        if self.withdrawn() and self.ledger.result(dispatch) is None:
+        terminal = self.ledger.terminal(dispatch)
+        if self.withdrawn() and terminal is None:
             # Even a launch that is not visible yet must find this before it starts work.
             port.cancel(dispatch)
         build = self.find(port, row)
         status = build['buildStatus']
         row = self.ledger.reconcile(self.key, dispatch, row['digest'], build['id'])
         if build['buildComplete'] is not True or status not in TERMINAL:
+            require(terminal is None, 'terminal build appears active; retain reservation')
             if force:
                 port.stop_build(id=build['id'])
             return self.report(row, ['build'], status)
-        data = self.ledger.result(dispatch)
-        if data is None:
-            data = port.result(dispatch)
-            if data is not None:
-                reply = self.accept(data, row)
-                if status != 'SUCCEEDED' and reply['job'] and 'check' in reply['job']:
-                    # A failed or forcibly stopped outer build cannot publish
-                    # a passing check. Retain its stop evidence for cleanup.
-                    data = encode(dict(reply, job=None, reason='supervisor-error'))
-                self.ledger.result(dispatch, data)
-        port.discard(dispatch, ['input', 'cancel'] + (['result'] if data is not None else []))
+        try:
+            self.ledger.terminal(dispatch, status)
+            data = self.ledger.result(dispatch)
+            if data is None:
+                data = port.result(dispatch)
+                if data is not None:
+                    self.accept(data, row)
+                    self.ledger.result(dispatch, data)
+        finally:
+            # A verified terminal build needs no source, even if its result is unreadable.
+            port.discard(dispatch, ['input', 'cancel'])
+        if data is not None:
+            port.discard(dispatch, ['result'])
         # The provider's terminal status is necessary but not sufficient. The supervisor separately
         # accounts for every container on this build's engine.
         stopped = data is not None and self.accept(data, row)['stopped']

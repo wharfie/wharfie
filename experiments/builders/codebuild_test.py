@@ -401,6 +401,52 @@ class Offline(Connected):
         self.cloud.builds[self.cloud.build['id']] = self.cloud.build
         self.assertEqual(self.setup.teardown(self.setup.digest)['state'], 'closed')
 
+    def test_conflicting_terminal_observations_never_publish_a_cached_pass(self):
+        controller = self.controller()
+        controller.submit(self.port)
+        self.cloud.run()
+        self.cloud.uploads = [dict(UploadId='partial')]
+        self.assertEqual(controller.recover(self.port)['pending'], ['uploads'])
+        self.assertEqual(self.cloud.objects, {})
+        self.cloud.uploads = []
+        for status in ('FAILED', 'SUCCEEDED'):
+            self.cloud.build['buildStatus'] = status
+            with self.assertRaisesRegex(ValueError, 'conflicting terminal'):
+                self.controller().recover(self.connect())
+        self.assertEqual(controller.ledger.inspect('first')['status'], 'accepted')
+
+    def test_failed_outer_status_and_original_stop_evidence_survive_reconnect(self):
+        controller = self.controller()
+        row = controller.submit(self.port)
+        self.cloud.run()
+        original = self.cloud.objects[row['dispatch'] + '/result']
+        self.cloud.build['buildStatus'] = 'FAILED'
+        controller.recover(self.port)
+        report = self.controller().recover(Mock())
+        self.assertEqual((report['status'], report['provider'], report['result']['job']),
+                         ('stopped', 'FAILED', None))
+        self.assertEqual(controller.ledger.result(row['dispatch']), original)
+
+    def test_invalid_terminal_evidence_keeps_the_result_and_slot_but_not_source(self):
+        controller = self.controller()
+        row = controller.submit(self.port)
+        self.cloud.run()
+        key = row['dispatch'] + '/result'
+        correct = decode(self.cloud.objects[key])
+        job = correct['job']
+        event = dict(submission='first', attempt=job['attempt'], digest=row['digest'],
+                     sourceDigest=job['check']['source'], path='src/main.rs',
+                     line=1, column=1, code='E0599', message='compile error')
+        for invalid in (encode(dict(correct, job=dict(job, diagnostics=[event]))),
+                        encode(dict(correct, job=dict(job, check=dict(job['check'], extra='wrong')))),
+                        b'{}', b'x' * (MAX_REPLY + 1)):
+            self.cloud.objects[key] = invalid
+            with self.assertRaises(ValueError):
+                controller.recover(self.port)
+            self.assertEqual(list(self.cloud.objects), [key])
+            self.assertIsNone(controller.ledger.result(row['dispatch']))
+            self.assertEqual(controller.ledger.inspect('first')['status'], 'accepted')
+
     def test_unapproved_storage_or_compute_blocks_launch_and_recovery(self):
         controller = self.controller()
         project = self.cloud.live['project']
@@ -564,7 +610,14 @@ class Vertical(Connected):
 
     def test_forced_stop_or_unstopped_engine_blocks_teardown(self):
         controller = self.controller()
-        controller.submit(self.port)
+        row = controller.submit(self.port)
+        # A late result from the same attempt must not change the provider's STOPPED status.
+        env = {v['name']: v['value'] for v in self.cloud.build['environment']['environmentVariables']}
+        simulate(dict(env, CODEBUILD_BUILD_ARN=self.cloud.build['arn']), self.cloud.objects,
+                 engine=Engine('clear'))
+        key = row['dispatch'] + '/result'
+        late = self.cloud.objects.pop(key)
+        self.assertIs(decode(late)['stopped'], False)
         report = controller.recover(self.port, cancel=True, force=True)
         self.assertEqual((report['pending'], self.cloud.count('stop-build')), (['build'], 1))
         report = controller.recover(self.port)
@@ -573,7 +626,7 @@ class Vertical(Connected):
         self.assertEqual(self.cloud.objects, {})  # source is removed even without a stop receipt
         with self.assertRaisesRegex(ValueError, 'unsettled'):
             self.setup.teardown(self.setup.digest)
-        self.cloud.run(engine=Engine('clear'))  # no input remains and its engine is uncertain
+        self.cloud.objects[key] = late
         self.assertEqual(controller.recover(self.port)['pending'], ['stop receipt'])
 
     def test_unexpected_logs_or_uploads_hold_the_slot(self):

@@ -32,6 +32,8 @@ class Reservations:
             micros INTEGER NOT NULL, build TEXT UNIQUE, dispatch TEXT UNIQUE NOT NULL)''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS results (
             dispatch TEXT PRIMARY KEY, data BLOB NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS terminal (
+            dispatch TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(dispatch,status))''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS uploads (
             dispatch TEXT PRIMARY KEY, checksum TEXT NOT NULL)''')
         limits = [destination, slots, allowance, quantum, minimum, rate]
@@ -134,6 +136,16 @@ class Reservations:
         if data is not None and row[0] != data:
             raise ValueError('another result is recorded')
         return row[0] if row else None
+
+    def terminal(self, dispatch, status=None):
+        """Remember even conflicting terminal observations across receipt or cleanup failures."""
+        with self.db:
+            if status is not None:
+                self.db.execute('INSERT OR IGNORE INTO terminal VALUES(?,?)', (dispatch, status))
+            rows = self.db.execute('SELECT status FROM terminal WHERE dispatch=?', (dispatch,)).fetchall()
+        if len(rows) > 1:
+            raise ValueError('conflicting terminal build statuses; retain reservation')
+        return rows[0][0] if rows else None
 
     def reconcile(self, submission, dispatch, digest, build):
         """A trusted observation must bind all three identities, even after token expiry."""
