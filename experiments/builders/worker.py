@@ -469,16 +469,11 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
         return record
     # Refuse before claiming: this is a proven non-start, not a stranded launch.
     require(os.getuid() != 0, 'use an unprivileged supervisor')
-    if not ledger.claim(key, attempt):
-        return ledger.inspect(key)
 
     def stopping():
         withdraw(ledger, job, receipt, placement)
         return ledger.inspect(key)['state'] == 'stopping'
 
-    if stopping():
-        # No container exists yet, so there is nothing left to stop.
-        return ledger.settle(key, attempt, 'worker-error', stopped=True)
     seconds = profile['max_seconds']
     recipe = list(RECIPE)
     prepare = PREPARE
@@ -494,8 +489,17 @@ exec "$@"''')
 
     def unstarted():
         # Docker was never called and no staged source remains.
-        ledger.settle(key, attempt, 'worker-error', stopped=True, withdrawal=job / 'cancelled')
+        return ledger.settle(key, attempt, 'worker-error', stopped=True, withdrawal=job / 'cancelled')
 
+    if not ledger.claim(key, attempt):
+        return ledger.inspect(key)
+    try:
+        cancelled = stopping()
+    except Exception:
+        unstarted()
+        raise
+    if cancelled:
+        return unstarted()
     with staged(source, attempt, workspace, unstarted) as root:
         # The disposable source copy is mounted read-only for this uid only.
         command = ['docker', 'create', '--pull=never', '--name', 'wf-' + attempt,

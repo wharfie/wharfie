@@ -211,7 +211,7 @@ class Supervisor:
                 for attempt, task in list(active.items()):
                     if task.done():
                         if task.exception():
-                            print('inspect unresolved attempt', attempt, file=sys.stderr)
+                            print('worker error; inspect attempt', attempt, file=sys.stderr)
                         del active[attempt]
                 for attempt in self.tick():
                     if attempt not in active:

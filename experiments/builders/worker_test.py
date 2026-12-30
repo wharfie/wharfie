@@ -362,6 +362,24 @@ class WorkerTests(unittest.TestCase):
                 second = self.ledger.reserve(dict(self.receipt, submission='second'), self.expires)
                 self.assertEqual(second['state'], 'queued')
 
+    def test_unreadable_withdrawal_after_claim_does_not_strand_the_slot(self):
+        attempt = self.reserve()['attempt']
+        claim = self.ledger.claim
+
+        def withdraw_and_lose_request(*args):
+            result = claim(*args)
+            (self.job / 'cancelled').touch()
+            (self.job / 'request').unlink()
+            return result
+
+        with patch.object(self.ledger, 'claim', side_effect=withdraw_and_lose_request), \
+                patch('worker.subprocess.check_output') as docker, \
+                self.assertRaises(FileNotFoundError):
+            self.launch(attempt)
+        docker.assert_not_called()
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['outcome'], row['releases']), ('cancelled', None, 1))
+
     def test_failure_to_create_the_staging_directory_releases_the_slot(self):
         attempt = self.reserve()['attempt']
         with patch('worker.tempfile.TemporaryDirectory', side_effect=OSError('no space')), \
