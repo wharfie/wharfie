@@ -138,7 +138,10 @@ Protect and back up `~/.wharfie-builder/codebuild.sqlite`, which holds it.
 Capacity returns only when all of these hold: a terminal provider status, a
 `stopped` receipt, and separate reads showing no objects, uploads or log streams
 for the dispatch. A forced, timed-out or failed build with no receipt keeps its
-slot and blocks teardown. The input is still deleted.
+slot and blocks teardown. The input is still deleted. An upload or StartBuild
+that AWS refuses outright, for example over the account build quota, is treated
+like a lost reply: it also keeps its slot and blocks teardown. A staged input
+then waits for the bucket's expiry.
 
 The supervisor withdraws work 75 seconds before the build timeout to leave time
 to report. Pulling the image and loading the worker use the same budget, so
@@ -162,4 +165,5 @@ empty inventory and the original charge. This does not exercise AWS.
 - Live proof of the trust policy, role and metadata isolation, nested engine,
   conditional result permission, account build quota, CLI options and error
   codes, and cleanup.
-- A decision on what evidence may settle a build that left no stop receipt.
+- A decision on what evidence may settle a build that left no stop receipt, or
+  an upload or launch that AWS refused.

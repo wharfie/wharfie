@@ -301,11 +301,15 @@ class Store(unittest.TestCase):
 class Image(unittest.TestCase):
     def test_proof_removes_the_exact_supervisor_and_volume_on_timeout(self):
         container = 'b' * 64
+        port = Local(Path('bucket'), 'image')
+        with self.assertRaisesRegex(TimeoutError, 'lost launch reply'):
+            port.start_build(environmentVariablesOverride=[], timeoutInMinutesOverride=15,
+                             imageOverride='image')
         with patch('codebuild_proof.subprocess.check_output', return_value=container) as docker, \
                 patch('codebuild_proof.subprocess.run',
                       side_effect=subprocess.TimeoutExpired('start', 1000)) as start, \
                 self.assertRaises(subprocess.TimeoutExpired):
-            Local(Path('bucket'), 'image').start_build(environmentVariablesOverride=[])
+            port.execute()
         self.assertEqual(docker.call_args_list[0].args[0][:2], ['docker', 'create'])
         self.assertEqual(start.call_args.args[0], ['docker', 'start', '-a', container])
         self.assertEqual(docker.call_args.args[0], ['docker', 'rm', '-f', '-v', container])

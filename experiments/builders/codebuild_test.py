@@ -658,6 +658,17 @@ class Vertical(Connected):
         self.cloud.objects[key] = late
         self.assertEqual(controller.recover(self.port)['pending'], ['stop receipt'])
 
+    def test_a_refused_launch_is_never_reported_as_released(self):
+        controller = self.controller()
+        refused = ProviderError('AccountLimitExceededException', 'refused')
+        with patch.object(self.cloud, 'start_build', side_effect=refused), self.assertRaises(ProviderError):
+            controller.submit(self.port)
+        with self.assertRaisesRegex(ValueError, 'missing or ambiguous launch'):
+            controller.recover(self.port, cancel=True)
+        self.assertEqual(controller.ledger.inspect('first')['status'], 'launching')
+        with self.assertRaisesRegex(ValueError, 'unsettled'):
+            self.setup.teardown(self.setup.digest)
+
     def test_unexpected_logs_or_uploads_hold_the_slot(self):
         controller = self.controller()
         controller.submit(self.port)

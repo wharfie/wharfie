@@ -29,7 +29,7 @@ BLOCKERS = [
     'a supervisor image built from serverless/Supervisorfile, reviewed and pushed by digest',
     'live proof that the nested worker cannot reach the role or network',
     'live proof of the submission port, result permission, stop receipt and cleanup',
-    'a decision on what settles a build that ended without a stop receipt',
+    'a decision on what settles a build without a stop receipt, or an upload or launch that AWS refused',
 ]
 
 
