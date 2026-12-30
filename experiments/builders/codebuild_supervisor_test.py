@@ -103,21 +103,27 @@ def simulate(env, files, output=SUCCESS, *, engine=None, before=None, clock=time
                                lambda path: child(path, output, before), Path(root), clock)
 
 
+def fixture_request(profile):
+    """A locked request and its blobs for Python-only protocol tests."""
+    source = {name: (FIXTURE / name).read_bytes()
+              for name in ('Cargo.lock', 'Cargo.toml', 'src/app.json', 'src/main.rs')}
+    files = {name: dict(sha256=sha(data), size=len(data), mode=420) for name, data in source.items()}
+    plan = dict(recipe=CHECK, policy=DISPATCH, placement='serverless', expires=int(time.time()) + 600,
+                profile=profile, manifest=dict(bytes=sum(map(len, source.values())), files=files,
+                                               excluded=['e' * 64]))
+    return encode(plan), {sha(data): data for data in source.values()}
+
+
 class Supervision(unittest.TestCase):
     def setUp(self):
-        source = {name: (FIXTURE / name).read_bytes()
-                  for name in ('Cargo.lock', 'Cargo.toml', 'src/app.json', 'src/main.rs')}
-        files = {name: dict(sha256=sha(data), size=len(data), mode=420) for name, data in source.items()}
-        self.plan = dict(
-            recipe=CHECK, policy=DISPATCH, placement='serverless', expires=int(time.time()) + 600,
-            profile=dict(destination='111111111111/us-east-1', image='b' * 64, target=TARGET,
-                         max_seconds=300, max_bytes=MIB, micros_per_second=2),
-            manifest=dict(bytes=sum(map(len, source.values())), files=files, excluded=['e' * 64]))
-        request = encode(self.plan)
+        request, blobs = fixture_request(dict(destination='111111111111/us-east-1', image='b' * 64,
+                                              target=TARGET, max_seconds=300, max_bytes=MIB,
+                                              micros_per_second=2))
+        self.plan = decode(request)
         receipt = dict(kind='wharfie.builder.job', schemaVersion=1, submission='first',
                        placement='serverless', digest=sha(request), state='recorded')
         self.payload = encode(dict(request=request.decode(), receipt=receipt, blobs={
-            sha(data): base64.b64encode(data).decode() for data in source.values()}))
+            digest: base64.b64encode(data).decode() for digest, data in blobs.items()}))
         self.dispatch = sha(f'first:{sha(request)}'.encode())
         self.env = dict(WF_DISPATCH=self.dispatch, WF_REQUEST=sha(request), WF_WORKER='b' * 64,
                         WF_BUCKET='private-fixture')

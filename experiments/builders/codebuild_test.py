@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import codebuild
 from codebuild import CodeBuild
 from codebuild_port import Port
-from codebuild_supervisor_test import BROKEN, SUCCESS, Engine, Files, simulate
+from codebuild_supervisor_test import BROKEN, SUCCESS, Engine, Files, fixture_request, simulate
 from dispatch import MAX_REPLY, decode, encode
 import provision
 from provision import ProviderError, Setup
@@ -30,9 +30,10 @@ def described(params, key=BUILD):
     return dict(id=key, arn=f'arn:aws:codebuild:us-east-1:{ACCOUNT}:build/{key}', projectName=NAME,
                 buildComplete=False, buildStatus='IN_PROGRESS', queuedTimeoutInMinutes=5, timeoutInMinutes=5,
                 serviceRole=f'arn:aws:iam::{ACCOUNT}:role/{NAME}-supervisor',
+                cache=dict(type='NO_CACHE'),
                 source=dict(type='NO_SOURCE', buildspec=BUILDSPEC), logs=dict(cloudWatchLogs=off, s3Logs=off),
                 environment=dict(image=params['imageOverride'], type='LINUX_CONTAINER', privilegedMode=True,
-                                 computeType='BUILD_GENERAL1_MEDIUM',
+                                 computeType='BUILD_GENERAL1_MEDIUM', imagePullCredentialsType='SERVICE_ROLE',
                                  environmentVariables=params['environmentVariablesOverride']))
 
 
@@ -49,6 +50,9 @@ class Recorded(unittest.TestCase):
                            slots=1, allowance=1200, minimum=60, quantum=60)
         (self.state / 'serverless.json').write_bytes(encode(profile))
         (self.state / 'codebuild.json').write_bytes(encode(self.config))
+        self.record(root, profile)
+
+    def record(self, root, profile):
         app = root / 'app'
         shutil.copytree(FIXTURE, app, ignore=shutil.ignore_patterns('target'))
         for key in ('first', 'second'):
@@ -235,7 +239,7 @@ class Protocol(Recorded):
         self.port.start_build.assert_not_called()
         self.port.list_builds_for_project.assert_not_called()
         config = self.state / 'codebuild.json'
-        config.write_bytes(encode(dict(decode(config.read_bytes()), project='elsewhere')))
+        config.write_bytes(encode(dict(decode(config.read_bytes()), project='wharfie-elsewhere')))
         with self.assertRaisesRegex(ValueError, 'policy differs'):
             self.controller()
 
@@ -329,9 +333,7 @@ class Cloud(Fake):
         self.build.update(buildComplete=True, buildStatus='FAILED' if status else 'SUCCEEDED')
 
 
-class Vertical(Recorded):
-    """Controller, port and supervisor together. Only the provider and Docker are fake."""
-
+class Connected(Recorded):
     def setUp(self):
         super().setUp()
         self.cloud = Cloud()
@@ -344,6 +346,73 @@ class Vertical(Recorded):
         port = Port(self.state, self.cloud)
         self.addCleanup(port.setup.db.close)
         return port
+
+
+class Offline(Connected):
+    """Faults across the controller and setup ledgers, without the native recorder."""
+
+    def record(self, root, profile):
+        request, blobs = fixture_request(profile)
+        job = self.state / 'job-first'
+        job.mkdir(mode=0o700)
+        (job / 'blobs').mkdir(mode=0o700)
+        (job / 'request').write_bytes(request)
+        for digest, data in blobs.items():
+            (job / 'blobs' / digest).write_bytes(data)
+
+    def test_submission_preview_requires_a_provisionable_plan(self):
+        for change in (dict(slots=3), dict(project='other'), dict(allowance=599)):
+            (self.state / 'codebuild.json').write_bytes(encode(dict(self.config, **change)))
+            with self.subTest(change), self.assertRaises(ValueError):
+                self.controller(preview_only=True).preview()
+        self.assertFalse((self.state / 'codebuild.sqlite').exists())
+
+    def test_launch_must_use_the_reviewed_snapshot_even_if_config_is_restored(self):
+        config = self.state / 'codebuild.json'
+        config.write_bytes(encode(dict(self.config, supervisor='f' * 64)))
+        controller = self.controller()
+        config.write_bytes(encode(self.config))
+        with self.assertRaisesRegex(ValueError, 'configuration changed'):
+            controller.submit(self.port)
+        self.assertIsNone(controller.ledger.inspect('first'))
+        self.assertEqual((self.cloud.count('put-object'), self.cloud.count('start-build')), (0, 0))
+
+    def test_stale_port_cannot_clean_another_bucket(self):
+        controller = self.controller()
+        controller.submit(self.port)
+        self.cloud.run()
+        config = self.state / 'codebuild.json'
+        config.write_bytes(encode(dict(self.config, bucket='another-bucket')))
+        stale = self.connect()
+        config.write_bytes(encode(self.config))
+        with self.assertRaisesRegex(ValueError, 'configuration changed'):
+            controller.recover(stale)
+        self.assertEqual(self.cloud.count('delete-object'), 0)
+
+    def test_unapproved_storage_or_compute_blocks_launch_and_recovery(self):
+        controller = self.controller()
+        project = self.cloud.live['project']
+        with patch.dict(project, fileSystemLocations=[dict(type='EFS')]), \
+                self.assertRaisesRegex(ValueError, 'not ready'):
+            controller.submit(self.port)
+        with patch.dict(project['environment'], dockerServer=dict(computeType='BUILD_GENERAL1_MEDIUM')), \
+                self.assertRaisesRegex(ValueError, 'not ready'):
+            controller.submit(self.port)
+        self.assertEqual(self.cloud.count('put-object'), 0)
+        controller.submit(self.port)
+        env = self.cloud.build['environment']
+        for change in (dict(cache=dict(type='S3')), dict(artifacts=dict(location='unapproved')),
+                       dict(secondaryArtifacts=[dict(location='unapproved')]),
+                       dict(fileSystemLocations=[dict(type='EFS')]), dict(vpcConfig=dict(vpcId='other')),
+                       dict(environment=dict(env, imagePullCredentialsType='CODEBUILD'))):
+            with self.subTest(change), patch.dict(self.cloud.build, change), \
+                    self.assertRaisesRegex(ValueError, 'unverified CodeBuild identity'):
+                controller.recover(self.port, cancel=True, force=True)
+        self.assertEqual((self.cloud.count('stop-build'), self.cloud.count('delete-object')), (0, 0))
+
+
+class Vertical(Connected):
+    """Controller, port and supervisor together. Only the provider and Docker are fake."""
 
     def test_edit_to_verified_result_to_empty_teardown(self):
         for key, output, outcome, code in [('first', BROKEN, 'compile-error', 101),
@@ -366,8 +435,8 @@ class Vertical(Recorded):
     def test_teardown_cannot_race_a_ready_but_not_yet_reserved_submission(self):
         ready = self.port.ready
 
-        def race():
-            ready()
+        def race(digest):
+            ready(digest)
             with self.assertRaisesRegex(ValueError, 'controller busy'):
                 self.setup.teardown(self.setup.digest)
 
@@ -520,7 +589,7 @@ class Vertical(Recorded):
         controller.submit(self.port)
         self.cloud.run()
         with patch.dict(self.cloud.lifecycle, dict(Rules=[])):  # drift alone must not strand cleanup
-            self.connect().owned()
+            self.connect().owned(controller.setup_digest)
         for fault in [patch.object(self.cloud, 'account', '2' * 12),
                       patch.dict(self.cloud.live['bucket'], dict(TagSet=[])),
                       patch.dict(self.cloud.found, dict(Tags=[]))]:

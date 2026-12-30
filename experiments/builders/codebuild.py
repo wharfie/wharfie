@@ -13,8 +13,8 @@ import time
 from codebuild_port import Port, checksum
 from codebuild_supervisor import REASONS, RESULT
 from dispatch import (CHECK, MAX_REPLY, check_receipt, decode, encode, identity, pack, recording,
-                      regular, require, unpack)
-from provision import TEMPLATE, controller_lock, gate
+                      regular, require, sha, unpack)
+from provision import TEMPLATE, controller_lock, gate, setup_plan
 from serverless.reservations import Reservations
 from worker import OUTCOMES
 
@@ -34,20 +34,14 @@ class CodeBuild:
         require(self.plan['placement'] == 'serverless' and self.plan['recipe'] == CHECK
                 and self.plan['profile'] == profile, 'not a matching serverless check')
         config = self.config = decode(regular(root / 'codebuild.json', 8192))
+        setup = setup_plan(profile, config)
+        self.setup_digest = sha(encode(setup))
         self.account, self.region = profile['destination'].split('/')
         self.project = config['project']
         self.seconds = profile['max_seconds']
-        require(set(config) - {'seed'} == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
-                                'quantum', 'minimum'}
-                and ('seed' not in config or re.fullmatch('[0-9a-f]{64}', config['seed']))
-                and ('seed' not in self.plan or self.plan['seed'] == config.get('seed'))
-                and re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{1,149}', self.project)
-                and re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', config['bucket'])
-                and re.fullmatch('[0-9a-f]{64}', config['supervisor'])
-                and type(self.seconds) is int and 300 <= self.seconds <= 900
-                and self.seconds % 60 == 0, 'need fixed CodeBuild policy and whole 5–15 minutes')
-        self.image = (f"{self.account}.dkr.ecr.{self.region}.amazonaws.com/"
-                      f"wharfie-supervisor@sha256:{config['supervisor']}")
+        require('seed' not in self.plan or self.plan['seed'] == config.get('seed'),
+                'unregistered dependency seed')
+        self.image = setup['supervisor']
         self.ledger = Reservations(':memory:' if preview_only else root / 'codebuild.sqlite',
                                    profile['destination'],
                                    config['slots'], config['allowance'], config['quantum'],
@@ -97,7 +91,7 @@ class CodeBuild:
         packet = pack(self.job, self.receipt, self.profile, 'serverless')
         _, content, _, _ = unpack(self.job.parent, packet, self.profile, 'serverless')
         if self.ledger.inspect(self.key) is None:
-            port.ready()
+            port.ready(self.setup_digest)
 
         def once(dispatch, digest):
             port.put_once(self.config['bucket'], dispatch + '/input', packet)
@@ -126,9 +120,15 @@ class CodeBuild:
                 and env['type'] == expected['environmentTypeOverride']
                 and env['computeType'] == expected['computeTypeOverride']
                 and env['privilegedMode'] is True
+                and env.get('imagePullCredentialsType') == 'SERVICE_ROLE'
+                and not any(env.get(k) for k in ('registryCredential', 'certificate', 'dockerServer'))
                 and build['serviceRole'] == f'arn:aws:iam::{self.account}:role/{self.project}-supervisor'
                 and source['type'] == 'NO_SOURCE' and source['buildspec'] == spec
-                and not build.get('secondarySources')
+                and build.get('cache', {}).get('type') == 'NO_CACHE'
+                and not build.get('artifacts', {}).get('location')
+                and not build.get('vpcConfig', {}).get('vpcId')
+                and not any(build.get(k) for k in ('secondarySources', 'secondaryArtifacts',
+                                                   'fileSystemLocations'))
                 and all(build['logs'][k]['status'] == 'DISABLED' for k in ('cloudWatchLogs', 's3Logs'))
                 and build['timeoutInMinutes'] == self.seconds // 60
                 and build['queuedTimeoutInMinutes'] == 5
@@ -236,7 +236,7 @@ class CodeBuild:
         dispatch = row['dispatch']
         if row['status'] in ('expired', 'stopped'):
             return self.report(row)
-        port.owned()
+        port.owned(self.setup_digest)
         if cancel:
             # Fence a still-staging submit even if the provider has no visible
             # launch yet. A later inventory pass must honor this intent too.

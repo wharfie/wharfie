@@ -103,9 +103,18 @@ def configured(root):
     private(root)
     profile = decode(regular(root / 'serverless.json', 8192))
     config = decode(regular(root / 'codebuild.json', 8192))
+    return setup_plan(profile, config)
+
+
+def setup_plan(profile, config):
+    """Validate and bind the exact configuration snapshot used by a caller."""
     seconds = profile['max_seconds']
-    require(set(config) - {'seed'} == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
-                                       'quantum', 'minimum'}
+    require(set(profile) == {'destination', 'image', 'target', 'max_seconds', 'max_bytes',
+                             'micros_per_second'}
+            and re.fullmatch('[0-9]{12}/[a-z]{2}-(?:[a-z]+-)+[0-9]+', profile['destination'])
+            and type(profile['micros_per_second']) is int and profile['micros_per_second'] < 2**32
+            and set(config) - {'seed'} == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
+                                           'quantum', 'minimum'}
             and re.fullmatch('wharfie-[a-z0-9][a-z0-9-]{0,30}', config['project'])
             and re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', config['bucket'])
             and re.fullmatch('[0-9a-f]{64}', config['supervisor'])
@@ -327,10 +336,12 @@ class Setup:
                              'NO_ARTIFACTS', 'DISABLED', 'DISABLED']
                 and project.get('cache', {}).get('type') == 'NO_CACHE'
                 and project.get('projectVisibility') == 'PRIVATE'
-                and not any((env.get('fleet'), env.get('environmentVariables'), project.get('webhook'),
-                              project.get('vpcConfig', {}).get('vpcId'), project.get('autoRetryLimit'),
-                             project.get('buildBatchConfig'), project.get('secondarySources'),
-                             project.get('secondaryArtifacts'))))
+                and not project.get('vpcConfig', {}).get('vpcId')
+                and not any(env.get(k) for k in ('fleet', 'environmentVariables', 'registryCredential',
+                                                 'certificate', 'dockerServer'))
+                and not any(project.get(k) for k in ('webhook', 'autoRetryLimit', 'buildBatchConfig',
+                                                     'secondarySources', 'secondaryArtifacts',
+                                                     'fileSystemLocations')))
 
     def render(self, value):
         """Resolve the few substitutions that the template's role uses."""

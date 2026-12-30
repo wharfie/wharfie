@@ -64,7 +64,7 @@ class Local:
     def __init__(self, bucket, image):
         self.bucket, self.image, self.build = bucket, image, None
 
-    def ready(self):
+    def ready(self, digest):
         pass
 
     owned = ready
@@ -85,10 +85,11 @@ class Local:
             id=key, arn=arn, projectName=PROJECT, buildComplete=False,
             buildStatus='IN_PROGRESS', logs=dict(cloudWatchLogs=off, s3Logs=off),
             serviceRole=f'arn:aws:iam::{ACCOUNT}:role/{PROJECT}-supervisor',
+            cache=dict(type='NO_CACHE'),
             source=dict(type='NO_SOURCE', buildspec=source['BuildSpec']),
             queuedTimeoutInMinutes=5, timeoutInMinutes=params['timeoutInMinutesOverride'],
             environment=dict(image=params['imageOverride'], type='LINUX_CONTAINER', privilegedMode=True,
-                             computeType='BUILD_GENERAL1_MEDIUM',
+                             computeType='BUILD_GENERAL1_MEDIUM', imagePullCredentialsType='SERVICE_ROLE',
                              environmentVariables=params['environmentVariablesOverride']))
         raise TimeoutError('lost launch reply')
 

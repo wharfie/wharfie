@@ -21,19 +21,25 @@ class Port:
         self.setup = Setup(root, aws, profile=profile)
         self.aws = self.setup.port
         require(self.aws is not None, 'need a provider port')
+        self.digest = self.setup.digest  # record() can replace the plan, but not our bucket or region
         self.project = self.setup.plan['project']
         self.scope = dict(Bucket=self.setup.plan['bucket'], ExpectedBucketOwner=self.setup.account)
 
-    def ready(self):
+    def snapshot(self, digest):
+        wanted = configured(self.root)
+        require(digest == self.digest == sha(encode(wanted)), 'controller configuration changed')
+        return wanted
+
+    def ready(self, digest):
         """Before a launch the whole setup must still match the approved plan."""
-        wanted = sha(encode(configured(self.root)))
+        self.snapshot(digest)
         state = self.setup.inventory()
-        require(state['ready'] and state['digest'] == wanted,
+        require(state['ready'] and state['digest'] == digest,
                 'setup is not ready or the configuration changed; run provision.py inventory')
 
-    def owned(self):
+    def owned(self, digest):
         """Recovery tolerates drift that blocks a launch, but never another stack, account or bucket."""
-        setup, wanted = self.setup, configured(self.root)
+        setup, wanted = self.setup, self.snapshot(digest)
         require(setup.record() and all(setup.plan[k] == wanted[k] for k in ('destination', 'parameters')),
                 'configuration is not the recorded setup')
         setup.identity()
