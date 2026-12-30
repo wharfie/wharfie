@@ -71,6 +71,15 @@ export const save: ActivityHandler<Put[]> = async (entries, runtime) => {
 // Stay busy until the test releases it, then request the first write.
 export const heldSave: ActivityHandler<Put[]> = async (entries, runtime) => {
   hold('held');
+  if (existsSync('extra-logs')) {
+    for (let i = 0; i < 508; i++) runtime.logger.info('Waiting');
+  }
+  if (existsSync('exit-on-cancel')) {
+    runtime.signal.addEventListener('abort', () => {
+      appendFileSync('visits', 'aborted\n');
+      process.exit(0);
+    });
+  }
   return await save(entries, runtime);
 };
 

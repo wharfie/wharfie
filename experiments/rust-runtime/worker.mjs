@@ -22,7 +22,10 @@ import {
   ActivityEffectCancelledBeforeStartError,
   runNodeActivityAttempt,
 } from '../../src/core/runtime/activity-attempt.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+import {
+  ActivityProtocolTranscriptValidator,
+  validateActivityProtocolHostFrame,
+} from '../../src/core/runtime/activity-protocol.js';
 import { normalizeApplicationStatePutIfAbsentRequest } from '../../src/core/runtime/effects/application-state.js';
 import {
   createManualLedgerRunId,
@@ -186,9 +189,11 @@ function send(frame) {
   prefix.writeUInt32BE(bytes.length);
   for (const buffer of [prefix, bytes]) {
     for (let offset = 0; offset < buffer.length; ) {
-      offset += transfer(() =>
+      const count = transfer(() =>
         writeSync(1, buffer, offset, buffer.length - offset),
       );
+      if (!count) throw new Error('Host disconnected');
+      offset += count;
     }
   }
 }
@@ -211,29 +216,29 @@ function dispatchable(frame, prior) {
 }
 
 /**
- * The resident answers a request with a cancellation, but like the transcript
- * of a Rust activity the frames that it checks don't include one.
+ * The bridge only receives cancel in place of a managed effect result.
+ * Keep that frame in both reports, including for the size and count limits.
  * @param {any[]} frames - Accepted component and host frames.
- * @returns {any[]} - The same frames without a cancellation.
- */
-function withoutCancel(frames) {
-  return frames.filter((frame) => frame.type !== 'cancel');
-}
-
-/**
- * Only a rejection before dispatch or a cancellation, which the resident
- * sends instead of starting a write, can explain a final unanswered request.
- * In particular a lost reply to an eligible write is neither.
- * @param {any[]} frames - Accepted frames without a cancellation.
  */
 function checkLastRequest(frames) {
-  const last = frames.at(-2);
-  if (
-    last?.type === 'effect-request' &&
-    frames.at(-1).type !== 'cancelled' &&
-    dispatchable(last, frames.filter((f) => f.type === 'effect-result').length)
-  )
-    throw new Error('Missing managed effect result');
+  const cancel = frames.find((frame) => frame.type === 'cancel');
+  const terminal = frames.at(-1);
+  const request = frames.at(cancel ? -3 : -2);
+  const eligible =
+    request?.type === 'effect-request' &&
+    dispatchable(
+      request,
+      frames.filter((f) => f.type === 'effect-result').length,
+    );
+  if (cancel) {
+    if (
+      !eligible ||
+      cancel !== frames.at(-2) ||
+      terminal.type !== 'cancelled' ||
+      !isDeepStrictEqual(terminal.error, cancel.reason)
+    )
+      throw new Error('Invalid managed effect cancellation');
+  } else if (eligible) throw new Error('Missing managed effect result');
 }
 
 /** @param {any} evidence - Complete host evidence, never just a result. */
@@ -248,7 +253,7 @@ function verify(evidence) {
       transcript.acceptHostFrame(frame);
     else transcript.acceptComponentFrame(frame);
   }
-  checkLastRequest(withoutCancel(frames));
+  checkLastRequest(frames);
   const terminal = frames.at(-1);
   const types = ['completed', 'failed', 'cancelled', 'protocol-failed'];
   if (
@@ -381,11 +386,14 @@ async function run() {
           const reply = receive();
           if (reply.type !== 'cancel') return reply;
           // The ledger refused this write before recording or starting it.
+          validateActivityProtocolHostFrame(reply);
+          if (reply.attemptId !== request.attemptId)
+            throw new Error('Cancellation for another attempt');
           throw new ActivityEffectCancelledBeforeStartError(reply.reason);
         }
       : undefined,
   });
-  const frames = withoutCancel(evidence.frames.slice(1));
+  const frames = evidence.frames.slice(1);
   if (
     frames.length >= 512 ||
     Buffer.byteLength(JSON.stringify(frames)) > 1024 * 1024

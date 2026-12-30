@@ -145,13 +145,14 @@ run is `UNCERTAIN` and not `CANCELLED`, because nobody knows what it had already
 done. The same happens if one of its processes can't be shown to have ended
 within 60 seconds. A process that starts its own session escapes all of this.
 
-A direct activity can be cancelled but has no `timeoutMs`. For JavaScript
-applications `cancel` works too, but only reaches an activity that is already
-running when it requests its next managed write. The resident refuses that write
-before recording or starting it, the request throws, and the run is `CANCELLED`.
-If the handler logs anything after that or doesn't return within 250 ms, or if
-its report is lost, the run stays `UNCERTAIN`. An activity that requests no
-further write finishes or meets its 30-second limit, and then the run stops.
+A direct activity can be cancelled but has no `timeoutMs`. In JavaScript,
+an already running handler receives cancellation only when the resident
+refuses its next eligible managed write before starting it. The request throws.
+The run becomes `CANCELLED` only with a matching terminal immediately after
+that refusal. Earlier writes keep their verified results. A later log, expiry
+of the adapter's 250 ms cooperative grace timer or loss of the report leaves
+the attempt `UNCERTAIN` until reconciled. An activity that requests no further
+write finishes or meets its 30-second limit, and then the run stops.
 
 ### Settle an activity that outlived its resident
 
@@ -464,7 +465,9 @@ replacement worker to `IDLE`. Choose the command based on the evidence:
   terminal and validator snapshot. A `completed` report advances the output
   and publishes the next activity, timer or signal wait atomically. Restart
   the worker to process queued successors. `failed` and `protocol-failed`
-  end the run without a successor. The original interruption stays in history.
+  end the run without a successor. A JavaScript `cancelled` report requires
+  the refused request, the resident's `cancel` reply and the matching terminal.
+  The original interruption stays in history.
   Without sufficient evidence the activity stays blocked.
 
 Reuse the same reconciliation ID and inputs after a lost response. The

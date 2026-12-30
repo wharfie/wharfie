@@ -506,7 +506,8 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
         await runtime.effects.request(effectRequest()),
     });
     expect(evidence.status).toBe('protocol-failed');
-    expect(evidence.terminal.error.code).toBe('effect-handler-failed');
+    expect(evidence.terminal.error.code).toBe('host-frame-invalid');
+    expect(evidence.transcript.cancelRequested).toBe(false);
   });
 
   it('reports an unavailable handler before inspecting the logical effect request', async () => {
@@ -777,18 +778,23 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
       name: 'CancellationError',
     });
 
-    // The effect may have happened before the first failure, and nobody
-    // cancelled the second attempt.
-    for (const unknown of [
-      await attempt(true, new Error('connection lost')),
-      await attempt(false, new ActivityEffectCancelledBeforeStartError({})),
-    ]) {
-      expect(unknown.status).toBe('protocol-failed');
-      expect(unknown.terminal.error).toMatchObject({
-        code: 'effect-handler-failed',
-        details: { effectId: 'effect-1' },
-      });
-    }
+    // The effect may have happened before the connection was lost.
+    const lost = await attempt(true, new Error('connection lost'));
+    expect(lost.status).toBe('protocol-failed');
+    expect(lost.transcript.cancelRequested).toBe(true);
+    expect(lost.terminal.error).toMatchObject({
+      code: 'effect-handler-failed',
+      details: { effectId: 'effect-1' },
+    });
+
+    // An invalid reason fails validation before a cancel can be accepted.
+    const invalid = await attempt(
+      false,
+      new ActivityEffectCancelledBeforeStartError({}),
+    );
+    expect(invalid.status).toBe('protocol-failed');
+    expect(invalid.transcript.cancelRequested).toBe(false);
+    expect(invalid.terminal.error.code).toBe('host-frame-invalid');
   });
 
   it('converts an ordinary handler exception into a stack-free structured failure', async () => {

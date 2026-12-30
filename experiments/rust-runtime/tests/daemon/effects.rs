@@ -492,6 +492,31 @@ mod manual {
     }
 
     #[test]
+    fn a_refusal_needs_a_complete_bounded_report() -> Result<()> {
+        // Even a clean exit after the abort is not a terminal. With 508
+        // extra logs, start + 509 logs + request + cancel + terminal is 513.
+        for mode in ["exit-on-cancel", "extra-logs"] {
+            let app = App(tempfile::tempdir()?);
+            let mut worker = app.cancel_held_save()?;
+            fs::write(app.0.path().join(mode), "")?;
+            app.release()?;
+            let state = app.until("test", "UNCERTAIN")?;
+            app.drain(&mut worker, "1")?;
+            assert_eq!(state["effects"], json!([]));
+            assert!(app.store("state").is_err());
+            let id = state["attemptId"].as_str().context("missing attempt")?;
+            assert!(!app.0.path().join(format!("{id}.json")).exists());
+            if mode == "exit-on-cancel" {
+                assert_eq!(
+                    fs::read_to_string(app.0.path().join("visits"))?,
+                    "held\nsave\naborted\n"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_cancelled_attempt_without_a_terminal_stays_uncertain_until_reconciled() -> Result<()> {
         // The worker dies before the attempt requests its write.
         let app = App(tempfile::tempdir()?);
@@ -519,18 +544,39 @@ mod manual {
         let original: Value = serde_json::from_slice(&fs::read(&evidence)?)?;
         assert_eq!(original["status"], "cancelled");
 
-        // Without the host's cancellation this is a lost reply.
-        let mut candidate = original;
-        let frames = candidate["frames"].as_array_mut().unwrap();
-        frames.retain(|frame| frame["type"] != "cancel");
+        // A protocol-valid cancellation still has to be the reply this
+        // bridge sends to an eligible request, with the same terminal error.
         let wrong = app.0.path().join("wrong.json");
-        fs::write(&wrong, serde_json::to_vec(&candidate)?)?;
-        assert!(!app.reconcile("test", &wrong).output()?.status.success());
-        app.until("test", "UNCERTAIN")?;
+        for change in ["lost reply", "no request", "changed reason", "other cancel"] {
+            let mut candidate = original.clone();
+            let frames = candidate["frames"].as_array_mut().unwrap();
+            assert_eq!(frames[2]["type"], "effect-request");
+            assert_eq!(frames[3]["type"], "cancel");
+            match change {
+                "lost reply" => frames.retain(|frame| frame["type"] != "cancel"),
+                "no request" => {
+                    frames[2] = frames[1].clone();
+                    frames[2]["sequence"] = json!(2);
+                }
+                "changed reason" => frames[3]["reason"]["message"] = json!("different"),
+                _ => {
+                    frames[3]["reason"]["message"] = json!("different");
+                    frames[4]["error"] = frames[3]["reason"].clone();
+                    candidate["terminal"] = frames[4].clone();
+                }
+            }
+            fs::write(&wrong, serde_json::to_vec(&candidate)?)?;
+            assert!(
+                !app.reconcile("test", &wrong).output()?.status.success(),
+                "accepted {change}"
+            );
+            app.until("test", "UNCERTAIN")?;
+        }
 
         let receipt = response(app.reconcile("test", &evidence).output()?, true)?;
         assert_eq!(receipt["run"]["status"], "CANCELLED");
         assert_eq!(receipt["run"]["effects"], json!([]));
+        assert_eq!(receipt["run"]["logCount"], 1);
         assert!(app.store("state").is_err());
         Ok(())
     }
