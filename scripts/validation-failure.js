@@ -184,8 +184,13 @@ function appendMacStack(file, pid) {
       const frame = /^([ +!:|]{1,512}\d+) +(\S+)/.exec(line);
       const list = MAC_FRAME_ADDRESSES.exec(line);
       if (!stack.length || !frame || !list) continue;
-      const label = MAC_STACK_LABELS.has(frame[2]) ? `${frame[2]} ` : '';
       let addresses = list[1].split(',');
+      // Keep the existing wait labels for single sites only. Merged frames
+      // carry just the count and validated addresses.
+      const label =
+        addresses.length === 1 && MAC_STACK_LABELS.has(frame[2])
+          ? `${frame[2]} `
+          : '';
       if (addresses.length > MAX_FRAME_ADDRESSES)
         addresses = [...addresses.slice(0, MAX_FRAME_ADDRESSES), '...'];
       stack.push(`${frame[1]} ${label}[${addresses.join(',')}]`);

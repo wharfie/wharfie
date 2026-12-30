@@ -109,7 +109,7 @@ describeOnUnix('a bounded command that times out', () => {
     expect(text).toMatch(
       process.platform === 'linux'
         ? /-- task \d+/
-        : /=== sample of pid \d+\n +\d+ Thread_\d+\n.*\[0x[0-9a-f]+\]/i,
+        : /=== sample of pid \d+\n +\d+ Thread_\d+\n.*\[0x[0-9a-f]{1,16}(?:,0x[0-9a-f]{1,16}){0,15}(?:,\.\.\.)?\]/i,
     );
   }, 60_000);
 
@@ -186,7 +186,9 @@ describeOnUnix('a bounded command that times out', () => {
         '    +   1702 private::Run(char const*)  (in node) + 408,392  [0x1049ffbb8,0x1049ffba8]',
         '    +     1700 uv__io_poll  (in node) + 1004,960,...  [0x104a1c3ec,0x104a1c3c0,...]',
         `    +     ! 1700 kevent  ${merged}  [0x19636f760,0x19636f75c]`,
+        `    +     1 read  ${merged}  [0xF,0x0123456789abcdef]`,
         `    +     2 private_many  (in node) + 0,4,...  [${many.join(',')}]`,
+        `    +     3 read  ${merged}  [${many.join(',')},private-address]`,
         `    +     3 read  ${merged}  [0x1,private-address]`,
         `    +     3 read  ${merged}  [0x1,/private/file.js]`,
         `    +     3 read  ${merged}  [0x1,0x12345678901234567]`,
@@ -218,8 +220,9 @@ describeOnUnix('a bounded command that times out', () => {
         '    1702 Thread_8812345',
         '    + 1702 [0x195e1ab98]',
         '    +   1702 [0x1049ffbb8,0x1049ffba8]',
-        '    +     1700 uv__io_poll [0x104a1c3ec,0x104a1c3c0,...]',
-        '    +     ! 1700 kevent [0x19636f760,0x19636f75c]',
+        '    +     1700 [0x104a1c3ec,0x104a1c3c0,...]',
+        '    +     ! 1700 [0x19636f760,0x19636f75c]',
+        '    +     1 [0xF,0x0123456789abcdef]',
         `    +     2 [${many.slice(0, 16).join(',')},...]`,
         '',
       ].join('\n'),
