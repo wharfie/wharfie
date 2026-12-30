@@ -274,6 +274,10 @@ while offline. The receipt contains the exact app revision and derived run ID;
 reuse the idempotency key only with the identical activity, input, and caller
 metadata. It does not imply that physical execution has begun.
 
+For new manual `run` and `submit` requests, the compact UTF-8 JSON object
+containing `input` and `callerMetadata` must fit in 960 KiB. The remaining
+64 KiB of the 1 MiB start frame is reserved for dispatch information.
+
 Durable activity runs, `submit`, [`start`](#start-a-durable-workflow) and
 [`signal`](#deliver-the-current-workflow-signal) refuse JSON options that
 repeat a key or contain a number that would be rounded, before anything is

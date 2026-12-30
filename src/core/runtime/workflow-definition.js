@@ -44,8 +44,10 @@ const WORKFLOW_STEP_KEYS = /** @type {Record<string, string[]>} */ ({
  * @returns {string[] | undefined} - Fields for a recognized kind.
  */
 function kindFields(fields, kind, mode) {
-  while (mode === 'retained' && Array.isArray(kind) && kind.length === 1) {
-    kind = kind[0];
+  if (mode === 'retained') {
+    while (Array.isArray(kind) && kind.length === 1) {
+      kind = kind[0];
+    }
   }
   return typeof kind === 'string' && Object.hasOwn(fields, kind)
     ? fields[kind]
