@@ -133,8 +133,8 @@ a separate **one-slot** host and drops the TCP path while Cargo has a live
 `rustc` child and the submit reply is still unsent. The controller process
 survives and sees an uncertain result. A new process with only the ID and
 private spool must then find the same attempt, with its original Cargo
-process still running. Cargo check starts are counted inside the sandbox and recorded in a directory
-that is never synced or mounted.
+process still running. Cargo check starts are counted inside the sandbox
+and recorded in a directory that is never synced or mounted.
 
 A second ID must be refused for capacity while that work runs, while its
 cancelled process tree is still alive, and after the container is gone but
