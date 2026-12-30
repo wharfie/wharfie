@@ -1,4 +1,10 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { jest } from '@jest/globals';
+import { checkLayout } from '../../scripts/check-layout.js';
 import { checkDependencies } from '../../scripts/layout/dependencies.js';
+import { links, references, selectors } from '../../scripts/layout/paths.js';
 
 /** @param {Record<string,string>} tree */
 function graph(tree) {
@@ -166,5 +172,214 @@ describe('direct product edges', () => {
     expect(graph({ [file]: `${code}\nimport(input);`, ...proof })).toEqual([
       expect.stringContaining('unclassified-load'),
     ]);
+  });
+
+  it('follows both generated CLI choices independently of the direct operator import', () => {
+    const actor = 'src/packaging/builds/actor-system.js';
+    const targets = [
+      'src/cli/packaged/packaged-app-entry.js',
+      'src/cli/packaged/ledger-service-command.js',
+      'src/host/packaged-app-storage.js',
+      'src/host/local-app-storage-context.js',
+      'src/host/core-runtime-dependencies.js',
+    ];
+    const tree = {
+      ...Object.fromEntries(targets.map((name) => [name, ''])),
+      'src/cli/packaged/index.js': '',
+      'src/cli/packaged/with-mcp.js': '',
+    };
+    const code = `
+      import cli from '../../cli/packaged/index.js';
+      const dir = typeof import.meta.dirname === 'string' ? import.meta.dirname : fallback;
+      const operator = path.resolve(dir,'..','..','cli','packaged', mcp ? 'with-mcp.js' : 'index.js');
+      function entryCode() {
+        return \`import op from \${JSON.stringify(operator)};
+          ${targets.map((name, i) => `import mod${i} from \${JSON.stringify(path.resolve(dir,'../../../${name}'))};`).join('\n')}\`;
+      }`;
+    expect(graph({ ...tree, [actor]: code })).toEqual([]);
+    expect(
+      graph({ ...tree, [actor]: code.replace('import mod1', '// removed') }),
+    ).toEqual([
+      expect.stringContaining(
+        'program-input src/cli/packaged/ledger-service-command.js',
+      ),
+    ]);
+    expect(
+      graph({ ...tree, [actor]: code.replace('with-mcp.js', 'dev.js') }),
+    ).toEqual([
+      expect.stringContaining('program-input src/cli/packaged/dev.js'),
+      expect.stringContaining('program-input src/cli/packaged/with-mcp.js'),
+    ]);
+  });
+});
+
+describe('checkout references', () => {
+  it('checks duplicate slugs, fragments, case, explicit anchors and fenced examples', () => {
+    const pages = new Map([
+      [
+        'docs/overview.md',
+        '[Next](guides/cli.md#run-it-1) [Old](guides/cli.md#old)',
+      ],
+      [
+        'docs/guides/cli.md',
+        '# Run it!\n```sh\n# Run it!\n[example](not-a-page)\n```\n## Run `it`\n<a id="old"></a>',
+      ],
+    ]);
+    const report = jest.fn();
+    links(pages, report);
+    expect(report).not.toHaveBeenCalled();
+    pages.set(
+      'docs/overview.md',
+      '[Case](guides/CLI.md)\n[Missing](guides/cli.md#run-it-2)',
+    );
+    links(pages, report);
+    expect(report.mock.calls).toEqual([
+      ['docs/overview.md', 1, 'broken-link', 'guides/CLI.md'],
+      ['docs/overview.md', 2, 'broken-fragment', 'guides/cli.md#run-it-2'],
+    ]);
+  });
+
+  it('catches split path callers without blanketing guides or negative tests', () => {
+    const report = jest.fn();
+    references(
+      new Map([
+        ['docs/plans/agent-reorg-map.md', 'src/core/runtime/old.js'],
+        [
+          'docs/guides/example.md',
+          '[history](https://github.com/wharfie/wharfie/blob/8ff96b76/src/core/lib/id.js)\n`src/core/lib/id.js`',
+        ],
+        [
+          'test/fixtures/entry.js',
+          `expect(list).not.toContain('src/core/old.js');\npath.join(root, 'src',\n'core','lib');`,
+        ],
+        ['scripts/helper.py', `root / "test" / "runtime" / "a.test.js"`],
+        [
+          'sdk/rust/src/example.rs',
+          `root.join("experiments").join("rust-runtime").join("apps")`,
+        ],
+        ['.rwx/push.yaml', 'run: node scripts/missing.js'],
+      ]),
+      report,
+    );
+    expect(report.mock.calls).toEqual([
+      ['docs/guides/example.md', 2, 'stale-path', 'src/core'],
+      ['test/fixtures/entry.js', 2, 'stale-path', 'src/core'],
+      ['scripts/helper.py', 1, 'stale-path', 'test/runtime'],
+      [
+        'sdk/rust/src/example.rs',
+        1,
+        'stale-path',
+        'experiments/rust-runtime/apps',
+      ],
+      ['.rwx/push.yaml', 1, 'caller-path', 'scripts/missing.js'],
+    ]);
+  });
+
+  it('rejects a duplicate replacing one death suite, missing flags and unknown workflow commands', () => {
+    const names = [
+      'application-state-partial-hydration-recovery',
+      'resident-coordinator-authority',
+      'resident-authored',
+      'reconstructed-resident',
+    ].map((name) => `test/recovery/${name}-crash-subprocess.test.js`);
+    const prefix =
+      'TZ=UTC node ./test/run-jest.js --silent --runInBand --detectOpenHandles --runTestsByPath ';
+    const script = 'test:replacement-process-death';
+    /** @param {string} command */
+    function check(command) {
+      const files = new Map(names.map((name) => [name, '']));
+      files.set(
+        'package.json',
+        JSON.stringify({ scripts: { [script]: command } }),
+      );
+      files.set('.github/workflows/ci.yml', 'run: npm run test:missing');
+      /** @type {import('../../scripts/layout/dependencies.js').Report} */
+      const collect = () => {};
+      const report = jest.fn(collect);
+      selectors(files, report);
+      return report.mock.calls
+        .filter(
+          ([, , rule, target]) =>
+            target.startsWith(script) || rule === 'npm-script',
+        )
+        .map(([, , , target]) => target);
+    }
+    expect(check(prefix + names.join(' '))).toEqual(['test:missing']);
+    const bad = [names[0], names[0], ...names.slice(2)];
+    expect(
+      check(prefix.replace('--detectOpenHandles', '') + bad.join(' ')),
+    ).toEqual([
+      `${script}: unexpected ${names[0]}`,
+      `${script}: missing --detectOpenHandles`,
+      `${script}: missing ${names[1]}`,
+      'test:missing',
+    ]);
+  });
+
+  it('checks the working contents of real tracked files, including strict implementation roots', () => {
+    const dir = mkdtempSync(path.join(process.cwd(), 'tmp-layout-'));
+    /** @param {string} name @param {string} text */
+    function write(name, text) {
+      const file = path.join(dir, name);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, text);
+    }
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: dir });
+      write('src/app.d.ts', 'export {};');
+      write('src/app.js', 'export {};');
+      write('src/single-node-deployment.js', 'export {};');
+      write('src/host/use.js', "import '../contracts/id.js';");
+      write('src/contracts/id.js', 'export {};');
+      write(
+        'tsconfig.json',
+        JSON.stringify({
+          compilerOptions: { strict: true, allowJs: true, checkJs: true },
+          include: ['src/**/*'],
+        }),
+      );
+      write(
+        'tsconfig.app-implementation.json',
+        JSON.stringify({
+          extends: './tsconfig.json',
+          include: [],
+          files: ['src/app.js', 'src/single-node-deployment.js'],
+        }),
+      );
+      execFileSync('git', ['add', '--all'], { cwd: dir });
+      const relevant = () =>
+        checkLayout(dir).errors.filter((message) =>
+          /implementation-root|untracked-or-wrong-case|strict-root|dependency:|ignored-output/u.test(
+            message,
+          ),
+        );
+      expect(relevant()).toEqual([]);
+      write(
+        'src/host/use.js',
+        "import '../contracts/ID.js';\nimport './other.js';",
+      );
+      write('src/host/other.js', 'export {};');
+      write(
+        'tsconfig.app-implementation.json',
+        JSON.stringify({
+          extends: './tsconfig.json',
+          include: [],
+          files: ['src/app.d.ts', 'src/single-node-deployment.js'],
+        }),
+      );
+      write('.gitignore', 'id.js\n');
+      expect(relevant()).toEqual([
+        expect.stringContaining('ignored-output: src/contracts/id.js'),
+        expect.stringContaining('implementation-root: src/app.js'),
+        expect.stringContaining(
+          'use.js:1 [host] untracked-or-wrong-case: ../contracts/ID.js',
+        ),
+        expect.stringContaining(
+          'use.js:2 [host] untracked-or-wrong-case: ./other.js',
+        ),
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

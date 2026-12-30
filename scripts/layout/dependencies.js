@@ -256,7 +256,10 @@ export function checkDependencies(files, report, note = () => {}) {
     const source = ts.createSourceFile(
       from,
       text,
-      ts.ScriptTarget.Latest,
+      {
+        languageVersion: ts.ScriptTarget.Latest,
+        jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
+      },
       true,
     );
     /** @type {(name:string, kind:string, line:number) => void} */
@@ -418,6 +421,12 @@ function paths(source, lookup) {
       return read(lookup(node));
     }
     if (ts.isConditionalExpression(node)) {
+      if (
+        /^typeof import\.meta\.(?:dirname|url) === ['"]string['"]$/u.test(
+          node.condition.getText(),
+        )
+      )
+        return read(node.whenTrue);
       const left = read(node.whenTrue);
       const right = read(node.whenFalse);
       return left.length && right.length && left.length + right.length <= 32
@@ -583,13 +592,51 @@ function deferred(node) {
 function inspect(source, files, resolve, report) {
   const file = source.fileName;
   const product = file.startsWith('src/');
-  const lookup = constants(source);
+  /** @type {ReturnType<typeof constants> | undefined} */
+  let bindings;
+  /** @type {ReturnType<typeof constants>} */
+  const lookup = (identifier) => (bindings ??= constants(source))(identifier);
   const values = paths(source, lookup);
   const seen = new Set();
+  const inputs = new Set([
+    'src/cli/packaged/packaged-app-entry.js',
+    'src/cli/packaged/index.js',
+    'src/cli/packaged/with-mcp.js',
+    'src/cli/packaged/ledger-service-command.js',
+    'src/host/packaged-app-storage.js',
+    'src/host/local-app-storage-context.js',
+    'src/host/core-runtime-dependencies.js',
+  ]);
   const boundary = boundaries.get(file);
+  const commentStart = /\s*\/[/*]/uy;
+  const hasCreateRequire = source.text.includes('createRequire');
   const aliasBuilder = file === functionBuilder || file === seaBuilder;
   /** @type {(pos:number)=>number} */
   const line = (pos) => source.getLineAndCharacterOfPosition(pos).line + 1;
+  // The emitted program has its own entry edges. Follow the actual JSON
+  // interpolations, including both branches of the MCP switch.
+  /** @param {ts.TemplateExpression} template - Generated stdin. */
+  function generated(template) {
+    let part = template.head.text;
+    for (const { expression, literal } of template.templateSpans) {
+      if (/\bimport\s+[^;]*\bfrom\s*$/u.test(part)) {
+        const at = line(expression.getStart());
+        const names =
+          ts.isCallExpression(expression) &&
+          expression.expression.getText() === 'JSON.stringify'
+            ? values(expression.arguments[0])
+            : [];
+        if (!names.length)
+          report(file, at, 'program-input', expression.getText());
+        for (const name of names) {
+          const target = name.replace(/^\//u, '');
+          if (!inputs.delete(target) || !files.has(target))
+            report(file, at, 'program-input', target);
+        }
+      }
+      part = literal.text;
+    }
+  }
   /** @type {(suite:string,at:number)=>void} */
   const proof = (suite, at) => {
     const test = `test/${suite}.test.js`;
@@ -604,6 +651,7 @@ function inspect(source, files, resolve, report) {
       if (node.text === 'createRequire') return false;
       if (/^(?:require|requireRef|[\w$]*Require)$/u.test(node.text))
         return true;
+      if (!hasCreateRequire) return false;
       const init = lookup(node);
       return (
         !!init &&
@@ -616,21 +664,24 @@ function inspect(source, files, resolve, report) {
   /** @param {ts.CallExpression} node - Possible module loader. */
   function call(node) {
     const callee = node.expression;
-    const name = callee.getText();
     const arg = node.arguments[0];
     let kind;
     if (callee.kind === ts.SyntaxKind.ImportKeyword) kind = 'import';
     else if (loader(callee)) kind = 'require';
     else if (
-      name === 'import.meta.resolve' ||
-      (ts.isPropertyAccessExpression(callee) &&
-        callee.name.text === 'resolve' &&
-        loader(callee.expression))
+      ts.isPropertyAccessExpression(callee) &&
+      callee.name.text === 'resolve' &&
+      (loader(callee.expression) || ts.isMetaProperty(callee.expression))
     )
       kind = 'resolve';
-    else if (name === 'importModuleNamespace') kind = 'namespace';
+    else if (ts.isIdentifier(callee) && callee.text === 'importModuleNamespace')
+      kind = 'namespace';
     else if (
-      /^jest\.(?:unstable_mockModule|mock|doMock|requireActual)$/u.test(name)
+      ts.isPropertyAccessExpression(callee) &&
+      /^(?:unstable_(?:un)?mockModule|mock|doMock|requireActual)$/u.test(
+        callee.name.text,
+      ) &&
+      callee.expression.getText() === 'jest'
     )
       kind = 'mock';
     else return;
@@ -662,6 +713,17 @@ function inspect(source, files, resolve, report) {
   }
   /** @param {ts.Node} node - Syntax node. */
   function visit(node) {
+    commentStart.lastIndex = node.pos;
+    if (node.pos !== node.parent?.pos && commentStart.test(source.text)) {
+      ts.forEachLeadingCommentRange(source.text, node.pos, doc);
+      ts.forEachTrailingCommentRange(source.text, node.pos, doc);
+    }
+    if (
+      file === actor &&
+      ts.isTemplateExpression(node) &&
+      ts.isReturnStatement(node.parent)
+    )
+      generated(node);
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       const spec = node.moduleSpecifier;
       if (spec && ts.isStringLiteralLike(spec)) {
@@ -719,6 +781,8 @@ function inspect(source, files, resolve, report) {
     } else if (
       aliasBuilder &&
       ts.isPropertyAssignment(node) &&
+      ts.isPropertyAssignment(node.parent.parent) &&
+      node.parent.parent.name.getText() === 'alias' &&
       ts.isComputedPropertyName(node.name) &&
       values(node.name.expression).includes('@wharfie/wharfie/app') &&
       node.initializer.getText() === 'getWharfiePublicAppEntrypoint()'
@@ -728,15 +792,22 @@ function inspect(source, files, resolve, report) {
     ts.forEachChild(node, visit);
   }
   visit(source);
+  if (file === actor)
+    for (const target of inputs) report(file, 1, 'program-input', target);
   for (const ref of source.referencedFiles)
     resolve(`./${ref.fileName}`, 'type', line(ref.pos));
-  // Include free-standing JSDoc and prose import types, even when TS does
-  // not attach the comment to a declaration.
-  for (const doc of source.text.matchAll(/\/\*\*[\s\S]*?\*\//gu)) {
-    for (const match of doc[0].matchAll(
-      /(?:\bimport\s*\(\s*|@import\s+[^;]*?\bfrom\s*)['"]([^'"]+)['"]/gu,
-    )) {
-      resolve(match[1], 'type', line(doc.index + match.index));
+  // Walk actual comment trivia, not fixture strings containing JavaScript.
+  // Include free-standing JSDoc even when TS cannot attach it to a declaration.
+  /** @type {(pos:number,end:number)=>void} */
+  function doc(pos, end) {
+    if (!source.text.startsWith('/**', pos) || seen.has(pos)) return;
+    seen.add(pos);
+    for (const match of source.text
+      .slice(pos, end)
+      .matchAll(
+        /(?:\bimport\s*\(\s*|@import\s+[^;]*?\bfrom\s*)['"]([^'"]+)['"]/gu,
+      )) {
+      resolve(match[1], 'type', line(pos + match.index));
     }
   }
   if (aliasBuilder)
