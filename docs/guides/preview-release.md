@@ -177,11 +177,15 @@ unsupported `preview-candidate` dist-tag; the automated publisher never moves
 `preview`. A recovery read must match the manifest's integrity, shasum, and
 attestation metadata exactly. This phase deliberately leaves the GitHub release
 as a draft. After creating a draft, the helper waits up to one minute for it to
-appear in GitHub's release listing. After npm accepts a publish, it waits up to
-15 minutes for the version to become readable, including npm's publication
-scanning delay. These waits repeat reads only. Malformed responses, conflicting
-metadata, and authorization errors fail immediately; a timeout leaves the
-candidate available for a later reviewed rerun.
+appear in GitHub's release listing. After each npm publish attempt, even if
+the response is lost, it waits up to 15 minutes for that package to become
+visible, including npm's publication scanning delay. The exact version, version
+list, and dist-tags can appear at different times. One observation must match
+the manifest, include the candidate in the version list, and show
+`preview-candidate` or an already promoted `preview` pointing to it.
+These waits repeat reads only. Malformed responses, conflicting
+metadata, a superseding version, and authorization errors fail immediately;
+a timeout leaves the candidate available for a later reviewed rerun.
 
 While the release is still a draft, a minimum/current Node 24 matrix packs the
 exact version back from the canonical public npm registry, checks its integrity
