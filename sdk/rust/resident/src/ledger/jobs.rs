@@ -546,6 +546,7 @@ impl Ledger {
         job: Job,
     ) -> Result<JobStatus> {
         authorize(&tx, identity, caller)?;
+        ensure!(removed > 0, "invalid job generation: expected at least 1");
         let entry = current(&tx, &identity.app_id, base)?.context("unknown job key; use put")?;
         let next = removed.checked_add(1).context("invalid job generation")?;
         let generation = entry.status.generation;

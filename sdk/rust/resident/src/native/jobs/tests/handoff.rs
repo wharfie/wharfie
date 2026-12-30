@@ -326,6 +326,11 @@ fn a_removed_key_only_starts_over_explicitly_and_once() -> Result<()> {
     assert!(!root.path().join("wharfie").exists());
     let first = a.put("page:42", recurring())?;
     assert_eq!(first.generation, 1);
+    refused(
+        a.replace("page:42", 0, recurring()),
+        &["invalid job generation"],
+    );
+    assert_eq!(json!(a.status()?), json!(first));
     refused(a.replace("page:42", 1, recurring()), &["remove this job"]);
     let old = a.work(100, Some(completed()))?;
     a.remove("page:42")?;
