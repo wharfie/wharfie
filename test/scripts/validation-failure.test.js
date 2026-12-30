@@ -242,6 +242,13 @@ describe('retained validation failure reports', () => {
 
   it('keeps at most ten reports when independent processes fail concurrently', async () => {
     const options = fixture();
+    // A contending writer skips its report. Start at capacity so even one
+    // successful child publication has to prune, regardless of scheduling.
+    for (let index = 0; index < 10; index += 1) {
+      expect(retainFailureDiagnostic(failure, options)).toBeDefined();
+    }
+    const initial = new Set(readdirSync(options.directory));
+    expect(initial.size).toBe(10);
     const helperUrl = new URL(
       '../../scripts/validation-failure.js',
       import.meta.url,
@@ -274,10 +281,17 @@ describe('retained validation failure reports', () => {
       ),
     );
     expect(exits).toEqual([0, 0, 0, 0]);
-    expect(readdirSync(options.directory)).toHaveLength(10);
+    const retained = readdirSync(options.directory);
+    expect(retained).toHaveLength(10);
     expect(existsSync(path.join(options.directory, '.jest-report.lock'))).toBe(
       false,
     );
+    const published = retained.filter((name) => !initial.has(name));
+    expect(published.length).toBeGreaterThan(0);
+    for (const name of published) {
+      const text = readFileSync(path.join(options.directory, name), 'utf8');
+      expect(JSON.parse(text)).toMatchObject({ runner: 'jest', status: 23 });
+    }
   });
 
   const itOnUnix = process.platform === 'win32' ? it.skip : it;

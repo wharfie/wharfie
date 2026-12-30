@@ -236,6 +236,10 @@ itself can prevent reporting; if it is killed during publication, the empty
 confirming no corresponding validation process is running, remove only that
 empty guard to allow future reports. Do not use recursive cleanup for a guard.
 
+To test concurrent pruning, start with ten valid reports and check that at
+least one child replaces an older report. Contention can leave fewer than
+ten successful writes, even when every child exits cleanly.
+
 ## LMDB on macOS
 
 On macOS, LMDB coordinates processes that share a store through System V
