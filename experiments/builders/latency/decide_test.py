@@ -99,6 +99,12 @@ class DecisionTests(unittest.TestCase):
         rows[0].update(mode='seeded', seed='5e' * 32)
         self.refuse('recorded seed differs', rows)
 
+    def test_different_polling_intervals_cannot_support_a_comparison(self):
+        cold, seeded = self.trial('host-forge'), self.trial('host-forge', 'seeded')
+        cold[0]['capture'] = dict(poll_s=0.5)
+        seeded[0]['capture'] = dict(poll_s=5)
+        self.refuse('different setups', cold, seeded)
+
     def test_each_placement_needs_both_modes_and_gets_its_own_decision(self):
         slow = [self.trial(mode=mode, diagnostic=6) for mode in ('cold', 'seeded')]
         host = [self.trial('host-forge', mode) for mode in ('cold', 'seeded')]

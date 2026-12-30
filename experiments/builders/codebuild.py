@@ -91,7 +91,9 @@ class CodeBuild:
     def verify(self, build, dispatch, digest):
         env = build['environment']
         expected = self.parameters(dispatch, digest)
-        values = [v for v in env['environmentVariables'] if v['name'].startswith('WF_')]
+        values = env['environmentVariables']
+        retry = build.get('autoRetryConfig', {})
+        debug = build.get('debugSession', {})
         arn = f"arn:aws:codebuild:{self.region}:{self.account}:build/{build['id']}"
         require(build['projectName'] == self.project and build['arn'] == arn
                 and build['id'].startswith(self.project + ':') and env['image'] == self.image
@@ -99,7 +101,10 @@ class CodeBuild:
                 and env['computeType'] == expected['computeTypeOverride']
                 and build['timeoutInMinutes'] == self.seconds // 60
                 and build['queuedTimeoutInMinutes'] == 5
-                and not build.get('autoRetryConfig', {}).get('autoRetryLimit')
+                and not env.get('fleet') and not build.get('buildBatchArn')
+                and not debug.get('sessionEnabled') and not debug.get('sessionTarget')
+                and not any(retry.get(k) for k in ('autoRetryLimit', 'autoRetryNumber',
+                                                  'previousAutoRetry', 'nextAutoRetry'))
                 and sorted(values, key=lambda v: v['name']) ==
                 sorted(expected['environmentVariablesOverride'], key=lambda v: v['name']),
                 'unverified CodeBuild identity')

@@ -1,0 +1,240 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Disposable Wharfie CodeBuild proof. No fleet, trigger or logs. Creating it launches nothing.",
+  "Parameters": {
+    "ProjectName": {
+      "Type": "String",
+      "AllowedPattern": "^wharfie-[a-z0-9][a-z0-9-]{0,30}$"
+    },
+    "BucketName": {
+      "Type": "String",
+      "AllowedPattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
+    },
+    "SupervisorDigest": {
+      "Type": "String",
+      "AllowedPattern": "^[0-9a-f]{64}$",
+      "Description": "Existing wharfie-supervisor image manifest in this account and region."
+    },
+    "MaxBuilds": {
+      "Type": "Number",
+      "MinValue": 1,
+      "MaxValue": 2
+    },
+    "TimeoutMinutes": {
+      "Type": "Number",
+      "MinValue": 5,
+      "MaxValue": 15
+    }
+  },
+  "Resources": {
+    "Bucket": {
+      "Type": "AWS::S3::Bucket",
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "BucketName": {
+          "Ref": "BucketName"
+        },
+        "Tags": [
+          {
+            "Key": "wharfie:stack-id",
+            "Value": { "Ref": "AWS::StackId" }
+          }
+        ],
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "OwnershipControls": {
+          "Rules": [
+            {
+              "ObjectOwnership": "BucketOwnerEnforced"
+            }
+          ]
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "expire-private-inputs",
+              "Status": "Enabled",
+              "ExpirationInDays": 1,
+              "AbortIncompleteMultipartUpload": {
+                "DaysAfterInitiation": 1
+              }
+            }
+          ]
+        }
+      }
+    },
+    "BucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "Bucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "RequireTls",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:aws:s3:::${Bucket}"
+                },
+                {
+                  "Fn::Sub": "arn:aws:s3:::${Bucket}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${ProjectName}-supervisor"
+        },
+        "Tags": [
+          {
+            "Key": "wharfie:stack-id",
+            "Value": { "Ref": "AWS::StackId" }
+          }
+        ],
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "codebuild.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  },
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/${ProjectName}"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "supervisor",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ReadInputs",
+                  "Effect": "Allow",
+                  "Action": "s3:GetObject",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:s3:::${Bucket}/*/input"
+                  }
+                },
+                {
+                  "Sid": "PullSupervisor",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecr:BatchCheckLayerAvailability",
+                    "ecr:BatchGetImage",
+                    "ecr:GetDownloadUrlForLayer"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/wharfie-supervisor"
+                  }
+                },
+                {
+                  "Sid": "RegistryLogin",
+                  "Effect": "Allow",
+                  "Action": "ecr:GetAuthorizationToken",
+                  "Resource": "*"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Project": {
+      "Type": "AWS::CodeBuild::Project",
+      "DependsOn": "BucketPolicy",
+      "Properties": {
+        "Name": {
+          "Ref": "ProjectName"
+        },
+        "Tags": [
+          {
+            "Key": "wharfie:stack-id",
+            "Value": { "Ref": "AWS::StackId" }
+          }
+        ],
+        "ServiceRole": {
+          "Fn::GetAtt": ["Role", "Arn"]
+        },
+        "Source": {
+          "Type": "NO_SOURCE",
+          "BuildSpec": "version: 0.2\nphases:\n  build:\n    commands:\n      - /opt/wharfie/codebuild-supervisor\n"
+        },
+        "Artifacts": {
+          "Type": "NO_ARTIFACTS"
+        },
+        "Cache": {
+          "Type": "NO_CACHE"
+        },
+        "Environment": {
+          "Type": "LINUX_CONTAINER",
+          "ComputeType": "BUILD_GENERAL1_MEDIUM",
+          "Image": {
+            "Fn::Sub": "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/wharfie-supervisor@sha256:${SupervisorDigest}"
+          },
+          "ImagePullCredentialsType": "SERVICE_ROLE",
+          "PrivilegedMode": true
+        },
+        "LogsConfig": {
+          "CloudWatchLogs": {
+            "Status": "DISABLED"
+          },
+          "S3Logs": {
+            "Status": "DISABLED"
+          }
+        },
+        "ConcurrentBuildLimit": {
+          "Ref": "MaxBuilds"
+        },
+        "TimeoutInMinutes": {
+          "Ref": "TimeoutMinutes"
+        },
+        "QueuedTimeoutInMinutes": 5,
+        "AutoRetryLimit": 0,
+        "BadgeEnabled": false,
+        "Visibility": "PRIVATE"
+      }
+    }
+  }
+}

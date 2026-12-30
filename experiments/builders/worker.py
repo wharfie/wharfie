@@ -229,7 +229,7 @@ class Ledger:
                 state, outcome = 'expired', None
             self.db.execute("UPDATE jobs SET state=?, outcome=?, releases=1 WHERE attempt=?",
                             (state, outcome, attempt))
-            if publish and outcome == 'success':
+            if publish and outcome in ('success', 'compile-error'):
                 publish(self.db, self.inspect(key))
             return self.inspect(key)
 
@@ -245,6 +245,8 @@ class Evidence:
         self.emit = emit
         self.finished = None
         self.artifact = False
+        self.fresh = None
+        self.exit_code = None
         self.failed = False
         self.mapped = 0
         self.linked = linked
@@ -277,6 +279,7 @@ class Evidence:
                                              and event['executable'] in event['filenames']))
                     and any(f.startswith(directory) and '..' not in Path(f).parts
                             for f in event['filenames']), 'wrong output')
+            self.fresh = event['fresh']
             self.artifact = True
         elif (self.seeded and event['reason'] == 'compiler-artifact'
               and unit.get('kind') == ['lib'] and unit.get('name') == 'wharfie_app'
@@ -305,6 +308,7 @@ class Evidence:
                     break
 
     def result(self, status):
+        self.exit_code = status
         if self.seeded and status in (0, 101) and not self.reused_dependency:
             return 'worker-error'
         if status == 0 and self.finished is True and self.artifact and not self.failed:

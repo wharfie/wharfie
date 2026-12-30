@@ -129,6 +129,18 @@ class Protocol(unittest.TestCase):
         self.port.stop_build.assert_not_called()
         self.port.inventory.assert_not_called()
 
+    def test_reject_reserved_batch_debug_and_retry_builds(self):
+        controller = self.controller()
+        controller.submit(self.port)
+        for change in [dict(buildBatchArn='batch'), dict(autoRetryConfig=dict(autoRetryNumber=1)),
+                       dict(debugSession=dict(sessionEnabled=True)),
+                       dict(environment=dict(self.build['environment'], fleet=dict(fleetArn='reserved')))]:
+            self.port.batch_get_builds.return_value = dict(builds=[self.build | change])
+            with self.assertRaisesRegex(ValueError, 'unverified CodeBuild identity'):
+                controller.recover(self.port, cancel=True)
+        self.port.stop_build.assert_not_called()
+        self.port.inventory.assert_not_called()
+
     def test_staging_interruption_keeps_the_reservation_and_policy(self):
         first = self.controller()
         self.port.put_once.side_effect = TimeoutError

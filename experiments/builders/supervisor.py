@@ -94,12 +94,16 @@ class Supervisor:
                 row = self.ledger.cancel_locked(key, attempt)
             row['diagnostics'] = [decode(r[0]) for r in self.db.execute(
                 'SELECT event FROM diagnostics WHERE attempt=? ORDER BY rowid', (attempt,))]
-            if (row['state'] == 'complete' and row['outcome'] == 'success'
+            if (row['state'] == 'complete' and row['outcome'] in ('success', 'compile-error')
                     and self.status()['state'] != 'revoked'):
                 found = self.db.execute('SELECT receipt FROM payloads WHERE attempt=? AND expires>?',
                                         (attempt, time.time())).fetchone()
                 if found:
-                    row['artifact'] = decode(found[0])
+                    receipt = decode(found[0])
+                    if receipt['kind'] == 'wharfie.builder.check.v1':
+                        row['check'] = receipt
+                    elif row['outcome'] == 'success' and receipt['kind'] == 'wharfie.builder.executable.v1':
+                        row['artifact'] = receipt
             return row
 
     def execute(self, attempt):
@@ -116,17 +120,27 @@ class Supervisor:
             self.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, encode(event)))
 
         def publish(db, winner, evidence):
+            result = identity(plan, winner['submission'], attempt)
+            if plan['recipe'] != BUILD:
+                # Publish the actual Cargo observations with the winning settlement.
+                # A later inspect must not infer freshness from a success label.
+                result.update(kind='wharfie.builder.check.v1', digest=winner['digest'],
+                              exit_code=evidence.exit_code, fresh=evidence.fresh,
+                              seed=plan.get('seed'), reused_dependency=evidence.reused_dependency)
+                db.execute('UPDATE payloads SET receipt=?,expires=? WHERE attempt=?',
+                           (encode(result), winner['deadline'] + 86400, attempt))
+                return
+            if winner['outcome'] != 'success':
+                return
             data = evidence.binary.getvalue()
             expires = int(time.time()) + 900
-            result = dict(identity(plan, winner['submission'], attempt),
-                          kind='wharfie.builder.executable.v1', sha256=sha(data),
+            result.update(kind='wharfie.builder.executable.v1', sha256=sha(data),
                           expires=expires, size=len(data))
             db.execute('UPDATE payloads SET artifact=?,receipt=?,expires=? WHERE attempt=?',
                        (data, encode(result), expires, attempt))
 
         return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
-                   packet=packet, workspace=self.root, created=created,
-                   publish=publish if plan['recipe'] == BUILD else None)
+                   packet=packet, workspace=self.root, created=created, publish=publish)
 
     def remove(self, container, same_engine):
         try:

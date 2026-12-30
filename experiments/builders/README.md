@@ -2,8 +2,10 @@
 
 For a trusted Linux machine you already own, see
 [check, cancel and retrieve a linked build over SSH](remote.md).
-For the default `--remote` placement, [preview CodeBuild offline](remote.md#serverless-preview).
-The [latency gate](latency/README.md) needs laptop trials before a warm lease decision.
+For the default `--remote` placement, preview [CodeBuild setup](serverless/README.md)
+and [one submission](remote.md#serverless-preview) offline. The
+[two-worktree measurement harness](latency/README.md#collect-a-trial)
+collects cold and seeded trials on a registered SSH host.
 
 ## Local baseline
 
