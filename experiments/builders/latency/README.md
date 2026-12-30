@@ -58,8 +58,9 @@ because that placement has no live provider. On the laptop to be judged:
 2. Use a prebuilt [native recorder](../client/README.md) and leave the laptop
    otherwise idle. Use the Python that wrote the baseline; the system
    strings must match.
-3. Run each mode in turn with the same `--wait` and `--poll`. Use a private
-   directory for one comparison and keep every raw file in it:
+3. Run both modes with the same client binary, Python version, `--pairs`,
+   `--wait` and `--poll`. `decide.py` rejects differences in these settings.
+   Use a private directory for one comparison and keep every raw file in it:
 
 ```sh
 m=experiments/builders/latency/measure.py

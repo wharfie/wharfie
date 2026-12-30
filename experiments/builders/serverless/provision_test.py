@@ -68,6 +68,7 @@ class Fake:
             name=NAME, serviceRole=f'arn:aws:iam::{ACCOUNT}:role/{NAME}-supervisor',
             timeoutInMinutes=5, queuedTimeoutInMinutes=5, concurrentBuildLimit=1, autoRetryLimit=0,
             source=dict(type='NO_SOURCE', buildspec=source['BuildSpec']),
+            cache=dict(type='NO_CACHE'), projectVisibility='PRIVATE',
             artifacts=dict(type='NO_ARTIFACTS'),
             logsConfig=dict(cloudWatchLogs=dict(status='DISABLED'), s3Logs=dict(status='DISABLED')),
             environment=dict(
@@ -293,6 +294,9 @@ class Lifecycle(unittest.TestCase):
 
     def test_changed_project_or_role_is_not_ready(self):
         tool = self.created()
+        for change in (dict(projectVisibility='PUBLIC_READ'), dict(cache=dict(type='LOCAL'))):
+            with patch.dict(self.port.live['project'], change):
+                self.assertFalse(tool.inventory()['ready'])
         self.port.live['project']['environment']['fleet'] = dict(fleetArn='idle')
         self.port.attached = [dict(PolicyName='Administrator')]
         result = tool.inventory()
@@ -353,6 +357,9 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(tool.record()['state'], 'deleting')
         self.port.runs[NAME + ':one'] = True
         self.assertEqual(tool.teardown(tool.digest)['state'], 'closed')
+        self.port.live = dict(bucket={})
+        with self.assertRaisesRegex(ValueError, 'cleanup no longer confirmed'):
+            tool.teardown(tool.digest)
         self.assertEqual(self.port.count('delete-stack'), 1)
 
     def test_teardown_keeps_the_recorded_plan_after_configuration_changes(self):

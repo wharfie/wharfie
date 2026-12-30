@@ -304,9 +304,12 @@ class Setup:
                              self.plan['supervisor'], 'LINUX_CONTAINER', 'BUILD_GENERAL1_MEDIUM',
                              'SERVICE_ROLE', True, 'NO_SOURCE', properties['Source']['BuildSpec'],
                              'NO_ARTIFACTS', 'DISABLED', 'DISABLED']
+                and project.get('cache', {}).get('type') == 'NO_CACHE'
+                and project.get('projectVisibility') == 'PRIVATE'
                 and not any((env.get('fleet'), env.get('environmentVariables'), project.get('webhook'),
-                             project.get('vpcConfig', {}).get('vpcId'), project.get('autoRetryLimit'),
-                             project.get('secondarySources'), project.get('secondaryArtifacts'))))
+                              project.get('vpcConfig', {}).get('vpcId'), project.get('autoRetryLimit'),
+                             project.get('buildBatchConfig'), project.get('secondarySources'),
+                             project.get('secondaryArtifacts'))))
 
     def problems(self, stack, live):
         found = [name + ' is absent' for name, value in live.items() if value is None]
@@ -334,6 +337,11 @@ class Setup:
         problems = self.problems(stack, live)
         stored = self.stored() if live['bucket'] is not None else []
         row = self.record()
+        if row['state'] == 'closed':
+            require(stack and stack['StackStatus'] == 'DELETE_COMPLETE'
+                    and all(v is None for v in live.values()) and all(builds.values())
+                    and not self.unsettled(), 'cleanup no longer confirmed')
+            problems = []
         return dict(kind='wharfie.builder.codebuild-inventory.v1', project=self.plan['project'],
                     destination=self.plan['destination'], digest=self.digest, state=row['state'],
                     ready=row['state'] == 'requested' and not problems, problems=problems,

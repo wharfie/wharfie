@@ -337,6 +337,7 @@ class MeasureBindTests(Case):
         seed = SEED if mode == 'seeded' else None
         rows = [dict(record='header', kind=measure.RAW, schemaVersion=1, evidence=evidence, run=run,
                       mode=mode, seed=seed, placement='host-forge', system=SYSTEM, pairs=5,
+                      client_sha256='ab' * 32, python='3.13.0', wait_s=960, poll_s=0.5,
                      baseline=hashlib.sha256(BASELINE.read_bytes()).hexdigest())]
         for edit in range(edits):
             broken = edit % 2 == 0

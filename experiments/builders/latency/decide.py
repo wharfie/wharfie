@@ -212,7 +212,8 @@ def load_trial(path, baseline):
         ('elapsed_p90', measured['elapsed_s']['p90'] > ELAPSED_P90_S),
         ('compute_spend', compute > MICROS_PER_USEFUL_EDIT * len(edits)),
         ('laptop_cpu', cpu * LAPTOP_CPU_FACTOR > baseline['cpu_s'])) if bad]
-    return dict(mode=mode, plan=plans[0], jobs=edits[0]['jobs'], submissions=[r['submission'] for r in edits],
+    return dict(mode=mode, plan=plans[0], jobs=edits[0]['jobs'], capture=header.get('capture'),
+                submissions=[r['submission'] for r in edits],
                 report=dict(sha256=digest, missed=missed, warm=measured,
                             laptop_cpu_reduction=float(1 - cpu / baseline['cpu_s']),
                             usd_per_useful_edit=compute / len(edits) / 1e6, useful_edits=len(edits),
@@ -231,8 +232,8 @@ def decide(baseline_path, trial_paths):
         trial = load_trial(path, baseline)
         modes = placements.setdefault(trial['plan']['placement'], {})
         need(trial['mode'] not in modes, f'{path}: second {trial["mode"]} trial for one placement')
-        need(all((other['plan'], other['jobs']) == (trial['plan'], trial['jobs']) for other in modes.values()),
-             f'{path}: cold and seeded trials used different setups')
+        need(all(other[key] == trial[key] for other in modes.values() for key in ('plan', 'jobs', 'capture')),
+              f'{path}: cold and seeded trials used different setups')
         need(submissions.isdisjoint(trial['submissions'])
              and len(set(trial['submissions'])) == len(trial['submissions']), f'{path}: reused submission')
         submissions.update(trial['submissions'])

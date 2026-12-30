@@ -412,7 +412,9 @@ def bind(raw, baseline, billing, rustc, output):
     host = checks[0]['events'][-1]['capability']
     need(host['placement'] == header['placement'] and host['profile'] == header['profile']
          and all(row['events'][-1]['capability'] == host
-                 and row['events'][-1]['reply']['placement'] == host['placement'] for row in checks),
+                 and row['events'][-1]['reply']['placement'] == host['placement']
+                 and row['events'][-1]['reply']['check']['image'] == header['profile']['image']
+                 for row in checks),
          f'{raw}: host changed')
     rust = rustc.read_text()
     need({f"release: {host['rust']}", f"host: {host['target']}"} <= set(rust.splitlines()),
@@ -420,6 +422,7 @@ def bind(raw, baseline, billing, rustc, output):
     trial = [dict(kind='wharfie.builder.latency-trial', schemaVersion=1, evidence=header['evidence'],
                   mode=header['mode'], seed=header['seed'], baseline=header['baseline'],
                   system=header['system'], rust=rust, gcc=host['gcc'], glibc=host['glibc'],
+                  capture={k: header[k] for k in ('client_sha256', 'python', 'wait_s', 'poll_s', 'pairs')},
                   raw=digest, billing=bill_digest)]
     trial += [trial_row(row, bill['compute_micros'][row['submission']]) for row in checks]
     trial.append(dict(waste_micros=waste, other_micros=bill['other_micros']))

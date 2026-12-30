@@ -36,7 +36,10 @@
           "Ref": "BucketName"
         },
         "Tags": [
-          {"Key": "wharfie:stack-id", "Value": {"Ref": "AWS::StackId"}}
+          {
+            "Key": "wharfie:stack-id",
+            "Value": { "Ref": "AWS::StackId" }
+          }
         ],
         "PublicAccessBlockConfiguration": {
           "BlockPublicAcls": true,
@@ -113,7 +116,10 @@
           "Fn::Sub": "${ProjectName}-supervisor"
         },
         "Tags": [
-          {"Key": "wharfie:stack-id", "Value": {"Ref": "AWS::StackId"}}
+          {
+            "Key": "wharfie:stack-id",
+            "Value": { "Ref": "AWS::StackId" }
+          }
         ],
         "AssumeRolePolicyDocument": {
           "Version": "2012-10-17",
@@ -183,7 +189,10 @@
           "Ref": "ProjectName"
         },
         "Tags": [
-          {"Key": "wharfie:stack-id", "Value": {"Ref": "AWS::StackId"}}
+          {
+            "Key": "wharfie:stack-id",
+            "Value": { "Ref": "AWS::StackId" }
+          }
         ],
         "ServiceRole": {
           "Fn::GetAtt": ["Role", "Arn"]
