@@ -24,6 +24,43 @@ impl Manifest {
         let hash = digest(&serde_json::to_vec(&self.excluded).unwrap());
         std::mem::replace(&mut self.excluded, BTreeSet::from([hash]))
     }
+
+    // Refuse selected source that the receiver would refuse. Excluded paths
+    // are never transferred, so this rule does not apply to them.
+    pub fn dispatchable(&self) -> Result<()> {
+        for path in self.files.keys() {
+            ensure!(
+                dispatch_path(path),
+                "unsupported source path for dispatch; use only letters, digits, _ and - \
+                 in directory names and before .rs: {path}"
+            );
+        }
+        Ok(())
+    }
+}
+
+// Keep this equal to the source path rule in ../../worker.py (snapshot).
+fn dispatch_path(path: &str) -> bool {
+    if matches!(path, "Cargo.toml" | "Cargo.lock" | "src/app.json") {
+        return true;
+    }
+    let valid = |name: &str, limit: usize| {
+        (1..=limit).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let Some(module) = path
+        .strip_prefix("src/")
+        .and_then(|p| p.strip_suffix(".rs"))
+    else {
+        return false;
+    };
+    let mut parts = module.split('/');
+    path.rfind('/').is_some_and(|parent| parent < 512)
+        && path.matches('/').count() < 32
+        && parts.next_back().is_some_and(|stem| valid(stem, 252))
+        && parts.all(|directory| valid(directory, 255))
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]

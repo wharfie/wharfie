@@ -15,10 +15,10 @@ import unittest
 from unittest.mock import patch
 
 from artifact.receive import HEADER, LOADER, PROGRAM
-from dispatch import check_receipt, decode, encode, pack
+from dispatch import check_receipt, decode, encode, pack, recording
 from remote import Host
 from supervisor import Supervisor
-from worker import FIXTURE, MIB, TARGET, sha
+from worker import FIXTURE, MIB, TARGET, sha, snapshot
 
 
 HERE = Path(__file__).resolve().parent
@@ -73,6 +73,117 @@ class Dispatch(unittest.TestCase):
                               cwd=self.app, env={'HOME': str(self.root), 'PATH': ''},
                               stdout=subprocess.DEVNULL)
         return Host(self.state, name)
+
+    def client(self, *args):
+        return subprocess.run([CLIENT, *args], cwd=self.app, env={'HOME': str(self.root), 'PATH': ''},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def recorded(self, *args):
+        result = self.client(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return decode(result.stdout)
+
+    def placements(self):
+        profile = dict(self.config['profile'], destination='111111111111/us-east-1')
+        (self.state / 'serverless.json').write_bytes(encode(profile))
+        return ('--host', 'forge'), ('--remote',)
+
+    def add(self, name, data=b''):
+        path = self.app / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def assert_dispatch_refused(self, placements, reason):
+        before = sorted(self.state.iterdir())
+        for placement in placements:
+            for recipe in ('check', 'build'):
+                for args in (('plan', recipe), (recipe, '--submission', 'refused')):
+                    with self.subTest(args=args, placement=placement):
+                        result = self.client(*args, *placement, '--for-dispatch')
+                        self.assertEqual((result.returncode, result.stdout), (1, b''))
+                        self.assertIn(reason, result.stderr)
+                        self.assertEqual(sorted(self.state.iterdir()), before)
+
+    def test_source_the_worker_refuses_never_becomes_a_dispatch_plan_or_job(self):
+        placements = self.placements()
+        for i, name in enumerate(['src/words.generated.rs', 'src/gen.v1/words.rs',
+                                  'src/a/gen.v1/b/words.rs', 'src/part.rs/mod.rs',
+                                  'src/two words.rs', 'src/a/b+c.rs']):
+            with self.subTest(name=name):
+                self.add(name)
+                # An ordinary recording still accepts the name. Its real bytes
+                # show that the worker's own rule refuses the same path.
+                key = f'local-{i}'
+                receipt = self.recorded('check', '--host', 'forge', '--submission', key)
+                job = self.state / ('job-' + key)
+                self.assertIn(name, decode((job / 'request').read_bytes())['manifest']['files'])
+                with self.assertRaisesRegex(ValueError, 'unsupported source path'):
+                    snapshot(job, receipt, self.config['profile'], 'host-forge')
+                self.assert_dispatch_refused(placements, b'unsupported source path')
+                top = self.app / 'src' / Path(name).parts[1]
+                shutil.rmtree(top) if top.is_dir() else top.unlink()
+
+    def test_dispatch_and_worker_share_the_same_path_limits(self):
+        placements = self.placements()
+        wide = 'src/' + 'd' * 255 + '/'
+        longest = wide + 'e' * 251 + '/' + 'f' * 252 + '.rs'  # containing directory: 511
+        deepest = 'src/' + 'n/' * 30 + 'x.rs'  # 31 slashes
+        names = {'src/words_generated.rs', 'src/a-b/_/9.rs', longest, deepest}
+        for name in names:
+            self.add(name)
+        for i, placement in enumerate(placements):
+            for recipe in ('check', 'build'):
+                with self.subTest(placement=placement, recipe=recipe):
+                    key = f'{recipe}-{i}'
+                    plan = self.recorded('plan', recipe, *placement, '--for-dispatch')
+                    self.recorded(recipe, *placement, '--for-dispatch', '--plan', plan['digest'],
+                                  '--submission', key)
+                    job, receipt, plan = recording(self.state, key)
+                    self.assertLessEqual(names, plan['manifest']['files'].keys())
+                    pack(job, receipt, plan['profile'], plan['placement'])  # the worker accepts it
+        host = Host(self.state, 'build-0')
+        packet = decode(pack(host.job, host.receipt, host.profile, host.placement))
+        for old, new in [(longest, wide + 'e' * 252 + '/x.rs'),
+                         (deepest, 'src/' + 'n/' * 31 + 'x.rs')]:
+            with self.subTest(new=new):
+                # One past the limit fails at the receiver, even in a forged request...
+                plan = decode(packet['request'])
+                files = plan['manifest']['files']
+                files[new] = files.pop(old)
+                plan['manifest']['files'] = dict(sorted(files.items()))
+                request = encode(plan)
+                forged = dict(packet, request=request.decode(),
+                              receipt=dict(packet['receipt'], digest=sha(request)))
+                with self.assertRaisesRegex(ValueError, 'unsupported source path'):
+                    self.service.admit(encode(forged))
+                # ...and in the recorder, before anything is saved.
+                self.add(new)
+                self.assert_dispatch_refused(placements, b'deep input tree')
+                (self.app / new).unlink()
+                (self.app / new).parent.rmdir()
+        self.service.tick()  # the many client runs above can outlast one heartbeat
+        self.assertEqual(self.service.admit(encode(packet))['state'], 'queued')
+
+    def test_excluded_names_do_not_block_dispatch_or_leave_the_laptop(self):
+        marker = b'excluded-marker'
+        names = ['src/private.generated.rs', 'src/scratch.v1/words.rs', 'src/credentials.old.rs',
+                 'src/.hidden.rs', 'src/notes.v1/words.txt']
+        for name in names:
+            self.add(name, marker)
+        self.add('.gitignore', b'/target/\n/src/private.generated.rs\n/src/scratch.v1/\n')
+        self.add('src/words_generated.rs')
+        plan = self.recorded('plan', 'check', '--host', 'forge', '--for-dispatch')
+        self.assertLessEqual({'src/private.generated.rs', 'src/scratch.v1', 'src/credentials.old.rs',
+                              'src/.hidden.rs', 'src/notes.v1/words.txt'}, set(plan['localExclusions']))
+        host = self.record()
+        self.assertEqual(set(host.plan['manifest']['files']),
+                         {'Cargo.toml', 'Cargo.lock', 'src/app.json', 'src/main.rs',
+                          'src/words_generated.rs'})
+        data = pack(host.job, host.receipt, host.profile, host.placement)
+        for private in [marker, base64.b64encode(marker), b'private.generated', b'scratch.v1',
+                        b'credentials.old', b'.hidden', b'notes.v1']:
+            self.assertNotIn(private, data)
+        self.assertEqual(self.service.admit(data)['state'], 'queued')
 
     def test_dispatch_requires_a_separate_authorization_and_no_placement_fallback(self):
         with self.assertRaisesRegex(ValueError, 'not authorized'):

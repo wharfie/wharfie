@@ -593,3 +593,62 @@ fn identical_concurrent_requests_publish_one_complete_recording() {
         4
     );
 }
+
+#[test]
+fn dispatch_refuses_unsupported_source_paths_before_publishing() {
+    let f = Fixture::new();
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(&f.state)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries();
+    fs::create_dir_all(f.app.join("src/nested/gen.v1")).unwrap();
+    for path in ["src/words.generated.rs", "src/nested/gen.v1/words.rs"] {
+        write(&f.app, path, "");
+        for placement in [&["--remote"][..], &["--host", "forge"]] {
+            for recipe in ["check", "build"] {
+                for args in [&["plan", recipe][..], &[recipe, "--submission", "bad"]] {
+                    let args = [args, placement, &["--for-dispatch"]].concat();
+                    let out = f.command(&args).output().unwrap();
+                    assert_eq!(out.status.code(), Some(1));
+                    assert!(out.stdout.is_empty());
+                    let error = String::from_utf8(out.stderr).unwrap();
+                    assert!(
+                        error.contains("unsupported source path") && error.contains(path),
+                        "{error}"
+                    );
+                    assert_eq!(entries(), before);
+                }
+            }
+        }
+        fs::remove_file(f.app.join(path)).unwrap();
+    }
+    // Ignoring the file is an explicit choice and its name stays local.
+    write(&f.app, "src/words.generated.rs", "");
+    write(&f.app, ".gitignore", "*.generated.rs\n");
+    write(&f.app, "src/words_generated.rs", "");
+    let plan = f.ok(&["plan", "check", "--remote", "--for-dispatch"]);
+    let files = plan["plan"]["manifest"]["files"].as_object().unwrap();
+    assert_eq!(files.len(), 5);
+    assert!(files.contains_key("src/words_generated.rs"));
+    assert!(!plan["plan"].to_string().contains("words.generated"));
+    assert!(
+        plan["localExclusions"]
+            .to_string()
+            .contains("src/words.generated.rs")
+    );
+}
+
+#[test]
+fn ordinary_recordings_keep_accepting_dotted_source_names() {
+    let f = Fixture::new();
+    write(&f.app, "src/words.generated.rs", "");
+    let plan = f.ok(&["plan", "check", "--remote"]);
+    let files = &plan["plan"]["manifest"]["files"];
+    assert!(files.get("src/words.generated.rs").is_some());
+    f.ok(&["check", "--remote", "--submission", "ordinary"]);
+}

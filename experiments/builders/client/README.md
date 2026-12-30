@@ -11,6 +11,24 @@ For an explicitly transferable recording use [the dispatch procedure](../remote.
 instead. `--for-dispatch` changes the policy and digest; ordinary recordings
 are never transferable. Use `remote.py` for remote state and cancellation.
 
+`--for-dispatch` also applies the worker's source path rule, for previews
+and direct recordings of both recipes on either placement:
+
+- Below `src/`, directory names and module names (before `.rs`) contain only
+  ASCII letters, digits, `_` and `-`. `src/words_generated.rs` is accepted;
+  `src/words.generated.rs` and `src/gen.v1/words.rs` are refused.
+- A directory name has at most 255 characters and a module name 252. The
+  path of the containing directory has at most 511 characters, and the
+  complete path at most 31 slashes.
+
+One unsupported file refuses the whole request before a plan or job is
+saved; the client never drops it to continue. Rename the file, or ignore it
+if the app does not need it. The rule covers selected files only. Ignored,
+hidden and credential-named files are still excluded and listed locally, as
+are files other than `.rs` modules and `src/app.json`. Recordings without
+`--for-dispatch` still accept other printable ASCII names within the same
+length and depth limits.
+
 From this directory on Apple silicon macOS or Linux, build once with Rust
 1.100.1:
 
