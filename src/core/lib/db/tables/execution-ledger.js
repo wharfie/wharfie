@@ -4204,11 +4204,85 @@ function hasExactUncertaintyEventLink(input) {
 }
 
 /**
+ * Reconstruct the blocked projections through the head immediately before
+ * reconciliation. Only consume history already verified by applyEvent (including
+ * delivery decisions, cancellation authority, fences and request digests).
+ * Rejections advance only the run; one intent may also advance the invocation
+ * and cursor. Neither can change the physical attempt.
+ * @param {ReturnType<typeof eventSnapshots>} snapshots - Exact uncertainty snapshots.
+ * @param {Record<string, any>[] | Map<number, Record<string, any>>} events - Verified history or fold prefix.
+ * @param {number} throughSequence - Inclusive pre-reconciliation head.
+ * @returns {{run: Record<string, any>, invocation: Record<string, any>, cursor: Record<string, any>} | undefined} - Exact blocked projections, or no valid link.
+ */
+export function projectWorkflowActivityUncertainty(
+  snapshots,
+  events,
+  throughSequence,
+) {
+  const { attempt } = snapshots;
+  let { run, invocation, workflowCursor: cursor } = snapshots;
+  if (
+    !attempt ||
+    !cursor ||
+    !Number.isSafeInteger(throughSequence) ||
+    throughSequence < run.lastSequence
+  ) {
+    return undefined;
+  }
+  while (run.lastSequence < throughSequence) {
+    const sequence = run.lastSequence + 1;
+    const event = Array.isArray(events)
+      ? events[sequence - 1]
+      : events.get(sequence);
+    if (
+      !event ||
+      event.sequence !== sequence ||
+      event.observed_at < run.updatedAt
+    ) {
+      return undefined;
+    }
+    const { payload } = event;
+    const advance = { lastSequence: sequence, updatedAt: event.observed_at };
+    run = { ...run, version: run.version + 1, ...advance };
+    if (event.type === 'workflow-signal-rejected') {
+      const { signalDelivery } = payload;
+      if (
+        signalDelivery?.status !== WorkflowSignalDeliveryStatus.REJECTED ||
+        !sameSnapshot(payload, { run, signalDelivery })
+      ) {
+        return undefined;
+      }
+      continue;
+    }
+    if (event.type !== 'workflow-cancellation-requested') return undefined;
+    const { cancellationRequest } = payload.run;
+    if (
+      !cancellationRequest ||
+      Object.hasOwn(run, 'cancellationRequest') ||
+      Object.hasOwn(invocation, 'cancellationRequest') ||
+      Object.hasOwn(attempt, 'cancellationRequest')
+    ) {
+      return undefined;
+    }
+    run.cancellationRequest = cancellationRequest;
+    invocation = {
+      ...invocation,
+      version: invocation.version + 1,
+      ...advance,
+      cancellationRequest,
+    };
+    cursor = { ...cursor, version: cursor.version + 1, ...advance };
+    if (!sameSnapshot(payload, { run, invocation, workflowCursor: cursor })) {
+      return undefined;
+    }
+  }
+  return { run, invocation, cursor };
+}
+
+/**
  * Prove that a workflow reconciliation addresses the exact cursor-bound
- * uncertainty boundary which retained its stopped physical attempt. Workflow
- * history cannot advance while this cursor is blocked, so every authoritative
- * snapshot must still be byte-identical to the cited event.
- * @param {{run: Record<string, any>, invocation: Record<string, any>, workflowCursor: Record<string, any>, attempt: Record<string, any>, reconciliation: Record<string, any>, uncertaintyEvent?: Record<string, any>, runId: string}} input - Current workflow state and claimed uncertainty evidence.
+ * uncertainty boundary which retained its stopped physical attempt.
+ * @param {{run: Record<string, any>, invocation: Record<string, any>, workflowCursor: Record<string, any>, attempt: Record<string, any>, reconciliation: Record<string, any>, uncertaintyEvent?: Record<string, any>, events: Record<string, any>[] | Map<number, Record<string, any>>, runId: string}} input - Current workflow state and claimed uncertainty evidence.
  * @returns {boolean} - Whether the retained workflow uncertainty event is exact.
  */
 function hasExactWorkflowActivityUncertaintyEventLink(input) {
@@ -4235,56 +4309,10 @@ function hasExactWorkflowActivityUncertaintyEventLink(input) {
   const snapshots = eventSnapshots(uncertaintyEvent, runId);
   const uncertaintyCursor = snapshots.workflowCursor;
   const uncertaintyAttempt = snapshots.attempt;
-  const advance = run.lastSequence - uncertaintyEvent.sequence;
-  const unchangedSinceUncertainty =
-    advance === 0 &&
-    sameSnapshot(snapshots.run, run) &&
-    sameSnapshot(snapshots.invocation, invocation) &&
-    Boolean(
-      uncertaintyCursor && sameSnapshot(uncertaintyCursor, workflowCursor),
-    );
-  const cancellationRequest = run.cancellationRequest;
-  const advancedOnlyByCancellation = Boolean(
-    advance === 1 &&
-    uncertaintyCursor &&
-    cancellationRequest &&
-    !Object.prototype.hasOwnProperty.call(
-      snapshots.run,
-      'cancellationRequest',
-    ) &&
-    !Object.prototype.hasOwnProperty.call(
-      snapshots.invocation,
-      'cancellationRequest',
-    ) &&
-    !Object.prototype.hasOwnProperty.call(
-      uncertaintyAttempt || {},
-      'cancellationRequest',
-    ) &&
-    hasSameCanonicalJson(invocation.cancellationRequest, cancellationRequest) &&
-    hasSameCanonicalJson(run, {
-      ...cloneJsonObject(snapshots.run, 'uncertain workflow run'),
-      version: snapshots.run.version + 1,
-      lastSequence: run.lastSequence,
-      updatedAt: run.updatedAt,
-      cancellationRequest,
-    }) &&
-    hasSameCanonicalJson(invocation, {
-      ...cloneJsonObject(snapshots.invocation, 'uncertain workflow invocation'),
-      version: snapshots.invocation.version + 1,
-      lastSequence: invocation.lastSequence,
-      updatedAt: invocation.updatedAt,
-      cancellationRequest,
-    }) &&
-    hasSameCanonicalJson(workflowCursor, {
-      ...cloneJsonObject(uncertaintyCursor, 'uncertain workflow cursor'),
-      version: uncertaintyCursor.version + 1,
-      lastSequence: workflowCursor.lastSequence,
-      updatedAt: workflowCursor.updatedAt,
-    }) &&
-    run.lastSequence === invocation.lastSequence &&
-    run.lastSequence === workflowCursor.lastSequence &&
-    run.updatedAt === invocation.updatedAt &&
-    run.updatedAt === workflowCursor.updatedAt,
+  const expected = projectWorkflowActivityUncertainty(
+    snapshots,
+    input.events,
+    run.lastSequence,
   );
   return Boolean(
     uncertaintyCursor &&
@@ -4311,7 +4339,10 @@ function hasExactWorkflowActivityUncertaintyEventLink(input) {
       uncertaintyAttempt.abandonment,
     ) &&
     hasSameCanonicalJson(invocation.uncertainty, attempt.abandonment) &&
-    (unchangedSinceUncertainty || advancedOnlyByCancellation) &&
+    expected &&
+    sameSnapshot(expected.run, run) &&
+    sameSnapshot(expected.invocation, invocation) &&
+    sameSnapshot(expected.cursor, workflowCursor) &&
     sameSnapshot(uncertaintyAttempt, attempt),
   );
 }
@@ -7838,6 +7869,7 @@ async function applyEvent(
           attempt: currentAttempt,
           reconciliation,
           uncertaintyEvent: uncertaintyBySequence,
+          events: state.eventsBySequence,
           runId,
         }) ||
         !hasSameCanonicalJson(workflowCursor, materializedTerminal.cursor) ||
@@ -19433,6 +19465,7 @@ export function createExecutionLedger({
           uncertaintySequence,
         },
         uncertaintyEvent,
+        events: state.events,
         runId: common.runId,
       })
     ) {

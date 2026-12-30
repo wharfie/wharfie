@@ -19,6 +19,7 @@ import {
   WorkflowSignalWaitStatus,
   WorkflowTimerStatus,
   normalizeWorkflowRetirement,
+  projectWorkflowActivityUncertainty,
 } from '../../lib/db/tables/execution-ledger.js';
 import {
   LedgerServiceOwnerKind,
@@ -688,15 +689,20 @@ function workflowCursorGuard(cursor) {
 }
 
 /**
- * Reconstruct the exact blocked workflow authority represented by one
- * uncertainty event. This accepts historical snapshots so response-loss
- * replay remains possible after the current cursor has advanced.
+ * Keep the uncertainty event and physical fence fixed, but reconstruct the
+ * run and cursor guards at the original reconciliation boundary on replay.
  * @param {Record<string, any>} view - Verified complete run history.
  * @param {Record<string, any>} event - Candidate uncertainty event.
+ * @param {number} throughSequence - Last event before the reconciliation.
  * @param {string} label - Diagnostic boundary.
- * @returns {{run: Record<string, any>, cursor: Record<string, any>, invocation: Record<string, any>, attempt: Record<string, any>, uncertaintyEvent: Record<string, any>}} - Exact historical uncertainty authority.
+ * @returns {{run: Record<string, any>, cursor: Record<string, any>, invocation: Record<string, any>, attempt: Record<string, any>, uncertaintyEvent: Record<string, any>} | undefined} - Exact authority if the workflow remained blocked.
  */
-function getWorkflowUncertaintyAuthorityFromEvent(view, event, label) {
+function getWorkflowUncertaintyAuthorityFromEvent(
+  view,
+  event,
+  throughSequence,
+  label,
+) {
   const run = event?.payload?.run;
   const cursor = event?.payload?.workflowCursor;
   const invocation = event?.payload?.invocation;
@@ -746,7 +752,12 @@ function getWorkflowUncertaintyAuthorityFromEvent(view, event, label) {
       `${label} has inconsistent workflow uncertainty authority.`,
     );
   }
-  return { run, cursor, invocation, attempt, uncertaintyEvent: event };
+  const projected = projectWorkflowActivityUncertainty(
+    event.payload,
+    view.events,
+    throughSequence,
+  );
+  return projected && { ...projected, attempt, uncertaintyEvent: event };
 }
 
 /**
@@ -802,9 +813,11 @@ function getWorkflowReconciliationAuthority(view, reconciliationId) {
     const authority = getWorkflowUncertaintyAuthorityFromEvent(
       view,
       uncertaintyEvent,
+      reconciliationEvent.sequence - 1,
       'Retained workflow reconciliation',
     );
     if (
+      !authority ||
       reconciliation.invocationId !== authority.invocation.invocationId ||
       reconciliation.attemptId !== authority.attempt.attemptId ||
       reconciliation.generation !== authority.attempt.generation ||
@@ -852,9 +865,11 @@ function getWorkflowReconciliationAuthority(view, reconciliationId) {
   const authority = getWorkflowUncertaintyAuthorityFromEvent(
     view,
     uncertaintyEvent,
+    view.run.lastSequence,
     'Current workflow',
   );
   if (
+    !authority ||
     !hasSameCanonicalJson(authority.run, view.run) ||
     !hasSameCanonicalJson(authority.cursor, cursor) ||
     !hasSameCanonicalJson(authority.invocation, invocation) ||
