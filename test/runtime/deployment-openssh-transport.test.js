@@ -2,6 +2,7 @@ import { Readable } from 'node:stream';
 
 import { describe, expect, it, jest } from '@jest/globals';
 
+import { createBoundedProcessRunner } from '../../src/core/runtime/bounded-process.js';
 import {
   DEPLOYMENT_OPENSSH_MAX_DURATION_MILLISECONDS,
   DEPLOYMENT_OPENSSH_MAX_OUTPUT_BYTES,
@@ -16,6 +17,10 @@ const PRIVATE_KEY_PATH =
   '/Users/example/Library/Application Support/wharfie/id_ed25519';
 const KNOWN_HOSTS_PATH =
   '/Users/example/Library/Application Support/wharfie/known_hosts';
+const hostedRunner =
+  process.env.GITHUB_ACTIONS === 'true' &&
+  process.env.RUNNER_ENVIRONMENT === 'github-hosted';
+const itOnHostedRunner = hostedRunner ? it : it.skip;
 const FINITE_OUTCOME = Object.freeze({
   status: 'exited',
   exitCode: 0,
@@ -25,7 +30,7 @@ const FINITE_OUTCOME = Object.freeze({
   stderr: Buffer.alloc(0),
 });
 
-function makeFixture() {
+function makeFixture(overrides = {}) {
   const run = jest.fn(
     async (/** @type {unknown} */ _request) => FINITE_OUTCOME,
   );
@@ -35,8 +40,31 @@ function makeFixture() {
     privateKeyPath: PRIVATE_KEY_PATH,
     knownHostsPath: KNOWN_HOSTS_PATH,
     runProcess,
+    ...overrides,
   });
   return { run, runProcess, transport };
+}
+
+/**
+ * Parse just the captured option with no user configuration, identity or
+ * remote command. `ssh -G` prints the configuration without connecting.
+ * @param {string} option
+ */
+async function parseKnownHostsOption(option) {
+  const outcome = await createBoundedProcessRunner().run({
+    file: DEPLOYMENT_OPENSSH_PATH,
+    args: ['-G', '-F', '/dev/null', '-o', option, '203.0.113.10'],
+    environment: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/bin:/bin' },
+    stdin: null,
+    timeoutMilliseconds: 10_000,
+    maximumStdoutBytes: 64 * 1024,
+    maximumStderrBytes: 8 * 1024,
+  });
+  expect(outcome).toMatchObject({ status: 'exited', exitCode: 0 });
+  return outcome.stdout
+    .toString('utf8')
+    .split('\n')
+    .filter((line) => line.startsWith('userknownhostsfile '));
 }
 
 function makeRequest(overrides = {}) {
@@ -175,7 +203,7 @@ describe('deployment OpenSSH transport', () => {
         '-o',
         'Tunnel=no',
         '-o',
-        `UserKnownHostsFile=${KNOWN_HOSTS_PATH}`,
+        `UserKnownHostsFile="${KNOWN_HOSTS_PATH}"`,
         '-o',
         'UpdateHostKeys=no',
         '-o',
@@ -199,6 +227,32 @@ describe('deployment OpenSSH transport', () => {
       maximumStderrBytes: 8 * 1024,
     });
   });
+
+  async function checkPinnedPath() {
+    // Doubled spaces distinguish a literal path even on clients that join
+    // separate list entries with one space in the configuration dump.
+    const spacedPath = '/tmp/Application  Support/wharfie/known_hosts';
+    const literalPath = "/tmp/Ada's  #1 $HOME dir\\data/known_hosts";
+    const prefix = 'UserKnownHostsFile=';
+    for (const knownHostsPath of [spacedPath, literalPath]) {
+      const { run, transport } = makeFixture({ knownHostsPath });
+      await transport.runRemoteArgv(makeRequest());
+      const call = run.mock.calls[0][0];
+      const { args } = /** @type {{args: string[]}} */ (call);
+      const options = args.filter((arg) => arg.startsWith(prefix));
+      expect(options).toHaveLength(1);
+      const parsed = await parseKnownHostsOption(options[0]);
+      expect(parsed).toEqual([`userknownhostsfile ${knownHostsPath}`]);
+      if (knownHostsPath === spacedPath) {
+        // Detect the original split without assuming how lists are printed.
+        const unquoted = await parseKnownHostsOption(prefix + spacedPath);
+        expect(unquoted.length).toBeGreaterThan(0);
+        expect(unquoted).not.toEqual(parsed);
+      }
+    }
+  }
+
+  itOnHostedRunner('parses one pinned path', checkPinnedPath, 45_000);
 
   it('snapshots the injected process method at construction', async () => {
     const { run, runProcess, transport } = makeFixture();
@@ -249,6 +303,56 @@ describe('deployment OpenSSH transport', () => {
       'newline in known hosts',
       { knownHostsPath: '/tmp/known\nhosts' },
       /canonical absolute local path/i,
+    ],
+    [
+      'unpaired high surrogate in known hosts',
+      { knownHostsPath: '/tmp/\ud800/known_hosts' },
+      /canonical absolute local path/i,
+    ],
+    [
+      'unpaired low surrogate in private key',
+      { privateKeyPath: '/tmp/\udc00/id_ed25519' },
+      /canonical absolute local path/i,
+    ],
+    [
+      'percent token in private key',
+      { privateKeyPath: '/tmp/%h/id_ed25519' },
+      /privateKeyPath must not contain OpenSSH/i,
+    ],
+    [
+      'environment reference in private key',
+      { privateKeyPath: '/tmp/${HOME}/id_ed25519' },
+      /privateKeyPath must not contain OpenSSH/i,
+    ],
+    [
+      'percent token in known hosts',
+      { knownHostsPath: '/tmp/%h/known_hosts' },
+      /knownHostsPath must not contain OpenSSH/i,
+    ],
+    [
+      'environment reference in known hosts',
+      { knownHostsPath: '/tmp/${HOME}/known_hosts' },
+      /knownHostsPath must not contain OpenSSH/i,
+    ],
+    [
+      'double quote in known hosts',
+      { knownHostsPath: '/tmp/a" "/tmp/b/known_hosts' },
+      /double quote or an ambiguous backslash/i,
+    ],
+    [
+      'repeated backslash in known hosts',
+      { knownHostsPath: '/tmp/a\\\\b/known_hosts' },
+      /double quote or an ambiguous backslash/i,
+    ],
+    [
+      'escaped apostrophe in known hosts',
+      { knownHostsPath: "/tmp/a\\'b/known_hosts" },
+      /double quote or an ambiguous backslash/i,
+    ],
+    [
+      'trailing backslash in known hosts',
+      { knownHostsPath: '/tmp/known_hosts\\' },
+      /double quote or an ambiguous backslash/i,
     ],
     [
       'same identity files',

@@ -8,7 +8,10 @@ import {
 } from './application-revision.js';
 import { ARTIFACT_ID_PREFIX, assertArtifactId } from './artifact-record.js';
 import { validateBuildTarget } from './build-target.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import {
+  compareCanonicalStrings,
+  sortCanonicalJsonValue,
+} from './canonical-order.js';
 import { assertDomainSeparatedSha256Id } from './content-id.js';
 import { cloneBoundedJsonObject } from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
@@ -324,7 +327,8 @@ function validateDeployment(value, valuePath) {
     }) ||
     access.allowedIpv4.some(
       (entry, index) =>
-        index > 0 && access.allowedIpv4[index - 1].localeCompare(entry) >= 0,
+        index > 0 &&
+        compareCanonicalStrings(access.allowedIpv4[index - 1], entry) >= 0,
     )
   ) {
     throw new TypeError(`${valuePath}.access is invalid.`);

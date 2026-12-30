@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from '@jest/globals';
+import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 
 import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
 import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
@@ -689,6 +689,53 @@ describe('single-node deployment status receipt', () => {
     expect(() => validateSingleNodeDeploymentStatus(falseHealth)).toThrow(
       /disposition/iu,
     );
+  });
+
+  it('requires canonical SSH source order independently of locale collation', () => {
+    const journal = makeActiveJournal();
+    const receipt = createSingleNodeDeploymentStatus({
+      journal,
+      providerObservation: providerObservation(journal),
+      guestObservation: healthyGuest(),
+    });
+    /** @param {string[]} allowedIpv4 */
+    const withSources = (allowedIpv4) => {
+      const candidate = /** @type {Record<string, any>} */ (clone(receipt));
+      candidate.deployment.access.allowedIpv4 = allowedIpv4;
+      return candidate;
+    };
+    const canonical = ['203.0.113.1/32', '203.0.113.10/32'];
+    // Thai collation ignores punctuation, which reverses these two sources.
+    // Pin that behavior instead of depending on the host's locale or ICU data.
+    const collator = new Intl.Collator('en', { ignorePunctuation: true });
+    expect(collator.compare(canonical[0], canonical[1])).toBeGreaterThan(0);
+    /**
+     * @this {string}
+     * @param {string} other
+     */
+    function compareIgnoringPunctuation(other) {
+      return collator.compare(String(this), other);
+    }
+    const localeCompare = jest
+      .spyOn(String.prototype, 'localeCompare')
+      .mockImplementation(compareIgnoringPunctuation);
+    try {
+      const validated = validateSingleNodeDeploymentStatus(
+        withSources(canonical),
+      );
+      expect(validated.deployment.access.allowedIpv4).toEqual(canonical);
+      for (const invalid of [
+        [...canonical].reverse(),
+        [canonical[0], canonical[0]],
+        [canonical[0], canonical[1], canonical[1]],
+      ]) {
+        expect(() =>
+          validateSingleNodeDeploymentStatus(withSources(invalid)),
+        ).toThrow(/access is invalid/iu);
+      }
+    } finally {
+      localeCompare.mockRestore();
+    }
   });
 
   it('rejects secret-bearing strings before publishing a receipt', () => {

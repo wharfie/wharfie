@@ -110,6 +110,8 @@ function validateLocalPath(value, valuePath) {
     typeof value !== 'string' ||
     value.length === 0 ||
     Buffer.byteLength(value, 'utf8') > MAX_LOCAL_PATH_BYTES ||
+    // A lone surrogate would become U+FFFD in the subprocess argv.
+    Buffer.from(value, 'utf8').toString('utf8') !== value ||
     value.includes('\0') ||
     value.includes('\n') ||
     value.includes('\r') ||
@@ -121,6 +123,41 @@ function validateLocalPath(value, valuePath) {
     );
   }
   return value;
+}
+
+/**
+ * Refuse path text that OpenSSH expands in both identity and known-host files.
+ * Percent tokens and `${NAME}` references would select a different file, and
+ * `${` has no escape, so neither may reach the client.
+ * @param {string} value - Canonical local path.
+ * @param {string} valuePath - Human-readable value path.
+ * @returns {string} - Path that OpenSSH uses literally.
+ */
+function requireUnexpandedPath(value, valuePath) {
+  if (value.includes('%') || value.includes('${')) {
+    throw new TypeError(
+      `${valuePath} must not contain OpenSSH % or \${ expansion syntax.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Quote one path as a single OpenSSH configuration argument. UserKnownHostsFile
+ * accepts a whitespace-separated list even when passed as one argv element.
+ * OpenSSH releases disagree on backslash escapes inside double quotes, so refuse
+ * only the text whose meaning depends on them instead of emitting an escape.
+ * @param {string} value - Canonical unexpanded local path.
+ * @param {string} valuePath - Human-readable value path.
+ * @returns {string} - Double-quoted configuration argument.
+ */
+function quoteOpenSshConfigPath(value, valuePath) {
+  if (/"|\\(?:['\\]|$)/u.test(value)) {
+    throw new TypeError(
+      `${valuePath} must not contain a double quote or an ambiguous backslash escape.`,
+    );
+  }
+  return `"${value}"`;
 }
 
 /**
@@ -219,12 +256,18 @@ export function createDeploymentOpenSshTransport(options) {
     'deploymentOpenSshTransport',
   );
   const address = validateAddress(input.address);
-  const privateKeyPath = validateLocalPath(
-    input.privateKeyPath,
+  const privateKeyPath = requireUnexpandedPath(
+    validateLocalPath(
+      input.privateKeyPath,
+      'deploymentOpenSshTransport.privateKeyPath',
+    ),
     'deploymentOpenSshTransport.privateKeyPath',
   );
-  const knownHostsPath = validateLocalPath(
-    input.knownHostsPath,
+  const knownHostsPath = requireUnexpandedPath(
+    validateLocalPath(
+      input.knownHostsPath,
+      'deploymentOpenSshTransport.knownHostsPath',
+    ),
     'deploymentOpenSshTransport.knownHostsPath',
   );
   if (privateKeyPath === knownHostsPath) {
@@ -232,6 +275,10 @@ export function createDeploymentOpenSshTransport(options) {
       'deploymentOpenSshTransport identity and known-host paths must differ.',
     );
   }
+  const knownHostsArgument = quoteOpenSshConfigPath(
+    knownHostsPath,
+    'deploymentOpenSshTransport.knownHostsPath',
+  );
   if (
     input.runProcess === null ||
     typeof input.runProcess !== 'object' ||
@@ -324,7 +371,7 @@ export function createDeploymentOpenSshTransport(options) {
     '-o',
     'Tunnel=no',
     '-o',
-    `UserKnownHostsFile=${knownHostsPath}`,
+    `UserKnownHostsFile=${knownHostsArgument}`,
     '-o',
     'UpdateHostKeys=no',
     '-o',
