@@ -17,7 +17,8 @@ ROOTS = ['application-state', 'contracts', 'deployment', 'execution', 'host',
          'ledger', 'operator', 'packaging', 'service', 'storage']
 FENCES = 'test/runtime/execution-ledger-transaction-fences.test.js'
 PROBES = {FENCES: FENCES.replace('runtime/', 'ledger/'),
-          'scripts/packaging/sea/breakpoints.js': 'scripts/packaging/sea/breakpoints.js'}
+          'scripts/packaging/sea/breakpoints.js': 'scripts/packaging/sea/breakpoints.js',
+          'test/scripts/systemd-proof-store.test.js': 'test/scripts/systemd-proof-store.test.js'}
 
 
 def git(*args):

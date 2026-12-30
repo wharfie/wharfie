@@ -22412,8 +22412,10 @@
     "scripts/layout/freeze.js",
     "scripts/layout/paths.js",
     "scripts/packaging/sea/breakpoints.js",
+    "scripts/service/systemd-proof-store.js",
     "test/ledger/execution-ledger-transaction-fences.test.js",
     "test/scripts/check-layout.test.js",
-    "test/scripts/layout-breakpoints.test.js"
+    "test/scripts/layout-breakpoints.test.js",
+    "test/scripts/systemd-proof-store.test.js"
   ]
 }
