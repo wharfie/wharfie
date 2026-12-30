@@ -308,6 +308,28 @@ async function describeFileTree(rootPath, options = {}) {
 }
 
 /**
+ * Recognize the first spelling of the app root on the selected path. Below
+ * it, even an ignored link such as dist -> src must not redirect an exclusion.
+ * @param {string} realRoot - Physical application root.
+ * @param {string} parent - Absolute, unresolved parent of an output link.
+ * @returns {Promise<boolean>} - Whether only real directories follow the root.
+ */
+async function hasDirectOutputParent(realRoot, parent) {
+  const base = path.parse(parent).root;
+  let directory = base;
+  let inApp = directory === realRoot;
+  for (const part of path.relative(base, parent).split(path.sep)) {
+    directory = path.join(directory, part);
+    if (!inApp) {
+      inApp = (await fsp.realpath(directory)) === realRoot;
+    } else if (!(await fsp.lstat(directory)).isDirectory()) {
+      return false;
+    }
+  }
+  return inApp;
+}
+
+/**
  * Build the exact top-level and caller-specific source exclusions shared by
  * source hashing and immutable snapshot creation.
  * @param {string} appDir - Application root.
@@ -341,14 +363,14 @@ async function createSourceExcludedPaths(appDir, options = {}) {
       // An explicitly selected in-app link to an external output directory
       // is generated state. Skip just that name, never traverse the link.
       // Resolve only its parent, so an alias of the app still names the link.
-      const link = path.join(
-        await fsp.realpath(path.dirname(destination)),
-        path.basename(destination),
-      );
+      const parent = path.dirname(destination);
+      const realParent = await fsp.realpath(parent);
+      const link = path.join(realParent, path.basename(destination));
       if (
         isWithin(realRoot, link) &&
         (await fsp.lstat(link)).isSymbolicLink() &&
-        (await fsp.lstat(realOutput)).isDirectory()
+        (await fsp.lstat(realOutput)).isDirectory() &&
+        (await hasDirectOutputParent(realRoot, parent))
       ) {
         excludedPaths.add(toLogicalPath(path.relative(realRoot, link)));
       }

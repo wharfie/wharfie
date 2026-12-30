@@ -641,6 +641,35 @@ export function greet(input) {
     }
   });
 
+  it.each(['src', '.'])(
+    'does not redirect an output exclusion through an ignored dist link to %s',
+    async (target) => {
+      const appDir = await makeAppFixture();
+      const runtimeRoot = await makeRuntimeFixture();
+      const external = await makeDirectory('wharfie-output-external-');
+      const logicalPath = path.posix.join(target, 'out');
+      const link = path.join(appDir, logicalPath);
+      const baseline = await createSourceTreeInput(appDir);
+      await fsp.symlink(external, link, 'dir');
+      await fsp.symlink(target, path.join(appDir, 'dist'), 'dir');
+      const direct = await createSourceTreeInput(appDir, { outputDir: link });
+      expect(direct).toEqual(baseline);
+
+      const outputDir = path.join(appDir, 'dist', 'out');
+      const message = `'${logicalPath}' must not be a symbolic link`;
+      const source = createSourceTreeInput(appDir, { outputDir });
+      await expect(source).rejects.toThrow(message);
+      await expect(
+        compileApplicationRevision({
+          appDir,
+          runtimeRoot,
+          manifest: makeManifest(),
+          operatorOutputDir: outputDir,
+        }),
+      ).rejects.toThrow(message);
+    },
+  );
+
   it('refuses to exclude the app root or follow an output link into source', async () => {
     const appDir = await makeAppFixture();
     const link = path.join(appDir, 'dist');
