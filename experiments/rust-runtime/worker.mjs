@@ -154,14 +154,18 @@ const pause = new Int32Array(new SharedArrayBuffer(4));
  */
 function transfer(operation) {
   const deadline = performance.now() + CHANNEL_WAIT_MS;
-  for (let delay = 1; ; delay = Math.min(delay * 2, 16)) {
+  let delay = 1;
+  let count;
+  do {
     try {
-      return operation();
+      count = operation();
     } catch (error) {
       if (error.code !== 'EAGAIN' || performance.now() >= deadline) throw error;
+      Atomics.wait(pause, 0, 0, delay);
+      delay = Math.min(delay * 2, 16);
     }
-    Atomics.wait(pause, 0, 0, delay);
-  }
+  } while (count === undefined);
+  return count;
 }
 
 /** @returns {any} - One length-prefixed JSON host frame. */
