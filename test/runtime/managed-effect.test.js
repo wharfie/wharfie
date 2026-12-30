@@ -815,6 +815,8 @@ for (const dbAdapter of getAdapterMatrix()) {
       }
     });
 
+    // Four effects force at least nine conflicts across twelve ledger commits.
+    // Verifying the run on each retry can exceed Jest's default 5s under coverage.
     test('completes parallel effects that conflict at every transition', async () => {
       const harness = await createHarness(dbAdapter);
       try {
@@ -886,7 +888,7 @@ for (const dbAdapter of getAdapterMatrix()) {
       } finally {
         await harness.cleanup();
       }
-    });
+    }, 15_000);
 
     for (const method of [
       'recordManagedEffectRequest',
