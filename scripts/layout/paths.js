@@ -273,8 +273,18 @@ export function selectors(files, report) {
       continue;
     let cwd = '';
     const commands = new Set();
+    // These must run on the Node-blocked hosts, not just in the bridge job.
+    const consumers = new Set([
+      'sdk/rust/tests/consumer.py',
+      'sdk/rust/tests/git_consumers_test.py',
+      'sdk/rust/tests/git_consumers.py',
+    ]);
+    let nodeFree = false;
+    let testedFixtures = false;
     for (const [i, row] of source.split('\n').entries()) {
       if (/^\s*#/u.test(row)) continue;
+      const job = /^ {2}([\w-]+):/u.exec(row);
+      if (job) nodeFree = job[1] === 'node-free';
       if (/^\s*-\s+(?:name|uses|run):/u.test(row)) cwd = '';
       const working = /^\s*working-directory:\s*['"]?([\w./-]+)/u.exec(row);
       if (working) cwd = working[1];
@@ -290,11 +300,32 @@ export function selectors(files, report) {
           report(caller, i + 1, 'command-path', match[1]);
       }
       if (caller === '.github/workflows/ci.yml') {
+        const python = /^\s*(?:-?\s*run:\s*)?python3 -B (\S+)/u.exec(row);
+        if (nodeFree && python)
+          consumers.delete(path.posix.join(cwd, python[1]));
+        // Keep fixture defaults independent of SDK-wide feature unification.
+        if (
+          cwd === 'sdk/rust' &&
+          /\bcargo\b.*--workspace\b/u.test(row) &&
+          !/--exclude\s+resident-apps\b/u.test(row)
+        )
+          report(caller, i + 1, 'rust-selector', '--exclude resident-apps');
         if (/\bcargo\b.*(?:-p|--package)\s+resident-apps\b/u.test(row)) {
           const manifest =
             /--manifest-path\s+(\S+)/u.exec(row)?.[1] ?? 'Cargo.toml';
           if (path.posix.join(cwd, manifest) !== 'sdk/rust/Cargo.toml')
             report(caller, i + 1, 'rust-selector', 'sdk/rust/Cargo.toml');
+          if (
+            /\s(?:-F|--(?:all-features|no-default-features|features))\b/u.test(
+              row,
+            )
+          )
+            report(caller, i + 1, 'rust-selector', 'resident-apps defaults');
+          if (
+            nodeFree &&
+            /\bcargo test\b.*--release\b.*--\s+--include-ignored\b/u.test(row)
+          )
+            testedFixtures = true;
         }
         if (/\bnode\s+--test\b/u.test(row)) {
           for (const match of row.matchAll(/\s([\w./*-]+\.mjs)\b/gu)) {
@@ -306,6 +337,11 @@ export function selectors(files, report) {
           }
         }
       }
+    }
+    if (caller === '.github/workflows/ci.yml') {
+      for (const missing of consumers) report(caller, 1, 'node-free', missing);
+      if (!testedFixtures)
+        report(caller, 1, 'node-free', 'resident-apps -- --include-ignored');
     }
     const gates =
       caller === '.github/workflows/ci.yml'

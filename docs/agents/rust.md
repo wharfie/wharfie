@@ -12,6 +12,10 @@ Use `resident/src/ledger/triggers/tests/health.rs`, then
 For durable identity changes run `node --test --test-timeout=60000 apps/identity.test.mjs`.
 
 Keep native fixture default features independent of SDK all-feature tests.
+Use `--workspace --exclude resident-apps` for SDK-wide runs. For changes to
+the recurring fixture or public crates, run `python3 -B tests/git_consumers_test.py`,
+`cargo fetch --locked` and `python3 -B tests/git_consumers.py` from `sdk/rust/`.
+The external consumers clone the committed tree and run with Node blocked.
 The JS bridge in `experiments/rust-runtime/` has a separate workspace and
 target directory. Check the node-free workflow on both OS families when
 changing host startup or native execution. Preserve the first consumer

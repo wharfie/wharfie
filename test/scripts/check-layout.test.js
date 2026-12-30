@@ -437,6 +437,54 @@ describe('checkout references', () => {
     ]);
   });
 
+  it('keeps external Rust consumers and ignored fixture tests on the Node-free hosts', () => {
+    const workflow = `jobs:
+  node-free:
+    steps:
+      - run: |
+          cargo test --locked --manifest-path sdk/rust/Cargo.toml --release -p resident-apps -- --include-ignored
+          python3 -B sdk/rust/tests/consumer.py --login-fixture "$RUNNER_TEMP/login-words"
+          python3 -B sdk/rust/tests/git_consumers_test.py
+          python3 -B sdk/rust/tests/git_consumers.py
+  rust-runtime:
+    steps:
+      - name: SDK
+        working-directory: sdk/rust
+        run: |
+          cargo test --locked --workspace --exclude resident-apps --all-features`;
+    /** @param {string} source */
+    function check(source) {
+      /** @type {string[]} */
+      const failures = [];
+      selectors(
+        new Map([
+          ['package.json', '{}'],
+          ['.github/workflows/ci.yml', source],
+        ]),
+        (_, line, rule, target) => {
+          if (rule === 'rust-selector' || rule === 'node-free')
+            failures.push(`${line} ${rule}: ${target}`);
+        },
+      );
+      return failures;
+    }
+    expect(check(workflow)).toEqual([]);
+    expect(
+      check(
+        workflow
+          .replace('-- --include-ignored', '--all-features')
+          .replace(' --exclude resident-apps', '')
+          .replace('python3 -B sdk/rust/tests/git_consumers.py', 'true') +
+          '\n      - run: python3 -B sdk/rust/tests/git_consumers.py',
+      ),
+    ).toEqual([
+      '5 rust-selector: resident-apps defaults',
+      '14 rust-selector: --exclude resident-apps',
+      '1 node-free: sdk/rust/tests/git_consumers.py',
+      '1 node-free: resident-apps -- --include-ignored',
+    ]);
+  });
+
   it('checks the working contents of real tracked files, including strict implementation roots', () => {
     const dir = mkdtempSync(path.join(process.cwd(), 'tmp-layout-'));
     /** @param {string} name @param {string} text */
