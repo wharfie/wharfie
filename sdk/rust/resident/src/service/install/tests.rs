@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     Runner, Start, Triggers,
     calendar::Calendar,
-    ledger::{Event, Request as Run, Work},
+    ledger::{Event, Request as Run, Session, Step, Work},
     native::ids,
 };
 use std::{
@@ -40,6 +40,7 @@ macro_rules! contract {
 
 contract! {
     install_upgrade_rollback_and_uninstall_preserve_data_and_require_exact_resets
+    reinstall_accepts_a_busy_writer_but_not_a_lost_attempt
     a_loaded_but_stopped_job_can_restart_to_process_queued_work
     transition_to_stopped_is_kickstarted
     an_interrupted_stop_runs_only_the_revision_needed_to_make_progress
@@ -357,6 +358,51 @@ fn install_upgrade_rollback_and_uninstall_preserve_data_and_require_exact_resets
             "stop wrv1_old"
         ]
     );
+    Ok(())
+}
+
+fn reinstall_accepts_a_busy_writer_but_not_a_lost_attempt(manager: Manager) -> Result<()> {
+    let s = Sandbox::new(manager)?;
+    let first = s.apply(&OLD, &["install"])?;
+    let mut db = s.db(&OLD)?;
+    let mut request = OLD.prepare("save", Start::Activity("save".into(), Value::Null))?;
+    let Step::Activity { writer_group, .. } = &mut request.steps[0] else {
+        unreachable!()
+    };
+    *writer_group = Some("catalog".into());
+    let run = db.enqueue("save", request)?;
+    // Older than the installer's entire wait budget, and still in flight.
+    // The sandbox allows just one health probe, so it cannot wait for a gap.
+    db.begin_attempt(&mut Session { run }, now_ms()? - 31_000)?;
+    assert_eq!(s.apply(&OLD, &["install"])?, first);
+    assert_eq!(db.worker_status()?["started"], 1);
+    assert_eq!(*s.launch.events.borrow(), ["start wrv1_old"]);
+
+    // Losing the worker leaves the same STARTED event without a live owner.
+    s.launch.worker.take();
+    let (report, healthy) = inspect::doctor(
+        s.root.path(),
+        &OLD.identity(),
+        Some(&OLD),
+        crate::HostHealth::default(),
+        now_ms()?,
+        false,
+    )?;
+    assert!(!healthy);
+    let issues = report["issues"].as_array().unwrap();
+    assert!(issues.contains(&json!("worker-not-running")));
+    assert!(issues.contains(&json!("unresolved-writers")));
+
+    // Restart recovers the attempt as UNCERTAIN. A live replacement alone
+    // must not satisfy the installer's health gate.
+    let error = s.apply(&OLD, &["install"]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no healthy managed worker"),
+        "{error:#}"
+    );
+    let status = s.installer(&OLD)?.status()?;
+    assert_eq!(status["recorded"]["managedWorkerActive"], true);
+    assert_eq!(status["quiescence"]["uncertain"], 1);
     Ok(())
 }
 
