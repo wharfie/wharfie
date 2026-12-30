@@ -261,7 +261,9 @@ export function portableSource(text, file, embed, esmFiles) {
       node.type.startsWith('Export') &&
       node.exportKind !== 'type' &&
       (node.type !== 'ExportNamedDeclaration' ||
-        node.declaration ||
+        (node.declaration &&
+          !node.declaration.declare &&
+          node.declaration.type !== 'TSDeclareFunction') ||
         node.specifiers.some(
           (/** @type {AstNode} */ item) => item.exportKind !== 'type',
         ))

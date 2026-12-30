@@ -508,6 +508,33 @@ describe('application modules', () => {
     expect(runStaged('')).toBe('declared\n');
   });
 
+  test('bundle suffixed imports with relative query values', async () => {
+    project.write('src/leaf.js', 'export const leaf = "declared";');
+    project.write(
+      'src/helper.js',
+      `import { leaf } from './leaf.js';
+       export const value = leaf;`,
+    );
+    project.write(
+      'src/cli.ts',
+      `import { value } from './helper.js?ref=../../x';
+       export const main = () => console.log(value);`,
+    );
+    project.declaration.assets = {};
+    project.declaration.sources.push('src/helper.js', 'src/leaf.js');
+    project.save();
+    const receipt = await prepare('prepared');
+    expect(receipt.embedded.sources).toContainEqual({
+      name: 'src/helper.js',
+      sha256: digest(project.read('src/helper.js')),
+    });
+    expect(receipt.embedded.sources).toContainEqual({
+      name: 'src/leaf.js',
+      sha256: digest(project.read('src/leaf.js')),
+    });
+    expect(runStaged('')).toBe('declared\n');
+  });
+
   test('select default exports of compiled CommonJS entrypoints as app package does', async () => {
     // A package type above the private build directory must not matter.
     const parent = path.join(project.root, 'module-parent');
@@ -673,8 +700,10 @@ describe('application modules', () => {
       outsideSecret,
       path.join(project.dir, '.env'),
       '../package.json',
+      '../package.json?v=1',
       '../Package.json',
       '../PACKAGE.JSON',
+      '../..?v=1',
       '../../entry/runtime.mjs',
       '../../lock.json',
       '../../../../../../etc/hosts',

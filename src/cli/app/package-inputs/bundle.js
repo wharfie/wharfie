@@ -104,7 +104,17 @@ function createConfinementPlugin(work, checked) {
       buildContext.onResolve({ filter: /.*/u }, async (args) => {
         if (args.pluginData?.confined) return null;
         if (args.kind === 'entry-point') {
-          const entry = logical(path.resolve(args.resolveDir, args.path));
+          const candidate = path.resolve(
+            args.resolveDir || workRoot,
+            args.path,
+          );
+          const pathError = checkPath(
+            candidate,
+            [entryDir],
+            'Cannot resolve outside declared inputs.',
+          );
+          if (pathError) return pathError;
+          const entry = logical(candidate);
           checked.files.set(entry, entry);
           return null;
         }
@@ -129,13 +139,14 @@ function createConfinementPlugin(work, checked) {
             errors: [{ text: 'Cannot resolve outside declared inputs.' }],
           };
         }
+        const specifierPath = args.path.split(/[?#]/u, 1)[0];
         const isRelative =
-          args.path === '.' ||
-          args.path === '..' ||
-          args.path.startsWith('./') ||
-          args.path.startsWith('../');
+          specifierPath === '.' ||
+          specifierPath === '..' ||
+          specifierPath.startsWith('./') ||
+          specifierPath.startsWith('../');
         if (isRelative) {
-          const candidate = path.resolve(args.resolveDir, args.path);
+          const candidate = path.resolve(args.resolveDir, specifierPath);
           const roots = allowedRoots(args.importer, false);
           if (
             path.relative(appDir, candidate).toLowerCase() === 'package.json' ||
@@ -147,7 +158,7 @@ function createConfinementPlugin(work, checked) {
               errors: [{ text: 'Cannot resolve outside declared inputs.' }],
             };
           }
-        } else if (args.path.split('/').includes('..')) {
+        } else if (specifierPath.split('/').includes('..')) {
           return {
             errors: [{ text: 'Cannot resolve outside declared inputs.' }],
           };
@@ -189,7 +200,7 @@ function createConfinementPlugin(work, checked) {
         // natively, but require the exact checked edge in the final graph.
         const file = logical(resolved.path);
         const importer = logical(args.importer);
-        const target = file + resolved.suffix;
+        const target = file + (resolved.suffix ?? '');
         checked.files.set(target, file);
         checked.edges.add(
           JSON.stringify([importer, args.kind, args.path, target]),
@@ -201,7 +212,7 @@ function createConfinementPlugin(work, checked) {
         const file = logical(args.path);
         if (
           (args.namespace && args.namespace !== 'file') ||
-          checked.files.get(file + args.suffix) !== file
+          checked.files.get(file + (args.suffix ?? '')) !== file
         ) {
           return {
             errors: [{ text: 'Cannot read outside declared inputs.' }],
@@ -355,7 +366,12 @@ async function auditGraph(work, metafile, checked) {
     const file = physical(id);
     for (const item of imports) {
       if (item.external) continue;
-      const edge = JSON.stringify([file, item.kind, item.original, item.path]);
+      const edge = JSON.stringify([
+        file,
+        item.kind,
+        item.original ?? item.path,
+        item.path,
+      ]);
       if (!checked.edges.has(edge)) {
         throw new Error('A bundled import differs from its audited resolution.');
       }

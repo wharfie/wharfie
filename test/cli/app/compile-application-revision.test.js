@@ -531,6 +531,7 @@ describe('compileApplicationRevision', () => {
 
   it.each([
     'export type Hook = (require: string) => void; export const load = require as Hook;',
+    'export { require };',
     "export { require } from './loader.js'; export const load = (id: string) => require(id);",
     "import { require as load } from './loader.js'; export const greet = () => load(require);",
     'function load() {} export { load as require }; export const native = [require];',
