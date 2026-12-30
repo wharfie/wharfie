@@ -44,10 +44,9 @@ first, keeping both `manifestSha256` and that exact executable:
   workflow step retry has occurred, even after that run completes or otherwise
   settles. They also can't read a store in which any runtime job (even a
   removed one) ever had a `timeout` or recurring writer policy, and can't carry
-  scheduled jobs across handoff. On any unsupported event or record, v0.0.19
-  inspection of affected runs, full-store scans (`status`, `doctor`, `list`,
-  `admission status`, `prune`, `backup`, `restore`) and `admission handoff`
-  fail closed before mutating the store.
+  scheduled jobs across handoff. For example, a retained retry can make
+  v0.0.19 `admission status` fail with `unknown variant 'retried'`. A stopped
+  worker and a completed queue do not establish rollback compatibility.
 - **Compatible recovery and rollback.** Once a store uses `wharfie/` or holds
   newer records such as a `Retried` event, use a compatible newer build to
   inspect, back up, restore, recover or roll back (for example, by handing off
@@ -615,8 +614,8 @@ With a `timeout`, `lastRun.deadlineUnixMs` shows when the claimed attempt has
 to end. Only a verified cooperative stop—a valid `deadline-exceeded` terminal
 with clean exit and every started managed write settled—commits as `FAILED`
 with `terminalType` `deadline-exceeded` (already-committed managed writes stay
-`COMPLETED`). If the deadline expires while a managed-write reply is still
-pending or unconfirmed, or if the attempt has to be killed or otherwise ends
+`COMPLETED`). If the attempt ends with a managed-write reply still pending
+or unconfirmed, has to be killed or otherwise ends
 without a verified terminal, the run becomes `UNCERTAIN`, keeping any writer
 hold and any unsettled managed write for
 [settlement](#protect-writers-and-settle-unknown-outcomes).
@@ -703,10 +702,9 @@ revision. Completed runs keep their original plan, revision and result.
 Upgrading and rolling back use the same operation, with the roles reversed.
 Before switching from a v0.0.19 or older build, check the
 [v0.0.19 compatibility boundary](#stores-from-earlier-builds) and back up with
-the old executable first: once a store uses a fresh `wharfie/` root or records
-newer data (such as a `Retried` workflow event, even after completion, or a
-timed or recurring-writer job), v0.0.19 executables fail closed before mutating
-the store and cannot hand off back onto it.
+the old executable first. A v0.0.19 executable cannot find a new `wharfie/`
+store or read a retained `Retried` workflow event, even after completion.
+Do not switch back to it in either case.
 
 1. With the **current** binary, run `wharfie admission status`. Record
    `recorded.revisionId` and `version`. Pause with that version:

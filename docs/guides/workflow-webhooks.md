@@ -83,9 +83,9 @@ A body also returns `400`, and starts nothing, if parsing it would lose data:
 - A number would be rounded. For example, `9007199254740993` would become
   `9007199254740992`.
 
-Have the sender quote 64-bit IDs and numbers with more than 15 significant
-digits, such as timestamps in nanoseconds: `"orderId":"9007199254740993"`.
-Sending the same body again can't succeed.
+Correct the body before retrying a `400`. Have the sender quote 64-bit IDs
+and numbers with more than 15 significant digits, such as timestamps in
+nanoseconds: `"orderId":"9007199254740993"`.
 
 ## Configure an installed Linux service
 

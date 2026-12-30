@@ -321,8 +321,8 @@ supervised immediate MCP activities and read-only activities cannot submit jobs.
   every retry gets the whole limit again. It works like `timeoutMs` of a
   workflow step: call `ctx.checkpoint()?` or watch the deadline to return a
   verified cooperative `deadline-exceeded` failure (`FAILED`), with any
-  started managed writes settled. If the deadline expires while a managed-write
-  reply is still pending or unconfirmed—or if the handler ignores it for 5 more
+  started managed writes settled. If the attempt ends with a managed-write
+  reply still pending or unconfirmed—or if the handler ignores the deadline for 5 more
   seconds and is killed or ends without a verified terminal—the attempt becomes
   `UNCERTAIN` instead (already-committed managed writes stay `COMPLETED`). A
   timeout never repeats anything by itself. Without `timeout` an attempt has no
