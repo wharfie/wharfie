@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import io
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from artifact.receive import HEADER, LOADER, PROGRAM
-from dispatch import check_receipt, decode, encode, pack, recording
+from dispatch import BUILD, check_receipt, decode, encode, identity, job_path, pack, recording
 from remote import Host
 from supervisor import Supervisor
 from worker import CHECK, DISPATCH, FIXTURE, MIB, TARGET, sha, snapshot
@@ -26,8 +27,7 @@ CLIENT = HERE / 'client/target/debug/wharfie-builder'
 KEY = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(32)
 
 
-def example_elf():
-    size = 5 * MIB
+def example_elf(size=5 * MIB):
     offset = HEADER.size + 2 * PROGRAM.size
     header = HEADER.pack(b'\x7fELF\x02\x01\x01', 3, 62, 1, 256, HEADER.size, 0, 0,
                          HEADER.size, PROGRAM.size, 2, 0, 0, 0)
@@ -286,23 +286,25 @@ class Dispatch(unittest.TestCase):
             self.service.ledger.retire(revoke=True)
             self.assertNotIn('check', host.request('inspect'))
 
-    def queued_check(self):
+    def queued_fixture(self, recipe=CHECK):
         """Admit fixture bytes directly for supervisor faults independent of the recorder."""
-        files, blobs = {}, {}
+        job = job_path(self.state, 'Job')
+        job.mkdir(mode=0o700)
+        (job / 'blobs').mkdir(mode=0o700)
+        files = {}
         for name in ('Cargo.lock', 'Cargo.toml', 'src/app.json', 'src/main.rs'):
             data = (self.app / name).read_bytes()
             files[name] = dict(sha256=sha(data), mode=0o644, size=len(data))
-            blobs[sha(data)] = base64.b64encode(data).decode()
+            (job / 'blobs' / sha(data)).write_bytes(data)
         manifest = dict(files=files, excluded=[sha(b'[]')], bytes=sum(f['size'] for f in files.values()))
-        plan = dict(recipe=CHECK, policy=DISPATCH, placement='host-forge', profile=self.config['profile'],
+        plan = dict(recipe=recipe, policy=DISPATCH, placement='host-forge', profile=self.config['profile'],
                     manifest=manifest, expires=int(time.time()) + 600)
-        request = encode(plan)
-        receipt = dict(kind='wharfie.builder.job', schemaVersion=1, submission='Job',
-                       placement='host-forge', digest=sha(request), state='recorded')
-        return self.service.admit(encode(dict(request=request.decode(), receipt=receipt, blobs=blobs)))
+        (job / 'request').write_bytes(encode(plan))
+        host = Host(self.state, 'Job')
+        return host, self.service.admit(pack(job, host.receipt, host.profile, host.placement))
 
     def test_changed_engine_cannot_start_under_the_old_identity(self):
-        row = self.queued_check()
+        _, row = self.queued_fixture()
         self.service.engine.return_value = 'replacement'
         with patch('worker.subprocess.check_output', return_value='d' * 64), \
                 patch('worker.subprocess.Popen') as start, patch('worker.consume'), \
@@ -313,7 +315,7 @@ class Dispatch(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, 'requires ordinary directory permissions')
     def test_restart_must_confirm_inventory_and_engine_before_releasing(self):
-        row = self.queued_check()
+        _, row = self.queued_fixture()
         attempt = row['attempt']
         self.assertTrue(self.service.ledger.claim('Job', attempt))
         self.service.db.execute("UPDATE payloads SET container=?,engine='original' WHERE attempt=?",
@@ -424,6 +426,59 @@ class Dispatch(unittest.TestCase):
         with patch('remote.subprocess.Popen', side_effect=self.channel):
             self.assertEqual(host.request('cancel')['state'], 'cancelled')
         self.assertFalse(any(s in database.read_bytes() for s in samples))
+
+    def download_fixture(self):
+        host, row = self.queued_fixture(BUILD)
+        attempt = row['attempt']
+        self.assertTrue(self.service.ledger.claim('Job', attempt))
+        binary = example_elf(4096)
+        receipt = dict(identity(host.plan, host.key, attempt), kind='wharfie.builder.executable.v1',
+                       size=len(binary), sha256=sha(binary), expires=int(time.time()) + 900)
+
+        def publish(db, winner):
+            db.execute('UPDATE payloads SET artifact=?,receipt=?,expires=? WHERE attempt=?',
+                       (binary, encode(receipt), receipt['expires'], winner['attempt']))
+
+        self.service.ledger.settle('Job', attempt, 'success', stopped=True, publish=publish)
+        return host, binary, self.service.inspect(host.key, host.digest)
+
+    def test_revoke_after_receipt_lookup_prevents_reading_bytes(self):
+        host, _, winner = self.download_fixture()
+        inspect = self.service.inspect
+
+        def revoke(*args):
+            current = inspect(*args)
+            self.assertEqual(current['artifact'], winner['artifact'])
+            self.service.ledger.retire(revoke=True)
+            return current
+
+        request = encode(dict(op='download', submission='Job', digest=host.digest, attempt=winner['attempt']))
+        reply = io.BytesIO()
+        with patch.object(self.service, 'inspect', side_effect=revoke), \
+                self.assertRaisesRegex(ValueError, 'artifact unavailable'):
+            self.service.exchange(io.BytesIO(request + b'\n'), reply)
+        self.assertEqual(reply.getvalue().split(b'\n', 1)[1], b'')
+
+    def test_download_rechecks_terminal_attempt_before_placement(self):
+        host, binary, winner = self.download_fixture()
+        destination = self.root / 'moved'
+
+        @contextmanager
+        def transfer(*_):
+            yield io.BytesIO(binary), Mock(wait=Mock(return_value=0))
+
+        for change in (dict(state='cancelled', outcome=None), dict(attempt='f' * 32), dict(releases=0)):
+            with self.subTest(change=change), patch.object(host, 'exchange', transfer), \
+                    patch.object(host, 'request', side_effect=[winner, winner, winner | change]), \
+                    self.assertRaisesRegex(ValueError, 'no live executable'):
+                host.download(destination)
+            self.assertFalse(destination.exists())
+            self.assertFalse(list(self.root.glob('.receive-*')))
+        with patch.object(host, 'exchange', transfer), patch.object(host, 'request', return_value=winner):
+            self.assertEqual(host.download(destination), winner['artifact'])
+            self.assertEqual(destination.read_bytes(), binary)
+            with self.assertRaises(FileExistsError):
+                host.download(destination)
 
     def link(self, cancel=False):
         host = self.record(recipe='build')

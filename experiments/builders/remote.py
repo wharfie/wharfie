@@ -112,14 +112,20 @@ class Host:
 
     def download(self, destination):
         require(self.plan['recipe'] == BUILD, 'check has no executable')
-        row = self.request('inspect')
-        require(row.get('artifact') and row['state'] == 'complete' and row['outcome'] == 'success',
-                'no live executable')
+
+        def winner():
+            row = self.request('inspect')
+            require(row.get('artifact') and row['state'] == 'complete' and row['outcome'] == 'success'
+                    and row['releases'] == 1 and row['artifact']['attempt'] == row['attempt'],
+                    'no live executable')
+            return row
+
+        row = winner()
         attempt = row['attempt']
         expected = identity(self.plan, self.key, attempt)
         with self.exchange('download', attempt) as (stream, ssh):
             def current():
-                return self.request('inspect').get('artifact')
+                return winner()['artifact']
 
             class CheckedStream:
                 def read(self, size):

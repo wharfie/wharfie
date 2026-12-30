@@ -244,9 +244,12 @@ class Supervisor:
             if op == 'download':
                 require('artifact' in result and result['attempt'] == command['attempt'],
                         'artifact unavailable')
-                data = self.db.execute('SELECT artifact FROM payloads WHERE attempt=? AND expires>?',
-                                       (result['attempt'], time.time())).fetchone()
-                require(data, 'artifact expired')
+                # Revocation may have committed after inspect released its lock.
+                data = self.db.execute(
+                    """SELECT artifact FROM payloads,policy
+                       WHERE attempt=? AND expires>? AND policy.state!='revoked'""",
+                    (result['attempt'], time.time())).fetchone()
+                require(data and data[0] is not None, 'artifact unavailable')
                 writer.write(data[0])
                 return
         writer.write(encode(result) + b'\n')
