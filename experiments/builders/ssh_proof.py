@@ -1,20 +1,25 @@
 """Exercise a private, forced-command loopback sshd on the disposable Linux runner."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 import getpass
 import os
 from pathlib import Path
+import selectors
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from unittest.mock import patch
 
-from dispatch import check_receipt, encode
+from dispatch import check_receipt, decode, encode
 from remote import Host
+from ssh_fault_host import GATES
 from supervisor import Supervisor
 from worker import FIXTURE, MIB, TARGET, require
 
@@ -32,8 +37,14 @@ def until(call, seconds=90):
     raise TimeoutError('missing host evidence')
 
 
+def entry(service, operation, evidence=None):
+    """Use the real host command, or the same entry point behind test-only fault gates."""
+    script = [HERE / 'supervisor.py'] if evidence is None else [HERE / 'ssh_fault_host.py', evidence]
+    return [sys.executable, '-B', *map(str, (*script, service, operation))]
+
+
 @contextmanager
-def transport(root, service, state, seed):
+def transport(root, service, state, seed, slots=2, evidence=None):
     user = getpass.getuser()
     for name in ('host', 'client'):
         subprocess.check_call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / name])
@@ -42,9 +53,9 @@ def transport(root, service, state, seed):
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     ssh = dict(user=user, host='127.0.0.1', port=port, public_key=host_key,
-               identity=str(root / 'client'), slots=2, builds=True, seed=seed)
+               identity=str(root / 'client'), slots=slots, builds=True, seed=seed)
     (state / 'host-forge.ssh.json').write_bytes(encode(ssh))
-    force = shlex.join([sys.executable, '-B', str(HERE / 'supervisor.py'), str(service), 'exchange'])
+    force = shlex.join(entry(service, 'exchange', evidence))
     config = root / 'sshd_config'
     config.write_text(f'''ListenAddress 127.0.0.1
 Port {port}
@@ -73,9 +84,32 @@ ForceCommand {force}
         subprocess.check_call(['sudo', '-n', 'kill', '-TERM', str(int(pid))])
 
 
+def register(service, state, pin, image, seed, slots):
+    """Pin the same profile on both ends and initialize a private ledger."""
+    profile = dict(destination=pin, image=image, target=TARGET, max_seconds=900,
+                   max_bytes=MIB, micros_per_second=0)
+    (state / 'host-forge.json').write_bytes(encode(profile))
+    config = dict(placement='host-forge', profile=profile, slots=slots, builds=True, seed=seed)
+    (service / 'config.json').write_bytes(encode(config))
+    return profile, Supervisor(service, initialize=True)
+
+
+def recording(root, client, name, *, broken=False, recipe='check', seed=None):
+    app = root / name
+    shutil.copytree(FIXTURE, app, ignore=shutil.ignore_patterns('target'))
+    if broken:
+        main = app / 'src/main.rs'
+        main.write_text(main.read_text().replace('words.len()', 'words.lun()'))
+    subprocess.check_call([client, recipe, '--host', 'forge', '--for-dispatch',
+                           '--submission', name, *(['--seed', seed] if seed else [])],
+                          cwd=app, env={'HOME': str(root), 'PATH': ''})
+    shutil.rmtree(app)
+    return Host(root / '.wharfie-builder', name)
+
+
 @contextmanager
-def daemon(service, ledger):
-    process = subprocess.Popen([sys.executable, '-B', HERE / 'supervisor.py', service, 'serve'],
+def daemon(service, ledger, evidence=None):
+    process = subprocess.Popen(entry(service, 'serve', evidence),
                                env={'HOME': os.environ['HOME'], 'PATH': '/usr/bin:/bin'})
     try:
         started = time.time()
@@ -137,35 +171,234 @@ def seeded_trial(root, client, profile, seed):
           'protocol bytes:', sum(r['transfer_bytes'] for r in warm), flush=True)
 
 
-def prove(root, client, image):
-    state = root / '.wharfie-builder'
-    service = root / 'service'
-    state.mkdir(mode=0o700)
-    service.mkdir(mode=0o700)
+def notes(evidence, event):
+    """Read complete journal records. This directory is never synced or mounted."""
+    path = evidence / 'journal'
+    lines = path.read_text().split('\n')[:-1] if path.exists() else []
+    return [value for name, value in map(decode, lines) if name == event]
 
-    seed = subprocess.check_output(['docker', 'run', '--rm', '--pull=never', '--network=none',
+
+def started(pid):
+    """A live host process's start time distinguishes it from a reused PID."""
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return None if fields[0] in 'ZX' else int(fields[19])
+
+
+def live(tree):
+    return {(pid, start): comm for (pid, start), comm in tree.items()
+            if start is not None and started(pid) == start}
+
+
+def cargo_of(tree):
+    return [process for process, comm in tree.items() if comm == 'cargo']
+
+
+def compiler(name):
+    """The sandbox's live processes, once its one Cargo has a rustc child."""
+    top = subprocess.run(['docker', 'top', name, '-eo', 'pid,ppid,comm'], text=True,
+                         capture_output=True, timeout=10)
+    if top.returncode:
+        return None
+    rows = [line.split(None, 2) for line in top.stdout.splitlines()[1:]]
+    rows = [(pid, parent, comm.strip()) for pid, parent, comm in rows]
+    cargo = [pid for pid, _, comm in rows if comm == 'cargo']
+    if len(cargo) != 1 or not any(parent == cargo[0] and comm == 'rustc' for _, parent, comm in rows):
+        return None
+    tree = live({(int(pid), started(pid)): comm for pid, _, comm in rows})
+    return tree if {'cargo', 'rustc'} <= set(tree.values()) else None
+
+
+@contextmanager
+def frozen(name):
+    """Hold a real compiler tree still, so it cannot finish during the refusals."""
+    def capture():
+        tree = compiler(name)
+        if not tree:
+            return None
+        subprocess.check_call(['docker', 'pause', name], timeout=30)
+        tree = live(tree)
+        if {'cargo', 'rustc'} <= set(tree.values()):
+            return tree
+        subprocess.check_call(['docker', 'unpause', name], timeout=30)
+        return None
+
+    tree = until(capture)
+    try:
+        yield tree
+    finally:
+        subprocess.check_call(['docker', 'unpause', name], timeout=30)
+
+
+@contextmanager
+def relay(port):
+    """A TCP path to sshd that can vanish without signalling either SSH endpoint."""
+    lost = threading.Event()
+    with socket.create_server(('127.0.0.1', 0)) as listener, ThreadPoolExecutor(1) as pool:
+        listener.settimeout(20)
+
+        def forward():
+            client, _ = listener.accept()
+            with client, socket.create_connection(('127.0.0.1', port), 10) as server, \
+                    selectors.DefaultSelector() as ready:
+                for source, peer in ((client, server), (server, client)):
+                    source.settimeout(10)
+                    ready.register(source, selectors.EVENT_READ, peer)
+                while not lost.is_set():
+                    for key, _ in ready.select(0.1):
+                        data = key.fileobj.recv(65536)
+                        if not data:
+                            return False
+                        key.data.sendall(data)
+            return True
+
+        path = pool.submit(forward)
+
+        def sever():
+            lost.set()
+            require(path.result(timeout=30), 'an SSH endpoint closed before the fault')
+
+        try:
+            yield listener.getsockname()[1], sever
+        finally:
+            lost.set()
+
+
+@contextmanager
+def drained(ledger, evidence):
+    """Leave no attempt from this private ledger behind, whichever step failed."""
+    try:
+        yield
+    finally:
+        try:
+            for gate in GATES:
+                (evidence / gate).unlink(missing_ok=True)
+            # Prefer the product's own teardown: it also covers an unfinished create.
+            ledger.ledger.retire(revoke=True)
+            until(lambda: not ledger.db.execute(
+                'SELECT count(*) FROM jobs WHERE releases=0').fetchone()[0], 60)
+        finally:
+            for (attempt,) in ledger.db.execute('SELECT attempt FROM jobs').fetchall():
+                name = 'wf-' + attempt
+                subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=30)
+                require(not listed('name=' + name), 'container leaked')
+
+
+def listed(selector):
+    return subprocess.check_output(['docker', 'ps', '-aq', '--no-trunc', '--filter', selector],
+                                   text=True, timeout=30).strip()
+
+
+def refused(host, evidence):
+    """The authenticated host itself must refuse for capacity and keep no record."""
+    before = notes(evidence, 'refused')
+    try:
+        host.request('submit')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('a second ID entered the occupied slot')
+    require(notes(evidence, 'refused') == before + ['placement unavailable'], 'not a capacity refusal')
+    require(host.request('inspect')['state'] == 'unknown', 'refusal left an admission')
+
+
+def prove_transport_loss(root, client, image, seed):
+    """Lose SSH under live Rust, then hold a one-slot host through physical teardown."""
+    state, service, evidence = (root / name for name in ('.wharfie-builder', 'service', 'evidence'))
+    for path in (root, state, service, evidence):
+        path.mkdir(mode=0o700)
+    for gate in GATES:
+        (evidence / gate).touch()
+
+    with transport(root, service, state, seed, slots=1, evidence=evidence) as pin:
+        _, ledger = register(service, state, pin, image, seed, slots=1)
+        with daemon(service, ledger, evidence), drained(ledger, evidence):
+            # Unseeded, so the dependency graph is still compiling when SSH dies.
+            first = recording(root, client, 'flight')
+            other = recording(root, client, 'next', seed=seed)
+            with ThreadPoolExecutor(1) as pool, relay(first.config['port']) as (port, sever):
+                first.config = dict(first.config, port=port)
+                pending = pool.submit(first.request, 'submit')
+
+                def compiling():
+                    require(not pending.done(), 'submission ended before the fault')
+                    starts = notes(evidence, 'cargo')
+                    return starts and compiler('wf-' + starts[0])
+
+                before = until(compiling)
+                attempt, = notes(evidence, 'cargo')
+                sever()
+                # This process outlives its connection and sees an uncertain result.
+                error = pending.exception(timeout=30)
+                require(isinstance(error, ValueError) and 'inspect by ID' in str(error),
+                        'client did not observe the lost transport')
+            until(lambda: notes(evidence, 'lost') == [attempt], 30)
+
+            with frozen('wf-' + attempt) as tree:
+                require(cargo_of(tree) == cargo_of(before), 'transport loss replaced Cargo')
+                # A new process has only the ID and private spool, not the old channel.
+                row = decode(subprocess.check_output(
+                    [sys.executable, '-B', HERE / 'remote.py', 'inspect', 'flight'],
+                    env={'HOME': str(root), 'PATH': '/usr/bin:/bin'}, timeout=130))
+                require((row['attempt'], row['state'], row['releases']) == (attempt, 'claimed', 0),
+                        'reconnect found different work')
+                again = Host(state, 'flight')
+                require(again.request('submit')['attempt'] == attempt, 'duplicate launch')
+                refused(other, evidence)
+
+                row = again.request('cancel')
+                require((row['attempt'], row['state'], row['releases']) == (attempt, 'stopping', 0),
+                        'cancellation credited a stop')
+                container, = until(lambda: notes(evidence, 'removing'), 30)
+                require(live(tree) == tree, 'descendants left before removal')
+                refused(other, evidence)
+
+            (evidence / 'removing').unlink()
+            require(until(lambda: notes(evidence, 'removed')) == [container], 'wrong container removed')
+            require(not listed('id=' + container) and not live(tree), 'descendant survived removal')
+            # Physical stop alone is not enough: the staged source is still here.
+            staged = 'source-' + attempt + '-*'
+            require(list(service.glob(staged)), 'source cleanup was not held')
+            require(again.request('inspect')['releases'] == 0, 'slot released before cleanup')
+            refused(other, evidence)
+
+            (evidence / 'removed').unlink()
+            row = settled(again)
+            require(row['attempt'] == attempt and row['state'] == 'cancelled' and 'check' not in row,
+                    'cancel lost')
+            require(not list(service.glob(staged)), 'slot released before source cleanup')
+            require(other.request('submit')['attempt'] != attempt, 'shared attempts')
+            row = settled(other)
+            check_receipt(other.plan, row)
+            require(row['outcome'] == 'success', 'released slot was unusable')
+            starts = notes(evidence, 'cargo')
+            require(starts == [attempt, row['attempt']], 'unexpected Cargo start')
+            require(not list(service.glob('source-*')), 'source leaked')
+            print('one-slot transport loss:', encode(dict(
+                attempt=attempt, cargoStarts=starts.count(attempt),
+                refusals=len(notes(evidence, 'refused')), next=row['attempt'])).decode(), flush=True)
+        ledger.db.close()
+
+
+def dependency_seed(image):
+    return subprocess.check_output(['docker', 'run', '--rm', '--pull=never', '--network=none',
                                     '--read-only', '--workdir=/', '--user=65534:65534',
                                     '--entrypoint=sha256sum', 'sha256:' + image, '/dependencies.tar'],
                                    text=True, timeout=60).split()[0]
 
-    def record(name, *, broken=False, recipe='check'):
-        app = root / name
-        shutil.copytree(FIXTURE, app, ignore=shutil.ignore_patterns('target'))
-        if broken:
-            main = app / 'src/main.rs'
-            main.write_text(main.read_text().replace('words.len()', 'words.lun()'))
-        subprocess.check_call([client, recipe, '--host', 'forge', '--for-dispatch',
-                               '--submission', name], cwd=app, env={'HOME': str(root), 'PATH': ''})
-        shutil.rmtree(app)
-        return Host(state, name)
+
+def prove(root, client, image, seed):
+    state = root / '.wharfie-builder'
+    service = root / 'service'
+    state.mkdir(mode=0o700)
+    service.mkdir(mode=0o700)
+    record = partial(recording, root, client)
 
     with transport(root, service, state, seed) as pin:
-        profile = dict(destination=pin, image=image, target=TARGET, max_seconds=900,
-                       max_bytes=MIB, micros_per_second=0)
-        (state / 'host-forge.json').write_bytes(encode(profile))
-        config = dict(placement='host-forge', profile=profile, slots=2, builds=True, seed=seed)
-        (service / 'config.json').write_bytes(encode(config))
-        ledger = Supervisor(service, initialize=True)
+        profile, ledger = register(service, state, pin, image, seed, slots=2)
         with daemon(service, ledger):
             lost = record('lost')
             # Send all bytes and close the channel without consuming the acknowledgement.
@@ -234,4 +467,7 @@ if __name__ == '__main__':
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.getuid() != 0, 'hosted Linux only')
     # Keep authorized_keys under the runner's home for OpenSSH StrictModes.
     with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
-        prove(Path(tmp), Path(sys.argv[1]).resolve(), sys.argv[2].removeprefix('sha256:'))
+        builder, digest = Path(sys.argv[1]).resolve(), sys.argv[2].removeprefix('sha256:')
+        dependencies = dependency_seed(digest)
+        prove(Path(tmp), builder, digest, dependencies)
+        prove_transport_loss(Path(tmp) / 'one-slot', builder, digest, dependencies)

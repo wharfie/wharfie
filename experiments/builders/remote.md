@@ -125,6 +125,29 @@ Released jobs discard the packet; the daemon expires linked files after
 15 minutes and prunes diagnostics a day after the start deadline. Keep the
 small submission records for replay. Protect the database and its backups.
 
+### What the hosted SSH proof covers
+
+[`ssh_proof.py`](ssh_proof.py) runs only on the disposable GitHub runner,
+with real OpenSSH, Docker and Rust. Besides the two-slot cases it registers
+a separate **one-slot** host and drops the TCP path while Cargo has a live
+`rustc` child and the submit reply is still unsent. The controller process
+survives and sees an uncertain result. A new process with only the ID and
+private spool must then find the same attempt, with its original Cargo
+process still running. Cargo check starts are counted inside the sandbox and recorded in a directory
+that is never synced or mounted.
+
+A second ID must be refused for capacity while that work runs, while its
+cancelled process tree is still alive, and after the container is gone but
+before its staged source is. Only then may the second ID run in the slot.
+[`ssh_fault_host.py`](ssh_fault_host.py) adds these pauses and the counter
+around the real supervisor entry point; never use it to serve a host.
+
+This is loopback on one machine with one engine and one operator account.
+It does not cover a real network's silent packet loss, latency, laptop sleep
+or address changes, a host reboot or power loss, a separate controller
+machine, or an approved image. Collect that evidence on a real named host
+before relying on it.
+
 ## Retrieve a release binary
 
 ```sh
