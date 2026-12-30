@@ -10,8 +10,8 @@ import sys
 import threading
 
 from artifact.receive import check_artifact, destination_path, receive
-from dispatch import (BUILD, MAX_REPLY, capabilities, check_receipt, decode, encode, identity, pack,
-                      recording, regular, require)
+from dispatch import (BUILD, MAX_REPLY, capabilities, check_diagnostics, check_receipt, decode, encode,
+                      identity, pack, recording, regular, require)
 from host.placement import connection, preflight
 from worker import OUTCOMES
 
@@ -109,24 +109,20 @@ class Host:
         require(state in ('queued', 'claimed', 'stopping', 'complete', 'cancelled', 'expired')
                 and type(row.get('releases')) is int
                 and row['releases'] == int(state in ('complete', 'cancelled', 'expired'))
-                and (row.get('outcome') in OUTCOMES if state == 'complete' else row.get('outcome') is None)
+                and 'outcome' in row
+                and (row['outcome'] in OUTCOMES if state == 'complete' else row['outcome'] is None)
                 and row.get('placement') == self.placement
                 and isinstance(row.get('attempt'), str) and re.fullmatch('[0-9a-f]{32}', row['attempt']),
                 'unexpected placement, state or attempt')
-        expected = identity(self.plan, self.key, row['attempt'])
-        diagnostics = row.get('diagnostics', [])
-        require(isinstance(diagnostics, list), 'invalid diagnostics')
-        for event in diagnostics:
-            require(isinstance(event, dict)
-                    and all(event.get(k) == row[k] for k in ('attempt', 'submission', 'digest'))
-                    and event.get('sourceDigest') == expected['source']
-                    and event.get('path') in self.plan['manifest']['files'], 'stale diagnostic')
+        # An admission acknowledgement carries just the ledger row, even on replay.
+        if op != 'submit' or 'diagnostics' in row or 'check' in row:
+            check_diagnostics(self.plan, row)
         if 'check' in row:
             check_receipt(self.plan, row)
         if 'artifact' in row:
             require(state == 'complete' and row['outcome'] == 'success' and self.plan['recipe'] == BUILD,
                     'unexpected executable receipt')
-            check_artifact(row['artifact'], expected)
+            check_artifact(row['artifact'], identity(self.plan, self.key, row['attempt']))
         return row
 
     def download(self, destination):

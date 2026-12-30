@@ -73,6 +73,26 @@ def identity(plan, key, attempt):
                 target=TARGET, image=plan['profile']['image'], submission=key, attempt=attempt)
 
 
+def check_diagnostics(plan, row):
+    """Both transports carry only mapped errors from this attempt, never warnings."""
+    events = row['diagnostics']
+    require(isinstance(events, list) and len(events) <= 24, 'invalid diagnostics')
+    source = sha(encode(plan['manifest']))
+    for event in events:
+        require(isinstance(event, dict)
+                and set(event) == {'attempt', 'submission', 'digest', 'sourceDigest', 'message',
+                                   'path', 'line', 'column', 'code'}
+                and all(event[k] == row[k] for k in ('attempt', 'submission', 'digest'))
+                and all(type(event[k]) is int and event[k] > 0 for k in ('line', 'column'))
+                and (event['code'] is None or isinstance(event['code'], str) and len(event['code']) <= 64)
+                and event['sourceDigest'] == source
+                and isinstance(event['message'], str) and len(event['message']) <= 480
+                and event['path'] in plan['manifest']['files'], 'stale diagnostic')
+    if row['outcome'] == 'success' or 'check' in row:
+        require(bool(events) == (row['outcome'] == 'compile-error'),
+                'diagnostics disagree with check outcome')
+
+
 def check_receipt(plan, row):
     """Validate the winning check after the controller has authenticated the reply."""
     receipt = row.get('check')

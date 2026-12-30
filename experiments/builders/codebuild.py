@@ -12,15 +12,14 @@ import time
 
 from codebuild_port import Port, checksum
 from codebuild_supervisor import BUILD_ARN, REASONS, RESULT
-from dispatch import (CHECK, MAX_REPLY, check_receipt, decode, encode, identity, pack, recording,
+from dispatch import (CHECK, MAX_REPLY, check_diagnostics, check_receipt, decode, encode, pack, recording,
                       regular, require, sha, unpack)
 from provision import TEMPLATE, controller_lock, disabled_logs, gate, setup_plan
 from serverless.reservations import Reservations
-from worker import OUTCOMES
+from worker import OUTCOMES, withdrawal_requested
 
 
 TERMINAL = ('SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT')
-MAX_DIAGNOSTICS = 24
 
 
 class CodeBuild:
@@ -79,7 +78,7 @@ class CodeBuild:
                                                   for k, v in values.items()])
 
     def withdrawn(self):
-        return os.path.lexists(self.job / 'cancelled')
+        return withdrawal_requested(self.job / 'cancelled')
 
     def submit(self, port):
         """Upload and launch at most once. Any uncertain reply is resolved by `recover`, never here."""
@@ -165,26 +164,11 @@ class CodeBuild:
                 and job['submission'] == self.key and job['digest'] == row['digest']
                 and job['placement'] == 'serverless' and type(job['deadline']) is int
                 and job['deadline'] == self.plan['expires']
-                and re.fullmatch('[0-9a-f]{32}', job['attempt'])
-                and isinstance(job['diagnostics'], list) and len(job['diagnostics']) <= MAX_DIAGNOSTICS,
+                and re.fullmatch('[0-9a-f]{32}', job['attempt']),
                 'result is for another attempt or has an inconsistent state')
-        expected = identity(self.plan, self.key, job['attempt'])
-        for event in job['diagnostics']:
-            require(set(event) == {'attempt', 'submission', 'digest', 'sourceDigest', 'message',
-                                   'path', 'line', 'column', 'code'}
-                    and all(event[k] == job[k] for k in ('attempt', 'submission', 'digest'))
-                    and all(type(event[k]) is int and event[k] > 0 for k in ('line', 'column'))
-                    and (event['code'] is None or isinstance(event['code'], str) and len(event['code']) <= 64)
-                    and event['sourceDigest'] == expected['source']
-                    and isinstance(event['message'], str) and len(event['message']) <= 480
-                    and event['path'] in self.plan['manifest']['files'], 'stale diagnostic')
+        check_diagnostics(self.plan, job)
         if state == 'complete' and outcome in ('success', 'compile-error'):
-            check = check_receipt(self.plan, job)
-            require(set(check) == set(expected) | {'kind', 'digest', 'seed', 'exit_code', 'fresh',
-                                                  'reused_dependency'}, 'unexpected check fields')
-            # worker.Evidence emits only error diagnostics, never warnings.
-            require(bool(job['diagnostics']) == (outcome == 'compile-error'),
-                    'diagnostics disagree with check outcome')
+            check_receipt(self.plan, job)
         else:
             require('check' not in job, 'receipt without a completed check')
         return reply

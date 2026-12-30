@@ -345,7 +345,8 @@ class Dispatch(unittest.TestCase):
         check = dict(result, kind='wharfie.builder.check.v1', digest=host.digest, seed=None,
                      exit_code=101, fresh=None, reused_dependency=False)
         event = dict(submission=host.key, attempt=row['attempt'], digest=host.digest,
-                     path='src/main.rs', sourceDigest=result['source'])
+                     path='src/main.rs', sourceDigest=result['source'], line=7, column=9,
+                     code='E0599', message='no method named `lun`')
         winner = dict(row, state='complete', outcome='compile-error', releases=1,
                       check=check, diagnostics=[event])
 
@@ -357,7 +358,8 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(answer(winner)['check'], check)
         invalid = [dict(submission='other'), dict(placement='host-other'), dict(digest='0' * 64),
                    dict(state='unknown'), dict(state='cancelled', outcome=None), dict(releases=True),
-                   dict(releases=0), dict(artifact={}), dict(outcome='success')]
+                   dict(releases=0), dict(artifact={}), dict(diagnostics=[]),
+                   dict(outcome='success', check=dict(check, fresh=False, exit_code=0))]
         invalid.extend(dict(check=check | change) for change in
                        [dict(fresh=True), dict(attempt='c' * 32), dict(reused_dependency=True), dict(extra=1)])
         invalid.extend(dict(diagnostics=[event | change]) for change in

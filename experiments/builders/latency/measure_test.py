@@ -322,6 +322,8 @@ class MeasureTrialTests(Case):
 
     def test_withdrawal_repeats_until_acknowledged_but_has_a_limit(self):
         job_path(self.state, 'one').mkdir(mode=0o700)
+        with patch.object(Path, 'lstat', side_effect=PermissionError('spool unavailable')):
+            self.assertEqual(measure.withdraw('one')['state'], 'unresolved')
         with patch('measure.Host') as host, patch('measure.time.sleep'):
             request = host.return_value.request
             request.side_effect = [OSError('connection lost'), dict(state='stopping', releases=0),

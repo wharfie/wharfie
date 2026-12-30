@@ -217,9 +217,14 @@ def withdraw(submission):
     """Fence an unsettled check under its own ID and wait a limited time for its slot."""
     result = dict(submission=submission, state='unresolved', reply=None, errors=[])
     root = Path.home() / '.wharfie-builder'
-    if not os.path.lexists(job_path(root, submission)):
+    try:
+        job_path(root, submission).lstat()
+    except FileNotFoundError:
         # The caller must reconcile absence with the check's own log.
         return dict(result, state='not-recorded')
+    except OSError as error:
+        result['errors'].append(str(error)[:480])
+        return result
     deadline = time.monotonic() + CANCEL_S
     op = 'cancel'
     while time.monotonic() < deadline and len(result['errors']) < 3:
