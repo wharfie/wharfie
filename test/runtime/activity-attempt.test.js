@@ -506,7 +506,8 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
         await runtime.effects.request(effectRequest()),
     });
     expect(evidence.status).toBe('protocol-failed');
-    expect(evidence.terminal.error.code).toBe('effect-handler-failed');
+    expect(evidence.terminal.error.code).toBe('host-frame-invalid');
+    expect(evidence.transcript.cancelRequested).toBe(false);
   });
 
   it('reports an unavailable handler before inspecting the logical effect request', async () => {
