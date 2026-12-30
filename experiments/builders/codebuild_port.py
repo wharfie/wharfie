@@ -85,7 +85,9 @@ class Port:
         return self.aws('codebuild', 'stop-build', **params)
 
     def list_builds_for_project(self, **params):
-        return self.aws('codebuild', 'list-builds-for-project', **params)
+        page = self.aws('codebuild', 'list-builds-for-project', **params)
+        self.setup.remember(page['ids'])
+        return page
 
     def batch_get_builds(self, **params):
         return self.aws('codebuild', 'batch-get-builds', **params)

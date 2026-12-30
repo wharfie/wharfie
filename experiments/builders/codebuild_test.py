@@ -389,6 +389,18 @@ class Offline(Connected):
             controller.recover(stale)
         self.assertEqual(self.cloud.count('delete-object'), 0)
 
+    def test_teardown_requires_even_the_last_settled_build(self):
+        controller = self.controller()
+        controller.submit(self.port)
+        self.cloud.run()
+        self.assertEqual(controller.recover(self.port)['status'], 'stopped')
+        self.cloud.builds.clear()
+        with self.assertRaisesRegex(ValueError, 'incomplete build inventory'):
+            self.setup.teardown(self.setup.digest)
+        self.assertEqual(self.cloud.count('delete-stack'), 0)
+        self.cloud.builds[self.cloud.build['id']] = self.cloud.build
+        self.assertEqual(self.setup.teardown(self.setup.digest)['state'], 'closed')
+
     def test_unapproved_storage_or_compute_blocks_launch_and_recovery(self):
         controller = self.controller()
         project = self.cloud.live['project']

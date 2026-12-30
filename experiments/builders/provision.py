@@ -266,38 +266,55 @@ class Setup:
                     bucket=self.optional('404', 's3api', 'head-bucket', Bucket=self.plan['bucket'],
                                          ExpectedBucketOwner=self.account))
 
-    def builds(self):
+    def build_pages(self):
         """Read every page account-wide: builds can outlive their deleted project."""
-        found, seen, args = {}, set(), {}
+        seen, args = set(), {}
         for _ in range(MAX_PAGES):
             page = self.port('codebuild', 'list-builds', **args)
-            ids = [i for i in page['ids'] if i.startswith(self.plan['project'] + ':')]
-            if ids:
-                reply = self.port('codebuild', 'batch-get-builds', ids=ids)
-                require(not reply.get('buildsNotFound')
-                        and sorted(b['id'] for b in reply['builds']) == sorted(ids),
-                        'partial build inventory')
-                for build in reply['builds']:
-                    key = build['id']
-                    require(key not in found and build['projectName'] == self.plan['project']
-                            and build['arn'] == f'arn:aws:codebuild:{self.region}:{self.account}:build/{key}',
-                            'ambiguous build identity')
-                    found[key] = build['buildComplete'] is True and build['buildStatus'] in (
-                        'SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT')
+            yield [i for i in page['ids'] if i.startswith(self.plan['project'] + ':')]
             token = page.get('nextToken')
             if not token:
-                with self.db:
-                    self.db.execute('BEGIN IMMEDIATE')
-                    row = self.record()
-                    known = set(decode(row['builds']))
-                    self.db.execute('UPDATE setups SET builds=? WHERE token=?',
-                                    (encode(sorted(known.union(found))).decode(), row['token']))
-                require(known <= found.keys(), 'incomplete build inventory')
-                return found
+                return
             require(token not in seen, 'incomplete build inventory')
             seen.add(token)
             args = dict(nextToken=token)
         raise ValueError('incomplete build inventory')
+
+    def remember(self, ids):
+        """A later failed batch or page cannot undo sighting a build."""
+        require(all(i.startswith(self.plan['project'] + ':') for i in ids), 'wrong project inventory')
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row = self.record()
+            known = set(decode(row['builds']))
+            if not known.issuperset(ids):
+                known.update(ids)
+                self.db.execute('UPDATE setups SET builds=? WHERE token=?',
+                                (encode(sorted(known)).decode(), row['token']))
+        return known
+
+    def builds(self):
+        found = {}
+        for ids in self.build_pages():
+            if not ids:
+                continue
+            self.remember(ids)
+            reply = self.port('codebuild', 'batch-get-builds', ids=ids)
+            require(not reply.get('buildsNotFound')
+                    and sorted(b['id'] for b in reply['builds']) == sorted(ids),
+                    'partial build inventory')
+            for build in reply['builds']:
+                key = build['id']
+                require(key not in found and build['projectName'] == self.plan['project']
+                        and build['arn'] == f'arn:aws:codebuild:{self.region}:{self.account}:build/{key}',
+                        'ambiguous build identity')
+                found[key] = build['buildComplete'] is True and build['buildStatus'] in (
+                    'SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT')
+        # The submission ledger can know a build before any account-wide list includes it.
+        reserved = [build for _, _, build in self.reservations()
+                    if build and build.startswith(self.plan['project'] + ':')]
+        require(self.remember(reserved) <= found.keys(), 'incomplete build inventory')
+        return found
 
     def stored(self):
         args = dict(Bucket=self.plan['bucket'], ExpectedBucketOwner=self.account)
@@ -308,14 +325,16 @@ class Setup:
         kinds = dict(objects=(objects, ('Versions', 'DeleteMarkers')), uploads=(uploads, ('Uploads',)))
         return [kind for kind, (page, keys) in kinds.items() if any(page.get(k) for k in keys)]
 
-    def unsettled(self):
-        """Recovery needs the project to exist, so look for reservations it still holds."""
+    def reservations(self):
         path = self.root / 'codebuild.sqlite'
         if not os.path.lexists(path):
             return []
         with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
-            return [r[0] for r in db.execute(
-                "SELECT submission FROM jobs WHERE status NOT IN ('stopped','expired')")]
+            return db.execute('SELECT submission, status, build FROM jobs').fetchall()
+
+    def unsettled(self):
+        """Recovery needs the project to exist, so look for reservations it still holds."""
+        return [key for key, status, _ in self.reservations() if status not in ('stopped', 'expired')]
 
     def conforms(self, project):
         env = project.get('environment', {})
@@ -428,6 +447,7 @@ class Setup:
             require(self.describe(name) is None
                     and all(v is None for v in self.resources().values()),
                     'a stack or resource name is already in use; nothing was created')
+            require(not any(self.build_pages()), 'project name has prior builds; choose a new name')
             image = 'sha256:' + self.plan['parameters']['SupervisorDigest']
             images = self.port('ecr', 'describe-images', registryId=self.account,
                                repositoryName='wharfie-supervisor', imageIds=[dict(imageDigest=image)])
