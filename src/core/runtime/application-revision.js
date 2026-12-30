@@ -118,16 +118,21 @@ export function validateSha256Digest(value, valuePath = 'digest') {
  * application revision when another target is added later.
  * @param {unknown} value - Candidate target-free application contract.
  * @param {string} valuePath - Human-readable value path.
+ * @param {'manifest'|'retained'} [mode] - Use retained only to verify old revision identities.
  * @returns {Record<string, any>} - Validated independent contract.
  */
-export function validateRevisionContract(value, valuePath = 'contract') {
+export function validateRevisionContract(
+  value,
+  valuePath = 'contract',
+  mode = 'manifest',
+) {
   const candidate = cloneJsonObject(value, valuePath);
   if (Object.prototype.hasOwnProperty.call(candidate, 'targets')) {
     throw new TypeError(
       `${valuePath}.targets is not part of a logical application revision; targets belong to artifact records.`,
     );
   }
-  return validateAppManifest(candidate, valuePath);
+  return validateAppManifest(candidate, valuePath, mode);
 }
 
 /**
@@ -239,7 +244,8 @@ function createRevisionIdentityPayload(contract, inputs) {
 }
 
 /**
- * Compute one logical application revision identity.
+ * Recompute an identity even for a retained contract that can no longer be
+ * authored. Creating a new revision applies the current manifest rules.
  * @param {{ contract: unknown, inputs: unknown }} value - Revision identity fields.
  * @param {string} [valuePath] - Human-readable value path.
  * @returns {string} - `wrv1_<base64url sha256>` identity.
@@ -248,6 +254,7 @@ export function getApplicationRevisionId(value, valuePath = 'revision') {
   const contract = validateRevisionContract(
     value?.contract,
     `${valuePath}.contract`,
+    'retained',
   );
   const inputs = validateRevisionInputs(value?.inputs, `${valuePath}.inputs`);
   return createCanonicalJsonSha256Id({
@@ -322,6 +329,7 @@ export function validateApplicationRevision(value, valuePath = 'revision') {
   const contract = validateRevisionContract(
     revision.contract,
     `${valuePath}.contract`,
+    'retained',
   );
   const inputs = validateRevisionInputs(revision.inputs, `${valuePath}.inputs`);
   const identityPayload = createRevisionIdentityPayload(contract, inputs);

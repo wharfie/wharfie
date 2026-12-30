@@ -461,7 +461,7 @@ attempt a budget. For example:
 }
 ```
 
-The budget is a positive safe integer in milliseconds. It starts at the
+The budget is an integer from 1 through 2⁵² milliseconds. It starts at the
 durable `STARTED` event and includes loading the activity. It excludes time
 spent in the queue or starting a packaged worker before the claim. The sealed plan fixes the budget. Handlers can check
 `runtime.invocation.deadlineUnixMs` and pass `runtime.signal` to cooperative

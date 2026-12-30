@@ -202,7 +202,7 @@ export interface WorkflowActivityStep {
   kind: 'activity';
   activity: LogicalId;
   input: WorkflowActivityInput;
-  /** Positive integer milliseconds from durable attempt start, including worker startup. */
+  /** Attempt budget of 1 through 2⁵² whole milliseconds from durable start. */
   timeoutMs?: number;
 }
 
@@ -210,6 +210,7 @@ export interface WorkflowActivityStep {
 export interface WorkflowTimerStep {
   id: LogicalId;
   kind: 'timer';
+  /** Integer milliseconds from 1 through 2⁵². */
   delayMs: number;
 }
 

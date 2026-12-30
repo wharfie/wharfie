@@ -53,6 +53,7 @@ import {
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
+  getApplicationRevisionId,
 } from '../../../src/core/runtime/application-revision.js';
 import { resolveManifestScheduleBindings } from '../../../src/core/runtime/manifest-schedule-binding.js';
 import { inspectScheduleWindow } from '../../../src/core/runtime/operator/local-admission-command.js';
@@ -238,7 +239,7 @@ function digest(value) {
 
 /**
  * @param {string} [cron]
- * @param {{overlap?: 'allow'|'coalesce', source?: string, second?: boolean, input?: string, extraSchedules?: string[], timeZone?: string, runAtLogin?: true, waitForFullWake?: true}} [changes]
+ * @param {{overlap?: 'allow'|'coalesce', source?: string, second?: boolean, input?: string, extraSchedules?: string[], timeZone?: string, runAtLogin?: true}} [changes]
  * @returns {{binding: import('../../../src/core/runtime/manifest-schedule-binding.js').ManifestScheduleBinding, execution: EmbeddedExecution}}
  */
 function createExecutionContext(cron = '* * * * *', changes = {}) {
@@ -246,7 +247,6 @@ function createExecutionContext(cron = '* * * * *', changes = {}) {
     cron,
     ...(changes.timeZone ? { timeZone: changes.timeZone } : {}),
     ...(changes.runAtLogin ? { runAtLogin: true } : {}),
-    ...(changes.waitForFullWake ? { waitForFullWake: true } : {}),
     workflow: WORKFLOW_ID,
     input: Object.freeze({ requestedBy: changes.input ?? 'schedule' }),
     missed: 'latest',
@@ -471,11 +471,19 @@ async function selectResident(harness, execution, predecessor, loginSessionId) {
 }
 
 describe('resident schedule observer', () => {
-  test('refuses a policy only the Rust worker can enforce', async () => {
+  test('refuses a retained policy only the Rust worker can enforce', async () => {
     const { execution } = createExecutionContext('* * * * *', {
-      waitForFullWake: true,
       overlap: 'coalesce',
     });
+    const { revision, runtime } = execution.embeddedRevision;
+    const contract = structuredClone(revision.contract);
+    contract.schedules[SCHEDULE_ID].waitForFullWake = true;
+    const revisionId = getApplicationRevisionId({ ...revision, contract });
+    execution.manifest.schedules = contract.schedules;
+    execution.embeddedRevision = {
+      revision: { ...revision, contract, revisionId },
+      runtime: { ...runtime, revisionId },
+    };
     await expect(selectResident(createHarness(), execution)).rejects.toThrow(
       /waitForFullWake requires the Rust resident/,
     );

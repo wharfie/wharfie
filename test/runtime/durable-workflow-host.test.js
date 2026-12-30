@@ -37,6 +37,8 @@ import {
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
+  getApplicationRevisionId,
+  validateApplicationRevision,
 } from '../../src/core/runtime/application-revision.js';
 
 const DURABLE_WORKFLOW_HOST_IMPORT =
@@ -330,6 +332,62 @@ describe('durable workflow manifest binding', () => {
       step: ACTIVITY_STEP,
     });
     expect(Object.isFrozen(binding)).toBe(true);
+  });
+
+  it.each([
+    {
+      label: 'an overflowing timeout',
+      steps: [{ ...ACTIVITY_STEP, timeoutMs: Number.MAX_SAFE_INTEGER }],
+      reason: /timeoutMs must not exceed/,
+    },
+    {
+      label: 'an array selector in a continuation',
+      steps: [
+        ACTIVITY_STEP,
+        { ...ACTIVITY_STEP, id: 'later', input: { kind: ['workflow-input'] } },
+      ],
+      reason: /input\.kind must be/,
+    },
+    {
+      label: 'a reserved successor',
+      steps: [
+        ACTIVITY_STEP,
+        { ...ACTIVITY_STEP, id: 'later', activity: 'wharfie-effect-successor' },
+      ],
+      reason: /wharfie-effect-successor.*reserved/,
+    },
+  ])('keeps history readable but refuses to bind $label', async (example) => {
+    const { resolveManifestWorkflowActivityBinding } = await loadHost();
+    const fixture = bindingFixture();
+    const { revision } = structuredClone(fixture.execution.embeddedRevision);
+    const { contract } = revision;
+    contract.workflows[WORKFLOW_ID].steps = example.steps;
+    if (example.steps[1]?.activity === 'wharfie-effect-successor') {
+      contract.activities['wharfie-effect-successor'] =
+        contract.activities[ACTIVITY_ID];
+    }
+    expect(() => createApplicationRevision(revision)).toThrow(example.reason);
+    revision.revisionId = getApplicationRevisionId(revision);
+    const retained = validateApplicationRevision(revision);
+    const plan = normalizeWorkflowPlanPayload({
+      ...fixture.planPayload,
+      revisionId: retained.revisionId,
+      definition: retained.contract.workflows[WORKFLOW_ID],
+    });
+    expect(plan.definition.steps).toEqual(example.steps);
+    expect(() =>
+      resolveManifestWorkflowActivityBinding({
+        identity: {
+          appId: APP_ID,
+          revisionId: retained.revisionId,
+          manifest: retained.contract,
+        },
+        workflowId: WORKFLOW_ID,
+        planId: createWorkflowPlanId(plan),
+        activityId: ACTIVITY_ID,
+        cursor: CURSOR,
+      }),
+    ).toThrow(example.reason);
   });
 
   it.each([

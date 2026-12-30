@@ -1,6 +1,7 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
+import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 import {
   APP_MANIFEST_SCHEMA_VERSION,
   validateAppManifest,
@@ -84,6 +85,70 @@ describe('strict manifest V4 workflows, schedules, and durable CLI handoff', () 
     expect(() => validateAppManifest(manifest)).toThrow(
       /manifest\.schemaVersion must be the integer 4/i,
     );
+  });
+
+  it('bounds timeouts and timer delays before a workflow can be scheduled', () => {
+    const manifest = makeManifest();
+    const steps = manifest.workflows.refresh.steps;
+    const max = 2 ** 52;
+    steps[0].timeoutMs = max;
+    steps.push({ id: 'pause', kind: 'timer', delayMs: max });
+    expect(validateAppManifest(manifest)).toEqual(manifest);
+
+    for (const duration of [max + 1, Number.MAX_SAFE_INTEGER]) {
+      steps[0].timeoutMs = duration;
+      expect(() => validateAppManifest(manifest)).toThrow(
+        /steps\[0\]\.timeoutMs must not exceed/,
+      );
+      steps[0].timeoutMs = 1;
+      steps[1].delayMs = duration;
+      expect(() => validateAppManifest(manifest)).toThrow(
+        /steps\[1\]\.delayMs must not exceed/,
+      );
+      steps[1].delayMs = 1;
+    }
+  });
+
+  it('checks the encoded activity request, not just the schedule or plan size', () => {
+    const manifest = makeManifest();
+    const steps = manifest.workflows.refresh.steps;
+    const input = { kind: 'literal', value: 'x'.repeat(970 * 1024) };
+    steps[0].input = input;
+    const reason = `literal activity request encoded JSON must not exceed ${WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES} bytes`;
+    expect(() => validateAppManifest(manifest)).toThrow(reason);
+
+    const prefix = 'é\n';
+    const available =
+      WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES -
+      Buffer.byteLength(JSON.stringify({ input: prefix, callerMetadata: {} }));
+    input.value = prefix + 'x'.repeat(available);
+    expect(validateAppManifest(manifest)).toEqual(manifest);
+    input.value += 'x';
+    expect(() => validateAppManifest(manifest)).toThrow(reason);
+    steps.unshift({ id: 'pause', kind: 'timer', delayMs: 1 });
+    expect(() => validateAppManifest(manifest)).toThrow(reason);
+  });
+
+  it('reserves the framework activity ID even as a second step', () => {
+    const manifest = makeManifest();
+    const activity = 'wharfie-effect-successor';
+    manifest.activities[activity] = manifest.activities.refresh;
+    manifest.workflows.refresh.steps.push({
+      id: 'finish',
+      kind: 'activity',
+      activity,
+      input: { kind: 'workflow-input' },
+    });
+    expect(() => validateAppManifest(manifest)).toThrow(
+      /activities\.wharfie-effect-successor is reserved/,
+    );
+    delete manifest.activities[activity];
+    expect(() => validateAppManifest(manifest)).toThrow(
+      /steps\[1\]\.activity .*reserved/,
+    );
+    manifest.workflows.refresh.steps[1].activity = 'refresh';
+    manifest.workflows.refresh.steps[1].id = activity;
+    expect(validateAppManifest(manifest)).toEqual(manifest);
   });
 
   it('keeps workflows and schedules optional for progressively durable apps', () => {

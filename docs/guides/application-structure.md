@@ -162,19 +162,26 @@ the work or mutate external state. Sharing its parser with the ordinary CLI
 keeps local and durable input semantics aligned.
 
 Logical IDs match `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$` and contain at most 63
-ASCII bytes. The compiler rejects aliases and unknown fields instead of
+ASCII bytes. Wharfie reserves the activity ID `wharfie-effect-successor` for
+managed effects. The compiler rejects aliases and unknown fields instead of
 normalizing them. The v4 schema has no `ActorSystem`, `functions`,
 `capabilities`, application `resources`, or public packaging/signing section.
 
 A workflow is plain revision-bound data: one to 64 uniquely named ordered
 `activity`, `timer`, or `signal` steps. An activity names a declared activity
 and selects its entire input from `{ kind: 'workflow-input' }`, a JSON
-`literal`, or the output of one named earlier step. Timer delays are positive
-integer milliseconds; a signal's name is its step ID. Branches, executable
-deciders, loops, parallel steps, and early-signal buffering are not part of
-this contract. The complete `workflows` map is limited to 1 MiB of exact UTF-8
-JSON. The compiler and packager preserve these definitions now. The public
-source `wharfie ops start --dir ./path/to/app -- <application-args>` and
+`literal`, or the output of one named earlier step. Step and input `kind`
+values must be strings. Timer `delayMs` and optional activity `timeoutMs`
+are integer milliseconds from 1 through 2⁵² inclusive. A signal's name is
+its step ID. Branches, executable deciders, loops, parallel steps, and
+early-signal buffering are not part of this contract.
+
+The complete `workflows` map is limited to 1 MiB of UTF-8 JSON. Each literal
+must also fit in a 960 KiB activity request, including the compact JSON
+envelope `{"input":<literal>,"callerMetadata":{}}`.
+Caller metadata supplied at run time shares that budget.
+
+The source `wharfie ops start --dir ./path/to/app -- <application-args>` and
 packaged `<app> wharfie start -- <application-args>` commands use
 `cli.durable` to select the workflow and project ordinary arguments into its
 input. `--` ends operator option parsing. A new idempotency key is generated
@@ -262,6 +269,9 @@ The earlier instant wins when a civil minute repeats. Missing minutes run
 at the first valid instant after the gap; coincident matches form one slot.
 Stored times and calendar occurrence IDs still use UTC. Changing the zone
 or login policy requires a reviewed reset at handoff.
+
+`waitForFullWake` is exclusive to the [Rust resident](rust-operations.md).
+Node-hosted manifests must omit it.
 
 `runAtLogin: true` requires `overlap: 'coalesce'` and a macOS GUI resident.
 Omit it for calendar-only work. On the first eligible observation in that

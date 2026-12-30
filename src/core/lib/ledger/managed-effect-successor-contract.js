@@ -1,3 +1,4 @@
+import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../runtime/activity-constraints.js';
 import { createCanonicalJsonSha256Id } from '../../runtime/content-id.js';
 import { cloneJsonObject } from '../../runtime/json-value.js';
 import { assertLogicalId } from '../../runtime/logical-id.js';
@@ -13,7 +14,7 @@ import {
 import { assertLedgerOpaqueId } from './record-key.js';
 
 export const MANAGED_EFFECT_SUCCESSOR_INTENT = 'retry';
-export const MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID = 'wharfie-effect-successor';
+export { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID };
 export const MANAGED_EFFECT_SUCCESSOR_POLICY = Object.freeze({
   kind: 'application-state-put-if-absent-not-applied-retry',
   version: 1,

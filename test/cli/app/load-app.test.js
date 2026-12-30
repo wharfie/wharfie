@@ -356,6 +356,36 @@ describe('Wharfie app loader', () => {
       /workflows\.greet-later must contain exactly steps/i,
     ],
     [
+      'an array-valued workflow step kind',
+      (source) => {
+        source.workflows['greet-later'].steps[0].kind = ['activity'];
+      },
+      /steps\[0\]\.kind must be/i,
+    ],
+    [
+      'an array-valued input selector on a later activity',
+      (source) => {
+        source.workflows['greet-later'].steps[3].input.kind = ['step-output'];
+      },
+      /steps\[3\]\.input\.kind must be/i,
+    ],
+    [
+      'a Rust-only schedule policy',
+      (source) => {
+        source.schedules = {
+          hourly: {
+            cron: '0 * * * *',
+            workflow: 'greet-later',
+            input: null,
+            missed: 'latest',
+            overlap: 'coalesce',
+            waitForFullWake: true,
+          },
+        };
+      },
+      /schedules\.hourly\.waitForFullWake requires the Rust resident/,
+    ],
+    [
       'a workflow activity that is not declared',
       (source) => {
         source.workflows['greet-later'].steps[0].activity = 'missing';

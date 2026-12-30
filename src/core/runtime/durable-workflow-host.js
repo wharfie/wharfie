@@ -16,6 +16,7 @@ import {
   resolveManifestActivityExecutionBinding,
 } from './app-runs.js';
 import { cloneJsonObject, cloneJsonValue } from './json-value.js';
+import { validateWorkflowDefinition } from './workflow-definition.js';
 import { runWorkflowLedgerActivity } from './workflow-ledger-run.js';
 
 const WORKFLOW_START_TRANSITION_ID = 'workflow-start';
@@ -23,10 +24,9 @@ const WORKFLOW_START_TRANSITION_ID = 'workflow-start';
 const WORKER_START_RETRY_MS = 5_000;
 
 /**
- * Bind one named workflow to the exact immutable application revision. Public
- * All declared step kinds are framework-owned persisted continuations. This
- * binding only seals the exact manifest plan; execution-time dispatch checks
- * remain specific to the current activation kind.
+ * Bind one named workflow to the exact immutable application revision. Check
+ * the whole plan before admission or dispatch: the wire codec also accepts
+ * retained plans that the resident must park rather than repeatedly claim.
  * @param {{identity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, workflowId: string}} options - Bound revision and workflow name.
  * @returns {Readonly<{planId: string, planPayload: Record<string, any>}>} - Exact immutable plan binding.
  */
@@ -47,7 +47,11 @@ export function resolveManifestWorkflowStartBinding(options) {
       appId: options.identity.appId,
       revisionId: options.identity.revisionId,
       workflowId: options.workflowId,
-      definition,
+      definition: validateWorkflowDefinition(
+        definition,
+        `manifest.workflows.${options.workflowId}`,
+        'manifest',
+      ),
     },
     'manifest workflow plan',
   );
