@@ -48,6 +48,7 @@ import {
   inspectArtifactBytes,
 } from '../packaged-artifact.js';
 import { LEGACY_PACKAGED_STORAGE_ENVIRONMENT_VARIABLES } from '../packaged-app-storage.js';
+import { isMissingReadOnlyStore } from '../operator/execution-ledger-store.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
@@ -2328,14 +2329,20 @@ async function readRuntimeState(options) {
   const createDB = options.createDB || createControlDBClient;
   const probeSession = options.probeSession || probeLocalServiceSession;
   let db;
-  let observation;
-  let abandoned;
-  let stoppedSession;
   try {
     db = await createDB('lmdb', {
       path: options.layout.controlPath,
       readOnly: true,
     });
+  } catch (error) {
+    // An interrupted first startup can leave the directory without a volume.
+    if (!options.rollbackBoundary && isMissingReadOnlyStore(error)) return null;
+    throw error;
+  }
+  let observation;
+  let abandoned;
+  let stoppedSession;
+  try {
     const serviceId = createLedgerServiceId({ appId: options.appId });
     const lifecycleStore = createLedgerServiceLifecycle({
       db,
@@ -4687,10 +4694,20 @@ export function createSystemdUserServiceOperator(options = {}) {
       }
       throw error;
     }
-    const db = await createControlDB('lmdb', {
-      path: context.layout.controlPath,
-      readOnly: true,
-    });
+    /** @type {import('../../lib/db/base.js').DBClient} */
+    let db;
+    try {
+      db = await createControlDB('lmdb', {
+        path: context.layout.controlPath,
+        readOnly: true,
+      });
+    } catch (error) {
+      // As without the directory: the first startup published no volume yet.
+      if (isMissingReadOnlyStore(error)) {
+        return Object.freeze({ activation: null, admission: null });
+      }
+      throw error;
+    }
     return await withOpenControlDB(db, async () => {
       const control = { db, tableName: context.layout.executionLedgerTable };
       const { appId } = context.pair.runtime;

@@ -14,11 +14,18 @@ import {
   writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { runDeveloperCli } from '../../src/core/resources/builds/packaged-app-entry.js';
-import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+import {
+  ActivityEffectCancelledBeforeStartError,
+  runNodeActivityAttempt,
+} from '../../src/core/runtime/activity-attempt.js';
+import {
+  ActivityProtocolTranscriptValidator,
+  validateActivityProtocolHostFrame,
+} from '../../src/core/runtime/activity-protocol.js';
 import { normalizeApplicationStatePutIfAbsentRequest } from '../../src/core/runtime/effects/application-state.js';
 import {
   createManualLedgerRunId,
@@ -134,12 +141,39 @@ async function prepare({ name, args, workflowId, activityId, input }) {
   };
 }
 
+// The resident gives up on a silent worker after the same time.
+const CHANNEL_WAIT_MS = 30_000;
+const pause = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Opening process.stdin or process.stdout makes the channel nonblocking for
+ * both directions, and authored code does that just by reading `isTTY`. Then
+ * an empty or full channel is no failure, so sleep briefly and try again.
+ * @param {() => number} operation - One synchronous read or write.
+ * @returns {number} - Bytes transferred.
+ */
+function transfer(operation) {
+  const deadline = performance.now() + CHANNEL_WAIT_MS;
+  let delay = 1;
+  let count;
+  do {
+    try {
+      count = operation();
+    } catch (error) {
+      if (error.code !== 'EAGAIN' || performance.now() >= deadline) throw error;
+      Atomics.wait(pause, 0, 0, delay);
+      delay = Math.min(delay * 2, 16);
+    }
+  } while (count === undefined);
+  return count;
+}
+
 /** @returns {any} - One length-prefixed JSON host frame. */
 function receive() {
   const read = (size) => {
     const bytes = Buffer.alloc(size);
     for (let offset = 0; offset < size; ) {
-      const count = readSync(0, bytes, offset, size - offset);
+      const count = transfer(() => readSync(0, bytes, offset, size - offset));
       if (!count) throw new Error('Host disconnected');
       offset += count;
     }
@@ -159,7 +193,11 @@ function send(frame) {
   prefix.writeUInt32BE(bytes.length);
   for (const buffer of [prefix, bytes]) {
     for (let offset = 0; offset < buffer.length; ) {
-      offset += writeSync(1, buffer, offset, buffer.length - offset);
+      const count = transfer(() =>
+        writeSync(1, buffer, offset, buffer.length - offset),
+      );
+      if (!count) throw new Error('Host disconnected');
+      offset += count;
     }
   }
 }
@@ -182,17 +220,29 @@ function dispatchable(frame, prior) {
 }
 
 /**
- * Only a pre-dispatch rejection can explain a final unanswered request.
- * In particular a lost reply to an eligible write is not a rejection.
+ * The bridge only receives cancel in place of a managed effect result.
+ * Keep that frame in both reports, including for the size and count limits.
  * @param {any[]} frames - Accepted component and host frames.
  */
 function checkLastRequest(frames) {
-  const last = frames.at(-2);
-  if (
-    last?.type === 'effect-request' &&
-    dispatchable(last, frames.filter((f) => f.type === 'effect-result').length)
-  )
-    throw new Error('Missing managed effect result');
+  const cancel = frames.find((frame) => frame.type === 'cancel');
+  const terminal = frames.at(-1);
+  const request = frames.at(cancel ? -3 : -2);
+  const eligible =
+    request?.type === 'effect-request' &&
+    dispatchable(
+      request,
+      frames.filter((f) => f.type === 'effect-result').length,
+    );
+  if (cancel) {
+    if (
+      !eligible ||
+      cancel !== frames.at(-2) ||
+      terminal.type !== 'cancelled' ||
+      !isDeepStrictEqual(terminal.error, cancel.reason)
+    )
+      throw new Error('Invalid managed effect cancellation');
+  } else if (eligible) throw new Error('Missing managed effect result');
 }
 
 /** @param {any} evidence - Complete host evidence, never just a result. */
@@ -203,13 +253,15 @@ function verify(evidence) {
   const transcript = new ActivityProtocolTranscriptValidator();
   const start = transcript.acceptHostFrame(frames[0]);
   for (const frame of frames.slice(1)) {
-    if (frame.type === 'effect-result') transcript.acceptHostFrame(frame);
+    if (frame.type === 'effect-result' || frame.type === 'cancel')
+      transcript.acceptHostFrame(frame);
     else transcript.acceptComponentFrame(frame);
   }
   checkLastRequest(frames);
   const terminal = frames.at(-1);
+  const types = ['completed', 'failed', 'cancelled', 'protocol-failed'];
   if (
-    !['completed', 'failed', 'protocol-failed'].includes(terminal.type) ||
+    !types.includes(terminal.type) ||
     !isDeepStrictEqual(evidence, {
       status: terminal.type,
       start,
@@ -276,7 +328,7 @@ async function run() {
          process.kill(pid, 'SIGKILL');
        }`,
       // Auto-piping worker output makes the shared stdin/stdout socket
-      // nonblocking, breaking synchronous managed-effect replies.
+      // nonblocking, so that every managed-effect reply would be polled.
       { eval: true, workerData: parent, stdout: true, stderr: true },
     );
     await once(watcher, 'message');
@@ -335,7 +387,13 @@ async function run() {
           });
           lastRequest = frame.sequence;
           dispatched++;
-          return receive();
+          const reply = receive();
+          if (reply.type !== 'cancel') return reply;
+          // The ledger refused this write before recording or starting it.
+          validateActivityProtocolHostFrame(reply);
+          if (reply.attemptId !== request.attemptId)
+            throw new Error('Cancellation for another attempt');
+          throw new ActivityEffectCancelledBeforeStartError(reply.reason);
         }
       : undefined,
   });

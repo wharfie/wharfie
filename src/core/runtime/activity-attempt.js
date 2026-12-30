@@ -5,6 +5,7 @@ import {
 } from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
 import {
+  ACTIVITY_PROTOCOL_MAX_OPAQUE_ID_BYTES,
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
@@ -190,7 +191,7 @@ function readProperty(value, key) {
  * @param {unknown} value - Candidate string-like value.
  * @param {string} fallback - Safe fallback.
  * @param {number} maxLength - Maximum retained UTF-16 code units.
- * @returns {string} - Bounded safe string.
+ * @returns {string} - Bounded safe string that never ends in half a character.
  */
 function toSafeString(value, fallback, maxLength) {
   if (value === undefined || value === null) return fallback;
@@ -201,7 +202,26 @@ function toSafeString(value, fallback, maxLength) {
     output = fallback;
   }
   if (!output) output = fallback;
-  return output.length > maxLength ? output.slice(0, maxLength) : output;
+  if (output.length <= maxLength) return output;
+  // JSON would carry half a surrogate pair as an escape that other languages,
+  // including Rust, reject together with the whole frame.
+  const splitsPair = Number(output.codePointAt(maxLength - 1)) > 0xffff;
+  return output.slice(0, splitsPair ? maxLength - 1 : maxLength);
+}
+
+/**
+ * The protocol limits an error name in UTF-8 bytes, not in code units.
+ * @param {unknown} value - Candidate error name.
+ * @returns {string} - Nonempty name that fits an Activity Protocol frame.
+ */
+function normalizeErrorName(value) {
+  const name = toSafeString(value, 'Error', MAX_ACTIVITY_ERROR_NAME_LENGTH);
+  // encodeInto stops before a character that does not fit completely.
+  const { read } = UTF8_ENCODER.encodeInto(
+    name,
+    new Uint8Array(ACTIVITY_PROTOCOL_MAX_OPAQUE_ID_BYTES),
+  );
+  return name.slice(0, read);
 }
 
 /**
@@ -257,7 +277,7 @@ export function serializeActivityAttemptError(
 
   return {
     code: normalizeErrorCode(candidateCode, fallbackCode),
-    name: toSafeString(candidateName, 'Error', MAX_ACTIVITY_ERROR_NAME_LENGTH),
+    name: normalizeErrorName(candidateName),
     message: toSafeString(
       candidateMessage === undefined ? error : candidateMessage,
       'Activity attempt failed.',

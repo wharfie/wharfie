@@ -949,6 +949,117 @@ describe('systemd user service manager', () => {
     });
   });
 
+  describe('after an interrupted first startup', () => {
+    /**
+     * @param {string[]} leftovers - Directories left inside the control root.
+     * @returns {Promise<Record<string, any>>} - Harness with real readers.
+     */
+    async function interruptedStartup(leftovers) {
+      const harness = await createHarness({ useProductionControlDB: true });
+      const { controlPath, serviceRoot, stateRoot } = harness.layout;
+      for (const directory of [
+        harness.dataRoot,
+        path.dirname(serviceRoot),
+        serviceRoot,
+        stateRoot,
+        controlPath,
+        ...leftovers.map((name) => path.join(controlPath, name)),
+      ]) {
+        await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
+        await fsp.chmod(directory, 0o700);
+      }
+      harness.observer = harness.createOperatorForTarget(TARGET, {
+        readRuntimeState: readSystemdUserServiceRuntimeState,
+      });
+      return harness;
+    }
+
+    (process.platform === 'win32' ? it.skip : it).each([
+      ['an empty control directory', []],
+      ['only the initialization gate', ['.lmdb-init']],
+      ['an unpublished volume', ['.lmdb-init', '.lmdb-init/new-lost']],
+    ])('reports %s as absence, then installs', async (_, leftovers) => {
+      const harness = await interruptedStartup(leftovers);
+      const volume = path.join(harness.layout.controlPath, 'lmdb');
+
+      await expect(harness.observer.status()).resolves.toMatchObject({
+        health: 'absent',
+        installation: { state: 'absent' },
+        activation: null,
+        runtime: null,
+        desiredConvergence: {
+          disposition: 'authorized',
+          basis: 'physical-absence',
+        },
+      });
+      await expect(fsp.stat(volume)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await expect(harness.operator.install()).resolves.toMatchObject({
+        action: 'install',
+        outcome: 'target-active',
+        health: 'healthy',
+      });
+      await expect(
+        fsp.stat(path.join(volume, 'data.mdb')),
+      ).resolves.toBeDefined();
+    });
+
+    it.each(['missing data', 'empty data', 'broken link'])(
+      'still refuses a control volume with %s',
+      async (damage) => {
+        const harness = await interruptedStartup([]);
+        const { layout } = harness;
+        const volume = path.join(layout.controlPath, 'lmdb');
+        if (damage === 'broken link') {
+          await fsp.symlink(path.join(harness.root, 'gone'), volume, 'dir');
+        } else {
+          await fsp.mkdir(volume, { mode: 0o700 });
+          if (damage === 'empty data')
+            await fsp.writeFile(path.join(volume, 'data.mdb'), '');
+        }
+
+        await expect(harness.observer.status()).rejects.toThrow(
+          /^LMDB read-only local volume/,
+        );
+        await expect(
+          readSystemdUserServiceRuntimeState({ layout, appId: APP_ID }),
+        ).rejects.toThrow(/^LMDB read-only local volume/);
+      },
+    );
+
+    it('does not take another failure or a rollback boundary for absence', async () => {
+      const harness = await interruptedStartup([]);
+      const { layout } = harness;
+      const failure = Object.assign(new Error('store host lost'), {
+        code: 'local-store-host-read',
+      });
+      const createDB = async () => {
+        throw failure;
+      };
+      const observer = harness.createOperatorForTarget(TARGET, {
+        createControlDBClient: createDB,
+      });
+      await expect(observer.status()).rejects.toBe(failure);
+      await expect(
+        readSystemdUserServiceRuntimeState({ layout, appId: APP_ID, createDB }),
+      ).rejects.toBe(failure);
+
+      await expect(
+        readSystemdUserServiceRuntimeState({ layout, appId: APP_ID }),
+      ).resolves.toBeNull();
+      await expect(
+        readSystemdUserServiceRuntimeState({
+          layout,
+          appId: APP_ID,
+          rollbackBoundary: true,
+        }),
+      ).rejects.toMatchObject({
+        code: 'WHARFIE_READ_ONLY_STORE_NOT_FOUND',
+        volumeAbsent: true,
+      });
+    });
+  });
+
   it('does not hide a later symlinked state root behind an absent control root', async () => {
     const harness = await createHarness();
     for (const directory of [

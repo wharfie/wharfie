@@ -145,9 +145,14 @@ run is `UNCERTAIN` and not `CANCELLED`, because nobody knows what it had already
 done. The same happens if one of its processes can't be shown to have ended
 within 60 seconds. A process that starts its own session escapes all of this.
 
-A direct activity can be cancelled but has no `timeoutMs`. For JavaScript
-applications `cancel` works too, but doesn't reach an activity that is already
-running: that one finishes or meets its 30-second limit, and then the run stops.
+A direct activity can be cancelled but has no `timeoutMs`. In JavaScript,
+an already running handler receives cancellation only when the resident
+refuses its next eligible managed write before starting it. The request throws.
+The run becomes `CANCELLED` only with a matching terminal immediately after
+that refusal. Earlier writes keep their verified results. A later log, expiry
+of the adapter's 250 ms cooperative grace timer or loss of the report leaves
+the attempt `UNCERTAIN` until reconciled. An activity that requests no further
+write finishes or meets its 30-second limit, and then the run stops.
 
 ### Settle an activity that outlived its resident
 
@@ -460,7 +465,9 @@ replacement worker to `IDLE`. Choose the command based on the evidence:
   terminal and validator snapshot. A `completed` report advances the output
   and publishes the next activity, timer or signal wait atomically. Restart
   the worker to process queued successors. `failed` and `protocol-failed`
-  end the run without a successor. The original interruption stays in history.
+  end the run without a successor. A JavaScript `cancelled` report requires
+  the refused request, the resident's `cancel` reply and the matching terminal.
+  The original interruption stays in history.
   Without sufficient evidence the activity stays blocked.
 
 Reuse the same reconciliation ID and inputs after a lost response. The
@@ -481,7 +488,8 @@ Repurposing the ID within that run is a conflict.
   validators. Rust sends a `start`, checks component sequences and effect
   exchanges, and accepts one terminal. Results can be any bounded JSON value.
   Direct attempts use a length-prefixed Unix socket pair for in-flight requests
-  and replies. The protocol reserves stdout. The start and subsequent transcript
+  and replies. The protocol reserves stdout, but handlers may inspect it, for
+  example to look for a terminal. The start and subsequent transcript
   are each limited to 1 MiB, with at most 512 frames including the start,
   a 5 MiB evidence file limit and a 30-second child deadline.
 - [The scheduler](../../sdk/rust/resident/src/scheduler.rs) runs one coordinator with 1–32 activity slots (default 2).
@@ -612,7 +620,9 @@ worker claim on an unsafe cache. Another breaks the cache under a live worker
 and checks that queued work waits for the repair. The TypeScript tests cover
 CLI arguments, unsafe inputs, nested handler values, archive failures, full
 slots, draining, live takeover, SQLite rollback journals, concurrent puts,
-rejected effects, duplicate effect IDs and lost terminal reports.
+writes requested after a cancellation, handlers that open standard streams,
+error messages cut to their limit, rejected effects, duplicate effect IDs and
+lost terminal reports.
 SQLite locks hold the worker on either side of a real destination commit
 for `SIGKILL`. Tests also remove or damage destination proof, interrupt
 finalization and substitute another store's transcript. The `workflow-crash`

@@ -719,6 +719,84 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
     expect(evidence.transcript.cancelRequested).toBe(false);
   });
 
+  it('keeps a multibyte handler name within the wire limit without losing the failure', async () => {
+    const evidence = await runNodeActivityAttempt({
+      startFrame: startFrame(),
+      handler: () => {
+        throw Object.assign(new Error('index rebuild failed'), {
+          name: '名'.repeat(200),
+          code: 'rebuild-failed',
+          details: { partition: 7 },
+        });
+      },
+    });
+    expect(evidence.status).toBe('failed');
+    expect(evidence.terminal.error).toMatchObject({
+      name: '名'.repeat(170),
+      code: 'rebuild-failed',
+      message: 'index rebuild failed',
+      details: { partition: 7 },
+    });
+  });
+
+  it('ends as cancelled only if the host proves that it refused the effect', async () => {
+    const attempt = async (
+      /** @type {boolean} */ cancel,
+      /** @type {Error} */ failure,
+    ) => {
+      const controller = new AbortController();
+      return await runNodeActivityAttempt({
+        startFrame: startFrame(),
+        signal: controller.signal,
+        handleEffect: () => {
+          if (cancel) controller.abort(cancellationReason());
+          throw failure;
+        },
+        handler: async (_input, runtime) =>
+          await runtime.effects.request(effectRequest()),
+      });
+    };
+
+    const refused = await attempt(
+      false,
+      new ActivityEffectCancelledBeforeStartError({
+        code: 'cancel-requested',
+        name: 'CancellationError',
+        message: 'Cancelled before dispatch.',
+        details: {},
+      }),
+    );
+    expect(refused.status).toBe('cancelled');
+    expect(refused.frames.map((frame) => frame.type)).toEqual([
+      'start',
+      'effect-request',
+      'cancel',
+      'cancelled',
+    ]);
+    expect(refused.terminal.error).toMatchObject({
+      code: 'cancel-requested',
+      name: 'CancellationError',
+    });
+
+    // The effect may have happened before the connection was lost.
+    const lost = await attempt(true, new Error('connection lost'));
+    expect(lost.status).toBe('protocol-failed');
+    expect(lost.transcript.cancelRequested).toBe(true);
+    expect(lost.terminal.error).toMatchObject({
+      code: 'effect-handler-failed',
+      details: { effectId: 'effect-1' },
+    });
+
+    // An invalid reason fails validation before a cancel can be accepted.
+    const invalid = await attempt(
+      false,
+      new ActivityEffectCancelledBeforeStartError({}),
+    );
+    expect(invalid.status).toBe('protocol-failed');
+    expect(invalid.transcript.cancelRequested).toBe(false);
+    expect(invalid.terminal.error.code).toBe('host-frame-invalid');
+  });
+
   it('converts an ordinary handler exception into a stack-free structured failure', async () => {
     const error = /** @type {Error & {code: string, details: any}} */ (
       new Error('index rebuild failed')
@@ -1270,6 +1348,28 @@ describe('activity-attempt error serialization', () => {
       message: 'broken',
       details: {},
     });
+  });
+
+  it.each([
+    ['at its limit', 'x'.repeat(16_382) + '😀', 'x'.repeat(16_382) + '😀'],
+    ['over its limit', 'x'.repeat(16_384) + '😀', 'x'.repeat(16_384)],
+    ['inside a character', 'x'.repeat(16_383) + '😀', 'x'.repeat(16_383)],
+  ])('bounds a message %s without splitting it', (_label, message, bounded) => {
+    expect(serializeActivityAttemptError(new Error(message)).message).toBe(
+      bounded,
+    );
+  });
+
+  it.each([
+    ['ASCII', 'n'.repeat(300), 'n'.repeat(256)],
+    ['three-byte', '名'.repeat(200), '名'.repeat(170)],
+    ['four-byte', '😀'.repeat(200), '😀'.repeat(128)],
+    ['split four-byte', 'n' + '😀'.repeat(200), 'n' + '😀'.repeat(127)],
+    ['mixed', 'é' + '名'.repeat(200), 'é' + '名'.repeat(170)],
+  ])('bounds an %s name in units and bytes', (_label, name, bounded) => {
+    const error = Object.assign(new Error('broken'), { name });
+    expect(serializeActivityAttemptError(error).name).toBe(bounded);
+    expect(Buffer.byteLength(bounded)).toBeLessThanOrEqual(512);
   });
 
   it('preserves protocol error identity and its cloned strict JSON details', () => {

@@ -68,6 +68,37 @@ export const save: ActivityHandler<Put[]> = async (entries, runtime) => {
   return results;
 };
 
+// Stay busy until the test releases it, then request the first write.
+export const heldSave: ActivityHandler<Put[]> = async (entries, runtime) => {
+  hold('held');
+  if (existsSync('extra-logs')) {
+    for (let i = 0; i < 508; i++) runtime.logger.info('Waiting');
+  }
+  if (existsSync('exit-on-cancel')) {
+    runtime.signal.addEventListener('abort', () => {
+      appendFileSync('visits', 'aborted\n');
+      process.exit(0);
+    });
+  }
+  return await save(entries, runtime);
+};
+
+// Looking for a terminal opens both standard streams, which share one socket
+// with the resident. The log is larger than what that socket can buffer.
+export const styledSave: ActivityHandler<Put[]> = async (entries, runtime) => {
+  if (process.stdin.isTTY || process.stdout.isTTY) {
+    throw new Error('Unexpected terminal');
+  }
+  const results = await save(entries, runtime);
+  runtime.logger.info('Large', { value: 'x'.repeat(512 * 1024) });
+  return results;
+};
+
+// The limit of an error message falls inside the last character.
+export function failLoudly(): never {
+  throw new Error('x'.repeat(16_383) + '😀');
+}
+
 // Block the event loop and deliberately ignore parent death. The host has
 // to stop this activity itself. The time limit only bounds a failed test.
 export function hold(name: string): string {

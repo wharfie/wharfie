@@ -129,6 +129,37 @@ mod manual {
             ])
         }
 
+        /// Queue a held save, cancel it once it runs, and only then let it
+        /// request its write.
+        fn cancel_held_save(&self) -> Result<Resident> {
+            response(
+                self.cmd(&[
+                    "submit",
+                    "--name",
+                    "test",
+                    "--activity",
+                    "held-save",
+                    "--input",
+                    r#"[{"key":"never","value":"written"}]"#,
+                ])
+                .output()?,
+                true,
+            )?;
+            let worker = Resident(
+                self.cmd(&["worker"])
+                    .env("WHARFIE_EVIDENCE_DIR", self.0.path())
+                    .spawn()?,
+            );
+            wait_for_entries(self, 1)?;
+            let asked = self.call(&["cancel", "--name", "test", "--request-id", "stop"])?;
+            assert_eq!(asked["outcome"], "cancellation-requested");
+            Ok(worker)
+        }
+
+        fn release(&self) -> Result<()> {
+            Ok(fs::write(self.0.path().join("release"), "")?)
+        }
+
         fn settle(&self) -> Command {
             self.cmd(&[
                 "reconcile-effect",
@@ -439,6 +470,158 @@ mod manual {
             fs::read_to_string(app.0.path().join("visits"))?,
             "save\nsave\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_requested_after_a_cancellation_never_starts_and_ends_the_run() -> Result<()> {
+        let app = App(tempfile::tempdir()?);
+        let mut worker = app.cancel_held_save()?;
+        app.release()?;
+        let state = app.until("test", "CANCELLED")?;
+        assert_eq!(state["effects"], json!([]));
+        assert_eq!(state["logCount"], 1);
+        assert_eq!(state["cancellationRequest"]["requestId"], "stop");
+        app.drain(&mut worker, "1")?;
+        assert!(app.store("state").is_err());
+        assert_eq!(
+            fs::read_to_string(app.0.path().join("visits"))?,
+            "held\nsave\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_needs_a_complete_bounded_report() -> Result<()> {
+        // Even a clean exit after the abort is not a terminal. With 508
+        // extra logs, start + 509 logs + request + cancel + terminal is 513.
+        for mode in ["exit-on-cancel", "extra-logs"] {
+            let app = App(tempfile::tempdir()?);
+            let mut worker = app.cancel_held_save()?;
+            fs::write(app.0.path().join(mode), "")?;
+            app.release()?;
+            let state = app.until("test", "UNCERTAIN")?;
+            app.drain(&mut worker, "1")?;
+            assert_eq!(state["effects"], json!([]));
+            assert!(app.store("state").is_err());
+            let id = state["attemptId"].as_str().context("missing attempt")?;
+            assert!(!app.0.path().join(format!("{id}.json")).exists());
+            if mode == "exit-on-cancel" {
+                assert_eq!(
+                    fs::read_to_string(app.0.path().join("visits"))?,
+                    "held\nsave\naborted\n"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_attempt_without_a_terminal_stays_uncertain_until_reconciled() -> Result<()> {
+        // The worker dies before the attempt requests its write.
+        let app = App(tempfile::tempdir()?);
+        app.cancel_held_save()?.crash()?;
+        app.release()?;
+        let state = app.recover_and_drain("test", "1", "2")?;
+        assert_eq!(state["effects"], json!([]));
+
+        // Only the report of the refused write is lost, but not its evidence.
+        let app = App(tempfile::tempdir()?);
+        let mut worker = app.cancel_held_save()?;
+        let db = app.store("app")?;
+        db.execute_batch(
+            "CREATE TRIGGER lose_cancelled BEFORE INSERT ON events
+             WHEN json_extract(NEW.event, '$.type')='cancelled'
+             BEGIN SELECT RAISE(ABORT, 'lost terminal'); END;",
+        )?;
+        app.release()?;
+        let status = worker.0.wait_timeout(Duration::from_secs(30))?;
+        assert!(!status.context("worker did not stop")?.success());
+        db.execute_batch("DROP TRIGGER lose_cancelled")?;
+        let state = app.recover_and_drain("test", "1", "2")?;
+        let id = state["attemptId"].as_str().context("missing attempt")?;
+        let evidence = app.0.path().join(format!("{id}.json"));
+        let original: Value = serde_json::from_slice(&fs::read(&evidence)?)?;
+        assert_eq!(original["status"], "cancelled");
+
+        // A protocol-valid cancellation still has to be the reply this
+        // bridge sends to an eligible request, with the same terminal error.
+        let wrong = app.0.path().join("wrong.json");
+        for change in ["lost reply", "no request", "changed reason", "other cancel"] {
+            let mut candidate = original.clone();
+            let frames = candidate["frames"].as_array_mut().unwrap();
+            assert_eq!(frames[2]["type"], "effect-request");
+            assert_eq!(frames[3]["type"], "cancel");
+            match change {
+                "lost reply" => frames.retain(|frame| frame["type"] != "cancel"),
+                "no request" => {
+                    frames[2] = frames[1].clone();
+                    frames[2]["sequence"] = json!(2);
+                }
+                "changed reason" => frames[3]["reason"]["message"] = json!("different"),
+                _ => {
+                    frames[3]["reason"]["message"] = json!("different");
+                    frames[4]["error"] = frames[3]["reason"].clone();
+                    candidate["terminal"] = frames[4].clone();
+                }
+            }
+            fs::write(&wrong, serde_json::to_vec(&candidate)?)?;
+            assert!(
+                !app.reconcile("test", &wrong).output()?.status.success(),
+                "accepted {change}"
+            );
+            app.until("test", "UNCERTAIN")?;
+        }
+
+        let receipt = response(app.reconcile("test", &evidence).output()?, true)?;
+        assert_eq!(receipt["run"]["status"], "CANCELLED");
+        assert_eq!(receipt["run"]["effects"], json!([]));
+        assert_eq!(receipt["run"]["logCount"], 1);
+        assert!(app.store("state").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn looking_for_a_terminal_cannot_lose_the_reply_to_a_committed_write() -> Result<()> {
+        let app = App(tempfile::tempdir()?);
+        let input = json!([{"key":"first","value":"a"},{"key":"second","value":"b"}]);
+        let result = response(
+            app.cmd(&[
+                "run",
+                "--name",
+                "styled",
+                "--activity",
+                "styled-save",
+                "--input",
+                &input.to_string(),
+            ])
+            .output()?,
+            true,
+        )?;
+        assert_eq!(result["status"], "COMPLETED");
+        assert_eq!(result["output"], json!([true, true]));
+        assert_eq!(result["logCount"], 3);
+        assert_eq!(
+            count(&app.store("state")?, "SELECT count(*) FROM decisions")?,
+            2
+        );
+        assert_eq!(fs::read_to_string(app.0.path().join("visits"))?, "save\n");
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_message_cut_inside_a_character_is_still_a_known_failure() -> Result<()> {
+        let app = App(tempfile::tempdir()?);
+        for (kind, id) in [("--activity", "fail-loudly"), ("--workflow", "failing")] {
+            let failed = response(
+                app.cmd(&["run", "--name", id, kind, id, "--input", "null"])
+                    .output()?,
+                false,
+            )?;
+            assert_eq!(failed["status"], "FAILED", "{kind}");
+            assert_eq!(failed["error"]["code"], "activity-failed");
+            assert_eq!(failed["error"]["message"], "x".repeat(16_383));
+        }
         Ok(())
     }
 
