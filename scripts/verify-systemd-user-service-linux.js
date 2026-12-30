@@ -24,7 +24,7 @@ import { verifyPackageSeaArtifactHandoff } from './package-sea-verification.js';
 import { createPackageSeaApplicationStateReadinessProof } from './application-state-readiness-proof.js';
 import { createPackageSeaCoordinatorHandoff } from './package-sea-coordinator-handoff.js';
 import { openInstalledStore } from './installed-store-open.js';
-import { withSystemdProofControl } from './systemd-proof-store.js';
+import { withSystemdProofControl } from './service/systemd-proof-store.js';
 import {
   assertOwnedSystemdProofRoot,
   resetOwnedSystemdProofRoot,

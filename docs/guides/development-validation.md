@@ -315,6 +315,14 @@ exact selected service executable and normal service entrypoint with the
 systemd unit stopped. They are process-boundary proofs, not systemd MainPID
 kills or additional host reboots.
 
+At an inspector stop the verifier reads the control store through a live
+host if one is available. A paused host cannot answer that handshake.
+Only a read-only observation of the exact holder paused by this inspector
+may proceed beside it. Each observation closes before the next resume or
+service switch. After SIGKILL, compare the reopened state and public
+coordinator, history and output receipts before attempting a restart.
+`test/scripts/systemd-proof-store.test.js` exercises the holder changes.
+
 The boot observer gives all read-only operations one shared 120-second
 monotonic deadline under its 150-second systemd start bound. Each command gets
 only the remaining budget and runs in a fresh POSIX process group; timeout

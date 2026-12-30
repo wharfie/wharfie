@@ -11,7 +11,7 @@ import { expect, test } from '@jest/globals';
 
 import { attachSeaInspector } from '../../scripts/sea-inspector.js';
 import { openInstalledStore } from '../../scripts/installed-store-open.js';
-import { withSystemdProofControl } from '../../scripts/systemd-proof-store.js';
+import { withSystemdProofControl } from '../../scripts/service/systemd-proof-store.js';
 import * as dbConfig from '../../src/core/lib/config/db.js';
 import * as adapter from '../../src/core/lib/db/adapters/lmdb.js';
 import * as host from '../../src/core/runtime/local-store-host.js';

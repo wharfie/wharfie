@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
-import { openInstalledStore } from './installed-store-open.js';
-import { isSeaProcessPausedByInspector } from './sea-inspector.js';
+import { openInstalledStore } from '../installed-store-open.js';
+import { isSeaProcessPausedByInspector } from '../sea-inspector.js';
 
 /**
  * Resolve the control store afresh at each breakpoint. An activation can
