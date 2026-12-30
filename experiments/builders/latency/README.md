@@ -83,6 +83,11 @@ Each check is one process that records, submits once and polls:
   Diagnostic time ends with the first reply that has the expected E0599,
   path and line. Any other diagnostic fails the check. Both times include
   the poll delay and a new SSH connection per poll.
+- Each exchange records the mapped diagnostic fields, attempt and cumulative
+  bytes. Binding checks those observations against the final result, planned
+  edits, process exits and host capabilities. Recollect older captures
+  without per-exchange diagnostics; the summary alone cannot establish
+  when a diagnostic first appeared.
 - `wait4` covers the process, recorder and `ssh`, including Python startup
   (also recorded as `startup_cpu_s`). Peak RSS is the largest single
   process, not their sum.
@@ -92,6 +97,10 @@ Each check is one process that records, submits once and polls:
   dependency reuse to the request and attempt. Upgrade the host before
   measuring. The hosted proof runs the seeded sequence over loopback; its
   `hosted-loopback` records cannot be bound to laptop billing.
+
+The recorder digest is checked between edits, outside the timing window.
+The collector rejects literal loopback destinations, but cannot prove a
+DNS name points to a separate machine. Verify the actual host independently.
 
 A check stops polling after `--wait` seconds (default 960). A stalled last
 exchange can add two minutes before the process group is killed. The run

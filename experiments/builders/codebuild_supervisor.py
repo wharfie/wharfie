@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from dispatch import CHECK, MAX_PACKET, MAX_REPLY, decode, encode, identity, regular, require, sha, unpack
-from worker import Ledger, qualify, run
+from worker import Ledger, qualify, run, withdrawal_requested
 
 
 RESULT = 'wharfie.builder.codebuild-result.v1'
@@ -109,11 +109,14 @@ class Storage:
             return False
 
     def put_once(self, key, data):
-        """Repeat only an uncertain write. The condition admits at most one stored result."""
+        """Retry unsent or uncertain writes. The condition admits at most one stored result."""
         uncertain = False
         for _ in range(3):
             try:
                 status = self.call('PUT', key, data, **{'if-none-match': '*'})[0]
+            except (ValueError, KeyError):
+                # Missing role data before sending does not explain a later 412.
+                continue
             except (OSError, http.client.HTTPException):
                 status = 500
             if status == 200 or (status == 412 and uncertain):
@@ -141,45 +144,60 @@ class Engine:
     """This build's own Docker daemon: a local socket, no bridge and only the embedded image."""
 
     process = None
+    starting = False
 
     def docker(self, *args, timeout=30):
         return subprocess.check_output(['docker', *args], text=True, timeout=timeout, env=dict(PATH=PATH),
                                        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).strip()
 
-    def start(self):
+    def start(self, timeout=60):
+        deadline = time.monotonic() + min(60, timeout)
         delegate()
+        require(time.monotonic() < deadline, 'engine startup budget exhausted')
+        self.starting = True
         # `container` tells the daemon that the host's AppArmor profiles are not its own to load.
         self.process = subprocess.Popen(['dockerd', '--config-file', str(HOME / 'daemon.json')],
                                         env=dict(PATH=PATH, container='docker'), stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.monotonic() + 60
         info = {}
         while not info.get('ID'):
             require(self.process.poll() is None and time.monotonic() < deadline, 'engine did not start')
             time.sleep(0.5)
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, 'engine startup budget exhausted')
             try:
-                info = decode(self.docker('info', '--format', '{{json .}}'))
+                info = decode(self.docker('info', '--format', '{{json .}}', timeout=min(30, remaining)))
             except subprocess.SubprocessError:
                 pass
+        self.starting = False
         # Docker drops an unsupported limit with only a warning.
         require(all(info.get(k) is True for k in ('MemoryLimit', 'SwapLimit', 'CpuCfsQuota', 'PidsLimit'))
                 and any('seccomp' in option for option in info['SecurityOptions']),
                 'engine cannot enforce the isolation limits')
 
-    def load(self, worker):
+    def load(self, worker, timeout=300):
+        deadline = time.monotonic() + min(300, timeout)
         require(regular(HOME / 'worker', 80).decode().strip() == worker, 'another worker is embedded')
-        self.docker('load', '--input', str(HOME / 'worker.tar'), timeout=300)
-        require(self.docker('image', 'inspect', '--format', '{{.Id}}', 'sha256:' + worker)
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'worker load budget exhausted')
+        self.docker('load', '--input', str(HOME / 'worker.tar'), timeout=remaining)
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'worker load budget exhausted')
+        require(self.docker('image', 'inspect', '--format', '{{.Id}}', 'sha256:' + worker,
+                            timeout=min(30, remaining))
                 == 'sha256:' + worker, 'wrong worker image')
 
     def clear(self):
         """Nothing else can reach this engine, so its complete inventory proves the stop."""
         if self.process is None:
             return True
-        left = self.docker('ps', '-aq', '--no-trunc').split()
-        if left:
-            self.docker('rm', '-f', *left)
-        require(not self.docker('ps', '-aq', '--no-trunc'), 'container remains')
+        # A fresh private daemon that never answered info has received no load
+        # or launch request. Even then, its exit must be observed before credit.
+        if not self.starting:
+            left = self.docker('ps', '-aq', '--no-trunc').split()
+            if left:
+                self.docker('rm', '-f', *left)
+            require(not self.docker('ps', '-aq', '--no-trunc'), 'container remains')
         self.process.terminate()
         self.process.wait(timeout=30)
         return True
@@ -219,7 +237,10 @@ def work(root):
     payload = regular(root / 'input', MAX_PACKET)
     profile = decode(decode(payload)['request'])['profile']  # stage() bound this to the launch
     job, packet, receipt, plan = unpack(root, payload, profile, 'serverless')
-    qualify(profile['image'], plan.get('seed'))
+    # A pre-start withdrawal only needs a ledger row. Its engine may never have started.
+    withdrawn = withdrawal_requested(job / 'cancelled')
+    if not withdrawn:
+        qualify(profile['image'], plan.get('seed'))
     ledger = Ledger(root / 'jobs.sqlite', 1)
     key = receipt['submission']
     diagnostics, checks = [], []
@@ -231,11 +252,14 @@ def work(root):
 
     try:
         attempt = ledger.reserve(receipt, plan['expires'])['attempt']
-        try:
-            run(ledger, job, receipt, profile, 'serverless', attempt, diagnostics.append,
-                packet=packet, workspace=root, publish=publish)
-        except Exception:
-            pass  # The ledger, not the exception, says what was confirmed.
+        if withdrawn:
+            ledger.cancel(key, attempt)
+        else:
+            try:
+                run(ledger, job, receipt, profile, 'serverless', attempt, diagnostics.append,
+                    packet=packet, workspace=root, publish=publish)
+            except Exception:
+                pass  # The ledger, not the exception, says what was confirmed.
         row = dict(ledger.inspect(key), diagnostics=diagnostics)
     finally:
         ledger.db.close()
@@ -244,11 +268,19 @@ def work(root):
     (root / 'reply').write_bytes(encode(row))
 
 
+def withdrawal(cancelled, deadline, clock):
+    if clock() >= deadline:
+        return 'deadline'
+    if cancelled():
+        return 'cancelled'
+    return 'deadline' if clock() >= deadline else None
+
+
 def watch(child, job, cancelled, deadline, clock, pause=5, reason=None):
     """Withdraw through the worker's own marker, so it removes the container before settling."""
     while True:
         if reason is None:
-            reason = 'cancelled' if cancelled() else 'deadline' if clock() >= deadline else None
+            reason = withdrawal(cancelled, deadline, clock)
             if reason:
                 (job / 'cancelled').touch()
         elif clock() >= deadline + GRACE:
@@ -267,16 +299,22 @@ def supervise(spec, storage, engine, start, root, clock=time.time):
     prefix = spec['dispatch'] + '/'
     try:
         job, plan = stage(root, storage.get(prefix + 'input', MAX_PACKET), spec)
-        engine.start()
-        engine.load(spec['worker'])
         deadline = spec['started'] + plan['profile']['max_seconds'] - RESERVE
 
         def cancelled():
             return storage.exists(prefix + 'cancel')
 
+        # Image pull and setup consume the same budget as the check. In particular, a
+        # five-minute build cannot afford a separate five-minute worker archive load.
+        reason = withdrawal(cancelled, deadline, clock)
+        if not reason:
+            engine.start(timeout=deadline - clock())
+            reason = withdrawal(cancelled, deadline, clock)
+        if not reason:
+            engine.load(spec['worker'], timeout=deadline - clock())
+            reason = withdrawal(cancelled, deadline, clock)
         # A cancellation already present during queueing must be visible
         # before the child can claim. The child still records the non-start.
-        reason = 'cancelled' if cancelled() else 'deadline' if clock() >= deadline else None
         if reason:
             (job / 'cancelled').touch()
         child = start(root)

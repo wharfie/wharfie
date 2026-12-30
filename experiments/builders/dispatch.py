@@ -8,7 +8,8 @@ import stat
 import time
 
 from artifact.receive import RECIPE as BUILD
-from worker import CHECK, DISPATCH, MIB, TARGET, regular, require, sha, snapshot, unique
+from worker import (CHECK, DISPATCH, MIB, TARGET, regular, require, sha, snapshot, unique,
+                    withdrawal_requested)
 
 
 MAX_PACKET = 32 * MIB
@@ -50,7 +51,7 @@ def pack(job, receipt, profile, placement):
     plan, source = snapshot(job, receipt, profile, placement, policy=DISPATCH)
     require(time.time() < plan['expires'], 'expired approval; inspect by key')
     request = regular(job / 'request', 4 * MIB)
-    require(sha(request) == receipt['digest'] and not os.path.lexists(job / 'cancelled'),
+    require(sha(request) == receipt['digest'] and not withdrawal_requested(job / 'cancelled'),
             'withdrawn or changed recording')
     data = encode(dict(request=request.decode(), receipt=receipt, blobs={
         sha(blob): base64.b64encode(blob).decode() for blob in source.values()}))
@@ -72,20 +73,42 @@ def identity(plan, key, attempt):
                 target=TARGET, image=plan['profile']['image'], submission=key, attempt=attempt)
 
 
+def check_diagnostics(plan, row):
+    """Both transports carry only mapped errors from this attempt, never warnings."""
+    events = row['diagnostics']
+    require(isinstance(events, list) and len(events) <= 24, 'invalid diagnostics')
+    source = sha(encode(plan['manifest']))
+    for event in events:
+        require(isinstance(event, dict)
+                and set(event) == {'attempt', 'submission', 'digest', 'sourceDigest', 'message',
+                                   'path', 'line', 'column', 'code'}
+                and all(event[k] == row[k] for k in ('attempt', 'submission', 'digest'))
+                and all(type(event[k]) is int and event[k] > 0 for k in ('line', 'column'))
+                and (event['code'] is None or isinstance(event['code'], str) and len(event['code']) <= 64)
+                and event['sourceDigest'] == source
+                and isinstance(event['message'], str) and len(event['message']) <= 480
+                and event['path'] in plan['manifest']['files'], 'stale diagnostic')
+    if row['outcome'] == 'success' or 'check' in row:
+        require(bool(events) == (row['outcome'] == 'compile-error'),
+                'diagnostics disagree with check outcome')
+
+
 def check_receipt(plan, row):
     """Validate the winning check after the controller has authenticated the reply."""
     receipt = row.get('check')
-    require(plan['recipe'] == CHECK and row['state'] == 'complete' and row['releases'] == 1
+    require(plan['recipe'] == CHECK and row['state'] == 'complete'
+            and type(row.get('releases')) is int and row['releases'] == 1
             and row['outcome'] in ('success', 'compile-error') and isinstance(receipt, dict),
             'missing completed check')
     expected = identity(plan, row['submission'], row['attempt'])
     expected.update(kind='wharfie.builder.check.v1', digest=row['digest'], seed=plan.get('seed'))
     success = row['outcome'] == 'success'
-    require(all(k in receipt and receipt[k] == v for k, v in expected.items())
-            and type(receipt.get('exit_code')) is int
+    require(set(receipt) == set(expected) | {'exit_code', 'fresh', 'reused_dependency'}
+            and all(receipt[k] == v for k, v in expected.items())
+            and type(receipt['exit_code']) is int
             and receipt['exit_code'] == (0 if success else 101)
-            and 'fresh' in receipt and receipt['fresh'] is (False if success else None)
-            and receipt.get('reused_dependency') is ('seed' in plan),
+            and receipt['fresh'] is (False if success else None)
+            and receipt['reused_dependency'] is ('seed' in plan),
             'wrong check identity or Cargo evidence')
     return receipt
 

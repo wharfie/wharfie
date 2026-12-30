@@ -7,6 +7,59 @@ and [one submission](remote.md#serverless-preview) offline. The
 [two-worktree measurement harness](latency/README.md#collect-a-trial)
 collects cold and seeded trials on a registered SSH host.
 
+## Acceptance plan
+
+[Wharfie Builders #359](https://github.com/wharfie/wharfie/issues/359) is a
+contributor experiment for the locked `count-words` app. A hosted proof
+tests the implementation. Record the following evidence before recommending
+a placement to developers:
+
+1. **Named host ([#365](https://github.com/wharfie/wharfie/issues/365)).**
+   Review the worker image, pin its ID and dependency seed, and register a
+   dedicated two-slot Linux x64 host. From a separate Mac with a prebuilt
+   recorder, check the broken edit and fix, recover the original attempt
+   after disconnecting and cancel a concurrent check. Repeat recovery
+   across a host reboot, including retrieval of a retained binary. Match the client
+   receipts against the host ledger, stopped processes and removed source.
+2. **Executable ([#367](https://github.com/wharfie/wharfie/issues/367)).**
+   Authorize two independent release links on that host. Compare the
+   downloaded digests and verify the winning binary on a clean Linux
+   recipient, including revision identity and replay with admissions paused.
+3. **Interactive use ([#364](https://github.com/wharfie/wharfie/issues/364)).**
+   Run the [paired trials](latency/README.md) with the same laptop, client,
+   worker and two worktrees. Bind observed charges, including interrupted
+   runs. Test a private warm lease only if **both** cold and read-only seeded
+   modes miss the latency or cost targets. Missing evidence is not a miss.
+4. **On demand ([#366](https://github.com/wharfie/wharfie/issues/366)).**
+   The [roadmap](../../ROADMAP.md#not-now) requires the two-provider proof
+   and an explicit capability decision. After both are recorded and the
+   supervisor image is approved, run the [disposable proof](serverless/README.md)
+   in an authorized account. Verify role isolation, lost launch recovery,
+   cancellation, private cleanup and teardown independently. Collect
+   provider-specific timing and billing evidence before comparing placements.
+
+### Hosted observations, 2026-12-30
+
+The [private bridge trial](https://github.com/wharfie/wharfie/actions/runs/52819590521)
+recovered one overlapping attempt, cancelled the other, checked the broken
+edit and fix, then linked and retrieved the same source twice. The two
+attempts took 72.62 and 72.93 seconds including download. Both files were
+10,527,720 bytes with SHA-256
+`5e5fbf9f635982f1de507ae9b8a04a8dcab9301bd53a9e51336a209fd4ae9c8e`.
+The client container and SSH host shared one runner.
+
+In a [separate workflow run](https://github.com/wharfie/wharfie/actions/runs/52818804375),
+a second Linux runner verified its SSH handoff against the same digest and
+replayed revision `wrv1_qudPYXt1vZYx0AS0qRR-NDcztyUcu3TMKSG_sYuhqK4` with
+new admissions paused. These observations establish neither general
+reproducibility nor laptop-to-host latency.
+
+The [offline CodeBuild trial](https://github.com/wharfie/wharfie/actions/runs/52820974905)
+lost each launch acknowledgement, reopened the controller, and reconciled
+a cold compile error, a seeded fix and a queued cancellation. All three
+reported stopped with empty inventories. This used the real nested worker
+with a fixture queue and bucket; AWS behavior and costs remain unmeasured.
+
 ## Local baseline
 
 Start with [the standalone fixture](../../test/fixtures/apps/builder-count-words)
@@ -100,8 +153,8 @@ by at least 80% vs limited local, warm p90 first diagnostic within 5 seconds
 and p90 completion within 10 seconds; at most USD 0.05 compute per useful
 edit including paid idle time, cancellations and failed launches. Count
 both the intended diagnostic and successful fix as useful. Report storage,
-network and log costs separately. If cold remote workers miss latency, test
-a bounded private warm lease (#364) before recommending interactive use.
+network and log costs separately. Only consider a bounded private warm lease
+(#364) if both cold and seeded modes miss the latency or compute cost targets.
 
 Under the [project boundaries](../../PROJECT.md#deliberate-boundaries) this
 is a contributor experiment for Wharfie applications only. The

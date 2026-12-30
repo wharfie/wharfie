@@ -16,16 +16,28 @@ import uuid
 
 from dispatch import (BUILD, MAX_PACKET, capabilities, decode, encode, identity,
                       job_path, private, unpack)
-from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha
+from host.placement import PROBE
+from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha, valid_limits
 
 
 class Supervisor:
     def __init__(self, root, *, initialize=False):
         self.root = private(root)
         config = self.config = decode(regular(root / 'config.json', 8192))
+        require(isinstance(config, dict)
+                and set(config) - {'seed'} == {'placement', 'slots', 'builds', 'profile'},
+                'bad host policy')
         self.profile = config['profile']
         self.placement = config['placement']
-        require(re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', self.placement)
+        require(isinstance(self.placement, str)
+                and re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', self.placement)
+                and isinstance(self.profile, dict) and valid_limits(self.profile)
+                and isinstance(self.profile['destination'], str)
+                and re.fullmatch(r'SHA256:([A-Za-z0-9+/]{43}|[0-9a-f]{64})', self.profile['destination'])
+                and isinstance(self.profile['image'], str)
+                and re.fullmatch('[0-9a-f]{64}', self.profile['image'])
+                and ('seed' not in config or (isinstance(config['seed'], str)
+                                              and re.fullmatch('[0-9a-f]{64}', config['seed'])))
                 and self.profile['target'] == TARGET and type(config['builds']) is bool
                 and type(config['slots']) is int and 1 <= config['slots'] <= 32,
                 'bad host policy')
@@ -33,15 +45,26 @@ class Supervisor:
         if initialize:
             path.touch(mode=0o600, exist_ok=False)
         else:
-            require(path.is_file() and path.stat().st_size > 0, 'missing service ledger')
+            require(not path.is_symlink() and path.is_file() and path.stat().st_size > 0,
+                    'missing service ledger')
         self.ledger = Ledger(path, config['slots'])
         self.db = self.ledger.db
         # Per connection: every process that discards source or output must erase it.
         self.db.execute('PRAGMA secure_delete=ON')
-        if not initialize:
+        if initialize:
+            self.initialize()
+        else:
             stored = self.db.execute('SELECT config FROM service').fetchone()
-            require(stored and stored[0] == encode(config), 'wrong service policy')
-            return
+            if not stored or stored[0] != encode(config):
+                self.db.close()
+                raise ValueError('wrong service policy')
+        # Also install on existing ledgers. Retire and erase in the same transaction.
+        self.db.execute('''CREATE TRIGGER IF NOT EXISTS revoke_payloads AFTER UPDATE OF state ON policy
+                           WHEN NEW.state='revoked' BEGIN
+                           UPDATE payloads SET artifact=NULL, receipt=NULL, expires=NULL;
+                           END''')
+
+    def initialize(self):
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS service (
               id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, heartbeat REAL NOT NULL,
@@ -56,7 +79,7 @@ class Supervisor:
             END;
         ''')
         with self.ledger.write():
-            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL)', (encode(config),))
+            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL)', (encode(self.config),))
 
     def status(self):
         state, last = self.db.execute('SELECT state,heartbeat FROM policy,service').fetchone()
@@ -106,6 +129,10 @@ class Supervisor:
                         row['artifact'] = receipt
             return row
 
+    def engine(self):
+        return subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
+                                       text=True, timeout=30).strip()
+
     def execute(self, attempt):
         row = self.db.execute('SELECT packet FROM payloads WHERE attempt=?', (attempt,)).fetchone()
         if not row or not row[0]:
@@ -113,8 +140,12 @@ class Supervisor:
         job, packet, receipt, plan = unpack(self.root, row[0], self.profile, self.placement)
 
         def created(container):
-            self.db.execute('''UPDATE payloads SET container=?,engine=(SELECT engine FROM service)
-                               WHERE attempt=?''', (container, attempt))
+            # Don't attribute a new container to a stale engine from daemon startup.
+            engine = self.engine()
+            require(engine and engine == self.db.execute('SELECT engine FROM service').fetchone()[0],
+                    'wrong Docker engine')
+            self.db.execute('UPDATE payloads SET container=?,engine=? WHERE attempt=?',
+                            (container, engine, attempt))
 
         def emit(event):
             self.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, encode(event)))
@@ -142,7 +173,7 @@ class Supervisor:
         return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
                    packet=packet, workspace=self.root, created=created, publish=publish)
 
-    def remove(self, container, same_engine):
+    def remove(self, container, origin):
         try:
             removed = subprocess.check_output(['docker', 'rm', '-f', container],
                                               text=True, timeout=30).strip()
@@ -151,11 +182,12 @@ class Supervisor:
         if removed != container:
             # A crash can lose the reply to a removal that worked. IDs are never
             # reused, so absence of this exact ID on its own engine proves the stop.
-            require(same_engine and subprocess.check_output(
+            require(subprocess.check_output(
                 ['docker', 'ps', '-aq', '--no-trunc', '--filter', 'id=' + container],
-                text=True, timeout=30).strip() == '', 'unconfirmed removal')
+                text=True, timeout=30).strip() == '' and self.engine() == origin,
+                'unconfirmed removal')
 
-    def recover(self, engine=None):
+    def recover(self, engine):
         # Exclusive daemon lock acquired; no old supervisor may still start a container.
         for key, attempt, container, origin in self.db.execute('''
                 SELECT submission,attempt,container,engine
@@ -163,10 +195,12 @@ class Supervisor:
             if not container:
                 continue  # lost create reply: never infer a stop from a name lookup
             try:
-                require(origin == engine, 'wrong Docker engine')
-                self.remove(container, bool(engine) and engine == origin)
-                for path in self.root.glob('source-' + attempt + '-*'):
-                    shutil.rmtree(path)
+                require(origin and origin == engine, 'wrong Docker engine')
+                self.remove(container, origin)
+                # glob can report an empty result on a failed directory scan.
+                for path in self.root.iterdir():
+                    if path.name.startswith('source-' + attempt + '-'):
+                        shutil.rmtree(path)
                 self.ledger.settle(key, attempt, 'worker-error', stopped=True)
             except (OSError, ValueError, subprocess.SubprocessError):
                 print('unresolved attempt', attempt, file=sys.stderr)
@@ -192,8 +226,8 @@ class Supervisor:
 
     def serve_locked(self):
         self.db.execute('UPDATE service SET heartbeat=0')
-        engine = subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
-                                         text=True, timeout=30).strip()
+        engine = self.engine()
+        require(engine, 'missing Docker engine identity')
         self.recover(engine)
         qualify(self.profile['image'], self.config.get('seed'))
         self.db.execute('UPDATE service SET engine=?', (engine,))
@@ -221,6 +255,8 @@ class Supervisor:
     def exchange(self, reader, writer):
         writer.write(encode(self.status()) + b'\n')
         writer.flush()
+        if os.environ.get('SSH_ORIGINAL_COMMAND') == PROBE:
+            return  # The forced command serves the source-free probe with no request body.
         line = reader.readline(MAX_PACKET + 2)
         require(line.endswith(b'\n') and len(line) <= MAX_PACKET + 1, 'incomplete request')
         command = decode(line)
@@ -233,12 +269,17 @@ class Supervisor:
             if op == 'download':
                 require('artifact' in result and result['attempt'] == command['attempt'],
                         'artifact unavailable')
-                data = self.db.execute('SELECT artifact FROM payloads WHERE attempt=? AND expires>?',
-                                       (result['attempt'], time.time())).fetchone()
-                require(data, 'artifact expired')
+                # Revocation may have committed after inspect released its lock.
+                data = self.db.execute(
+                    """SELECT artifact FROM payloads,policy
+                       WHERE attempt=? AND expires>? AND policy.state!='revoked'""",
+                    (result['attempt'], time.time())).fetchone()
+                require(data and data[0] is not None, 'artifact unavailable')
                 writer.write(data[0])
+                writer.flush()
                 return
         writer.write(encode(result) + b'\n')
+        writer.flush()
 
 
 if __name__ == '__main__':

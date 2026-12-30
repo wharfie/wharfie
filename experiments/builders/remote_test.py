@@ -2,6 +2,8 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -12,13 +14,15 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from artifact.receive import HEADER, LOADER, PROGRAM
-from dispatch import check_receipt, decode, encode, pack, recording
+from artifact.receive import HEADER, LOADER, PROGRAM, receive
+from dispatch import BUILD, check_receipt, decode, encode, identity, job_path, pack, recording
+from host.placement import preflight, probe
 from remote import Host
+from ssh_proof import register
 from supervisor import Supervisor
-from worker import FIXTURE, MIB, TARGET, sha, snapshot
+from worker import CHECK, DISPATCH, FIXTURE, MIB, TARGET, sha, snapshot
 
 
 HERE = Path(__file__).resolve().parent
@@ -26,8 +30,7 @@ CLIENT = HERE / 'client/target/debug/wharfie-builder'
 KEY = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(32)
 
 
-def example_elf():
-    size = 5 * MIB
+def example_elf(size=5 * MIB):
     offset = HEADER.size + 2 * PROGRAM.size
     header = HEADER.pack(b'\x7fELF\x02\x01\x01', 3, 62, 1, 256, HEADER.size, 0, 0,
                          HEADER.size, PROGRAM.size, 2, 0, 0, 0)
@@ -58,6 +61,8 @@ class Dispatch(unittest.TestCase):
         (self.state / 'host-forge.ssh.json').write_bytes(encode(cfg))
         self.service = Supervisor(self.server, initialize=True)
         self.addCleanup(self.service.db.close)
+        self.service.db.execute("UPDATE service SET engine='original'")
+        self.service.engine = Mock(return_value='original')
         self.service.tick()
         popen = subprocess.Popen
 
@@ -193,6 +198,23 @@ class Dispatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no fallback'):
             self.record('other', placement=('--remote',))
 
+    def test_forced_command_probe_returns_only_the_greeting(self):
+        def forced_command(argv, **options):
+            self.assertEqual(options['stdin'], subprocess.DEVNULL)
+            reply = io.BytesIO()
+            with patch.dict(os.environ, SSH_ORIGINAL_COMMAND=argv[-1]):
+                self.service.exchange(io.BytesIO(), reply)
+            return subprocess.CompletedProcess(argv, 0, reply.getvalue())
+
+        cfg = decode((self.state / 'host-forge.ssh.json').read_bytes())
+        pin, greeting = probe(cfg['host'], cfg['user'], Path(cfg['identity']), cfg['public_key'],
+                              call=forced_command)
+        request = dict(placement='host-forge', profile=self.config['profile'], recipe=CHECK)
+        self.assertFalse(preflight('forge', request, pin, greeting)['sourceTransferred'])
+        with self.assertRaisesRegex(ValueError, 'incomplete request'):
+            self.service.exchange(io.BytesIO(), io.BytesIO())
+        self.assertEqual(self.service.tick(), [])
+
     def test_policy_drift_and_revocation_block_before_source(self):
         host = self.record()
         with patch('remote.subprocess.Popen', side_effect=self.channel), patch('remote.pack') as packer:
@@ -284,6 +306,172 @@ class Dispatch(unittest.TestCase):
             self.service.ledger.retire(revoke=True)
             self.assertNotIn('check', host.request('inspect'))
 
+    def fixture_host(self, recipe=CHECK):
+        """Write fixture bytes directly for supervisor faults independent of the recorder."""
+        job = job_path(self.state, 'Job')
+        job.mkdir(mode=0o700)
+        (job / 'blobs').mkdir(mode=0o700)
+        files = {}
+        for name in ('Cargo.lock', 'Cargo.toml', 'src/app.json', 'src/main.rs'):
+            data = (self.app / name).read_bytes()
+            files[name] = dict(sha256=sha(data), mode=0o644, size=len(data))
+            (job / 'blobs' / sha(data)).write_bytes(data)
+        manifest = dict(files=files, excluded=[sha(b'[]')], bytes=sum(f['size'] for f in files.values()))
+        plan = dict(recipe=recipe, policy=DISPATCH, placement='host-forge', profile=self.config['profile'],
+                    manifest=manifest, expires=int(time.time()) + 600)
+        (job / 'request').write_bytes(encode(plan))
+        return Host(self.state, 'Job')
+
+    def queued_fixture(self, recipe=CHECK):
+        host = self.fixture_host(recipe)
+        return host, self.service.admit(pack(host.job, host.receipt, host.profile, host.placement))
+
+    def test_bad_configuration_cannot_create_a_service_ledger(self):
+        invalid = [dict(extra=True), dict(seed='wrong'), dict(seed=None)]
+        for fields in [dict(image='A' * 64), dict(destination='bad'), dict(max_seconds=True),
+                       dict(max_seconds=901), dict(max_bytes=0), dict(micros_per_second=2**32)]:
+            invalid.append(dict(profile=self.config['profile'] | fields))
+        for i, changes in enumerate(invalid):
+            service = self.root / f'bad-{i}'
+            service.mkdir(mode=0o700)
+            (service / 'config.json').write_bytes(encode(self.config | changes))
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'bad host policy'):
+                Supervisor(service, initialize=True)
+            self.assertFalse((service / 'jobs.sqlite').exists())
+
+    def test_inspect_refuses_contradictory_checks_and_stale_diagnostics(self):
+        host, row = self.queued_fixture()
+        result = identity(host.plan, host.key, row['attempt'])
+        check = dict(result, kind='wharfie.builder.check.v1', digest=host.digest, seed=None,
+                     exit_code=101, fresh=None, reused_dependency=False)
+        event = dict(submission=host.key, attempt=row['attempt'], digest=host.digest,
+                     path='src/main.rs', sourceDigest=result['source'], line=7, column=9,
+                     code='E0599', message='no method named `lun`')
+        winner = dict(row, state='complete', outcome='compile-error', releases=1,
+                      check=check, diagnostics=[event])
+
+        def answer(reply):
+            stream = io.BytesIO(encode(reply) + b'\n')
+            with patch.object(host, 'exchange', return_value=nullcontext((stream, None))):
+                return host.request('inspect')
+
+        self.assertEqual(answer(winner)['check'], check)
+        invalid = [dict(submission='other'), dict(placement='host-other'), dict(digest='0' * 64),
+                   dict(state='unknown'), dict(state='cancelled', outcome=None), dict(releases=True),
+                   dict(releases=0), dict(artifact={}), dict(diagnostics=[]),
+                   dict(outcome='success', check=dict(check, fresh=False, exit_code=0))]
+        invalid.extend(dict(check=check | change) for change in
+                       [dict(fresh=True), dict(attempt='c' * 32), dict(reused_dependency=True), dict(extra=1)])
+        invalid.extend(dict(diagnostics=[event | change]) for change in
+                       [dict(attempt='c' * 32), dict(sourceDigest='0' * 64), dict(path='src/other.rs')])
+        for wrong in invalid:
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                answer(winner | wrong)
+
+    def test_offline_and_unacknowledged_cancel_fence_late_uploads(self):
+        host = self.fixture_host()
+        delayed = pack(host.job, host.receipt, host.profile, host.placement)
+        self.service.db.execute('UPDATE service SET heartbeat=0')
+        with self.assertRaisesRegex(ValueError, 'inactive placement'):
+            self.service.admit(delayed)
+        with patch('remote.subprocess.Popen', side_effect=OSError('no route')), self.assertRaises(OSError):
+            host.request('cancel')
+        again = Host(self.state, host.key)
+        with patch('remote.subprocess.Popen', side_effect=self.channel):
+            self.assertEqual(again.request('inspect')['state'], 'unknown')
+            first = again.request('cancel')
+            self.assertEqual((first['state'], first['releases']), ('cancelled', 1))
+            self.assertEqual(again.request('cancel'), first)
+            self.service.tick()
+            with self.assertRaisesRegex(ValueError, 'withdrawn'):
+                again.request('submit')
+        self.assertEqual(self.service.admit(delayed)['state'], 'cancelled')
+
+    def test_restart_keeps_unconfirmed_claim_and_excludes_a_second_daemon(self):
+        _, row = self.queued_fixture()
+        with patch('worker.subprocess.check_output', side_effect=TimeoutError('create')), \
+                self.assertRaises(TimeoutError):
+            self.service.execute(row['attempt'])
+        with (self.server / 'daemon.lock').open('a') as lock, \
+                patch('supervisor.platform.system', return_value='Linux'), \
+                patch('supervisor.platform.machine', return_value='x86_64'), \
+                patch('supervisor.subprocess.check_output') as docker:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.service.serve()
+            self.service.engine.assert_not_called()
+            self.service.recover('original')
+            docker.assert_not_called()
+        current = self.service.ledger.inspect('Job')
+        self.assertEqual((current['state'], current['releases']), ('claimed', 0))
+
+    def test_changed_engine_cannot_start_under_the_old_identity(self):
+        _, row = self.queued_fixture()
+        self.service.engine.return_value = 'replacement'
+        with patch('worker.subprocess.check_output', return_value='d' * 64), \
+                patch('worker.subprocess.Popen') as start, patch('worker.consume'), \
+                self.assertRaisesRegex(ValueError, 'wrong Docker engine'):
+            self.service.execute(row['attempt'])
+        start.assert_not_called()
+        self.assertEqual(self.service.ledger.inspect('Job')['outcome'], 'worker-error')
+
+    def test_aborted_proof_reconciles_recorded_container_before_losing_ledger(self):
+        service = self.root / 'proof'
+        service.mkdir(mode=0o700)
+        profile = self.config['profile']
+        container = 'd' * 64
+        with patch('supervisor.subprocess.check_output', side_effect=['original', container]) as docker, \
+                self.assertRaisesRegex(RuntimeError, 'proof interrupted'), \
+                register(service, self.state, profile['destination'], profile['image'], None, 2) as (_, svc):
+            receipt = dict(submission='lost', digest='c' * 64, placement='host-forge')
+            attempt = svc.ledger.reserve(receipt, int(time.time()) + 600)['attempt']
+            self.assertTrue(svc.ledger.claim('lost', attempt))
+            svc.db.execute("INSERT INTO payloads(attempt,container,engine) VALUES(?,?,'original')",
+                           (attempt, container))
+            staged = service / ('source-' + attempt + '-stage')
+            staged.mkdir()
+            raise RuntimeError('proof interrupted')
+        self.assertFalse(staged.exists())
+        self.assertEqual(docker.call_args.args[0], ['docker', 'rm', '-f', container])
+        reopened = Supervisor(service)
+        self.addCleanup(reopened.db.close)
+        result = reopened.ledger.inspect('lost')
+        self.assertEqual((result['attempt'], result['state'], result['releases']),
+                         (attempt, 'cancelled', 1))
+
+    @unittest.skipIf(os.getuid() == 0, 'requires ordinary directory permissions')
+    def test_restart_must_confirm_inventory_and_engine_before_releasing(self):
+        _, row = self.queued_fixture()
+        attempt = row['attempt']
+        self.assertTrue(self.service.ledger.claim('Job', attempt))
+        self.service.db.execute("UPDATE payloads SET container=?,engine='original' WHERE attempt=?",
+                                ('d' * 64, attempt))
+        staged = self.server / ('source-' + attempt + '-partial')
+        staged.mkdir()
+        svc = Supervisor(self.server)
+        self.addCleanup(svc.db.close)
+        svc.inspect('Job', row['digest'], cancel=True)
+        with patch('supervisor.subprocess.check_output', return_value=''), \
+                patch.object(svc, 'engine', return_value='replacement') as engine:
+            # The engine changed after startup; an empty listing there proves nothing.
+            svc.recover('original')
+            self.assertEqual(svc.ledger.inspect('Job')['releases'], 0)
+            self.assertTrue(staged.exists())
+            engine.return_value = 'original'
+            # Search and update the ledger, but fail to enumerate staged sources.
+            self.server.chmod(0o300)
+            try:
+                svc.recover('original')
+            finally:
+                self.server.chmod(0o700)
+            self.assertEqual(svc.ledger.inspect('Job')['releases'], 0)
+            self.assertTrue(staged.exists())
+            svc.recover('original')
+        self.assertFalse(staged.exists())
+        result = svc.ledger.inspect('Job')
+        self.assertEqual((result['attempt'], result['state'], result['releases']),
+                         (attempt, 'cancelled', 1))
+
     def test_restart_holds_until_exact_removal_and_source_cleanup(self):
         host = self.record()
         row = self.service.admit(pack(host.job, host.receipt, host.profile, host.placement))
@@ -297,8 +485,8 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(svc.inspect('Job', host.digest, True)['state'], 'stopping')
         self.assertEqual(svc.ledger.inspect('Job')['releases'], 0)
         with patch('supervisor.subprocess.check_output', return_value='d' * 64) as remove:
-            svc.recover()
-            svc.recover()
+            svc.recover('original')
+            svc.recover('original')
             remove.assert_called_once_with(['docker', 'rm', '-f', 'd' * 64], text=True, timeout=30)
         self.assertEqual(svc.ledger.inspect('Job')['state'], 'cancelled')
         self.assertEqual(svc.ledger.inspect('Job')['releases'], 1)
@@ -344,7 +532,9 @@ class Dispatch(unittest.TestCase):
         held = ('claimed', None, 0)
         self.assertEqual(serve('other'), held)
         self.assertEqual(serve('other'), held)  # a later engine must not adopt the old attempt
-        self.assertEqual(serve(''), held)
+        with self.assertRaisesRegex(ValueError, 'missing Docker engine'):
+            serve('')
+        self.assertEqual(self.service.ledger.inspect('Job')['releases'], 0)
         self.assertEqual(serve('original', listed='d' * 64), held)
         self.assertEqual(serve('original', status=1), ('complete', 'worker-error', 1))
 
@@ -362,6 +552,77 @@ class Dispatch(unittest.TestCase):
         with patch('remote.subprocess.Popen', side_effect=self.channel):
             self.assertEqual(host.request('cancel')['state'], 'cancelled')
         self.assertFalse(any(s in database.read_bytes() for s in samples))
+
+    def download_fixture(self):
+        host, row = self.queued_fixture(BUILD)
+        attempt = row['attempt']
+        self.assertTrue(self.service.ledger.claim('Job', attempt))
+        binary = example_elf(4096)
+        receipt = dict(identity(host.plan, host.key, attempt), kind='wharfie.builder.executable.v1',
+                       size=len(binary), sha256=sha(binary), expires=int(time.time()) + 900)
+
+        def publish(db, winner):
+            db.execute('UPDATE payloads SET artifact=?,receipt=?,expires=? WHERE attempt=?',
+                       (binary, encode(receipt), receipt['expires'], winner['attempt']))
+
+        self.service.ledger.settle('Job', attempt, 'success', stopped=True, publish=publish)
+        return host, binary, self.service.inspect(host.key, host.digest)
+
+    def test_revoke_after_receipt_lookup_prevents_reading_bytes(self):
+        host, _, winner = self.download_fixture()
+        inspect = self.service.inspect
+        database = self.server / 'jobs.sqlite'
+        self.assertIn(LOADER, database.read_bytes())
+
+        def revoke(*args):
+            current = inspect(*args)
+            self.assertEqual(current['artifact'], winner['artifact'])
+            self.service.ledger.retire(revoke=True)
+            return current
+
+        request = encode(dict(op='download', submission='Job', digest=host.digest, attempt=winner['attempt']))
+        reply = io.BytesIO()
+        with patch.object(self.service, 'inspect', side_effect=revoke), \
+                self.assertRaisesRegex(ValueError, 'artifact unavailable'):
+            self.service.exchange(io.BytesIO(request + b'\n'), reply)
+        self.assertEqual(reply.getvalue().split(b'\n', 1)[1], b'')
+        self.assertNotIn(LOADER, database.read_bytes())
+        self.assertEqual(tuple(self.service.db.execute('SELECT artifact,receipt FROM payloads').fetchone()),
+                         (None, None))
+
+    def test_invalid_destination_stops_before_download(self):
+        host, binary, winner = self.download_fixture()
+        expected = identity(host.plan, host.key, winner['attempt'])
+        for dest in [self.root / '..', Path(''), str(self.root) + os.sep]:
+            stream = io.BytesIO(binary)
+            with self.subTest(dest=dest), patch.object(host, 'exchange') as channel:
+                with self.assertRaisesRegex(ValueError, 'invalid destination'):
+                    host.download(dest)
+                with self.assertRaisesRegex(ValueError, 'invalid destination'):
+                    receive(stream, winner['artifact'], expected, lambda: winner['artifact'], dest)
+                channel.assert_not_called()
+                self.assertEqual(stream.tell(), 0)
+
+    def test_download_rechecks_terminal_attempt_before_placement(self):
+        host, binary, winner = self.download_fixture()
+        destination = self.root / 'moved'
+
+        @contextmanager
+        def transfer(*_):
+            yield io.BytesIO(binary), Mock(wait=Mock(return_value=0))
+
+        for change in (dict(state='cancelled', outcome=None), dict(attempt='f' * 32), dict(releases=0)):
+            with self.subTest(change=change), patch.object(host, 'exchange', transfer), \
+                    patch.object(host, 'request', side_effect=[winner, winner, winner | change]), \
+                    self.assertRaisesRegex(ValueError, 'no live executable'):
+                host.download(destination)
+            self.assertFalse(destination.exists())
+            self.assertFalse(list(self.root.glob('.receive-*')))
+        with patch.object(host, 'exchange', transfer), patch.object(host, 'request', return_value=winner):
+            self.assertEqual(host.download(destination), winner['artifact'])
+            self.assertEqual(destination.read_bytes(), binary)
+            with self.assertRaises(FileExistsError):
+                host.download(destination)
 
     def link(self, cancel=False):
         host = self.record(recipe='build')

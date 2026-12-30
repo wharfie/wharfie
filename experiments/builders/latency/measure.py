@@ -14,6 +14,7 @@ import platform
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ import uuid
 import decide  # Also makes the shared builder modules importable.
 from decide import need
 import benchmark as bench
-from dispatch import check_receipt, decode, job_path
+from dispatch import BUILD, capabilities, check_receipt, decode, job_path
 from remote import Host
 from worker import CHECK, DISPATCH, regular
 
@@ -59,6 +60,10 @@ def record(spec):
     return decode(result.stdout)
 
 
+def diagnostics(reply):
+    return [{key: event[key] for key in ('code', 'path', 'line')} for event in reply.get('diagnostics', [])]
+
+
 def check(spec, emit):
     """Capture, submit once and poll until the host settles the job or time runs out."""
     startup = time.process_time()
@@ -66,6 +71,8 @@ def check(spec, emit):
     emit('start', monotonic_s=start, startup_cpu_s=startup)
     receipt = record(spec)
     host = Observed(Path.home() / '.wharfie-builder', spec['submission'])
+    if spec.get('laptop'):
+        check_destination(host.config)
     request = regular(host.job / 'request', 4 * 1024 * 1024)
     plan = host.plan
     need(receipt == host.receipt and hashlib.sha256(request).hexdigest() == host.digest,
@@ -83,19 +90,21 @@ def check(spec, emit):
             row = host.request(op)
         finally:
             at = time.monotonic() - start
+            found = diagnostics(row)
             emit('exchange', op=op, at_s=at, sent_bytes=host.sent, received_bytes=host.received,
+                 diagnostics=found,
                  **{key: row.get(key) for key in ('state', 'outcome', 'releases', 'attempt')})
-        return row, at
+        return row, at, found
 
     # A lost reply fails the trial. The parent then fences this ID; it never retries under another.
-    row, at = ask('submit')
+    row, at, found = ask('submit')
+    need(row['state'] == 'queued' and not found, 'expected a new submission')
     attempt = row['attempt']
     diagnostic = None
     while row['releases'] != 1:
         time.sleep(max(0, min(spec['poll_s'], start + spec['wait_s'] - time.monotonic())))
-        row, at = ask('inspect')
+        row, at, found = ask('inspect')
         need(row.get('attempt') == attempt, 'attempt changed')
-        found = [{key: event[key] for key in ('code', 'path', 'line')} for event in row['diagnostics']]
         need(found in ([], [spec['diagnostic']]), f'unexpected diagnostics: {found}')
         if found and diagnostic is None:
             diagnostic = at
@@ -156,6 +165,8 @@ class Check:
         self.usage = None
         self.overdue = False
         self.reported = False
+        self.settled = False
+        self.events = None
         with self.stderr.open('wb') as stderr:
             # Its own process group lets a stop reach the recorder and ssh too.
             self.process = subprocess.Popen([*command, str(path)], stdin=subprocess.PIPE,
@@ -186,9 +197,9 @@ class Check:
                 break
             time.sleep(0.05)
         self.process.returncode = os.waitstatus_to_exitcode(status)
+        self.usage = usage
         self.process.stdin.close()
         self.process.stdout.close()
-        self.usage = usage
 
     def report(self, raw):
         self.events = parse(self.log.read_bytes()) if self.log.exists() else []
@@ -206,9 +217,14 @@ def withdraw(submission):
     """Fence an unsettled check under its own ID and wait a limited time for its slot."""
     result = dict(submission=submission, state='unresolved', reply=None, errors=[])
     root = Path.home() / '.wharfie-builder'
-    if not os.path.lexists(job_path(root, submission)):
-        # Only a finished recording can be sent, so no source left the laptop.
+    try:
+        job_path(root, submission).lstat()
+    except FileNotFoundError:
+        # The caller must reconcile absence with the check's own log.
         return dict(result, state='not-recorded')
+    except OSError as error:
+        result['errors'].append(str(error)[:480])
+        return result
     deadline = time.monotonic() + CANCEL_S
     op = 'cancel'
     while time.monotonic() < deadline and len(result['errors']) < 3:
@@ -224,6 +240,11 @@ def withdraw(submission):
     return result
 
 
+def edit_plan(run, edit):
+    return [dict(submission=f'latency-{run}-{worker}-{edit}', worker=worker, edit=edit, broken=edit % 2 == 0)
+            for worker in decide.WORKERS]
+
+
 def measure(raw, header, client, directory, command=CHILD):
     """Run the whole sequence, or stop after the first failed edit and say why."""
     hashes, diagnostic = decide.fixture()
@@ -235,8 +256,7 @@ def measure(raw, header, client, directory, command=CHILD):
         fixed = (bench.FIXTURE / 'src/main.rs').read_bytes()
         for edit in range(2 * header['pairs'] + 2):
             broken = edit % 2 == 0
-            planned = [dict(submission=f"latency-{header['run']}-{root.name}-{edit}", worker=root.name,
-                            edit=edit, broken=broken) for root in roots]
+            planned = edit_plan(header['run'], edit)
             for where in planned:
                 raw('planned', **where)
             active = []
@@ -245,6 +265,7 @@ def measure(raw, header, client, directory, command=CHILD):
                     fixed.replace(b'words.len()', b'words.lun()') if broken else fixed)
                 active.append(Check(directory, command, where, dict(
                     client=client, host=header['placement'][5:], seed=header['seed'],
+                    laptop=header['evidence'] == 'measured',
                     profile=header['profile'], submission=where['submission'], root=str(root),
                     files=hashes[broken], diagnostic=diagnostic if broken else None,
                     wait_s=header['wait_s'], poll_s=header['poll_s'])))
@@ -258,26 +279,56 @@ def measure(raw, header, client, directory, command=CHILD):
             for item in active:
                 item.report(raw)
             need(all(item.passed for item in active), f'edit {edit} failed')
+            # A prebuilt client can be replaced while a long run is in progress.
+            # Check it outside the per-check timing and CPU windows.
+            if 'client_sha256' in header:
+                need(hashlib.sha256(Path(client).read_bytes()).hexdigest() == header['client_sha256'],
+                     'recorder changed during trial')
         status = 'complete'
     except KeyboardInterrupt:
         reason = 'interrupted'
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         reason = str(error)[:480]
     if status != 'complete':
-        # Another interrupt here leaves no end record, which also means incomplete.
+        # A failed log read or a full disk must not prevent either withdrawal.
+        def cleanup(action, *args, **fields):
+            try:
+                action(*args, **fields)
+            except (OSError, ValueError) as error:
+                print(f'Incomplete trial: {error}', file=sys.stderr)
+
         for item in active:
             if item.usage is None:
-                item.reap(0)
-            if not item.reported:
-                item.report(raw)
+                cleanup(item.reap, 0)
+        for item in active:
+            if item.usage is not None and not item.reported:
+                cleanup(item.report, raw)
         for item in active:
             if not item.settled:
                 result = withdraw(item.where['submission'])
-                raw('cancel', **result)
+                if result['state'] == 'not-recorded' and (item.events is None or any(
+                        e['event'] in ('recorded', 'exchange') for e in item.events)):
+                    result['state'] = 'unresolved'
                 if result['state'] == 'unresolved':
                     unresolved.append(result['submission'])
-    raw('end', status=status, reason=reason, unresolved=unresolved, finished=time.time())
+                cleanup(raw, 'cancel', **result)
+        cleanup(raw, 'end', status=status, reason=reason, unresolved=unresolved, finished=time.time())
+    else:
+        raw('end', status=status, reason=reason, unresolved=unresolved, finished=time.time())
     return status, reason, unresolved
+
+
+def check_destination(config):
+    need(type(config['slots']) is int and config['slots'] >= 2, 'two worktrees need two slots')
+    host = config['host'].rstrip('.').lower()
+    # Parse legacy numeric IPv4 spellings too, without doing a DNS lookup.
+    try:
+        address = socket.inet_aton(host)
+    except OSError:
+        address = None
+    local = (host.startswith('127.') or host in ('localhost', 'localhost.localdomain')
+             or host.endswith('.localhost') or (address is not None and (address[0] == 127 or not any(address))))
+    need(not local and os.environ.get('GITHUB_ACTIONS') != 'true', 'hosted or loopback checks are not laptop trials')
 
 
 def run(args):
@@ -293,12 +344,10 @@ def run(args):
     state = Path.home() / '.wharfie-builder'
     config = decode(regular(state / (placement + '.ssh.json'), 8192))
     profile = decode(regular(state / (placement + '.json'), 8192))
-    need(type(config['slots']) is int and config['slots'] >= 2, 'two worktrees need two slots')
     seed = config.get('seed') if args.mode == 'seeded' else None
+    check_destination(config)
     need(args.mode == 'cold' or decide.hex_digest(seed), 'no dependency seed is registered for this host')
     client = args.client.resolve(strict=True)
-    need(not config['host'].startswith('127.') and config['host'].rstrip('.') != 'localhost'
-         and os.environ.get('GITHUB_ACTIONS') != 'true', 'hosted or loopback checks are not laptop trials')
     header = dict(kind=RAW, schemaVersion=1, evidence='measured', run=uuid.uuid4().hex[:12],
                   mode=args.mode, seed=seed, placement=placement, profile=profile, pairs=args.pairs,
                   wait_s=args.wait, poll_s=args.poll, baseline=baseline['sha256'],
@@ -309,9 +358,10 @@ def run(args):
     raw = Raw(args.output)
     with raw.stream, tempfile.TemporaryDirectory() as directory:
         status, reason, unresolved = measure(raw, header, str(client), Path(directory).resolve())
+        # A full disk may also fail the final flush. Report uncertain jobs first.
+        for submission in unresolved:
+            print(f'May still be running. Repeat: remote.py cancel {submission}', file=sys.stderr)
     print(f'{status}: {args.output}' + (f' ({reason})' if reason else ''), file=sys.stderr)
-    for submission in unresolved:
-        print(f'May still be running. Repeat: remote.py cancel {submission}', file=sys.stderr)
     return 0 if status == 'complete' else 1
 
 
@@ -320,7 +370,9 @@ def run(args):
 def load_raw(path):
     data = path.read_bytes()
     rows = parse(data)
-    need(rows and rows[0].get('kind') == RAW and rows[0].get('schemaVersion') == 1,
+    need(rows and all(isinstance(row, dict) for row in rows)
+         and rows[0].get('record') == 'header' and rows[0].get('kind') == RAW
+         and type(rows[0].get('schemaVersion')) is int and rows[0]['schemaVersion'] == 1,
          f'{path}: not a raw latency run')
     return rows, hashlib.sha256(data).hexdigest()
 
@@ -343,9 +395,12 @@ def incomplete_runs(path, header):
         if any(rows[0][key] != header[key] for key in ('placement', 'mode')):
             continue
         need(not complete(rows), f'{other}: second complete run for this placement and mode')
+        planned = submissions(rows)
+        need({row['submission'] for row in rows if row['record'] in ('check', 'cancel')} <= set(planned),
+             f'{other}: missing planned submission for a check or cancellation')
         cancelled = {row['submission'] for row in rows
                      if row['record'] == 'cancel' and row['state'] == 'cancelled'}
-        for name in submissions(rows):
+        for name in planned:
             need(name not in waste, f'{other}: reused submission')
             waste[name] = 'cancelled' if name in cancelled else 'failed_launches'
     return waste
@@ -369,16 +424,50 @@ def load_billing(path, digest, expected):
     return bill, hashlib.sha256(data).hexdigest()
 
 
-def trial_row(row, micros):
+def check_exchanges(events, wait_s):
+    """Reconcile the first observed diagnostic, settlement and byte totals with the actual polls."""
+    message = 'missing or inconsistent check exchanges'
+    need(len(events) >= 5 and all(isinstance(e, dict) for e in events), message)
+    start, recorded, *exchanges, done = events
+    reply = done['reply']
+    need(start['event'] == 'start' and recorded['event'] == 'recorded'
+         and recorded['digest'] == reply['digest'] and done['event'] == 'done', message)
+    at = decide.number(recorded['at_s'], message)
+    sent = received = 0
+    first = None
+    found = diagnostics(reply)
+    for index, event in enumerate(exchanges):
+        last = index == len(exchanges) - 1
+        need(event['event'] == 'exchange' and event['op'] == ('submit' if index == 0 else 'inspect')
+             and event['attempt'] == reply['attempt'] and event['releases'] == int(last)
+             and event['state'] in (('complete',) if last else ('queued', 'claimed'))
+             and event['outcome'] == (reply['outcome'] if last else None)
+             and at <= decide.number(event['at_s'], message) <= wait_s
+             and sent < decide.number(event['sent_bytes'], message, integer=True)
+             and received < decide.number(event['received_bytes'], message, integer=True), message)
+        at, sent, received = event['at_s'], event['sent_bytes'], event['received_bytes']
+        if index == 0:
+            need(event['state'] == 'queued', message)
+        if event.get('diagnostics') and first is None:
+            need(event['state'] != 'queued', message)
+            first = at
+        need(event.get('diagnostics') == (found if first is not None or last else []), message)
+    need(done['diagnostic_s'] == first and done['elapsed_s'] == at
+         and done['transfer_bytes'] == sent + received, message)
+    return recorded['request']
+
+
+def trial_row(row, micros, wait_s):
     done = row['events'][-1]
     reply = done['reply']
-    request = next(event['request'] for event in row['events'] if event['event'] == 'recorded')
+    request = check_exchanges(row['events'], wait_s)
     plan = decode(request)
-    need(done['event'] == 'done' and plan['policy'] == DISPATCH
+    need(plan['profile'] == done['capability']['profile'], 'request differs from host profile')
+    need(plan['policy'] == DISPATCH
          and reply['submission'] == row['submission'] and reply['placement'] == plan['placement']
          and re.fullmatch('[0-9a-f]{32}', reply['attempt']), 'wrong submission or placement')
     receipt = check_receipt(plan, reply)
-    found = [{key: event[key] for key in ('code', 'path', 'line')} for event in reply['diagnostics']]
+    found = diagnostics(reply)
     need(len(found) == int(row['broken']) and all(
         all(e[k] == reply[k] for k in ('attempt', 'submission', 'digest'))
         and e['sourceDigest'] == receipt['source'] for e in reply['diagnostics']), 'wrong diagnostic receipt')
@@ -391,18 +480,34 @@ def trial_row(row, micros):
                 transfer_bytes=done['transfer_bytes'], compute_micros=micros)
 
 
+def checked_edits(rows, raw):
+    """Each edit has two durable plans followed by those same two process results."""
+    header = rows[0]
+    need(type(header['pairs']) is int and decide.MIN_WARM_PAIRS <= header['pairs'] <= 50,
+         f'{raw}: invalid pair count')
+    edits = 2 * (header['pairs'] + 1)
+    message = f'{raw}: missing or failed checks'
+    need(len(rows) == 2 + 4 * edits and rows[-1].get('unresolved') == [], message)
+    checks = []
+    for edit in range(edits):
+        offset = 1 + 4 * edit
+        for index, plan in enumerate(edit_plan(header['run'], edit)):
+            row = rows[offset + 2 + index]
+            need(rows[offset + index] == dict(record='planned', **plan)
+                 and row['record'] == 'check' and all(row[k] == v for k, v in plan.items())
+                 and row['passed'] is True and row['exit_status'] == 0 and row['overdue'] is False,
+                 f'{message} at {plan["submission"]}')
+            checks.append(row)
+    return checks
+
+
 def bind(raw, baseline, billing, rustc, output):
     rows, digest = load_raw(raw)
     header = rows[0]
     need(complete(rows), f'{raw}: incomplete run cannot support a decision')
     need(header.get('evidence') == 'measured', f'{raw}: not measured on the laptop')
-    checks = [row for row in rows if row['record'] == 'check']
-    planned = submissions(rows)
-    need(type(header['pairs']) is int and decide.MIN_WARM_PAIRS <= header['pairs'] <= 50
-         and len(checks) == 4 * (header['pairs'] + 1)
-         and all(row['passed'] is True for row in checks)
-         and [row['submission'] for row in checks] == planned,
-         f'{raw}: missing or failed checks')
+    checks = checked_edits(rows, raw)
+    planned = [row['submission'] for row in checks]
     wasted = incomplete_runs(raw, header)
     need(len(set(planned)) == len(planned) and set(planned).isdisjoint(wasted), 'reused submission')
     bill, bill_digest = load_billing(billing, digest, [*planned, *wasted])
@@ -410,7 +515,11 @@ def bind(raw, baseline, billing, rustc, output):
     for name, kind in wasted.items():
         waste[kind] += bill['compute_micros'][name]
     host = checks[0]['events'][-1]['capability']
-    need(host['placement'] == header['placement'] and host['profile'] == header['profile']
+    expected = capabilities(dict(placement=header['placement'], profile=header['profile'], slots=host['slots'],
+                                 builds=BUILD in host['recipes'], seed=host['seed']), 'accepting')
+    need(host == expected and host['placement'].startswith('host-')
+         and type(host['slots']) is int and 2 <= host['slots'] <= 32
+         and (header['mode'] == 'cold' or header['seed'] == host['seed'])
          and all(row['events'][-1]['capability'] == host
                  and row['events'][-1]['reply']['placement'] == host['placement']
                  and row['events'][-1]['reply']['check']['image'] == header['profile']['image']
@@ -424,7 +533,7 @@ def bind(raw, baseline, billing, rustc, output):
                   system=header['system'], rust=rust, gcc=host['gcc'], glibc=host['glibc'],
                   capture={k: header[k] for k in ('client_sha256', 'python', 'wait_s', 'poll_s', 'pairs')},
                   raw=digest, billing=bill_digest)]
-    trial += [trial_row(row, bill['compute_micros'][row['submission']]) for row in checks]
+    trial += [trial_row(row, bill['compute_micros'][row['submission']], header['wait_s']) for row in checks]
     trial.append(dict(waste_micros=waste, other_micros=bill['other_micros']))
     text = ''.join(json.dumps(row) + '\n' for row in trial)
     # Write nothing that decide.py would refuse.

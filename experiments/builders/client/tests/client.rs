@@ -441,6 +441,23 @@ fn no_fallback_or_record_after_plan_drift() {
 }
 
 #[test]
+fn reject_profiles_the_worker_cannot_use_before_recording() {
+    let f = Fixture::new();
+    let file = "host-forge.json";
+    let profile = fs::read_to_string(f.state.join(file)).unwrap();
+    for invalid in [
+        profile.replace(&"a".repeat(64), &"A".repeat(64)),
+        profile.replace(&"A".repeat(43), &"B".repeat(64)),
+        profile.replace("\"max_seconds\":300", "\"max_seconds\":901"),
+    ] {
+        write(&f.state, file, &invalid);
+        f.refuse(&["plan", "check", "--host", "forge", "--for-dispatch"]);
+        f.refuse(&["check", "--host", "forge", "--submission", "invalid"]);
+    }
+    assert!(!f.state.join("job-invalid").exists());
+}
+
+#[test]
 fn placement_requires_the_right_destination_kind_even_without_a_preview() {
     let f = Fixture::new();
     let host = fs::read_to_string(f.state.join("host-forge.json")).unwrap();

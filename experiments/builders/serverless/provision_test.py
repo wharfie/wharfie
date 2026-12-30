@@ -335,6 +335,15 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(result['ready'])
         self.assertEqual(result['problems'], ['project configuration differs', 'role policies differ'])
 
+    def test_setup_refuses_a_deleted_project_name_with_build_history(self):
+        tool = self.tool()
+        self.port.pages = lambda args: (dict(ids=[NAME + ':old']) if args else
+                                        dict(ids=['unrelated:one'], nextToken='later'))
+        with self.assertRaisesRegex(ValueError, 'prior builds'):
+            tool.setup(tool.digest)
+        self.assertIsNone(tool.record())
+        self.assertEqual(self.port.count('create-stack'), 0)
+
     def test_changed_permission_text_or_retention_is_not_ready(self):
         tool = self.created()
         rule, = self.port.lifecycle['Rules']
@@ -352,6 +361,11 @@ class Lifecycle(unittest.TestCase):
 
     def test_teardown_waits_for_builds_inputs_and_reservations(self):
         tool = self.created()
+
+        # A failed inventory of local reservations must not look like an empty ledger.
+        with patch.object(Path, 'lstat', side_effect=PermissionError('unavailable')), \
+                self.assertRaises(PermissionError):
+            tool.reservations()
 
         def refused(reason):
             with self.assertRaisesRegex(ValueError, reason):
@@ -379,9 +393,14 @@ class Lifecycle(unittest.TestCase):
 
     def test_repeated_page_token_is_not_a_complete_inventory(self):
         tool = self.created()
-        self.port.pages = lambda _: dict(ids=[], nextToken='again')
+        self.port.runs = {NAME + ':active': False}
+        self.port.pages = lambda args: dict(ids=[] if args else list(self.port.runs), nextToken='again')
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             tool.teardown(tool.digest)
+        # A fresh process gets a complete but empty list. The earlier build still counts.
+        self.port.pages, self.port.runs = None, {}
+        with self.assertRaisesRegex(ValueError, 'incomplete build inventory'):
+            self.tool().teardown(tool.digest)
         self.assertEqual(self.port.count('delete-stack'), 0)
 
     def test_cleanup_needs_evidence_beyond_the_stack_status(self):

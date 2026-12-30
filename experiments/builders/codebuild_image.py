@@ -1,7 +1,6 @@
 """Stage the supervisor image context around one pre-built worker. Contacts no registry or AWS."""
 
 import argparse
-import os
 from pathlib import Path
 import re
 import shutil
@@ -40,7 +39,7 @@ def pinned(archive):
 def stage(image, context):
     image = image.removeprefix('sha256:')
     require(re.fullmatch('[0-9a-f]{64}', image), 'name the worker by its full image ID, not a tag')
-    context.mkdir()  # never reuse a context
+    context.mkdir(mode=0o700)  # never reuse a context
     home = context / 'wharfie'
     fixture = home / FIXTURE.relative_to(HERE.parents[1])
     for source, target, mode in [
@@ -57,6 +56,11 @@ def stage(image, context):
     archive.chmod(0o644)
     worker = pinned(archive)
     (home / 'worker').write_text(worker + '\n')
+    (home / 'worker').chmod(0o644)
+    # COPY preserves directory modes. The proof can call stage() under a private umask.
+    for directory in [home, *home.rglob('*')]:
+        if directory.is_dir():
+            directory.chmod(0o755)
     return worker
 
 
@@ -65,7 +69,6 @@ if __name__ == '__main__':
     parser.add_argument('image', help='full local ID of the reviewed worker image')
     parser.add_argument('context', type=Path, help='new directory to create')
     args = parser.parse_args()
-    os.umask(0o022)  # the unprivileged worker process must be able to read these modules
     try:
         print(stage(args.image, args.context))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:

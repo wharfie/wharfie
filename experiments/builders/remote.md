@@ -109,7 +109,8 @@ the exchange succeeded. Check `state` and `outcome` in its JSON:
   returns the existing winner. No release on uncertain teardown.
 - Host-local `status`, `drain` and `revoke` replace `serve` in the command
   above (run separately). Drain retires admission and cancels the queue.
-  Revoke also requests running stops and withdraws downloads. Remove the
+  Revoke also requests running stops and clears retained receipts and
+  executable bytes from the service ledger in the same transaction. Remove the
   authorized key to cut off inspection. Keep the service running through
   cleanup. Retirement is permanent for this ledger.
 
@@ -125,7 +126,39 @@ Released jobs discard the packet; the daemon expires linked files after
 15 minutes and prunes diagnostics a day after the start deadline. Keep the
 small submission records for replay. Protect the database and its backups.
 
+### Run the acceptance sequence from a laptop
+
+With two free slots on an authorized host, use a trusted checkout of this
+experiment and the prebuilt recorder. This sends only the four public fixture
+files (including an intentional error and its fix). It starts three checks.
+Add `--builds` only to authorize **two additional release builds** and
+download both executables. Choose a new output directory outside the app:
+
+```sh
+python3 -B "$tools/trial.py" --host forge --client "$builder" \
+  --output "$HOME/forge-trial" --builds
+```
+
+The trial discards a submit reply, recovers by ID, requires two overlapping
+claims, cancels one and checks the other's exact E0599 location. The fix
+must be rebuilt. `events.jsonl` records each ID before transfer, then
+the settled receipts. With `--builds`, compare the two independent links
+by elapsed time and digest. The controller never runs either file. A
+different digest is an observation, not a failed identity check.
+
+Require the final `complete` event. An interruption can leave outstanding
+work. Use the original spool and `remote.py inspect ID` / `remote.py cancel ID`
+for each recorded ID without a settlement before starting a new run. Keep
+the event log private. This is a functional trial, not a substitute for
+the [paired laptop measurements](latency/README.md).
+
 ### What the hosted SSH proof covers
+
+[`controller_proof.py`](controller_proof.py) runs that same command from
+a separate compiler-free container over a private Docker bridge. It checks
+the five attempts against the host ledger and checks for retained packets
+and staged sources. Only the disposable controller home is shared with
+the runner. Neither the host's ledger nor the Docker socket is mounted.
 
 [`ssh_proof.py`](ssh_proof.py) runs only on the disposable GitHub runner,
 with real OpenSSH, Docker and Rust. Besides the two-slot cases it registers
@@ -142,8 +175,15 @@ before its staged source is. Only then may the second ID run in the slot.
 [`ssh_fault_host.py`](ssh_fault_host.py) adds these pauses and the counter
 around the real supervisor entry point; never use it to serve a host.
 
-This is loopback on one machine with one engine and one operator account.
-It does not cover a real network's silent packet loss, latency, laptop sleep
+The two-slot proof pauses a compiler tree and verifies that the same
+Cargo process retains a write lock in `/proc/locks` while the other
+worktree finishes its check. It then stops the daemon during two live
+attempts, cancels one and simulates a lost removal reply for the
+other. It then restarts the daemon to reconcile both attempts, links a
+binary, and restarts again before retrieving the original winner.
+
+The bridge and loopback proofs share one machine and one engine.
+They do not cover a real network's silent packet loss, latency, laptop sleep
 or address changes, a host reboot or power loss, a separate controller
 machine, or an approved image. Collect that evidence on a real named host
 before relying on it.

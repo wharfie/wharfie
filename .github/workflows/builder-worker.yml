@@ -14,6 +14,9 @@ jobs:
   local-worker:
     runs-on: ubuntu-26.04
     timeout-minutes: 55
+    outputs:
+      sha256: ${{ steps.ssh.outputs.sha256 }}
+      artifact: ${{ steps.handoff.outputs.artifact-id }}
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
     steps:
@@ -37,12 +40,50 @@ jobs:
           docker build --file experiments/builders/Workerfile --iidfile "$RUNNER_TEMP/image" "$context"
           python3 -B experiments/builders/worker_proof.py \
             experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")"
+      - name: Check concurrent edits, recover, cancel and link twice from a compiler-free SSH client
+        run: |
+          python3 -B experiments/builders/controller_proof.py \
+            experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")"
       - name: Recover over pinned loopback SSH and verify the linked executable
+        id: ssh
         run: |
           python3 -B experiments/builders/ssh_proof.py \
-            experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")"
+            experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")" \
+            "$RUNNER_TEMP/count-words"
+      - name: Transfer only the public fixture to the recipient job
+        id: handoff
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ssh-count-words-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/count-words
+          if-no-files-found: error
+          retention-days: 1
       - name: Run the CodeBuild supervisor with an offline nested worker and a fixture bucket
         run: |
           python3 -B experiments/builders/codebuild_proof.py \
             experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")" \
+            ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+
+  clean-recipient:
+    needs: local-worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /experiments/builders/artifact/recipient.py
+            /test/fixtures/apps/builder-count-words/src/app.json
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          artifact-ids: ${{ needs.local-worker.outputs.artifact }}
+          path: ${{ runner.temp }}/received
+          merge-multiple: true
+      - name: Check the SSH winner, CLI, revision and paused replay without Node or Cargo
+        env:
+          WINNING_SHA256: ${{ needs.local-worker.outputs.sha256 }}
+        run: |
+          python3 -B experiments/builders/artifact/recipient.py "$RUNNER_TEMP/received/count-words" \
             ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09

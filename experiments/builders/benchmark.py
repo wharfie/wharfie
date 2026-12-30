@@ -24,7 +24,7 @@ RECIPE = ['check', '--frozen', '--manifest-path', 'Cargo.toml', '--package',
 def build_env(root):
     # Keep tool/cache locations, not jobservers, compiler wrappers, flags,
     # profile overrides or a shared intermediate build directory.
-    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'RUSTUP_HOME')
+    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN')
            if key in os.environ}
     home = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')).resolve()
     for directory in [home, *(p / '.cargo' for p in (root, *root.parents))]:

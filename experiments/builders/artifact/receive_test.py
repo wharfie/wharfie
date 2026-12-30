@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import io
 import json
@@ -11,17 +10,11 @@ import unittest
 from unittest.mock import Mock
 
 from receive import HEADER, LOADER, PROGRAM, RECIPE, TARGET, receive
-
-
-APP = Path(__file__).resolve().parents[3] / 'test/fixtures/apps/builder-count-words'
+from recipient import APP, verify
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def b64(data):
-    return base64.urlsafe_b64encode(data).decode().rstrip('=')
 
 
 class Transfer(unittest.TestCase):
@@ -149,27 +142,7 @@ class Transfer(unittest.TestCase):
             return subprocess.check_output([executable, *args], cwd=self.dest.parent,
                                            env=env, timeout=30, text=True).strip()
 
-        self.assertEqual(call('one', 'two'), '2')
-        run = ('wharfie', 'run', '--name', 'first')
-        summary = json.loads(call(*run, '--', 'one', 'two'))
-        self.assertEqual(summary['output'], 2)
-        self.assertEqual(json.loads(call('wharfie', 'output', '--name', 'first')), summary)
-        # A fresh execution could give the same count and deterministic IDs.
-        # Block new admissions before retrying the retained run.
-        paused = json.loads(call('wharfie', 'admission', 'pause', '--if-version', '0', '--json'))
-        self.assertEqual(paused['state'], 'PAUSED')
-        self.assertEqual(json.loads(call(*run, '--', 'one', 'two')), summary)
-        self.assertEqual(call(*run, '--result-only', '--', 'one', 'two'), '2')
-        # The fixture has ASCII keys only; match resident/src/native/ids.rs.
-        revision = dict(schemaVersion=1, kind='nativeExecutableRevision',
-                        manifest=json.loads((APP / 'src/app.json').read_bytes()),
-                        executable=dict(algorithm='sha256', value=b64(bytes.fromhex(self.receipt['sha256']))))
-        encoded = json.dumps(revision, separators=(',', ':'), sort_keys=True).encode()
-        digest = hashlib.sha256(b'wharfie:native-executable-revision:v1\0' + encoded)
-        expected = 'wrv1_' + b64(digest.digest())
-        self.assertEqual(summary['revisionId'], expected)
-        status = json.loads(call('wharfie', 'trigger-status'))
-        self.assertEqual(status['inspectingRevisionId'], expected)
+        verify(call, self.receipt['sha256'])
 
 
 if __name__ == '__main__':
