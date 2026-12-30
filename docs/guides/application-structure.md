@@ -297,6 +297,15 @@ operator can recover one retained built-in `STARTED` request only through its
 read-only permanent LMDB receipt; it never invokes the adapter or application
 source again.
 
+An `application-state` key and every string and property name in its value must
+be well-formed Unicode. A request with an unpaired UTF-16 surrogate rejects
+catchably before Wharfie records an effect or writes a value; paired surrogates
+such as emoji are valid. Earlier releases accepted that text, but LMDB replaced
+it, so the stored record no longer matches its digest. Wharfie leaves such a
+record unchanged and reports it as corrupt. It cannot recover the original
+value, and later writes to that key keep failing. Use a new key, or restore a
+[backup](./backup-restore.md) made before the write.
+
 An activity may pin target-specific dependencies with exact published versions:
 
 ```js

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
 import {
   AttemptStatus,
+  ExecutionLedgerConflictError,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
@@ -1309,6 +1310,68 @@ describe('manual ledger activity runner', () => {
           ),
         ).toBe(false);
       }
+    });
+  });
+
+  it('retries a moving paged read before saving cancellation', async () => {
+    await withLedger(async (ledger) => {
+      const controller = new AbortController();
+      let moving = false;
+      let conflicts = 0;
+      const contendedLedger = {
+        ...ledger,
+        async rebuildRun(/** @type {string} */ runId) {
+          if (moving) {
+            moving = false;
+            conflicts += 1;
+            throw new ExecutionLedgerConflictError(
+              runId,
+              'run changed during read',
+            );
+          }
+          return await ledger.rebuildRun(runId);
+        },
+      };
+      const outcome = await runManualLedgerActivity(
+        runOptions(contendedLedger, {
+          signal: controller.signal,
+          executeAttempt: async (
+            /** @type {Readonly<Record<string, any>>} */ start,
+            /** @type {{signal: AbortSignal}} */ { signal },
+          ) => {
+            moving = true;
+            controller.abort(foregroundCancellationReason());
+            await waitForAbort(signal);
+            return cancelledEvidence(start, signal.reason);
+          },
+        }),
+      );
+      expect(conflicts).toBe(1);
+      expect(outcome.run.status).toBe(RunStatus.CANCELLED);
+    });
+  });
+
+  it('does not resubmit cancellation without a newer version', async () => {
+    await withLedger(async (ledger) => {
+      const controller = new AbortController();
+      controller.abort(foregroundCancellationReason());
+      const requestManualRunCancellation = jest.fn(
+        async (/** @type {Record<string, any>} */ options) => {
+          throw new ExecutionLedgerConflictError(
+            options.runId,
+            'stale run version',
+          );
+        },
+      );
+      await expect(
+        runManualLedgerActivity(
+          runOptions(
+            { ...ledger, requestManualRunCancellation },
+            { signal: controller.signal },
+          ),
+        ),
+      ).rejects.toBeInstanceOf(ExecutionLedgerConflictError);
+      expect(requestManualRunCancellation).toHaveBeenCalledTimes(1);
     });
   });
 

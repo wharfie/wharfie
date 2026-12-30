@@ -17,6 +17,10 @@ import { assertLogicalId } from './logical-id.js';
 import { serializeActivityAttemptError } from './activity-attempt.js';
 import { transportDiagnosticFields } from './activity-transport-diagnostic.js';
 import { createDurableActivityLogSink } from './activity-log-sink.js';
+import {
+  isRetryableVersionConflict,
+  readSettledView,
+} from './effect-contention.js';
 
 export const MANUAL_LEDGER_INVOCATION_ID = 'manual';
 
@@ -238,7 +242,9 @@ function getCurrentAttempt(view, invocation) {
  */
 async function readCurrent(ledger, runId, invocationId) {
   const view = await ledger.rebuildRun(runId);
-  if (!view) throw new Error(`Execution ledger run disappeared: ${runId}`);
+  if (!view || view.run.runId !== runId) {
+    throw new Error(`Execution ledger run disappeared: ${runId}`);
+  }
   return { view, run: view.run, invocation: getInvocation(view, invocationId) };
 }
 
@@ -278,7 +284,8 @@ function isSameAttempt(left, right) {
   return (
     left?.attemptId === right.attemptId &&
     left?.fencingToken === right.fencingToken &&
-    left?.generation === right.generation
+    left?.generation === right.generation &&
+    left?.coordinatorEpoch === right.coordinatorEpoch
   );
 }
 
@@ -684,7 +691,6 @@ async function requestActiveOwnerCancellation(options) {
     if (
       attempt &&
       isSameAttempt(attempt, expectedAttempt) &&
-      attempt.coordinatorEpoch === expectedAttempt.coordinatorEpoch &&
       attempt.status === expectedAttempt.status
     ) {
       return null;
@@ -700,14 +706,12 @@ async function requestActiveOwnerCancellation(options) {
     );
   };
 
-  /** @type {unknown} */
-  let lastConflict;
-  for (let retry = 0; retry < 4; retry += 1) {
-    const current = await readCurrent(
-      options.ledger,
-      options.runId,
-      options.invocationId,
+  const readCancellationState = () =>
+    readSettledView(options.runId, () =>
+      readCurrent(options.ledger, options.runId, options.invocationId),
     );
+  let current = await readCancellationState();
+  for (let conflicts = 1; ; conflicts += 1) {
     const staleCurrent = staleAttemptResult(current);
     if (staleCurrent) return staleCurrent;
     const attempt = maybeCurrentAttempt(current.view, current.invocation);
@@ -738,11 +742,7 @@ async function requestActiveOwnerCancellation(options) {
         if (expectedAttempt) {
           let durable;
           try {
-            durable = await readCurrent(
-              options.ledger,
-              options.runId,
-              options.invocationId,
-            );
+            durable = await readCancellationState();
           } catch (verificationError) {
             throw new AggregateError(
               [error, verificationError],
@@ -756,16 +756,8 @@ async function requestActiveOwnerCancellation(options) {
       }
       let durable;
       try {
-        durable = await readCurrent(
-          options.ledger,
-          options.runId,
-          options.invocationId,
-        );
+        durable = await readCancellationState();
       } catch (verificationError) {
-        if (error instanceof ExecutionLedgerConflictError) {
-          lastConflict = error;
-          continue;
-        }
         throw new AggregateError(
           [error, verificationError],
           `Could not verify whether cancellation was persisted for ${options.runId}.`,
@@ -775,11 +767,20 @@ async function requestActiveOwnerCancellation(options) {
       if (staleDurable) return staleDurable;
       const authoritative = authoritativeResult(durable);
       if (authoritative) return authoritative;
-      if (!(error instanceof ExecutionLedgerConflictError)) throw error;
-      lastConflict = error;
+      if (
+        !isRetryableVersionConflict(
+          error,
+          options.runId,
+          conflicts,
+          current.run.version,
+          durable.run.version,
+        )
+      ) {
+        throw error;
+      }
+      current = durable;
     }
   }
-  throw lastConflict;
 }
 
 /**
@@ -872,11 +873,7 @@ async function settleDispatchFailure(options) {
   // current. If explicit recovery released this worker's unstarted claim and
   // another owner has already claimed a later generation, that later attempt
   // belongs to the new owner alone.
-  if (
-    currentAttempt.attemptId !== expectedAttempt.attemptId ||
-    currentAttempt.fencingToken !== expectedAttempt.fencingToken ||
-    currentAttempt.generation !== expectedAttempt.generation
-  ) {
+  if (!isSameAttempt(currentAttempt, expectedAttempt)) {
     return outcomeFromState({
       run: current.run,
       invocation: current.invocation,
@@ -1937,7 +1934,9 @@ export async function runManualLedgerActivity(options) {
     /** @type {unknown[]} */
     const commitErrors = [];
     let expectedVersion = started.run.version;
-    for (let commitAttempt = 0; commitAttempt < 2; commitAttempt += 1) {
+    // Effects can have advanced the start version, then cancellation can win
+    // once more between the refreshed read and the terminal transaction.
+    for (let commitAttempt = 1; commitAttempt <= 3; commitAttempt += 1) {
       try {
         const terminal = await ledger.commitVerifiedAttemptTerminal({
           runId,
@@ -1959,7 +1958,9 @@ export async function runManualLedgerActivity(options) {
         });
       } catch (commitError) {
         commitErrors.push(commitError);
-        const durable = await readCurrent(ledger, runId, invocationId);
+        const durable = await readSettledView(runId, () =>
+          readCurrent(ledger, runId, invocationId),
+        );
         const durableAttempt = maybeCurrentAttempt(
           durable.view,
           durable.invocation,
@@ -1983,6 +1984,17 @@ export async function runManualLedgerActivity(options) {
             attempt: durableAttempt,
             reused: !created.applied,
           });
+        }
+        if (
+          !isRetryableVersionConflict(
+            commitError,
+            runId,
+            commitAttempt,
+            expectedVersion,
+            durable.run.version,
+          )
+        ) {
+          break;
         }
         expectedVersion = durable.run.version;
       }

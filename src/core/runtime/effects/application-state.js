@@ -15,7 +15,11 @@ import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
 } from '../content-id.js';
-import { cloneBoundedJsonObject, cloneJsonObject } from '../json-value.js';
+import {
+  assertWellFormedJsonText,
+  cloneBoundedJsonObject,
+  cloneJsonObject,
+} from '../json-value.js';
 import { assertLogicalId } from '../logical-id.js';
 
 export const APPLICATION_STATE_CAPABILITY = 'application-state';
@@ -84,13 +88,14 @@ function hasSameCanonicalJson(left, right) {
 }
 
 /**
- * Validate the only public logical request supported by the first catalog.
- * Validation runs before the ledger marks an effect STARTED.
+ * Validate a request the ledger may already retain. Earlier releases accepted
+ * unpaired surrogates, and the exact retained text is part of the effect
+ * contract, so verification and recovery must keep reading it.
  * @param {unknown} value - Candidate Activity Protocol effect request.
  * @param {string} [label] - Boundary label.
  * @returns {Readonly<{frame: Readonly<Record<string, any>>, input: Readonly<{key: string, value: any}>}>} - Strict request.
  */
-export function normalizeApplicationStatePutIfAbsentRequest(
+export function normalizeRetainedPutIfAbsentRequest(
   value,
   label = 'application-state effect request',
 ) {
@@ -132,6 +137,24 @@ export function normalizeApplicationStatePutIfAbsentRequest(
     );
   }
   return deepFreezeJson({ frame, input });
+}
+
+/**
+ * Validate the only public logical request supported by the first catalog.
+ * Validation runs before the ledger marks an effect STARTED. LMDB stores text
+ * as UTF-8, which replaces an unpaired surrogate and leaves a permanent record
+ * that no longer matches its digest, so no new write may contain one.
+ * @param {unknown} value - Candidate Activity Protocol effect request.
+ * @param {string} [label] - Boundary label.
+ * @returns {Readonly<{frame: Readonly<Record<string, any>>, input: Readonly<{key: string, value: any}>}>} - Strict request.
+ */
+export function normalizeApplicationStatePutIfAbsentRequest(
+  value,
+  label = 'application-state effect request',
+) {
+  const normalized = normalizeRetainedPutIfAbsentRequest(value, label);
+  assertWellFormedJsonText(normalized.input, `${label}.input`);
+  return normalized;
 }
 
 /**
@@ -222,9 +245,7 @@ export function createApplicationStateEffectContractDigest(options) {
   );
   const identity = normalizeContractIdentity(options.identity);
   const destination = normalizeApplicationStateDestination(options.destination);
-  const request = normalizeApplicationStatePutIfAbsentRequest(
-    options.request,
-  ).frame;
+  const request = normalizeRetainedPutIfAbsentRequest(options.request).frame;
   if (request.effectId !== identity.effectId) {
     throw new TypeError(
       'Application-state request effectId must match its logical effect identity.',
@@ -307,7 +328,7 @@ export function verifyApplicationStatePutIfAbsentOutcome(input) {
   try {
     const effect = cloneJsonObject(input.effect, 'verifier effect');
     const outcome = cloneJsonObject(input.outcome, 'verifier outcome');
-    const normalizedRequest = normalizeApplicationStatePutIfAbsentRequest({
+    const normalizedRequest = normalizeRetainedPutIfAbsentRequest({
       protocol: 'wharfie.activity',
       protocolVersion: 1,
       type: 'effect-request',
@@ -431,7 +452,7 @@ export function verifyApplicationStatePutIfAbsentNotAppliedEvidence(input) {
   try {
     const effect = cloneJsonObject(input.effect, 'reconciliation effect');
     const evidence = cloneJsonObject(input.evidence, 'reconciliation evidence');
-    const normalizedRequest = normalizeApplicationStatePutIfAbsentRequest({
+    const normalizedRequest = normalizeRetainedPutIfAbsentRequest({
       protocol: 'wharfie.activity',
       protocolVersion: 1,
       type: 'effect-request',
@@ -551,6 +572,7 @@ export default {
   createApplicationStateOutcomeFromReceipt,
   normalizeApplicationStateDestination,
   normalizeApplicationStatePutIfAbsentRequest,
+  normalizeRetainedPutIfAbsentRequest,
   verifyApplicationStatePutIfAbsentOutcome,
   verifyApplicationStatePutIfAbsentNotAppliedEvidence,
 };

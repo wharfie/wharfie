@@ -388,7 +388,56 @@ export function cloneBoundedJsonObject(value, maxBytes, label = 'Value') {
   return cloneBoundedJsonValue(value, maxBytes, label);
 }
 
+// With the `u` flag a surrogate pair is one code point, so only an unpaired
+// surrogate has this general category.
+const UNPAIRED_SURROGATE_PATTERN = /\p{Surrogate}/u;
+
+/**
+ * @param {any} value - Validated JSON value.
+ * @param {string} label - Boundary label.
+ * @param {(string | number)[]} path - Path segments.
+ * @returns {void}
+ */
+function assertWellFormedText(value, label, path) {
+  if (typeof value === 'string') {
+    if (UNPAIRED_SURROGATE_PATTERN.test(value)) {
+      throw new TypeError(
+        `${formatPath(label, path)} must not contain an unpaired UTF-16 surrogate.`,
+      );
+    }
+    return;
+  }
+  if (value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      assertWellFormedText(value[index], label, [...path, index]);
+    }
+    return;
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (UNPAIRED_SURROGATE_PATTERN.test(key)) {
+      throw new TypeError(
+        `${formatPath(label, path)} must not contain a property name with an unpaired UTF-16 surrogate.`,
+      );
+    }
+    assertWellFormedText(child, label, [...path, key]);
+  }
+}
+
+/**
+ * Require every string and property name in an already validated JSON value to
+ * survive a UTF-8 round trip. JSON itself permits unpaired surrogates, so this
+ * is a separate check for destinations that store text as UTF-8.
+ * @param {any} value - Validated JSON value.
+ * @param {string} [label] - Boundary label used in validation errors.
+ * @returns {void}
+ */
+export function assertWellFormedJsonText(value, label = 'Value') {
+  assertWellFormedText(value, label, []);
+}
+
 export default {
+  assertWellFormedJsonText,
   cloneBoundedJsonObject,
   cloneBoundedJsonValue,
   cloneJsonObject,
