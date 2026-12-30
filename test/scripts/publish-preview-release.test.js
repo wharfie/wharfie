@@ -2515,7 +2515,7 @@ describe('preview publication reconciliation', () => {
   it.each([
     ['version', 'E404'],
     ['versions', 'E404'],
-    ['versions', ''],
+    ['versions', 'null'],
     ['versions', '[]'],
     ['versions', '"0.0.14"'],
     ['dist-tags.preview-candidate', 'E404'],
@@ -2535,6 +2535,32 @@ describe('preview publication reconciliation', () => {
         ),
       ).resolves.toMatchObject({ published: true, finalized: false });
       expect(dependencies.waits).toHaveLength(1);
+      expect(
+        mutationCalls(fake.state).filter(({ args }) => args[0] === 'publish'),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ['versions', '', /versions inspection did not return valid JSON/u],
+    ['versions', '  \n', /versions inspection did not return valid JSON/u],
+    ['versions', '{}', /versions inspection must return an array/u],
+    ['dist-tags.preview-candidate', '[]', /must return a version or null/u],
+    ['version', 'null', /version inspection must be a JSON object/u],
+  ])(
+    'rejects malformed npm %s output %j immediately after publication',
+    async (field, output, error) => {
+      const { artifactDir, candidate } = await fixture();
+      const fake = createFakeCommands(candidate);
+      const dependencies = delayedVisibilityDependencies(fake);
+      lagNpmRead(dependencies, field, output);
+      await expect(
+        publishPreviewRelease(
+          { artifactDir, deferFinalize: true },
+          dependencies,
+        ),
+      ).rejects.toThrow(error);
+      expect(dependencies.waits).toEqual([]);
       expect(
         mutationCalls(fake.state).filter(({ args }) => args[0] === 'publish'),
       ).toHaveLength(1);
@@ -2628,6 +2654,31 @@ describe('preview publication reconciliation', () => {
       /superseded by npm @wharfie\/wharfie@999\.0\.0/u,
     ],
     [
+      'a newer fallback tag without a latest tag',
+      'version',
+      (state) => {
+        state.tags.preview = '999.0.0';
+        state.noLatest = true;
+      },
+      /superseded by npm @wharfie\/wharfie@999\.0\.0/u,
+    ],
+    [
+      'an equal-precedence but different published version',
+      'version',
+      (state) => {
+        state.versions.push(`${VERSION}+other`);
+      },
+      /superseded by npm @wharfie\/wharfie@0\.0\.19\+other/u,
+    ],
+    [
+      'a different exact version with matching bytes',
+      'versions',
+      (state) => {
+        state.npmVersion.version = '0.0.14';
+      },
+      /does not match preview-release\.json/u,
+    ],
+    [
       'different published bytes',
       'dist-tags.preview-candidate',
       (state) => {
@@ -2664,6 +2715,11 @@ describe('preview publication reconciliation', () => {
         ),
       ).rejects.toThrow(error);
       expect(dependencies.waits).toEqual([]);
+      expect(
+        dependencies.observations.some(
+          ({ args }) => args[1] === '@wharfie/wharfie@999.0.0',
+        ),
+      ).toBe(false);
       expect(
         mutationCalls(fake.state).filter(({ args }) => args[0] === 'publish'),
       ).toHaveLength(1);
@@ -2713,6 +2769,8 @@ describe('preview publication reconciliation', () => {
         )
           return await core.runCommand(command, args, options);
         // The bare package has no latest tag, so it never selects a version.
+        if (args[1] === aws.package && laggingReads === 0)
+          return { stdout: '', stderr: '' };
         const selector = args[1].slice(aws.package.length + 1);
         const selected = companion.state.tags[selector] ?? selector;
         if (!companion.state.versions.includes(selected))
@@ -2822,9 +2880,11 @@ describe('preview publication reconciliation', () => {
     },
   );
 
-  it('counts subprocess observation time against the shared deadline', async () => {
+  it('counts subprocess time and preserves the GitHub read error at the deadline', async () => {
     const { artifactDir, candidate } = await fixture();
-    const fake = createFakeCommands(candidate);
+    const fake = createFakeCommands(candidate, {
+      failCreateAfterMutation: true,
+    });
     const dependencies = delayedVisibilityDependencies(fake, {
       githubDelayMs: Infinity,
       commandElapsedMs: 20_000,
@@ -2902,7 +2962,10 @@ describe('preview publication reconciliation', () => {
         if (options?.timeoutMs && command === 'npm') {
           if (fault === 'duplicate-versions' && args[2] === 'versions')
             return { stdout: JSON.stringify([VERSION, VERSION]), stderr: '' };
-          if (args[1] === `@wharfie/wharfie@${VERSION}`) {
+          if (
+            args[1] === `@wharfie/wharfie@${VERSION}` &&
+            args[2] === '--json'
+          ) {
             if (fault === 'timed-out-e404') {
               const failure = makeNpmNotFoundFailure();
               failure.cause = { killed: true, signal: 'SIGKILL' };

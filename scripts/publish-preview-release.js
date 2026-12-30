@@ -173,7 +173,8 @@ function runCommand(command, args, options = {}) {
  * @param {{now: () => number, wait: (milliseconds: number) => Promise<void>}} clock - Monotonic clock and sleeper.
  * @param {number} timeoutMs - Total post-mutation observation budget.
  * @param {number} intervalMs - Maximum delay between valid absent responses.
- * @param {(observationError?: unknown) => unknown} failure - Original mutation error, else the read that hit the deadline or a bounded visibility error.
+ * @param {() => unknown} failure - Original mutation error or bounded visibility error.
+ * @param {unknown} [lostResponse] - Preserve this error even when a read fails at the deadline.
  * @returns {Promise<T>} First valid visible snapshot.
  */
 async function waitForPublicationVisibility(
@@ -183,11 +184,13 @@ async function waitForPublicationVisibility(
   timeoutMs,
   intervalMs,
   failure,
+  lostResponse,
 ) {
   const deadline = clock.now() + timeoutMs;
   const remaining = () => {
     const value = Math.floor(deadline - clock.now());
-    if (!Number.isSafeInteger(value) || value <= 0) throw failure();
+    if (!Number.isSafeInteger(value) || value <= 0)
+      throw lostResponse ?? failure();
     return value;
   };
   /** @type {CommandRunner} */
@@ -198,7 +201,7 @@ async function waitForPublicationVisibility(
       result = await command(name, args, { ...options, timeoutMs });
     } catch (error) {
       // A read killed by the shared deadline must not hide a lost response.
-      if (Math.floor(deadline - clock.now()) <= 0) throw failure(error);
+      if (lostResponse !== undefined) remaining();
       throw error;
     }
     remaining();
@@ -1613,9 +1616,8 @@ async function ensureGithubRelease(candidate, command, beforeMutation, clock) {
     clock,
     PREVIEW_GITHUB_VISIBILITY_TIMEOUT_MS,
     5000,
-    (observationError) =>
+    () =>
       createFailure ??
-      observationError ??
       new Error(
         `GitHub did not expose the draft release ${candidate.manifest.tag} within the visibility deadline.`,
       ),
@@ -1976,47 +1978,9 @@ async function assertNpmPublicationPreflight(candidate, command, mode) {
 async function observeNpmPublication(candidate, command) {
   const pkg = candidate.manifest.package;
   const expected = candidate.manifest.version;
-  /** @type {(string | null)[]} */
-  const observed = [];
-  const readTags = async (
-    /** @type {string} */ previewSpec,
-    /** @type {string} */ quarantineSpec,
-  ) => {
-    const tags = await Promise.all([
-      readNpmDistTag(previewSpec, command, PREVIEW_DIST_TAG),
-      readNpmDistTag(quarantineSpec, command, QUARANTINE_DIST_TAG),
-    ]);
-    observed.push(...tags);
-    return tags;
-  };
-  const readSnapshot = async (/** @type {string} */ spec) => {
-    const [tags, versions] = await Promise.all([
-      readTags(spec, spec),
-      readNpmVersions(spec, command),
-    ]);
-    observed.push(...(versions ?? []));
-    return { tags, versions };
-  };
-
-  const version = await readNpmVersion(candidate, command);
-  if (version) assertNpmVersion(version, candidate);
-  const { tags, versions } = await readSnapshot(
-    version ? `${pkg}@${expected}` : pkg,
-  );
-  if (!version && observed.every((value) => value === null)) {
-    // Without a latest tag the bare package selects nothing. Use an existing
-    // dist-tag so a superseding release is still detected during the wait.
-    const [previewTag, quarantineTag] = await readTags(
-      `${pkg}@${PREVIEW_DIST_TAG}`,
-      `${pkg}@${QUARANTINE_DIST_TAG}`,
-    );
-    const anchor = previewTag ?? quarantineTag;
-    if (anchor !== null) await readSnapshot(`${pkg}@${anchor}`);
-  }
-
   const candidateVersion = parseCanonicalSemver(expected, 'candidate version');
-  for (const value of observed) {
-    if (value === null || value === expected) continue;
+  const assertNotSuperseded = (/** @type {string | null} */ value) => {
+    if (value === null || value === expected) return;
     if (
       compareSemver(
         candidateVersion,
@@ -2027,7 +1991,51 @@ async function observeNpmPublication(candidate, command) {
         `Preview version ${expected} was superseded by npm ${pkg}@${value} during publication.`,
       );
     }
+  };
+  const readTags = async (
+    /** @type {string} */ previewSpec,
+    /** @type {string} */ quarantineSpec,
+  ) => {
+    const tags = await Promise.all([
+      readNpmDistTag(previewSpec, command, PREVIEW_DIST_TAG),
+      readNpmDistTag(quarantineSpec, command, QUARANTINE_DIST_TAG),
+    ]);
+    tags.forEach(assertNotSuperseded);
+    return tags;
+  };
+  const readSnapshot = async (/** @type {string} */ spec) => {
+    const [tags, versions] = await Promise.all([
+      readTags(spec, spec),
+      readNpmVersions(spec, command),
+    ]);
+    // A bare selector can produce no output without a latest tag. An
+    // explicit selector must return JSON or an explicit not-found error.
+    if (
+      versions === null &&
+      (spec !== pkg || tags.some((tag) => tag !== null))
+    ) {
+      throw new TypeError('npm versions inspection did not return valid JSON.');
+    }
+    versions?.forEach(assertNotSuperseded);
+    return { tags, versions };
+  };
+
+  const version = await readNpmVersion(candidate, command);
+  if (version) assertNpmVersion(version, candidate);
+  const { tags, versions } = await readSnapshot(
+    version ? `${pkg}@${expected}` : pkg,
+  );
+  if (!version && !versions?.length && tags.every((tag) => tag === null)) {
+    // Without a latest tag the bare package selects nothing. Use an existing
+    // dist-tag so a superseding release is still detected during the wait.
+    const [previewTag, quarantineTag] = await readTags(
+      `${pkg}@${PREVIEW_DIST_TAG}`,
+      `${pkg}@${QUARANTINE_DIST_TAG}`,
+    );
+    const anchor = previewTag ?? quarantineTag;
+    if (anchor !== null) await readSnapshot(`${pkg}@${anchor}`);
   }
+
   return version && tags.includes(expected) && versions?.includes(expected)
     ? version
     : null;
@@ -2104,12 +2112,11 @@ async function reconcileNpm(
     clock,
     PREVIEW_NPM_VISIBILITY_TIMEOUT_MS,
     10000,
-    (observationError) =>
-      publishFailure ??
-      observationError ??
+    () =>
       new Error(
         `npm publish returned success but ${candidate.manifest.package}@${candidate.manifest.version} is not consistently visible after the visibility deadline.`,
       ),
+    publishFailure,
   );
 }
 
