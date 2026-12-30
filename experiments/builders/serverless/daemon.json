@@ -1,0 +1,11 @@
+{
+  "hosts": ["unix:///var/run/docker.sock"],
+  "group": "docker",
+  "bridge": "none",
+  "iptables": false,
+  "ip6tables": false,
+  "ip-forward": false,
+  "live-restore": false,
+  "storage-driver": "overlay2",
+  "features": { "containerd-snapshotter": false }
+}

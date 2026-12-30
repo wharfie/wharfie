@@ -1,0 +1,4 @@
+#!/bin/sh
+# Installed as /opt/wharfie/codebuild-supervisor. The exit status is its only output.
+exec /usr/bin/python3 -E -s -B /opt/wharfie/experiments/builders/codebuild_supervisor.py \
+  </dev/null >/dev/null 2>&1
