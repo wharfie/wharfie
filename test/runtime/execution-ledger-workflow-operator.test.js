@@ -35,6 +35,7 @@ import {
 } from '../../src/core/runtime/operator/execution-ledger-operator.js';
 import {
   WorkflowLedgerRecoveryAction,
+  requestWorkflowLedgerRunCancellation,
   runWorkflowLedgerActivity,
 } from '../../src/core/runtime/workflow-ledger-run.js';
 
@@ -161,6 +162,20 @@ async function createWorkflow(ledger, idempotencyKey, definition) {
   return { runId, created };
 }
 
+/** @param {ExecutionLedgerStore} ledger @param {string} runId @param {string} deliveryId */
+async function rejectSignal(ledger, runId, deliveryId) {
+  await expect(
+    ledger.deliverWorkflowSignal({
+      appId: APP_ID,
+      runId,
+      signalId: 'unexpected',
+      deliveryId,
+      payload: {},
+      actor: ACTOR,
+    }),
+  ).resolves.toMatchObject({ applied: true, outcome: 'rejected' });
+}
+
 /** @param {OperatorConfiguration} configuration @param {string} runId */
 async function readState(configuration, runId) {
   const { db, ledger } = openLedger(configuration, { readOnly: true });
@@ -194,7 +209,13 @@ describe('generic workflow execution-ledger operator boundary', () => {
     }
   }, 30_000);
 
-  it('reconciles retained evidence once and replays from the original uncertainty after the cursor advances', async () => {
+  const cases = [
+    { label: 'uncertainty', cancel: false, reject: false },
+    { label: 'a rejected signal', cancel: false, reject: true },
+    { label: 'cancellation', cancel: true, reject: false },
+    { label: 'rejections around cancellation', cancel: true, reject: true },
+  ];
+  it.each(cases)('reconciles and replays after $label', async (scenario) => {
     const root = mkdtempSync(
       path.join(os.tmpdir(), 'wharfie-workflow-operator-reconcile-'),
     );
@@ -250,6 +271,27 @@ describe('generic workflow execution-ledger operator boundary', () => {
       expect(uncertaintyEvents).toHaveLength(1);
       const uncertaintyEventId = uncertaintyEvents[0].event_id;
 
+      const { cancel, reject } = scenario;
+      if (reject) await rejectSignal(ledger, runId, 'before-intent');
+      if (cancel) {
+        await expect(
+          requestWorkflowLedgerRunCancellation({
+            ledger,
+            runId,
+            requestId: 'stop-after-loss',
+          }),
+        ).resolves.toMatchObject({
+          applied: true,
+          cancellationDeliveryRequired: false,
+          run: { status: RunStatus.BLOCKED },
+          attempt: retainedAttempt,
+        });
+        if (reject) await rejectSignal(ledger, runId, 'after-intent');
+      }
+      const blocked = await ledger.rebuildRun(runId);
+      if (!blocked) throw new Error('Missing blocked workflow.');
+      expect(blocked.attempts).toEqual([retainedAttempt]);
+
       await db.close();
       closed = true;
 
@@ -257,35 +299,45 @@ describe('generic workflow execution-ledger operator boundary', () => {
       const evidence = completedEvidence(dispatchedStart, {
         recovered: true,
       });
-      const reconciled = await reconcileExecutionLedgerRun({
+      const request = {
         runId,
         reconciliationId,
         evidence,
         expectedAppId: APP_ID,
         configuration,
+      };
+      const reconciled = await reconcileExecutionLedgerRun(request);
+      const completed = expect.objectContaining({
+        invocationId: uncertain.invocation.invocationId,
+        status: InvocationStatus.COMPLETED,
       });
       expect(reconciled).toMatchObject({
         reconciliation: { reconciliationId, changed: true },
         view: {
-          run: { runId, status: RunStatus.RUNNING },
-          workflowCursor: {
-            disposition: WorkflowCursorDisposition.ACTIVITY_RUNNABLE,
-            stepId: 'second',
-            stepIndex: 1,
+          run: {
+            runId,
+            status: cancel ? RunStatus.CANCELLED : RunStatus.RUNNING,
+            version: blocked.run.version + 1,
           },
-          invocations: expect.arrayContaining([
-            expect.objectContaining({
-              invocationId: uncertain.invocation.invocationId,
-              status: InvocationStatus.COMPLETED,
-            }),
-            expect.objectContaining({
-              status: InvocationStatus.RUNNABLE,
-              workflow: expect.objectContaining({
+          workflowCursor: cancel
+            ? { disposition: WorkflowCursorDisposition.CANCELLED, outputs: [] }
+            : {
+                disposition: WorkflowCursorDisposition.ACTIVITY_RUNNABLE,
                 stepId: 'second',
                 stepIndex: 1,
-              }),
-            }),
-          ]),
+              },
+          invocations: cancel
+            ? [completed]
+            : expect.arrayContaining([
+                completed,
+                expect.objectContaining({
+                  status: InvocationStatus.RUNNABLE,
+                  workflow: expect.objectContaining({
+                    stepId: 'second',
+                    stepIndex: 1,
+                  }),
+                }),
+              ]),
         },
       });
 
@@ -299,57 +351,70 @@ describe('generic workflow execution-ledger operator boundary', () => {
       ).toEqual([
         expect.objectContaining({
           transition_id: `reconcile:${reconciliationId}`,
+          sequence: blocked.run.lastSequence + 1,
+          fence: uncertaintyEvents[0].fence,
           payload: expect.objectContaining({
             reconciliation: expect.objectContaining({
               reconciliationId,
               uncertaintyEventId,
+              uncertaintySequence: uncertaintyEvents[0].sequence,
+              attemptId: retainedAttempt.attemptId,
+              fencingToken: retainedAttempt.fencingToken,
             }),
           }),
         }),
       ]);
-      expect(afterFirst.ready.items).toEqual([
-        expect.objectContaining({
-          runId,
-          kind: ExecutionLedgerReadyWorkKind.ACTIVITY,
-          stepId: 'second',
-          stepIndex: 1,
-          generation: 0,
-        }),
-      ]);
+      expect(afterFirst.ready.items).toEqual(
+        cancel
+          ? []
+          : [
+              expect.objectContaining({
+                runId,
+                kind: ExecutionLedgerReadyWorkKind.ACTIVITY,
+                stepId: 'second',
+                stepIndex: 1,
+                generation: 0,
+              }),
+            ],
+      );
 
-      const replayed = await reconcileExecutionLedgerRun({
-        runId,
-        reconciliationId,
-        evidence,
-        expectedAppId: APP_ID,
-        configuration,
-      });
-      expect(replayed).toMatchObject({
+      // Replay must use the pre-decision guards even after another audit.
+      if (reject) {
+        const later = openLedger(configuration);
+        try {
+          await rejectSignal(later.ledger, runId, 'after-reconciliation');
+        } finally {
+          await later.db.close();
+        }
+      }
+      const beforeReplay = reject
+        ? await readState(configuration, runId)
+        : afterFirst;
+      const replayed = await reconcileExecutionLedgerRun(request);
+      expect(replayed).toEqual({
         reconciliation: { reconciliationId, changed: false },
-        view: {
-          run: { runId, status: RunStatus.RUNNING },
-          workflowCursor: {
-            disposition: WorkflowCursorDisposition.ACTIVITY_RUNNABLE,
-            stepId: 'second',
-            stepIndex: 1,
-          },
-        },
+        view: beforeReplay.view,
       });
-      expect(await readState(configuration, runId)).toEqual(afterFirst);
+      expect(await readState(configuration, runId)).toEqual(beforeReplay);
 
       await expect(
         reconcileExecutionLedgerRun({
-          runId,
-          reconciliationId,
+          ...request,
           evidence: completedEvidence(dispatchedStart, {
             recovered: false,
           }),
           reason: 'A conflicting operator decision must not reuse the receipt.',
-          expectedAppId: APP_ID,
-          configuration,
         }),
       ).rejects.toBeInstanceOf(ExecutionLedgerTransitionConflictError);
-      expect(await readState(configuration, runId)).toEqual(afterFirst);
+      if (cancel) {
+        await expect(
+          reconcileExecutionLedgerRun({
+            ...request,
+            reconciliationId: 'another-decision',
+          }),
+        ).rejects.toThrow(/uncertainty event does not match its projections/);
+      }
+      expect(await readState(configuration, runId)).toEqual(beforeReplay);
     } finally {
       if (!closed) await db.close();
       rmSync(root, { recursive: true, force: true });
