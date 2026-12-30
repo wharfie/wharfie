@@ -76,10 +76,11 @@ class BenchmarkTests(unittest.TestCase):
         settings = dict(CARGO_BUILD_JOBS='1', CARGO_BUILD_BUILD_DIR='/shared', MAKEFLAGS='-j8',
                         RUSTFLAGS='-O', CARGO_ENCODED_RUSTFLAGS='-O', RUSTC_WRAPPER='cache',
                         CARGO_PROFILE_DEV_OPT_LEVEL='3', CC='other', CFLAGS='-O3')
-        with patch.dict(os.environ, **settings, CARGO_TARGET_DIR='/shared'):
+        with patch.dict(os.environ, **settings, CARGO_TARGET_DIR='/shared', RUSTUP_TOOLCHAIN='1.100.1'):
             env = bench.build_env(self.root)
         self.assertFalse(settings.keys() & env.keys())
         self.assertEqual(env['CARGO_TARGET_DIR'], str(self.root / 'target'))
+        self.assertEqual(env.get('RUSTUP_TOOLCHAIN'), '1.100.1')
         for path in (self.home / 'config', self.root / '.cargo/config.toml'):
             path.parent.mkdir(exist_ok=True)
             path.write_text('[build]\njobs = 1\n')
