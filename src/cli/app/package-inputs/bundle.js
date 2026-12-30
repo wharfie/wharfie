@@ -104,10 +104,8 @@ function createConfinementPlugin(work, checked) {
       buildContext.onResolve({ filter: /.*/u }, async (args) => {
         if (args.pluginData?.confined) return null;
         if (args.kind === 'entry-point') {
-          const candidate = path.resolve(
-            args.resolveDir || workRoot,
-            args.path,
-          );
+          const directory = args.resolveDir || workRoot;
+          const candidate = path.resolve(directory, args.path);
           const pathError = checkPath(
             candidate,
             [entryDir],
@@ -202,9 +200,8 @@ function createConfinementPlugin(work, checked) {
         const importer = logical(args.importer);
         const target = file + (resolved.suffix ?? '');
         checked.files.set(target, file);
-        checked.edges.add(
-          JSON.stringify([importer, args.kind, args.path, target]),
-        );
+        const edge = [importer, args.kind, args.path, target];
+        checked.edges.add(JSON.stringify(edge));
         return null;
       });
 
@@ -292,10 +289,8 @@ async function writeInputs(work, { type, sources, assets }) {
       const name = names.get(asset);
       return name && path.posix.relative(directory, `assets/${name}.cjs`);
     };
-    await write(
-      `app/${file}`,
-      portableSource(bytes.toString('utf8'), file, embed, esm),
-    );
+    const text = portableSource(bytes.toString('utf8'), file, embed, esm);
+    await write(`app/${file}`, text);
   }
   for (const [name, { bytes }] of assets) {
     const value = isUtf8(bytes)
@@ -352,7 +347,7 @@ async function auditGraph(work, metafile, checked) {
   const physical = (/** @type {string} */ id) => {
     const file = checked.files.get(id);
     if (!file || !/^(?:app|assets|entry|node_modules)\//u.test(file)) {
-      throw new Error('A bundled module resolved outside the declared inputs.');
+      throw new Error('Bundled module outside declared inputs.');
     }
     return file;
   };
@@ -366,14 +361,10 @@ async function auditGraph(work, metafile, checked) {
     const file = physical(id);
     for (const item of imports) {
       if (item.external) continue;
-      const edge = JSON.stringify([
-        file,
-        item.kind,
-        item.original ?? item.path,
-        item.path,
-      ]);
-      if (!checked.edges.has(edge)) {
-        throw new Error('A bundled import differs from its audited resolution.');
+      const original = item.original ?? item.path;
+      const edge = [file, item.kind, original, item.path];
+      if (!checked.edges.has(JSON.stringify(edge))) {
+        throw new Error('Import differs from its audited resolution.');
       }
     }
     const label = file.replace(/^app\//u, '');
@@ -437,9 +428,11 @@ export async function bundleInputs(work, inputs, wrappers) {
     if (app.receiver) {
       // Namespace imports wrap CommonJS exports. A literal require inside
       // this lazy bridge keeps the original object (including private state).
-      bridge += esm.has(app.file)
-        ? `export * as ${app.receiver} from ${source};\n`
-        : `export const ${app.receiver} = require(${source});\n`;
+      if (esm.has(app.file)) {
+        bridge += `export * as ${app.receiver} from ${source};\n`;
+      } else {
+        bridge += `export const ${app.receiver} = require(${source});\n`;
+      }
     }
     await fs.writeFile(path.join(work, `entry/${file}.app.js`), bridge);
     await fs.writeFile(
