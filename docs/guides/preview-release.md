@@ -179,8 +179,10 @@ attestation metadata exactly. This phase deliberately leaves the GitHub release
 as a draft. After creating a draft, the helper waits up to one minute for it to
 appear in GitHub's release listing. After npm accepts a publish, it waits up to
 15 minutes for the version to become readable, including npm's publication
-scanning delay. These waits repeat reads only. Malformed responses, conflicting
-metadata, and authorization errors fail immediately; a timeout leaves the
+scanning delay. The exact version, version list, and dist-tag can appear at
+different times; the wait ends only when all three agree. These waits repeat
+reads only. Malformed responses, conflicting metadata, a newer published
+version, and authorization errors fail immediately; a timeout leaves the
 candidate available for a later reviewed rerun.
 
 While the release is still a draft, a minimum/current Node 24 matrix packs the
