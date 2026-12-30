@@ -1,4 +1,4 @@
-"""Offline cases for measure.py. decide_test.py imports them, so its CI step runs them.
+"""Offline cases for measure.py.
 
 No Cargo, SSH, Docker or native recorder. Every timing and charge that a test
 writes is invented, and stays in a temporary directory."""
@@ -30,6 +30,14 @@ BASELINE = HERE.parent / 'macos-arm64.jsonl'
 SYSTEM = 'macOS-26.6-arm64-arm-64bit'  # The committed baseline's laptop.
 KEY = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(32)
 SEED = '5e' * 32
+
+
+def receipt(plan, key, attempt, digest, broken):
+    return dict(identity(plan, key, attempt), kind='wharfie.builder.check.v1', digest=digest,
+                seed=plan.get('seed'), reused_dependency='seed' in plan,
+                exit_code=101 if broken else 0, fresh=None if broken else False)
+
+
 # Follows the check process protocol. The profile names the submissions that fail.
 STUB = '''
 import json, subprocess, sys
@@ -140,8 +148,15 @@ class MeasureCheckTests(Case):
                     sourceDigest=identity(host.plan, key, attempt)['source'], path='src/main.rs',
                     line=self.line, column=20, code='E0599', message='no method named `lun`'))))
         if self.calls == 4:
+            host = Host(self.state, key)
+
+            def publish(db, winner):
+                proof = receipt(host.plan, key, winner['attempt'], host.digest, broken)
+                db.execute('UPDATE payloads SET receipt=?, expires=? WHERE attempt=?',
+                           (encode(proof), int(time.time()) + 900, winner['attempt']))
+
             ledger.settle(key, ledger.inspect(key)['attempt'],
-                          'compile-error' if broken else 'success', stopped=True)
+                          'compile-error' if broken else 'success', stopped=True, publish=publish)
 
     def check(self):
         measure.check(self.spec, lambda event, **fields: self.events.append(dict(event=event, **fields)))
@@ -321,28 +336,36 @@ class MeasureBindTests(Case):
         """Write a run. Fewer than twelve edits makes it incomplete, its last check cancelled."""
         seed = SEED if mode == 'seeded' else None
         rows = [dict(record='header', kind=measure.RAW, schemaVersion=1, evidence=evidence, run=run,
-                     mode=mode, seed=seed, placement='host-forge', system=SYSTEM,
+                      mode=mode, seed=seed, placement='host-forge', system=SYSTEM, pairs=5,
                      baseline=hashlib.sha256(BASELINE.read_bytes()).hexdigest())]
         for edit in range(edits):
             broken = edit % 2 == 0
             plan = json.loads((HERE / 'recorded-request').read_text())
             plan.update(policy=DISPATCH, placement='host-forge', **({'seed': seed} if seed else {}))
             plan['profile'].update(destination='SHA256:' + 'A' * 43, image='0123456789abcdef' * 4)
+            rows[0]['profile'] = plan['profile']
             for name, digest in self.hashes[broken].items():
                 plan['manifest']['files'][name]['sha256'] = digest
             request = json.dumps(plan)
             for worker in decide.WORKERS:
                 where = dict(submission=f'latency-{run}-{worker}-{edit}', worker=worker, edit=edit,
                              broken=broken)
+                key = where['submission']
+                attempt, digest = sha(key.encode())[:32], sha(request.encode())
+                proof = receipt(plan, key, attempt, digest, broken)
+                diagnostic = dict(self.diagnostic, column=20, sourceDigest=proof['source'],
+                                  attempt=attempt, submission=key, digest=digest)
                 rows.append(dict(record='planned', **where))
                 rows.append(dict(record='check', passed=True, cpu_s=0.01, max_rss_bytes=9_000_000, events=[
                     dict(event='recorded', request=request),
                     dict(event='done', elapsed_s=7.0, diagnostic_s=3.0 if broken else None,
                          transfer_bytes=30_000,
-                         capability=dict(rust='1.100.1', target=TARGET, gcc='13.3.0', glibc='2.39'),
-                         reply=dict(digest=sha(request.encode()),
-                                    outcome='compile-error' if broken else 'success',
-                                    diagnostics=[dict(self.diagnostic, column=20)] if broken else []))],
+                          capability=dict(rust='1.100.1', target=TARGET, gcc='13.3.0', glibc='2.39',
+                                          placement=plan['placement'], profile=plan['profile']),
+                          reply=dict(digest=digest, attempt=attempt, check=proof, releases=1,
+                                     state='complete', submission=key, placement=plan['placement'],
+                                     outcome='compile-error' if broken else 'success',
+                                     diagnostics=[diagnostic] if broken else []))],
                     **where))
         whole = edits == 12
         if not whole:
@@ -393,6 +416,13 @@ class MeasureBindTests(Case):
     def test_a_second_complete_run_cannot_be_ignored(self):
         self.write('b' * 12)
         self.refuse('second complete run', self.bill())
+
+    def test_bind_rejects_another_attempt_even_with_identical_source(self):
+        rows, _ = measure.load_raw(self.raw)
+        checks = [row for row in rows if row['record'] == 'check']
+        checks[0]['events'][-1]['reply']['check'] = checks[1]['events'][-1]['reply']['check']
+        self.raw.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.refuse('wrong check identity', self.bill())
 
     def test_charges_must_be_observed_for_this_run(self):
         compute = dict(json.loads(self.bill().read_text())['compute_micros'])

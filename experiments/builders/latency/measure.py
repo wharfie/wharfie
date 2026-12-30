@@ -23,9 +23,9 @@ import uuid
 import decide  # Also makes the shared builder modules importable.
 from decide import need
 import benchmark as bench
-from dispatch import decode, job_path
+from dispatch import check_receipt, decode, job_path
 from remote import Host
-from worker import CHECK, regular
+from worker import CHECK, DISPATCH, regular
 
 
 RAW = 'wharfie.builder.latency-raw'
@@ -35,10 +35,6 @@ RECORD_S = 60
 # One exchange can start just before the deadline. remote.py stops it after 120 s.
 GRACE_S = 150
 CANCEL_S = 120
-# The host reports an outcome instead of Cargo's status. worker.Evidence gives
-# `success` only for status 0 with a non-fresh count-words artifact, and
-# `compile-error` only for status 101 with a mapped error and no artifact.
-OUTCOMES = {'compile-error': (101, None), 'success': (0, False)}
 
 
 # One check. It runs in its own process, so wait4 covers it, the recorder and ssh.
@@ -106,7 +102,9 @@ def check(spec, emit):
     broken = spec['diagnostic'] is not None
     need(row['state'] == 'complete' and row['outcome'] == ('compile-error' if broken else 'success'),
          f"unexpected result: {row['state']}, {row['outcome']}")
-    need((diagnostic is not None) == broken, 'missing diagnostic')
+    check_receipt(plan, row)
+    need((diagnostic is not None) == broken and bool(row['diagnostics']) == broken, 'missing diagnostic')
+    need(at <= spec['wait_s'], 'wait expired before the check settled')
     emit('done', elapsed_s=at, diagnostic_s=diagnostic, transfer_bytes=host.sent + host.received,
          capability=host.capability, reply=row)
 
@@ -299,6 +297,8 @@ def run(args):
     seed = config.get('seed') if args.mode == 'seeded' else None
     need(args.mode == 'cold' or decide.hex_digest(seed), 'no dependency seed is registered for this host')
     client = args.client.resolve(strict=True)
+    need(not config['host'].startswith('127.') and config['host'].rstrip('.') != 'localhost'
+         and os.environ.get('GITHUB_ACTIONS') != 'true', 'hosted or loopback checks are not laptop trials')
     header = dict(kind=RAW, schemaVersion=1, evidence='measured', run=uuid.uuid4().hex[:12],
                   mode=args.mode, seed=seed, placement=placement, profile=profile, pairs=args.pairs,
                   wait_s=args.wait, poll_s=args.poll, baseline=baseline['sha256'],
@@ -307,7 +307,7 @@ def run(args):
     for name in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(name, signal.default_int_handler)
     raw = Raw(args.output)
-    with tempfile.TemporaryDirectory() as directory:
+    with raw.stream, tempfile.TemporaryDirectory() as directory:
         status, reason, unresolved = measure(raw, header, str(client), Path(directory).resolve())
     print(f'{status}: {args.output}' + (f' ({reason})' if reason else ''), file=sys.stderr)
     for submission in unresolved:
@@ -345,8 +345,9 @@ def incomplete_runs(path, header):
         need(not complete(rows), f'{other}: second complete run for this placement and mode')
         cancelled = {row['submission'] for row in rows
                      if row['record'] == 'cancel' and row['state'] == 'cancelled'}
-        waste.update({name: 'cancelled' if name in cancelled else 'failed_launches'
-                      for name in submissions(rows)})
+        for name in submissions(rows):
+            need(name not in waste, f'{other}: reused submission')
+            waste[name] = 'cancelled' if name in cancelled else 'failed_launches'
     return waste
 
 
@@ -372,14 +373,21 @@ def trial_row(row, micros):
     done = row['events'][-1]
     reply = done['reply']
     request = next(event['request'] for event in row['events'] if event['event'] == 'recorded')
-    exit_code, fresh = OUTCOMES[reply['outcome']]
+    plan = decode(request)
+    need(done['event'] == 'done' and plan['policy'] == DISPATCH
+         and reply['submission'] == row['submission'] and reply['placement'] == plan['placement']
+         and re.fullmatch('[0-9a-f]{32}', reply['attempt']), 'wrong submission or placement')
+    receipt = check_receipt(plan, reply)
     found = [{key: event[key] for key in ('code', 'path', 'line')} for event in reply['diagnostics']]
+    need(len(found) == int(row['broken']) and all(
+        all(e[k] == reply[k] for k in ('attempt', 'submission', 'digest'))
+        and e['sourceDigest'] == receipt['source'] for e in reply['diagnostics']), 'wrong diagnostic receipt')
     # worker.py always passes Cargo --jobs 2.
     return dict(worktrees=2, jobs=2, worker=row['worker'], phase='edit' if row['edit'] else 'cold',
                 edit=row['edit'], broken=row['broken'], diagnostic_s=done['diagnostic_s'],
                 elapsed_s=done['elapsed_s'], cpu_s=row['cpu_s'], max_rss_bytes=row['max_rss_bytes'],
                 submission=row['submission'], request=request, digest=reply['digest'],
-                exit_code=exit_code, diagnostic=found[0] if found else None, fresh=fresh,
+                exit_code=receipt['exit_code'], diagnostic=found[0] if found else None, fresh=receipt['fresh'],
                 transfer_bytes=done['transfer_bytes'], compute_micros=micros)
 
 
@@ -387,17 +395,25 @@ def bind(raw, baseline, billing, rustc, output):
     rows, digest = load_raw(raw)
     header = rows[0]
     need(complete(rows), f'{raw}: incomplete run cannot support a decision')
+    need(header.get('evidence') == 'measured', f'{raw}: not measured on the laptop')
     checks = [row for row in rows if row['record'] == 'check']
     planned = submissions(rows)
-    need(all(row['passed'] for row in checks) and [row['submission'] for row in checks] == planned,
+    need(type(header['pairs']) is int and decide.MIN_WARM_PAIRS <= header['pairs'] <= 50
+         and len(checks) == 4 * (header['pairs'] + 1)
+         and all(row['passed'] is True for row in checks)
+         and [row['submission'] for row in checks] == planned,
          f'{raw}: missing or failed checks')
     wasted = incomplete_runs(raw, header)
+    need(len(set(planned)) == len(planned) and set(planned).isdisjoint(wasted), 'reused submission')
     bill, bill_digest = load_billing(billing, digest, [*planned, *wasted])
     waste = dict(bill['waste_micros'])
     for name, kind in wasted.items():
         waste[kind] += bill['compute_micros'][name]
     host = checks[0]['events'][-1]['capability']
-    need(all(row['events'][-1]['capability'] == host for row in checks), f'{raw}: host changed')
+    need(host['placement'] == header['placement'] and host['profile'] == header['profile']
+         and all(row['events'][-1]['capability'] == host
+                 and row['events'][-1]['reply']['placement'] == host['placement'] for row in checks),
+         f'{raw}: host changed')
     rust = rustc.read_text()
     need({f"release: {host['rust']}", f"host: {host['target']}"} <= set(rust.splitlines()),
          f'{rustc}: differs from the toolchain the host reported')
@@ -440,7 +456,7 @@ def main():
         if args.command == 'run':
             return run(args)
         bind(args.raw, args.baseline, args.billing, args.rustc, args.output)
-    except (OSError, ValueError, TypeError, KeyError) as error:
+    except (OSError, ValueError, TypeError, KeyError, IndexError, StopIteration) as error:
         print(f'Refused: {error}', file=sys.stderr)
         return 2
     return 0

@@ -59,9 +59,12 @@ class Fake:
     def create_stack(self, params):
         self.found = dict(StackId=STACK, StackName=params['StackName'], StackStatus='CREATE_COMPLETE',
                           Tags=params['Tags'], Parameters=params['Parameters'])
-        source = decode(params['TemplateBody'])['Resources']['Project']['Properties']['Source']
+        self.template = params['TemplateBody']
+        source = decode(self.template)['Resources']['Project']['Properties']['Source']
+        tag = dict(Key='wharfie:stack-id', Value=STACK)
         digest = 'a' * 64
-        self.live = dict(role={}, bucket={}, project=dict(
+        self.live = dict(role=dict(Role=dict(Tags=[tag])), bucket=dict(TagSet=[tag]), project=dict(
+            tags=[dict(key=tag['Key'], value=STACK)],
             name=NAME, serviceRole=f'arn:aws:iam::{ACCOUNT}:role/{NAME}-supervisor',
             timeoutInMinutes=5, queuedTimeoutInMinutes=5, concurrentBuildLimit=1, autoRetryLimit=0,
             source=dict(type='NO_SOURCE', buildspec=source['BuildSpec']),
@@ -72,6 +75,13 @@ class Fake:
                 type='LINUX_CONTAINER', computeType='BUILD_GENERAL1_MEDIUM', privilegedMode=True,
                 imagePullCredentialsType='SERVICE_ROLE', environmentVariables=[])))
         return dict(StackId=STACK)
+
+    def get_template(self, params):
+        assert params == dict(StackName=STACK, TemplateStage='Original')
+        return dict(TemplateBody=self.template)
+
+    def get_bucket_tagging(self, _):
+        return self.live['bucket']
 
     def delete_stack(self, params):
         assert params == dict(StackName=STACK), 'delete must use the exact recorded ID'
@@ -86,7 +96,7 @@ class Fake:
     def get_role(self, _):
         if 'role' not in self.live:
             raise ProviderError('NoSuchEntity', 'missing')
-        return {}
+        return self.live['role']
 
     def head_bucket(self, params):
         assert params['ExpectedBucketOwner'] == ACCOUNT
@@ -109,13 +119,16 @@ class Fake:
         return dict(ids=['unrelated:one', *self.runs])
 
     def batch_get_builds(self, params):
-        return dict(builds=[dict(id=i, buildComplete=self.runs[i]) for i in params['ids']])
+        return dict(builds=[dict(id=i, projectName=NAME, buildComplete=self.runs[i],
+                                 arn=f'arn:aws:codebuild:us-east-1:{ACCOUNT}:build/{i}',
+                                 buildStatus='STOPPED' if self.runs[i] else 'IN_PROGRESS')
+                            for i in params['ids']])
 
     def list_object_versions(self, _):
-        return dict(Versions=self.versions)
+        return dict(Versions=self.versions, IsTruncated=False)
 
     def list_multipart_uploads(self, _):
-        return dict(Uploads=self.uploads)
+        return dict(Uploads=self.uploads, IsTruncated=False)
 
 
 class Lifecycle(unittest.TestCase):
@@ -154,7 +167,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_unpinned_or_unbounded_configuration_is_refused(self):
         for change in (dict(slots=3), dict(slots=True), dict(supervisor='latest'),
-                       dict(project='other-proof'), dict(extra=1)):
+                       dict(project='other-proof'), dict(extra=1), dict(seed='unpinned'), dict(allowance=599)):
             with self.subTest(change), self.assertRaises(ValueError):
                 self.write(**change)
                 Setup(self.root)
@@ -229,18 +242,27 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.port.count('create-stack'), 1)
         self.assertNotIn('start-build', [name for name, _ in self.port.calls])
 
-    def test_unseen_create_stays_unknown_until_it_cannot_be_admitted(self):
+    def test_elapsed_time_does_not_resolve_a_lost_create(self):
         tool = self.tool()
         self.port.drop = 'create-stack'
         with self.assertRaises(TimeoutError):
             tool.setup(tool.digest)
         self.assertFalse(tool.setup(tool.digest)['ready'])
         self.assertEqual(tool.teardown(tool.digest)['state'], 'requested')
-        with patch('time.time', return_value=tool.record()['created'] + 3600):
-            self.assertEqual(tool.teardown(tool.digest)['state'], 'closed')
+        with patch('time.time', return_value=tool.record()['created'] + 86400):
+            self.assertEqual(tool.teardown(tool.digest)['state'], 'requested')
         self.assertEqual((self.port.count('create-stack'), self.port.count('delete-stack')), (1, 0))
-        with self.assertRaisesRegex(ValueError, 'retired'):
-            tool.setup(tool.digest)
+
+    def test_stack_and_live_ownership_must_still_match_before_delete(self):
+        tool = self.created()
+        for resource, key in [(self.port.live['project'], 'tags'), (self.port.live['role']['Role'], 'Tags'),
+                              (self.port.live['bucket'], 'TagSet'), (self.port.found, 'Tags')]:
+            with patch.dict(resource, {key: []}), self.assertRaises(ValueError):
+                tool.teardown(tool.digest)
+        self.port.template = '{"Resources": {}}'
+        with self.assertRaisesRegex(ValueError, 'template differs'):
+            tool.teardown(tool.digest)
+        self.assertEqual(self.port.count('delete-stack'), 0)
 
     def test_foreign_stack_is_never_adopted_or_deleted(self):
         tool = self.tool()
@@ -300,7 +322,6 @@ class Lifecycle(unittest.TestCase):
             db.execute("INSERT INTO jobs VALUES('first','d','unknown',600,NULL,'x')")
         refused('unsettled')
         self.assertEqual(self.port.count('delete-stack'), 0)
-        self.assertEqual(tool.teardown(tool.digest, retain_unsettled=True)['state'], 'closed')
         with closing(Reservations(self.root / 'codebuild.sqlite', self.profile['destination'],
                                   1, 1200, 60, 60, 2).db) as db:
             self.assertEqual(db.execute('SELECT status,micros FROM jobs').fetchone()[:], ('unknown', 600))
@@ -327,7 +348,9 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(tool.teardown(tool.digest)['activeBuilds'], [NAME + ':late'])
         self.assertEqual(tool.record()['state'], 'deleting')
         self.port.runs = {NAME + ':late': True}  # the earlier build's record vanished
-        self.assertEqual(tool.teardown(tool.digest)['state'], 'deleting')
+        with self.assertRaisesRegex(ValueError, 'incomplete build inventory'):
+            tool.teardown(tool.digest)
+        self.assertEqual(tool.record()['state'], 'deleting')
         self.port.runs[NAME + ':one'] = True
         self.assertEqual(tool.teardown(tool.digest)['state'], 'closed')
         self.assertEqual(self.port.count('delete-stack'), 1)
@@ -345,7 +368,7 @@ class Lifecycle(unittest.TestCase):
     def test_timeouts_are_reported_as_unresolved(self):
         with patch.dict(provision.GATE, OPEN), \
                 patch('subprocess.run', side_effect=subprocess.TimeoutExpired('aws', 60)):
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaisesRegex(ProviderError, 'Timeout'):
                 provision.Aws('operator', 'us-east-1')('sts', 'get-caller-identity')
 
 

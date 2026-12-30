@@ -51,14 +51,14 @@ work or evidence is needed, and 1 when refused or unresolved. Protect and back u
 - **Setup** refuses existing names, records its intent, then requests the
   stack once. After a lost reply run `inventory`. It adopts only a stack with
   the recorded random token. A failed stack stays for inspection.
-- **Teardown** refuses active builds, stored inputs or uploads, and unsettled
-  reservations. `--retain-unsettled` leaves those reservations charged and
-  permanently unrecoverable. It deletes only the recorded stack ID; repeat it
-  until `closed`.
+- **Teardown** requires a quiescent controller. It refuses active builds,
+  stored inputs or uploads, and unsettled reservations. It checks the stack
+  token, original template, parameters and each surviving resource's stack ID
+  tag. It deletes only the recorded stack ID; repeat it until `closed`.
 - **Closed** requires the deleted stack, plus separate CodeBuild, IAM and S3
   reads showing no project, role or bucket. All known builds must still be
-  listed and complete. An unseen create can close only after an hour. Project
-  names are not reused.
+  listed and complete. A creation request with no reply and no visible stack
+  stays unresolved regardless of elapsed time. Project names are not reused.
 
 Inventory checks the live project, role policy names and stack parameters. It
 does not detect an administrator's edits to the bucket or inline policy text.
@@ -73,5 +73,5 @@ The build limit and timeout are not an account-wide billing cap.
 - Live proof of the trust policy, role isolation, account build quota, CLI
   error codes and cleanup.
 
-`python3 -B experiments/builders/serverless/provision_test.py` uses a fake
-provider. Run it on a CI runner; the worker workflow does not call it yet.
+The [worker workflow](../../../.github/workflows/builder-worker.yml) runs
+`provision_test.py` with a fake provider and no cloud access.

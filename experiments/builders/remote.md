@@ -177,7 +177,9 @@ pages after a lost launch reply, never repeat StartBuild, and require
 separate matched stop and cleanup evidence even after a terminal response.
 An interrupted staging call with no matching build remains unresolved.
 
-There is no live setup, teardown or provider port. The [roadmap gate](README.md#gate-before-remote-work),
+Preview [disposable setup and teardown](serverless/README.md) separately with
+`python3 -B "$tools/provision.py" preview`. The AWS adapter is disabled and
+there is no live submission port. The [roadmap gate](README.md#gate-before-remote-work),
 credential separation inside CodeBuild, independent stop and private
 inventory evidence, and real two-worktree [measurements](latency/README.md)
 remain prerequisites. The SSH proof uses loopback; it cannot measure a

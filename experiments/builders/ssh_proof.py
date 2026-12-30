@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 from dispatch import check_receipt, encode
 from remote import Host
@@ -112,6 +113,30 @@ def running(row):
     return name
 
 
+def seeded_trial(root, client, profile, seed):
+    """Exercise the real timing path on the runner without producing laptop evidence."""
+    sys.path.insert(0, str(HERE / 'latency'))
+    import measure
+
+    path = root / 'hosted.raw.jsonl'
+    raw = measure.Raw(path)
+    header = dict(kind=measure.RAW, schemaVersion=1, evidence='hosted-loopback', run='hosted',
+                  placement='host-forge', profile=profile, mode='seeded', seed=seed,
+                  pairs=5, wait_s=180, poll_s=0.5)
+    with raw.stream, patch.dict(os.environ, HOME=str(root)):
+        status, reason, unresolved = measure.measure(raw, header, str(client), root)
+    rows, _ = measure.load_raw(path)
+    checks = [r for r in rows if r['record'] == 'check']
+    for row in checks:
+        if not row['passed']:
+            print(row['submission'], row['events'][-1:], row['stderr'], flush=True)
+    require(status == 'complete' and not unresolved and len(checks) == 24, reason or 'incomplete trial')
+    warm = [dict(cpu_s=r['cpu_s'], max_rss_bytes=r['max_rss_bytes'], **r['events'][-1])
+            for r in checks if r['edit'] >= 2]
+    print('hosted-loopback seeded 20 warm edits:', encode(measure.bench.summary(warm)).decode(),
+          'protocol bytes:', sum(r['transfer_bytes'] for r in warm), flush=True)
+
+
 def prove(root, client, image):
     state = root / '.wharfie-builder'
     service = root / 'service'
@@ -123,14 +148,13 @@ def prove(root, client, image):
                                     '--entrypoint=sha256sum', 'sha256:' + image, '/dependencies.tar'],
                                    text=True, timeout=60).split()[0]
 
-    def record(name, *, broken=False, recipe='check', seeded=False):
+    def record(name, *, broken=False, recipe='check'):
         app = root / name
         shutil.copytree(FIXTURE, app, ignore=shutil.ignore_patterns('target'))
         if broken:
             main = app / 'src/main.rs'
             main.write_text(main.read_text().replace('words.len()', 'words.lun()'))
         subprocess.check_call([client, recipe, '--host', 'forge', '--for-dispatch',
-                               *(['--seed', seed] if seeded else []),
                                '--submission', name], cwd=app, env={'HOME': str(root), 'PATH': ''})
         shutil.rmtree(app)
         return Host(state, name)
@@ -171,17 +195,7 @@ def prove(root, client, image):
             fixed = settled(lost)
             check_receipt(lost.plan, fixed)
             require(fixed['outcome'] == 'success', 'fixed edit failed')
-            for key, broken_edit, outcome in [('seeded-error', True, 'compile-error'),
-                                               ('seeded-fix', False, 'success')]:
-                host = record(key, broken=broken_edit, seeded=True)
-                before = time.monotonic()
-                host.request('submit')
-                result = settled(host)
-                check_receipt(host.plan, result)
-                require(result['outcome'] == outcome and (not broken_edit or any(
-                    e['code'] == 'E0599' and e['path'] == 'src/main.rs'
-                    for e in result['diagnostics'])), 'seeded result differs')
-                print(key, 'loopback completion seconds:', time.monotonic() - before, flush=True)
+            seeded_trial(root, client, profile, seed)
             cancelled = record('cancel')
             running(cancelled.request('submit'))
             cancelled.request('cancel')

@@ -14,9 +14,6 @@ import unittest
 from unittest.mock import patch
 
 import decide
-# The latency workflow runs this file by name. This adds the harness cases to that step.
-from measure_test import (MeasureBindTests, MeasureCheckTests,  # noqa: F401
-                          MeasureTrialTests)
 
 
 HERE = Path(__file__).resolve().parent

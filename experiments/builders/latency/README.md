@@ -12,7 +12,8 @@ trials are still required before considering a warm lease.
 From the repository root with Python 3.9+:
 
 ```sh
-python3 -B experiments/builders/latency/decide_test.py # includes measure_test.py
+python3 -B experiments/builders/latency/decide_test.py
+python3 -B experiments/builders/latency/measure_test.py
 python3 -B experiments/builders/latency/parity_test.py # needs Cargo; offline
 python3 experiments/builders/latency/decide.py \
   --baseline experiments/builders/macos-arm64.jsonl [TRIAL.jsonl ...]
@@ -53,8 +54,8 @@ approved image and authorization to use it. `measure.py` has no default host
 or local fallback, and never runs Cargo. There is no serverless harness
 because that placement has no live provider. On the laptop to be judged:
 
-1. Run `benchmark.py --pairs 5` and keep its output unchanged as the baseline.
-2. Build the [native recorder](../client/README.md) and leave the laptop
+1. Use the unchanged `benchmark.py --pairs 5` output for this laptop as the baseline.
+2. Use a prebuilt [native recorder](../client/README.md) and leave the laptop
    otherwise idle. Use the Python that wrote the baseline; the system
    strings must match.
 3. Run each mode in turn with the same `--wait` and `--poll`. Use a private
@@ -85,6 +86,10 @@ Each check is one process that records, submits once and polls:
   process, not their sum.
 - Bytes are the protocol data exchanged with the host. They exclude SSH
   framing, handshakes and TCP. Take network charges from billing.
+- The winning `check` receipt binds the exit code, Cargo freshness and
+  dependency reuse to the request and attempt. Upgrade the host before
+  measuring. The hosted proof runs the seeded sequence over loopback; its
+  `hosted-loopback` records cannot be bound to laptop billing.
 
 A check stops polling after `--wait` seconds (default 960). A stalled last
 exchange can add two minutes before the process group is killed. The run

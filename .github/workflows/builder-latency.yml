@@ -23,5 +23,6 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -B experiments/builders/latency/decide_test.py
+      - run: python3 -B experiments/builders/latency/measure_test.py
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - run: python3 -B experiments/builders/latency/parity_test.py
