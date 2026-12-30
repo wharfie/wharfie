@@ -1,0 +1,17 @@
+# Resident and installed service
+
+For upgrades start at `src/service/systemd/upgrade.js` and
+`test/service/systemd/upgrade.test.js`. Follow `systemd-service-drain.js` for
+quiescence and `local-application-systemd-activation.js` for persisted phases.
+Update `docs/guides/cli/service.md` for command behavior.
+
+The manager owns the service lock, control-store handles, suspension around
+systemctl and cleanup. Revalidate selection and admission after waits. A
+prior status cannot authorize takeover; never undo a later manual pause.
+Keep read-only status free of writes and store creation.
+
+Run `test/storage/lmdb-open-choke-point.test.js`, `npm run verify:service:systemd:lima`
+and the remote update and restore proofs for release switches. For resident
+IPC, pair `local-owner-command.js` with `test/service/local-owner-command.test.js`;
+test generation changes and lost replies. Dependencies: contracts, host,
+storage, ledger, application-state, execution.

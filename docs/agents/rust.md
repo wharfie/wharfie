@@ -1,0 +1,18 @@
+# Rust SDK and resident
+
+Work from `sdk/rust/` with the pinned toolchain. For schedule health, start
+with `resident/src/ledger/triggers/health.rs` (history and issue selection)
+and `resident/src/trigger_status.rs` (presentation). Cover empty history,
+pruning, handoff, success age and failed runs. Keep the query read-only.
+
+Use `resident/src/ledger/triggers/tests/health.rs`, then
+`apps/tests/native/health.rs`. Update `docs/guides/rust/health.md`. Run
+`cargo test --locked -p wharfie-resident` and
+`cargo test --locked --release -p resident-apps -- --include-ignored`.
+For durable identity changes run `node --test --test-timeout=60000 apps/identity.test.mjs`.
+
+Keep native fixture default features independent of SDK all-feature tests.
+The JS bridge in `experiments/rust-runtime/` has a separate workspace and
+target directory. Check the node-free workflow on both OS families when
+changing host startup or native execution. Preserve the first consumer
+examples in the Rust guide hubs.
