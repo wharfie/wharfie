@@ -40,6 +40,10 @@ jobs:
           docker build --file experiments/builders/Workerfile --iidfile "$RUNNER_TEMP/image" "$context"
           python3 -B experiments/builders/worker_proof.py \
             experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")"
+      - name: Check concurrent edits, recover, cancel and link twice from a compiler-free SSH client
+        run: |
+          python3 -B experiments/builders/controller_proof.py \
+            experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")"
       - name: Recover over pinned loopback SSH and verify the linked executable
         id: ssh
         run: |

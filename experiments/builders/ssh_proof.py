@@ -44,20 +44,20 @@ def entry(service, operation, evidence=None):
 
 
 @contextmanager
-def transport(root, service, state, seed, slots=2, evidence=None):
+def transport(root, service, state, seed, slots=2, evidence=None, listen='127.0.0.1'):
     user = getpass.getuser()
     for name in ('host', 'client'):
         subprocess.check_call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / name])
     host_key = ' '.join((root / 'host.pub').read_text().split()[:2])
     with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
+        sock.bind((listen, 0))
         port = sock.getsockname()[1]
-    ssh = dict(user=user, host='127.0.0.1', port=port, public_key=host_key,
+    ssh = dict(user=user, host=listen, port=port, public_key=host_key,
                identity=str(root / 'client'), slots=slots, builds=True, seed=seed)
     (state / 'host-forge.ssh.json').write_bytes(encode(ssh))
     force = shlex.join(entry(service, 'exchange', evidence))
     config = root / 'sshd_config'
-    config.write_text(f'''ListenAddress 127.0.0.1
+    config.write_text(f'''ListenAddress {listen}
 Port {port}
 HostKey {root}/host
 PidFile {root}/sshd.pid
