@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from dispatch import encode
+from dispatch import check_receipt, encode
 from remote import Host
 from supervisor import Supervisor
 from worker import FIXTURE, MIB, TARGET, require
@@ -161,19 +161,23 @@ def prove(root, client, image):
                 submitted = broken.request('submit')
                 require(submitted['attempt'] != first['attempt'], 'shared attempts')
                 result = settled(broken)
+                check_receipt(broken.plan, result)
                 require(result['outcome'] == 'compile-error' and any(
                     event['path'] == 'src/main.rs' and event['code'] == 'E0599'
                     for event in result['diagnostics']), 'missing broken edit diagnostic')
                 print('loopback cold error completion seconds:', time.monotonic() - before, flush=True)
             finally:
                 subprocess.check_call(['docker', 'unpause', held])
-            require(settled(lost)['outcome'] == 'success', 'fixed edit failed')
+            fixed = settled(lost)
+            check_receipt(lost.plan, fixed)
+            require(fixed['outcome'] == 'success', 'fixed edit failed')
             for key, broken_edit, outcome in [('seeded-error', True, 'compile-error'),
                                                ('seeded-fix', False, 'success')]:
                 host = record(key, broken=broken_edit, seeded=True)
                 before = time.monotonic()
                 host.request('submit')
                 result = settled(host)
+                check_receipt(host.plan, result)
                 require(result['outcome'] == outcome and (not broken_edit or any(
                     e['code'] == 'E0599' and e['path'] == 'src/main.rs'
                     for e in result['diagnostics'])), 'seeded result differs')
@@ -181,7 +185,8 @@ def prove(root, client, image):
             cancelled = record('cancel')
             running(cancelled.request('submit'))
             cancelled.request('cancel')
-            require(settled(cancelled)['state'] == 'cancelled', 'cancel lost')
+            stopped = settled(cancelled)
+            require(stopped['state'] == 'cancelled' and 'check' not in stopped, 'cancel lost')
             interrupted = record('restart')
             name = running(interrupted.request('submit'))
             removed = record('removed')

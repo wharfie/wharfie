@@ -72,6 +72,24 @@ def identity(plan, key, attempt):
                 target=TARGET, image=plan['profile']['image'], submission=key, attempt=attempt)
 
 
+def check_receipt(plan, row):
+    """Validate the winning check after the controller has authenticated the reply."""
+    receipt = row.get('check')
+    require(plan['recipe'] == CHECK and row['state'] == 'complete' and row['releases'] == 1
+            and row['outcome'] in ('success', 'compile-error') and isinstance(receipt, dict),
+            'missing completed check')
+    expected = identity(plan, row['submission'], row['attempt'])
+    expected.update(kind='wharfie.builder.check.v1', digest=row['digest'], seed=plan.get('seed'))
+    success = row['outcome'] == 'success'
+    require(all(k in receipt and receipt[k] == v for k, v in expected.items())
+            and type(receipt.get('exit_code')) is int
+            and receipt['exit_code'] == (0 if success else 101)
+            and 'fresh' in receipt and receipt['fresh'] is (False if success else None)
+            and receipt.get('reused_dependency') is ('seed' in plan),
+            'wrong check identity or Cargo evidence')
+    return receipt
+
+
 def capabilities(config, state):
     return dict(protocol=1, state=state, architecture='x86_64', system='Linux',
                 target=TARGET, image=config['profile']['image'], recipe=CHECK,

@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from artifact.receive import HEADER, LOADER, PROGRAM
-from dispatch import decode, encode, pack
+from dispatch import check_receipt, decode, encode, pack
 from remote import Host
 from supervisor import Supervisor
 from worker import FIXTURE, MIB, TARGET, sha
@@ -148,6 +148,30 @@ class Dispatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'wrong blob'):
             self.service.admit(encode(packet))
         self.assertEqual(self.service.tick(), [])
+
+    def test_inspection_binds_the_observed_check_to_the_winner(self):
+        host = self.record()
+        row = self.service.admit(pack(host.job, host.receipt, host.profile, host.placement))
+        output = f'/work/target/{TARGET}/debug/count-words'
+        target = dict(kind=['bin'], name='count-words', crate_types=['bin'], src_path='/source/src/main.rs')
+        artifact = dict(reason='compiler-artifact', target=target, features=['resident'],
+                        fresh=False, filenames=[output])
+        events = self.root / 'events'
+        events.write_bytes(encode(artifact) + b'\n{"reason":"build-finished","success":true}\n')
+        popen = subprocess.Popen
+        with patch('worker.subprocess.check_output', return_value='d' * 64), \
+                patch('worker.subprocess.Popen', side_effect=lambda _, **kw: popen(['/bin/cat', events], **kw)):
+            self.service.execute(row['attempt'])
+        with patch('remote.subprocess.Popen', side_effect=self.channel):
+            winner = host.request('inspect')
+            self.assertNotIn('artifact', winner)
+            receipt = check_receipt(host.plan, winner)
+            for wrong in [dict(attempt='stale'), dict(digest='other'), dict(fresh=True),
+                          dict(exit_code=False), dict(reused_dependency=True), dict(seed='wrong')]:
+                with self.assertRaises(ValueError):
+                    check_receipt(host.plan, dict(winner, check=receipt | wrong))
+            self.service.ledger.retire(revoke=True)
+            self.assertNotIn('check', host.request('inspect'))
 
     def test_restart_holds_until_exact_removal_and_source_cleanup(self):
         host = self.record()
