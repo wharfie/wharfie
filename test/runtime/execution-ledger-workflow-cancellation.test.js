@@ -755,6 +755,13 @@ for (const adapter of getAdapterMatrix()) {
 
     test.each([
       { label: 'nonfinal', steps: [FIRST_STEP, SECOND_STEP] },
+      {
+        label: 'overflow',
+        steps: [
+          FIRST_STEP,
+          { id: 'later', kind: 'timer', delayMs: Number.MAX_SAFE_INTEGER },
+        ],
+      },
       { label: 'final', steps: [FIRST_STEP] },
     ])(
       'lets a completed $label activity win physically without continuing a cancelled run',
@@ -802,15 +809,17 @@ for (const adapter of getAdapterMatrix()) {
 
           expect(completed.invocation.status).toBe(InvocationStatus.COMPLETED);
           expect(completed.attempt.status).toBe(AttemptStatus.COMPLETED);
-          if (path === 'nonfinal') {
+          if (path !== 'final') {
             expect(completed).toMatchObject({
               run: { status: RunStatus.CANCELLED },
               workflowCursor: { disposition: 'CANCELLED', outputs: [] },
             });
             expect(completed).not.toHaveProperty('outputRef');
             expect(completed).not.toHaveProperty('nextInvocation');
+            expect(completed).not.toHaveProperty('nextTimer');
             const rebuilt = await ledger.rebuildRun(runId);
             expect(rebuilt?.invocations).toHaveLength(1);
+            expect(rebuilt?.timers).toEqual([]);
           } else {
             expect(completed).toMatchObject({
               run: { status: RunStatus.COMPLETED },
@@ -889,7 +898,8 @@ for (const adapter of getAdapterMatrix()) {
           started,
           intent,
           `${label}-completed`,
-          completedEvidence(started.startFrame, { recovered: true }),
+          // Even an output too large for the next request is suppressed.
+          completedEvidence(started.startFrame, '\u0000'.repeat(162 * 1024)),
           BASE_TIME + 5,
         );
         const reconciled =
@@ -904,10 +914,13 @@ for (const adapter of getAdapterMatrix()) {
         });
         expect(reconciled).not.toHaveProperty('outputRef');
         expect(reconciled).not.toHaveProperty('nextInvocation');
+        await expect(
+          ledger.reconcileUncertainWorkflowActivityAttempt(completedRequest),
+        ).resolves.toEqual({ ...reconciled, applied: false });
       } finally {
         await harness.cleanup();
       }
-    });
+    }, 30_000);
 
     test('authorizes cancelled reconciliation only when intent preceded uncertainty', async () => {
       const label = `${adapter.name}-cancel-then-uncertain`;

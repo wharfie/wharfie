@@ -331,6 +331,29 @@ const TERMINAL_RUN_STATUSES = new Set([
   RunStatus.FAILED,
   RunStatus.CANCELLED,
 ]);
+const WORKFLOW_SUCCESSOR_ERRORS = new Map([
+  [
+    WorkflowCursorDisposition.ACTIVITY_SUCCESSOR_FAILED,
+    {
+      code: 'workflow-activity-successor-failed',
+      name: 'WorkflowActivitySuccessorError',
+    },
+  ],
+  [
+    WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED,
+    {
+      code: 'workflow-timer-successor-failed',
+      name: 'WorkflowTimerSuccessorError',
+    },
+  ],
+  [
+    WorkflowCursorDisposition.SIGNAL_SUCCESSOR_FAILED,
+    {
+      code: 'workflow-signal-successor-failed',
+      name: 'WorkflowSignalSuccessorError',
+    },
+  ],
+]);
 const EFFECT_NOT_APPLIED_RUN_OUTPUT_ERROR = Object.freeze({
   code: 'managed-effect-not-applied',
   name: 'ManagedEffectNotAppliedError',
@@ -5267,7 +5290,7 @@ function assertEventRequestDigest(
  * authorizing another mutation.
  * @param {{readBytes: (reference: unknown) => Promise<unknown>}} payloadStore - Immutable payload store.
  * @param {string} runId - Durable run identity for safe diagnostics.
- * @returns {{readActivityRequest: (reference: unknown) => Promise<Record<string, any>>, readWorkflowPlan: (reference: unknown) => Promise<ReturnType<typeof normalizeWorkflowPlanPayload>>, readWorkflowStart: (reference: unknown) => Promise<ReturnType<typeof normalizeWorkflowStartPayload>>, readWorkflowOutput: (reference: unknown) => Promise<ReturnType<typeof normalizeWorkflowOutputPayload>>, readEvidence: (reference: unknown) => Promise<Record<string, any>>, readManagedEffectRequest: (reference: unknown) => Promise<ReturnType<typeof normalizeManagedEffectRequest>>, readManagedEffectOutcome: (reference: unknown) => Promise<ReturnType<typeof normalizeManagedEffectOutcome>>, readManagedEffectReconciliationEvidence: (reference: unknown) => Promise<Record<string, any>>}} - Verified payload reader.
+ * @returns {{readActivityRequest: (reference: unknown) => Promise<Record<string, any>>, readWorkflowPlan: (reference: unknown) => Promise<ReturnType<typeof normalizeWorkflowPlanPayload>>, readWorkflowStart: (reference: unknown) => Promise<ReturnType<typeof normalizeWorkflowStartPayload>>, readWorkflowOutput: (reference: unknown, stepKind?: 'activity'|'timer'|'signal') => Promise<ReturnType<typeof normalizeWorkflowOutputPayload>>, readEvidence: (reference: unknown) => Promise<Record<string, any>>, readManagedEffectRequest: (reference: unknown) => Promise<ReturnType<typeof normalizeManagedEffectRequest>>, readManagedEffectOutcome: (reference: unknown) => Promise<ReturnType<typeof normalizeManagedEffectOutcome>>, readManagedEffectReconciliationEvidence: (reference: unknown) => Promise<Record<string, any>>}} - Verified payload reader.
  */
 function createLedgerPayloadReader(payloadStore, runId) {
   /** @type {Map<string, Promise<any>>} */
@@ -5340,7 +5363,7 @@ function createLedgerPayloadReader(payloadStore, runId) {
         'persisted workflow start',
       );
     },
-    async readWorkflowOutput(reference) {
+    async readWorkflowOutput(reference, stepKind) {
       return normalizeWorkflowOutputPayload(
         await read(
           reference,
@@ -5348,6 +5371,7 @@ function createLedgerPayloadReader(payloadStore, runId) {
           'persisted workflow output',
         ),
         'persisted workflow output',
+        stepKind,
       );
     },
     async readEvidence(reference) {
@@ -5595,18 +5619,16 @@ async function readVerifiedRunOutputTerminal(state, outputs, payloadReader) {
       return { type: 'completed', result: finalOutput.payload.value };
     }
     const cursor = state.workflowCursor;
-    if (
-      cursor?.disposition === WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED
-    ) {
+    const successorError = WORKFLOW_SUCCESSOR_ERRORS.get(cursor?.disposition);
+    if (successorError) {
       // The fold re-derived this failure from the immutable plan and values.
-      // No successor invocation or Activity Protocol terminal ever existed.
+      // The predecessor succeeded; no successor attempt ever existed.
       const plan = await payloadReader.readWorkflowPlan(cursor.planRef);
       const successor = plan.definition.steps[cursor.stepIndex + 1];
       return {
         type: 'failed',
         error: {
-          code: 'workflow-timer-successor-failed',
-          name: 'WorkflowTimerSuccessorError',
+          ...successorError,
           message:
             successor.kind === 'activity'
               ? 'The activity input and caller metadata exceed the workflow request byte limit.'
@@ -5682,10 +5704,10 @@ function selectWorkflowStepOutput(step, outputs, label) {
 }
 
 /**
- * @param {Record<string, any>} materialized - Pure timer fire decision.
+ * @param {Record<string, any>} materialized - Pure decision after a successful step.
  * @returns {string} - Aggregate state shared by commit and replay.
  */
-function workflowTimerFireStatus(materialized) {
+function workflowStepCompletionStatus(materialized) {
   if (materialized.failed) return RunStatus.FAILED;
   return materialized.completed ? RunStatus.COMPLETED : RunStatus.RUNNING;
 }
@@ -6335,7 +6357,7 @@ async function applyEvent(
         'rejected workflow signal contradicts durable state',
       );
     }
-    await payloadReader.readWorkflowOutput(signalDelivery.payloadRef);
+    await payloadReader.readWorkflowOutput(signalDelivery.payloadRef, 'signal');
     assertEventRequestDigest(
       event,
       currentRun,
@@ -6460,7 +6482,7 @@ async function applyEvent(
       !hasSameCanonicalJson(workflowCursor, materialized.cursor) ||
       !hasSameCanonicalJson(run, {
         ...cloneJsonObject(currentRun, 'prior workflow run'),
-        status: workflowTimerFireStatus(materialized),
+        status: workflowStepCompletionStatus(materialized),
         version: currentRun.version + 1,
         lastSequence: event.sequence,
         updatedAt: event.observed_at,
@@ -6628,9 +6650,7 @@ async function applyEvent(
       !hasSameCanonicalJson(workflowCursor, materialized.cursor) ||
       !hasSameCanonicalJson(run, {
         ...cloneJsonObject(currentRun, 'prior workflow run'),
-        status: materialized.completed
-          ? RunStatus.COMPLETED
-          : RunStatus.RUNNING,
+        status: workflowStepCompletionStatus(materialized),
         version: currentRun.version + 1,
         lastSequence: event.sequence,
         updatedAt: event.observed_at,
@@ -6645,6 +6665,7 @@ async function applyEvent(
     // accepted output binding and delivery identity name the same bytes.
     const deliveryPayload = await payloadReader.readWorkflowOutput(
       signalDelivery.payloadRef,
+      'signal',
     );
     if (!hasSameCanonicalJson(deliveryPayload, outputPayload)) {
       throw new ExecutionLedgerProjectionError(
@@ -7485,9 +7506,7 @@ async function applyEvent(
           ...expectedRunBase,
           status: suppressesContinuation
             ? RunStatus.CANCELLED
-            : materializedSuccess.completed
-              ? RunStatus.COMPLETED
-              : RunStatus.RUNNING,
+            : workflowStepCompletionStatus(materializedSuccess),
         })
       ) {
         throw new ExecutionLedgerProjectionError(
@@ -7828,9 +7847,7 @@ async function applyEvent(
           status: suppressesContinuation
             ? RunStatus.CANCELLED
             : completed
-              ? materializedTerminal.completed
-                ? RunStatus.COMPLETED
-                : RunStatus.RUNNING
+              ? workflowStepCompletionStatus(materializedTerminal)
               : terminalStatuses.run,
         })
       ) {
@@ -10257,7 +10274,7 @@ function transitionResult(
       }
     }
     const waitOutputRef =
-      snapshots.timer?.outputRef || snapshots.signalWait?.outputRef;
+      snapshots.timer?.outputRef || snapshots.signalWait?.payloadRef;
     if (waitOutputRef) {
       result.outputRef = cloneJsonObject(
         waitOutputRef,
@@ -14637,7 +14654,7 @@ export function createExecutionLedger({
     );
     const nextRun = {
       ...cloneJsonObject(state.run, 'current workflow run'),
-      status: workflowTimerFireStatus(materialized),
+      status: workflowStepCompletionStatus(materialized),
       version: state.run.version + 1,
       lastSequence: sequence,
       updatedAt: observedAt,
@@ -14754,6 +14771,7 @@ export function createExecutionLedger({
         value: value.payload,
       },
       'deliverWorkflowSignal.payload',
+      'signal',
     );
     const payloadId = createExecutionPayloadId(
       encodeCanonicalJsonPayload(outputPayload),
@@ -15044,7 +15062,7 @@ export function createExecutionLedger({
     );
     const nextRun = {
       ...cloneJsonObject(state.run, 'current workflow run'),
-      status: materialized.completed ? RunStatus.COMPLETED : RunStatus.RUNNING,
+      status: workflowStepCompletionStatus(materialized),
       version: state.run.version + 1,
       lastSequence: sequence,
       updatedAt: observedAt,
@@ -19022,9 +19040,7 @@ export function createExecutionLedger({
       status: suppressesContinuation
         ? RunStatus.CANCELLED
         : terminal.type === 'completed'
-          ? materialized.completed
-            ? RunStatus.COMPLETED
-            : RunStatus.RUNNING
+          ? workflowStepCompletionStatus(materialized)
           : terminalStatuses.run,
       version: state.run.version + 1,
       lastSequence: sequence,
@@ -19607,9 +19623,7 @@ export function createExecutionLedger({
       status: suppressesContinuation
         ? RunStatus.CANCELLED
         : terminal.type === 'completed'
-          ? materialized.completed
-            ? RunStatus.COMPLETED
-            : RunStatus.RUNNING
+          ? workflowStepCompletionStatus(materialized)
           : terminalStatuses.run,
       version: state.run.version + 1,
       lastSequence: sequence,

@@ -153,7 +153,13 @@ projection that cannot be reproduced from the event stream fails closed.
 Every step output is stored as a bounded, immutable, content-addressed workflow
 output. Activity Protocol evidence remains separate physical-attempt evidence;
 the workflow output is the logical value available to later selectors and
-inspection.
+inspection. A completed activity's value has the full 1 MiB encoded frame
+budget plus separate space for the exact `workflowOutput` envelope. The
+physical frame, including its own fields, must still fit 1 MiB. Signal
+submissions retain their 983,040-byte whole-output limit. The next activity's
+request limit applies only to the selected input and caller metadata together,
+not to the stored results of prior steps. The separate
+[whole-snapshot limit](0031-verified-sensitive-run-output.md) still applies.
 
 Publishing output or next-input bytes is not scheduling authority. The
 authoritative activity-terminal transition atomically:
@@ -172,9 +178,29 @@ A crash after payload publication but before this transaction can leave an
 unreachable content-addressed object. The attempt remains `STARTED` and no
 successor exists; after its reporter is confirmed stopped, the conservative
 uncertainty transition moves the cursor to `ACTIVITY_UNCERTAIN`. A crash after
-the transaction sees the prior invocation terminal, its output reachable, and
-exactly one retained successor. Replaying the transition returns its receipt
-and cannot create another continuation.
+the transaction sees the prior invocation terminal and either one retained
+successor or a terminal run. Replaying the transition returns its receipt and
+cannot create another continuation.
+
+After a successful step, the next activity's request may exceed 983,040
+encoded JSON bytes, or the next timer's due time may exceed the safe integer
+range. In either case the same transaction binds the successful output,
+marks the run `FAILED`, removes its ready row and creates no successor.
+The cursor stays on the successful step, including its output in the prefix:
+
+| Retained activation | Cursor disposition          | `output` error code                  |
+| ------------------- | --------------------------- | ------------------------------------ |
+| Completed activity  | `ACTIVITY_SUCCESSOR_FAILED` | `workflow-activity-successor-failed` |
+| Fired timer         | `TIMER_SUCCESSOR_FAILED`    | `workflow-timer-successor-failed`    |
+| Consumed signal     | `SIGNAL_SUCCESSOR_FAILED`   | `workflow-signal-successor-failed`   |
+
+`terminal.error.details.stepId` identifies the step that could not start.
+The ledger re-derives the decision from the verified plan, inputs, output
+bindings and event time on replay. Invalid evidence, missing or mismatched
+payloads, storage errors and stale fences never authorize this outcome.
+Initial activation still rejects an unrepresentable request or due time before
+admission. Older readers can reject the new dispositions or larger outputs;
+use compatible workers and operators when reopening a store.
 
 An Activity Protocol `failed` or `protocol-failed` terminal changes the attempt,
 invocation, and run to `FAILED`, leaves the cursor on the failed activation with
@@ -206,10 +232,10 @@ operator decision exists.
 Reconciliation accepts a complete verified Activity Protocol transcript ending
 in `completed`, `failed`, `protocol-failed`, or an authorized `cancelled` for
 that exact abandoned attempt and anchored to the exact uncertainty event. It
-leaves the physical attempt byte-identical. Completed evidence persists the
-logical output and atomically installs the exact next activity, timer, or signal
-wait and any corresponding ready row, or completes the workflow unless a prior
-cancellation request already forbids a successor. Failure evidence changes the
+leaves the physical attempt byte-identical. Completed evidence follows the
+same continuation, successor failure and cancellation rules as direct
+completion. The logical invocation is `COMPLETED` even on successor failure;
+the original attempt stays `ABANDONED`. Failure evidence changes the
 logical invocation and run to `FAILED`,
 advances the cursor to the matching failure disposition, retains the prior
 output prefix, and creates no output, successor, or ready row. Cancelled
@@ -282,14 +308,9 @@ Repeated due observations, concurrent cancellation, response loss, and process
 restart return or observe the one retained decision rather than creating
 another firing.
 
-If the next activity's selected input and caller metadata together exceed
-983,040 encoded JSON bytes, or the next timer's due time would exceed the
-safe integer range, the same fire commits `FAILED` with cursor disposition
-`TIMER_SUCCESSOR_FAILED`. The timer output remains readable, the ready row
-is removed, and no successor or attempt is created. `ops output` identifies
-the unrepresentable step. Replay checks the same limit against the verified
-values, including for waits admitted before this behavior was introduced.
-Storage, integrity and fence failures do not authorize this decision.
+The successor failure rule also applies to waits admitted before this
+behavior was introduced. The original `TIMER_SUCCESSOR_FAILED` decision,
+timer output and error code remain valid on replay.
 
 This local single-node timer uses wall-clock time only to establish
 eligibility. It does not claim exact firing time or solve clock trust across
@@ -313,7 +334,8 @@ inbox; buffering for later consumption is explicitly deferred.
 Signal acceptance and consumption are one run-head transaction. It appends the
 accepted delivery, binds its payload as that step's output, consumes the exact
 signal wait, advances the cursor, and creates the successor request and work
-row or terminal outcome. An exact retry of the delivery ID, signal, payload,
+row or terminal outcome. A successor failure leaves the delivery `ACCEPTED`
+and the wait `CONSUMED`. An exact retry of the delivery ID, signal, payload,
 actor, and target returns the retained receipt after response loss. Reusing the
 delivery ID with different contents conflicts. Another delivery cannot consume
 the already consumed wait.

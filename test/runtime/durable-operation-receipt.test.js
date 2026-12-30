@@ -212,9 +212,11 @@ function waitingWorkflowStartResult(kind) {
   return result;
 }
 
+/** @typedef {'CANCELLED'|'COMPLETED'|'FAILED'|'PROTOCOL_FAILED'|'ACTIVITY_SUCCESSOR_FAILED'|'TIMER_SUCCESSOR_FAILED'|'SIGNAL_SUCCESSOR_FAILED'} TerminalWorkflowDisposition */
+
 /**
  * @param {'activity'|'timer'|'signal'} kind - Retained terminal activation.
- * @param {'CANCELLED'|'COMPLETED'|'FAILED'|'PROTOCOL_FAILED'|'TIMER_SUCCESSOR_FAILED'} disposition - Terminal cursor state.
+ * @param {TerminalWorkflowDisposition} disposition - Terminal cursor state.
  * @param {string} activationStatus - Retained activation lifecycle state.
  * @returns {Record<string, any>} - Complete terminal workflow replay result.
  */
@@ -615,9 +617,11 @@ describe('durable operation receipt contract', () => {
 
   it.each([
     ['activity', 'COMPLETED', 'COMPLETED'],
+    ['activity', 'ACTIVITY_SUCCESSOR_FAILED', 'COMPLETED'],
     ['timer', 'COMPLETED', 'FIRED'],
     ['timer', 'TIMER_SUCCESSOR_FAILED', 'FIRED'],
     ['signal', 'COMPLETED', 'CONSUMED'],
+    ['signal', 'SIGNAL_SUCCESSOR_FAILED', 'CONSUMED'],
     ['activity', 'FAILED', 'FAILED'],
     ['activity', 'PROTOCOL_FAILED', 'FAILED'],
     ['activity', 'CANCELLED', 'CANCELLED'],
@@ -630,9 +634,7 @@ describe('durable operation receipt contract', () => {
       const receipt = createDurableWorkflowStartReceipt(
         terminalWorkflowStartResult(
           /** @type {'activity'|'timer'|'signal'} */ (kind),
-          /** @type {'CANCELLED'|'COMPLETED'|'FAILED'|'PROTOCOL_FAILED'|'TIMER_SUCCESSOR_FAILED'} */ (
-            disposition
-          ),
+          /** @type {TerminalWorkflowDisposition} */ (disposition),
           activationStatus,
         ),
         EXPECTED_WORKFLOW,
@@ -659,6 +661,29 @@ describe('durable operation receipt contract', () => {
       });
     },
   );
+
+  it.each([
+    terminalWorkflowStartResult(
+      'activity',
+      'ACTIVITY_SUCCESSOR_FAILED',
+      'FAILED',
+    ),
+    terminalWorkflowStartResult('signal', 'SIGNAL_SUCCESSOR_FAILED', 'WAITING'),
+    terminalWorkflowStartResult(
+      'activity',
+      'SIGNAL_SUCCESSOR_FAILED',
+      'COMPLETED',
+    ),
+    terminalWorkflowStartResult(
+      'signal',
+      'ACTIVITY_SUCCESSOR_FAILED',
+      'CONSUMED',
+    ),
+  ])('rejects a mismatched successor failure activation %#', (result) => {
+    expect(() =>
+      createDurableWorkflowStartReceipt(result, EXPECTED_WORKFLOW),
+    ).toThrow('inconsistent durable status');
+  });
 
   it.each([
     [

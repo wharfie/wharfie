@@ -603,6 +603,89 @@ describe('workflow ledger activity runner', () => {
     );
   });
 
+  test('claims past a large unselected result, then fails without redispatch when it is selected', async () => {
+    await withLedger(
+      'large-prior-output',
+      async ({ ledger, runId, created }) => {
+        const large = '\u0000'.repeat(162 * 1024);
+        const first = await runWorkflowLedgerActivity(
+          runOptions(ledger, created, runId, {
+            executeAttempt: async (/** @type {ActivityStartFrame} */ start) =>
+              terminalEvidence(start, 'completed', large),
+          }),
+        );
+        expect(first).toMatchObject({
+          disposition: 'runnable',
+          workflowCursor: { stepId: 'record' },
+        });
+        const executeAttempt = jest.fn(
+          async (/** @type {ActivityStartFrame} */ start) => {
+            expect(start.input).toBe('small');
+            return terminalEvidence(start, 'completed', 'saved');
+          },
+        );
+        const options = runOptions(ledger, first, runId, { executeAttempt });
+        const failed = await runWorkflowLedgerActivity(options);
+        expect(failed).toMatchObject({
+          disposition: 'failed',
+          dispatched: true,
+          run: { status: RunStatus.FAILED, version: 7 },
+          workflowCursor: {
+            stepId: 'record',
+            disposition: 'ACTIVITY_SUCCESSOR_FAILED',
+          },
+          invocation: { status: InvocationStatus.COMPLETED },
+          attempt: { status: AttemptStatus.COMPLETED },
+        });
+        await expect(
+          runWorkflowLedgerActivity(options),
+        ).resolves.toMatchObject({
+          disposition: 'failed',
+          reused: true,
+          dispatched: false,
+          run: failed.run,
+        });
+        expect(executeAttempt).toHaveBeenCalledTimes(1);
+        await expect(
+          requestWorkflowLedgerRunCancellation({
+            ledger,
+            runId,
+            requestId: 'late-successor-cancellation',
+          }),
+        ).resolves.toMatchObject({
+          applied: false,
+          outcome: 'terminal-authoritative',
+          run: failed.run,
+        });
+        expect((await listReadyWork(ledger)).items).toEqual([]);
+        await expect(
+          ledger.readRunOutput({ appId: APP_ID, runId }),
+        ).resolves.toMatchObject({
+          outputs: [
+            { stepId: 'work', value: large },
+            { stepId: 'record', value: 'saved' },
+          ],
+          terminal: {
+            type: 'failed',
+            error: { details: { stepId: 'finish' } },
+          },
+        });
+      },
+      {
+        steps: [
+          DEFINITION.steps[0],
+          {
+            id: 'record',
+            kind: 'activity',
+            activity: ACTIVITY_ID,
+            input: { kind: 'literal', value: 'small' },
+          },
+          TWO_STEP_DEFINITION.steps[1],
+        ],
+      },
+    );
+  }, 30_000);
+
   test('retains an ambiguous claimed attempt for recovery without dispatch', async () => {
     await withLedger(
       'claim-response-loss',
