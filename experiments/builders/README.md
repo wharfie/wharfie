@@ -6,6 +6,8 @@ For the default `--remote` placement, preview [CodeBuild setup](serverless/READM
 and [one submission](remote.md#serverless-preview) offline. The
 [two-worktree measurement harness](latency/README.md#collect-a-trial)
 collects cold and seeded trials on a registered SSH host.
+See the [native client plan](native-client-plan.md) for the proposed
+installable client, worker setup and external application checks.
 
 ## Acceptance plan
 
