@@ -8,22 +8,26 @@ server keep that work running after you disconnect. The recipient needs
 neither Node nor your source tree.
 
 **Writing Rust?** [Build and run with Cargo alone](docs/guides/rust-applications.md)
-using the `v0.0.20` Git tag or a local checkout. You can also
+using the same Git tag or commit for both crates. You can also
 [package a compiled program](docs/guides/native-applications.md) with the Node builder.
 
 [Documentation](docs/README.md) · [v0.0.20 preview](https://github.com/wharfie/wharfie/releases/tag/v0.0.20) · [CI](https://github.com/wharfie/wharfie/actions/workflows/ci.yml)
 
 ## Try it
 
-On macOS or glibc Linux with Node 24.13.1, [bring an existing CLI](docs/guides/existing-cli.md)
-or try the starter below. Both use `@wharfie/wharfie@0.0.20` from npm's
-`preview` channel, separate from `latest`. From an empty directory:
+For the published preview (v0.0.20), [bring an existing CLI](docs/guides/existing-cli.md)
+or follow the [quickstart](docs/guides/quickstart.md). The npm `preview`
+channel is separate from `latest`.
+
+**Testing the 0.0.21 candidate?** Use the starter and builder from the same
+verified tarball. This needs no new npm release or Git tag. On macOS or glibc
+Linux with Node 24.13.1, start in a directory containing only that tarball:
 
 ```sh
-git clone --depth 1 --branch v0.0.20 https://github.com/wharfie/wharfie.git
-cp -R wharfie/examples/hello-world ./hello-world
+tar -xzf wharfie-wharfie-0.0.21.tgz
+cp -R package/examples/hello-world ./hello-world
 cd hello-world
-npm install
+npm install --ignore-scripts --no-save --package-lock=false ../wharfie-wharfie-0.0.21.tgz
 npm run hello -- Ada
 npm run package
 ```

@@ -109,6 +109,73 @@ npm install --save-dev @wharfie/wharfie@0.0.20 ./wharfie-aws-0.0.20.tgz --save-e
 `--ignore-missing` verifies the subset downloaded into the current directory;
 omit it only when every asset listed by `SHA256SUMS` is present.
 
+## Check the 0.0.21 candidate
+
+**Candidate only.** v0.0.20 remains the published preview. The two Rust
+features below require rebuilding the application with the new resident.
+Installing a different npm package or standalone builder won't change it.
+
+From a full checkout at the reviewed commit, use Python 3.9+, Git, Rust
+1.100.1 and a native C toolchain. Run on each target with temporary space
+outside the checkout. The first command prepares the registry cache and needs
+network access on a cold machine. The remaining commands use local inputs:
+
+```sh
+cargo fetch --locked --manifest-path sdk/rust/Cargo.toml
+python3 -B sdk/rust/tests/git_consumers_test.py
+python3 -B sdk/rust/tests/git_consumers.py
+```
+
+The [check](../../sdk/rust/tests/git_consumers.py) clones committed `HEAD`,
+removes `origin` and pins both crates to that full revision over `file://`
+Git. It vendors the SDK's locked registry dependencies offline. Each run has
+a fresh Cargo home and target directory. Each external project gets a new
+lockfile. Keep the two printed source IDs per project: frozen Cargo metadata
+must show one copy of each crate at the expected commit, with `mcp` enabled
+only for the greetings app. After frozen release builds, the check removes
+the build tree and runs the relocated executables with an empty `PATH` and
+separate private data roots.
+
+- [MCP usage](rust-operations.md#inspect-local-mcp-usage): real stdio calls
+  with recording off and with `WHARFIE_USAGE=1`. Expect one success and one
+  tool error, latency buckets, no test payload markers in the report or
+  store, then zero calls after purge.
+- [Schedule health](rust-operations.md#find-a-schedule-that-keeps-failing):
+  allow about four minutes for real calendar slots. `trigger-status
+  --max-consecutive-failures 3` exits 0 below the threshold and 2 on the
+  third failure. `--max-success-age 1m` then reports `no-recent-success`
+  while `doctor --require-worker` reports healthy. Both thresholds pass
+  after the next success. Invalid input exits 1.
+
+For a public source check, set `commit` to the independently reviewed full
+SHA. These modes fetch from GitHub and crates.io with fresh Cargo state.
+Run the first once the commit is publicly reachable. Run the second **only
+after publication**, using `source.commit` from the verified release manifest:
+
+```sh
+python3 -B sdk/rust/tests/git_consumers.py --public-rev "$commit"
+python3 -B sdk/rust/tests/git_consumers.py --public-rev "$commit" --tag v0.0.21
+```
+
+Before tagging, inspect both packed READMEs and the starter against the
+reviewed versions. For the local build below, from the repository root:
+
+```sh
+core=dist/preview-release/wharfie-wharfie-0.0.21.tgz
+aws=dist/preview-release/wharfie-aws-0.0.21.tgz
+tar -xOzf "$core" package/README.md | cmp - README.md
+tar -xOzf "$core" package/examples/hello-world/README.md | cmp - examples/hello-world/README.md
+tar -xOzf "$core" package/examples/hello-world/package.json | cmp - examples/hello-world/package.json
+tar -xOzf "$aws" package/README.md | cmp - packages/aws/README.md
+```
+
+Record the commit, target, toolchain and results alongside the normal core
+checks. This is source evidence only. [ADR 0051](../architecture/decisions/0051-rust-application-authoring.md#consequences)
+still requires clean SDK and builder integration, relocated execution on the
+advertised targets, recovery, update, rollback and a 48-hour service soak
+before advertising Rust preview support. Keep host stores separate; follow
+the [upgrade procedure](rust-operations.md#upgrade-or-roll-back) for existing data.
+
 ## Maintainer release boundary
 
 Ordinary CI runs `npm run verify:release:preview`. It validates publishable
@@ -247,7 +314,8 @@ assets again and exercises the standalone binary with an empty `PATH`. That
 check can report a public-distribution failure, but it does not undo publication
 or move an npm dist-tag.
 
-After the public download check passes, update the installation examples
+After the public download and [Git tag checks](#check-the-0021-candidate)
+pass, update the installation examples, roadmap, separately published site
 and the `publishedVersion` in `test/cli/docs-command-surface.test.js`.
 Use that same release tag for both Cargo dependencies and the MCP example
 in the [Rust guide](rust-applications.md). Build the example from outside

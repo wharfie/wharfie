@@ -13,7 +13,7 @@ packed Wharfie tarball:
 npm run verify:magnetic-first-run
 ```
 
-From an installed preview package, copy the starter without retaining a Wharfie
+From a published preview package, copy the starter without retaining a Wharfie
 source checkout. With Node 24.13.1 or newer within Node 24, install its exact
 pinned Wharfie dependency with any compatible npm and run the same demo:
 
@@ -25,7 +25,8 @@ npm run demo -- Ada
 ```
 
 The [quickstart](https://github.com/wharfie/wharfie/blob/master/docs/guides/quickstart.md) shows how to copy the matching
-starter from the release tag instead.
+starter from the release tag instead. For an unpublished candidate, use the
+[tarball instructions](../README.md#try-it).
 
 ## Local MCP tools
 

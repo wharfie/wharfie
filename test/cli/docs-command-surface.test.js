@@ -323,12 +323,17 @@ describe('docs command surface', () => {
     expect(firstInstall).toBe(
       `npm install --save-dev @wharfie/wharfie@${publishedVersion} --save-exact`,
     );
-    for (const file of ['README.md', 'docs/guides/quickstart.md']) {
-      const entryPage = await fsp.readFile(path.join(repoRoot, file), 'utf8');
-      expect(entryPage).toContain(
-        `--branch v${publishedVersion} https://github.com/wharfie/wharfie.git`,
-      );
-    }
+    const quickstart = await fsp.readFile(
+      path.join(repoRoot, 'docs/guides/quickstart.md'),
+      'utf8',
+    );
+    expect(quickstart).toContain(
+      `--branch v${publishedVersion} https://github.com/wharfie/wharfie.git`,
+    );
+    const readme = await fsp.readFile(path.join(repoRoot, 'README.md'), 'utf8');
+    expect(readme).toContain(
+      `https://github.com/wharfie/wharfie/releases/tag/v${publishedVersion}`,
+    );
     const rustGuide = await fsp.readFile(
       path.join(repoRoot, 'docs/guides/rust-applications.md'),
       'utf8',
@@ -350,6 +355,26 @@ describe('docs command surface', () => {
     await expect(
       fsp.access(path.join(repoRoot, 'install.ps1')),
     ).rejects.toThrow();
+  });
+
+  it('uses matching tarballs in the bundled installation examples', async () => {
+    const { version } = JSON.parse(
+      await fsp.readFile(path.join(repoRoot, 'package.json'), 'utf8'),
+    );
+    for (const file of [
+      'README.md',
+      'examples/hello-world/README.md',
+      'packages/aws/README.md',
+    ]) {
+      const text = await fsp.readFile(path.join(repoRoot, file), 'utf8');
+      const core = `wharfie-wharfie-${version}.tgz`;
+      const aws = `wharfie-aws-${version}.tgz`;
+      const expected = file === 'packages/aws/README.md' ? [core, aws] : [core];
+      expect([...new Set(text.match(/wharfie-[\w.-]+\.tgz/gu))]).toEqual(
+        expected,
+      );
+      expect(text).not.toMatch(/@wharfie\/(?:aws|wharfie)@\d|--branch v\d/u);
+    }
   });
 
   it('narrows the published npm surface to supported CLI modules', async () => {

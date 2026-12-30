@@ -7,7 +7,10 @@ exists.
 ## See the product moment
 
 Use Node 24.13.1 or newer within Node 24; the starter does not require one
-exact npm patch. Then install the pinned preview dependency:
+exact npm patch. For a published starter, install the pinned preview dependency
+as below. Before publication, replace `npm install` with
+`npm install --ignore-scripts --no-save --package-lock=false /path/to/wharfie-wharfie-0.0.21.tgz`
+using the matching candidate tarball.
 
 ```bash
 npm install
@@ -145,5 +148,5 @@ machine receipt can add `--json`.
 - `playground/` is explicitly noncanonical space for unfinished ideas.
 
 Nothing in the playground or repository checkout is required by the packaged
-artifact. The dependency is the exact published Wharfie preview, never a source
+artifact. The dependency pins the exact Wharfie version, never a source
 import from a sibling checkout.
