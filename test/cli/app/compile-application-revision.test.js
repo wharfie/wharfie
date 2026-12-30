@@ -372,6 +372,12 @@ describe('compileApplicationRevision', () => {
       expected: /imports createRequire from 'node:module'/i,
     },
     {
+      name: 'createRequire via named Module import',
+      source:
+        "import { Module } from 'node:module';\nconst load = Module.createRequire(import.meta.url);\nexport function greet() { return load('./dep.cjs'); }\n",
+      expected: /createRequire/i,
+    },
+    {
       name: 'destructured createRequire',
       source:
         "const { createRequire: makeRequire } = require('node:module');\nconst nativeRequire = makeRequire(import.meta.url);\nexport function greet() { return nativeRequire('./dep.cjs'); }\n",
@@ -475,6 +481,70 @@ describe('compileApplicationRevision', () => {
       expect(() =>
         auditPortableJavaScriptText(source, 'src/activity.js', prepared),
       ).toThrow(/module\.require/);
+    }
+  });
+
+  it.each([
+    "import { Module } from 'node:module'; export const load = Module.createRequire('/x');",
+    "import { default as M } from 'node:module'; export const load = M.createRequire('/x');",
+    "import * as ns from 'module'; export const load = ns.Module.createRequire('/x');",
+    "import { Module } from 'node:module'; const { createRequire: make } = Module; export const load = make('/x');",
+    "const { Module } = require('node:module'); exports.load = Module.createRequire('/x');",
+    "const { Module: M } = require('module'); exports.load = M['createRequire']('/x');",
+    "let m; m = require('node:module'); exports.load = m.createRequire('/x');",
+    "let m; m = require('node:module'); let make; ({ createRequire: make } = m); exports.load = make('/x');",
+    "let make; ({ createRequire: make } = require('node:module')); exports.load = make('/x');",
+    "exports.load = module.constructor.createRequire('/x');",
+    "const createRequire = 'createRequire'; const { [createRequire]: make } = require('module'); exports.make = make;",
+    "export { createRequire as require } from 'node:module';",
+  ])('refuses createRequire however Module is reached: %s', (source) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/activity.js', prepared),
+      ).toThrow(/createRequire from 'node:module'/);
+    }
+  });
+
+  it.each([
+    'function load() {} export { load as require };',
+    "import { require as load } from './loader.js'; export const greet = load;",
+    "export { require } from './loader.js';",
+    "export { require as load } from './loader.js';",
+    "export * as require from './loader.js';",
+    'export type Hook = (require: string) => void;',
+    'type require = string; export type { require };',
+    "import type { createRequire } from 'node:module'; export type Factory = typeof createRequire;",
+    "import { type createRequire, builtinModules } from 'node:module'; export const names = builtinModules;",
+    "export { type createRequire as require } from 'node:module';",
+    'declare const require: (name: string) => unknown; export const fs = require("node:fs");',
+    'export interface Hook { run(require: string): void; [require: string]: unknown; }',
+    'export function on(require: string): void; export function on(hook: any) { return hook; }',
+    'export const on = (hook: unknown) => hook as (require: string) => void;',
+    'const factory = { createRequire() {} }; export const made = factory.createRequire();',
+  ])('allows names that are not references to a loader: %s', (source) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/activity.ts', prepared),
+      ).not.toThrow();
+    }
+  });
+
+  it.each([
+    'export type Hook = (require: string) => void; export const load = require as Hook;',
+    'export { require };',
+    "export { require } from './loader.js'; export const load = (id: string) => require(id);",
+    "import { require as load } from './loader.js'; export const greet = () => load(require);",
+    'function load() {} export { load as require }; export const native = [require];',
+    'declare const require: (name: string) => unknown; export const load = (id: string) => require(id);',
+    "import type { require } from './loader.js'; export const native = require;",
+    "import { type require } from './loader.js'; export const load = (id: string) => require(id);",
+    'export enum Values { Value = require(name) }',
+    'export namespace Commands { export const load = require; }',
+  ])('still audits native require beside such a name: %s', (source) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/activity.ts', prepared),
+      ).toThrow(/native require as a value|runtime-computed require/);
     }
   });
 

@@ -719,6 +719,19 @@ const JAVASCRIPT_BLOCK_SCOPE_NODE_TYPES = new Set([
   'SwitchStatement',
 ]);
 
+// List only syntax known to disappear, so the audit still reads anything new.
+const ERASED_TYPE_NODE_TYPES = new Set([
+  'TSDeclareFunction',
+  'TSDeclareMethod',
+  'TSExpressionWithTypeArguments',
+  'TSIndexSignature',
+  'TSInterfaceDeclaration',
+  'TSTypeAliasDeclaration',
+  'TSTypeAnnotation',
+  'TSTypeParameterDeclaration',
+  'TSTypeParameterInstantiation',
+]);
+
 /**
  * Build enough lexical scope information to distinguish Node's unbound
  * `require` and `module` bindings from application-defined functions with the
@@ -736,8 +749,12 @@ export function indexJavaScriptScopes(ast, builtinLoaders = false) {
   /**
    * @param {Record<string, any>} node - Current AST node.
    * @param {JavaScriptScope} incomingScope - Enclosing scope.
+   * @param {Record<string, any> | null} parent - Enclosing syntax.
    */
-  function visit(node, incomingScope) {
+  function visit(node, incomingScope, parent) {
+    // Erased declarations can't shadow a runtime loader. Leave their entire
+    // subtree out of both binding classification and the reference audit.
+    if (isErasedType(node, parent)) return;
     let scope = incomingScope;
     if (node.type === 'Program') {
       scope = rootScope;
@@ -773,6 +790,7 @@ export function indexJavaScriptScopes(ast, builtinLoaders = false) {
         node.source?.type === 'StringLiteral' &&
         NODE_PROCESS_SPECIFIERS.has(node.source.value);
       for (const specifier of node.specifiers || []) {
+        if (specifier.importKind === 'type') continue;
         let kind = /** @type {NativeBindingKind} */ ('local');
         if (
           isNodeModule &&
@@ -823,10 +841,10 @@ export function indexJavaScriptScopes(ast, builtinLoaders = false) {
       addJavaScriptBinding(scope, node.id.name);
     }
 
-    forEachJavaScriptAstChild(node, (child) => visit(child, scope));
+    forEachJavaScriptAstChild(node, (child) => visit(child, scope, node));
   }
 
-  visit(ast, rootScope);
+  visit(ast, rootScope, null);
   return { rootScope, scopeByNode };
 }
 
@@ -993,8 +1011,7 @@ function getNativeModuleExpressionKind(node, scope) {
     const propertyName = getStaticMemberPropertyName(value);
     if (
       propertyName === 'createRequire' &&
-      getNativeModuleExpressionKind(value.object, scope) ===
-        'node-module-namespace'
+      isCreateRequireHost(value.object, scope)
     ) {
       return 'node-create-require';
     }
@@ -1067,6 +1084,69 @@ function isNativeRequireHost(node, scope) {
     property !== undefined &&
     MODULE_RECEIVER_PROPERTIES.has(property) &&
     isNativeRequireHost(value.object, scope)
+  );
+}
+
+/**
+ * The Module class has createRequire however it was reached: a namespace, a
+ * named or default export, or a later assignment. The unbound `module` and
+ * global objects have a native require, but no createRequire.
+ * @param {Record<string, any> | null | undefined} node - Possible receiver.
+ * @param {JavaScriptScope} scope - Current scope.
+ * @returns {boolean} - Whether a static `createRequire` property can be Node's.
+ */
+function isCreateRequireHost(node, scope) {
+  const value = unwrapJavaScriptExpression(node);
+  if (
+    value?.type === 'Identifier' &&
+    !resolveJavaScriptBinding(scope, value.name)
+  ) {
+    return false;
+  }
+  return isNativeRequireHost(value, scope);
+}
+
+/**
+ * @param {Record<string, any>} pattern - Object pattern.
+ * @param {string} name - Property name.
+ * @returns {Record<string, any> | undefined} - Property that statically extracts it.
+ */
+function findExtractedProperty(pattern, name) {
+  // Keep the existing conservative check for {[createRequire]: make}.
+  return pattern.properties.find(
+    (/** @type {Record<string, any>} */ property) =>
+      ((!property.computed || name === 'createRequire') &&
+        property.key?.name === name) ||
+      property.key?.value === name,
+  );
+}
+
+/**
+ * @param {Record<string, any>} node - Current node.
+ * @param {Record<string, any> | null} parent - Its parent.
+ * @returns {boolean} - Whether TypeScript erases this node and its children.
+ */
+function isErasedType(node, parent) {
+  return (
+    ERASED_TYPE_NODE_TYPES.has(node.type) ||
+    parent?.typeAnnotation === node ||
+    (node.declare === true && node.type.endsWith('Declaration')) ||
+    node.importKind === 'type' ||
+    node.exportKind === 'type'
+  );
+}
+
+/**
+ * @param {Record<string, any>} node - Identifier.
+ * @param {Record<string, any> | null} parent - Its parent.
+ * @returns {boolean} - Whether it only names an import or export of a module.
+ */
+function isModuleExportName(node, parent) {
+  if (!parent || parent.local === node) return false;
+  return (
+    (parent.type === 'ImportSpecifier' && parent.imported === node) ||
+    (['ExportSpecifier', 'ExportNamespaceSpecifier'].includes(parent.type) &&
+      parent.exported === node)
   );
 }
 
@@ -1189,10 +1269,14 @@ function findNativeModuleViolation(ast, builtinLoaders) {
   classifyNativeModuleBindings(ast, scopeByNode);
   /** @type {NativeModuleViolation[]} */
   const violations = [];
+  /** @type {WeakSet<Record<string, any>>} */
+  const reexports = new WeakSet();
 
   walkJavaScriptAst(ast, (node, parent) => {
     const scope = scopeByNode.get(node);
     if (!scope) return;
+
+    if (parent && reexports.has(parent)) return;
 
     // A static property name isn't a binding reference. Its enclosing member
     // or pattern still needs auditing, as do computed keys and shorthand values.
@@ -1206,17 +1290,26 @@ function findNativeModuleViolation(ast, builtinLoaders) {
     ) {
       return;
     }
+    // Nor is the external name of an import or export. The local name in
+    // `export { require }` is a separate node, which still needs auditing.
+    if (isModuleExportName(node, parent)) return;
 
     if (node.type === 'ObjectPattern') {
       const source =
         parent?.type === 'VariableDeclarator' ? parent.init : parent?.right;
+      const createRequireProperty =
+        isCreateRequireHost(source, scope) &&
+        findExtractedProperty(node, 'createRequire');
+      if (createRequireProperty) {
+        violations.push({
+          node: createRequireProperty,
+          message:
+            "extracts createRequire from 'node:module', which creates a loader outside Wharfie's statically audited module graph. Use direct import('literal') or require('literal') calls instead.",
+        });
+      }
       if (
         isNativeRequireHost(source, scope) &&
-        node.properties.some(
-          (/** @type {Record<string, any>} */ property) =>
-            (!property.computed && property.key?.name === 'require') ||
-            property.key?.value === 'require',
-        )
+        findExtractedProperty(node, 'require')
       ) {
         violations.push({
           node,
@@ -1226,48 +1319,31 @@ function findNativeModuleViolation(ast, builtinLoaders) {
       }
     }
 
-    if (node.type === 'ImportDeclaration') {
+    const reexport = node.type === 'ExportNamedDeclaration' && node.source;
+    if (node.type === 'ImportDeclaration' || reexport) {
+      // Both names in `export { a as b } from` are external, but the
+      // declaration itself can still expose Node's loader.
+      if (reexport) {
+        for (const specifier of node.specifiers) reexports.add(specifier);
+      }
       const isNodeModule =
         node.source?.type === 'StringLiteral' &&
         NODE_MODULE_SPECIFIERS.has(node.source.value);
       if (!isNodeModule) return;
       const createRequireSpecifier = (node.specifiers || []).find(
-        (/** @type {Record<string, any>} */ specifier) =>
-          specifier.type === 'ImportSpecifier' &&
-          (specifier.imported?.name === 'createRequire' ||
-            specifier.imported?.value === 'createRequire'),
+        (/** @type {Record<string, any>} */ specifier) => {
+          if (!scopeByNode.has(specifier)) return false;
+          const name =
+            specifier.type === 'ExportSpecifier'
+              ? specifier.local
+              : specifier.imported;
+          return (name?.name ?? name?.value) === 'createRequire';
+        },
       );
       if (createRequireSpecifier) {
         violations.push({
           node: createRequireSpecifier,
-          message:
-            "imports createRequire from 'node:module', which creates a loader outside Wharfie's statically audited module graph. Use direct import('literal') or require('literal') calls instead.",
-        });
-      }
-      return;
-    }
-
-    if (
-      node.type === 'VariableDeclarator' &&
-      node.id?.type === 'ObjectPattern'
-    ) {
-      if (
-        getNativeModuleExpressionKind(node.init, scope) !==
-        'node-module-namespace'
-      ) {
-        return;
-      }
-      const createRequireProperty = (node.id.properties || []).find(
-        (/** @type {Record<string, any>} */ property) =>
-          property.type === 'ObjectProperty' &&
-          (property.key?.name === 'createRequire' ||
-            property.key?.value === 'createRequire'),
-      );
-      if (createRequireProperty) {
-        violations.push({
-          node: createRequireProperty,
-          message:
-            "extracts createRequire from 'node:module', which creates a loader outside Wharfie's statically audited module graph. Use direct import('literal') or require('literal') calls instead.",
+          message: `${reexport ? 're-exports' : 'imports'} createRequire from 'node:module', which creates a loader outside Wharfie's statically audited module graph. Use direct import('literal') or require('literal') calls instead.`,
         });
       }
       return;

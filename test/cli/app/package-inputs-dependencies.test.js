@@ -100,6 +100,47 @@ test('bundles the locked closure without running it or reading node_modules', as
   ).toBe("[ 'locked' ]\n");
 });
 
+test('imports a compiled CommonJS package as Node does from each ES module', async () => {
+  await publish(
+    {
+      zip: {
+        files: {
+          'index.js': `Object.defineProperty(exports, '__esModule', { value: true });
+            exports.default = class Queue {};`,
+        },
+      },
+      relay: {
+        manifest: {
+          type: 'module',
+          exports: './main.js',
+          dependencies: { zip: '^1.0.0' },
+        },
+        files: {
+          'main.js': `import zip from 'zip'; export const kind = typeof zip;`,
+        },
+      },
+    },
+    ['relay', 'zip'],
+  );
+  project.declaration.dependencies = ['relay', 'zip'];
+  project.write(
+    'src/cli.ts',
+    `import zip from 'zip';
+     import { kind } from 'relay';
+     export const main = () => console.log(typeof zip, typeof zip.default, kind);`,
+  );
+  project.save();
+  await prepareInputs(project.dir, 'prepared');
+  const module = pathToFileURL(path.join(project.dir, 'prepared/cli.cjs')).href;
+  expect(
+    execFileSync(
+      process.execPath,
+      ['--input-type=module', '-e', `(await import('${module}')).main([])`],
+      { cwd: '/', encoding: 'utf8' },
+    ),
+  ).toBe('object function object\n');
+});
+
 const simple = { 'index.js': 'module.exports = () => 1;' };
 test.each([
   [
@@ -161,6 +202,18 @@ test.each([
       },
     },
     /uses __dirname to find its own files/u,
+  ],
+  [
+    'a dependency that reads its own location through a suffixed import',
+    {
+      zip: {
+        files: {
+          'index.js': `module.exports = require('./read.js?variant');`,
+          'read.js': `module.exports = () => __dirname;`,
+        },
+      },
+    },
+    /node_modules\/zip\/read\.js:1 uses __dirname/u,
   ],
   [
     'an optional package missing from the lock',
