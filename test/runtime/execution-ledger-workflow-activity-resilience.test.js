@@ -1251,6 +1251,12 @@ for (const adapter of getAdapterMatrix()) {
           claimed,
           `claim-release-${adapter.name}-release`,
         );
+        await expect(
+          ledger.abandonUnstartedWorkflowActivityAttempt({
+            ...request,
+            observedAt: claimed.attempt.claimedAt - 1,
+          }),
+        ).rejects.toThrow(/claim release observation precedes durable state/);
         const released =
           await ledger.abandonUnstartedWorkflowActivityAttempt(request);
         const replayed =
@@ -1748,6 +1754,19 @@ for (const adapter of getAdapterMatrix()) {
           started,
           `started-uncertainty-${adapter.name}-uncertain`,
         );
+        const observedAt = started.attempt.startedAt - 1;
+        await expect(
+          ledger.commitVerifiedWorkflowActivityTerminal({
+            ...workflowSuccessRequest(runId, started, 'backdated', null),
+            observedAt,
+          }),
+        ).rejects.toThrow(/terminal observation precedes durable state/);
+        await expect(
+          ledger.markWorkflowActivityAttemptUncertain({
+            ...request,
+            observedAt,
+          }),
+        ).rejects.toThrow(/uncertainty observation precedes durable state/);
         const uncertain =
           await ledger.markWorkflowActivityAttemptUncertain(request);
         const replayed =

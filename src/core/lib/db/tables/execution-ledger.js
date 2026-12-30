@@ -126,6 +126,7 @@ import {
   normalizeManagedEffectSuccessorAuthorization,
 } from '../../ledger/managed-effect-successor-contract.js';
 import {
+  WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES as ACTIVITY_REQUEST_MAX_BYTES,
   WORKFLOW_ACTIVITY_REQUEST_PAYLOAD_SCHEMA as ACTIVITY_REQUEST_PAYLOAD_SCHEMA,
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_OUTPUT_PAYLOAD_KIND,
@@ -2511,6 +2512,37 @@ function assertSupportedKeys(value, allowed, label) {
  */
 function normalizeObservedAt(value, label) {
   return assertPositiveSafeInteger(value, label);
+}
+
+/**
+ * A local clock rollback must not strand a physical attempt. Order settlement
+ * after the latest verified state, including any intervening audit event.
+ * Explicit observations remain assertions about when the transition occurred.
+ * @param {Record<string, any>} options - Cloned transition request.
+ * @param {number} observedAt - Validated observation or clock sample.
+ * @param {Record<string, any>} run - Verified run head.
+ * @param {Record<string, any>} cursor - Current workflow cursor.
+ * @param {Record<string, any>} attempt - Fenced physical attempt.
+ * @param {'claim release'|'uncertainty'|'terminal'} phase - Settlement operation for diagnostics.
+ * @returns {number} - Nondecreasing ledger event time.
+ */
+function workflowSettlementTime(
+  options,
+  observedAt,
+  run,
+  cursor,
+  attempt,
+  phase,
+) {
+  const earliest = Math.max(run.updatedAt, cursor.updatedAt, attempt.updatedAt);
+  if (observedAt >= earliest) return observedAt;
+  if (Object.hasOwn(options, 'observedAt')) {
+    throw new ExecutionLedgerConflictError(
+      run.runId,
+      `workflow ${phase} observation precedes durable state`,
+    );
+  }
+  return earliest;
 }
 
 /**
@@ -13261,6 +13293,8 @@ export function createExecutionLedger({
    * Create one manual run and its one initial runnable invocation. The run ID
    * is its idempotency identity: identical requests return the retained run;
    * different work fails visibly rather than being silently deduplicated.
+   * For new runs, the encoded `{input, callerMetadata}` envelope must leave
+   * 64 KiB of the 1 MiB Activity Protocol frame for IDs and framing.
    * @param {{runId: string, appId: string, revisionId: string, invocationId: string, activityId: string, input?: any, callerMetadata?: Record<string, any>, trigger?: {kind: 'manual'}, transitionId: string, actor?: {kind: string, id: string}, coordinatorEpoch?: number, observedAt?: number}} options - Immutable run definition.
    * @returns {Promise<{applied: boolean, receipt?: Record<string, any>, coordinatorAuthority?: Record<string, any>, run: Record<string, any>, invocation: Record<string, any>}>} - Created or deduplicated run.
    */
@@ -13419,6 +13453,14 @@ export function createExecutionLedger({
       };
     }
 
+    // New manual and workflow requests need the same start-frame headroom.
+    // Retained requests above this budget can still replay and may fit their
+    // exact frame, so keep the admission limit out of the history reader.
+    const request = cloneBoundedJsonObject(
+      { input, callerMetadata },
+      ACTIVITY_REQUEST_MAX_BYTES,
+      'createManualRun activity request (input and callerMetadata)',
+    );
     const coordinatorAdmissionFence = await prepareCoordinatorAdmissionFence(
       appId,
       revisionId,
@@ -13431,7 +13473,7 @@ export function createExecutionLedger({
     });
 
     const requestRef = await putVerifiedPayload(payloadStore, {
-      value: { input, callerMetadata },
+      value: request,
       payloadSchema: ACTIVITY_REQUEST_PAYLOAD_SCHEMA,
       label: 'createManualRun.requestRef',
     });
@@ -18238,16 +18280,14 @@ export function createExecutionLedger({
       attempt,
       'abandonUnstartedWorkflowActivityAttempt',
     );
-    if (
-      common.observedAt < state.run.updatedAt ||
-      common.observedAt < authority.cursor.updatedAt ||
-      common.observedAt < attempt.updatedAt
-    ) {
-      throw new ExecutionLedgerConflictError(
-        common.runId,
-        'workflow claim release observation precedes durable state',
-      );
-    }
+    common.observedAt = workflowSettlementTime(
+      value,
+      common.observedAt,
+      state.run,
+      authority.cursor,
+      attempt,
+      'claim release',
+    );
     const sequence = state.head.sequence + 1;
     const nextRun = {
       ...cloneJsonObject(state.run, 'current workflow run'),
@@ -18454,16 +18494,14 @@ export function createExecutionLedger({
       attempt,
       'markWorkflowActivityAttemptUncertain',
     );
-    if (
-      common.observedAt < state.run.updatedAt ||
-      common.observedAt < authority.cursor.updatedAt ||
-      common.observedAt < attempt.updatedAt
-    ) {
-      throw new ExecutionLedgerConflictError(
-        common.runId,
-        'workflow uncertainty observation precedes durable state',
-      );
-    }
+    common.observedAt = workflowSettlementTime(
+      value,
+      common.observedAt,
+      state.run,
+      authority.cursor,
+      attempt,
+      'uncertainty',
+    );
     const sequence = state.head.sequence + 1;
     const nextRun = {
       ...cloneJsonObject(state.run, 'current workflow run'),
@@ -18803,16 +18841,16 @@ export function createExecutionLedger({
       { coordinatorEpoch: common.coordinatorEpoch, fencingToken, generation },
       common.runId,
     );
-    if (
-      common.observedAt < state.run.updatedAt ||
-      common.observedAt < authority.cursor.updatedAt ||
-      common.observedAt < attempt.updatedAt
-    ) {
-      throw new ExecutionLedgerConflictError(
-        common.runId,
-        'workflow terminal observation precedes durable state',
-      );
-    }
+    // A later event time orders the append; it cannot prove deadline expiry.
+    const reportedBy = common.observedAt;
+    common.observedAt = workflowSettlementTime(
+      value,
+      reportedBy,
+      state.run,
+      authority.cursor,
+      attempt,
+      'terminal',
+    );
     const payloadReader = createLedgerPayloadReader(payloadStore, common.runId);
     const verifiedEvidence = validateLedgerAttemptEvidence(
       value.evidence,
@@ -18828,7 +18866,7 @@ export function createExecutionLedger({
       verifiedEvidence.terminal,
       verifiedEvidence.evidence,
       attempt.cancellationRequest,
-      common.observedAt,
+      reportedBy,
       'commitVerifiedWorkflowActivityTerminal.evidence',
     );
     await assertAttemptEvidenceMatchesManagedEffects(
@@ -19872,7 +19910,8 @@ export function createExecutionLedger({
       value.generation,
       'markAttemptStarted.generation',
     );
-    const state = await readVerifiedRun(common.runId);
+    const payloadReader = createLedgerPayloadReader(payloadStore, common.runId);
+    const state = await readVerifiedRun(common.runId, payloadReader);
     if (!state) throw new ExecutionLedgerNotFoundError(common.runId);
     assertManualLifecycleRun(state, 'markAttemptStarted');
     const requestDigest = createTransitionRequestDigest('attempt-started', {
@@ -19947,6 +19986,14 @@ export function createExecutionLedger({
       updatedAt: common.observedAt,
       lastSequence: sequence,
     };
+    // Validate the actual retained request and fence while a failed start
+    // can still release the claim. Only the post-commit read grants dispatch.
+    await createLedgerAttemptStart(
+      nextRun,
+      nextInvocation,
+      nextAttempt,
+      payloadReader,
+    );
     const event = createEventRecord(
       common.runId,
       sequence,
