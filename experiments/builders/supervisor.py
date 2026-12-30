@@ -17,16 +17,27 @@ import uuid
 from dispatch import (BUILD, MAX_PACKET, capabilities, decode, encode, identity,
                       job_path, private, unpack)
 from host.placement import PROBE
-from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha
+from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha, valid_limits
 
 
 class Supervisor:
     def __init__(self, root, *, initialize=False):
         self.root = private(root)
         config = self.config = decode(regular(root / 'config.json', 8192))
+        require(isinstance(config, dict)
+                and set(config) - {'seed'} == {'placement', 'slots', 'builds', 'profile'},
+                'bad host policy')
         self.profile = config['profile']
         self.placement = config['placement']
-        require(re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', self.placement)
+        require(isinstance(self.placement, str)
+                and re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', self.placement)
+                and isinstance(self.profile, dict) and valid_limits(self.profile)
+                and isinstance(self.profile['destination'], str)
+                and re.fullmatch(r'SHA256:([A-Za-z0-9+/]{43}|[0-9a-f]{64})', self.profile['destination'])
+                and isinstance(self.profile['image'], str)
+                and re.fullmatch('[0-9a-f]{64}', self.profile['image'])
+                and ('seed' not in config or (isinstance(config['seed'], str)
+                                              and re.fullmatch('[0-9a-f]{64}', config['seed'])))
                 and self.profile['target'] == TARGET and type(config['builds']) is bool
                 and type(config['slots']) is int and 1 <= config['slots'] <= 32,
                 'bad host policy')
@@ -34,15 +45,26 @@ class Supervisor:
         if initialize:
             path.touch(mode=0o600, exist_ok=False)
         else:
-            require(path.is_file() and path.stat().st_size > 0, 'missing service ledger')
+            require(not path.is_symlink() and path.is_file() and path.stat().st_size > 0,
+                    'missing service ledger')
         self.ledger = Ledger(path, config['slots'])
         self.db = self.ledger.db
         # Per connection: every process that discards source or output must erase it.
         self.db.execute('PRAGMA secure_delete=ON')
-        if not initialize:
+        if initialize:
+            self.initialize()
+        else:
             stored = self.db.execute('SELECT config FROM service').fetchone()
-            require(stored and stored[0] == encode(config), 'wrong service policy')
-            return
+            if not stored or stored[0] != encode(config):
+                self.db.close()
+                raise ValueError('wrong service policy')
+        # Also install on existing ledgers. Retire and erase in the same transaction.
+        self.db.execute('''CREATE TRIGGER IF NOT EXISTS revoke_payloads AFTER UPDATE OF state ON policy
+                           WHEN NEW.state='revoked' BEGIN
+                           UPDATE payloads SET artifact=NULL, receipt=NULL, expires=NULL;
+                           END''')
+
+    def initialize(self):
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS service (
               id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, heartbeat REAL NOT NULL,
@@ -57,7 +79,7 @@ class Supervisor:
             END;
         ''')
         with self.ledger.write():
-            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL)', (encode(config),))
+            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL)', (encode(self.config),))
 
     def status(self):
         state, last = self.db.execute('SELECT state,heartbeat FROM policy,service').fetchone()
@@ -254,8 +276,10 @@ class Supervisor:
                     (result['attempt'], time.time())).fetchone()
                 require(data and data[0] is not None, 'artifact unavailable')
                 writer.write(data[0])
+                writer.flush()
                 return
         writer.write(encode(result) + b'\n')
+        writer.flush()
 
 
 if __name__ == '__main__':

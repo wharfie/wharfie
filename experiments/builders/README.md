@@ -18,7 +18,8 @@ a placement to developers:
    Review the worker image, pin its ID and dependency seed, and register a
    dedicated two-slot Linux x64 host. From a separate Mac with a prebuilt
    recorder, check the broken edit and fix, recover the original attempt
-   after disconnecting and cancel a concurrent check. Match the client
+   after disconnecting and cancel a concurrent check. Repeat recovery
+   across a host reboot, including retrieval of a retained binary. Match the client
    receipts against the host ledger, stopped processes and removed source.
 2. **Executable ([#367](https://github.com/wharfie/wharfie/issues/367)).**
    Authorize two independent release links on that host. Compare the
@@ -52,6 +53,12 @@ a second Linux runner verified its SSH handoff against the same digest and
 replayed revision `wrv1_qudPYXt1vZYx0AS0qRR-NDcztyUcu3TMKSG_sYuhqK4` with
 new admissions paused. These observations establish neither general
 reproducibility nor laptop-to-host latency.
+
+The [offline CodeBuild trial](https://github.com/wharfie/wharfie/actions/runs/52820974905)
+lost each launch acknowledgement, reopened the controller, and reconciled
+a cold compile error, a seeded fix and a queued cancellation. All three
+reported stopped with empty inventories. This used the real nested worker
+with a fixture queue and bucket; AWS behavior and costs remain unmeasured.
 
 ## Local baseline
 
@@ -146,8 +153,8 @@ by at least 80% vs limited local, warm p90 first diagnostic within 5 seconds
 and p90 completion within 10 seconds; at most USD 0.05 compute per useful
 edit including paid idle time, cancellations and failed launches. Count
 both the intended diagnostic and successful fix as useful. Report storage,
-network and log costs separately. If cold remote workers miss latency, test
-a bounded private warm lease (#364) before recommending interactive use.
+network and log costs separately. Only consider a bounded private warm lease
+(#364) if both cold and seeded modes miss the latency or compute cost targets.
 
 Under the [project boundaries](../../PROJECT.md#deliberate-boundaries) this
 is a contributor experiment for Wharfie applications only. The

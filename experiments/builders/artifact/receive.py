@@ -57,6 +57,29 @@ def native(stream, size):
     require(loader and executable, 'missing interpreter or executable entry')
 
 
+def check_artifact(receipt, expected):
+    """Bind a supervisor receipt to the requested build, independent of file transfer."""
+    require(set(expected) == {'attempt', 'submission', 'source', 'image', 'recipe', 'target'}
+            and expected['recipe'] == RECIPE and expected['target'] == TARGET
+            and re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9-]{0,79}', expected['submission'])
+            and re.fullmatch('[a-f0-9]{32}', expected['attempt'])
+            and all(re.fullmatch(HEX, expected[k]) for k in ('source', 'image')),
+            'invalid requested build')
+    require(isinstance(receipt, dict) and set(receipt) == set(expected) | {'kind', 'size', 'sha256', 'expires'}
+            and receipt['kind'] == 'wharfie.builder.executable.v1'
+            and all(receipt[k] == v for k, v in expected.items())
+            and type(receipt['size']) is int and 0 < receipt['size'] <= MAX_BYTES
+            and type(receipt['expires']) is int and re.fullmatch(HEX, receipt['sha256']),
+            'wrong executable receipt')
+
+
+def destination_path(destination):
+    dest = Path(destination)
+    require(dest.name not in ('', '.', '..') and not str(destination).endswith(os.sep),
+            'invalid destination')
+    return dest
+
+
 def receive(stream, receipt, expected, current, destination, clock=time.time):
     """Copy into an operator-owned private directory. The supervisor supplies trusted receipts.
 
@@ -64,25 +87,14 @@ def receive(stream, receipt, expected, current, destination, clock=time.time):
     The trusted caller supplies the expected request and attempt independently.
     Do not use a worker's own assertion of completion as authority.
     """
-    require(set(expected) == {'attempt', 'submission', 'source', 'image', 'recipe', 'target'}
-            and expected['recipe'] == RECIPE and expected['target'] == TARGET
-            and re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9-]{0,79}', expected['submission'])
-            and re.fullmatch('[a-f0-9]{32}', expected['attempt'])
-            and all(re.fullmatch(HEX, expected[k]) for k in ('source', 'image')),
-            'invalid requested build')
+    dest = destination_path(destination)
     receipt = dict(receipt)
-    require(set(receipt) == set(expected) | {'kind', 'size', 'sha256', 'expires'}
-            and receipt['kind'] == 'wharfie.builder.executable.v1'
-            and all(receipt[k] == v for k, v in expected.items())
-            and type(receipt['size']) is int and 0 < receipt['size'] <= MAX_BYTES
-            and type(receipt['expires']) is int and re.fullmatch(HEX, receipt['sha256']),
-            'wrong executable receipt')
+    check_artifact(receipt, expected)
 
     def authorize():
         require(current() == receipt and clock() < receipt['expires'], 'not the current live winner')
 
     authorize()
-    dest = Path(destination)
     parent = dest.parent.lstat()
     require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
             and parent.st_mode & 0o077 == 0, 'destination directory must be private')

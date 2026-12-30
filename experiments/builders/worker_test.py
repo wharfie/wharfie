@@ -622,7 +622,8 @@ class WorkerTests(unittest.TestCase):
         for wrong in [dict(protocol=True), dict(architecture='arm64'), dict(state='draining'),
                       dict(state='revoked'), dict(slots=0), dict(image='1' * 64), dict(cargo='old'),
                       dict(placement='host-other'), dict(profile=dict(PROFILE, max_seconds=2)),
-                      dict(profile=dict(PROFILE, micros_per_second=True)), dict(recipes=[])]:
+                      dict(profile=dict(PROFILE, micros_per_second=True)), dict(recipes=[]),
+                      dict(recipes=CHECK)]:
             with self.assertRaises(ValueError):
                 preflight('forge', self.plan, pin, cap | wrong)
         with self.assertRaises(ValueError):
@@ -646,6 +647,11 @@ class WorkerTests(unittest.TestCase):
         port.return_value.stdout = b' ' * 4097
         with self.assertRaisesRegex(ValueError, 'oversized'):
             probe(*args, call=port)
+        for name in ('with space', 'with%percent', 'with"quote', 'with${HOME}'):
+            with self.subTest(name=name), patch('host.placement.tempfile.TemporaryDirectory') as directory, \
+                    self.assertRaisesRegex(ValueError, 'unsafe temporary directory'):
+                directory.return_value.__enter__.return_value = str(self.root / name)
+                probe(*args, call=port)
 
     def test_only_a_proven_non_dispatch_can_release_the_budget_at_expiry(self):
         region = '111111111111/us-east-1'

@@ -2,7 +2,8 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from artifact.receive import HEADER, LOADER, PROGRAM
+from artifact.receive import HEADER, LOADER, PROGRAM, receive
 from dispatch import BUILD, check_receipt, decode, encode, identity, job_path, pack, recording
 from host.placement import preflight, probe
 from remote import Host
@@ -305,8 +306,8 @@ class Dispatch(unittest.TestCase):
             self.service.ledger.retire(revoke=True)
             self.assertNotIn('check', host.request('inspect'))
 
-    def queued_fixture(self, recipe=CHECK):
-        """Admit fixture bytes directly for supervisor faults independent of the recorder."""
+    def fixture_host(self, recipe=CHECK):
+        """Write fixture bytes directly for supervisor faults independent of the recorder."""
         job = job_path(self.state, 'Job')
         job.mkdir(mode=0o700)
         (job / 'blobs').mkdir(mode=0o700)
@@ -319,8 +320,88 @@ class Dispatch(unittest.TestCase):
         plan = dict(recipe=recipe, policy=DISPATCH, placement='host-forge', profile=self.config['profile'],
                     manifest=manifest, expires=int(time.time()) + 600)
         (job / 'request').write_bytes(encode(plan))
-        host = Host(self.state, 'Job')
-        return host, self.service.admit(pack(job, host.receipt, host.profile, host.placement))
+        return Host(self.state, 'Job')
+
+    def queued_fixture(self, recipe=CHECK):
+        host = self.fixture_host(recipe)
+        return host, self.service.admit(pack(host.job, host.receipt, host.profile, host.placement))
+
+    def test_bad_configuration_cannot_create_a_service_ledger(self):
+        invalid = [dict(extra=True), dict(seed='wrong'), dict(seed=None)]
+        for fields in [dict(image='A' * 64), dict(destination='bad'), dict(max_seconds=True),
+                       dict(max_seconds=901), dict(max_bytes=0), dict(micros_per_second=2**32)]:
+            invalid.append(dict(profile=self.config['profile'] | fields))
+        for i, changes in enumerate(invalid):
+            service = self.root / f'bad-{i}'
+            service.mkdir(mode=0o700)
+            (service / 'config.json').write_bytes(encode(self.config | changes))
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'bad host policy'):
+                Supervisor(service, initialize=True)
+            self.assertFalse((service / 'jobs.sqlite').exists())
+
+    def test_inspect_refuses_contradictory_checks_and_stale_diagnostics(self):
+        host, row = self.queued_fixture()
+        result = identity(host.plan, host.key, row['attempt'])
+        check = dict(result, kind='wharfie.builder.check.v1', digest=host.digest, seed=None,
+                     exit_code=101, fresh=None, reused_dependency=False)
+        event = dict(submission=host.key, attempt=row['attempt'], digest=host.digest,
+                     path='src/main.rs', sourceDigest=result['source'])
+        winner = dict(row, state='complete', outcome='compile-error', releases=1,
+                      check=check, diagnostics=[event])
+
+        def answer(reply):
+            stream = io.BytesIO(encode(reply) + b'\n')
+            with patch.object(host, 'exchange', return_value=nullcontext((stream, None))):
+                return host.request('inspect')
+
+        self.assertEqual(answer(winner)['check'], check)
+        invalid = [dict(submission='other'), dict(placement='host-other'), dict(digest='0' * 64),
+                   dict(state='unknown'), dict(state='cancelled', outcome=None), dict(releases=True),
+                   dict(releases=0), dict(artifact={}), dict(outcome='success')]
+        invalid.extend(dict(check=check | change) for change in
+                       [dict(fresh=True), dict(attempt='c' * 32), dict(reused_dependency=True), dict(extra=1)])
+        invalid.extend(dict(diagnostics=[event | change]) for change in
+                       [dict(attempt='c' * 32), dict(sourceDigest='0' * 64), dict(path='src/other.rs')])
+        for wrong in invalid:
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                answer(winner | wrong)
+
+    def test_offline_and_unacknowledged_cancel_fence_late_uploads(self):
+        host = self.fixture_host()
+        delayed = pack(host.job, host.receipt, host.profile, host.placement)
+        self.service.db.execute('UPDATE service SET heartbeat=0')
+        with self.assertRaisesRegex(ValueError, 'inactive placement'):
+            self.service.admit(delayed)
+        with patch('remote.subprocess.Popen', side_effect=OSError('no route')), self.assertRaises(OSError):
+            host.request('cancel')
+        again = Host(self.state, host.key)
+        with patch('remote.subprocess.Popen', side_effect=self.channel):
+            self.assertEqual(again.request('inspect')['state'], 'unknown')
+            first = again.request('cancel')
+            self.assertEqual((first['state'], first['releases']), ('cancelled', 1))
+            self.assertEqual(again.request('cancel'), first)
+            self.service.tick()
+            with self.assertRaisesRegex(ValueError, 'withdrawn'):
+                again.request('submit')
+        self.assertEqual(self.service.admit(delayed)['state'], 'cancelled')
+
+    def test_restart_keeps_unconfirmed_claim_and_excludes_a_second_daemon(self):
+        _, row = self.queued_fixture()
+        with patch('worker.subprocess.check_output', side_effect=TimeoutError('create')), \
+                self.assertRaises(TimeoutError):
+            self.service.execute(row['attempt'])
+        with (self.server / 'daemon.lock').open('a') as lock, \
+                patch('supervisor.platform.system', return_value='Linux'), \
+                patch('supervisor.platform.machine', return_value='x86_64'), \
+                patch('supervisor.subprocess.check_output') as docker:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.service.serve()
+            self.service.engine.assert_not_called()
+            self.service.recover('original')
+            docker.assert_not_called()
+        current = self.service.ledger.inspect('Job')
+        self.assertEqual((current['state'], current['releases']), ('claimed', 0))
 
     def test_changed_engine_cannot_start_under_the_old_identity(self):
         _, row = self.queued_fixture()
@@ -488,6 +569,8 @@ class Dispatch(unittest.TestCase):
     def test_revoke_after_receipt_lookup_prevents_reading_bytes(self):
         host, _, winner = self.download_fixture()
         inspect = self.service.inspect
+        database = self.server / 'jobs.sqlite'
+        self.assertIn(LOADER, database.read_bytes())
 
         def revoke(*args):
             current = inspect(*args)
@@ -501,6 +584,22 @@ class Dispatch(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, 'artifact unavailable'):
             self.service.exchange(io.BytesIO(request + b'\n'), reply)
         self.assertEqual(reply.getvalue().split(b'\n', 1)[1], b'')
+        self.assertNotIn(LOADER, database.read_bytes())
+        self.assertEqual(tuple(self.service.db.execute('SELECT artifact,receipt FROM payloads').fetchone()),
+                         (None, None))
+
+    def test_invalid_destination_stops_before_download(self):
+        host, binary, winner = self.download_fixture()
+        expected = identity(host.plan, host.key, winner['attempt'])
+        for dest in [self.root / '..', Path(''), str(self.root) + os.sep]:
+            stream = io.BytesIO(binary)
+            with self.subTest(dest=dest), patch.object(host, 'exchange') as channel:
+                with self.assertRaisesRegex(ValueError, 'invalid destination'):
+                    host.download(dest)
+                with self.assertRaisesRegex(ValueError, 'invalid destination'):
+                    receive(stream, winner['artifact'], expected, lambda: winner['artifact'], dest)
+                channel.assert_not_called()
+                self.assertEqual(stream.tell(), 0)
 
     def test_download_rechecks_terminal_attempt_before_placement(self):
         host, binary, winner = self.download_fixture()

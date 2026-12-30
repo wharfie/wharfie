@@ -33,6 +33,8 @@ def connection(host, user, identity, public_key, port=22):
         raise ValueError('invalid port')
     with tempfile.TemporaryDirectory() as directory:
         known = Path(directory) / 'known_hosts'
+        if not known.is_absolute() or re.search(r'''[\s%'"\\$]''', str(known)):
+            raise ValueError('unsafe temporary directory for known_hosts')
         alias = host if port == 22 else f'[{host}]:{port}'
         known.write_text(f'{alias} {kind} {key}\n', encoding='ascii')
         command = ['/usr/bin/ssh', '-F', '/dev/null', '-T', '-i', str(identity),

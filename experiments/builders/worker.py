@@ -78,6 +78,14 @@ def check_receipt(job, receipt, placement, data, *, withdrawn=False):
                                 digest=sha(data), state=state), 'wrong receipt')
 
 
+def valid_limits(profile):
+    return (set(profile) == {'destination', 'image', 'target', 'max_bytes',
+                             'max_seconds', 'micros_per_second'}
+            and all(type(profile[k]) is int for k in ('max_seconds', 'max_bytes', 'micros_per_second'))
+            and 0 <= profile['micros_per_second'] < 2**32 and 0 < profile['max_seconds'] <= 900
+            and 0 < profile['max_bytes'] <= 16 * MIB)
+
+
 def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
     """The private local spool is trusted; the serialized plan and blobs are not."""
     data = regular(job / 'request', 4 * MIB) if packet is None else packet['request'].encode()
@@ -95,12 +103,7 @@ def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
             and plan['profile'] == profile
             and re.fullmatch('[a-f0-9]{64}', profile['image'])
             and type(plan['expires']) is int, 'wrong recipe or placement')
-    require(set(profile) == {'destination', 'image', 'target', 'max_bytes',
-                             'max_seconds', 'micros_per_second'}
-            and all(type(plan['profile'][k]) is int and type(profile[k]) is int for k in
-                    ('max_seconds', 'max_bytes', 'micros_per_second'))
-            and 0 <= profile['micros_per_second'] and 0 < profile['max_seconds'] <= 900
-            and 0 < profile['max_bytes'] <= 16 * MIB, 'invalid limit')
+    require(valid_limits(profile) and valid_limits(plan['profile']), 'invalid limit')
     manifest = plan['manifest']
     files = manifest['files']
     require(set(manifest) == {'bytes', 'files', 'excluded'}

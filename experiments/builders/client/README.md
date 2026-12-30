@@ -83,7 +83,9 @@ HOME="$trial" "$builder" cancel --submission edit-1
 `--remote` selects `serverless.json` and expects a 12-digit account and
 region. For a host, use `--host forge` and a separate `host-forge.json`
 with the same fields but the host key fingerprint as `destination`:
-`SHA256:` followed by 43 unpadded base64 characters or 64 hex digits.
+`SHA256:` followed by 43 unpadded base64 characters or 64 lowercase hex digits.
+Both profiles require a 64-digit lowercase hexadecimal image ID and a
+`max_seconds` limit between 1 and 900, including for local recordings.
 Host names are lowercase. These checks validate the format of the supplied
 identity; the recording transport does not authenticate a remote endpoint.
 No placement is chosen implicitly. A profile lives in the operator's private

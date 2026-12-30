@@ -109,7 +109,8 @@ the exchange succeeded. Check `state` and `outcome` in its JSON:
   returns the existing winner. No release on uncertain teardown.
 - Host-local `status`, `drain` and `revoke` replace `serve` in the command
   above (run separately). Drain retires admission and cancels the queue.
-  Revoke also requests running stops and withdraws downloads. Remove the
+  Revoke also requests running stops and clears retained receipts and
+  executable bytes from the service ledger in the same transaction. Remove the
   authorized key to cut off inspection. Keep the service running through
   cleanup. Retirement is permanent for this ledger.
 
@@ -173,6 +174,11 @@ cancelled process tree is still alive, and after the container is gone but
 before its staged source is. Only then may the second ID run in the slot.
 [`ssh_fault_host.py`](ssh_fault_host.py) adds these pauses and the counter
 around the real supervisor entry point; never use it to serve a host.
+
+The two-slot proof stops the daemon during two live attempts. It cancels
+one while the daemon is down and simulates a lost removal reply for the
+other. It then restarts the daemon to reconcile both attempts, links a
+binary, and restarts again before retrieving the original winner.
 
 The bridge and loopback proofs share one machine and one engine.
 They do not cover a real network's silent packet loss, latency, laptop sleep

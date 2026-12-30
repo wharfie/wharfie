@@ -28,6 +28,13 @@ struct Profile {
     micros_per_second: u32,
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 fn valid_destination(placement: &str, destination: &str) -> bool {
     if placement != "serverless" {
         return destination.strip_prefix("SHA256:").is_some_and(|pin| {
@@ -35,7 +42,7 @@ fn valid_destination(placement: &str, destination: &str) -> bool {
                 && pin
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
-                || (pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
+                || valid_digest(pin)
         });
     }
     let Some((account, region)) = destination.split_once('/') else {
@@ -150,13 +157,7 @@ fn run() -> Result<serde_json::Value> {
             "--for-dispatch" if !dispatch => dispatch = true,
             "--seed" if seed.is_none() => {
                 let hash = args.next().context("missing seed digest")?;
-                ensure!(
-                    hash.len() == 64
-                        && hash
-                            .bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-                    "invalid seed digest"
-                );
+                ensure!(valid_digest(&hash), "invalid seed digest");
                 seed = Some(hash);
             }
             "--remote" if placement.is_none() => placement = Some("serverless".to_string()),
@@ -176,10 +177,7 @@ fn run() -> Result<serde_json::Value> {
             }
             "--plan" if approved.is_none() => {
                 let value = args.next().context("missing digest")?;
-                ensure!(
-                    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "invalid plan"
-                );
+                ensure!(valid_digest(&value), "invalid plan");
                 approved = Some(value);
             }
             _ => bail!("invalid or conflicting argument"),
@@ -242,12 +240,10 @@ fn run() -> Result<serde_json::Value> {
     ensure!(
         profile.target == "x86_64-unknown-linux-gnu"
             && valid_destination(&placement, &profile.destination)
-            && profile.image.len() == 64
-            && profile.image.bytes().all(|c| c.is_ascii_hexdigit())
+            && valid_digest(&profile.image)
             && profile.max_bytes > 0
             && profile.max_bytes <= 16 * 1024 * 1024
-            && profile.max_seconds > 0
-            && (!dispatch || profile.max_seconds <= 900),
+            && (1..=900).contains(&profile.max_seconds),
         "invalid profile or target"
     );
     let expires = if let Some(id) = &approved {

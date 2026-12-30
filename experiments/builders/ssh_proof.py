@@ -53,7 +53,9 @@ def transport(root, service, state, seed, slots=2, evidence=None, listen='127.0.
         sock.bind((listen, 0))
         port = sock.getsockname()[1]
     ssh = dict(user=user, host=listen, port=port, public_key=host_key,
-               identity=str(root / 'client'), slots=slots, builds=True, seed=seed)
+               identity=str(root / 'client'), slots=slots, builds=True)
+    if seed is not None:
+        ssh['seed'] = seed
     (state / 'host-forge.ssh.json').write_bytes(encode(ssh))
     force = shlex.join(entry(service, 'exchange', evidence))
     config = root / 'sshd_config'
@@ -90,7 +92,9 @@ def register(service, state, pin, image, seed, slots):
     profile = dict(destination=pin, image=image, target=TARGET, max_seconds=900,
                    max_bytes=MIB, micros_per_second=0)
     (state / 'host-forge.json').write_bytes(encode(profile))
-    config = dict(placement='host-forge', profile=profile, slots=slots, builds=True, seed=seed)
+    config = dict(placement='host-forge', profile=profile, slots=slots, builds=True)
+    if seed is not None:
+        config['seed'] = seed
     (service / 'config.json').write_bytes(encode(config))
     ledger = Supervisor(service, initialize=True)
 

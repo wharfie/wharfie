@@ -9,10 +9,11 @@ import subprocess
 import sys
 import threading
 
-from artifact.receive import receive
-from dispatch import (BUILD, MAX_REPLY, capabilities, decode, encode, identity, pack,
+from artifact.receive import check_artifact, destination_path, receive
+from dispatch import (BUILD, MAX_REPLY, capabilities, check_receipt, decode, encode, identity, pack,
                       recording, regular, require)
 from host.placement import connection, preflight
+from worker import OUTCOMES
 
 
 def message(stream, limit):
@@ -98,20 +99,39 @@ class Host:
             (self.job / 'cancelled').touch(mode=0o600, exist_ok=True)
         with self.exchange(op) as (stream, _):
             row = message(stream, MAX_REPLY)
-        require(row['submission'] == self.key and row['digest'] == self.digest,
+        require(isinstance(row, dict) and row.get('submission') == self.key and row.get('digest') == self.digest,
                 'unexpected submission or digest')
-        if row['state'] != 'unknown':
-            require(row['placement'] == self.placement and re.fullmatch('[0-9a-f]{32}', row['attempt']),
-                    'unexpected placement or attempt')
-            source = identity(self.plan, self.key, row['attempt'])['source']
-            for event in row.get('diagnostics', []):
-                require(all(event[k] == row[k] for k in ('attempt', 'submission', 'digest'))
-                        and event['sourceDigest'] == source
-                        and event['path'] in self.plan['manifest']['files'], 'stale diagnostic')
+        state = row.get('state')
+        if state == 'unknown':
+            require(op == 'inspect' and set(row) == {'submission', 'digest', 'state'},
+                    'unexpected unknown submission')
+            return row
+        require(state in ('queued', 'claimed', 'stopping', 'complete', 'cancelled', 'expired')
+                and type(row.get('releases')) is int
+                and row['releases'] == int(state in ('complete', 'cancelled', 'expired'))
+                and (row.get('outcome') in OUTCOMES if state == 'complete' else row.get('outcome') is None)
+                and row.get('placement') == self.placement
+                and isinstance(row.get('attempt'), str) and re.fullmatch('[0-9a-f]{32}', row['attempt']),
+                'unexpected placement, state or attempt')
+        expected = identity(self.plan, self.key, row['attempt'])
+        diagnostics = row.get('diagnostics', [])
+        require(isinstance(diagnostics, list), 'invalid diagnostics')
+        for event in diagnostics:
+            require(isinstance(event, dict)
+                    and all(event.get(k) == row[k] for k in ('attempt', 'submission', 'digest'))
+                    and event.get('sourceDigest') == expected['source']
+                    and event.get('path') in self.plan['manifest']['files'], 'stale diagnostic')
+        if 'check' in row:
+            check_receipt(self.plan, row)
+        if 'artifact' in row:
+            require(state == 'complete' and row['outcome'] == 'success' and self.plan['recipe'] == BUILD,
+                    'unexpected executable receipt')
+            check_artifact(row['artifact'], expected)
         return row
 
     def download(self, destination):
         require(self.plan['recipe'] == BUILD, 'check has no executable')
+        destination = destination_path(destination)
 
         def winner():
             row = self.request('inspect')
@@ -142,7 +162,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('op', choices=('submit', 'inspect', 'cancel', 'download'))
     parser.add_argument('submission')
-    parser.add_argument('--output', type=Path)
+    parser.add_argument('--output', type=destination_path)
     args = parser.parse_args()
     require((args.op == 'download') == bool(args.output), 'only download requires --output')
     host = Host(Path.home() / '.wharfie-builder', args.submission)
