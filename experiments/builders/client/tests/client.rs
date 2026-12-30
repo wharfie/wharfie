@@ -367,12 +367,43 @@ fn refuses_directory_links_special_files_and_unsupported_modes() {
     f.refuses_source();
     drop(socket);
     fs::remove_file(f.app.join("src/pipe")).unwrap();
-    fs::set_permissions(
-        f.app.join("src/main.rs"),
-        fs::Permissions::from_mode(0o4755),
-    )
-    .unwrap();
-    f.refuses_source();
+
+    let main = f.app.join("src/main.rs");
+    let chmod = |mode| fs::set_permissions(&main, fs::Permissions::from_mode(mode));
+    let mode = || fs::metadata(&main).unwrap().permissions().mode() & 0o7777;
+    let accepts_ordinary_file = || {
+        assert_eq!(mode(), 0o755);
+        let plan = f.ok(&["plan", "check", "--remote"]);
+        assert_eq!(
+            plan["plan"]["manifest"]["files"]["src/main.rs"]["mode"],
+            0o755
+        );
+    };
+    chmod(0o755).unwrap();
+    accepts_ordinary_file();
+
+    // chmod can fail or succeed without keeping a special bit. Only a mode
+    // read back from the file proves that the client had something to refuse.
+    let mut retained = 0;
+    let mut attempts = Vec::new();
+    for requested in [0o1755, 0o2755, 0o4755] {
+        let result = chmod(requested);
+        let observed = mode();
+        attempts.push(format!("{requested:o} -> {observed:o} ({result:?})"));
+        if observed == requested {
+            retained += 1;
+            f.refuses_source();
+            chmod(0o755).unwrap();
+        }
+        // Either the bit was dropped or it was just cleared. Nothing else
+        // about the file may explain a refusal.
+        accepts_ordinary_file();
+    }
+    assert!(
+        retained > 0,
+        "filesystem keeps no special mode bits, so their refusal is untested; \
+         set TMPDIR to one that does: {attempts:?}"
+    );
 }
 
 #[test]
@@ -561,4 +592,63 @@ fn identical_concurrent_requests_publish_one_complete_recording() {
             .count(),
         4
     );
+}
+
+#[test]
+fn dispatch_refuses_unsupported_source_paths_before_publishing() {
+    let f = Fixture::new();
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(&f.state)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries();
+    fs::create_dir_all(f.app.join("src/nested/gen.v1")).unwrap();
+    for path in ["src/words.generated.rs", "src/nested/gen.v1/words.rs"] {
+        write(&f.app, path, "");
+        for placement in [&["--remote"][..], &["--host", "forge"]] {
+            for recipe in ["check", "build"] {
+                for args in [&["plan", recipe][..], &[recipe, "--submission", "bad"]] {
+                    let args = [args, placement, &["--for-dispatch"]].concat();
+                    let out = f.command(&args).output().unwrap();
+                    assert_eq!(out.status.code(), Some(1));
+                    assert!(out.stdout.is_empty());
+                    let error = String::from_utf8(out.stderr).unwrap();
+                    assert!(
+                        error.contains("unsupported source path") && error.contains(path),
+                        "{error}"
+                    );
+                    assert_eq!(entries(), before);
+                }
+            }
+        }
+        fs::remove_file(f.app.join(path)).unwrap();
+    }
+    // Ignoring the file is an explicit choice and its name stays local.
+    write(&f.app, "src/words.generated.rs", "");
+    write(&f.app, ".gitignore", "*.generated.rs\n");
+    write(&f.app, "src/words_generated.rs", "");
+    let plan = f.ok(&["plan", "check", "--remote", "--for-dispatch"]);
+    let files = plan["plan"]["manifest"]["files"].as_object().unwrap();
+    assert_eq!(files.len(), 5);
+    assert!(files.contains_key("src/words_generated.rs"));
+    assert!(!plan["plan"].to_string().contains("words.generated"));
+    assert!(
+        plan["localExclusions"]
+            .to_string()
+            .contains("src/words.generated.rs")
+    );
+}
+
+#[test]
+fn ordinary_recordings_keep_accepting_dotted_source_names() {
+    let f = Fixture::new();
+    write(&f.app, "src/words.generated.rs", "");
+    let plan = f.ok(&["plan", "check", "--remote"]);
+    let files = &plan["plan"]["manifest"]["files"];
+    assert!(files.get("src/words.generated.rs").is_some());
+    f.ok(&["check", "--remote", "--submission", "ordinary"]);
 }

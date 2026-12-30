@@ -294,6 +294,136 @@ class WorkerTests(unittest.TestCase):
         row = self.ledger.inspect('first')
         self.assertEqual((row['state'], row['outcome'], row['releases']), ('claimed', None, 0))
 
+    def fresh(self, name):
+        self.ledger = Ledger(self.root / name, 1)
+        self.addCleanup(self.ledger.db.close)
+        return self.reserve()['attempt']
+
+    def fail_staging(self, attempt, during=lambda: None, before_settle=lambda: None):
+        """Fail the second write, so a partial source copy must be removed first."""
+        write = Path.write_bytes
+        settle = self.ledger.settle
+        written = []
+
+        def fail(path, data):
+            written.append(path)
+            if len(written) == 1:
+                return write(path, data)
+            self.assertTrue(written[0].exists())
+            self.assertEqual(self.ledger.inspect('first')['releases'], 0)
+            during()
+            raise OSError('disk full')
+
+        def settle_after_cleanup(*args, **kwargs):
+            self.assertFalse(written[0].parent.exists())
+            self.assertEqual(self.ledger.inspect('first')['releases'], 0)
+            before_settle()
+            return settle(*args, **kwargs)
+
+        with patch('worker.Path.write_bytes', autospec=True, side_effect=fail), \
+                patch.object(self.ledger, 'settle', side_effect=settle_after_cleanup) as settled, \
+                patch('worker.subprocess.check_output') as docker, \
+                patch('worker.subprocess.Popen') as launch, \
+                self.assertRaisesRegex(OSError, 'disk full'):
+            self.launch(attempt)
+        self.assertEqual(len(written), 2)
+        docker.assert_not_called()
+        launch.assert_not_called()
+        settled.assert_called_once()
+        return self.ledger.inspect('first')
+
+    def test_failed_staging_releases_the_slot_once_without_docker(self):
+        attempt = self.reserve()['attempt']
+        row = self.fail_staging(attempt)
+        self.assertEqual((row['state'], row['outcome'], row['releases']),
+                         ('complete', 'worker-error', 1))
+        with patch('worker.subprocess.check_output') as docker:
+            self.assertEqual(self.launch(attempt), row)
+            docker.assert_not_called()
+        second = self.ledger.reserve(dict(self.receipt, submission='second'), self.expires)
+        self.assertEqual(second['state'], 'queued')
+        self.assertNotEqual(second['attempt'], attempt)
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            self.ledger.reserve(dict(self.receipt, submission='third'), self.expires)
+
+    def test_cancellation_racing_a_staging_failure_wins(self):
+        marker = self.job / 'cancelled'
+        for name, races in [
+            ('native', lambda _: dict(during=marker.touch)),
+            ('ledger', lambda attempt: dict(during=lambda: self.ledger.cancel('first', attempt))),
+            ('late', lambda _: dict(before_settle=marker.touch)),
+        ]:
+            with self.subTest(name):
+                attempt = self.fresh(name)
+                row = self.fail_staging(attempt, **races(attempt))
+                marker.unlink(missing_ok=True)
+                self.assertEqual((row['state'], row['outcome'], row['releases']),
+                                 ('cancelled', None, 1))
+                second = self.ledger.reserve(dict(self.receipt, submission='second'), self.expires)
+                self.assertEqual(second['state'], 'queued')
+
+    def test_unreadable_withdrawal_after_claim_does_not_strand_the_slot(self):
+        attempt = self.reserve()['attempt']
+        claim = self.ledger.claim
+
+        def withdraw_and_lose_request(*args):
+            result = claim(*args)
+            (self.job / 'cancelled').touch()
+            (self.job / 'request').unlink()
+            return result
+
+        with patch.object(self.ledger, 'claim', side_effect=withdraw_and_lose_request), \
+                patch('worker.subprocess.check_output') as docker, \
+                self.assertRaises(FileNotFoundError):
+            self.launch(attempt)
+        docker.assert_not_called()
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['outcome'], row['releases']), ('cancelled', None, 1))
+
+    def test_failure_to_create_the_staging_directory_releases_the_slot(self):
+        attempt = self.reserve()['attempt']
+        with patch('worker.tempfile.TemporaryDirectory', side_effect=OSError('no space')), \
+                patch('worker.subprocess.check_output') as docker, \
+                self.assertRaisesRegex(OSError, 'no space'):
+            self.launch(attempt)
+        docker.assert_not_called()
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['outcome'], row['releases']),
+                         ('complete', 'worker-error', 1))
+
+    def test_failed_cleanup_after_failed_staging_keeps_the_slot(self):
+        attempt = self.reserve()['attempt']
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('worker.tempfile.TemporaryDirectory') as staging, \
+                patch('worker.Path.write_bytes', side_effect=OSError('disk full')), \
+                patch('worker.subprocess.check_output') as docker:
+            staging.return_value.__enter__.return_value = directory
+            staging.return_value.__exit__.side_effect = OSError('cleanup failed')
+            with self.assertRaisesRegex(OSError, 'cleanup failed') as raised:
+                self.launch(attempt)
+        self.assertEqual(str(raised.exception.__context__), 'disk full')
+        docker.assert_not_called()
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['outcome'], row['releases']), ('claimed', None, 0))
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            self.ledger.reserve(dict(self.receipt, submission='second'), self.expires)
+
+    def test_unknown_create_or_removal_reply_keeps_the_slot(self):
+        for name, replies in [('lost-create', [TimeoutError()]),
+                              ('unknown-container', ['not an id\n']),
+                              ('unknown-removal', ['c' * 64, 'd' * 64])]:
+            with self.subTest(name):
+                attempt = self.fresh(name)
+                with patch('worker.subprocess.check_output', side_effect=replies) as docker, \
+                        patch('worker.subprocess.Popen'), \
+                        patch('worker.consume', return_value='success'), \
+                        self.assertRaises((TimeoutError, ValueError)):
+                    self.launch(attempt)
+                self.assertEqual(docker.call_count, len(replies))
+                row = self.ledger.inspect('first')
+                self.assertEqual((row['state'], row['outcome'], row['releases']),
+                                 ('claimed', None, 0))
+
     def test_failed_removal_keeps_the_slot(self):
         attempt = self.reserve()['attempt']
         with patch('worker.subprocess.check_output', side_effect=['c' * 64 + '\n', TimeoutError()]), \

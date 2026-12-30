@@ -423,6 +423,31 @@ def reconcile(ledger, key, digest, attempt=None):
     return row
 
 
+@contextmanager
+def staged(source, attempt, workspace, unstarted):
+    """Hold one private source copy. Call unstarted only if staging failed and left nothing."""
+    directory = failure = None
+    try:
+        with tempfile.TemporaryDirectory(dir=workspace, prefix='source-' + attempt + '-') as directory:
+            root = Path(directory)
+            try:
+                for name, blob in source.items():
+                    dest = root / name
+                    dest.parent.mkdir(exist_ok=True, parents=True)
+                    dest.write_bytes(blob)
+                    dest.chmod(0o444)
+            except Exception as error:
+                failure = error
+                raise
+            yield root
+    except Exception as error:
+        # A failed cleanup replaces the staging error. Any error after the
+        # yield belongs to the caller, which may already have reached Docker.
+        if directory is None or error is failure:
+            unstarted()
+        raise
+
+
 def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
         workspace=None, created=None, publish=None):
     """The trusted supervisor alone invokes Docker and confirms teardown by exact ID."""
@@ -444,16 +469,11 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
         return record
     # Refuse before claiming: this is a proven non-start, not a stranded launch.
     require(os.getuid() != 0, 'use an unprivileged supervisor')
-    if not ledger.claim(key, attempt):
-        return ledger.inspect(key)
 
     def stopping():
         withdraw(ledger, job, receipt, placement)
         return ledger.inspect(key)['state'] == 'stopping'
 
-    if stopping():
-        # No container exists yet, so there is nothing left to stop.
-        return ledger.settle(key, attempt, 'worker-error', stopped=True)
     seconds = profile['max_seconds']
     recipe = list(RECIPE)
     prepare = PREPARE
@@ -466,13 +486,21 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
         # into private scratch; never commit outputs back to the seed.
         prepare = PREPARE.replace('exec "$@"', '''tar -xf /dependencies.tar -C /work || exit 66
 exec "$@"''')
-    with tempfile.TemporaryDirectory(dir=workspace, prefix='source-' + attempt + '-') as directory:
-        root = Path(directory)
-        for name, blob in source.items():
-            dest = root / name
-            dest.parent.mkdir(exist_ok=True, parents=True)
-            dest.write_bytes(blob)
-            dest.chmod(0o444)
+
+    def unstarted():
+        # Docker was never called and no staged source remains.
+        return ledger.settle(key, attempt, 'worker-error', stopped=True, withdrawal=job / 'cancelled')
+
+    if not ledger.claim(key, attempt):
+        return ledger.inspect(key)
+    try:
+        cancelled = stopping()
+    except Exception:
+        unstarted()
+        raise
+    if cancelled:
+        return unstarted()
+    with staged(source, attempt, workspace, unstarted) as root:
         # The disposable source copy is mounted read-only for this uid only.
         command = ['docker', 'create', '--pull=never', '--name', 'wf-' + attempt,
                    '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',

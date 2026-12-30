@@ -271,6 +271,11 @@ fn run() -> Result<serde_json::Value> {
         );
     }
     let mut snapshot = snapshot::capture(&root, profile.max_bytes)?;
+    if dispatch {
+        // Nothing is saved yet. Later captures must equal this manifest, so
+        // no plan or job can contain a path that skipped this check.
+        snapshot.manifest.dispatchable()?;
+    }
     let exclusions = dispatch.then(|| snapshot.manifest.redact_exclusions());
     let plan = Plan {
         recipe: format!("count-words/resident-{recipe}-v1"),
