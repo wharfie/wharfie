@@ -1,11 +1,12 @@
-# Set up and remove a disposable CodeBuild proof
+# Run a check in a disposable CodeBuild proof
 
 [`provision.py`](../provision.py) manages one [CloudFormation stack](template.json)
-in an account you own. It is separate from submissions and never starts or
-stops a build. **Live operations are disabled.** The [roadmap](../../../ROADMAP.md#not-now)
+in an account you own and never starts or stops a build.
+[`codebuild.py`](../codebuild.py) submits, inspects and cancels one recorded check.
+**Live operations are disabled** in both. The [roadmap](../../../ROADMAP.md#not-now)
 requires a passing two-provider proof and an explicit capability decision.
-A reviewed commit must name both records in `GATE`; there is no override
-flag. Nothing here has run against AWS.
+A reviewed commit must name both records in `provision.GATE`; there is no
+override flag. Nothing here has run against AWS.
 
 ## Preview
 
@@ -24,14 +25,33 @@ remaining blockers and a digest of the whole plan, including the template.
 | --- | --- |
 | CodeBuild project | On-demand medium Linux; 1-2 concurrent builds, 5-15 minute timeout, 5 minute queue; no source, trigger, fleet, cache, logs or retry |
 | S3 bucket | Private, TLS only; objects and incomplete uploads expire after one day. S3 deletes asynchronously, so allow about two |
-| IAM role | Assumed only by this project; reads `*/input` and pulls the existing `wharfie-supervisor` repository |
+| IAM role | Assumed only by this project; reads `*/input` and `*/cancel`, creates but cannot replace `*/result`, and pulls the existing `wharfie-supervisor` repository |
 
-The supervisor image must already exist in ECR in the same account and region.
-The stack does not create or delete it. It must provide
-`/opt/wharfie/codebuild-supervisor` and embed the worker image whose local ID
-the profile pins. CodeBuild gives every build its service role, so project
-code must run only in the nested worker without a network. Nested Docker needs
-the project's privileged mode. That isolation still needs a live proof.
+## Supervisor image
+
+Start from a reviewed worker image that already exists locally (see the
+[toolchain contract](../README.md)). Name it by full image ID; tags are refused.
+On a Linux x64 machine with Docker:
+
+```sh
+python3 -B experiments/builders/codebuild_image.py WORKER_IMAGE_ID /new/context
+docker build --file experiments/builders/serverless/Supervisorfile \
+  --build-arg BASE=ubuntu@sha256:REVIEWED_24_04_DIGEST /new/context
+```
+
+The first command prints the worker's config digest. Use that value as `image`
+in `serverless.json`; it can differ from the ID a containerd-backed engine
+shows. The context holds only the [runtime modules](../codebuild_image.py), the
+locked Cargo files and the worker archive. Review and push the result to
+`wharfie-supervisor` in the same account and region, then pin its registry
+manifest digest as `supervisor`. The stack never creates or deletes that
+repository. Ubuntu packages are not pinned: the approved digest is the pin.
+
+CodeBuild gives every build its service role, so only the
+[supervisor](../codebuild_supervisor.py) may hold it. It starts a private Docker
+daemon with no bridge, loads the embedded worker, and calls `worker.run` as an
+unprivileged user with a clean environment. Project code runs only in that
+offline container. Nested Docker needs the project's privileged mode.
 
 ## Lifecycle once the gate opens
 
@@ -60,18 +80,86 @@ work or evidence is needed, and 1 when refused or unresolved. Protect and back u
   listed and complete. A creation request with no reply and no visible stack
   stays unresolved regardless of elapsed time. Project names are not reused.
 
-Inventory checks the live project, role policy names and stack parameters. It
-does not detect an administrator's edits to the bucket or inline policy text.
+Inventory checks the live project, role policy and trust text, bucket expiry and
+versioning, and stack parameters. It does not detect an administrator's edits to
+the bucket policy, encryption or public access settings.
 The build limit and timeout are not an account-wide billing cap.
+
+## Submit, inspect and cancel
+
+Without `--live` the command is an offline preview. With it:
+
+```sh
+python3 -B experiments/builders/codebuild.py edit-1 --live submit --profile NAME
+python3 -B experiments/builders/codebuild.py edit-1 --live inspect --profile NAME
+python3 -B experiments/builders/codebuild.py edit-1 --live cancel --profile NAME
+```
+
+Exit status is 0 once the reservation has settled, 3 while a build, receipt or
+cleanup is pending, and 1 when refused or unresolved. **Settled does not mean
+passed.** Only `result.job` with `complete` + `success` and its `check` receipt does.
+
+- **Submit** requires a ready setup that matches the approved plan. It reserves
+  the maximum charge, creates `<dispatch>/input` only if absent, records launch
+  intent, then calls StartBuild once. Repeating it never uploads or launches again.
+- **Inspect** pages through the project's builds, even long after the
+  idempotency token expires. It accepts one build whose image, role, buildspec,
+  limits, disabled logs and dispatch variables all match.
+- **Cancel** creates `<dispatch>/cancel`. The supervisor polls for it, removes
+  the worker container and reports. If StartBuild was never requested, cancel
+  fences it, removes the input and refunds the reservation. `--force` also calls
+  StopBuild, which can destroy the evidence needed to settle.
+
+Reservations move from `unknown` (staging) through `launching` and `accepted` to
+`stopped`, or from `unknown` through `withdrawn` to `expired`. Upgrade the
+controller only while no reservation is open.
+
+### Result contract
+
+The supervisor creates one `<dispatch>/result` of at most 256 KiB:
+
+```json
+{"kind": "wharfie.builder.codebuild-result.v1", "build": "BUILD_ARN", "dispatch": "SHA256",
+ "stopped": true, "reason": null, "job": {"attempt": "...", "state": "complete", "...": "..."}}
+```
+
+`job` is the worker's ledger row with its mapped diagnostics and `check` receipt,
+or null. `reason` is null, `cancelled`, `deadline`, `supervisor-error` or
+`result-limit`. `stopped` means the build's own engine never started, or listed
+no container and then exited. The controller binds the reply to the build,
+dispatch, request, source and attempt, and saves it before deleting the object.
+Protect and back up `~/.wharfie-builder/codebuild.sqlite`, which holds it.
+
+Capacity returns only when all of these hold: a terminal provider status, a
+`stopped` receipt, and separate reads showing no objects, uploads or log streams
+for the dispatch. A forced, timed-out or failed build with no receipt keeps its
+slot and blocks teardown. The input is still deleted.
+
+The supervisor withdraws work 75 seconds before the build timeout to leave time
+to report. Pulling the image and loading the worker use the same budget, so
+prefer 15 minutes. A recording also expires ten minutes after it is made.
+
+## Checks
+
+`provision_test.py`, `codebuild_supervisor_test.py` and `codebuild_test.py` inject
+a fake provider and engine. The last one also needs the debug recording client.
+To exercise the real image on a disposable hosted runner, after the
+[worker workflow](../../../.github/workflows/builder-worker.yml) seeds its image:
+
+```sh
+python3 -B experiments/builders/codebuild_supervisor_test.py
+python3 -B experiments/builders/codebuild_proof.py \
+  experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")" \
+  ubuntu@sha256:REVIEWED_24_04_DIGEST
+```
+
+The proof runs a broken edit and its fix through the nested engine with no
+network and a directory in place of S3. It says nothing about AWS.
 
 ## Remaining blockers
 
-- Both gate records, and an approved supervisor image.
-- A result channel. The current contract defines only `<dispatch>/input`, so the
-  role cannot write results.
-- A live submission port, input cleanup and independent stop evidence.
-- Live proof of the trust policy, role isolation, account build quota, CLI
-  error codes and cleanup.
-
-The [worker workflow](../../../.github/workflows/builder-worker.yml) runs
-`provision_test.py` with a fake provider and no cloud access.
+- Both gate records, and an approved supervisor image in ECR.
+- Live proof of the trust policy, role and metadata isolation, nested engine,
+  conditional result permission, account build quota, CLI options and error
+  codes, and cleanup.
+- A decision on what evidence may settle a build that left no stop receipt.

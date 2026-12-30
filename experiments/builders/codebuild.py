@@ -1,14 +1,24 @@
-"""Plan the on-demand placement and exercise its protocol without a live AWS port."""
+"""Preview one on-demand check offline, or drive it through a gated, explicitly named AWS profile."""
 
 import argparse
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import subprocess
+import sys
 import time
 
-from dispatch import CHECK, decode, pack, recording, regular, require, unpack
+from codebuild_port import Port
+from codebuild_supervisor import REASONS, RESULT
+from dispatch import CHECK, check_receipt, decode, identity, pack, recording, regular, require, unpack
+from provision import TEMPLATE, gate
 from serverless.reservations import Reservations
+
+
+TERMINAL = ('SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT')
+MAX_DIAGNOSTICS = 24
 
 
 class CodeBuild:
@@ -72,21 +82,34 @@ class CodeBuild:
                     environmentVariablesOverride=[dict(name=k, value=v, type='PLAINTEXT')
                                                   for k, v in values.items()])
 
+    def withdrawn(self):
+        return os.path.lexists(self.job / 'cancelled')
+
     def submit(self, port):
-        # Exercise an injected fixture port only. No CLI dispatch, credentials or SDK.
+        """Upload and launch at most once. Any uncertain reply is resolved by `recover`, never here."""
         require(not self.preview_only, 'preview cannot dispatch')
         packet = pack(self.job, self.receipt, self.profile, 'serverless')
         _, content, _, _ = unpack(self.job.parent, packet, self.profile, 'serverless')
+        if self.ledger.inspect(self.key) is None:
+            port.ready()
 
         def once(dispatch, digest):
             port.put_once(self.config['bucket'], dispatch + '/input', packet)
-            require(time.time() < self.plan['expires'] and not os.path.lexists(self.job / 'cancelled'),
-                    'expired or cancelled during staging; reconcile')
+            try:
+                require(time.time() < self.plan['expires'] and not self.withdrawn(),
+                        'expired or cancelled during staging; reconcile')
+                self.ledger.begin(dispatch)
+            except ValueError:
+                port.discard(dispatch, ['input'])
+                raise
             build = port.start_build(**self.parameters(dispatch, digest))['build']
             self.verify(build, dispatch, digest)
             return build['id']
 
         return self.ledger.submit(self.key, content['request'].encode(), once)
+
+    def arn(self, build):
+        return f'arn:aws:codebuild:{self.region}:{self.account}:build/{build}'
 
     def verify(self, build, dispatch, digest):
         env = build['environment']
@@ -94,11 +117,17 @@ class CodeBuild:
         values = env['environmentVariables']
         retry = build.get('autoRetryConfig', {})
         debug = build.get('debugSession', {})
-        arn = f"arn:aws:codebuild:{self.region}:{self.account}:build/{build['id']}"
-        require(build['projectName'] == self.project and build['arn'] == arn
+        source = build['source']
+        spec = decode(regular(TEMPLATE, 51200))['Resources']['Project']['Properties']['Source']['BuildSpec']
+        require(build['projectName'] == self.project and build['arn'] == self.arn(build['id'])
                 and build['id'].startswith(self.project + ':') and env['image'] == self.image
                 and env['type'] == expected['environmentTypeOverride']
                 and env['computeType'] == expected['computeTypeOverride']
+                and env['privilegedMode'] is True
+                and build['serviceRole'] == f'arn:aws:iam::{self.account}:role/{self.project}-supervisor'
+                and source['type'] == 'NO_SOURCE' and source['buildspec'] == spec
+                and not build.get('secondarySources')
+                and all(build['logs'][k]['status'] == 'DISABLED' for k in ('cloudWatchLogs', 's3Logs'))
                 and build['timeoutInMinutes'] == self.seconds // 60
                 and build['queuedTimeoutInMinutes'] == 5
                 and not env.get('fleet') and not build.get('buildBatchArn')
@@ -109,16 +138,40 @@ class CodeBuild:
                 sorted(expected['environmentVariablesOverride'], key=lambda v: v['name']),
                 'unverified CodeBuild identity')
 
-    def recover(self, port, *, cancel=False):
-        """Read every page. A partial, missing or ambiguous match cannot release capacity."""
-        row = self.ledger.inspect(self.key)
-        require(row and row['digest'] == self.receipt['digest'], 'unknown reservation')
-        if row['status'] in ('expired', 'stopped'):
-            return row
-        if cancel:
-            # Fence a still-staging submit even if the provider has no visible
-            # launch yet. A later inventory pass must honor this intent too.
-            (self.job / 'cancelled').touch(mode=0o600, exist_ok=True)
+    def accept(self, data, row):
+        """Bind a reply to this build, request and attempt. Refuse it rather than guess an outcome."""
+        reply = decode(data)
+        require(set(reply) == {'kind', 'build', 'dispatch', 'stopped', 'reason', 'job'}
+                and reply['kind'] == RESULT and reply['build'] == self.arn(row['build'])
+                and reply['dispatch'] == row['dispatch'] and type(reply['stopped']) is bool
+                and reply['reason'] in REASONS, 'result is not from this build')
+        job = reply['job']
+        if job is None:
+            return reply
+        require(job['submission'] == self.key and job['digest'] == row['digest']
+                and job['placement'] == 'serverless' and job['deadline'] == self.plan['expires']
+                and re.fullmatch('[0-9a-f]{32}', job['attempt'])
+                and len(job['diagnostics']) <= MAX_DIAGNOSTICS, 'result is for another attempt')
+        source = identity(self.plan, self.key, job['attempt'])['source']
+        for event in job['diagnostics']:
+            require(all(event[k] == job[k] for k in ('attempt', 'submission', 'digest'))
+                    and event['sourceDigest'] == source and len(event['message']) <= 480
+                    and event['path'] in self.plan['manifest']['files'], 'stale diagnostic')
+        if job['state'] == 'complete' and job['outcome'] in ('success', 'compile-error'):
+            check_receipt(self.plan, job)
+            require(job['outcome'] == 'success' or job['diagnostics'], 'compile error without a diagnostic')
+        else:
+            require('check' not in job, 'receipt without a completed check')
+        return reply
+
+    def report(self, row, pending=(), provider=None):
+        """`status` is the reservation. Only `result.job` can say whether the check passed."""
+        data = self.ledger.result(row['dispatch'])
+        return dict(row, provider=provider, pending=list(pending),
+                    result=self.accept(data, row) if data else None)
+
+    def find(self, port, row):
+        """Read every page. A partial or ambiguous match cannot identify the launch."""
         found = []
         tokens = set()
         args = dict(projectName=self.project)
@@ -142,27 +195,92 @@ class CodeBuild:
             tokens.add(token)
             args['nextToken'] = token
         require(len(found) == 1, 'missing or ambiguous launch; retain reservation')
-        build = found[0]
-        current = self.ledger.reconcile(self.key, row['dispatch'], row['digest'], build['id'])
-        if build['buildComplete'] is not True or build['buildStatus'] not in (
-                'SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT'):
-            if os.path.lexists(self.job / 'cancelled'):
+        return found[0]
+
+    def remaining(self, port, arn, dispatch):
+        left = port.inventory(arn, dispatch)
+        require(set(left) == {'arn', 'dispatch', 'objects', 'uploads', 'logs'}
+                and (left['arn'], left['dispatch']) == (arn, dispatch), 'inventory is for another build')
+        return [kind for kind in ('objects', 'uploads', 'logs') if left[kind] != []]
+
+    def recover(self, port, *, cancel=False, force=False):
+        """Inspect, or cancel. Capacity returns only with a stop receipt and confirmed cleanup."""
+        row = self.ledger.inspect(self.key)
+        require(row and row['digest'] == self.receipt['digest'], 'unknown reservation')
+        dispatch = row['dispatch']
+        if row['status'] in ('expired', 'stopped'):
+            return self.report(row)
+        port.owned()
+        if cancel:
+            # Fence a still-staging submit even if the provider has no visible
+            # launch yet. A later inventory pass must honor this intent too.
+            (self.job / 'cancelled').touch(mode=0o600, exist_ok=True)
+        if row['status'] == 'unknown':
+            require(self.withdrawn(), 'launch was not requested; submit may still be staging, or cancel it')
+            self.ledger.withdraw(dispatch)
+            row = self.ledger.inspect(self.key)
+        if row['status'] == 'withdrawn':
+            port.discard(dispatch, ['input'])
+            pending = self.remaining(port, None, dispatch)
+            if not pending:
+                self.ledger.release(dispatch)
+            return self.report(self.ledger.inspect(self.key), pending)
+        if self.withdrawn() and self.ledger.result(dispatch) is None:
+            # Even a launch that is not visible yet must find this before it starts work.
+            port.cancel(dispatch)
+        build = self.find(port, row)
+        status = build['buildStatus']
+        row = self.ledger.reconcile(self.key, dispatch, row['digest'], build['id'])
+        if build['buildComplete'] is not True or status not in TERMINAL:
+            if force:
                 port.stop_build(id=build['id'])
-            return current
-        # Provider status is necessary but not sufficient. The independent
-        # cleanup observer must bind evidence to this exact attempt.
-        proof = port.inventory(build['arn'], row['dispatch'])
-        require(proof == dict(arn=build['arn'], dispatch=row['dispatch'], stopped=True,
-                              objects=[], uploads=[], logs=[]) and proof['stopped'] is True,
-                'physical stop or private cleanup unconfirmed')
-        self.ledger.settle(self.key, build['id'], True)
-        return self.ledger.inspect(self.key)
+            return self.report(row, ['build'], status)
+        data = self.ledger.result(dispatch)
+        if data is None:
+            data = port.result(dispatch)
+            if data is not None:
+                self.accept(data, row)
+                self.ledger.result(dispatch, data)
+        port.discard(dispatch, ['input', 'cancel'] + (['result'] if data is not None else []))
+        # The provider's terminal status is necessary but not sufficient. The supervisor separately
+        # accounts for every container on this build's engine.
+        stopped = data is not None and self.accept(data, row)['stopped']
+        pending = ([] if stopped else ['stop receipt']) + self.remaining(port, build['arn'], dispatch)
+        if not pending:
+            self.ledger.settle(self.key, build['id'], True)
+        return self.report(self.ledger.inspect(self.key), pending, status)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('submission')
+    parser.add_argument('--live', choices=('submit', 'inspect', 'cancel'),
+                        help='act on AWS; the default is an offline preview')
+    parser.add_argument('--profile', help='AWS CLI profile; required with --live')
+    parser.add_argument('--force', action='store_true',
+                        help='with cancel, also stop the build; without a receipt its slot stays held')
+    args = parser.parse_args()
+    root = Path.home() / '.wharfie-builder'
+    if args.live is None:
+        require(not args.profile and not args.force, 'preview takes no provider options')
+        print(json.dumps(CodeBuild(root, args.submission, preview_only=True).preview(), indent=2))
+        return 0
+    gate()
+    require(args.profile, 'live operations require --profile')
+    require(not args.force or args.live == 'cancel', 'only cancel can force a stop')
+    port = Port(root, profile=args.profile)
+    controller = CodeBuild(root, args.submission)
+    if args.live == 'submit':
+        result = controller.report(controller.submit(port))
+    else:
+        result = controller.recover(port, cancel=args.live == 'cancel', force=args.force)
+    print(json.dumps(result, indent=2))
+    return 0 if result['status'] in ('stopped', 'expired') else 3
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('submission')
-    args = parser.parse_args()
     os.umask(0o077)
-    controller = CodeBuild(Path.home() / '.wharfie-builder', args.submission, preview_only=True)
-    print(json.dumps(controller.preview(), indent=2))
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        sys.exit(f'refused or unresolved: {str(exc)[:480]}')

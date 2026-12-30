@@ -1,0 +1,148 @@
+"""Hosted Linux only: run the real supervisor image against a fake provider with no network.
+
+This exercises the nested engine, embedded worker, result and controller. It proves nothing about
+CodeBuild's role, metadata endpoint, network, stop or cleanup.
+"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from codebuild import CodeBuild
+from codebuild_image import stage
+from dispatch import encode
+from provision import TEMPLATE
+from worker import FIXTURE, MIB, TARGET, require
+
+
+ACCOUNT, REGION, PROJECT = '111111111111', 'us-east-1', 'wharfie-proof'
+INSIDE = '''
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, '/opt/wharfie/experiments/builders')
+from codebuild_supervisor import Engine, launch, spawn, supervise
+
+class Files:
+    def get(self, key, limit):
+        return (Path('/proof') / key).read_bytes()
+    def exists(self, key):
+        return (Path('/proof') / key).exists()
+    def put_once(self, key, data):
+        with (Path('/proof') / key).open('xb') as stream:
+            stream.write(data)
+
+with tempfile.TemporaryDirectory() as root:
+    status = supervise(launch(os.environ), Files(), Engine(), spawn, Path(root))
+sys.exit(status)
+'''
+
+
+class Local:
+    """A directory for the bucket and one synchronous privileged container per build."""
+
+    def __init__(self, bucket, image):
+        self.bucket, self.image, self.build = bucket, image, None
+
+    def ready(self):
+        pass
+
+    owned = ready
+
+    def put_once(self, _, key, data):
+        path = self.bucket / key
+        path.parent.mkdir(exist_ok=True)
+        with path.open('xb') as stream:
+            stream.write(data)
+
+    def start_build(self, **params):
+        key = f'{PROJECT}:{uuid.uuid4()}'
+        arn = f'arn:aws:codebuild:{REGION}:{ACCOUNT}:build/{key}'
+        env = {v['name']: v['value'] for v in params['environmentVariablesOverride']}
+        env.update(CODEBUILD_BUILD_ARN=arn, AWS_REGION=REGION,
+                   CODEBUILD_START_TIME=str(int(time.time() * 1000)))
+        status = subprocess.run(
+            ['docker', 'run', '--rm', '--privileged', '--network=none', '--volume', f'{self.bucket}:/proof',
+             *(f'--env={k}={v}' for k, v in env.items()), '--entrypoint=/usr/bin/python3', self.image,
+             '-E', '-s', '-B', '-c', INSIDE], timeout=1000).returncode
+        source = json.loads(TEMPLATE.read_bytes())['Resources']['Project']['Properties']['Source']
+        off = dict(status='DISABLED')
+        self.build = dict(
+            id=key, arn=arn, projectName=PROJECT, buildComplete=True,
+            buildStatus='FAILED' if status else 'SUCCEEDED', logs=dict(cloudWatchLogs=off, s3Logs=off),
+            serviceRole=f'arn:aws:iam::{ACCOUNT}:role/{PROJECT}-supervisor',
+            source=dict(type='NO_SOURCE', buildspec=source['BuildSpec']),
+            queuedTimeoutInMinutes=5, timeoutInMinutes=params['timeoutInMinutesOverride'],
+            environment=dict(image=params['imageOverride'], type='LINUX_CONTAINER', privilegedMode=True,
+                             computeType='BUILD_GENERAL1_MEDIUM',
+                             environmentVariables=params['environmentVariablesOverride']))
+        return dict(build=self.build)
+
+    def list_builds_for_project(self, **_):
+        return dict(ids=[self.build['id']])
+
+    def batch_get_builds(self, **_):
+        return dict(builds=[self.build])
+
+    def result(self, dispatch):
+        path = self.bucket / dispatch / 'result'
+        return path.read_bytes() if path.exists() else None
+
+    def discard(self, dispatch, names):
+        for name in names:
+            (self.bucket / dispatch / name).unlink(missing_ok=True)
+
+    def inventory(self, arn, dispatch):
+        return dict(arn=arn, dispatch=dispatch, uploads=[], logs=[],
+                    objects=[p.name for p in (self.bucket / dispatch).iterdir()])
+
+
+def prove(root, client, image, base):
+    worker = stage(image, root / 'context')
+    subprocess.check_call(['docker', 'build', '--file', Path(__file__).parent / 'serverless/Supervisorfile',
+                           '--build-arg', 'BASE=' + base, '--iidfile', root / 'image', root / 'context'])
+    supervisor = (root / 'image').read_text().strip()
+    # The installed entrypoint must exist and refuse to start without a CodeBuild launch.
+    refused = subprocess.run(['docker', 'run', '--rm', '--network=none', supervisor,
+                              '/opt/wharfie/codebuild-supervisor'], capture_output=True, timeout=60)
+    require((refused.returncode, refused.stdout, refused.stderr) == (1, b'', b''), 'unexpected entrypoint')
+    state, app, bucket = root / '.wharfie-builder', root / 'app', root / 'bucket'
+    state.mkdir(mode=0o700)
+    bucket.mkdir()
+    shutil.copytree(FIXTURE, app, ignore=shutil.ignore_patterns('target'))
+    (state / 'serverless.json').write_bytes(encode(dict(
+        destination=f'{ACCOUNT}/{REGION}', image=worker, target=TARGET, max_seconds=900, max_bytes=MIB,
+        micros_per_second=1)))
+    # The digest names no registry image here: Local runs the image built above.
+    (state / 'codebuild.json').write_bytes(encode(dict(
+        project=PROJECT, supervisor=supervisor.removeprefix('sha256:'), bucket='local-fixture', slots=1,
+        allowance=1800, quantum=60, minimum=60)))
+    main = app / 'src/main.rs'
+    original = main.read_text()
+    require(original.count('input.words.len()') == 1, 'unexpected fixture')
+    for key, text, outcome in [('broken', original.replace('words.len()', 'words.lun()'), 'compile-error'),
+                               ('fixed', original, 'success')]:
+        main.write_text(text)
+        subprocess.check_call([client, 'check', '--remote', '--for-dispatch', '--submission', key],
+                              cwd=app, env={'HOME': str(root), 'PATH': ''}, stdout=subprocess.DEVNULL)
+        controller, port = CodeBuild(state, key), Local(bucket, supervisor)
+        controller.submit(port)
+        report = controller.recover(port)
+        print(json.dumps(report))
+        job = report['result'] and report['result']['job']
+        require(report['status'] == 'stopped' and not report['pending'] and job['outcome'] == outcome,
+                'unexpected result')
+        require(outcome == 'success' or any(d['path'] == 'src/main.rs' and d['code'] == 'E0599'
+                                            for d in job['diagnostics']), 'missing diagnostic')
+        controller.ledger.db.close()
+
+
+if __name__ == '__main__':
+    require(os.environ.get('GITHUB_ACTIONS') == 'true', 'requires disposable hosted Linux')
+    with tempfile.TemporaryDirectory() as directory:
+        prove(Path(directory), Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3])
