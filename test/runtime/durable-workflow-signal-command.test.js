@@ -453,6 +453,33 @@ describe('durable workflow signal command', () => {
     expect(processRef.exitCode).toBe(1);
   });
 
+  it.each([
+    '{"orderId":9007199254740993}',
+    '{"approved":false,"approved":true}',
+    '{"orders":[{"id":1,"id":2}]}',
+  ])('refuses a payload that parsing changes: %s', async (payload) => {
+    const output = outputHarness();
+    const deliverSignal = jest.fn(async () => acceptedResult());
+    const processRef = { exitCode: undefined };
+    const command = createDurableWorkflowSignalCommand({
+      deliverSignal,
+      output,
+      processRef,
+    });
+
+    await command.parseAsync(argv(signalArgs(payload)));
+
+    expect(deliverSignal).not.toHaveBeenCalled();
+    expect(output.failure).toHaveBeenCalledTimes(1);
+    expect(output.failure.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        message:
+          'Invalid signal payload JSON: it repeats a key or contains a number that would lose precision. Send long numbers as strings.',
+      }),
+    );
+    expect(processRef.exitCode).toBe(1);
+  });
+
   it.each(['source', 'packaged'])(
     'redacts malformed payload JSON on the %s surface before identity or delivery',
     async (surface) => {

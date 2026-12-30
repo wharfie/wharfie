@@ -274,6 +274,12 @@ while offline. The receipt contains the exact app revision and derived run ID;
 reuse the idempotency key only with the identical activity, input, and caller
 metadata. It does not imply that physical execution has begun.
 
+Durable activity runs, `submit`, [`start`](#start-a-durable-workflow) and
+[`signal`](#deliver-the-current-workflow-signal) refuse JSON options that
+repeat a key or contain a number that would be rounded, before anything is
+recorded. Quote 64-bit IDs and other long numbers, as in
+`--input '{"orderId":"9007199254740993"}'`.
+
 ## Serve local MCP tools
 
 Add `mcp.tools` to let a Model Context Protocol client launch the executable

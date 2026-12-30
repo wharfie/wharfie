@@ -3,10 +3,12 @@ import { readFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
+import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
 import { ExecutionLedgerRunConflictError } from '../../lib/ledger/execution-ledger-contract.js';
 import { createCanonicalJsonSha256Id } from '../content-id.js';
 
 const BODY_LIMIT = 64 * 1024;
+const DEPTH_LIMIT = 64;
 const TLS_HANDSHAKE_TIMEOUT_MS = 5_000;
 const RESPONSE_DRAIN_GRACE_MS = 1_000;
 
@@ -27,7 +29,7 @@ class RequestError extends Error {
  */
 function validateInput(value, depth) {
   if (
-    depth > 64 ||
+    depth > DEPTH_LIMIT ||
     (typeof value === 'number' &&
       (!Number.isFinite(value) || Object.is(value, -0)))
   ) {
@@ -61,8 +63,11 @@ async function readInput(request) {
     chunks.push(chunk);
   }
   try {
-    const value = JSON.parse(
+    const value = parseLosslessJson(
       new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)),
+      'webhook',
+      // validateInput allows an empty container at the limit itself.
+      DEPTH_LIMIT + 1,
     );
     validateInput(value, 0);
     return value;

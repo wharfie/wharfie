@@ -77,6 +77,16 @@ invalid input or missing delivery ID `400`; oversized bodies `413`; unsupported
 media types `415`. A `503` means admission could not be confirmed: retry with
 the same delivery key and input.
 
+A body also returns `400`, and starts nothing, if parsing it would lose data:
+
+- An object repeats a key, at any depth.
+- A number would be rounded. For example, `9007199254740993` would become
+  `9007199254740992`.
+
+Have the sender quote 64-bit IDs and numbers with more than 15 significant
+digits, such as timestamps in nanoseconds: `"orderId":"9007199254740993"`.
+Sending the same body again can't succeed.
+
 ## Configure an installed Linux service
 
 `service install` does not copy your shell environment. **Don't add a systemd

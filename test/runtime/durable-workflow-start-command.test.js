@@ -902,6 +902,30 @@ describe('durable workflow start command', () => {
       'Invalid caller metadata JSON.',
     ],
     [
+      'an input number that parsing would round',
+      [
+        '--workflow',
+        WORKFLOW_ID,
+        '--idempotency-key',
+        'rounded-input',
+        '--input',
+        '{"orderId":9007199254740993}',
+      ],
+      'Invalid input JSON: it repeats a key or contains a number that would lose precision.',
+    ],
+    [
+      'a repeated caller metadata key',
+      [
+        '--workflow',
+        WORKFLOW_ID,
+        '--idempotency-key',
+        'repeated-metadata',
+        '--caller-metadata',
+        '{"requestId":"first","requestId":"second"}',
+      ],
+      'Invalid caller metadata JSON: it repeats a key or contains a number that would lose precision.',
+    ],
+    [
       'array caller metadata',
       [
         '--workflow',

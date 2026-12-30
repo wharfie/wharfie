@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 
+import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
 import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
 import {
   WorkflowCursorDisposition,
@@ -113,13 +114,10 @@ function parseSignalPayload(value) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new TypeError('--payload must contain JSON.');
   }
-  let parsed;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new Error('Invalid signal payload JSON.');
-  }
-  return cloneJsonValue(parsed, 'Workflow signal payload');
+  return cloneJsonValue(
+    parseLosslessJson(value, 'signal payload'),
+    'Workflow signal payload',
+  );
 }
 
 /**
