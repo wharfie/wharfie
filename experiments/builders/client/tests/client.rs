@@ -367,12 +367,43 @@ fn refuses_directory_links_special_files_and_unsupported_modes() {
     f.refuses_source();
     drop(socket);
     fs::remove_file(f.app.join("src/pipe")).unwrap();
-    fs::set_permissions(
-        f.app.join("src/main.rs"),
-        fs::Permissions::from_mode(0o4755),
-    )
-    .unwrap();
-    f.refuses_source();
+
+    let main = f.app.join("src/main.rs");
+    let chmod = |mode| fs::set_permissions(&main, fs::Permissions::from_mode(mode));
+    let mode = || fs::metadata(&main).unwrap().permissions().mode() & 0o7777;
+    let accepts_ordinary_file = || {
+        assert_eq!(mode(), 0o755);
+        let plan = f.ok(&["plan", "check", "--remote"]);
+        assert_eq!(
+            plan["plan"]["manifest"]["files"]["src/main.rs"]["mode"],
+            0o755
+        );
+    };
+    chmod(0o755).unwrap();
+    accepts_ordinary_file();
+
+    // chmod can fail or succeed without keeping a special bit. Only a mode
+    // read back from the file proves that the client had something to refuse.
+    let mut retained = 0;
+    let mut attempts = Vec::new();
+    for requested in [0o1755, 0o2755, 0o4755] {
+        let result = chmod(requested);
+        let observed = mode();
+        attempts.push(format!("{requested:o} -> {observed:o} ({result:?})"));
+        if observed == requested {
+            retained += 1;
+            f.refuses_source();
+            chmod(0o755).unwrap();
+        }
+        // Either the bit was dropped or it was just cleared. Nothing else
+        // about the file may explain a refusal.
+        accepts_ordinary_file();
+    }
+    assert!(
+        retained > 0,
+        "filesystem keeps no special mode bits, so their refusal is untested; \
+         set TMPDIR to one that does: {attempts:?}"
+    );
 }
 
 #[test]
