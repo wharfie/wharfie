@@ -106,6 +106,10 @@ class Supervisor:
                         row['artifact'] = receipt
             return row
 
+    def engine(self):
+        return subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
+                                       text=True, timeout=30).strip()
+
     def execute(self, attempt):
         row = self.db.execute('SELECT packet FROM payloads WHERE attempt=?', (attempt,)).fetchone()
         if not row or not row[0]:
@@ -113,8 +117,12 @@ class Supervisor:
         job, packet, receipt, plan = unpack(self.root, row[0], self.profile, self.placement)
 
         def created(container):
-            self.db.execute('''UPDATE payloads SET container=?,engine=(SELECT engine FROM service)
-                               WHERE attempt=?''', (container, attempt))
+            # Don't attribute a new container to a stale engine from daemon startup.
+            engine = self.engine()
+            require(engine and engine == self.db.execute('SELECT engine FROM service').fetchone()[0],
+                    'wrong Docker engine')
+            self.db.execute('UPDATE payloads SET container=?,engine=? WHERE attempt=?',
+                            (container, engine, attempt))
 
         def emit(event):
             self.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, encode(event)))
@@ -142,7 +150,7 @@ class Supervisor:
         return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
                    packet=packet, workspace=self.root, created=created, publish=publish)
 
-    def remove(self, container, same_engine):
+    def remove(self, container, origin):
         try:
             removed = subprocess.check_output(['docker', 'rm', '-f', container],
                                               text=True, timeout=30).strip()
@@ -151,11 +159,12 @@ class Supervisor:
         if removed != container:
             # A crash can lose the reply to a removal that worked. IDs are never
             # reused, so absence of this exact ID on its own engine proves the stop.
-            require(same_engine and subprocess.check_output(
+            require(subprocess.check_output(
                 ['docker', 'ps', '-aq', '--no-trunc', '--filter', 'id=' + container],
-                text=True, timeout=30).strip() == '', 'unconfirmed removal')
+                text=True, timeout=30).strip() == '' and self.engine() == origin,
+                'unconfirmed removal')
 
-    def recover(self, engine=None):
+    def recover(self, engine):
         # Exclusive daemon lock acquired; no old supervisor may still start a container.
         for key, attempt, container, origin in self.db.execute('''
                 SELECT submission,attempt,container,engine
@@ -163,10 +172,12 @@ class Supervisor:
             if not container:
                 continue  # lost create reply: never infer a stop from a name lookup
             try:
-                require(origin == engine, 'wrong Docker engine')
-                self.remove(container, bool(engine) and engine == origin)
-                for path in self.root.glob('source-' + attempt + '-*'):
-                    shutil.rmtree(path)
+                require(origin and origin == engine, 'wrong Docker engine')
+                self.remove(container, origin)
+                # glob can report an empty result on a failed directory scan.
+                for path in self.root.iterdir():
+                    if path.name.startswith('source-' + attempt + '-'):
+                        shutil.rmtree(path)
                 self.ledger.settle(key, attempt, 'worker-error', stopped=True)
             except (OSError, ValueError, subprocess.SubprocessError):
                 print('unresolved attempt', attempt, file=sys.stderr)
@@ -192,8 +203,8 @@ class Supervisor:
 
     def serve_locked(self):
         self.db.execute('UPDATE service SET heartbeat=0')
-        engine = subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
-                                         text=True, timeout=30).strip()
+        engine = self.engine()
+        require(engine, 'missing Docker engine identity')
         self.recover(engine)
         qualify(self.profile['image'], self.config.get('seed'))
         self.db.execute('UPDATE service SET engine=?', (engine,))

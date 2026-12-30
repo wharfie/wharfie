@@ -12,13 +12,13 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from artifact.receive import HEADER, LOADER, PROGRAM
 from dispatch import check_receipt, decode, encode, pack, recording
 from remote import Host
 from supervisor import Supervisor
-from worker import FIXTURE, MIB, TARGET, sha, snapshot
+from worker import CHECK, DISPATCH, FIXTURE, MIB, TARGET, sha, snapshot
 
 
 HERE = Path(__file__).resolve().parent
@@ -58,6 +58,8 @@ class Dispatch(unittest.TestCase):
         (self.state / 'host-forge.ssh.json').write_bytes(encode(cfg))
         self.service = Supervisor(self.server, initialize=True)
         self.addCleanup(self.service.db.close)
+        self.service.db.execute("UPDATE service SET engine='original'")
+        self.service.engine = Mock(return_value='original')
         self.service.tick()
         popen = subprocess.Popen
 
@@ -284,6 +286,64 @@ class Dispatch(unittest.TestCase):
             self.service.ledger.retire(revoke=True)
             self.assertNotIn('check', host.request('inspect'))
 
+    def queued_check(self):
+        """Admit fixture bytes directly for supervisor faults independent of the recorder."""
+        files, blobs = {}, {}
+        for name in ('Cargo.lock', 'Cargo.toml', 'src/app.json', 'src/main.rs'):
+            data = (self.app / name).read_bytes()
+            files[name] = dict(sha256=sha(data), mode=0o644, size=len(data))
+            blobs[sha(data)] = base64.b64encode(data).decode()
+        manifest = dict(files=files, excluded=[sha(b'[]')], bytes=sum(f['size'] for f in files.values()))
+        plan = dict(recipe=CHECK, policy=DISPATCH, placement='host-forge', profile=self.config['profile'],
+                    manifest=manifest, expires=int(time.time()) + 600)
+        request = encode(plan)
+        receipt = dict(kind='wharfie.builder.job', schemaVersion=1, submission='Job',
+                       placement='host-forge', digest=sha(request), state='recorded')
+        return self.service.admit(encode(dict(request=request.decode(), receipt=receipt, blobs=blobs)))
+
+    def test_changed_engine_cannot_start_under_the_old_identity(self):
+        row = self.queued_check()
+        self.service.engine.return_value = 'replacement'
+        with patch('worker.subprocess.check_output', return_value='d' * 64), \
+                patch('worker.subprocess.Popen') as start, patch('worker.consume'), \
+                self.assertRaisesRegex(ValueError, 'wrong Docker engine'):
+            self.service.execute(row['attempt'])
+        start.assert_not_called()
+        self.assertEqual(self.service.ledger.inspect('Job')['outcome'], 'worker-error')
+
+    @unittest.skipIf(os.getuid() == 0, 'requires ordinary directory permissions')
+    def test_restart_must_confirm_inventory_and_engine_before_releasing(self):
+        row = self.queued_check()
+        attempt = row['attempt']
+        self.assertTrue(self.service.ledger.claim('Job', attempt))
+        self.service.db.execute("UPDATE payloads SET container=?,engine='original' WHERE attempt=?",
+                                ('d' * 64, attempt))
+        staged = self.server / ('source-' + attempt + '-partial')
+        staged.mkdir()
+        svc = Supervisor(self.server)
+        self.addCleanup(svc.db.close)
+        svc.inspect('Job', row['digest'], cancel=True)
+        with patch('supervisor.subprocess.check_output', return_value=''), \
+                patch.object(svc, 'engine', return_value='replacement') as engine:
+            # The engine changed after startup; an empty listing there proves nothing.
+            svc.recover('original')
+            self.assertEqual(svc.ledger.inspect('Job')['releases'], 0)
+            self.assertTrue(staged.exists())
+            engine.return_value = 'original'
+            # Search and update the ledger, but fail to enumerate staged sources.
+            self.server.chmod(0o300)
+            try:
+                svc.recover('original')
+            finally:
+                self.server.chmod(0o700)
+            self.assertEqual(svc.ledger.inspect('Job')['releases'], 0)
+            self.assertTrue(staged.exists())
+            svc.recover('original')
+        self.assertFalse(staged.exists())
+        result = svc.ledger.inspect('Job')
+        self.assertEqual((result['attempt'], result['state'], result['releases']),
+                         (attempt, 'cancelled', 1))
+
     def test_restart_holds_until_exact_removal_and_source_cleanup(self):
         host = self.record()
         row = self.service.admit(pack(host.job, host.receipt, host.profile, host.placement))
@@ -297,8 +357,8 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(svc.inspect('Job', host.digest, True)['state'], 'stopping')
         self.assertEqual(svc.ledger.inspect('Job')['releases'], 0)
         with patch('supervisor.subprocess.check_output', return_value='d' * 64) as remove:
-            svc.recover()
-            svc.recover()
+            svc.recover('original')
+            svc.recover('original')
             remove.assert_called_once_with(['docker', 'rm', '-f', 'd' * 64], text=True, timeout=30)
         self.assertEqual(svc.ledger.inspect('Job')['state'], 'cancelled')
         self.assertEqual(svc.ledger.inspect('Job')['releases'], 1)
@@ -344,7 +404,9 @@ class Dispatch(unittest.TestCase):
         held = ('claimed', None, 0)
         self.assertEqual(serve('other'), held)
         self.assertEqual(serve('other'), held)  # a later engine must not adopt the old attempt
-        self.assertEqual(serve(''), held)
+        with self.assertRaisesRegex(ValueError, 'missing Docker engine'):
+            serve('')
+        self.assertEqual(self.service.ledger.inspect('Job')['releases'], 0)
         self.assertEqual(serve('original', listed='d' * 64), held)
         self.assertEqual(serve('original', status=1), ('complete', 'worker-error', 1))
 
