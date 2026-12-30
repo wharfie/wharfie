@@ -531,7 +531,6 @@ describe('compileApplicationRevision', () => {
 
   it.each([
     'export type Hook = (require: string) => void; export const load = require as Hook;',
-    'export { require };',
     "export { require } from './loader.js'; export const load = (id: string) => require(id);",
     "import { require as load } from './loader.js'; export const greet = () => load(require);",
     'function load() {} export { load as require }; export const native = [require];',
@@ -547,6 +546,31 @@ describe('compileApplicationRevision', () => {
       ).toThrow(/native require as a value|runtime-computed require/);
     }
   });
+
+  // Without a declaration the export is a syntax error, so the parser refuses
+  // it first. An ambient declaration parses, but still names Node's loader.
+  it.each([
+    {
+      stage: 'parser',
+      source: 'export { require };',
+      expected: /could not be parsed .*: Export 'require' is not defined/,
+    },
+    {
+      stage: 'reference audit',
+      source:
+        'declare const require: (name: string) => unknown; export { require };',
+      expected: /references Node's native require as a value/,
+    },
+  ])(
+    'refuses an exported native require in the $stage',
+    ({ source, expected }) => {
+      for (const prepared of [false, true]) {
+        expect(() =>
+          auditPortableJavaScriptText(source, 'src/activity.ts', prepared),
+        ).toThrow(expected);
+      }
+    },
+  );
 
   it('allows graph-visible literal imports and locally shadowed loader names', async () => {
     const appDir = await makeAppFixture();

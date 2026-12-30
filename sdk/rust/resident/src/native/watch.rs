@@ -158,9 +158,14 @@ impl<'a> Watch<'a> {
 /// Ask about writing to this pipe. Only then does macOS tell that nobody can
 /// read from it any more, which it calls a hangup and Linux an error.
 fn state(input: &File) -> PollFlags {
+    probe(input).1
+}
+
+/// Also return what poll(2) answered, so that a failed test can show it.
+fn probe(input: &File) -> (rustix::io::Result<usize>, PollFlags) {
     let mut pipe = [PollFd::new(input, PollFlags::OUT)];
-    let _ = poll(&mut pipe, Some(&Timespec::default()));
-    pipe[0].revents()
+    let answer = poll(&mut pipe, Some(&Timespec::default()));
+    (answer, pipe[0].revents())
 }
 
 /// The one control frame. The operator's request stays in the ledger, and the
@@ -189,6 +194,7 @@ mod tests {
         io::{self, Read},
         os::fd::OwnedFd,
         path::Path,
+        thread,
     };
 
     #[test]
@@ -228,7 +234,22 @@ mod tests {
         let input = File::from(OwnedFd::from(writer));
         assert_eq!(state(&input), PollFlags::OUT);
         drop(reader);
-        assert!(state(&input).intersects(CLOSED));
+        // A watch asks again at every tick. It has to notice within the grace,
+        // or a cancellation could stop an activity that has already replied.
+        // Read the clock first, so that a busy host can't skip the last probe.
+        let dropped = Instant::now();
+        for count in 1.. {
+            let waited = dropped.elapsed();
+            let (answer, flags) = probe(&input);
+            if flags.intersects(CLOSED) {
+                break;
+            }
+            assert!(
+                waited < GRACE,
+                "no ERR or HUP in probe {count} after {waited:?}: poll {answer:?}, {flags:?}"
+            );
+            thread::sleep(TICK);
+        }
         // A guard puts this in place of a pipe that it had to close, which must
         // not look as if the activity had replied.
         let nowhere = File::options().write(true).open("/dev/null")?;

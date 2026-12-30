@@ -2499,6 +2499,71 @@ try {
     }
   });
 
+  it('refuses an exact artifact its owner cannot execute before publishing anything', async () => {
+    const dir = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-package-not-executable-'),
+    );
+    const outputDir = path.join(dir, 'dist');
+    const targets = [
+      {
+        nodeVersion: process.versions.node,
+        platform: 'linux',
+        architecture: 'x64',
+      },
+      {
+        nodeVersion: process.versions.node,
+        platform: 'linux',
+        architecture: 'arm64',
+      },
+    ];
+
+    try {
+      await writeTransactionalPackageApp(dir, 'not-executable-demo', targets);
+      jest.spyOn(ActorSystem.prototype, 'reconcile').mockImplementation(
+        /** @this {ActorSystem} */ async function () {
+          const buildDir = path.join(dir, '.wharfie', 'mock-builds');
+          await prepareMockArtifactProvenance(this, buildDir);
+          for (const resource of this.getResources()) {
+            if (!(resource instanceof SeaBuild)) continue;
+            const sourcePath = path.join(buildDir, resource.name);
+            await fsp.writeFile(sourcePath, `artifact-${resource.name}`);
+            resource._setUNSAFE('binaryPath', sourcePath);
+          }
+        },
+      );
+
+      const first = await packageLocalApp({ dir, outputDir });
+      const [missing, kept] = first.artifacts;
+      const keptBytes = await fsp.readFile(kept.path);
+      // Leave work that a late refusal would already have published: the
+      // whole first target, and the record of the second.
+      await fsp.rm(missing.path);
+      await fsp.rm(missing.recordPath);
+      await fsp.rm(kept.recordPath);
+      const link = jest.spyOn(fsp, 'link');
+
+      for (const mode of [0o644, 0o655]) {
+        await fsp.chmod(kept.path, mode);
+        await expect(packageLocalApp({ dir, outputDir })).rejects.toThrow(
+          `Artifact destination '${kept.path}' already holds this exact package, but its owner cannot execute it.`,
+        );
+        expect(link).not.toHaveBeenCalled();
+        expect(await fsp.readdir(outputDir)).toEqual([kept.fileName]);
+        expect((await fsp.stat(kept.path)).mode & 0o777).toBe(mode);
+        expect(await fsp.readFile(kept.path)).toEqual(keptBytes);
+      }
+
+      // A narrower mode that the owner can still execute is reused as it is.
+      await fsp.chmod(kept.path, 0o700);
+      const repeated = await packageLocalApp({ dir, outputDir });
+      expect(repeated.artifacts).toEqual(first.artifacts);
+      expect((await fsp.stat(kept.path)).mode & 0o777).toBe(0o700);
+      expect((await fsp.stat(missing.path)).mode & 0o777).toBe(0o755);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('never overwrites a destination created after publication preflight', async () => {
     const dir = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-package-no-replace-'),

@@ -1056,6 +1056,17 @@ async function publishStagedArtifacts(transaction) {
           `Existing artifact '${artifact.fileName}' record sidecar`,
         );
       }
+      // Matching bytes are not a usable package if a copy or restore dropped
+      // the execute permission. Never change the mode of an existing file.
+      if (
+        process.platform !== 'win32' &&
+        artifact.target.platform !== 'win32' &&
+        !(destinationStats.mode & 0o100)
+      ) {
+        throw new Error(
+          `Artifact destination '${artifact.finalPath}' already holds this exact package, but its owner cannot execute it. Restore the permission with chmod 755, then package again.`,
+        );
+      }
     }
     publicationPlan.push({
       artifact,
