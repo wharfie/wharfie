@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "placement": "host-forge",
+  "host": "forge.invalid",
+  "port": 2222,
+  "user": "builder",
+  "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f",
+  "slots": 2,
+  "builds": false,
+  "profile": {
+    "destination": "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA",
+    "image": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": "x86_64-unknown-linux-gnu",
+    "max_seconds": 300,
+    "max_bytes": 1048576,
+    "micros_per_second": 250
+  }
+}

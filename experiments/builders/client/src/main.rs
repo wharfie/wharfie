@@ -1,4 +1,5 @@
-//! Local recording transport for the Wharfie builder experiment.
+//! Keep the original recorder and the opt-in SSH client on separate entry paths.
+mod live;
 mod snapshot;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,7 +18,7 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     destination: String,
@@ -135,7 +136,39 @@ fn save(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<serde_json::Value> {
+// Escape uppercase letters so distinct keys stay distinct on default APFS.
+fn job_name(key: &str) -> String {
+    let mut job = String::from("job-");
+    for c in key.chars() {
+        if c.is_ascii_uppercase() {
+            job.push('_');
+        }
+        job.push(c.to_ascii_lowercase());
+    }
+    job
+}
+
+fn check_workspace(root: &Path, state: &Path) -> Result<()> {
+    ensure!(
+        !state.starts_with(root) && !root.starts_with(state),
+        "state must be outside project"
+    );
+    if let Some(data) = env::var_os("WHARFIE_DATA_ROOT") {
+        let path = root.join(data);
+        let path = if path.try_exists()? {
+            path.canonicalize()?
+        } else {
+            path
+        };
+        ensure!(
+            !path.starts_with(root) && !root.starts_with(&path),
+            "runtime data overlaps project"
+        );
+    }
+    Ok(())
+}
+
+fn record() -> Result<serde_json::Value> {
     use serde_json::json;
     let mut args = env::args().skip(1);
     let op = args
@@ -189,15 +222,7 @@ fn run() -> Result<serde_json::Value> {
     let state = home.join(".wharfie-builder");
     trusted_dir(&state, 0o077)?;
     let state = state.canonicalize()?;
-    // Escape uppercase letters so distinct keys stay distinct on default APFS.
-    let mut job = String::from("job-");
-    for c in key.as_deref().unwrap_or("").chars() {
-        if c.is_ascii_uppercase() {
-            job.push('_');
-        }
-        job.push(c.to_ascii_lowercase());
-    }
-    let job = state.join(job);
+    let job = state.join(job_name(key.as_deref().unwrap_or("")));
     if matches!(op.as_str(), "inspect" | "cancel") {
         ensure!(
             key.is_some()
@@ -231,10 +256,7 @@ fn run() -> Result<serde_json::Value> {
         "dependency seed requires a check for dispatch"
     );
     let root = env::current_dir()?;
-    ensure!(
-        !state.starts_with(&root) && !root.starts_with(&state),
-        "state must be outside project"
-    );
+    check_workspace(&root, &state)?;
     let profile_path = state.join(format!("{placement}.json"));
     let profile: Profile = serde_json::from_slice(&read(&profile_path)?)?;
     ensure!(
@@ -254,18 +276,6 @@ fn run() -> Result<serde_json::Value> {
     } else {
         now()? + 600
     };
-    if let Some(data) = env::var_os("WHARFIE_DATA_ROOT") {
-        let path = root.join(data);
-        let path = if path.try_exists()? {
-            path.canonicalize()?
-        } else {
-            path
-        };
-        ensure!(
-            !path.starts_with(&root) && !root.starts_with(&path),
-            "runtime data overlaps project"
-        );
-    }
     let mut snapshot = snapshot::capture(&root, profile.max_bytes)?;
     if dispatch {
         // Nothing is saved yet. Later captures must equal this manifest, so
@@ -390,7 +400,16 @@ fn receipt(job: &Path, key: Option<String>, plan: &Plan) -> Result<serde_json::V
 }
 
 fn main() {
-    match run() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("host" | "ssh") => std::process::exit(live::run(&args)),
+        Some("--help" | "-h") if args.len() == 1 => return println!("{}", live::HELP),
+        Some("--version" | "-V") if args.len() == 1 => {
+            return println!("wharfie-builder {}", env!("CARGO_PKG_VERSION"));
+        }
+        _ => (),
+    }
+    match record() {
         Ok(receipt) => println!("{receipt}"),
         Err(error) => {
             // Keep local refusals bounded and separate from machine receipts.

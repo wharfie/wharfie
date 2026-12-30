@@ -395,15 +395,56 @@ class Dispatch(unittest.TestCase):
         with (self.server / 'daemon.lock').open('a') as lock, \
                 patch('supervisor.platform.system', return_value='Linux'), \
                 patch('supervisor.platform.machine', return_value='x86_64'), \
-                patch('supervisor.subprocess.check_output') as docker:
+                patch('supervisor.subprocess.check_output', return_value=b'[]') as docker:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with self.assertRaises(BlockingIOError):
                 self.service.serve()
             self.service.engine.assert_not_called()
             self.service.recover('original')
-            docker.assert_not_called()
+            docker.assert_called_once_with(['docker', 'container', 'inspect', 'wf-' + row['attempt']],
+                                           timeout=30)
         current = self.service.ledger.inspect('Job')
         self.assertEqual((current['state'], current['releases']), ('claimed', 0))
+
+    def test_lost_creation_requires_original_engine_label_mount_and_exact_removal(self):
+        _, row = self.queued_fixture()
+        attempt = row['attempt']
+        container = 'd' * 64
+        with patch('worker.subprocess.check_output', side_effect=TimeoutError('create')) as creation, \
+                self.assertRaises(TimeoutError):
+            self.service.execute(attempt)
+        args = creation.call_args.args[0]
+        label, value = args[args.index('--label') + 1].split('=')
+        source = args[args.index('--mount') + 1].split('src=')[1].split(',')[0]
+        mount = dict(Type='bind', Source=source, Destination='/source', RW=False)
+        info = dict(Id=container, Name='/wf-' + attempt, Image='sha256:' + self.config['profile']['image'],
+                    State=dict(Status='created', Running=False), Config=dict(Labels={label: value}),
+                    Mounts=[mount])
+        service = Supervisor(self.server)
+        self.addCleanup(service.db.close)
+        service.engine = Mock(return_value='original')
+        with patch('supervisor.subprocess.check_output') as docker:
+            service.recover('other')
+            docker.assert_not_called()
+            for bad in (dict(info, Config=dict(Labels={label: 'other'})),
+                        dict(info, Mounts=[dict(mount, Source=source + '-changed')]),
+                        dict(info, State=dict(Status='running', Running=True)),
+                        dict(info, Image='other'), dict(info, Id=container[:12])):
+                docker.return_value = encode([bad])
+                service.recover('original')
+                self.assertIsNone(service.held()[0]['container'])
+            self.assertTrue(all(c.args[0][1] == 'container' for c in docker.call_args_list))
+            docker.side_effect = [encode([info]), TimeoutError('rm')]
+            service.recover('original')
+            self.assertEqual(service.held()[0]['container'], container)
+            self.assertEqual(service.ledger.inspect('Job')['releases'], 0)
+            docker.side_effect = [container]
+            service.recover('original')
+            service.recover('original')
+            self.assertEqual(docker.call_args.args[0], ['docker', 'rm', '-f', container])
+        settled = service.ledger.inspect('Job')
+        self.assertEqual((settled['outcome'], settled['releases']), ('worker-error', 1))
+        self.assertEqual(service.held(), [])
 
     def test_changed_engine_cannot_start_under_the_old_identity(self):
         _, row = self.queued_fixture()

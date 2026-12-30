@@ -13,7 +13,7 @@ use std::{
 
 #[derive(Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
-    files: BTreeMap<String, Entry>,
+    pub(crate) files: BTreeMap<String, Entry>,
     excluded: BTreeSet<String>,
     bytes: usize,
 }
@@ -64,10 +64,10 @@ fn dispatch_path(path: &str) -> bool {
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
-struct Entry {
-    sha256: String,
+pub(crate) struct Entry {
+    pub(crate) sha256: String,
     mode: u32,
-    size: usize,
+    pub(crate) size: usize,
 }
 
 pub struct Snapshot {

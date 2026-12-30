@@ -1,0 +1,342 @@
+"""Offline host-kit cases. No Docker engine, compiler, sshd or private key."""
+
+import base64
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from dispatch import encode
+from host import bundle, prepare
+from host.placement import PROBE, preflight
+from supervisor import Supervisor
+from worker import BUILD, CHECK, DISPATCH, TARGET, sha
+
+
+KEY = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(range(32))
+PUBLIC = 'ssh-ed25519 ' + base64.b64encode(KEY).decode()
+PIN = 'SHA256:' + base64.b64encode(hashlib.sha256(KEY).digest()).decode().rstrip('=')
+IMAGE = '1a' * 32
+SEED = 'b7' * 32
+BASE = 'docker.io/library/buildpack-deps@sha256:' + '4' * 64
+
+
+class Installed(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.root = self.home / 'service'
+        self.key = self.home / 'host.pub'
+        self.key.write_text(PUBLIC + ' comment-not-for-export\n')
+        self.kit = self.home / 'installed kit'
+        self.tools = self.kit / 'experiments/builders'
+        self.app = self.kit / 'test/fixtures/apps/builder-count-words'
+        self.register = self.tools / 'host/register.py'
+        built = self.home / 'dist'
+        self.digest = self.cli(HERE / 'bundle.py', '--output', built).strip().decode()
+        built.rename(self.kit)
+
+    def cli(self, script, *args, body=b'', command='', refused=False):
+        # No inherited module search paths, executables or current checkout required.
+        result = subprocess.run([sys.executable, '-E', '-S', '-B', script, *args],
+                                env={'PATH': '', 'HOME': str(self.home), 'SSH_ORIGINAL_COMMAND': command},
+                                input=body, capture_output=True, cwd=self.home, timeout=10)
+        self.assertEqual(result.returncode, int(refused), result.stderr)
+        self.assertNotIn(b'Traceback', result.stderr)
+        return result.stdout
+
+    def init(self, *extra, name='forge', root=None, refused=False):
+        return self.cli(self.register, 'init', name, '--root', root or self.root,
+                        '--host-key', self.key, '--fingerprint', PIN, '--image', IMAGE,
+                        '--host', 'forge.example.org', '--port', '2202', '--user', 'builder',
+                        *extra, refused=refused)
+
+    def export(self, name='forge', refused=False):
+        output = self.home / f'{name}.json'
+        self.cli(self.register, 'export', name, '--root', self.root, '--output', output,
+                 refused=refused)
+        if not refused:
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            return json.loads(output.read_bytes())
+
+    def exchange(self, packet, refused=False):
+        lines = self.cli(self.tools / 'supervisor.py', self.root, 'exchange',
+                         body=encode(packet) + b'\n', refused=refused).splitlines()
+        self.assertEqual(len(lines), 1 if refused else 2)
+        if not refused:
+            return json.loads(lines[1])
+
+    def test_reproducible_closed_file_set_and_independent_checksums(self):
+        other = self.home / 'second'
+        old = os.umask(0o077)
+        try:
+            self.assertEqual(bundle.assemble(other), self.digest)
+        finally:
+            os.umask(old)
+        self.cli(HERE / 'bundle.py', '--output', self.kit, refused=True)
+        sums = (self.kit / 'SHA256SUMS').read_bytes()
+        self.assertEqual(hashlib.sha256(sums).hexdigest(), self.digest)
+        entries = {}
+        for line in sums.decode().splitlines():
+            checksum, path = line.split('  ')
+            entries[path] = checksum
+            self.assertEqual(hashlib.sha256((self.kit / path).read_bytes()).hexdigest(), checksum)
+            self.assertEqual((self.kit / path).stat().st_mode, (other / path).stat().st_mode)
+        self.assertEqual(set(entries), {'README.md', 'LICENSE'} |
+                         {f'experiments/builders/{p}' for p in (
+                             'artifact/receive.py', 'worker.py', 'supervisor.py', 'benchmark.py',
+                             'dispatch.py', 'host/placement.py', 'host/Hostfile', 'host/bundle.py',
+                             'host/prepare.py', 'host/register.py', 'host/wharfie-builder.service')} |
+                         {f'test/fixtures/apps/builder-count-words/{p}' for p in (
+                             'Cargo.lock', 'Cargo.toml', 'src/main.rs', 'src/app.json', '.gitignore')})
+        verify = (self.tools / 'host/bundle.py', '--verify', self.kit)
+        self.assertEqual(self.cli(*verify).strip().decode(), self.digest)
+        self.cli(self.tools / 'host/prepare.py', 'build', '--help')
+        (self.kit / 'extra').touch()
+        self.cli(*verify, refused=True)
+        (self.kit / 'extra').unlink()
+        (self.kit / 'README.md').write_text('changed')
+        self.cli(*verify, refused=True)
+        (self.kit / 'README.md').unlink()
+        (self.kit / 'README.md').symlink_to(other / 'README.md')
+        self.cli(*verify, refused=True)
+
+    def test_private_one_time_registration_matches_forced_probe(self):
+        self.init('--seed', SEED, '--slots', '3', '--max-seconds', '321',
+                  '--max-bytes', '90000', '--micros-per-second', '42')
+        self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
+        for path in ('jobs.sqlite', 'config.json', 'endpoint.json'):
+            self.assertEqual((self.root / path).stat().st_mode & 0o777, 0o600)
+        self.init(refused=True)
+        self.export('other', refused=True)
+        profile = dict(destination=PIN, target=TARGET, max_seconds=321, max_bytes=90000,
+                       image=IMAGE, micros_per_second=42)
+        expected = dict(schemaVersion=1, host='forge.example.org', user='builder', port=2202,
+                        public_key=PUBLIC, profile=profile, placement='host-forge', slots=3,
+                        builds=False, seed=SEED)
+        self.assertEqual(self.export(), expected)
+        self.export(refused=True)
+        answer = json.loads(self.cli(self.tools / 'supervisor.py', self.root, 'exchange', command=PROBE))
+        self.assertEqual(answer['state'], 'offline')
+        self.assertEqual(answer['recipes'], [CHECK])
+        preflight('forge', dict(expected, recipe=CHECK), hashlib.sha256(KEY).digest(), answer, control=True)
+        self.assertEqual((answer['slots'], answer['seed']), (3, SEED))
+        self.assertEqual(bundle.verify(self.kit), self.digest)
+
+    def test_wrong_key_endpoint_limits_and_unapproved_cargo_never_initialize(self):
+        for flag, bad in [('--fingerprint', 'SHA256:' + sha(KEY)), ('--fingerprint', PIN + '='),
+                          ('--host', '127.0.0.999'), ('--host', 'host..example'), ('--port', '65536'),
+                          ('--user', '-agent'), ('--user', 'root'), ('--slots', '33'), ('--max-bytes', '16777217'),
+                          ('--max-seconds', '901'), ('--micros-per-second', '-1'),
+                          ('--seed', 'F' * 64), ('--image', 'latest')]:
+            with self.subTest(flag=flag):
+                self.init(f'{flag}={bad}', refused=True)
+                self.assertFalse(self.root.exists())
+        self.init(name='Forge', refused=True)
+        for bad in [PUBLIC + '\n' + PUBLIC, 'ssh-rsa AAAA', 'ssh-ed25519 ' + 'A' * 68]:
+            self.key.write_text(bad)
+            self.init(refused=True)
+        self.key.write_text(PUBLIC)
+        lock = self.app / 'Cargo.lock'
+        lock.write_bytes(lock.read_bytes() + b'\n')
+        self.init(refused=True)
+        self.assertFalse(self.root.exists())
+
+    def test_refuse_export_if_ledger_policy_or_saved_endpoint_drifts(self):
+        self.init()
+        endpoint = self.root / 'endpoint.json'
+        original = endpoint.read_bytes()
+        endpoint.write_bytes(encode(dict(json.loads(original), identity='/laptop')))
+        self.export(refused=True)
+        endpoint.write_bytes(original)
+        config = self.root / 'config.json'
+        config.write_bytes(encode(dict(json.loads(config.read_bytes()), slots=1)))
+        self.export(refused=True)
+        self.assertFalse((self.home / 'forge.json').exists())
+
+    def packet(self, key, recipe=CHECK, extra=b''):
+        source = {p: (self.app / p).read_bytes()
+                  for p in ('Cargo.lock', 'Cargo.toml', 'src/app.json', 'src/main.rs')}
+        source['Cargo.lock'] += extra
+        files = {p: dict(size=len(data), sha256=sha(data), mode=420) for p, data in source.items()}
+        manifest = dict(files=files, excluded=[sha(b'[]')], bytes=sum(map(len, source.values())))
+        request = encode(dict(policy=DISPATCH, recipe=recipe, placement='host-forge',
+                              profile=self.profile, manifest=manifest, expires=int(time.time()) + 600))
+        receipt = dict(kind='wharfie.builder.job', schemaVersion=1, submission=key,
+                       digest=sha(request), state='recorded', placement='host-forge')
+        return dict(receipt=receipt, request=request.decode(),
+                    blobs={sha(b): base64.b64encode(b).decode() for b in source.values()})
+
+    def test_rotate_only_after_settlement_and_keep_original_control(self):
+        self.init('--host', '192.0.2.1')
+        exported = self.export()
+        self.assertNotIn('seed', exported)
+        self.profile = exported['profile']
+        old = Supervisor(self.root)
+        self.addCleanup(old.db.close)
+        new = self.home / 'next'
+
+        def successor(refused, name='next'):
+            self.init('--after', self.root, '--image', '3' * 64, name=name, root=new, refused=refused)
+            self.assertEqual(new.exists(), not refused)
+
+        successor(True)
+        old.tick()  # Simulated heartbeat; only exchanges run. No launcher.
+        self.exchange(self.packet('link', BUILD), refused=True)
+        self.exchange(self.packet('changed', extra=b'\n'), refused=True)
+        finished = self.exchange(self.packet('done'))
+        self.assertTrue(old.ledger.claim('done', finished['attempt']))
+        # Model a live receipt already published on the original host.
+        expiry = finished['deadline'] + 86400
+        receipt = dict(kind='wharfie.builder.check.v1', attempt=finished['attempt'])
+
+        def publish(db, row):
+            db.execute('UPDATE payloads SET receipt=?,expires=? WHERE attempt=?',
+                       (encode(receipt), expiry, row['attempt']))
+
+        old.ledger.settle('done', finished['attempt'], 'success', stopped=True, publish=publish)
+        live = self.exchange(self.packet('live'))
+        queued = self.exchange(self.packet('queued'))
+        self.assertTrue(old.ledger.claim('live', live['attempt']))
+        self.cli(self.tools / 'supervisor.py', self.root, 'drain')
+        self.assertEqual(old.ledger.inspect('queued')['state'], 'cancelled')
+        successor(True)
+        control = dict(submission='live', digest=live['digest'])
+        self.assertEqual(self.exchange(dict(control, op='cancel'))['state'], 'stopping')
+        successor(True)
+        old.ledger.settle('live', live['attempt'], 'worker-error', stopped=True)
+        staged = self.root / ('source-' + live['attempt'] + '-left')
+        staged.mkdir()
+        successor(True)
+        staged.rmdir()
+        successor(True, 'forge')
+        ready = json.loads(self.cli(self.register, 'drained', '--root', self.root))
+        self.assertEqual(ready['last_receipt_expiry'], expiry)
+        ledger = self.root / 'jobs.sqlite'
+        before = ledger.read_bytes()
+        successor(False)
+        self.assertEqual(ledger.read_bytes(), before)
+        self.assertEqual(old.status()['state'], 'draining')
+        self.assertEqual(old.profile['image'], IMAGE)
+        self.assertEqual(old.ledger.inspect('queued')['attempt'], queued['attempt'])
+        done = self.exchange(dict(op='inspect', submission='done', digest=finished['digest']))
+        self.assertEqual(done['check'], receipt)
+        row = self.exchange(dict(control, op='inspect'))
+        self.assertEqual((row['attempt'], row['state'], row['releases']), (live['attempt'], 'cancelled', 1))
+        other = Supervisor(new)
+        with closing(other.db):
+            self.assertEqual(other.placement, 'host-next')
+            self.assertIsNone(other.ledger.inspect('live'))
+
+
+class Images(unittest.TestCase):
+    def test_only_approved_metadata_and_recipe_sent_to_docker(self):
+        def build(argv, **kwargs):
+            self.assertEqual(argv[:2], ['docker', 'build'])
+            self.assertIn('BASE=' + BASE, argv)
+            self.assertIn('RUST_SHA256=' + IMAGE, argv)
+            self.assertIn('CMAKE_SHA256=' + SEED, argv)
+            self.assertEqual(argv[argv.index('--target') + 1], 'seeded')
+            context = Path(argv[-1])
+            self.assertEqual({p.name for p in context.iterdir()}, {'Dockerfile', 'Cargo.lock', 'Cargo.toml'})
+            bundle.approved(context)
+            recipe = (context / 'Dockerfile').read_text().replace('\\\n', '')
+            network = [line for line in recipe.splitlines()
+                       if line.startswith('RUN ') and not line.startswith('RUN --network=none ')]
+            self.assertEqual(len(network), 2)
+            self.assertEqual(network[0].count('sha256sum -c -'), 2)
+            self.assertIn('cargo fetch --locked --target ' + TARGET, network[1])
+            self.assertNotIn('cargo check', ''.join(network))
+            self.assertIn('fn main() {}', recipe)
+            self.assertIn('cargo check --frozen', recipe)
+            Path(argv[argv.index('--iidfile') + 1]).write_text('sha256:' + IMAGE)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(prepare, 'FIXTURE', Path(tmp).resolve()), \
+                patch('subprocess.run', side_effect=build), patch('subprocess.check_output') as checksum:
+            for name, data in bundle.approved(bundle.ROOT / bundle.STARTER).items():
+                (prepare.FIXTURE / name).write_bytes(data)
+            (prepare.FIXTURE / 'private').touch()
+            checksum.return_value = SEED + '  /dependencies.tar\n'
+            self.assertEqual(prepare.build(BASE, IMAGE, SEED, True), (IMAGE, SEED))
+            self.assertIn('--network=none', checksum.call_args.args[0])
+            self.assertIn('sha256:' + IMAGE, checksum.call_args.args[0])
+
+    def test_no_fetch_on_floating_pins_or_graph_changes(self):
+        with patch('subprocess.run') as docker:
+            for pins in [('buildpack-deps:noble', IMAGE, SEED), (BASE.replace('.', '-'), IMAGE, SEED),
+                         (BASE, '', SEED), (BASE, IMAGE, 'TAG')]:
+                with self.assertRaises(ValueError):
+                    prepare.build(*pins, False)
+            with tempfile.TemporaryDirectory() as tmp, patch.object(prepare, 'FIXTURE', Path(tmp).resolve()):
+                files = bundle.approved(bundle.ROOT / bundle.STARTER)
+                for altered in files:
+                    for name, data in files.items():
+                        (prepare.FIXTURE / name).write_bytes(data + (b'\n' if name == altered else b''))
+                    with self.assertRaisesRegex(ValueError, 'unapproved'):
+                        prepare.build(BASE, IMAGE, SEED, False)
+            docker.assert_not_called()
+
+    def test_qualification_runs_isolated_cold_and_requires_observed_seed_reuse(self):
+        created = []
+        container = '5' * 64
+
+        def docker(argv, **kwargs):
+            if argv[1] == 'create':
+                created.append(argv)
+                for expected in ('--network=none', '--pull=never', '--read-only', 'sha256:' + IMAGE,
+                                 'check', '--frozen', '--jobs', TARGET):
+                    self.assertIn(expected, argv)
+                mount = argv[argv.index('--mount') + 1]
+                source = Path(mount.split('src=')[1].split(',')[0])
+                self.assertEqual((source / 'src/main.rs').read_bytes(), b'fn main() {}\n')
+                self.assertEqual((source / 'src/app.json').read_bytes(), b'{}')
+            else:
+                self.assertEqual(argv, ['docker', 'rm', '-f', container])
+            return container
+
+        popen = subprocess.Popen
+
+        def start(argv, **kwargs):
+            self.assertEqual(argv, ['docker', 'start', '-a', container])
+            events = [dict(reason='compiler-artifact', fresh=False, features=['resident'],
+                           filenames=[f'/work/target/{TARGET}/debug/deps/count_words.rmeta'],
+                           target=dict(kind=['bin'], crate_types=['bin'], name='count-words',
+                                       src_path='/source/src/main.rs')),
+                      dict(reason='build-finished', success=True)]
+            if reuse:
+                events.insert(0, dict(reason='compiler-artifact', fresh=True,
+                                      target=dict(kind=['lib'], name='wharfie_app')))
+            return popen([sys.executable, '-B', '-c', 'print(' + repr('\n'.join(map(json.dumps, events))) + ')'],
+                         **kwargs)
+
+        with patch('subprocess.run') as toolchain, patch('subprocess.check_output', side_effect=docker), \
+                patch('subprocess.Popen', side_effect=start), patch('os.getuid', return_value=1001):
+            toolchain.return_value.returncode = 0
+            reuse = False
+            self.assertEqual(prepare.check(IMAGE, None), dict(image=IMAGE))
+            self.assertEqual(len(created), 1)
+            with self.assertRaisesRegex(ValueError, 'seeded offline check failed'):
+                prepare.check(IMAGE, SEED)
+            reuse = True
+            self.assertEqual(prepare.check(IMAGE, SEED), dict(image=IMAGE, seed=SEED))
+            self.assertEqual(['tar -xf /dependencies.tar' in ' '.join(argv) for argv in created],
+                             [False, False, True, False, True])
+            self.assertIn(SEED, ' '.join(toolchain.call_args.args[0]))
+            toolchain.return_value.returncode = 66
+            with self.assertRaisesRegex(ValueError, 'unavailable-input'):
+                prepare.check(IMAGE, SEED)
+            self.assertEqual(len(created), 5)
+
+
+if __name__ == '__main__':
+    unittest.main()

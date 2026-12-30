@@ -30,8 +30,21 @@ def bridge():
         subprocess.check_call(['docker', 'network', 'rm', name])
 
 
-def controller(context, client):
+def controller(context, client, *, native=False):
     # No service files, SSH keys, checkout or Rust toolchain in the build context.
+    if native:
+        context.mkdir()
+    else:
+        recording_tools(context)
+    shutil.copy(client, context / 'wharfie-builder')
+    subprocess.check_call(['docker', 'build', '--build-arg', f'CONTROLLER_UID={os.getuid()}',
+                           '--target', 'native' if native else 'recording',
+                           '--iidfile', context.parent / 'controller.id',
+                           '--file', HERE / 'Controllerfile', context])
+    return (context.parent / 'controller.id').read_text().strip()
+
+
+def recording_tools(context):
     repo = context / 'repo'
     tools = repo / 'experiments/builders'
     for path in ('trial.py', 'remote.py', 'worker.py', 'dispatch.py', 'benchmark.py',
@@ -42,11 +55,6 @@ def controller(context, client):
     (app / 'src').mkdir(parents=True)
     for path in ('Cargo.toml', 'Cargo.lock', 'src/main.rs', 'src/app.json'):
         shutil.copyfile(FIXTURE / path, app / path)
-    shutil.copy(client, context / 'wharfie-builder')
-    subprocess.check_call(['docker', 'build', '--build-arg', f'CONTROLLER_UID={os.getuid()}',
-                           '--iidfile', context.parent / 'controller.id',
-                           '--file', HERE / 'Controllerfile', context])
-    return (context.parent / 'controller.id').read_text().strip()
 
 
 def prove(root, client, image):

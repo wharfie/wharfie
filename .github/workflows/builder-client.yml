@@ -1,24 +1,95 @@
-name: Builder macOS client
+name: Builder native candidate
 on:
+  workflow_dispatch:
   pull_request:
     branches: [master]
     paths:
-      - 'experiments/builders/client/**'
+      - 'experiments/builders/**'
+      - 'test/fixtures/apps/builder-count-words/**'
       - '.github/workflows/builder-client.yml'
 
 permissions:
   contents: read
 
 jobs:
-  macos-client:
-    # Linux runs the same suite before the worker conformance proof.
-    runs-on: macos-15
+  client:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-client
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - name: linux-client
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
     timeout-minutes: 15
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-      - run: cargo test --locked --manifest-path experiments/builders/client/Cargo.toml
+      - name: Test the native client and stage the release binary
+        working-directory: experiments/builders/client
+        run: |
+          rustc -vV | grep -Fx "host: $TARGET"
+          cargo test --locked
+          cargo build --release --locked
+          install -m 755 target/release/wharfie-builder "$RUNNER_TEMP/wharfie-builder-$TARGET"
+          if [ "$RUNNER_OS" = macOS ]; then
+            otool -L "$RUNNER_TEMP/wharfie-builder-$TARGET"
+          else
+            ldd "$RUNNER_TEMP/wharfie-builder-$TARGET"
+          fi
+      - name: Check offline first use outside the checkout without tools on PATH
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -B "$GITHUB_WORKSPACE/experiments/builders/candidate_smoke.py" "./wharfie-builder-$TARGET"
+          shasum -a 256 "wharfie-builder-$TARGET" > "$TARGET.sha256"
+          cat "$TARGET.sha256"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: staging-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/wharfie-builder-${{ matrix.target }}
+            ${{ runner.temp }}/${{ matrix.target }}.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  candidate:
+    needs: client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: staging-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/clients
+      - name: Package both clients, the host kit and the locked starter
+        run: |
+          python3 -B experiments/builders/host/kit_test.py
+          python3 -B experiments/builders/host/bundle.py --output "$RUNNER_TEMP/host"
+          python3 -B experiments/builders/candidate.py "$RUNNER_TEMP/clients" "$RUNNER_TEMP/host" "$RUNNER_TEMP/candidate"
+      - name: Pair the relocated kit with a native-only client over SSH
+        run: python3 -B experiments/builders/candidate_proof.py "$RUNNER_TEMP/candidate"
+      - name: Verify the tested bytes and record the checksum file digest
+        working-directory: ${{ runner.temp }}/candidate
+        run: |
+          sha256sum --strict --check SHA256SUMS
+          sha256sum SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+          cat builder-candidate.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wharfie-builder-${{ github.sha }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 14

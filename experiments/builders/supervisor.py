@@ -20,6 +20,9 @@ from host.placement import PROBE
 from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha, valid_limits
 
 
+LAUNCH_LABEL = 'sh.wharfie.builder.launch'
+
+
 class Supervisor:
     def __init__(self, root, *, initialize=False):
         self.root = private(root)
@@ -133,11 +136,22 @@ class Supervisor:
         return subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
                                        text=True, timeout=30).strip()
 
+    def launch_label(self, engine, attempt, digest, source):
+        return sha(encode([engine, self.placement, attempt, digest, str(source)]))
+
     def execute(self, attempt):
         row = self.db.execute('SELECT packet FROM payloads WHERE attempt=?', (attempt,)).fetchone()
         if not row or not row[0]:
             return
         job, packet, receipt, plan = unpack(self.root, row[0], self.profile, self.placement)
+
+        def launching(source):
+            # Commit the daemon's original engine before Docker can create a
+            # container. A restart must never adopt work on a replacement engine.
+            engine = self.db.execute('SELECT engine FROM service').fetchone()[0]
+            require(engine, 'missing Docker engine identity')
+            self.db.execute('UPDATE payloads SET engine=? WHERE attempt=?', (engine, attempt))
+            return LAUNCH_LABEL + '=' + self.launch_label(engine, attempt, receipt['digest'], source)
 
         def created(container):
             # Don't attribute a new container to a stale engine from daemon startup.
@@ -171,7 +185,33 @@ class Supervisor:
                        (data, encode(result), expires, attempt))
 
         return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
-                   packet=packet, workspace=self.root, created=created, publish=publish)
+                   packet=packet, workspace=self.root, launching=launching, created=created, publish=publish)
+
+    def held(self):
+        return [dict(row) for row in self.db.execute('''
+            SELECT submission,attempt,digest,state,container,engine
+            FROM jobs JOIN payloads USING(attempt) WHERE state IN ('claimed','stopping')''')]
+
+    def recover_created(self, row):
+        # Only a matching, never-started container can supply a lost create
+        # reply. A name alone (or its absence) proves nothing. Persist the
+        # full ID before removal so another crash uses normal ID recovery.
+        attempt, engine = row['attempt'], row['engine']
+        name = 'wf-' + attempt
+        info, = decode(subprocess.check_output(['docker', 'container', 'inspect', name], timeout=30))
+        container = info['Id']
+        mount, = [m for m in info['Mounts'] if m['Destination'] == '/source']
+        source = Path(mount['Source'])
+        require(re.fullmatch('[0-9a-f]{64}', container) and info['Name'] == '/' + name
+                and info['Image'] == 'sha256:' + self.profile['image']
+                and info['State']['Status'] == 'created' and info['State']['Running'] is False
+                and mount['Type'] == 'bind' and mount['RW'] is False and source.parent == self.root
+                and source.name.startswith('source-' + attempt + '-')
+                and info['Config']['Labels'][LAUNCH_LABEL] == self.launch_label(
+                    engine, attempt, row['digest'], source)
+                and self.engine() == engine, 'unverified container creation')
+        self.db.execute('UPDATE payloads SET container=? WHERE attempt=?', (container, attempt))
+        return container
 
     def remove(self, container, origin):
         try:
@@ -189,20 +229,18 @@ class Supervisor:
 
     def recover(self, engine):
         # Exclusive daemon lock acquired; no old supervisor may still start a container.
-        for key, attempt, container, origin in self.db.execute('''
-                SELECT submission,attempt,container,engine
-                FROM jobs JOIN payloads USING(attempt) WHERE state IN ('claimed','stopping')''').fetchall():
-            if not container:
-                continue  # lost create reply: never infer a stop from a name lookup
+        for row in self.held():
+            key, attempt, origin = row['submission'], row['attempt'], row['engine']
             try:
                 require(origin and origin == engine, 'wrong Docker engine')
+                container = row['container'] or self.recover_created(row)
                 self.remove(container, origin)
                 # glob can report an empty result on a failed directory scan.
                 for path in self.root.iterdir():
                     if path.name.startswith('source-' + attempt + '-'):
                         shutil.rmtree(path)
                 self.ledger.settle(key, attempt, 'worker-error', stopped=True)
-            except (OSError, ValueError, subprocess.SubprocessError):
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 print('unresolved attempt', attempt, file=sys.stderr)
 
     def tick(self):
@@ -285,12 +323,14 @@ class Supervisor:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
-    parser.add_argument('operation', choices=('init', 'serve', 'exchange', 'status', 'drain', 'revoke'))
+    parser.add_argument('operation', choices=('init', 'serve', 'exchange', 'status', 'held', 'drain', 'revoke'))
     args = parser.parse_args()
     os.umask(0o077)
     service = Supervisor(args.root.resolve(strict=True), initialize=args.operation == 'init')
     if args.operation == 'serve':
         service.serve()
+    elif args.operation == 'held':
+        print(encode(service.held()).decode())
     elif args.operation == 'exchange':
         signal.alarm(120)
         try:

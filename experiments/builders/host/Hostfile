@@ -1,0 +1,53 @@
+# Build with prepare.py only. BASE is a reviewed linux/amd64 buildpack-deps
+# (Ubuntu Noble) digest including GCC and the native build prerequisites.
+ARG BASE
+FROM ${BASE} AS tools
+WORKDIR /inputs
+ARG RUST_SHA256
+ARG CMAKE_SHA256
+RUN set -eu; \
+    curl --proto '=https' --proto-redir '=https' -fsSL -o rust.tar.xz \
+      https://static.rust-lang.org/dist/2026-11-27/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz; \
+    echo "$RUST_SHA256  rust.tar.xz" | sha256sum -c -; \
+    curl --proto '=https' --proto-redir '=https' -fsSL -o cmake.tar.gz \
+      https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz; \
+    echo "$CMAKE_SHA256  cmake.tar.gz" | sha256sum -c -
+RUN --network=none set -eu; \
+    tar -xJf rust.tar.xz; \
+    ./rust-1.100.1-x86_64-unknown-linux-gnu/install.sh --disable-ldconfig \
+      --prefix=/opt/rust --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu; \
+    mkdir /opt/cmake; tar -xzf cmake.tar.gz --strip-components=1 -C /opt/cmake
+
+FROM ${BASE} AS cold
+COPY --from=tools /opt /opt
+ENV PATH=/opt/rust/bin:/opt/cmake/bin:/usr/bin:/bin
+WORKDIR /source
+COPY Cargo.toml Cargo.lock ./
+RUN --network=none set -eu; \
+    test "$(gcc -dumpfullversion)" = 13.3.0; test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.39"; \
+    rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu'; \
+    test "$(rustc --version | cut -d' ' -f2)" = 1.100.1; \
+    test "$(cargo --version | cut -d' ' -f2)" = 1.100.1; \
+    mkdir src; printf 'fn main() {}\n' >src/main.rs
+# Only Cargo fetch sees the network with the approved metadata. No local
+# Cargo config, source tree, credentials, project compilation or shared cache.
+RUN env -i PATH="$PATH" HOME=/tmp CARGO_HOME=/seed \
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
+RUN --network=none chmod -R a+rX /seed /opt/rust /opt/cmake
+
+FROM cold AS compile
+RUN --network=none mkdir /work && chown 65534:65534 /work
+USER 65534:65534
+RUN --network=none set -eu; \
+    export HOME=/work/home CARGO_HOME=/work/cargo CARGO_TARGET_DIR=/work/target; \
+    mkdir /work/home /work/cargo; cp -R /seed/. /work/cargo/; \
+    cargo check --frozen --target x86_64-unknown-linux-gnu --package count-words \
+      --bin count-words --no-default-features --features resident --profile dev --jobs 2; \
+    cargo clean --frozen --package count-words --target x86_64-unknown-linux-gnu; \
+    rm -rf /work/target/*/debug/incremental /work/target/*/debug/.fingerprint/count-words-*; \
+    test -z "$(find /work/target \( -name '*count_words*' -o -name '*count-words*' \) -print -quit)"; \
+    tar --format=posix -cf /work/dependencies.tar -C /work target; \
+    chmod 444 /work/dependencies.tar
+
+FROM cold AS seeded
+COPY --from=compile /work/dependencies.tar /dependencies.tar

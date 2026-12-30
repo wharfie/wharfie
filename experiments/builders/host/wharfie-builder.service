@@ -1,0 +1,19 @@
+[Unit]
+Description=Wharfie check supervisor (forge)
+After=docker.service
+RequiresMountsFor=/srv/wharfie/forge /opt/wharfie/forge
+
+[Service]
+Type=simple
+User=builder
+UMask=0077
+Environment=PATH=/usr/bin:/bin
+Environment=DOCKER_HOST=unix:///var/run/docker.sock
+Environment=DOCKER_CONFIG=/srv/wharfie/forge/docker
+ExecStart=/usr/bin/python3 -E -s -B /opt/wharfie/forge/experiments/builders/supervisor.py /srv/wharfie/forge serve
+Restart=always
+RestartSec=10s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
