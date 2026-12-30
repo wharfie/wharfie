@@ -5,6 +5,7 @@ mod cutoff;
 mod defaults;
 mod effects;
 mod environment;
+mod health;
 mod interruption;
 mod jobs;
 mod layout;

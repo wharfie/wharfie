@@ -43,6 +43,7 @@ mod power;
 mod scheduler;
 mod service;
 pub mod transcript;
+mod trigger_status;
 mod triggers;
 mod warning;
 mod webhook;

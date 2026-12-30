@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 pub(crate) mod handoff;
 pub(super) mod wake;
 
+pub(crate) mod health;
+type ScheduleHealth = Vec<(String, health::Health)>;
+
 // Tables that a v4 store gets when the first worker with triggers starts, or
 // when it is handed to another revision. The binding lists each schedule of
 // the selected revision with its policy.
@@ -611,11 +614,16 @@ impl Ledger {
         Ok(Delivered::Started(run_id))
     }
 
-    /// The progress of each schedule and the latest run of each trigger.
+    /// The progress and health of each schedule and the latest run of each
+    /// trigger.
     pub fn trigger_status(&mut self) -> Result<Value> {
+        Ok(self.read_triggers()?.0)
+    }
+
+    fn read_triggers(&mut self) -> Result<(Value, ScheduleHealth)> {
         let tx = self.0.transaction()?;
         if !has_tables(&tx)? {
-            return Ok(json!({"schedules": [], "webhooks": []}));
+            return Ok((json!({"schedules": [], "webhooks": []}), vec![]));
         }
         let authority = admission::read_authority(&tx)?;
         handoff::progress(&tx, &self.1.app_id, &authority.revision)?;
@@ -664,11 +672,18 @@ impl Ledger {
                 },
             }))
         })?;
+        let mut all_health = Vec::new();
         let mut schedules = schedules.collect::<rusqlite::Result<Vec<_>>>()?;
         wake::describe(&tx, &self.3, &mut schedules)?;
         for schedule in &mut schedules {
             let id = schedule["scheduleId"].as_str().unwrap_or_default();
-            let Some(login) = last_login(&tx, id)? else {
+            let boundary = schedule["activationBoundary"].as_u64();
+            let health = health::read(&tx, &self.1.app_id, id, boundary.context("boundary")?)?;
+            let shown = serde_json::to_value(&health)?;
+            all_health.push((id.to_owned(), health));
+            let login = last_login(&tx, id)?;
+            schedule["health"] = shown;
+            let Some(login) = login else {
                 continue;
             };
             let latest = &mut schedule["latest"];
@@ -683,10 +698,11 @@ impl Ledger {
                 latest["loginMode"] = json!(login.mode);
             }
         }
-        Ok(json!({
+        let status = json!({
             "schedules": schedules,
             "webhooks": webhooks.collect::<rusqlite::Result<Vec<_>>>()?,
-        }))
+        });
+        Ok((status, all_health))
     }
 }
 
@@ -703,6 +719,8 @@ mod tests {
         triggers::{Service, is_full},
     };
     use std::path::Path;
+
+    mod health;
 
     const MINUTE: u64 = 60_000;
     const HOUR: u64 = 60 * MINUTE;
@@ -752,10 +770,13 @@ mod tests {
         let step = json!({
             "id": "one", "kind": "activity", "activity": "a", "input": {"kind": "workflow-input"},
         });
+        let mut timed = step.clone();
+        timed["timeoutMs"] = json!(1000);
         let mut manifest = json!({
             "kind": "wharfie.native-app", "schemaVersion": 1,
             "app": {"id": "effects"}, "activities": {"a": {}},
             "workflows": {
+                "timed": {"steps": [timed]},
                 "work": {"steps": [step]},
                 "approval": {"steps": [{"id": "approve", "kind": "signal"}]},
             },
@@ -1232,11 +1253,18 @@ mod tests {
         assert!(matches!(deliver(&mut worker)?, Delivered::Started(_)));
         finish(&mut worker, ONE)?;
         let mut db = worker.stop()?;
-        let status = db.trigger_status()?;
+        // What is known about outcomes does shrink; see the tests of health.
+        let progress = |db: &mut Ledger| -> Result<Value> {
+            let mut status = db.trigger_status()?;
+            let schedule = status["schedules"][0].as_object_mut();
+            schedule.context("schedule")?.remove("health");
+            Ok(status)
+        };
+        let status = progress(&mut db)?;
         let old = ids::occurrence("effects", "refresh", ONE + HOUR);
         let report = db.prune(ONE + 3 * HOUR, false)?;
         assert_eq!(report["names"], json!([old]));
-        assert_eq!(db.trigger_status()?, status);
+        assert_eq!(progress(&mut db)?, status);
         assert_eq!(logins(&db)?, [only(START), catch_up(ONE)]);
         assert!(Ledger::inspect(root.path(), &old).is_err());
         db.pause_admission(0)?;
@@ -1279,7 +1307,7 @@ mod tests {
         // Each handoff makes the last decided minute the new boundary.
         let mut status = status;
         status["schedules"][0]["activationBoundary"] = json!(ONE + 2 * HOUR);
-        assert_eq!(worker.db.trigger_status()?, status);
+        assert_eq!(progress(&mut worker.db)?, status);
         assert_eq!(runs(&worker.db)?, 4);
         worker.at(ONE + 3 * HOUR)?;
         assert_eq!(runs(&worker.db)?, 5);

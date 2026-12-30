@@ -236,7 +236,8 @@ Declare [triggers in the manifest](rust-applications.md#start-a-workflow-on-a-sc
 Use `wharfie trigger-status` to see each schedule's last decided minute
 (`horizon`), skipped occurrences and the latest run names. Use those names
 with `inspect`, `cancel` or `output`. The prefixes `wso_` and `whd1_` are
-reserved for these runs.
+reserved for these runs. To see whether a schedule's runs succeed, see
+[find a schedule that keeps failing](#find-a-schedule-that-keeps-failing).
 
 **Schedules.** The first revision starts its schedules when a worker first
 sees open admission. A worker started during a pause can drain queued runs
@@ -366,6 +367,62 @@ Exit 0 means healthy, 2 means inspect
 requires a live `RUNNING` worker. `recorded.workerAlive` checks for a local
 process holding this epoch's lock; it cannot tell whether work is making
 progress. These commands neither start workers nor create a missing ledger.
+
+### Find a schedule that keeps failing
+
+A healthy worker can keep starting a schedule whose runs all fail. `doctor`
+doesn't report that. Look at the outcomes of each schedule, or set thresholds
+for a monitor:
+
+```sh
+"$app" wharfie trigger-status --human
+"$app" wharfie trigger-status --max-consecutive-failures 3 --max-success-age 24h
+"$app" wharfie trigger-status --schedule nightly --max-success-age 2d
+```
+
+Output is JSON unless you add `--human`. An age is a whole number of minutes,
+hours or days (`90m`, `24h`, `7d`). With a threshold, the command exits 2 if
+any selected schedule has an issue, 0 if none has and 1 if the check itself
+failed. A healthy schedule never hides another one. Use `--schedule` to give
+schedules that run at different intervals their own thresholds. `check.issues`
+lists a `scheduleId` and a `code`:
+
+| Code                           | Meaning                                                                           |
+| ------------------------------ | --------------------------------------------------------------------------------- |
+| `consecutive-failures`         | At least that many slots failed in a row                                          |
+| `no-recent-success`            | The last success, or the first run if none succeeded, is older than the threshold |
+| `consecutive-failures-unknown` | Fewer failures are retained, but pruned runs may have failed too                  |
+| `last-success-unknown`         | No retained run succeeded, but a pruned one may have                              |
+
+A schedule that never started a run has no issue. A pause doesn't suspend the
+thresholds. The check starts and retries nothing: `inspect` the run, fix the
+cause and let the next slot succeed. Settle an uncertain write
+[yourself](#protect-writers-and-settle-unknown-outcomes).
+
+Each entry of `schedules` has a `health` object, also without a threshold:
+
+- `state` is the outcome of the newest slot: `no-history`, `running`,
+  `succeeded`, `failed`, `cancelled`, `uncertain` or `retired-unknown`. A run
+  that waits for a timer or signal is `running`. `paused` says whether
+  admission is paused.
+- `lastDue` is the newest due minute that started a run. `lastTerminal` is
+  the newest slot with a settled run. Its `errorCategory` is one of Wharfie's
+  own, such as `deadline-exceeded` or `invalid-input`, or `activity-failed`
+  for any error code of your app. Codes, messages, results and logs of the app
+  are never shown.
+- `lastSuccess` is the latest completion time of a successful run, even if
+  an earlier slot finished late. `consecutiveFailures` counts failed runs
+  since the newest successful slot, not activity attempts.
+  Cancelled, open and unknown outcomes neither add to it nor reset it.
+- `running` counts all open runs. `recent` counts the outcomes of up to 20 of
+  the newest runs, and in `skippedSlots` the missed or coalesced minutes that
+  they stand for.
+- `coverage.status` is `truncated` if older runs may be
+  [pruned](#prune-old-runs) (`pruned`, for any schedule of this store) or if
+  the schedule's progress moved (`reset-or-handoff`). Retained outcomes from
+  before a reset or handoff still count. If `lastSuccessKnown` is false, a null
+  `lastSuccess` means unknown, not never, and there may have been more
+  consecutive failures.
 
 ## Configure activity settings
 

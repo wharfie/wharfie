@@ -1,0 +1,34 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "recurring" },
+  "activities": { "refresh": {} },
+  "workflows": {
+    "refresh": {
+      "steps": [
+        {
+          "id": "refresh",
+          "kind": "activity",
+          "activity": "refresh",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "failing": {
+      "cron": "* * * * *",
+      "workflow": "refresh",
+      "input": "failing",
+      "missed": "latest",
+      "overlap": "coalesce"
+    },
+    "steady": {
+      "cron": "* * * * *",
+      "workflow": "refresh",
+      "input": "steady",
+      "missed": "latest",
+      "overlap": "coalesce"
+    }
+  }
+}

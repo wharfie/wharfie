@@ -2,7 +2,7 @@ use crate::{
     data_root,
     host::{Host, Runner, Start},
     ledger::{self, Event, Ledger, Phase, Resolution, Run, Session, Step},
-    now_ms, scheduler, warning,
+    now_ms, scheduler, trigger_status, warning,
 };
 use anyhow::{Context, Error, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -31,7 +31,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie worker-stop --epoch EPOCH
 <app> wharfie jobs [--after ID]
 <app> wharfie remove-job --id ID
-<app> wharfie trigger-status
+<app> wharfie trigger-status [--schedule ID] [--max-consecutive-failures N] [--max-success-age 24h] [--human]
 <app> wharfie reset-schedule --schedule ID
 <app> wharfie signal --name NAME --signal ID --delivery-id ID --payload JSON
 <app> wharfie cancel --name NAME --request-id ID
@@ -249,16 +249,8 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
             println!("{}", json!({"status":"DRAINING", "epoch":epoch}));
             return Ok(ExitCode::SUCCESS);
         }
-        [cmd] if cmd == "trigger-status" => {
-            let mut status = ledger::inspect::open_read_only_app_for(&root, ledger::identity())?
-                .context("missing control store")?
-                .trigger_status()?;
-            // The inspector can be a candidate binary before a handoff.
-            // Its rules aren't necessarily the ones that admitted past runs.
-            status["inspectingRevisionId"] = json!(host.identity().revision_id);
-            status["inspectingTimeZoneData"] = json!(jiff_tzdb::VERSION);
-            println!("{status}");
-            return Ok(ExitCode::SUCCESS);
+        [cmd, options @ ..] if cmd == "trigger-status" => {
+            return trigger_status::run(host, &root, options);
         }
         [cmd, flag, id] if cmd == "reset-schedule" && flag == "--schedule" => {
             let schedules = host.triggers()?.schedules;
