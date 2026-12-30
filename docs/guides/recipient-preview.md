@@ -288,6 +288,10 @@ acceptance evidence.
 [release workflow run](https://github.com/wharfie/wharfie/actions/runs/52797952341)
 passed, including the anonymous public download check, as did
 [CI on `master`](https://github.com/wharfie/wharfie/actions/runs/52787422458).
+The [Rust guide check](https://github.com/wharfie/wharfie/actions/runs/52807436510)
+built the `count-words` example outside the checkout, verified both Cargo
+dependencies resolved to the release commit, and ran the CLI and durable
+workflow, including result replay.
 The full service check uses a disposable Linux account; the anonymous check
 only verifies downloads and runs the standalone CLI. Neither exercises live
 AWS or Hetzner. There was no operational soak or in-place upgrade from v0.0.19.
