@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { Command } from 'commander';
 
+import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
 import { unwrapModuleNamespace } from '../../lib/module-namespace.js';
 
 import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
@@ -83,12 +84,7 @@ function resolveOutput(provided) {
 function parseJsonInput(input, label, defaultValue) {
   if (typeof input !== 'string') return defaultValue;
   const trimmed = input.trim();
-  if (!trimmed) return defaultValue;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    throw new Error(`Invalid ${label} JSON.`);
-  }
+  return trimmed ? parseLosslessJson(trimmed, label) : defaultValue;
 }
 
 /**

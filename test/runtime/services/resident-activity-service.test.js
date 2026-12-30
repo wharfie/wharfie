@@ -221,11 +221,11 @@ describe('local resident activity service', () => {
     };
     const url = `http://127.0.0.1:${port}/hooks/datadog`;
     const body = { event_id: 'event-17', service: 'api' };
-    /** @param {Record<string, any>} input */
+    /** @param {Record<string, any> | string} input */
     const post = (input) =>
       fetch(url, {
         method: 'POST',
-        body: JSON.stringify(input),
+        body: typeof input === 'string' ? input : JSON.stringify(input),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${env.WHARFIE_WEBHOOK_TOKEN_DATADOG}`,
@@ -296,6 +296,10 @@ describe('local resident activity service', () => {
     );
     let runId = '';
     let manualRunId = '';
+    let orderRunId = '';
+    /** @param {string} orderId - Exact JSON text. */
+    const order = (orderId) =>
+      post(`{"event_id":"order-1","orderId":${orderId}}`);
     await withWorker(async () => {
       const replay = await post(body);
       expect(replay.status).toBe(202);
@@ -337,6 +341,21 @@ describe('local resident activity service', () => {
       expect(receipt.status).toBe(202);
       manualRunId = (await receipt.json()).runId;
       expect(runId).not.toBe(manualRunId);
+
+      // JSON.parse reads these three as the same request.
+      const rounded = '9007199254740993';
+      const repeated = '1,"orderId":9007199254740992';
+      expect((await order(rounded)).status).toBe(400);
+      expect((await order(repeated)).status).toBe(400);
+      const exact = await order('9007199254740992');
+      expect(exact.status).toBe(202);
+      orderRunId = (await exact.json()).runId;
+      expect((await order(rounded)).status).toBe(400);
+      expect((await order(repeated)).status).toBe(400);
+      expect((await order(`"${rounded}"`)).status).toBe(409);
+      const exactReplay = await order('9007199254740992');
+      expect(exactReplay.status).toBe(202);
+      expect(await exactReplay.json()).toEqual({ runId: orderRunId });
     });
     const upgraded = makeEmbeddedExecution(appId, {
       workflows: {
@@ -356,8 +375,9 @@ describe('local resident activity service', () => {
           (await ledger.listRuns({ appId })).items
             .map((item) => item.runId)
             .sort(),
-        ).toEqual([runId, manualRunId].sort());
+        ).toEqual([runId, manualRunId, orderRunId].sort());
         expect(await ledger.getEvents(runId)).toHaveLength(1);
+        expect(await ledger.getEvents(orderRunId)).toHaveLength(1);
       },
       { configuration: stores.configuration, readOnly: true },
     );

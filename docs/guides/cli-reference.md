@@ -274,6 +274,16 @@ while offline. The receipt contains the exact app revision and derived run ID;
 reuse the idempotency key only with the identical activity, input, and caller
 metadata. It does not imply that physical execution has begun.
 
+For new manual `run` and `submit` requests, the compact UTF-8 JSON object
+containing `input` and `callerMetadata` must fit in 960 KiB. The remaining
+64 KiB of the 1 MiB start frame is reserved for dispatch information.
+
+Durable activity runs, `submit`, [`start`](#start-a-durable-workflow) and
+[`signal`](#deliver-the-current-workflow-signal) refuse JSON options that
+repeat a key or contain a number that would be rounded, before anything is
+recorded. Quote 64-bit IDs and other long numbers, as in
+`--input '{"orderId":"9007199254740993"}'`.
+
 ## Serve local MCP tools
 
 Add `mcp.tools` to let a Model Context Protocol client launch the executable
@@ -455,7 +465,7 @@ attempt a budget. For example:
 }
 ```
 
-The budget is a positive safe integer in milliseconds. It starts at the
+The budget is an integer from 1 through 2⁵² milliseconds. It starts at the
 durable `STARTED` event and includes loading the activity. It excludes time
 spent in the queue or starting a packaged worker before the claim. The sealed plan fixes the budget. Handlers can check
 `runtime.invocation.deadlineUnixMs` and pass `runtime.signal` to cooperative

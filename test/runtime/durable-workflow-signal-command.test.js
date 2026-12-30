@@ -417,6 +417,81 @@ describe('durable workflow signal command', () => {
     ).toThrow('inconsistent durable status');
   });
 
+  it('reports a consumed signal and failed successor on replay without exposing the wait', () => {
+    const accepted = acceptedResult({ applied: false, terminal: true });
+    const signalWaitId = accepted.workflowCursor.signalWaitId;
+    const result = {
+      ...accepted,
+      run: { ...accepted.run, status: 'FAILED' },
+      workflowCursor: {
+        ...accepted.workflowCursor,
+        disposition: 'SIGNAL_SUCCESSOR_FAILED',
+      },
+      signalDelivery: { ...accepted.signalDelivery, signalWaitId },
+      signalWait: { signalWaitId, deliveryId: DELIVERY_ID, status: 'CONSUMED' },
+    };
+    const expected = {
+      runId: RUN_ID,
+      signalId: SIGNAL_ID,
+      deliveryId: DELIVERY_ID,
+    };
+    const receipt = createDurableWorkflowSignalReceipt(result, expected);
+    expect(receipt).toMatchObject({
+      outcome: 'accepted',
+      reused: true,
+      runStatus: 'FAILED',
+      cursor: { disposition: 'SIGNAL_SUCCESSOR_FAILED', stepId: SIGNAL_ID },
+      nextActivation: { kind: 'terminal' },
+    });
+    expect(JSON.stringify(receipt)).not.toMatch(/private|payloadRef|outputRef/);
+    for (const change of [
+      { signalWait: { ...result.signalWait, status: 'WAITING' } },
+      { signalWait: { ...result.signalWait, deliveryId: 'other' } },
+      { signalDelivery: { ...result.signalDelivery, signalWaitId: 'other' } },
+      { nextInvocation: {} },
+      { run: { ...result.run, status: 'COMPLETED' } },
+      { workflowCursor: { ...result.workflowCursor, disposition: 'FAILED' } },
+    ]) {
+      expect(() =>
+        createDurableWorkflowSignalReceipt({ ...result, ...change }, expected),
+      ).toThrow('inconsistent durable status');
+    }
+  });
+
+  it('reports an activity successor failure only on a rejected signal', () => {
+    const result = acceptedResult();
+    result.run.status = 'FAILED';
+    result.workflowCursor.disposition = 'ACTIVITY_SUCCESSOR_FAILED';
+    const expected = {
+      runId: RUN_ID,
+      signalId: SIGNAL_ID,
+      deliveryId: DELIVERY_ID,
+    };
+    expect(() => createDurableWorkflowSignalReceipt(result, expected)).toThrow(
+      'inconsistent durable status',
+    );
+    expect(
+      createDurableWorkflowSignalReceipt(
+        {
+          ...result,
+          outcome: 'rejected',
+          rejectionReason: 'late-signal',
+          signalDelivery: {
+            ...result.signalDelivery,
+            status: 'REJECTED',
+            rejectionReason: 'late-signal',
+          },
+        },
+        expected,
+      ),
+    ).toMatchObject({
+      outcome: 'rejected',
+      runStatus: 'FAILED',
+      cursor: { disposition: 'ACTIVITY_SUCCESSOR_FAILED' },
+      nextActivation: { kind: 'terminal' },
+    });
+  });
+
   it('refuses internally mismatched workflow identity', () => {
     const result = acceptedResult();
     result.workflowCursor.planId = 'wrong-plan';
@@ -450,6 +525,33 @@ describe('durable workflow signal command', () => {
       outcome: 'unknown-run',
       reused: false,
     });
+    expect(processRef.exitCode).toBe(1);
+  });
+
+  it.each([
+    '{"orderId":9007199254740993}',
+    '{"approved":false,"approved":true}',
+    '{"orders":[{"id":1,"id":2}]}',
+  ])('refuses a payload that parsing changes: %s', async (payload) => {
+    const output = outputHarness();
+    const deliverSignal = jest.fn(async () => acceptedResult());
+    const processRef = { exitCode: undefined };
+    const command = createDurableWorkflowSignalCommand({
+      deliverSignal,
+      output,
+      processRef,
+    });
+
+    await command.parseAsync(argv(signalArgs(payload)));
+
+    expect(deliverSignal).not.toHaveBeenCalled();
+    expect(output.failure).toHaveBeenCalledTimes(1);
+    expect(output.failure.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        message:
+          'Invalid signal payload JSON: it repeats a key or contains a number that would lose precision. Send long numbers as strings.',
+      }),
+    );
     expect(processRef.exitCode).toBe(1);
   });
 

@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 
+import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
 import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
 import {
   WorkflowCursorDisposition,
@@ -55,9 +56,19 @@ const SIGNAL_CURSOR_CONTRACTS = Object.freeze({
     activationKey: 'invocationId',
     activationKind: 'terminal',
   }),
+  [WorkflowCursorDisposition.ACTIVITY_SUCCESSOR_FAILED]: Object.freeze({
+    runStatus: RunStatus.FAILED,
+    activationKey: 'invocationId',
+    activationKind: 'terminal',
+  }),
   [WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED]: Object.freeze({
     runStatus: RunStatus.FAILED,
     activationKey: 'timerId',
+    activationKind: 'terminal',
+  }),
+  [WorkflowCursorDisposition.SIGNAL_SUCCESSOR_FAILED]: Object.freeze({
+    runStatus: RunStatus.FAILED,
+    activationKey: 'signalWaitId',
     activationKind: 'terminal',
   }),
   [WorkflowCursorDisposition.PROTOCOL_FAILED]: Object.freeze({
@@ -113,13 +124,10 @@ function parseSignalPayload(value) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new TypeError('--payload must contain JSON.');
   }
-  let parsed;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new Error('Invalid signal payload JSON.');
-  }
-  return cloneJsonValue(parsed, 'Workflow signal payload');
+  return cloneJsonValue(
+    parseLosslessJson(value, 'signal payload'),
+    'Workflow signal payload',
+  );
 }
 
 /**
@@ -307,6 +315,25 @@ export function createDurableWorkflowSignalReceipt(value, expected) {
     );
   }
   const nextActivationKind = validateSignalCursorLifecycle(run, cursor);
+  // A rejection can observe an already failed run. An acceptance can only
+  // cause failure while consuming this delivery's own signal wait.
+  if (
+    result.outcome === 'accepted' &&
+    run.status === RunStatus.FAILED &&
+    (cursor.disposition !== WorkflowCursorDisposition.SIGNAL_SUCCESSOR_FAILED ||
+      cursor.stepId !== expected.signalId ||
+      cursor.signalWaitId !== delivery.signalWaitId ||
+      result.signalWait?.signalWaitId !== cursor.signalWaitId ||
+      result.signalWait.status !== 'CONSUMED' ||
+      result.signalWait.deliveryId !== expected.deliveryId ||
+      result.nextInvocation ||
+      result.nextTimer ||
+      result.nextSignalWait)
+  ) {
+    throw new TypeError(
+      'Durable workflow signal returned inconsistent durable status.',
+    );
+  }
   return Object.freeze({
     schemaVersion: DURABLE_WORKFLOW_SIGNAL_RECEIPT_SCHEMA_VERSION,
     kind: DURABLE_WORKFLOW_SIGNAL_RECEIPT_KIND,

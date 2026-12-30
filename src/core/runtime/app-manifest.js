@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import semver from 'semver';
 
+import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from './activity-constraints.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
@@ -303,9 +304,14 @@ function assertExternalPackages(value, valuePath, schemaVersion) {
  * an independent JSON clone, so callers never retain mutable input.
  * @param {unknown} value - Candidate canonical manifest.
  * @param {string} [valuePath] - Human-readable boundary label.
+ * @param {'manifest'|'retained'} [mode] - Use retained only to verify old revision identities.
  * @returns {Record<string, any>} - Validated independent manifest clone.
  */
-export function validateAppManifest(value, valuePath = 'manifest') {
+export function validateAppManifest(
+  value,
+  valuePath = 'manifest',
+  mode = 'manifest',
+) {
   const manifest = cloneJsonObject(value, valuePath);
   if (manifest.schemaVersion !== APP_MANIFEST_SCHEMA_VERSION) {
     throw new TypeError(
@@ -349,6 +355,12 @@ export function validateAppManifest(value, valuePath = 'manifest') {
     for (const activityId of activityIds) {
       const activityPath = `${valuePath}.activities.${activityId}`;
       assertLogicalId(activityId, activityPath);
+      if (
+        mode !== 'retained' &&
+        activityId === MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID
+      ) {
+        throw new TypeError(`${activityPath} is reserved by Wharfie.`);
+      }
       const activity = manifest.activities[activityId];
       assertPlainObject(activity, activityPath);
       assertExactKeys(activity, ACTIVITY_KEYS, activityPath, schemaVersion);
@@ -385,6 +397,7 @@ export function validateAppManifest(value, valuePath = 'manifest') {
     manifest.workflows = validateWorkflowDefinitions(
       manifest.workflows,
       `${valuePath}.workflows`,
+      mode,
     );
     const activityIds = new Set(Object.keys(manifest.activities || {}));
     for (const [workflowId, workflow] of Object.entries(manifest.workflows)) {
@@ -412,6 +425,11 @@ export function validateAppManifest(value, valuePath = 'manifest') {
     );
     const workflowIds = new Set(Object.keys(manifest.workflows || {}));
     for (const [scheduleId, schedule] of Object.entries(manifest.schedules)) {
+      if (mode !== 'retained' && schedule.waitForFullWake) {
+        throw new TypeError(
+          `${valuePath}.schedules.${scheduleId}.waitForFullWake requires the Rust resident.`,
+        );
+      }
       if (!workflowIds.has(schedule.workflow)) {
         throw new TypeError(
           `${valuePath}.schedules.${scheduleId}.workflow must reference a workflow declared by this manifest.`,

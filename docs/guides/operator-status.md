@@ -69,27 +69,29 @@ and the [remote recovery guide](remote-recovery.md).
   results are current, partial, stale, failed or unknown. See
   [workload health](workload-health.md).
 
-## When the activity after a timer is too large
+## When the next workflow step cannot start
 
 If the next activity's input and caller metadata together exceed 983,040
-encoded JSON bytes, the timer fires but the activity never starts. Only
-that run fails. The worker continues other work and handles existing timer
-waits the same way after upgrade.
+encoded JSON bytes, or a timer's due time exceeds the safe integer range,
+only that run fails. The previous activity completed, the timer fired or
+the signal was accepted. Its output is retained. Retrying the same delivery
+or start returns the recorded decision.
 
 ```sh
 ./my-app wharfie inspect --run-id "$RUN_ID" --json
 ./my-app wharfie output --run-id "$RUN_ID" --confirm-sensitive-output --json
 ```
 
-In `inspect`, `run.status` is `FAILED` and `workflowCursor.disposition` is
-`TIMER_SUCCESSOR_FAILED`. The cursor names the fired timer. In `output`,
+In `inspect`, `run.status` is `FAILED` and the cursor names the successful
+step. Its disposition is `ACTIVITY_SUCCESSOR_FAILED`, `TIMER_SUCCESSOR_FAILED`
+or `SIGNAL_SUCCESSOR_FAILED`. In `output`,
 `terminal.error.details.stepId` names the step that could not start and
 `terminal.error.message` explains why. Keep this output private: it includes
 unredacted step results.
 
-**Rollback:** Older binaries cannot read a retained `TIMER_SUCCESSOR_FAILED`
-cursor. Use a compatible build for both the worker and operator commands
-when rolling back against this store.
+**Rollback:** Older binaries may not read larger activity outputs or these
+cursor dispositions. Use a compatible build for both the worker and operator
+commands when rolling back against this store.
 
 ## Automate a read
 

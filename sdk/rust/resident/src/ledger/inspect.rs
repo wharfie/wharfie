@@ -170,6 +170,7 @@ pub(crate) struct RunScan {
     pub unsettled_effects: usize,
     pub unresolved_writers: usize,
     pub unresolved_writer_groups: BTreeSet<String>,
+    current_writers: usize,
     pub foreign_nonterminal: usize,
     pub by_revision: BTreeMap<String, usize>,
     pub blockers: Vec<Value>,
@@ -183,6 +184,12 @@ impl RunScan {
 
     pub fn open_or_uncertain(&self) -> usize {
         self.nonterminal() + self.uncertain
+    }
+
+    // All holds block backup and handoff. Only the current worker's own
+    // attempts are normal work, and only while that worker is alive.
+    fn writers_need_attention(&self, alive: bool) -> bool {
+        self.unresolved_writers > 0 && (!alive || self.current_writers != self.unresolved_writers)
     }
 
     pub fn runs_quiescent(&self) -> bool {
@@ -294,6 +301,18 @@ pub(crate) fn read_managed_worker(
     }
 }
 
+fn started_by_worker(run: &Run, authority: &AuthoritySnapshot) -> bool {
+    // Replay advances an open run's epoch to the current authority. The
+    // attempt fence still names the epoch that actually claimed the work.
+    matches!(run.phase, Phase::Started)
+        && authority.mode == "RUNNING"
+        && run.request.revision_id == authority.revision
+        && run
+            .attempt_fence
+            .as_deref()
+            .is_some_and(|fence| fence.starts_with(&format!("{}:", authority.epoch)))
+}
+
 /// Replay one run at a time, cross-checking both queue and writer projections.
 pub(crate) fn scan_runs(
     tx: &Connection,
@@ -331,6 +350,7 @@ pub(super) fn visit_runs(
         unsettled_effects: 0,
         unresolved_writers: 0,
         unresolved_writer_groups: BTreeSet::new(),
+        current_writers: 0,
         foreign_nonterminal: 0,
         by_revision: BTreeMap::new(),
         blockers: Vec::new(),
@@ -384,7 +404,11 @@ pub(super) fn visit_runs(
                 if held {
                     scan.unresolved_writers += 1;
                     scan.unresolved_writer_groups.insert(group.to_owned());
-                    priority = 0;
+                    if started_by_worker(&run, authority) {
+                        scan.current_writers += 1;
+                    } else {
+                        priority = 0;
+                    }
                 }
             }
             raw_blockers.push((priority, name, blocker));
@@ -575,6 +599,7 @@ fn build_next_steps(
     authority: &AuthoritySnapshot,
     admission: &AdmissionSnapshot,
     scan: &RunScan,
+    alive: bool,
     destination_status: &str,
     schedule_ok: bool,
 ) -> Vec<Value> {
@@ -644,7 +669,7 @@ fn build_next_steps(
             "argv": Value::Null,
         }));
     }
-    if scan.unresolved_writers > 0 {
+    if scan.writers_need_attention(alive) {
         steps.push(json!({
             "code": "check-writers",
             "message": "Unresolved writer holds remain; resolve uncertain writers before revision handoff or backup.",
@@ -729,16 +754,17 @@ pub fn operator_status(
     let quiescent = runs_quiescent && authority_idle;
     let ready_for_handoff =
         ready_for_handoff(&admission, quiescent, schedule_ok, destination_status);
+    let alive = worker_alive(&tx, &authority)?;
     let next_steps = build_next_steps(
         &identity.revision_id,
         &authority,
         &admission,
         &scan,
+        alive,
         destination_status,
         schedule_ok,
     );
     let mut recorded = authority.to_json(&identity.revision_id);
-    let alive = worker_alive(&tx, &authority)?;
     recorded["workerAlive"] = json!(alive);
     recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
     recorded["managedWorkerActive"] = json!(alive && managed_worker_epoch == Some(authority.epoch));
@@ -892,7 +918,8 @@ pub fn doctor(
     if scan.uncertain > 0 {
         issues.push("blocked-work");
     }
-    if scan.unresolved_writers > 0 {
+    let alive = worker_alive(&tx, &authority)?;
+    if scan.writers_need_attention(alive) {
         issues.push("unresolved-writers");
     }
     if scan.foreign_nonterminal > 0 {
@@ -910,7 +937,6 @@ pub fn doctor(
     if authority.mode == "IDLE" && scan.started > 0 {
         issues.push("unreaped-started-while-idle");
     }
-    let alive = worker_alive(&tx, &authority)?;
     if (require_worker && authority.mode != "RUNNING") || (authority.mode == "RUNNING" && !alive) {
         issues.push("worker-not-running");
     }
@@ -926,6 +952,7 @@ pub fn doctor(
         &authority,
         &admission,
         &scan,
+        alive,
         destination_status,
         schedule_ok,
     );

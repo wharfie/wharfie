@@ -318,6 +318,132 @@ const SECOND_STEP = Object.freeze({
 
 for (const adapter of getAdapterMatrix()) {
   describe(`${adapter.name} execution-ledger workflow lifecycle`, () => {
+    test.each(['activity', 'timer'])(
+      'consumes a signal once when its %s successor cannot be represented',
+      async (kind) => {
+        const { db, cleanup } = await adapter.create();
+        const tableName = `workflow-signal-${kind}-overflow`;
+        const runId = workflowRunId(`${adapter.name}-${tableName}`);
+        try {
+          const ledger = createExecutionLedger({ db, tableName });
+          const request = {
+            ...workflowRun(runId, [
+              { id: 'approval', kind: 'signal' },
+              kind === 'activity'
+                ? {
+                    ...SECOND_STEP,
+                    input: { kind: 'step-output', step: 'approval' },
+                  }
+                : {
+                    id: 'later',
+                    kind: 'timer',
+                    delayMs: Number.MAX_SAFE_INTEGER,
+                  },
+            ]),
+            callerMetadata: { note: 'm'.repeat(100 * 1024) },
+          };
+          const created = await ledger.createWorkflowRun(request);
+          const { signalWaitId } = created.signalWait;
+          const delivery = {
+            appId: APP_ID,
+            runId,
+            signalId: 'approval',
+            deliveryId: `${tableName}-accept`,
+            payload: kind === 'activity' ? '\u0000'.repeat(150 * 1024) : true,
+            actor: ACTOR,
+            observedAt: CREATED_AT + 1,
+          };
+          if (kind === 'activity') {
+            // Signal admission still bounds the entire output document.
+            await expect(
+              ledger.deliverWorkflowSignal({
+                ...delivery,
+                payload: '\u0000'.repeat(160 * 1024),
+              }),
+            ).rejects.toThrow(/must not exceed 983040 bytes/i);
+          }
+          const accepted = await ledger.deliverWorkflowSignal(delivery);
+          expect(accepted).toMatchObject({
+            applied: true,
+            outcome: 'accepted',
+            run: { status: RunStatus.FAILED, version: 2 },
+            signalDelivery: { status: 'ACCEPTED', signalWaitId },
+            signalWait: {
+              status: 'CONSUMED',
+              signalWaitId,
+              payloadRef: accepted.signalDelivery.payloadRef,
+            },
+            outputRef: accepted.signalDelivery.payloadRef,
+            workflowCursor: {
+              disposition: 'SIGNAL_SUCCESSOR_FAILED',
+              signalWaitId,
+              outputs: [{ stepId: 'approval', outputRef: accepted.outputRef }],
+            },
+          });
+          expect(accepted.nextInvocation).toBeUndefined();
+          expect(accepted.nextTimer).toBeUndefined();
+          expect(accepted.nextSignalWait).toBeUndefined();
+          const reopened = createExecutionLedger({ db, tableName });
+          await expect(
+            reopened.createWorkflowRun(request),
+          ).resolves.toMatchObject({
+            applied: false,
+            run: accepted.run,
+            workflowCursor: accepted.workflowCursor,
+            signalWait: accepted.signalWait,
+          });
+          await expect(
+            reopened.deliverWorkflowSignal({ ...delivery, payload: false }),
+          ).rejects.toBeInstanceOf(ExecutionLedgerTransitionConflictError);
+          const late = await reopened.deliverWorkflowSignal({
+            ...delivery,
+            deliveryId: `${tableName}-late`,
+            payload: false,
+            observedAt: CREATED_AT + 2,
+          });
+          expect(late).toMatchObject({
+            outcome: 'rejected',
+            rejectionReason: 'late-signal',
+            run: { status: RunStatus.FAILED, version: 3 },
+            workflowCursor: accepted.workflowCursor,
+          });
+          await expect(
+            reopened.deliverWorkflowSignal({
+              ...delivery,
+              observedAt: CREATED_AT + 3,
+            }),
+          ).resolves.toEqual({ ...accepted, applied: false });
+          const rebuilt = await reopened.rebuildRun(runId);
+          expect(rebuilt).toMatchObject({
+            run: late.run,
+            workflowCursor: accepted.workflowCursor,
+            signalWaits: [accepted.signalWait],
+            invocations: [],
+            attempts: [],
+            timers: [],
+          });
+          expect(rebuilt?.events).toHaveLength(3);
+          await expect(listReadyWork(reopened)).resolves.toEqual({ items: [] });
+          await expect(
+            reopened.readRunOutput({ appId: APP_ID, runId }),
+          ).resolves.toMatchObject({
+            snapshot: { status: RunStatus.FAILED },
+            outputs: [{ stepId: 'approval', value: delivery.payload }],
+            terminal: {
+              type: 'failed',
+              error: {
+                code: 'workflow-signal-successor-failed',
+                details: { stepId: kind === 'activity' ? 'consume' : 'later' },
+              },
+            },
+          });
+        } finally {
+          await cleanup();
+        }
+      },
+      30_000,
+    );
+
     test('consumes an admitted timer once when its selected output and metadata cannot fit', async () => {
       const { db, cleanup } = await adapter.create();
       const runId = workflowRunId(`${adapter.name}-large-timer-successor`);

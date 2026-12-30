@@ -245,6 +245,26 @@ fn effect_put(entries: Vec<EffectPut>, ctx: &Context) -> Reply {
     Ok(json!({"available": available, "results": results}))
 }
 
+#[derive(Deserialize)]
+struct Budget {
+    logs: Vec<usize>,
+    id: String,
+    result: usize,
+}
+
+fn effect_budget(input: Budget, ctx: &Context) -> Reply<String> {
+    for size in input.logs {
+        ctx.log(LogLevel::Info, &"x".repeat(size), ())?;
+    }
+    ctx.effects()
+        .application_state_put_if_absent(&input.id, "key", true)?;
+    // Only a short reply might leave room for this log.
+    let _ = ctx.log(LogLevel::Info, "after", ());
+    let result = "x".repeat(input.result);
+    assert!(ctx.result_fits(&result));
+    Ok(result)
+}
+
 fn effect_catch(entry: EffectPut, ctx: &Context) -> Reply {
     let available = ctx.effects().is_available();
     match ctx
@@ -385,6 +405,7 @@ fn main() -> ExitCode {
         .activity("exits", exits)
         .activity("effect-unopted", effect_unopted)
         .activity_with_effects("effect-put", effect_put)
+        .activity_with_effects("effect-budget", effect_budget)
         .activity_with_effects("effect-catch", effect_catch)
         .activity_with_effects("effect-bad-requests", effect_bad_requests)
         .activity_with_effects("effect-many", effect_many)

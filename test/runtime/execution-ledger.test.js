@@ -11,7 +11,10 @@ import {
   createMockedDynamoDB,
   getAdapterMatrix,
 } from '../helpers/db-adapters.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+import {
+  ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
+  ActivityProtocolTranscriptValidator,
+} from '../../src/core/runtime/activity-protocol.js';
 import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
 import {
   AttemptStatus,
@@ -21,6 +24,7 @@ import {
   ExecutionLedgerRunConflictError,
   ExecutionLedgerTransitionConflictError,
   EXECUTION_LEDGER_MAX_EVIDENCE_FRAMES,
+  EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
   EXECUTION_LEDGER_MAX_REFERENCED_PAYLOAD_BYTES,
   EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS,
   InvocationStatus,
@@ -41,6 +45,7 @@ import {
   getExecutionLedgerRunDirectorySortKey,
 } from '../../src/core/lib/ledger/run-directory.js';
 import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../src/core/lib/ledger/managed-effect-successor-contract.js';
+import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const RUN_ID = 'run-1';
@@ -387,7 +392,7 @@ function eventIdFor(event) {
  * Replace one event and all affected projections with rehashed snapshots. A
  * replay test using this helper reaches semantic fold validation instead of
  * failing earlier on a detached event ID or an ordinary projection mismatch.
- * @param {{db: any, tableName: string, sequence: number, transitionId: string, payload: Record<string, any>}} input - Forged but structurally consistent event state.
+ * @param {{db: any, tableName: string, sequence: number, transitionId: string, payload: Record<string, any>, requestDigest?: string}} input - Forged but structurally consistent event state.
  * @returns {Promise<void>} - Resolves after all test records are rewritten.
  */
 async function forgeEventSnapshots(input) {
@@ -400,7 +405,12 @@ async function forgeEventSnapshots(input) {
     consistentRead: true,
   });
   if (!event) throw new Error('Expected event to forge');
-  const forgedEventId = eventIdFor({ ...event, payload: input.payload });
+  const requestDigest = input.requestDigest ?? event.request_digest;
+  const forgedEventId = eventIdFor({
+    ...event,
+    request_digest: requestDigest,
+    payload: input.payload,
+  });
   /** @param {string} sortKeyValue - Ledger record sort key. @param {any[]} updates - Atomic field updates. */
   const update = async (sortKeyValue, updates) =>
     await input.db.update({
@@ -411,13 +421,15 @@ async function forgeEventSnapshots(input) {
       sortKeyValue,
       updates,
     });
+  const identity = [
+    { property: ['request_digest'], propertyValue: requestDigest },
+    { property: ['event_id'], propertyValue: forgedEventId },
+  ];
   await update(getEventSortKey(input.sequence), [
     { property: ['payload'], propertyValue: input.payload },
-    { property: ['event_id'], propertyValue: forgedEventId },
+    ...identity,
   ]);
-  await update(getTransitionSortKey(input.transitionId), [
-    { property: ['event_id'], propertyValue: forgedEventId },
-  ]);
+  await update(getTransitionSortKey(input.transitionId), identity);
   await update(getRunProjectionSortKey(), [
     { property: ['data'], propertyValue: input.payload.run },
   ]);
@@ -597,6 +609,160 @@ function createClock() {
     return time;
   };
 }
+
+describe('manual activity start-frame limits', () => {
+  const tableName = 'execution-ledger-start-frame';
+  const escapedFence = '\u0001'.repeat(512);
+
+  /**
+   * @param {ReturnType<typeof createExecutionLedger>} ledger - Manual ledger.
+   * @param {{run: {version: number}, invocation: {generation: number}}} current - Runnable state.
+   * @param {string} fencingToken - Fence included in the exact start frame.
+   */
+  async function claimForStart(ledger, current, fencingToken) {
+    const scope = { runId: RUN_ID, invocationId: INVOCATION_ID, fencingToken };
+    const claimed = await ledger.claimInvocation({
+      ...scope,
+      expectedVersion: current.run.version,
+      expectedGeneration: current.invocation.generation,
+      transitionId: `claim-${current.run.version}`,
+    });
+    return {
+      ...scope,
+      attemptId: claimed.attempt.attemptId,
+      generation: claimed.attempt.generation,
+      expectedVersion: claimed.run.version,
+      transitionId: `start-${claimed.run.version}`,
+    };
+  }
+
+  test('bounds the encoded manual request before publishing payloads or admitting work', async () => {
+    const { db } = await createMockedDynamoDB();
+    const { payloadStore, writes } = createCountingPayloadStore();
+    try {
+      const ledger = createProductionExecutionLedger({
+        db,
+        tableName,
+        payloadStore,
+        now: createClock(),
+      });
+      const input = '\u0000'.repeat(80 * 1024);
+      const envelope = { input, callerMetadata: { note: '' } };
+      const room =
+        WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES -
+        Buffer.byteLength(JSON.stringify(envelope));
+      const note = 'é'.repeat(Math.floor(room / 2)) + 'x'.repeat(room % 2);
+      for (const request of [
+        manualRun({ input: 'x'.repeat(2 * 1024 * 1024) }),
+        manualRun({ input, callerMetadata: { note: 'é'.repeat(300_000) } }),
+        manualRun({ input, callerMetadata: { note: `${note}x` } }),
+      ]) {
+        await expect(ledger.createManualRun(request)).rejects.toThrow(
+          /createManualRun.*encoded JSON/i,
+        );
+      }
+      expect(writes).toHaveLength(0);
+      await expect(ledger.getRun(RUN_ID)).resolves.toBeNull();
+      await expect(
+        ledger.listReadyWork({
+          appId: 'demo',
+          revisionId: REVISION_ID,
+          observedAt: Number.MAX_SAFE_INTEGER,
+        }),
+      ).resolves.toEqual({ items: [] });
+
+      const created = await ledger.createManualRun(
+        manualRun({ input, callerMetadata: { note } }),
+      );
+      expect(created.run.requestRef.size).toBe(
+        WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES,
+      );
+      const start = await claimForStart(ledger, created, escapedFence);
+      const started = await ledger.markAttemptStarted(start);
+      expect(started.dispatchAuthorized).toBe(true);
+      expect(started.startFrame.input).toBe(input);
+      expect(started.startFrame.caller.metadata.note).toBe(note);
+    } finally {
+      await db.close();
+    }
+  }, 15_000);
+
+  test('replays a pre-limit request and releases a claim whose exact frame cannot fit', async () => {
+    const { db } = await createMockedDynamoDB();
+    try {
+      const ledger = createExecutionLedger({
+        db,
+        tableName,
+        now: createClock(),
+      });
+      await ledger.createManualRun(manualRun());
+      const [event] = await ledger.getEvents(RUN_ID);
+      const { run, invocation } = event.payload;
+      // Seed a verified V10 request with only 1 KiB left for the frame.
+      // A short fence fits, but a maximally escaped fence does not.
+      const input = '\u0000'.repeat(
+        Math.floor((ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES - 1024) / 6),
+      );
+      const request = manualRun({ input });
+      const requestRef = await PAYLOAD_STORE.putJson({
+        payloadSchema: run.requestRef.payloadSchema,
+        value: { input, callerMetadata: request.callerMetadata },
+      });
+      await forgeEventSnapshots({
+        db,
+        tableName,
+        sequence: event.sequence,
+        transitionId: event.transition_id,
+        payload: {
+          run: { ...run, requestRef },
+          invocation: { ...invocation, requestRef },
+        },
+        requestDigest: createCanonicalJsonSha256Id({
+          domain: 'wharfie:execution-ledger-transition:v10',
+          prefix: 'wlt',
+          value: {
+            schemaVersion: event.schema_version,
+            type: event.type,
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            transitionId: event.transition_id,
+            actor: event.actor,
+            coordinatorEpoch: event.fence.coordinatorEpoch,
+            appId: run.appId,
+            revisionId: REVISION_ID,
+            activityId: ACTIVITY_ID,
+            trigger: run.trigger,
+            requestRef,
+          },
+          valuePath: 'legacy manual admission',
+        }),
+      });
+      const retained = await ledger.createManualRun(request);
+      expect(retained).toMatchObject({ applied: false, run: { requestRef } });
+      const oversized = await claimForStart(ledger, retained, escapedFence);
+      await expect(ledger.markAttemptStarted(oversized)).rejects.toThrow(
+        /ledger activity attempt start encoded JSON size/,
+      );
+      await expect(ledger.rebuildRun(RUN_ID)).resolves.toMatchObject({
+        run: { version: 2 },
+        attempts: [{ status: AttemptStatus.CLAIMED }],
+        events: [{ type: 'manual-run-created' }, { type: 'attempt-claimed' }],
+      });
+      const released = await ledger.abandonUnstartedAttempt({
+        ...oversized,
+        transitionId: 'release',
+        reason: { kind: 'local-pre-start-failure' },
+      });
+      const start = await claimForStart(ledger, released, 'short');
+      const started = await ledger.markAttemptStarted(start);
+      const replay = await ledger.markAttemptStarted(start);
+      expect(started.dispatchAuthorized).toBe(true);
+      expect(replay.dispatchAuthorized).toBe(false);
+    } finally {
+      await db.close();
+    }
+  }, 15_000);
+});
 
 describe('execution ledger DynamoDB run snapshots', () => {
   const tableName = 'execution-ledger-commit-between-pages';
@@ -4196,19 +4362,15 @@ for (const adapter of getAdapterMatrix()) {
           tableName: 'execution-ledger-inline-boundary',
           now: createClock(),
         });
+        const body = 'x'.repeat(EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES + 1);
         const acceptedLargeInput = await ledger.createManualRun(
-          manualRun({
-            runId: 'large-input-run',
-            transitionId: 'large-input-create',
-            input: { body: 'x'.repeat(33_000) },
-          }),
+          manualRun({ input: { body } }),
         );
         const storedLargeRequest = await PAYLOAD_STORE.readJson(
           acceptedLargeInput.run.requestRef,
         );
-        expect(storedLargeRequest.input.body).toHaveLength(33_000);
+        expect(storedLargeRequest.input.body).toBe(body);
 
-        await ledger.createManualRun(manualRun());
         const claim = await ledger.claimInvocation({
           runId: RUN_ID,
           invocationId: INVOCATION_ID,
@@ -4218,7 +4380,7 @@ for (const adapter of getAdapterMatrix()) {
           transitionId: 'claim-1',
         });
         const attemptId = claim.attempt?.attemptId;
-        await ledger.markAttemptStarted({
+        const { startFrame } = await ledger.markAttemptStarted({
           runId: RUN_ID,
           invocationId: INVOCATION_ID,
           attemptId,
@@ -4227,8 +4389,9 @@ for (const adapter of getAdapterMatrix()) {
           expectedVersion: 2,
           transitionId: 'start-1',
         });
+        expect(startFrame.input.body).toBe(body);
 
-        const tooManyFrames = completedEvidence(attemptId, 'fence-1');
+        const tooManyFrames = completedEvidenceForStart(startFrame);
         tooManyFrames.frames = Array.from(
           { length: EXECUTION_LEDGER_MAX_EVIDENCE_FRAMES + 1 },
           () => ({}),
@@ -4254,7 +4417,7 @@ for (const adapter of getAdapterMatrix()) {
           generation: 1,
           expectedVersion: 3,
           transitionId: 'oversized-terminal',
-          evidence: completedEvidence(attemptId, 'fence-1', {
+          evidence: completedEvidenceForStart(startFrame, {
             body: 'x'.repeat(70_000),
           }),
         });

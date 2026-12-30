@@ -1,6 +1,6 @@
 {
   "name": "@wharfie/aws",
-  "version": "0.0.19",
+  "version": "0.0.20",
   "private": false,
   "description": "Version-matched AWS deployment companion for Wharfie",
   "type": "module",
@@ -27,7 +27,7 @@
     "src/"
   ],
   "peerDependencies": {
-    "@wharfie/wharfie": "0.0.19"
+    "@wharfie/wharfie": "0.0.20"
   },
   "peerDependenciesMeta": {
     "@wharfie/wharfie": {

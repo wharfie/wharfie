@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 
+import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
 import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
 import { createManualLedgerRunId } from '../manual-ledger-run.js';
 import { submitLocalDurableManifestActivity } from '../services/resident-activity-worker.js';
@@ -68,12 +69,7 @@ function resolveOutput(provided) {
 function parseJsonInput(input, label, defaultValue) {
   if (typeof input !== 'string') return defaultValue;
   const trimmed = input.trim();
-  if (!trimmed) return defaultValue;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    throw new Error(`Invalid ${label} JSON.`);
-  }
+  return trimmed ? parseLosslessJson(trimmed, label) : defaultValue;
 }
 
 /**

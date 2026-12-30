@@ -9,11 +9,13 @@
 //! on-disk transcript once the child exits. If the resident is killed after an
 //! `effect-result` is delivered, the child can still finish writing its
 //! terminal frame to `.frames` for operator reconciliation.
-use super::{guard::Lease, program::supervise, read_frames, watch::Input, write_frame};
+use super::{
+    MAX_TRANSCRIPT_FILE, guard::Lease, program::supervise, read_frames, watch::Input, write_frame,
+};
 use crate::{
     host::Effects,
     ledger::{Delivery, EffectCancelled, RequestFrame, check_depth, is_dispatchable_effect},
-    transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
+    transcript::{self, MAX_FRAME, MAX_FRAMES},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
@@ -37,9 +39,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wharfie_app::host::{decode, encode};
+use wharfie_app::host::{MAX_BEFORE_REPLY_BYTES, decode, encode};
 
-const MAX_READ_BYTES: u64 = MAX_TRANSCRIPT + 4 * 512;
+// The reader starts after the framed start.
+const MAX_READ_BYTES: u64 = MAX_TRANSCRIPT_FILE - (4 + MAX_FRAME);
 const ERROR_EXIT_GRACE: Duration = Duration::from_millis(200);
 
 /// Component frames and the durable request/reply pairs they must match.
@@ -154,7 +157,7 @@ fn pump(
 ) -> Result<()> {
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 8192];
-    let mut total_read = 0_u64;
+    let mut framed_bytes = 0_u64;
     let mut frame_count = 0_usize;
     let mut component_seq = 1_usize;
     let mut pending_logs = Vec::new();
@@ -172,7 +175,7 @@ fn pump(
             if n == 0 {
                 break;
             }
-            total_read = total_read
+            framed_bytes = framed_bytes
                 .checked_add(n as u64)
                 .filter(|&bytes| bytes <= MAX_READ_BYTES)
                 .context("oversized transcript")?;
@@ -196,7 +199,7 @@ fn pump(
             buf.drain(..4 + len);
             consumed_pos += (4 + len) as u64;
             frame_count += 1;
-            ensure!(frame_count < 512, "oversized transcript");
+            ensure!(frame_count < MAX_FRAMES, "oversized transcript");
 
             if cancelled_effect {
                 match frame["type"].as_str() {
@@ -215,7 +218,7 @@ fn pump(
                     // No cancellation may come between a request and its reply.
                     let mut stdin = stdin.lock().unwrap_or_else(|error| error.into_inner());
                     // Reserve room for both the effect-result and the terminal frame.
-                    ensure!(frame_count + 2 < 512, "oversized transcript");
+                    ensure!(frame_count + 2 < MAX_FRAMES, "oversized transcript");
                     ensure!(
                         is_dispatchable_effect(&frame, exchanges.len(), &seen_effects),
                         "unsupported managed effect"
@@ -237,6 +240,13 @@ fn pump(
                     ensure!(
                         buf.is_empty() && transcript.metadata()?.len() == consumed_pos,
                         "unexpected component bytes while effect is pending"
+                    );
+                    // No partial frame remains. As in the SDK, reserve a full
+                    // reply before dispatch, leaving the terminal untouched.
+                    let payload_bytes = framed_bytes - 4 * frame_count as u64;
+                    ensure!(
+                        payload_bytes <= MAX_BEFORE_REPLY_BYTES as u64,
+                        "oversized transcript"
                     );
                     let effect_id = request.effect_id.clone();
                     let delivery = Delivery::new(
@@ -270,6 +280,7 @@ fn pump(
                     lease.sending();
                     write_frame(transcript, &reply_bytes)?;
                     consumed_pos += (4 + reply_bytes.len()) as u64;
+                    framed_bytes += (4 + reply_bytes.len()) as u64;
                     ensure!(
                         transcript.metadata()?.len() == consumed_pos,
                         "concurrent write during effect reply"
@@ -310,6 +321,85 @@ mod tests {
         os::unix::process::CommandExt,
         process::{Command, Stdio},
     };
+
+    #[test]
+    fn an_old_write_can_use_spare_terminal_space_only_up_to_the_archive_limit() -> Result<()> {
+        // Older SDKs could fill 8 MiB through the request, then get a reply
+        // larger than 512 bytes. A shorter terminal could still fit exactly.
+        let id = "\u{1}".repeat(512);
+        let envelope = |kind: &str| {
+            json!({
+                "protocol":"wharfie.activity", "protocolVersion":1,
+                "type":kind, "attemptId":id
+            })
+        };
+        let size = |frame: &Value| encode(frame).unwrap().len();
+        let mut start = envelope("start");
+        start["invocationId"] = json!("manual");
+        start["input"] = json!("");
+        start["input"] = json!("s".repeat(MAX_FRAME as usize - size(&start)));
+        let mut request = envelope("effect-request");
+        request["sequence"] = json!(9);
+        request["effectId"] = json!(id);
+        request["capability"] = json!("application-state");
+        request["operation"] = json!("put-if-absent");
+        request["input"] = json!({"key":"k","value":true});
+        request["requestedReplayProperties"] = json!(["idempotent", "transactional"]);
+        let mut reply = envelope("effect-result");
+        reply["effectId"] = json!(id);
+        reply["ok"] = json!(true);
+        reply["result"] = json!({"inserted":false});
+        reply["substantiatedReplayProperties"] = request["requestedReplayProperties"].clone();
+        let destination = format!("wfx_{}", "A".repeat(43));
+        reply["evidence"] = json!({
+            "kind":"rust-demo-put-if-absent", "version":1,
+            "destinationEffectId":destination, "receiptDigest":"0".repeat(64)
+        });
+
+        let mut file = tempfile::tempfile()?;
+        let mut append = |frame: &Value| write_frame(&mut file, &encode(frame).unwrap());
+        append(&start)?;
+        for sequence in 1..=8 {
+            let mut log = envelope("log");
+            log["sequence"] = json!(sequence);
+            log["level"] = json!("info");
+            log["message"] = json!("");
+            log["fields"] = json!({});
+            let room = MAX_FRAME as usize - size(&log);
+            let used = if sequence == 8 { size(&request) } else { 0 };
+            log["message"] = json!("x".repeat(room - used));
+            append(&log)?;
+        }
+        append(&request)?;
+        append(&reply)?;
+        let mut done = envelope("completed");
+        done["sequence"] = json!(10);
+        done["result"] = json!("");
+        // Eleven items, ten commas and two brackets. Prefixes are separate.
+        let room = MAX_FRAME as usize + 512 - size(&reply) - 12 - size(&done);
+        done["result"] = json!("r".repeat(room));
+        append(&done)?;
+        file.rewind()?;
+        let mut frames = read_frames(file)?;
+        let delivery = serde_json::from_value(json!({
+            "logs":frames[1..9], "request":request,
+            "destinationEffectId":destination, "fencingToken":"fence"
+        }))?;
+        let exchanges = [(delivery, reply)];
+        let recover = |frames: &[Value]| {
+            let evidence = json!({
+                "frames":frames, "start":start, "status":"completed", "terminal":frames[11]
+            });
+            transcript::recovered(&start, &evidence, &exchanges)
+        };
+        transcript::verify_evidence(&start, &frames[1..])?;
+        let event = recover(&frames)?;
+        assert!(matches!(event, crate::ledger::Event::Completed { .. }));
+        frames[11]["result"] = json!("r".repeat(room + 1));
+        assert!(transcript::verify_evidence(&start, &frames[1..]).is_err());
+        assert!(recover(&frames).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cancelled_effect_races_settle_cleanly_in_both_orderings() -> Result<()> {

@@ -603,6 +603,89 @@ describe('workflow ledger activity runner', () => {
     );
   });
 
+  test('claims past a large unselected result, then fails without redispatch when it is selected', async () => {
+    await withLedger(
+      'large-prior-output',
+      async ({ ledger, runId, created }) => {
+        const large = '\u0000'.repeat(162 * 1024);
+        const first = await runWorkflowLedgerActivity(
+          runOptions(ledger, created, runId, {
+            executeAttempt: async (/** @type {ActivityStartFrame} */ start) =>
+              terminalEvidence(start, 'completed', large),
+          }),
+        );
+        expect(first).toMatchObject({
+          disposition: 'runnable',
+          workflowCursor: { stepId: 'record' },
+        });
+        const executeAttempt = jest.fn(
+          async (/** @type {ActivityStartFrame} */ start) => {
+            expect(start.input).toBe('small');
+            return terminalEvidence(start, 'completed', 'saved');
+          },
+        );
+        const options = runOptions(ledger, first, runId, { executeAttempt });
+        const failed = await runWorkflowLedgerActivity(options);
+        expect(failed).toMatchObject({
+          disposition: 'failed',
+          dispatched: true,
+          run: { status: RunStatus.FAILED, version: 7 },
+          workflowCursor: {
+            stepId: 'record',
+            disposition: 'ACTIVITY_SUCCESSOR_FAILED',
+          },
+          invocation: { status: InvocationStatus.COMPLETED },
+          attempt: { status: AttemptStatus.COMPLETED },
+        });
+        await expect(runWorkflowLedgerActivity(options)).resolves.toMatchObject(
+          {
+            disposition: 'failed',
+            reused: true,
+            dispatched: false,
+            run: failed.run,
+          },
+        );
+        expect(executeAttempt).toHaveBeenCalledTimes(1);
+        await expect(
+          requestWorkflowLedgerRunCancellation({
+            ledger,
+            runId,
+            requestId: 'late-successor-cancellation',
+          }),
+        ).resolves.toMatchObject({
+          applied: false,
+          outcome: 'terminal-authoritative',
+          run: failed.run,
+        });
+        expect((await listReadyWork(ledger)).items).toEqual([]);
+        await expect(
+          ledger.readRunOutput({ appId: APP_ID, runId }),
+        ).resolves.toMatchObject({
+          outputs: [
+            { stepId: 'work', value: large },
+            { stepId: 'record', value: 'saved' },
+          ],
+          terminal: {
+            type: 'failed',
+            error: { details: { stepId: 'finish' } },
+          },
+        });
+      },
+      {
+        steps: [
+          DEFINITION.steps[0],
+          {
+            id: 'record',
+            kind: 'activity',
+            activity: ACTIVITY_ID,
+            input: { kind: 'literal', value: 'small' },
+          },
+          TWO_STEP_DEFINITION.steps[1],
+        ],
+      },
+    );
+  }, 30_000);
+
   test('retains an ambiguous claimed attempt for recovery without dispatch', async () => {
     await withLedger(
       'claim-response-loss',
@@ -998,6 +1081,86 @@ describe('workflow ledger activity runner', () => {
     },
   );
 
+  test.each(['completed', 'deadline-exceeded'])(
+    'settles %s evidence once when the ledger clock stays behind STARTED',
+    async (terminal) => {
+      const step = DEFINITION.steps[0];
+      if (step.kind !== 'activity')
+        throw new Error('Expected an activity step.');
+      const startedAt = 1_710_000_000_000;
+      let clock = startedAt - 2000;
+      const expiry = terminal === 'deadline-exceeded';
+      await withLedger(
+        `rollback-${terminal}`,
+        async ({ ledger, runId, created }) => {
+          clock = startedAt;
+          const executeAttempt = jest.fn(
+            async (/** @type {ActivityStartFrame} */ start) => {
+              if (expiry) {
+                // A rejected signal advances only the run head. Its time must
+                // order settlement but cannot validate a reporter's expiry.
+                clock = start.deadlineUnixMs;
+                await ledger.deliverWorkflowSignal({
+                  appId: APP_ID,
+                  runId,
+                  signalId: 'approval',
+                  deliveryId: 'rollback-audit',
+                  payload: {},
+                  actor: ACTOR,
+                });
+              }
+              clock = startedAt - 1000;
+              if (!expiry) return terminalEvidence(start, 'completed');
+              return await runNodeActivityAttempt({
+                startFrame: start,
+                now: () => start.deadlineUnixMs,
+                handler: () => 'unexpected',
+              });
+            },
+          );
+          const options = runOptions(ledger, created, runId, {
+            executeAttempt,
+          });
+          const outcome = await runWorkflowLedgerActivity(options);
+          const replay = await runWorkflowLedgerActivity(options);
+          const settledAt = expiry ? startedAt + 500 : startedAt;
+          expect(executeAttempt).toHaveBeenCalledTimes(1);
+          expect(outcome.dispatched).toBe(true);
+          expect(replay).toMatchObject({ reused: true, dispatched: false });
+          const view = await ledger.rebuildRun(runId);
+          expect(view).toMatchObject({
+            run: {
+              status: expiry ? RunStatus.BLOCKED : RunStatus.COMPLETED,
+              version: expiry ? 5 : 4,
+              updatedAt: settledAt,
+            },
+            workflowCursor: { updatedAt: settledAt },
+            invocations: [{ updatedAt: settledAt }],
+            attempts: [
+              {
+                startedAt,
+                updatedAt: settledAt,
+                ...(expiry
+                  ? {
+                      status: AttemptStatus.ABANDONED,
+                      abandonment: { phase: 'terminal-commit' },
+                    }
+                  : {
+                      status: AttemptStatus.COMPLETED,
+                      terminal: { type: 'completed' },
+                    }),
+              },
+            ],
+          });
+          expect(view?.events.at(-1)?.observed_at).toBe(settledAt);
+          expect((await listReadyWork(ledger)).items).toEqual([]);
+        },
+        { steps: [{ ...step, timeoutMs: 500 }] },
+        () => clock,
+      );
+    },
+  );
+
   test('accepts authoritative terminal state after losing its commit response', async () => {
     await withLedger(
       'terminal-response-loss',
@@ -1355,7 +1518,9 @@ describe('workflow ledger activity runner', () => {
     });
   });
 
-  test('releases a claim when admission closes before durable start', async () => {
+  test('releases a claim when admission closes and the clock rolls back before start', async () => {
+    const claimedAt = 1_710_000_000_000;
+    let clock = claimedAt;
     await withLedger(
       'admission-after-claim',
       async ({ ledger, runId, created }) => {
@@ -1365,6 +1530,7 @@ describe('workflow ledger activity runner', () => {
           'claimWorkflowActivity',
           async (claim, request) => {
             const claimed = await claim(request);
+            clock = claimedAt - 1;
             controller.abort(new Error('resident is stopping'));
             return claimed;
           },
@@ -1389,7 +1555,11 @@ describe('workflow ledger activity runner', () => {
             version: 3,
           },
           invocation: { status: InvocationStatus.RUNNABLE, generation: 1 },
-          attempt: { status: AttemptStatus.ABANDONED, generation: 1 },
+          attempt: {
+            status: AttemptStatus.ABANDONED,
+            generation: 1,
+            updatedAt: claimedAt,
+          },
         });
         expect((await listReadyWork(ledger)).items).toEqual([
           expect.objectContaining({
@@ -1401,6 +1571,8 @@ describe('workflow ledger activity runner', () => {
           }),
         ]);
       },
+      DEFINITION,
+      () => clock,
     );
   });
 

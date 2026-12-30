@@ -571,9 +571,11 @@ fn decode_frames(bytes: &[u8]) -> Result<Vec<Value>> {
     let mut frames = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
-        let len = u32::from_be_bytes(rest[..4].try_into()?) as usize;
-        frames.push(serde_json::from_slice(&rest[4..4 + len])?);
-        rest = &rest[4 + len..];
+        let (header, body) = rest.split_first_chunk().context("partial length")?;
+        let len = u32::from_be_bytes(*header) as usize;
+        let (frame, tail) = body.split_at_checked(len).context("partial frame")?;
+        frames.push(serde_json::from_slice(frame)?);
+        rest = tail;
     }
     Ok(frames)
 }
@@ -586,6 +588,78 @@ fn encode_frames(frames: &[Value]) -> Result<Vec<u8>> {
         out.extend_from_slice(&body);
     }
     Ok(out)
+}
+
+#[test]
+fn a_job_deadline_while_awaiting_a_managed_reply_leaves_one_settled_write() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    app.warm()?;
+    let visits = app.path("timed-visits");
+    let input = json!({
+        "entries": [{"key": "timed", "value": "retained"}],
+        "visitsPath": visits,
+    })
+    .to_string();
+    let submit = || app.submit(&["timed-save", &input]);
+    let job = submit()?;
+    let name = format!("{}-1-1", job["id"].as_str().context("id")?);
+
+    // The warmed destination can be read to bind the intent. Block its
+    // write until the actual SDK deadline terminal, not for a guessed delay.
+    let db = app.store("app")?;
+    let state = app.store("state")?;
+    state.execute_batch("BEGIN IMMEDIATE")?;
+    let worker = app.worker(&[])?;
+    wait(|| {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+             WHERE name=?1 AND json_extract(event,'$.type')='effect-started')",
+            [&name],
+            |row| row.get(0),
+        )?)
+    })?;
+    let transcript = app.transcript()?;
+    // The child may still be appending the fourth length-prefixed frame.
+    wait(|| {
+        let bytes = fs::read(&transcript)?;
+        Ok(decode_frames(&bytes).is_ok_and(|frames| frames.len() >= 4))
+    })?;
+    let frames = decode_frames(&fs::read(&transcript)?)?;
+    assert_eq!(frames.len(), 4);
+    let deadline = frames[0]["deadlineUnixMs"].as_u64().context("deadline")?;
+    assert_eq!(frames[2]["type"], "effect-request");
+    assert_eq!(frames[2]["effectId"], "put-0");
+    assert_eq!(frames[3]["type"], "deadline-exceeded");
+    assert_eq!(frames[3]["attemptId"], frames[0]["attemptId"]);
+    assert!(wharfie_resident::now_ms()? >= deadline);
+    assert_eq!(count(&state, "SELECT count(*) FROM decisions")?, 1);
+    state.execute_batch("COMMIT")?;
+
+    let blocked = app.until(&name, "UNCERTAIN")?;
+    app.drain(worker, "2")?;
+    assert_eq!(
+        blocked["effects"],
+        json!([{"effectId": "put-0", "status": "COMPLETED"}])
+    );
+    assert_eq!(blocked["completedActivities"], 0);
+    assert_eq!(blocked["deadlineUnixMs"], deadline);
+    // The deadline isn't evidence that the SDK received the settled reply.
+    assert_eq!(decode_frames(&fs::read(&transcript)?)?, frames);
+    assert!(!app.reconcile(&name, &transcript).output()?.status.success());
+    assert_eq!(app.inspect(&name)?, blocked);
+    let retained = submit()?;
+    assert_eq!(retained["lastRun"]["name"], name);
+    assert_eq!(retained["lastRun"]["status"], "UNCERTAIN");
+    assert_eq!(retained["occurrence"], 1);
+    assert_eq!(retained["attempt"], 1);
+    assert_eq!(retained.get("dueAtUnixMs"), Some(&Value::Null));
+    assert_eq!(fs::read_to_string(visits)?, "save\n");
+    assert_eq!(count(&state, "SELECT count(*) FROM decisions")?, 2);
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM entries WHERE key='timed'")?,
+        1
+    );
+    Ok(())
 }
 
 #[test]

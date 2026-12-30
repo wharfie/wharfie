@@ -519,9 +519,27 @@ describe('resident activity operator commands', () => {
     expect(processRef.exitCode).toBe(1);
   });
 
-  it('does not echo malformed submit JSON', async () => {
+  it.each([
+    [
+      'malformed input',
+      '--input',
+      'private-submit-secret{',
+      'Invalid input JSON.',
+    ],
+    [
+      'rounded input',
+      '--input',
+      '{"orderId":9007199254740993}',
+      'Invalid input JSON: it repeats a key or contains a number that would lose precision. Send long numbers as strings.',
+    ],
+    [
+      'repeated caller metadata',
+      '--caller-metadata',
+      '{"requestId":"first","requestId":"second"}',
+      'Invalid caller metadata JSON: it repeats a key or contains a number that would lose precision. Send long numbers as strings.',
+    ],
+  ])('refuses %s without echoing it', async (_label, flag, secret, message) => {
     const execution = makeEmbeddedExecution();
-    const secret = 'private-submit-secret{';
     const json = jest.fn();
     const failure = jest.fn();
     const loadExecution = jest.fn(async () => ({ execution }));
@@ -540,7 +558,7 @@ describe('resident activity operator commands', () => {
       'greet',
       '--idempotency-key',
       'malformed-submit',
-      '--input',
+      flag,
       secret,
       '--json',
     ]);
@@ -550,7 +568,7 @@ describe('resident activity operator commands', () => {
     expect(failure).toHaveBeenCalledTimes(1);
     const reported = failure.mock.calls[0][0];
     expect(reported).toBeInstanceOf(Error);
-    expect(/** @type {Error} */ (reported).message).toBe('Invalid input JSON.');
+    expect(/** @type {Error} */ (reported).message).toBe(message);
     expect(String(reported)).not.toContain(secret);
     expect(processRef.exitCode).toBe(1);
   });

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wharfie_app::{ActivityError, App, Context, LogLevel};
+use wharfie_resident::{Job, Jobs};
 
 fn failed(error: io::Error) -> ActivityError {
     ActivityError::new("io", error.kind().to_string())
@@ -288,7 +289,19 @@ fn prelude() {
 fn main() -> ExitCode {
     prelude();
     let app = App::new()
-        .cli(|args| println!("{args:?}"))
+        .cli(|args| -> Result<(), Box<dyn std::error::Error>> {
+            if let [command, input] = args.as_slice()
+                && command == "timed-save"
+            {
+                let input = serde_json::from_str(input.to_str().ok_or("invalid input")?)?;
+                let job = Job::new("save", input).timeout(5_000);
+                let status = Jobs::open()?.put("timed-save", job)?;
+                println!("{}", serde_json::to_string(&status)?);
+            } else {
+                println!("{args:?}");
+            }
+            Ok(())
+        })
         .activity("echo", echo)
         .activity("hold", hold)
         .activity("identify", identify)

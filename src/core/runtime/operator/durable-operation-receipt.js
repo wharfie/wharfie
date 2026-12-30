@@ -107,10 +107,22 @@ const TERMINAL_WORKFLOW_DISPOSITIONS = Object.freeze({
       activity: Object.freeze([InvocationStatus.FAILED]),
     }),
   }),
+  ACTIVITY_SUCCESSOR_FAILED: Object.freeze({
+    runStatus: RunStatus.FAILED,
+    statuses: Object.freeze({
+      activity: Object.freeze([InvocationStatus.COMPLETED]),
+    }),
+  }),
   TIMER_SUCCESSOR_FAILED: Object.freeze({
     runStatus: RunStatus.FAILED,
     statuses: Object.freeze({
       timer: Object.freeze(['FIRED']),
+    }),
+  }),
+  SIGNAL_SUCCESSOR_FAILED: Object.freeze({
+    runStatus: RunStatus.FAILED,
+    statuses: Object.freeze({
+      signal: Object.freeze(['CONSUMED']),
     }),
   }),
   PROTOCOL_FAILED: Object.freeze({

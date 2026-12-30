@@ -55,8 +55,18 @@ export const WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES =
   EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES;
 export const WORKFLOW_START_PAYLOAD_MAX_BYTES =
   WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES;
+// A verified result need not fit a subsequent start request. Budget the
+// entire protocol value plus the exact v1 wrapper, excluding its placeholder.
+const WORKFLOW_OUTPUT_ENVELOPE_BYTES =
+  Buffer.byteLength(
+    JSON.stringify({
+      schemaVersion: WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
+      kind: WORKFLOW_OUTPUT_PAYLOAD_KIND,
+      value: null,
+    }),
+  ) - 'null'.length;
 export const WORKFLOW_OUTPUT_PAYLOAD_MAX_BYTES =
-  WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES;
+  ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES + WORKFLOW_OUTPUT_ENVELOPE_BYTES;
 
 export const WORKFLOW_RUN_ID_DOMAIN = 'wharfie:workflow-run:v1';
 export const WORKFLOW_RUN_ID_PREFIX = 'wfr';
@@ -76,9 +86,11 @@ export const WorkflowCursorDisposition = Object.freeze({
   ACTIVITY_RUNNABLE: 'ACTIVITY_RUNNABLE',
   ACTIVITY_RUNNING: 'ACTIVITY_RUNNING',
   ACTIVITY_UNCERTAIN: 'ACTIVITY_UNCERTAIN',
+  ACTIVITY_SUCCESSOR_FAILED: 'ACTIVITY_SUCCESSOR_FAILED',
   TIMER_WAITING: 'TIMER_WAITING',
   TIMER_SUCCESSOR_FAILED: 'TIMER_SUCCESSOR_FAILED',
   SIGNAL_WAITING: 'SIGNAL_WAITING',
+  SIGNAL_SUCCESSOR_FAILED: 'SIGNAL_SUCCESSOR_FAILED',
   CANCELLED: 'CANCELLED',
   COMPLETED: 'COMPLETED',
   FAILED: 'FAILED',
@@ -88,6 +100,11 @@ export const WorkflowCursorDisposition = Object.freeze({
 const WORKFLOW_CURSOR_DISPOSITIONS = new Set(
   Object.values(WorkflowCursorDisposition),
 );
+const SUCCESSOR_FAILURE_DISPOSITIONS = Object.freeze({
+  activity: WorkflowCursorDisposition.ACTIVITY_SUCCESSOR_FAILED,
+  timer: WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED,
+  signal: WorkflowCursorDisposition.SIGNAL_SUCCESSOR_FAILED,
+});
 const PLAN_PAYLOAD_KEYS = [
   'schemaVersion',
   'kind',
@@ -268,15 +285,21 @@ export function normalizeWorkflowStartPayload(
  * therefore deliberately excluded from the content-addressed value.
  * @param {unknown} value - Candidate workflow-output payload.
  * @param {string} [label] - Human-readable boundary label.
+ * @param {'activity'|'timer'|'signal'} [stepKind] - Signal submissions retain their original whole-document limit.
  * @returns {{schemaVersion: 1, kind: 'workflowOutput', value: any}} - Strict output payload.
  */
 export function normalizeWorkflowOutputPayload(
   value,
   label = 'workflow output payload',
+  stepKind,
 ) {
+  const maxBytes =
+    stepKind === 'signal'
+      ? WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES
+      : WORKFLOW_OUTPUT_PAYLOAD_MAX_BYTES;
   const payload = cloneWholeDocument(
     /** @type {Record<string, any>} */ (value),
-    WORKFLOW_OUTPUT_PAYLOAD_MAX_BYTES,
+    maxBytes,
     label,
   );
   assertExactKeys(payload, OUTPUT_PAYLOAD_KEYS, label);
@@ -292,7 +315,7 @@ export function normalizeWorkflowOutputPayload(
   }
   const output = cloneBoundedJsonValue(
     payload.value,
-    WORKFLOW_OUTPUT_PAYLOAD_MAX_BYTES,
+    ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
     `${label}.value`,
   );
   return /** @type {{schemaVersion: 1, kind: 'workflowOutput', value: any}} */ (
@@ -302,7 +325,7 @@ export function normalizeWorkflowOutputPayload(
         kind: WORKFLOW_OUTPUT_PAYLOAD_KIND,
         value: output,
       },
-      WORKFLOW_OUTPUT_PAYLOAD_MAX_BYTES,
+      maxBytes,
       label,
     )
   );
@@ -655,10 +678,9 @@ export function createWorkflowSignalWaitId(value) {
 }
 
 /**
- * Normalize one persisted activity-or-terminal orchestration cursor. Outputs
- * are a canonical contiguous prefix of the immutable plan: every current or
- * failed activity cursor retains only prior outputs, while a successfully
- * completed cursor also retains the final activity output.
+ * Outputs form a contiguous plan prefix. Completion and successor failure
+ * retain the current step's output; an activity failure retains only prior
+ * outputs.
  * @param {unknown} value - Candidate workflow cursor.
  * @param {string} [label] - Human-readable boundary label.
  * @returns {Record<string, any>} - Strict cursor projection.
@@ -832,10 +854,28 @@ export function normalizeWorkflowCursor(value, label = 'workflow cursor') {
       expectedOutputCount = stepIndex;
       includesCurrentStepOutput = false;
       break;
+    case WorkflowCursorDisposition.ACTIVITY_SUCCESSOR_FAILED:
+      if (activationKey !== 'invocationId') {
+        throw new TypeError(
+          `${label}.ACTIVITY_SUCCESSOR_FAILED requires invocationId activation.`,
+        );
+      }
+      expectedOutputCount = stepIndex + 1;
+      includesCurrentStepOutput = true;
+      break;
     case WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED:
       if (activationKey !== 'timerId') {
         throw new TypeError(
           `${label}.TIMER_SUCCESSOR_FAILED requires timerId activation.`,
+        );
+      }
+      expectedOutputCount = stepIndex + 1;
+      includesCurrentStepOutput = true;
+      break;
+    case WorkflowCursorDisposition.SIGNAL_SUCCESSOR_FAILED:
+      if (activationKey !== 'signalWaitId') {
+        throw new TypeError(
+          `${label}.SIGNAL_SUCCESSOR_FAILED requires signalWaitId activation.`,
         );
       }
       expectedOutputCount = stepIndex + 1;
@@ -1386,10 +1426,9 @@ export function materializeWorkflowCancellationIntent(value) {
  * only one activation identity, while the kind-specific descriptor carries
  * the data needed to create its durable projection.
  * @param {{runId: string, context: ReturnType<typeof normalizeWorkflowPayloadContext>, stepIndex: number, outputs: Array<ReturnType<typeof normalizeWorkflowOutputBinding>>, selectedOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, currentOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, version: number, lastSequence: number, createdAt: number, observedAt: number, label: string}} value - Exact activation inputs.
- * @param {boolean} [afterTimer] - Return a terminal decision for an unrepresentable timer successor.
- * @returns {Record<string, any>} - Cursor plus one kind-specific activation descriptor, or a failed timer successor.
+ * @returns {Record<string, any>} - Cursor plus one kind-specific activation descriptor, or a failed successor.
  */
-function materializeWorkflowStepActivation(value, afterTimer = false) {
+function materializeWorkflowStepActivation(value) {
   const step = value.context.planPayload.definition.steps[value.stepIndex];
   if (!step) {
     throw new TypeError(`${value.label} does not name a workflow plan step.`);
@@ -1432,7 +1471,7 @@ function materializeWorkflowStepActivation(value, afterTimer = false) {
     // The plan, start and selected output have each been validated and
     // rehashed. Only their combined size is a permanent scheduling failure.
     if (
-      afterTimer &&
+      value.stepIndex > 0 &&
       Buffer.byteLength(JSON.stringify(selected)) >
         WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES
     ) {
@@ -1474,7 +1513,7 @@ function materializeWorkflowStepActivation(value, afterTimer = false) {
   if (step.kind === 'timer') {
     const dueAt = value.observedAt + step.delayMs;
     if (!Number.isSafeInteger(dueAt)) {
-      if (afterTimer) return { failed: true };
+      if (value.stepIndex > 0) return { failed: true };
       throw new RangeError(`${value.label}.dueAt exceeds a safe integer.`);
     }
     const timerId = createWorkflowTimerId({
@@ -1617,6 +1656,7 @@ function materializeWorkflowActivityCompletion(value, options) {
   const outputPayload = normalizeWorkflowOutputPayload(
     materialization.outputPayload,
     `${label}.outputPayload`,
+    currentKind,
   );
   const outputRef = verifyExecutionPayloadReference(
     normalizePayloadReference(
@@ -1652,22 +1692,19 @@ function materializeWorkflowActivityCompletion(value, options) {
     outputBinding,
   };
   if (nextStep) {
-    const activation = materializeWorkflowStepActivation(
-      {
-        runId: currentCursor.runId,
-        context,
-        stepIndex: nextStepIndex,
-        outputs,
-        selectedOutput,
-        currentOutput: { binding: outputBinding, payload: outputPayload },
-        version: currentCursor.version + 1,
-        lastSequence: sequence,
-        createdAt: currentCursor.createdAt,
-        observedAt,
-        label: `${label}.successor`,
-      },
-      currentKind === 'timer',
-    );
+    const activation = materializeWorkflowStepActivation({
+      runId: currentCursor.runId,
+      context,
+      stepIndex: nextStepIndex,
+      outputs,
+      selectedOutput,
+      currentOutput: { binding: outputBinding, payload: outputPayload },
+      version: currentCursor.version + 1,
+      lastSequence: sequence,
+      createdAt: currentCursor.createdAt,
+      observedAt,
+      label: `${label}.successor`,
+    });
     if (!activation.failed)
       return { ...common, completed: false, ...activation };
   } else if (selectedOutput) {
@@ -1678,7 +1715,7 @@ function materializeWorkflowActivityCompletion(value, options) {
   const cursor = normalizeWorkflowCursor({
     ...currentCursor,
     disposition: nextStep
-      ? WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED
+      ? SUCCESSOR_FAILURE_DISPOSITIONS[currentKind]
       : WorkflowCursorDisposition.COMPLETED,
     outputs,
     version: currentCursor.version + 1,

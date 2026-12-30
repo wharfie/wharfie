@@ -1,12 +1,13 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-returns-description -- TypeScript assertion signatures are not understood by the current JSDoc lint parser. */
 
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from './activity-constraints.js';
 import { assertApplicationRevisionId } from './application-revision.js';
 import { cloneJsonObject } from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
 
 export const ACTIVITY_PROTOCOL_NAME = 'wharfie.activity';
 export const ACTIVITY_PROTOCOL_VERSION = 1;
-export const ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES = 1024 * 1024;
+export { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES };
 export const ACTIVITY_PROTOCOL_MAX_OPAQUE_ID_BYTES = 512;
 
 export const ACTIVITY_PROTOCOL_HOST_FRAME_TYPES = Object.freeze([

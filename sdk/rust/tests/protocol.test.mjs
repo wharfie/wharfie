@@ -684,6 +684,52 @@ test('opted-in direct activities exchange typed put-if-absent frames', async () 
   assert.deepEqual(seen.get('order-1'), { amount: 1, ratio: 0.1, tags: ['a'] });
 });
 
+test('a managed write leaves room for a full reply and terminal before dispatch', async () => {
+  const attemptId = '\u0001'.repeat(512);
+  const id = '"\\\u0002é'.repeat(102) + 'é';
+  assert.equal(Buffer.byteLength(id), 512);
+  const size = (/** @type {object} */ frame) => encode(frame).length - 4;
+  const reply = effectResultFrame(id, false, { attemptId });
+  reply.evidence.padding = '';
+  reply.evidence.padding = 'y'.repeat(MAX_FRAME_BYTES - size(reply));
+  const fields = { attemptId, invocationId: 'manual' };
+  const run = (/** @type {number[]} */ logs, result = 0, response = reply) => {
+    const start = startFrame('effect-budget', { logs, id, result }, fields);
+    return attemptWithEffects(GUEST, start, () => response);
+  };
+
+  // Measure the envelopes with the escaped IDs and single-digit sequences.
+  const empty = await run([0]);
+  const log = MAX_FRAME_BYTES - size(empty.logs[0]);
+  const last = log - size(empty.requests[0]);
+  const result = MAX_FRAME_BYTES - size(empty.terminal);
+  const prefix = Array(6).fill(log);
+  const full = await run([...prefix, last], result);
+  assert.equal(full.logs.length, 7);
+  assert.equal(full.requests.length, 1);
+  assert.equal(full.terminal.type, 'completed');
+  assert.equal(size(full.terminal), MAX_FRAME_BYTES);
+  assert.equal(
+    full.frames.slice(1, -1).reduce((sum, frame) => sum + size(frame), 0),
+    MAX_LOG_BYTES,
+  );
+
+  const small = effectResultFrame(id, false, { attemptId });
+  const spare = await run([...prefix, last], 0, small);
+  assert.equal(spare.logs.at(-1)?.message, 'after');
+
+  // One byte over, and the former boundary of 8 MiB through the request.
+  for (const logs of [
+    [...prefix, last + 1],
+    [...prefix, log, last],
+  ]) {
+    const over = await run(logs, result);
+    assert.deepEqual(over.requests, []);
+    assert.equal(over.terminal.sequence, logs.length + 1);
+    assert.equal(over.terminal.error.code, 'effect-limit');
+  }
+});
+
 test('effect requests reject invalid inputs, duplicates and the 17th write locally', async () => {
   const bad = await attemptWithEffects(
     GUEST,

@@ -34,7 +34,10 @@ import {
 import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
 import { requestWorkflowLedgerRunCancellation } from '../../src/core/runtime/workflow-ledger-run.js';
 import { deliverWorkflowLedgerSignal } from '../../src/core/runtime/workflow-ledger-continuation.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+import {
+  ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
+  ActivityProtocolTranscriptValidator,
+} from '../../src/core/runtime/activity-protocol.js';
 import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
 import { projectExecutionLedgerRunOutput } from '../../src/core/runtime/operator/execution-ledger-run-output-command.js';
 import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
@@ -248,6 +251,7 @@ async function createHarness(adapter, label) {
  * @param {string} runId - Workflow run ID.
  * @param {string} label - Transition identity prefix.
  * @param {Record<string, any>} [definition] - Static workflow definition.
+ * @param {Record<string, any>} [callerMetadata] - Metadata carried into activity requests.
  * @returns {Promise<{created: Record<string, any>, claimed: Record<string, any>}>} CLAIMED workflow authority.
  */
 async function createClaimedWorkflow(
@@ -255,6 +259,7 @@ async function createClaimedWorkflow(
   runId,
   label,
   definition = TWO_ACTIVITY_DEFINITION,
+  callerMetadata = { source: 'workflow-resilience-test' },
 ) {
   const created = await ledger.createWorkflowRun({
     runId,
@@ -263,7 +268,7 @@ async function createClaimedWorkflow(
     workflowId: WORKFLOW_ID,
     definition,
     input: { scenario: label },
-    callerMetadata: { source: 'workflow-resilience-test' },
+    callerMetadata,
     transitionId: `${label}-create`,
     actor: ACTOR,
     observedAt: BASE_OBSERVED_AT,
@@ -287,6 +292,7 @@ async function createClaimedWorkflow(
  * @param {string} runId - Workflow run ID.
  * @param {string} label - Transition identity prefix.
  * @param {Record<string, any>} [definition] - Static workflow definition.
+ * @param {Record<string, any>} [callerMetadata] - Metadata carried into activity requests.
  * @returns {Promise<{created: Record<string, any>, claimed: Record<string, any>, started: Record<string, any>, startRequest: Record<string, any>}>} STARTED workflow authority.
  */
 async function createStartedWorkflow(
@@ -294,12 +300,14 @@ async function createStartedWorkflow(
   runId,
   label,
   definition = TWO_ACTIVITY_DEFINITION,
+  callerMetadata,
 ) {
   const { created, claimed } = await createClaimedWorkflow(
     ledger,
     runId,
     label,
     definition,
+    callerMetadata,
   );
   const startRequest = {
     runId,
@@ -558,6 +566,185 @@ async function corruptReadyWorkVersion(db, tableName, ready) {
 
 for (const adapter of getAdapterMatrix()) {
   describe(`${adapter.name} workflow activity resilience`, () => {
+    test.each([
+      { path: 'direct', successor: 'none' },
+      { path: 'recovered', successor: 'none' },
+      { path: 'direct', successor: 'activity' },
+      { path: 'recovered', successor: 'activity' },
+      { path: 'direct', successor: 'timer' },
+      { path: 'recovered', successor: 'timer' },
+    ])(
+      'retains a $path completion exactly once at the $successor successor boundary',
+      async ({ path, successor }) => {
+        const label = `${adapter.name}-${path}-${successor}-boundary`;
+        const harness = await createHarness(adapter, label);
+        const runId = workflowRunId(label);
+        try {
+          const ledger = createLedger(harness.db, label, harness.payloadStore);
+          const final = successor === 'none';
+          const definition = final
+            ? ONE_ACTIVITY_DEFINITION
+            : successor === 'activity'
+              ? TWO_ACTIVITY_DEFINITION
+              : {
+                  steps: [
+                    ...ONE_ACTIVITY_DEFINITION.steps,
+                    {
+                      id: SECOND_STEP_ID,
+                      kind: 'timer',
+                      delayMs: Number.MAX_SAFE_INTEGER,
+                    },
+                  ],
+                };
+          const combined = successor === 'activity' && path === 'direct';
+          const { started, startRequest } = await createStartedWorkflow(
+            ledger,
+            runId,
+            label,
+            definition,
+            combined ? { note: 'm'.repeat(100 * 1024) } : undefined,
+          );
+          let value = 'verified';
+          if (final) {
+            const empty = completedEvidence(started.startFrame, '').terminal;
+            const room =
+              ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES -
+              Buffer.byteLength(JSON.stringify(empty));
+            value =
+              '\u0000'.repeat(Math.floor(room / 6)) + 'x'.repeat(room % 6);
+          } else if (successor === 'activity') {
+            // 900 KiB plus 100 KiB of metadata, or a 970 KiB result alone.
+            value = combined
+              ? '\u0000'.repeat(150 * 1024)
+              : 'x'.repeat(970 * 1024);
+          }
+          const recovered = path === 'recovered';
+          const uncertain = recovered
+            ? await ledger.markWorkflowActivityAttemptUncertain(
+                workflowUncertaintyRequest(runId, started, `${label}-lost`),
+              )
+            : undefined;
+          const request = recovered
+            ? await workflowReconciliationRequest(
+                ledger,
+                runId,
+                started,
+                uncertain,
+                `${label}-resolve`,
+                value,
+              )
+            : workflowSuccessRequest(runId, started, `${label}-end`, value);
+          const settle = recovered
+            ? ledger.reconcileUncertainWorkflowActivityAttempt
+            : ledger.commitVerifiedWorkflowActivityTerminal;
+          if (final) {
+            const { start, terminal } = request.evidence;
+            expect(Buffer.byteLength(JSON.stringify(terminal))).toBe(
+              ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
+            );
+            const invalid = { ...terminal, result: `${value}x` };
+            await expect(
+              settle({
+                ...request,
+                evidence: {
+                  ...request.evidence,
+                  frames: [start, invalid],
+                  terminal: invalid,
+                },
+              }),
+            ).rejects.toThrow(/encoded JSON size must not exceed/i);
+          }
+          const result = await settle(request);
+          const status = final ? RunStatus.COMPLETED : RunStatus.FAILED;
+          expect(result).toMatchObject({
+            applied: true,
+            run: { status, version: recovered ? 5 : 4 },
+            invocation: {
+              status: InvocationStatus.COMPLETED,
+              terminal: { type: 'completed' },
+            },
+            attempt: {
+              status: recovered
+                ? AttemptStatus.ABANDONED
+                : AttemptStatus.COMPLETED,
+            },
+            workflowCursor: {
+              disposition: final ? 'COMPLETED' : 'ACTIVITY_SUCCESSOR_FAILED',
+              invocationId: started.invocation.invocationId,
+              outputs: [{ stepId: FIRST_STEP_ID, outputRef: result.outputRef }],
+            },
+            outputRef: { payloadSchema: WORKFLOW_OUTPUT_PAYLOAD_SCHEMA },
+          });
+          if (recovered) expect(result.attempt).toEqual(uncertain.attempt);
+          expect(result.nextInvocation).toBeUndefined();
+          expect(result.nextTimer).toBeUndefined();
+          expect(result.nextSignalWait).toBeUndefined();
+          await expect(
+            settle({ ...request, observedAt: BASE_OBSERVED_AT + 10 }),
+          ).resolves.toEqual({ ...result, applied: false });
+
+          const reopened = createLedger(
+            harness.db,
+            label,
+            harness.payloadStore,
+          );
+          await expect(
+            reopened.markWorkflowActivityStarted(startRequest),
+          ).resolves.toMatchObject({
+            applied: false,
+            dispatchAuthorized: false,
+          });
+          await expect(
+            reopened.claimWorkflowActivity({
+              runId,
+              invocationId: result.invocation.invocationId,
+              cursor: cursorGuard(result.workflowCursor),
+              fencingToken: `${label}-new-fence`,
+              expectedGeneration: result.invocation.generation,
+              expectedVersion: result.run.version,
+              transitionId: `${label}-new-claim`,
+              actor: ACTOR,
+              observedAt: BASE_OBSERVED_AT + 11,
+            }),
+          ).rejects.toBeInstanceOf(ExecutionLedgerConflictError);
+          const rebuilt = await reopened.rebuildRun(runId);
+          expect(rebuilt).toMatchObject({
+            run: result.run,
+            workflowCursor: result.workflowCursor,
+            invocations: [result.invocation],
+            attempts: [result.attempt],
+          });
+          expect(rebuilt?.events).toHaveLength(recovered ? 5 : 4);
+          expect((await listReadyWork(reopened)).items).toEqual([]);
+          const scope = { appId: APP_ID, runId };
+          expect(
+            projectExecutionLedgerRunOutput(
+              await reopened.readRunOutput(scope),
+              scope,
+            ),
+          ).toMatchObject({
+            snapshot: { status },
+            outputs: [{ stepId: FIRST_STEP_ID, stepIndex: 0, value }],
+            terminal: final
+              ? { type: 'completed', result: value }
+              : {
+                  type: 'failed',
+                  error: {
+                    code: 'workflow-activity-successor-failed',
+                    details: { stepId: SECOND_STEP_ID },
+                    message: expect.stringContaining(
+                      successor === 'timer' ? 'due time' : 'byte limit',
+                    ),
+                  },
+                },
+          });
+        } finally {
+          await harness.cleanup();
+        }
+      },
+      30_000,
+    );
+
     test('retires only an exact uncertainty under authority and replays a lost reply without creating an outcome', async () => {
       const tableName = `retirement-${adapter.name}`;
       const harness = await createHarness(adapter, tableName);
@@ -1251,6 +1438,12 @@ for (const adapter of getAdapterMatrix()) {
           claimed,
           `claim-release-${adapter.name}-release`,
         );
+        await expect(
+          ledger.abandonUnstartedWorkflowActivityAttempt({
+            ...request,
+            observedAt: claimed.attempt.claimedAt - 1,
+          }),
+        ).rejects.toThrow(/claim release observation precedes durable state/);
         const released =
           await ledger.abandonUnstartedWorkflowActivityAttempt(request);
         const replayed =
@@ -1748,6 +1941,19 @@ for (const adapter of getAdapterMatrix()) {
           started,
           `started-uncertainty-${adapter.name}-uncertain`,
         );
+        const observedAt = started.attempt.startedAt - 1;
+        await expect(
+          ledger.commitVerifiedWorkflowActivityTerminal({
+            ...workflowSuccessRequest(runId, started, 'backdated', null),
+            observedAt,
+          }),
+        ).rejects.toThrow(/terminal observation precedes durable state/);
+        await expect(
+          ledger.markWorkflowActivityAttemptUncertain({
+            ...request,
+            observedAt,
+          }),
+        ).rejects.toThrow(/uncertainty observation precedes durable state/);
         const uncertain =
           await ledger.markWorkflowActivityAttemptUncertain(request);
         const replayed =

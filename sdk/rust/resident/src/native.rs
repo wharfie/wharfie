@@ -24,7 +24,7 @@ use crate::{
     ledger::{Event, Request, Requests, database_path, database_path_for, layout::ATTEMPTS},
     now_ms,
     operator::operate,
-    transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
+    transcript::{self, MAX_FRAME, MAX_FRAMES, MAX_TRANSCRIPT},
     triggers::Triggers,
     warning,
 };
@@ -57,6 +57,10 @@ use wharfie_app::{
     App,
     host::{ACTIVITY_EFFECTS_MODE, MODE, decode, encode},
 };
+
+// Keep room for the start and every four-byte length prefix, including the
+// resident's own replies. Use the same bound for disk checks and recovery.
+const MAX_TRANSCRIPT_FILE: u64 = MAX_FRAME + MAX_TRANSCRIPT + 4 * MAX_FRAMES as u64;
 
 /// Return this from `main` to make `app` durable without any other program.
 /// It is [`Resident::new`] without any options.
@@ -444,7 +448,7 @@ impl Host for Native {
             let existing = abs.ancestors().find(|path| path.is_dir())?;
             let disk = statvfs(existing).ok()?;
             let free = disk.f_bavail.saturating_mul(disk.f_frsize);
-            Some(disk.f_blocks == 0 || free >= MAX_FRAME + MAX_TRANSCRIPT)
+            Some(disk.f_blocks == 0 || free >= MAX_TRANSCRIPT_FILE)
         });
         HostHealth {
             program_intact,
@@ -576,8 +580,8 @@ impl Attempts {
         let free = disk.f_bavail.saturating_mul(disk.f_frsize);
         // A filesystem without a size of its own reports no blocks at all.
         ensure!(
-            disk.f_blocks == 0 || free >= MAX_FRAME + MAX_TRANSCRIPT,
-            "less than 10 MiB is free in {}",
+            disk.f_blocks == 0 || free >= MAX_TRANSCRIPT_FILE,
+            "less than {MAX_TRANSCRIPT_FILE} bytes free in {}",
             directory.display()
         );
         Ok(())
@@ -790,14 +794,16 @@ fn read_first_frame(mut file: fs::File) -> Result<Option<Value>> {
 
 /// Read a start frame and everything after it. A partial frame is an error.
 fn read_frames(file: fs::File) -> Result<Vec<Value>> {
-    // Every frame also has a length prefix.
-    let limit = MAX_FRAME + MAX_TRANSCRIPT + 4 * 512;
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= limit, "oversized transcript");
+    file.take(MAX_TRANSCRIPT_FILE + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_TRANSCRIPT_FILE,
+        "oversized transcript"
+    );
     let mut frames = Vec::new();
     let mut rest = bytes.as_slice();
     while !rest.is_empty() {
+        ensure!(frames.len() < MAX_FRAMES, "oversized transcript");
         let (length, tail) = rest.split_first_chunk().context("truncated transcript")?;
         let length = u32::from_be_bytes(*length) as usize;
         let (frame, tail) = tail

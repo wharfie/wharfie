@@ -519,15 +519,32 @@ describe('shared durable run command', () => {
   });
 
   it.each([
-    ['input', '--input', 'private-input-secret{', 'Invalid input JSON.'],
     [
-      'caller metadata',
+      'malformed input',
+      '--input',
+      'private-input-secret{',
+      'Invalid input JSON.',
+    ],
+    [
+      'malformed caller metadata',
       '--caller-metadata',
       'private-metadata-secret{',
       'Invalid caller metadata JSON.',
     ],
+    [
+      'rounded input',
+      '--input',
+      '{"orderId":9007199254740993}',
+      'Invalid input JSON: it repeats a key or contains a number that would lose precision. Send long numbers as strings.',
+    ],
+    [
+      'repeated caller metadata',
+      '--caller-metadata',
+      '{"requestId":"first","requestId":"second"}',
+      'Invalid caller metadata JSON: it repeats a key or contains a number that would lose precision. Send long numbers as strings.',
+    ],
   ])(
-    'does not echo malformed %s JSON',
+    'refuses %s JSON without echoing it',
     async (_label, flag, secret, expectedMessage) => {
       const execution = makeEmbeddedExecution();
       const json = jest.fn();

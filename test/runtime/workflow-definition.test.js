@@ -93,6 +93,29 @@ describe('static workflow definition codec', () => {
     });
   });
 
+  it('requires primitive, own discriminator names before looking up fields', () => {
+    for (const input of [
+      { kind: ['workflow-input'] },
+      { kind: ['step-output'], step: 'missing' },
+      { kind: ['literal'], value: null },
+      { kind: 'constructor' },
+    ]) {
+      expect(() => validateWorkflowActivityInput(input)).toThrow(
+        /input\.kind must be/,
+      );
+    }
+    for (const step of [
+      { kind: ['activity'], activity: 'a', input: { kind: 'workflow-input' } },
+      { kind: ['timer'], delayMs: 1 },
+      { kind: ['signal'] },
+      { kind: 'toString' },
+    ]) {
+      expect(() => validateWorkflowStep({ id: 'work', ...step })).toThrow(
+        /step\.kind must be/,
+      );
+    }
+  });
+
   it('enforces the finite nonempty step bound', () => {
     expect(() => validateWorkflowDefinition({ steps: [] })).toThrow(
       /steps must be a nonempty array/i,

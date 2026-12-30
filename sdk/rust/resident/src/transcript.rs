@@ -5,12 +5,24 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use wharfie_app::host::logical_id;
+use wharfie_app::host::{MAX_BYTES, MAX_NONTERMINAL_BYTES, logical_id};
 
-pub const MAX_FRAME: u64 = 1024 * 1024;
-/// The Rust SDK lets an attempt send 8 MiB of logs and one terminal. Here they
-/// are items of one array. A host may allow less.
-pub const MAX_TRANSCRIPT: u64 = 9 * MAX_FRAME + 512;
+pub const MAX_FRAME: u64 = MAX_BYTES as u64;
+/// Including the start, which isn't part of the array checked below.
+pub(crate) const MAX_FRAMES: usize = 512;
+/// Nonterminal payloads, one terminal and the array brackets and commas.
+pub const MAX_TRANSCRIPT: u64 = MAX_NONTERMINAL_BYTES as u64 + MAX_FRAME + MAX_FRAMES as u64;
+
+fn check_size(frames: &[Value]) -> Result<()> {
+    // Keep the original aggregate check for retained evidence. Older SDKs
+    // could use part of an undersized terminal's space for the last reply.
+    ensure!(!frames.is_empty(), "missing activity terminal");
+    ensure!(
+        frames.len() < MAX_FRAMES && serde_json::to_vec(frames)?.len() as u64 <= MAX_TRANSCRIPT,
+        "oversized transcript"
+    );
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,10 +129,7 @@ pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
         .context("missing attempt ID")?;
     let manual = start["invocationId"] == "manual";
     let count = frames.len();
-    ensure!(
-        count > 0 && count < 512 && serde_json::to_vec(frames)?.len() as u64 <= MAX_TRANSCRIPT,
-        "oversized transcript"
-    );
+    check_size(frames)?;
     let rejection = frames
         .last()
         .filter(|terminal| {
@@ -254,10 +263,7 @@ pub fn outcome(
 ) -> Result<Event> {
     let attempt_id = start["attemptId"].as_str().context("missing attempt ID")?;
     let count = frames.len();
-    ensure!(
-        count < 512 && serde_json::to_vec(&frames)?.len() as u64 <= MAX_TRANSCRIPT,
-        "oversized transcript"
-    );
+    check_size(&frames)?;
     // The JS adapter checks the catalog and cap on both live and archived
     // transcripts. A refused request has no host exchange. It may explain
     // only the immediately following, correlated protocol failure.

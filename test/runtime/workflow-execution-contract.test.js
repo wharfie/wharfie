@@ -38,6 +38,7 @@ import {
   createWorkflowSignalWaitId,
   createWorkflowTimerId,
   materializeFirstWorkflowActivity,
+  materializeFirstWorkflowStep,
   materializeUncertainWorkflowActivityFailure,
   materializeUncertainWorkflowActivitySuccess,
   materializeWorkflowActivityClaimRelease,
@@ -52,6 +53,7 @@ import {
   normalizeWorkflowPlanPayload,
   normalizeWorkflowStartPayload,
 } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../src/core/runtime/activity-protocol.js';
 import {
   createExecutionPayloadReference,
   encodeCanonicalJsonPayload,
@@ -262,12 +264,12 @@ describe('workflow execution contract', () => {
       WORKFLOW_DEFINITIONS_MAX_BYTES + 1024,
     );
     expect(WORKFLOW_START_PAYLOAD_MAX_BYTES).toBe(983_040);
-    expect(WORKFLOW_OUTPUT_PAYLOAD_MAX_BYTES).toBe(983_040);
     expect(WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES).toBe(983_040);
     expect(WorkflowCursorDisposition).toEqual({
       ACTIVITY_RUNNABLE: 'ACTIVITY_RUNNABLE',
       ACTIVITY_RUNNING: 'ACTIVITY_RUNNING',
       ACTIVITY_UNCERTAIN: 'ACTIVITY_UNCERTAIN',
+      ACTIVITY_SUCCESSOR_FAILED: 'ACTIVITY_SUCCESSOR_FAILED',
       CANCELLED: 'CANCELLED',
       COMPLETED: 'COMPLETED',
       FAILED: 'FAILED',
@@ -275,8 +277,27 @@ describe('workflow execution contract', () => {
       TIMER_WAITING: 'TIMER_WAITING',
       TIMER_SUCCESSOR_FAILED: 'TIMER_SUCCESSOR_FAILED',
       SIGNAL_WAITING: 'SIGNAL_WAITING',
+      SIGNAL_SUCCESSOR_FAILED: 'SIGNAL_SUCCESSOR_FAILED',
     });
     expect(Object.isFrozen(WorkflowCursorDisposition)).toBe(true);
+  });
+
+  it('budgets the output envelope separately from a full protocol value', () => {
+    const payload = {
+      schemaVersion: 1,
+      kind: WORKFLOW_OUTPUT_PAYLOAD_KIND,
+      value: 'x'.repeat(ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES - 2),
+    };
+    expect(encodeCanonicalJsonPayload(payload).byteLength).toBe(
+      WORKFLOW_OUTPUT_PAYLOAD_MAX_BYTES,
+    );
+    expect(normalizeWorkflowOutputPayload(payload)).toEqual(payload);
+    expect(() =>
+      normalizeWorkflowOutputPayload({
+        ...payload,
+        value: `${payload.value}x`,
+      }),
+    ).toThrow(/must not exceed/i);
   });
 
   it('normalizes one strict independently cloned plan payload', () => {
@@ -643,13 +664,57 @@ describe('workflow execution contract', () => {
     ).toThrow(/must not exceed/i);
   });
 
+  it('rejects unsafe initial timers and preserves the last safe successor due time', () => {
+    const timer = { id: 'pause', kind: 'timer', delayMs: 1 };
+    const plan = normalizeWorkflowPlanPayload(planWithSteps([timer]));
+    expect(() =>
+      materializeFirstWorkflowStep(
+        materializationInput({
+          planPayload: plan,
+          planRef: payloadReference(plan, WORKFLOW_PLAN_PAYLOAD_SCHEMA),
+          observedAt: Number.MAX_SAFE_INTEGER,
+        }),
+      ),
+    ).toThrow(/dueAt exceeds a safe integer/i);
+
+    const { input, first } = firstForSteps([activityStep(), timer]);
+    const persisted = output(null);
+    const request = {
+      currentCursor: runningCursor(first.cursor),
+      planPayload: input.planPayload,
+      planRef: input.planRef,
+      startPayload: input.startPayload,
+      startRef: input.startRef,
+      outputPayload: persisted.payload,
+      outputRef: persisted.ref,
+      sequence: 3,
+      observedAt: Number.MAX_SAFE_INTEGER - 1,
+    };
+    const scheduled = materializeWorkflowActivitySuccess(request);
+    expect(scheduled.nextTimer.dueAt).toBe(Number.MAX_SAFE_INTEGER);
+    expect(() =>
+      normalizeWorkflowCursor({
+        ...scheduled.cursor,
+        disposition: 'ACTIVITY_SUCCESSOR_FAILED',
+      }),
+    ).toThrow(/requires invocationId activation/i);
+    const overflow = materializeWorkflowActivitySuccess({
+      ...request,
+      observedAt: Number.MAX_SAFE_INTEGER,
+    });
+    expect(overflow.cursor.disposition).toBe('ACTIVITY_SUCCESSOR_FAILED');
+    expect(overflow.nextTimer).toBeUndefined();
+  });
+
   it('strictly validates cursor references, identities, lifecycle, and time', () => {
     const cursor = materializeFirstWorkflowActivity(
       materializationInput(),
     ).cursor;
     const invalidCases = [
       { ...clone(cursor), disposition: 'TIMER_WAITING' },
+      { ...clone(cursor), disposition: 'ACTIVITY_SUCCESSOR_FAILED' },
       { ...clone(cursor), disposition: 'TIMER_SUCCESSOR_FAILED' },
+      { ...clone(cursor), disposition: 'SIGNAL_SUCCESSOR_FAILED' },
       { ...clone(cursor), outputs: [{ stepId: 'prior' }] },
       { ...clone(cursor), continuationId: cursor.invocationId },
       { ...clone(cursor), updatedAt: cursor.createdAt - 1 },
@@ -1379,6 +1444,64 @@ describe('workflow execution contract', () => {
     expect(success.nextActivity?.activityRequest.input).toEqual({
       greeting: 'hello',
     });
+  });
+
+  it('checks the exact encoded successor size only after verifying the output', () => {
+    const { input, first } = firstForSteps([
+      activityStep(),
+      {
+        id: 'consume',
+        kind: 'activity',
+        activity: 'consume',
+        input: { kind: 'step-output', step: 'greet' },
+      },
+    ]);
+    const callerMetadata = input.startPayload.callerMetadata;
+    const room =
+      WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES -
+      Buffer.byteLength(JSON.stringify({ input: '', callerMetadata }));
+    const exact = '\u0000'.repeat(Math.floor(room / 6)) + 'x'.repeat(room % 6);
+    const request = {
+      currentCursor: runningCursor(first.cursor),
+      planPayload: input.planPayload,
+      planRef: input.planRef,
+      startPayload: input.startPayload,
+      startRef: input.startRef,
+      sequence: 3,
+      observedAt: input.observedAt + 2,
+    };
+    const fits = output(exact);
+    const excess = output(`${exact}x`);
+    const success = materializeWorkflowActivitySuccess({
+      ...request,
+      outputPayload: fits.payload,
+      outputRef: fits.ref,
+    });
+    expect(success.nextActivity.activityRequest).toEqual({
+      input: exact,
+      callerMetadata,
+    });
+    expect(() =>
+      materializeWorkflowActivitySuccess({
+        ...request,
+        outputPayload: excess.payload,
+        outputRef: fits.ref,
+      }),
+    ).toThrow(/reference does not match its exact bytes/i);
+    const failed = materializeWorkflowActivitySuccess({
+      ...request,
+      outputPayload: excess.payload,
+      outputRef: excess.ref,
+    });
+    expect(failed).toMatchObject({
+      failed: true,
+      cursor: {
+        disposition: 'ACTIVITY_SUCCESSOR_FAILED',
+        invocationId: first.invocationId,
+        outputs: [{ stepId: 'greet', outputRef: excess.ref }],
+      },
+    });
+    expect(failed).not.toHaveProperty('nextActivity');
   });
 
   it('selects an exact older output when a later successor names it', () => {

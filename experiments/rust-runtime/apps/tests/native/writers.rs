@@ -3,6 +3,14 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt};
 
+fn advises_checking_writers(report: &Value) -> bool {
+    report["nextSteps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|step| step["code"] == "check-writers")
+}
+
 #[test]
 fn missing_fence_cannot_grant_permission_to_write_after_restart() -> Result<()> {
     let app = Sandbox::new(env!("CARGO_BIN_EXE_writers"))?;
@@ -87,6 +95,34 @@ fn a_busy_group_leaves_another_slot_for_readers() -> Result<()> {
         "null",
     ])?;
     app.until("read", "COMPLETED")?;
+    assert_eq!(app.call(&["doctor"])?["healthy"], true);
+    let doctor = app.call(&["doctor", "--require-worker"])?;
+    assert_eq!(doctor["healthy"], true);
+    assert_eq!(doctor["issues"], json!([]));
+    for report in [doctor, app.call(&["status"])?] {
+        assert_eq!(report["work"]["started"], 1);
+        assert_eq!(report["work"]["uncertain"], 0);
+        assert_eq!(report["work"]["unresolvedWriterGroups"], json!(["catalog"]));
+        assert_eq!(report["work"]["blockers"][0]["writerHeld"], true);
+        assert_eq!(report["handoff"]["runsQuiescent"], false);
+        assert_eq!(report["handoff"]["readyForHandoff"], false);
+        assert!(!advises_checking_writers(&report), "{report}");
+    }
+
+    // An unrelated unknown outcome needs attention, not writer recovery.
+    app.call(&[
+        "submit",
+        "--name",
+        "lost-read",
+        "--activity",
+        "read",
+        "--input",
+        r#""lose""#,
+    ])?;
+    app.until("lost-read", "UNCERTAIN")?;
+    let status = app.call(&["status"])?;
+    assert_eq!(status["work"]["blockers"][0]["name"], "lost-read");
+    assert!(!advises_checking_writers(&status));
     assert_eq!(app.inspect("second")?["eventCount"], 0);
     fs::write(release, "")?;
     app.until("first", "COMPLETED")?;
@@ -101,6 +137,16 @@ fn uncertainty_fences_until_the_exact_operator_decision() -> Result<()> {
     let worker = app.worker(&[])?;
     let lost = app.until("lost", "UNCERTAIN")?;
     assert_eq!(lost["holdsWriterGroup"], true);
+    let output = app.command(&["doctor", "--require-worker"]).output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let doctor: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(doctor["recorded"]["workerAlive"], true);
+    assert_eq!(doctor["healthy"], false);
+    let issues = doctor["issues"].as_array().unwrap();
+    assert!(issues.contains(&json!("blocked-work")));
+    assert!(issues.contains(&json!("unresolved-writers")));
+    assert!(advises_checking_writers(&doctor));
+    assert!(advises_checking_writers(&app.call(&["status"])?));
     app.drain(worker, "1")?;
     let status = app.call(&["admission", "status"])?;
     assert_eq!(status["quiescence"]["unresolvedWriters"], 1);
