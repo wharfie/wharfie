@@ -83,7 +83,11 @@ fn base64(bytes: &[u8]) -> String {
         let digit = |n: u8| ALPHABET[(n & 63) as usize] as char;
         out.push(digit(a >> 2));
         out.push(digit((a << 4) | (b >> 4)));
-        out.push(if chunk.len() > 1 { digit((b << 2) | (c >> 6)) } else { '=' });
+        out.push(if chunk.len() > 1 {
+            digit((b << 2) | (c >> 6))
+        } else {
+            '='
+        });
         out.push(if chunk.len() > 2 { digit(c) } else { '=' });
     }
     out
@@ -96,7 +100,7 @@ fn fingerprint(public: &str) -> Result<String> {
         .filter(|s| s.len() == 68)
         .context("expected one Ed25519 public key without a comment")?;
     let mut blob = Vec::new();
-    for group in key.as_bytes().chunks_exact(4) {
+    for group in key.as_bytes().as_chunks::<4>().0 {
         let mut bits = 0u32;
         for ch in group {
             let index = ALPHABET.iter().position(|x| x == ch).context("bad key")?;
@@ -108,7 +112,10 @@ fn fingerprint(public: &str) -> Result<String> {
         blob.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20"),
         "invalid Ed25519 key"
     );
-    Ok(format!("SHA256:{}", base64(&Sha256::digest(blob)).trim_end_matches('=')))
+    Ok(format!(
+        "SHA256:{}",
+        base64(&Sha256::digest(blob)).trim_end_matches('=')
+    ))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -137,7 +144,10 @@ pub struct Registration {
 
 pub fn host_name(name: &str) -> Result<()> {
     identifier(name)?;
-    ensure!(name == name.to_ascii_lowercase(), "expected lowercase host name");
+    ensure!(
+        name == name.to_ascii_lowercase(),
+        "expected lowercase host name"
+    );
     Ok(())
 }
 
@@ -150,7 +160,9 @@ fn endpoint(name: &str) -> bool {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')
-                && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
 }
 
@@ -172,17 +184,24 @@ impl Config {
         );
         let account = self.user.as_bytes();
         ensure!(
-            endpoint(&self.host) && self.port > 0
+            endpoint(&self.host)
+                && self.port > 0
+                && self.user != "root"
                 && (1..=32).contains(&account.len())
                 && (account[0].is_ascii_lowercase() || account[0] == b'_')
-                && account.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()
+                && account.iter().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
                     || matches!(*b, b'_' | b'-')),
             "invalid SSH endpoint or user"
         );
         let p = &self.profile;
-        ensure!(p.destination == fingerprint(&self.public_key)?, "host fingerprint mismatch");
         ensure!(
-            p.target == TARGET && valid_digest(&p.image)
+            p.destination == fingerprint(&self.public_key)?,
+            "host fingerprint mismatch"
+        );
+        ensure!(
+            p.target == TARGET
+                && valid_digest(&p.image)
                 && (1..=900).contains(&p.max_seconds)
                 && (1..=16 * 1024 * 1024).contains(&p.max_bytes)
                 && (1..=32).contains(&self.slots)
@@ -193,9 +212,12 @@ impl Config {
     }
 
     pub fn verify(&self, greeting: &Value, control: bool) -> Result<()> {
-        let state = greeting["state"].as_str().context("missing service state")?;
+        let state = greeting["state"]
+            .as_str()
+            .context("missing service state")?;
         ensure!(
-            state == "accepting" || (control && matches!(state, "offline" | "draining" | "revoked")),
+            state == "accepting"
+                || (control && matches!(state, "offline" | "draining" | "revoked")),
             "builder not accepting work"
         );
         let mut recipes = vec![CHECK];
@@ -210,7 +232,10 @@ impl Config {
             "placement":self.placement, "profile":self.profile, "seed":self.seed,
             "recipes":recipes
         });
-        ensure!(*greeting == expected, "incompatible builder capabilities or policy drift");
+        ensure!(
+            *greeting == expected,
+            "incompatible builder capabilities or policy drift"
+        );
         Ok(())
     }
 }
@@ -281,31 +306,50 @@ pub fn source(plan: &Plan) -> Result<String> {
 }
 
 pub fn valid_attempt(attempt: &str) -> bool {
-    attempt.len() == 32 && attempt.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    attempt.len() == 32
+        && attempt
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn terminal(row: &Value) -> bool {
-    matches!(row["state"].as_str(), Some("complete" | "cancelled" | "expired"))
+    matches!(
+        row["state"].as_str(),
+        Some("complete" | "cancelled" | "expired")
+    )
 }
 
 fn diagnostics(plan: &Plan, row: &Value, source: &str) -> Result<()> {
-    let events = row["diagnostics"].as_array().context("missing diagnostics")?;
+    let events = row["diagnostics"]
+        .as_array()
+        .context("missing diagnostics")?;
     ensure!(events.len() <= 24, "too many diagnostics");
     for e in events {
         ensure!(
-            e.as_object().is_some_and(|obj| obj.len() == 9 && obj.contains_key("code"))
-                && e["attempt"] == row["attempt"] && e["submission"] == row["submission"]
-                && e["digest"] == row["digest"] && e["sourceDigest"] == source
-                && e["path"].as_str().is_some_and(|p| plan.manifest.files.contains_key(p))
-                && e["message"].as_str().is_some_and(|m| m.chars().count() <= 480)
-                && (e["code"].is_null() || e["code"].as_str().is_some_and(|c| c.chars().count() <= 64))
+            e.as_object()
+                .is_some_and(|obj| obj.len() == 9 && obj.contains_key("code"))
+                && e["attempt"] == row["attempt"]
+                && e["submission"] == row["submission"]
+                && e["digest"] == row["digest"]
+                && e["sourceDigest"] == source
+                && e["path"]
+                    .as_str()
+                    .is_some_and(|p| plan.manifest.files.contains_key(p))
+                && e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.chars().count() <= 480)
+                && (e["code"].is_null()
+                    || e["code"].as_str().is_some_and(|c| c.chars().count() <= 64))
                 && e["line"].as_u64().is_some_and(|n| n > 0)
                 && e["column"].as_u64().is_some_and(|n| n > 0),
             "invalid or stale diagnostic"
         );
     }
     if row["outcome"] == "success" || row.get("check").is_some() {
-        ensure!(events.is_empty() == (row["outcome"] == "success"), "inconsistent diagnostics");
+        ensure!(
+            events.is_empty() == (row["outcome"] == "success"),
+            "inconsistent diagnostics"
+        );
     }
     Ok(())
 }
@@ -327,7 +371,16 @@ pub fn validate(job: &Job, op: &str, row: &Value, revoked: bool) -> Result<()> {
     let complete = state == "complete";
     let finished = terminal(row);
     let outcome = &row["outcome"];
-    let fields = ["submission", "digest", "placement", "attempt", "deadline", "state", "outcome", "releases"];
+    let fields = [
+        "submission",
+        "digest",
+        "placement",
+        "attempt",
+        "deadline",
+        "state",
+        "outcome",
+        "releases",
+    ];
     ensure!(
         fields.iter().all(|k| obj.contains_key(*k))
             && obj.keys().all(|k| fields.contains(&k.as_str())
@@ -339,8 +392,19 @@ pub fn validate(job: &Job, op: &str, row: &Value, revoked: bool) -> Result<()> {
             && (row["deadline"] == plan.expires || (state == "cancelled" && row["deadline"] == 0))
             && row["releases"].as_u64() == Some(if finished { 1 } else { 0 })
             && if complete {
-                matches!(outcome.as_str(), Some("success" | "compile-error" | "unavailable-input"
-                    | "stale-lock" | "unsupported-toolchain" | "output-limit" | "timeout" | "worker-error"))
+                matches!(
+                    outcome.as_str(),
+                    Some(
+                        "success"
+                            | "compile-error"
+                            | "unavailable-input"
+                            | "stale-lock"
+                            | "unsupported-toolchain"
+                            | "output-limit"
+                            | "timeout"
+                            | "worker-error"
+                    )
+                )
             } else {
                 outcome.is_null()
             },
@@ -354,7 +418,9 @@ pub fn validate(job: &Job, op: &str, row: &Value, revoked: bool) -> Result<()> {
     if let Some(check) = row.get("check") {
         let success = outcome == "success";
         ensure!(
-            complete && (success || outcome == "compile-error") && !revoked
+            complete
+                && (success || outcome == "compile-error")
+                && !revoked
                 && now()? < plan.expires.saturating_add(86400),
             "unexpected or expired check receipt"
         );

@@ -7,7 +7,7 @@ ARG RUST_SHA256
 ARG CMAKE_SHA256
 RUN set -eu; \
     curl --proto '=https' --proto-redir '=https' -fsSL -o rust.tar.xz \
-      https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz; \
+      https://static.rust-lang.org/dist/2026-11-27/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz; \
     echo "$RUST_SHA256  rust.tar.xz" | sha256sum -c -; \
     curl --proto '=https' --proto-redir '=https' -fsSL -o cmake.tar.gz \
       https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz; \

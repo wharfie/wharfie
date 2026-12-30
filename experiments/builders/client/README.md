@@ -17,9 +17,9 @@ Only `host probe`, `ssh check`, `ssh inspect` and `ssh cancel` open SSH.
 ## Register a host
 
 The operator prepares the matching supervisor, private ledger, image,
-dedicated account and forced command as in [Register forge](../remote.md#register-forge).
-The native client replaces the laptop-side recorder and Python controller
-steps in that procedure. The operator supplies one JSON file like this
+dedicated account and forced command using the [host kit](../host/README.md).
+Download the [matching client and starter](../candidate.md).
+The operator exports one JSON file like this
 (substitute the real values, including the port and the exact image ID):
 
 ```json

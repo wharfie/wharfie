@@ -44,7 +44,7 @@ def entry(service, operation, evidence=None):
 
 
 @contextmanager
-def transport(root, service, state, seed, slots=2, evidence=None, listen='127.0.0.1'):
+def transport(root, service, state, seed, slots=2, evidence=None, listen='127.0.0.1', *, exchange=None):
     user = getpass.getuser()
     for name in ('host', 'client'):
         subprocess.check_call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / name])
@@ -57,7 +57,7 @@ def transport(root, service, state, seed, slots=2, evidence=None, listen='127.0.
     if seed is not None:
         ssh['seed'] = seed
     (state / 'host-forge.ssh.json').write_bytes(encode(ssh))
-    force = shlex.join(entry(service, 'exchange', evidence))
+    force = shlex.join(exchange or entry(service, 'exchange', evidence))
     config = root / 'sshd_config'
     config.write_text(f'''ListenAddress {listen}
 Port {port}
@@ -431,7 +431,23 @@ def prove(root, client, image, seed):
 
     with transport(root, service, state, seed) as pin, \
             register(service, state, pin, image, seed, slots=2) as (profile, ledger):
+        evidence = root / 'create-loss'
+        evidence.mkdir(mode=0o700)
+        (evidence / 'created').touch()
+        with daemon(service, ledger, evidence):
+            pending = record('creation')
+            attempt = pending.request('submit')['attempt']
+            container, = until(lambda: notes(evidence, 'created'))
+            held, = ledger.held()
+            require(held['attempt'] == attempt and held['container'] is None and held['engine']
+                    and listed('id=' + container) == container, 'missing lost-create evidence')
+        require(pending.request('cancel')['state'] == 'stopping', 'early release after lost create')
         with daemon(service, ledger):
+            result = settled(pending)
+            require(result['state'] == 'cancelled' and result['attempt'] == attempt
+                    and not listed('id=' + container) and not list(service.glob('source-*')),
+                    'lost create not reconciled')
+            print('Recovered a lost Docker creation reply after daemon death.', flush=True)
             lost = record('lost')
             # Send all bytes and close the channel without consuming the acknowledgement.
             try:

@@ -63,10 +63,13 @@ exported profiles and editable copies of the starter **outside** it.
 ## Build and qualify on the host
 
 Run as `builder` from a trusted maintenance session. This is separate from
-installing an SSH key. **Only `build` needs network access.** Independently
-review and set these three variables before running it; there are no default
-pins. Use authenticated release records/signatures and your approved registry
-digest, not a checksum obtained from an unverified download.
+installing an SSH key. **Only `build` needs network access.** Review `KIT_PINS`
+in `host/prepare.py` before choosing `--kit-pins`. The candidate workflow uses
+that same set: the Noble amd64 manifest, the 2026-11-27 Rust channel manifest
+and Kitware's `cmake-3.31.6-SHA-256.txt`. To supply your own verified values,
+replace `--kit-pins` with `--base "docker.io/library/buildpack-deps@sha256:$BASE_SHA256"
+--rust-sha256 "$RUST_SHA256" --cmake-sha256 "$CMAKE_SHA256"`. Use authenticated
+release records/signatures and your approved registry digest.
 
 | Variable | Required value |
 | --- | --- |
@@ -79,9 +82,7 @@ kit=/opt/wharfie/forge
 tools="$kit/experiments/builders"
 cd /srv/wharfie
 umask 077
-python3 -E -s -B "$tools/host/prepare.py" build \
-  --base "docker.io/library/buildpack-deps@sha256:$BASE_SHA256" \
-  --rust-sha256 "$RUST_SHA256" --cmake-sha256 "$CMAKE_SHA256" --seeded
+python3 -E -s -B "$tools/host/prepare.py" build --kit-pins --seeded
 ```
 
 Omit `--seeded` for cold only. `host/Hostfile` consumes a fresh context
@@ -212,9 +213,13 @@ lock needs a separately reviewed and matched kit and client.
    the original client. `drained` refuses held slots, retained packets or
    staged source. On a lost reply use the original submission ID, profile,
    private key and spool to inspect/cancel. `unknown` is inconclusive.
-   Restart recovery checks recorded full container IDs on their original
-   engine. A lost creation reply can strand a claim. Keep it held and
-   investigate; an empty name lookup or elapsed timeout proves no stop.
+   Inspect active claims locally with `python3 -E -s -B "$tools/supervisor.py" "$state" held`.
+   Restart the original unit for recovery under its exclusive daemon lock.
+   Recovery checks recorded full container IDs on their original engine.
+   For a lost creation reply the supervisor can recover the ID from a
+   never-started container with matching launch label, image and source
+   mount. Check `held` and the service log again. Keep ambiguous claims
+   held and investigate; an empty name lookup or elapsed timeout proves no stop.
    Never edit SQLite to release capacity.
 2. For example, install the next kit at `/opt/wharfie/forge2`, using new
    qualified values. With the same operator on the same machine:

@@ -65,7 +65,10 @@ fn message(reader: &mut impl Read, limit: usize, until: Instant) -> Result<Value
     let mut buf = [0; 8192];
     loop {
         let n = ready(until, || reader.read(&mut buf))?;
-        ensure!(n != 0 && line.len() + n <= limit, "missing, truncated or oversized SSH message");
+        ensure!(
+            n != 0 && line.len() + n <= limit,
+            "missing, truncated or oversized SSH message"
+        );
         line.extend_from_slice(&buf[..n]);
         if let Some(end) = buf[..n].iter().position(|&b| b == b'\n') {
             ensure!(end + 1 == n, "unexpected bytes after SSH message");
@@ -85,11 +88,14 @@ fn write(writer: &mut impl Write, mut bytes: &[u8], until: Instant) -> Result<()
 
 fn command(reg: &Registration, known: &Path, probe: bool) -> Result<Command> {
     store::identity(&reg.identity)?;
-    let known = known.to_str().context("expected UTF-8 private state path")?;
+    let known = known
+        .to_str()
+        .context("expected UTF-8 private state path")?;
     ensure!(
-        known.starts_with('/') && !known.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '%' | '\'' | '"' | '\\' | '$')
-        }),
+        known.starts_with('/')
+            && !known.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '%' | '\'' | '"' | '\\' | '$')
+            }),
         "unsafe known_hosts path"
     );
     let cfg = &reg.config;
@@ -99,26 +105,38 @@ fn command(reg: &Registration, known: &Path, probe: bool) -> Result<Command> {
         .args(["-F", "/dev/null", "-T", "-i"])
         .arg(&reg.identity);
     for option in [
-        "BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=none",
-        "PreferredAuthentications=publickey", "ForwardAgent=no",
-        "ClearAllForwardings=yes", "StrictHostKeyChecking=yes",
-        "GlobalKnownHostsFile=/dev/null", "UpdateHostKeys=no",
-        "HostKeyAlgorithms=ssh-ed25519", "ConnectTimeout=10",
-        "ControlMaster=no", "ControlPath=none", "VerifyHostKeyDNS=no",
+        "BatchMode=yes",
+        "IdentitiesOnly=yes",
+        "IdentityAgent=none",
+        "PreferredAuthentications=publickey",
+        "ForwardAgent=no",
+        "ClearAllForwardings=yes",
+        "StrictHostKeyChecking=yes",
+        "GlobalKnownHostsFile=/dev/null",
+        "UpdateHostKeys=no",
+        "HostKeyAlgorithms=ssh-ed25519",
+        "ConnectTimeout=10",
+        "ControlMaster=no",
+        "ControlPath=none",
+        "VerifyHostKeyDNS=no",
     ] {
         ssh.args(["-o", option]);
     }
     ssh.arg("-o")
         .arg(format!("UserKnownHostsFile={known}"))
-        .arg("-p").arg(cfg.port.to_string())
-        .arg("-l").arg(&cfg.user)
+        .arg("-p")
+        .arg(cfg.port.to_string())
+        .arg("-l")
+        .arg(&cfg.user)
         .arg(&cfg.host)
         .arg(if probe { PROBE } else { EXCHANGE });
     Ok(ssh)
 }
 
 pub(super) fn pinned(
-    state: &Path, reg: &Registration, probe: bool,
+    state: &Path,
+    reg: &Registration,
+    probe: bool,
 ) -> Result<(Command, tempfile::NamedTempFile)> {
     let cfg = &reg.config;
     let alias = if cfg.port == 22 {
@@ -148,12 +166,20 @@ pub fn request(job: &Job, op: &str, deadline: Instant, sent: &mut bool) -> Resul
 // Accept a Command here so tests can use local pipes without a production
 // override of the SSH binary, command, environment, or trust policy.
 pub(super) fn channel(
-    command: &mut Command, cfg: &Config, job: Option<&Job>, op: &str,
-    until: Instant, sent: &mut bool,
+    command: &mut Command,
+    cfg: &Config,
+    job: Option<&Job>,
+    op: &str,
+    until: Instant,
+    sent: &mut bool,
 ) -> Result<Value> {
     active(until)?;
     let mut child = command
-        .stdin(if job.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if job.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -161,7 +187,11 @@ pub(super) fn channel(
     let result = (|| -> Result<Value> {
         let mut output = child.stdout.take().context("missing SSH stdout")?;
         fcntl_setfl(&output, fcntl_getfl(&output)? | OFlags::NONBLOCK)?;
-        let limit = if job.is_some() { MAX_GREETING } else { MAX_PROBE };
+        let limit = if job.is_some() {
+            MAX_GREETING
+        } else {
+            MAX_PROBE
+        };
         let greeting = message(&mut output, limit, until)
             .context("SSH greeting failed; check pin, endpoint and noninteractive identity")?;
         cfg.verify(&greeting, matches!(op, "inspect" | "cancel"))?;
@@ -191,7 +221,10 @@ pub(super) fn channel(
         } else {
             greeting.clone()
         };
-        ensure!(ready(until, || output.read(&mut [0]))? == 0, "trailing SSH bytes");
+        ensure!(
+            ready(until, || output.read(&mut [0]))? == 0,
+            "trailing SSH bytes"
+        );
         let status = loop {
             active(until)?;
             if let Some(status) = child.try_wait()? {

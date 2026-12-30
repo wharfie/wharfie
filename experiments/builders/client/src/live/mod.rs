@@ -44,7 +44,11 @@ fn emit(value: &Value) -> Result<()> {
 }
 
 fn bounded(message: &str) -> String {
-    message.chars().filter(|c| !c.is_control()).take(480).collect()
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(480)
+        .collect()
 }
 
 fn event(job: &Job, action: &str, event: &str, attempt: Option<&str>) -> Value {
@@ -65,8 +69,11 @@ fn diagnostic(job: &Job, item: &Value, location: &str, json: bool) -> Result<()>
         eprintln!(
             "{}:{}:{} [{}; {}] {}",
             item["path"].as_str().unwrap(),
-            item["line"], item["column"], bounded(item["code"].as_str().unwrap_or("error")),
-            location, bounded(item["message"].as_str().unwrap())
+            item["line"],
+            item["column"],
+            bounded(item["code"].as_str().unwrap_or("error")),
+            location,
+            bounded(item["message"].as_str().unwrap())
         );
     }
     Ok(())
@@ -114,7 +121,11 @@ impl Wait {
                 emit(&value)?;
             } else {
                 let mut err = io::stderr().lock();
-                writeln!(err, "submission {} digest {}", job.record.submission, job.record.digest)?;
+                writeln!(
+                    err,
+                    "submission {} digest {}",
+                    job.record.submission, job.record.digest
+                )?;
                 err.flush()?;
             }
         }
@@ -134,7 +145,11 @@ impl Wait {
             if let Some(items) = row["diagnostics"].as_array() {
                 ensure!(items.starts_with(&seen), "inconsistent diagnostic history");
                 if items.len() > seen.len() {
-                    let location = if store::current(&job.plan) { "current" } else { "stale" };
+                    let location = if store::current(&job.plan) {
+                        "current"
+                    } else {
+                        "stale"
+                    };
                     for item in &items[seen.len()..] {
                         diagnostic(job, item, location, self.json)?;
                     }
@@ -168,7 +183,12 @@ impl Wait {
 
 fn operate(job: Job, action: &'static str, new: bool, json: bool) -> Result<i32> {
     transport::install_interrupt()?;
-    let mut wait = Wait { action, json, uncertain: !new, attempt: None };
+    let mut wait = Wait {
+        action,
+        json,
+        uncertain: !new,
+        attempt: None,
+    };
     let result = wait.drive(&job, new, transport::request);
     let mut value = event(&job, action, "result", wait.attempt.as_deref());
     let code = match result {
@@ -180,21 +200,35 @@ fn operate(job: Job, action: &'static str, new: bool, json: bool) -> Result<i32>
             } else {
                 0
             };
-            value.as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(row.as_object().unwrap().clone());
             code
         }
         Err(error) => {
             let message = bounded(&error.to_string());
             eprintln!("{message}");
             value["error"] = json!(message);
-            if wait.uncertain || transport::interrupted() { 3 } else { 1 }
+            if wait.uncertain || transport::interrupted() {
+                3
+            } else {
+                1
+            }
         }
     };
     value["exitCode"] = json!(code);
     value["certified"] = json!(value.get("check").is_some());
     if code == 3 || value.get("error").is_some() {
-        let next = if action == "cancel" { "cancel" } else { "inspect" };
-        let recover = format!("wharfie-builder ssh {next} --submission {}", job.record.submission);
+        let next = if action == "cancel" {
+            "cancel"
+        } else {
+            "inspect"
+        };
+        let recover = format!(
+            "wharfie-builder ssh {next} --submission {}",
+            job.record.submission
+        );
         value["recovery"] = json!(recover);
         eprintln!("{recover}");
     }
@@ -204,8 +238,15 @@ fn operate(job: Job, action: &'static str, new: bool, json: bool) -> Result<i32>
 
 fn execute(args: &[String]) -> Result<i32> {
     let json = args.iter().any(|a| a == "--json");
-    ensure!(args.iter().filter(|a| *a == "--json").count() <= 1, "duplicate --json");
-    let tokens: Vec<_> = args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+    ensure!(
+        args.iter().filter(|a| *a == "--json").count() <= 1,
+        "duplicate --json"
+    );
+    let tokens: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--json")
+        .collect();
     let value = match tokens.as_slice() {
         ["host", "import", name, "--profile", path, "--identity", key]
         | ["host", "import", name, "--identity", key, "--profile", path] => {
@@ -243,8 +284,11 @@ fn execute(args: &[String]) -> Result<i32> {
                 }
             }
             let (job, new) = store::prepare(
-                &store::state()?, &env::current_dir()?, name.context("missing --host")?,
-                id.context("missing --submission")?, plan,
+                &store::state()?,
+                &env::current_dir()?,
+                name.context("missing --host")?,
+                id.context("missing --submission")?,
+                plan,
             )?;
             return operate(job, "check", new, json);
         }

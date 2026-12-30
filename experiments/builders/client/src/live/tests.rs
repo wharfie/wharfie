@@ -21,7 +21,11 @@ impl Trial {
         let root = home.path().canonicalize().unwrap();
         let app = root.join("app");
         let state = root.join(".wharfie-builder/ssh-v1");
-        fs::DirBuilder::new().mode(0o700).recursive(true).create(&state).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&state)
+            .unwrap();
         fs::create_dir_all(app.join("src")).unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../test/fixtures/apps/builder-count-words");
@@ -44,7 +48,11 @@ impl Trial {
         fs::write(&key, "test placeholder").unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         store::import(&state, "forge", &profile, &key).unwrap();
-        Self { _home: home, app, state }
+        Self {
+            _home: home,
+            app,
+            state,
+        }
     }
 
     fn prepare(&self, id: &str) -> (Job, bool) {
@@ -59,14 +67,23 @@ impl Trial {
             .arg(mode);
         let until = Instant::now() + Duration::from_secs(if mode == "hang" { 2 } else { 10 });
         transport::channel(
-            &mut peer, &job.record.registration.config,
-            (op != "probe").then_some(job), op, until, sent,
+            &mut peer,
+            &job.record.registration.config,
+            (op != "probe").then_some(job),
+            op,
+            until,
+            sent,
         )
     }
 }
 
 fn waiter(action: &'static str) -> Wait {
-    Wait { action, json: false, uncertain: false, attempt: None }
+    Wait {
+        action,
+        json: false,
+        uncertain: false,
+        attempt: None,
+    }
 }
 
 #[test]
@@ -78,22 +95,38 @@ fn portable_policy_is_strict_including_nested_keys_and_pin() {
         ("/host", json!("-Ffile")),
         ("/host", json!("256.1.1.1")),
         ("/user", json!("bad user")),
+        ("/user", json!("root")),
         ("/port", json!(0)),
         ("/slots", json!(33)),
         ("/builds", json!(0)),
         ("/profile/max_seconds", json!(901)),
         ("/profile/max_bytes", json!(false)),
-        ("/profile/destination", json!(format!("SHA256:{}", "0".repeat(64)))),
-        ("/public_key", json!(format!("{} comment", config.public_key))),
-        ("/public_key", json!(config.public_key.replace("HR4f", "HR4e"))),
+        (
+            "/profile/destination",
+            json!(format!("SHA256:{}", "0".repeat(64))),
+        ),
+        (
+            "/public_key",
+            json!(format!("{} comment", config.public_key)),
+        ),
+        (
+            "/public_key",
+            json!(config.public_key.replace("HR4f", "HR4e")),
+        ),
     ] {
         let mut cfg = json!(config);
         *cfg.pointer_mut(pointer).unwrap() = bad;
         assert!(wire::Config::parse(&serde_json::to_vec(&cfg).unwrap(), "forge").is_err());
     }
-    for extra in [json!({"seed":null}), json!({"seed":"A".repeat(64)}), json!({"identity":"/x"})] {
+    for extra in [
+        json!({"seed":null}),
+        json!({"seed":"A".repeat(64)}),
+        json!({"identity":"/x"}),
+    ] {
         let mut cfg = json!(config);
-        cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        cfg.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         assert!(wire::Config::parse(&serde_json::to_vec(&cfg).unwrap(), "forge").is_err());
     }
     assert!(wire::decode(br#"{"check":{"seed":null,"se\u0065d":null}}"#).is_err());
@@ -104,8 +137,18 @@ fn ssh_uses_only_the_registered_pin_on_both_commands() {
     let t = Trial::new(false);
     let mut reg = store::registration(&t.state, "forge").unwrap();
     for (probe, port, alias, command) in [
-        (true, 22, "forge.invalid", "wharfie-builder-host capabilities --json"),
-        (false, 2222, "[forge.invalid]:2222", "wharfie-builder-host exchange"),
+        (
+            true,
+            22,
+            "forge.invalid",
+            "wharfie-builder-host capabilities --json",
+        ),
+        (
+            false,
+            2222,
+            "[forge.invalid]:2222",
+            "wharfie-builder-host exchange",
+        ),
     ] {
         reg.config.port = port;
         let (ssh, known) = transport::pinned(&t.state, &reg, probe).unwrap();
@@ -114,12 +157,24 @@ fn ssh_uses_only_the_registered_pin_on_both_commands() {
         assert_eq!(&args[..4], &["-F", "/dev/null", "-T", "-i"]);
         assert_eq!(args[4], reg.identity.to_str().unwrap());
         let port = port.to_string();
-        assert!(args.ends_with(&["-p", port.as_str(), "-l", "builder", "forge.invalid", command]));
+        assert!(args.ends_with(&[
+            "-p",
+            port.as_str(),
+            "-l",
+            "builder",
+            "forge.invalid",
+            command
+        ]));
         for option in [
-            "StrictHostKeyChecking=yes", "GlobalKnownHostsFile=/dev/null",
-            "HostKeyAlgorithms=ssh-ed25519", "IdentityAgent=none",
-            "ClearAllForwardings=yes", "ControlPath=none", "BatchMode=yes",
-            "IdentitiesOnly=yes", "ForwardAgent=no",
+            "StrictHostKeyChecking=yes",
+            "GlobalKnownHostsFile=/dev/null",
+            "HostKeyAlgorithms=ssh-ed25519",
+            "IdentityAgent=none",
+            "ClearAllForwardings=yes",
+            "ControlPath=none",
+            "BatchMode=yes",
+            "IdentitiesOnly=yes",
+            "ForwardAgent=no",
         ] {
             assert!(args.contains(&option));
         }
@@ -138,13 +193,22 @@ fn cross_language_packets_poll_and_require_the_real_winner() {
         let t = Trial::new(broken);
         let preview = store::preview(&t.state, &t.app, "forge").unwrap();
         let (job, new) = store::prepare(
-            &t.state, &t.app, "forge", "Edit", preview["digest"].as_str(),
-        ).unwrap();
+            &t.state,
+            &t.app,
+            "forge",
+            "Edit",
+            preview["digest"].as_str(),
+        )
+        .unwrap();
         assert!(new);
         assert_eq!(preview["requestDigest"], job.record.digest);
         assert_ne!(preview["digest"], preview["requestDigest"]);
         assert_eq!(preview["sourceDigest"], wire::source(&job.plan).unwrap());
-        assert!(preview["localExclusions"].to_string().contains("credentials.rs"));
+        assert!(
+            preview["localExclusions"]
+                .to_string()
+                .contains("credentials.rs")
+        );
         let packet = String::from_utf8(wire::packet(&job).unwrap()).unwrap();
         assert!(!packet.contains("credentials.rs") && !packet.contains("ignored.rs"));
         assert!(!packet.contains(&digest(b"private bytes")));
@@ -155,18 +219,20 @@ fn cross_language_packets_poll_and_require_the_real_winner() {
         t.exchange(&job, "probe", "probe", &mut sent).unwrap();
         assert!(!sent);
         let mut calls = Vec::new();
-        let row = waiter("check").drive(&job, new, |job, op, _, sent| {
-            calls.push(op.to_owned());
-            let mode = match op {
-                "submit" => "admit",
-                "inspect" => {
-                    assert!(Job::load(&t.state, "Edit")?.attempt()?.is_some());
-                    if broken { "broken" } else { "success" }
-                }
-                _ => panic!("unexpected operation"),
-            };
-            t.exchange(job, op, mode, sent)
-        }).unwrap();
+        let row = waiter("check")
+            .drive(&job, new, |job, op, _, sent| {
+                calls.push(op.to_owned());
+                let mode = match op {
+                    "submit" => "admit",
+                    "inspect" => {
+                        assert!(Job::load(&t.state, "Edit")?.attempt()?.is_some());
+                        if broken { "broken" } else { "success" }
+                    }
+                    _ => panic!("unexpected operation"),
+                };
+                t.exchange(job, op, mode, sent)
+            })
+            .unwrap();
         assert_eq!(calls, ["submit", "inspect"]);
         assert_eq!(check_exit(&row), if broken { 2 } else { 0 });
         assert_eq!(row["check"]["reused_dependency"], broken);
@@ -177,10 +243,12 @@ fn cross_language_packets_poll_and_require_the_real_winner() {
         assert!(!job.path.join("blobs").exists());
         assert_eq!(store::outstanding(&t.state).unwrap()["jobs"], json!([]));
         assert!(!t.prepare("Edit").1);
-        let late = waiter("cancel").drive(&job, false, |job, op, _, sent| {
-            assert!(job.fenced()?);
-            t.exchange(job, op, "late", sent)
-        }).unwrap();
+        let late = waiter("cancel")
+            .drive(&job, false, |job, op, _, sent| {
+                assert!(job.fenced()?);
+                t.exchange(job, op, "late", sent)
+            })
+            .unwrap();
         assert_eq!(late, row);
         assert!(wire::validate(&job, "inspect", &row, true).is_err());
         let mut historical = row.clone();
@@ -203,7 +271,10 @@ fn cross_language_packets_poll_and_require_the_real_winner() {
         ] {
             let mut stale = row.clone();
             *stale.pointer_mut(path).unwrap() = wrong;
-            assert!(wire::validate(&job, "inspect", &stale, false).is_err(), "{path}");
+            assert!(
+                wire::validate(&job, "inspect", &stale, false).is_err(),
+                "{path}"
+            );
         }
         if broken {
             for (field, wrong) in [
@@ -226,16 +297,21 @@ fn lost_reply_is_inspect_only_even_across_restart_and_cancel_fences_locally_firs
     let t = Trial::new(false);
     let (job, new) = t.prepare("lost");
     let mut wait = waiter("check");
-    assert!(wait.drive(&job, new, |job, op, _, sent| {
-        t.exchange(job, op, "drop", sent)
-    }).is_err());
+    assert!(
+        wait.drive(&job, new, |job, op, _, sent| {
+            t.exchange(job, op, "drop", sent)
+        })
+        .is_err()
+    );
     assert!(wait.uncertain && job.attempt().unwrap().is_none());
     let (retry, new) = t.prepare("lost");
     assert!(!new);
-    let row = waiter("check").drive(&retry, new, |job, op, _, sent| {
-        assert_eq!(op, "inspect");
-        t.exchange(job, op, "success", sent)
-    }).unwrap();
+    let row = waiter("check")
+        .drive(&retry, new, |job, op, _, sent| {
+            assert_eq!(op, "inspect");
+            t.exchange(job, op, "success", sent)
+        })
+        .unwrap();
     assert_eq!(check_exit(&row), 0);
     assert_eq!(retry.attempt().unwrap().as_deref(), row["attempt"].as_str());
     let mut stale = row.clone();
@@ -245,19 +321,28 @@ fn lost_reply_is_inspect_only_even_across_restart_and_cancel_fences_locally_firs
     fs::remove_dir_all(&t.app).unwrap();
     let unknown = t.exchange(&late, "inspect", "absent", &mut false).unwrap();
     assert_eq!(check_exit(&unknown), 3);
-    assert!(waiter("cancel").drive(&late, false, |job, op, _, sent| {
-        assert!(job.fenced()?);
-        t.exchange(job, op, "status", sent)
-    }).is_err());
+    assert!(
+        waiter("cancel")
+            .drive(&late, false, |job, op, _, sent| {
+                assert!(job.fenced()?);
+                t.exchange(job, op, "status", sent)
+            })
+            .is_err()
+    );
     let late = Job::load(&t.state, "late").unwrap();
     assert!(late.fenced().unwrap());
-    assert_eq!(store::outstanding(&t.state).unwrap()["jobs"][0]["cancelRequested"], true);
+    assert_eq!(
+        store::outstanding(&t.state).unwrap()["jobs"][0]["cancelRequested"],
+        true
+    );
     let mut sent = false;
     assert!(t.exchange(&late, "submit", "admit", &mut sent).is_err());
     assert!(!sent);
-    let stopped = waiter("cancel").drive(&late, false, |job, op, _, sent| {
-        t.exchange(job, op, "cancel", sent)
-    }).unwrap();
+    let stopped = waiter("cancel")
+        .drive(&late, false, |job, op, _, sent| {
+            t.exchange(job, op, "cancel", sent)
+        })
+        .unwrap();
     assert_eq!(stopped["state"], "cancelled");
     assert_eq!(stopped["releases"], 1);
     assert_eq!(stopped["deadline"], 0);
@@ -280,9 +365,13 @@ fn fail_closed_before_upload_and_on_truncation_timeout_trailing_bytes_and_bad_ex
     let cap = t.exchange(&job, "probe", "probe", &mut false).unwrap();
     let cfg = &job.record.registration.config;
     for (field, wrong) in [
-        ("protocol", json!(2)), ("isolation", json!("other")),
-        ("rust", json!("1.99")), ("recipes", json!([])), ("slots", json!(2.0)),
-        ("seed", json!("c".repeat(64))), ("extra", json!(true)),
+        ("protocol", json!(2)),
+        ("isolation", json!("other")),
+        ("rust", json!("1.99")),
+        ("recipes", json!([])),
+        ("slots", json!(2.0)),
+        ("seed", json!("c".repeat(64))),
+        ("extra", json!(true)),
     ] {
         let mut changed = cap.clone();
         changed[field] = wrong;
@@ -292,9 +381,19 @@ fn fail_closed_before_upload_and_on_truncation_timeout_trailing_bytes_and_bad_ex
     draining["state"] = json!("draining");
     assert!(cfg.verify(&draining, false).is_err());
     cfg.verify(&draining, true).unwrap();
-    for mode in ["truncated", "oversized", "duplicate", "trailing", "status", "hang"] {
+    for mode in [
+        "truncated",
+        "oversized",
+        "duplicate",
+        "trailing",
+        "status",
+        "hang",
+    ] {
         let mut sent = false;
-        assert!(t.exchange(&job, "inspect", mode, &mut sent).is_err(), "{mode}");
+        assert!(
+            t.exchange(&job, "inspect", mode, &mut sent).is_err(),
+            "{mode}"
+        );
         assert!(sent, "{mode} did not reach the reply");
     }
 }
@@ -339,7 +438,13 @@ fn expired_approval_and_stopping_are_not_permission_to_launch_or_claim_a_release
     wire::validate(&job, "cancel", &row, false).unwrap();
     job.remember(&row).unwrap();
     assert_eq!(check_exit(&row), 3);
-    assert_eq!(store::outstanding(&t.state).unwrap()["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        store::outstanding(&t.state).unwrap()["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(job.path.join("blobs").exists());
     row["releases"] = json!(1);
     assert!(wire::validate(&job, "cancel", &row, false).is_err());

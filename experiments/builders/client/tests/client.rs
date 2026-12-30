@@ -677,8 +677,13 @@ fn import_native(f: &Fixture) {
     write(home, "controller", "not a real identity");
     write(home, "forge.json", include_str!("forge.json"));
     let args = [
-        "host", "import", "forge", "--profile", profile.to_str().unwrap(),
-        "--identity", key.to_str().unwrap(),
+        "host",
+        "import",
+        "forge",
+        "--profile",
+        profile.to_str().unwrap(),
+        "--identity",
+        key.to_str().unwrap(),
     ];
     fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
     f.refuse(&args);
@@ -704,10 +709,24 @@ fn importing_a_host_never_promotes_legacy_plans_or_spools() {
     let live = f.state.join("ssh-v1");
     for args in [
         &["check", "--host", "forge", "--submission", "local"][..],
-        &["check", "--host", "forge", "--submission", "dispatch", "--for-dispatch",
-            "--plan", old["digest"].as_str().unwrap()],
+        &[
+            "check",
+            "--host",
+            "forge",
+            "--submission",
+            "dispatch",
+            "--for-dispatch",
+            "--plan",
+            old["digest"].as_str().unwrap(),
+        ],
         &["check", "--remote", "--submission", "remote"],
-        &["build", "--remote", "--for-dispatch", "--submission", "build"],
+        &[
+            "build",
+            "--remote",
+            "--for-dispatch",
+            "--submission",
+            "build",
+        ],
     ] {
         let receipt = f.ok(args);
         assert_eq!(receipt["state"], "recorded");
@@ -716,10 +735,21 @@ fn importing_a_host_never_promotes_legacy_plans_or_spools() {
         f.refuse(&["ssh", "inspect", "--submission", id]);
         f.refuse(&["ssh", "cancel", "--submission", id]);
     }
-    assert_eq!(f.ok(&["cancel", "--submission", "local"])["state"], "cancelled");
+    assert_eq!(
+        f.ok(&["cancel", "--submission", "local"])["state"],
+        "cancelled"
+    );
     f.refuse(&["cancel", "--submission", "dispatch"]);
-    f.refuse(&["ssh", "check", "--host", "forge", "--submission", "copy",
-        "--plan", old["digest"].as_str().unwrap()]);
+    f.refuse(&[
+        "ssh",
+        "check",
+        "--host",
+        "forge",
+        "--submission",
+        "copy",
+        "--plan",
+        old["digest"].as_str().unwrap(),
+    ]);
     f.refuse(&["ssh", "check", "--remote", "--submission", "copy"]);
     f.refuse(&["ssh", "build", "--host", "forge", "--submission", "copy"]);
     assert_eq!(f.ok(&["ssh", "list", "--json"])["jobs"], json!([]));
@@ -745,11 +775,25 @@ fn ssh_planning_is_offline_and_binds_the_exact_fixture_and_exclusions() {
     assert_eq!(preview["computeMicros"], 75000);
     assert!(preview["localExclusions"].to_string().contains("ignore.rs"));
     assert!(!preview["plan"].to_string().contains("ignore.rs"));
-    assert_eq!(preview["plan"]["manifest"]["files"].as_object().unwrap().len(), 5);
+    assert_eq!(
+        preview["plan"]["manifest"]["files"]
+            .as_object()
+            .unwrap()
+            .len(),
+        5
+    );
     f.refuse(&["plan", "check", "--host", "forge"]);
     write(&f.app, ".env", "private");
-    f.refuse(&["ssh", "check", "--host", "forge", "--submission", "drift",
-        "--plan", preview["digest"].as_str().unwrap()]);
+    f.refuse(&[
+        "ssh",
+        "check",
+        "--host",
+        "forge",
+        "--submission",
+        "drift",
+        "--plan",
+        preview["digest"].as_str().unwrap(),
+    ]);
     symlink("new.rs", f.app.join("src/link.rs")).unwrap();
     f.refuse(&plan);
     fs::remove_file(f.app.join("src/link.rs")).unwrap();
@@ -784,12 +828,23 @@ fn json_recovery_after_preflight_refusal_preserves_the_id_and_cancel_fence() {
     fs::create_dir(&home).unwrap();
     fs::rename(&f.state, home.join(".wharfie-builder")).unwrap();
     let run = |args: &[&str], code| {
-        let out = f.command(args).env("HOME", &home).arg("--json").output().unwrap();
+        let out = f
+            .command(args)
+            .env("HOME", &home)
+            .arg("--json")
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
-        String::from_utf8(out.stdout).unwrap().lines()
-            .map(|s| serde_json::from_str::<Value>(s).unwrap()).collect::<Vec<_>>()
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .collect::<Vec<_>>()
     };
-    let events = run(&["ssh", "check", "--host", "forge", "--submission", "Job"], 1);
+    let events = run(
+        &["ssh", "check", "--host", "forge", "--submission", "Job"],
+        1,
+    );
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["event"], "recorded");
     assert_eq!(events[0]["retry"], false);
@@ -802,7 +857,10 @@ fn json_recovery_after_preflight_refusal_preserves_the_id_and_cancel_fence() {
     fs::remove_file(f.temp.path().join("controller")).unwrap();
     fs::remove_file(f.app.join("Cargo.toml")).unwrap();
     let failed = run(&["ssh", "cancel", "--submission", "Job"], 3);
-    assert_eq!(failed[0]["recovery"], "wharfie-builder ssh cancel --submission Job");
+    assert_eq!(
+        failed[0]["recovery"],
+        "wharfie-builder ssh cancel --submission Job"
+    );
     let jobs = run(&["ssh", "list"], 0);
     assert_eq!(jobs[0]["jobs"][0]["cancelRequested"], true);
     assert_eq!(jobs[0]["jobs"][0]["digest"], events[0]["digest"]);

@@ -75,6 +75,10 @@ def install(evidence):
             observed(proof, line)
 
     def check_output(command, *args, **options):
+        if command[:2] == ['docker', 'create']:
+            result = checked(command, *args, **options)
+            hold('created', result.strip())
+            return result
         if command[:3] != ['docker', 'rm', '-f']:
             return checked(command, *args, **options)
         hold('removing', command[3])

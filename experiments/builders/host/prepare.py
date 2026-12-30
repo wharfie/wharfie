@@ -21,6 +21,13 @@ from worker import (CHECK, DISPATCH, FIXTURE, Ledger, MIB, TARGET, qualify, regu
 
 
 HEX = '[0-9a-f]{64}'
+# buildpack-deps:noble linux/amd64 (docker-library/buildpack-deps 5b1345eb),
+# Rust 1.100.1 channel manifest (2026-11-27), Kitware cmake-3.31.6-SHA-256.txt.
+KIT_PINS = (
+    'docker.io/library/buildpack-deps@sha256:95775b359277925d6ddb41faf9d36b86c56d7f5c1141b80bb8107be119e54c5c',
+    'cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea',
+    '5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf',
+)
 
 
 def build(base, rust, cmake, seeded):
@@ -29,7 +36,7 @@ def build(base, rust, cmake, seeded):
             'need verified Noble base digest and Rust and CMake SHA-256 pins')
     files = approved(FIXTURE)
     with tempfile.TemporaryDirectory() as tmp:
-        context = Path(tmp) / 'context'
+        context = Path(tmp).resolve() / 'context'
         context.mkdir()
         iid = Path(tmp) / 'image'
         # Do not send the kit, the starter's src, user files or a .dockerignore.
@@ -99,14 +106,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='op', required=True)
     create = commands.add_parser('build', help='fetch approved inputs, build and qualify')
-    create.add_argument('--base', required=True, help='docker.io/library/buildpack-deps@sha256:…')
-    create.add_argument('--rust-sha256', required=True)
-    create.add_argument('--cmake-sha256', required=True)
+    create.add_argument('--kit-pins', action='store_true', help='use all three pins shipped with this kit')
+    create.add_argument('--base', help='docker.io/library/buildpack-deps@sha256:…')
+    create.add_argument('--rust-sha256')
+    create.add_argument('--cmake-sha256')
     create.add_argument('--seeded', action='store_true')
     existing = commands.add_parser('qualify', help='test offline without fetching or building an image')
     existing.add_argument('--image', required=True, help='64 hex digits, no sha256: prefix')
     existing.add_argument('--seed', help='expected SHA-256 of /dependencies.tar')
     args = parser.parse_args()
+    if args.op == 'build':
+        pins = (args.base, args.rust_sha256, args.cmake_sha256)
+        if args.kit_pins and all(pin is None for pin in pins):
+            pins = KIT_PINS
+        elif args.kit_pins or not all(pins):
+            parser.error('choose --kit-pins or provide all three verified pins')
     require(platform.system() == 'Linux' and platform.machine() == 'x86_64' and os.getuid() != 0,
             'need unprivileged Linux x64')
     os.umask(0o077)
@@ -117,7 +131,7 @@ def main():
         os.environ.update(PATH='/usr/bin:/bin', HOME=config, DOCKER_CONFIG=config,
                           DOCKER_HOST='unix:///var/run/docker.sock', DOCKER_BUILDKIT='1')
         if args.op == 'build':
-            image, seed = build(args.base, args.rust_sha256, args.cmake_sha256, args.seeded)
+            image, seed = build(*pins, args.seeded)
         else:
             image, seed = args.image, args.seed
         print(encode(check(image, seed)).decode())

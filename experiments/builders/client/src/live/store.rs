@@ -3,8 +3,8 @@
 //! consumes the ID: no on-disk record ever grants permission to (re)send.
 use super::wire::{self, CHECK, Config, DISPATCH, Registration};
 use crate::{
-    Plan, check_workspace, digest, identifier, job_name, now, read, save, snapshot,
-    trusted_dir, valid_digest,
+    Plan, check_workspace, digest, identifier, job_name, now, read, save, snapshot, trusted_dir,
+    valid_digest,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -48,7 +48,10 @@ pub fn state() -> Result<PathBuf> {
     for name in [".wharfie-builder", "ssh-v1"] {
         let dir = path.join(name);
         if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
-            ensure!(e.kind() == ErrorKind::AlreadyExists, "cannot create SSH state");
+            ensure!(
+                e.kind() == ErrorKind::AlreadyExists,
+                "cannot create SSH state"
+            );
         }
         trusted_dir(&dir, 0o077)?;
         sync(&path)?;
@@ -61,10 +64,14 @@ pub fn identity(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path).context("missing controller identity")?;
     ensure!(
         path.is_absolute()
-            && meta.is_file() && meta.nlink() == 1 && meta.len() > 0
+            && meta.is_file()
+            && meta.nlink() == 1
+            && meta.len() > 0
             && meta.mode() & 0o077 == 0
             && meta.uid() == rustix::process::geteuid().as_raw()
-            && path.to_str().is_some_and(|s| !s.contains(['%', '$']) && !s.chars().any(char::is_control)),
+            && path
+                .to_str()
+                .is_some_and(|s| !s.contains(['%', '$']) && !s.chars().any(char::is_control)),
         "expected an absolute, private, non-linked controller identity"
     );
     Ok(())
@@ -78,10 +85,16 @@ fn host_path(state: &Path, name: &str) -> Result<PathBuf> {
 pub fn import(state: &Path, name: &str, profile: &Path, key: &Path) -> Result<Registration> {
     let config = Config::parse(&read(profile)?, name)?;
     identity(key)?;
-    let registration = Registration { config, identity: key.canonicalize()? };
+    let registration = Registration {
+        config,
+        identity: key.canonicalize()?,
+    };
     identity(&registration.identity)?;
-    durable(&host_path(state, name)?, &serde_json::to_vec(&registration)?)
-        .context("cannot register host; use a distinct placement for changed settings")?;
+    durable(
+        &host_path(state, name)?,
+        &serde_json::to_vec(&registration)?,
+    )
+    .context("cannot register host; use a distinct placement for changed settings")?;
     Ok(registration)
 }
 
@@ -89,13 +102,17 @@ pub fn import(state: &Path, name: &str, profile: &Path, key: &Path) -> Result<Re
 // must not silently normalize a changed ordering or duplicate map key.
 fn canonical<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     let value = serde_json::from_slice(bytes).context("invalid private state")?;
-    ensure!(serde_json::to_vec(&value)? == bytes, "noncanonical private state");
+    ensure!(
+        serde_json::to_vec(&value)? == bytes,
+        "noncanonical private state"
+    );
     Ok(value)
 }
 
 pub fn registration(state: &Path, name: &str) -> Result<Registration> {
-    let reg: Registration = canonical(&read(&host_path(state, name)?)
-        .context("missing SSH registration; use host import")?)?;
+    let reg: Registration = canonical(
+        &read(&host_path(state, name)?).context("missing SSH registration; use host import")?,
+    )?;
     reg.config.validate(name)?;
     identity(&reg.identity)?;
     Ok(reg)
@@ -143,18 +160,30 @@ impl Job {
         let bytes = read(&path.join("request"))?;
         let plan: Plan = canonical(&bytes)?;
         let cfg = &record.registration.config;
-        cfg.validate(plan.placement.strip_prefix("host-").context("invalid placement")?)?;
+        cfg.validate(
+            plan.placement
+                .strip_prefix("host-")
+                .context("invalid placement")?,
+        )?;
         ensure!(
-            digest(&bytes) == record.digest && plan.recipe == CHECK && plan.policy == DISPATCH
-                && plan.seed == cfg.seed && plan.profile == cfg.profile
+            digest(&bytes) == record.digest
+                && plan.recipe == CHECK
+                && plan.policy == DISPATCH
+                && plan.seed == cfg.seed
+                && plan.profile == cfg.profile
                 && plan.placement == cfg.placement,
             "damaged SSH request"
         );
         let approval = Approval {
-            policy: POLICY.into(), registration: record.registration.clone(),
-            digest: record.digest.clone(), expires: plan.expires,
+            policy: POLICY.into(),
+            registration: record.registration.clone(),
+            digest: record.digest.clone(),
+            expires: plan.expires,
         };
-        ensure!(digest(&serde_json::to_vec(&approval)?) == record.plan_digest, "damaged SSH binding");
+        ensure!(
+            digest(&serde_json::to_vec(&approval)?) == record.plan_digest,
+            "damaged SSH binding"
+        );
         Ok(Self { path, plan, record })
     }
 
@@ -199,7 +228,10 @@ impl Job {
             durable(&settled, &serde_json::to_vec(&summary)?).context("conflicting settlement")?;
             let blobs = self.path.join("blobs");
             if let Err(e) = fs::remove_dir_all(blobs) {
-                ensure!(e.kind() == ErrorKind::NotFound, "cannot prune settled blobs");
+                ensure!(
+                    e.kind() == ErrorKind::NotFound,
+                    "cannot prune settled blobs"
+                );
             }
             sync(&self.path)?;
         } else {
@@ -267,7 +299,10 @@ impl Draft {
     fn new(state: &Path, root: &Path, name: &str, expires: u64) -> Result<Self> {
         check_workspace(root, state.parent().context("missing SSH home")?)?;
         let reg = registration(state, name)?;
-        ensure!(!reg.identity.starts_with(root), "identity must be outside project");
+        ensure!(
+            !reg.identity.starts_with(root),
+            "identity must be outside project"
+        );
         let cfg = &reg.config;
         let (snap, excluded) = capture(root, cfg)?;
         let plan = Plan {
@@ -285,12 +320,20 @@ impl Draft {
             digest: digest(&serde_json::to_vec(&plan)?),
             expires,
         };
-        Ok(Self { plan, approval, blobs: snap.blobs, excluded })
+        Ok(Self {
+            plan,
+            approval,
+            blobs: snap.blobs,
+            excluded,
+        })
     }
 
     fn verify(&self, state: &Path, root: &Path, name: &str) -> Result<()> {
         let reg = &self.approval.registration;
-        ensure!(capture(root, &reg.config)?.0.manifest == self.plan.manifest, "source changed");
+        ensure!(
+            capture(root, &reg.config)?.0.manifest == self.plan.manifest,
+            "source changed"
+        );
         ensure!(registration(state, name)? == *reg, "registration changed");
         Ok(())
     }
@@ -319,7 +362,8 @@ fn retry(state: &Path, id: &str, draft: &mut Draft, approved: Option<&str>) -> R
         draft.plan.expires = job.plan.expires;
     }
     ensure!(
-        job.plan == draft.plan && job.record.registration == draft.approval.registration
+        job.plan == draft.plan
+            && job.record.registration == draft.approval.registration
             && approved.is_none_or(|a| a == job.record.plan_digest),
         "submission conflict; use a new ID for a new edit"
     );
@@ -328,7 +372,11 @@ fn retry(state: &Path, id: &str, draft: &mut Draft, approved: Option<&str>) -> R
 
 /// Return true only to the single publisher of a newly staged snapshot.
 pub fn prepare(
-    state: &Path, root: &Path, name: &str, id: &str, approved: Option<&str>,
+    state: &Path,
+    root: &Path,
+    name: &str,
+    id: &str,
+    approved: Option<&str>,
 ) -> Result<(Job, bool)> {
     identifier(id)?;
     let expires = if let Some(hash) = approved {
@@ -341,14 +389,20 @@ pub fn prepare(
     };
     let mut draft = Draft::new(state, root, name, expires)?;
     let plan_digest = digest(&serde_json::to_vec(&draft.approval)?);
-    ensure!(approved.is_none_or(|a| a == plan_digest), "plan or host changed");
+    ensure!(
+        approved.is_none_or(|a| a == plan_digest),
+        "plan or host changed"
+    );
     let path = state.join(job_name(id));
     if exists(&path)? {
         draft.verify(state, root, name)?;
         return Ok((retry(state, id, &mut draft, approved)?, false));
     }
     let time = now()?;
-    ensure!(expires > time && expires <= time + 600, "expired or invalid approval");
+    ensure!(
+        expires > time && expires <= time + 600,
+        "expired or invalid approval"
+    );
     let stage = tempfile::Builder::new()
         .prefix("stage-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -359,9 +413,14 @@ pub fn prepare(
         save(&blobs.join(hash), bytes)?;
     }
     sync(&blobs)?;
-    save(&stage.path().join("request"), &serde_json::to_vec(&draft.plan)?)?;
+    save(
+        &stage.path().join("request"),
+        &serde_json::to_vec(&draft.plan)?,
+    )?;
     let record = Record {
-        submission: id.into(), digest: draft.approval.digest.clone(), plan_digest,
+        submission: id.into(),
+        digest: draft.approval.digest.clone(),
+        plan_digest,
         registration: draft.approval.registration.clone(),
     };
     save(&stage.path().join("record"), &serde_json::to_vec(&record)?)?;
@@ -376,6 +435,9 @@ pub fn prepare(
     }
     sync(state)?;
     let job = Job::load(state, id)?;
-    ensure!(job.record.plan_digest == record.plan_digest, "changed staged job");
+    ensure!(
+        job.record.plan_digest == record.plan_digest,
+        "changed staged job"
+    );
     Ok((job, true))
 }

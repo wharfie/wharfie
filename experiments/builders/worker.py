@@ -472,7 +472,7 @@ def staged(source, attempt, workspace, unstarted, ready):
 
 
 def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
-        workspace=None, created=None, publish=None):
+        workspace=None, created=None, publish=None, launching=None):
     """The trusted supervisor alone invokes Docker and confirms teardown by exact ID."""
     require(attempt is not None, 'missing attempt')
     record = reconcile(ledger, receipt['submission'], receipt['digest'], attempt)
@@ -531,7 +531,8 @@ exec "$@"''')
         if root is None:
             return unstarted()
         # The disposable source copy is mounted read-only for this uid only.
-        command = ['docker', 'create', '--pull=never', '--name', 'wf-' + attempt,
+        labels = ['--label', launching(root)] if launching else []
+        command = ['docker', 'create', '--pull=never', '--name', 'wf-' + attempt, *labels,
                    '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                    '--log-driver=none', '--pids-limit=128', '--cpus=2', '--memory=5g',
                    '--memory-swap=5g', '--user', f'{os.getuid()}:{os.getgid()}',

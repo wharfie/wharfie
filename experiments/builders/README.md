@@ -1,13 +1,18 @@
 # Remote check experiment
 
-For a trusted Linux machine you already own, see
-[check, cancel and retrieve a linked build over SSH](remote.md).
+For a trusted Linux machine you already own, start with the
+[native check candidate](candidate.md). A successful
+[candidate workflow](../../.github/workflows/builder-client.yml) produces
+both native clients, a matching host kit and the locked `count-words`
+starter. These are time-limited CI downloads, separate from the core
+Wharfie preview. For the Python controller and linked executable proof,
+see [check, cancel and retrieve a linked build over SSH](remote.md).
 For the default `--remote` placement, preview [CodeBuild setup](serverless/README.md)
 and [one submission](remote.md#serverless-preview) offline. The
 [two-worktree measurement harness](latency/README.md#collect-a-trial)
 collects cold and seeded trials on a registered SSH host.
-See the [native client plan](native-client-plan.md) for the proposed
-installable client, worker setup and external application checks.
+The [native client plan](native-client-plan.md) describes the boundary
+between this fixture pilot and support for registered applications.
 
 ## Acceptance plan
 

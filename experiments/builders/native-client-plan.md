@@ -7,7 +7,9 @@ for a dirty edit and checks the fix. The laptop needs system OpenSSH, a
 key and the app. No Wharfie checkout, Node, Python, Rust, Docker, cloud
 account or local daemon. A trusted operator runs the Linux worker.
 
-The `wharfie-builder` commands below are proposed. For today's experiment see
+For the protocol 1 pilot see the [candidate guide](candidate.md). The
+registered-project protocol, public release and native executable
+handoff below remain proposals. The original experiment uses
 [the recorder](client/README.md) and [Python controller](remote.md).
 The [hosted proof](https://github.com/wharfie/wharfie/actions/runs/52824108592)
 uses both, a disposable image and a locked `count-words` app on SDK v0.0.19.
@@ -65,7 +67,7 @@ policy and private state. No implicit placement, script from a checkout,
 promotion of a recording, or fallback to another host or provider.
 
 ```sh
-# Proposed. Import operator-supplied data outside the project; probe without source.
+# Import operator-supplied data outside the project; probe without source.
 wharfie-builder host import forge --profile "$HOME/forge.json" --identity "$HOME/.ssh/forge"
 wharfie-builder host probe forge
 
@@ -202,8 +204,8 @@ system SSH available, against a separate registered host. Require:
   ledger, stopped descendants, removed source and exactly one slot release.
   A `stopping` acknowledgement still holds capacity. A late cancel must
   report an already settled winner.
-- Lose the **container creation** reply separately. Today a claim without
-  a recorded container ID can strand the only slot. Provide host-local
+- Lose the **container creation** reply separately. A claim without
+  a recorded container ID can strand the only slot. Use host-local
   inspection and reconciliation that fences old launchers, verifies the
   original engine, exact ownership, physical stop and source cleanup.
   Keep ambiguous claims held. An empty name lookup is insufficient.

@@ -1,10 +1,14 @@
 # Only the disposable CI controller. The builder runs on the other side of SSH.
-FROM ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+FROM ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS native
 ARG CONTROLLER_UID
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    python3 openssh-client && rm -rf /var/lib/apt/lists/* && \
-    ! command -v cargo && ! command -v rustc && ! command -v node
+    openssh-client && rm -rf /var/lib/apt/lists/* && \
+    ! command -v cargo && ! command -v rustc && ! command -v node && ! command -v python3
 # OpenSSH needs a passwd entry for the non-root runner's numeric uid.
 RUN getent passwd "$CONTROLLER_UID" || useradd -M -d /controller -u "$CONTROLLER_UID" controller
-COPY repo /repo
 COPY --chmod=755 wharfie-builder /wharfie-builder
+
+FROM native AS recording
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    python3 && rm -rf /var/lib/apt/lists/*
+COPY repo /repo
