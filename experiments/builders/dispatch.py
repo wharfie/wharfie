@@ -8,7 +8,8 @@ import stat
 import time
 
 from artifact.receive import RECIPE as BUILD
-from worker import CHECK, DISPATCH, MIB, TARGET, regular, require, sha, snapshot, unique
+from worker import (CHECK, DISPATCH, MIB, TARGET, regular, require, sha, snapshot, unique,
+                    withdrawal_requested)
 
 
 MAX_PACKET = 32 * MIB
@@ -50,7 +51,7 @@ def pack(job, receipt, profile, placement):
     plan, source = snapshot(job, receipt, profile, placement, policy=DISPATCH)
     require(time.time() < plan['expires'], 'expired approval; inspect by key')
     request = regular(job / 'request', 4 * MIB)
-    require(sha(request) == receipt['digest'] and not os.path.lexists(job / 'cancelled'),
+    require(sha(request) == receipt['digest'] and not withdrawal_requested(job / 'cancelled'),
             'withdrawn or changed recording')
     data = encode(dict(request=request.decode(), receipt=receipt, blobs={
         sha(blob): base64.b64encode(blob).decode() for blob in source.values()}))

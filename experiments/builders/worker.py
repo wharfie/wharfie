@@ -55,6 +55,15 @@ def regular(path, limit):
         return data
 
 
+def withdrawal_requested(marker):
+    # lexists also returns False on I/O and permission errors.
+    try:
+        os.lstat(marker)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def check_receipt(job, receipt, placement, data, *, withdrawn=False):
     # The native request digest does not include the submission name. Its
     # escaped spool directory identifies which cancellation marker to watch.
@@ -223,7 +232,14 @@ class Ledger:
                 return row
             # Sample native cancellation after waiting for the write lock.
             state = 'complete'
-            if row['state'] == 'stopping' or (withdrawal and os.path.lexists(withdrawal)):
+            cancelled = row['state'] == 'stopping'
+            if withdrawal and not cancelled:
+                try:
+                    cancelled = withdrawal_requested(withdrawal)
+                except OSError:
+                    # Teardown is confirmed, but the result cannot be certified.
+                    outcome = 'worker-error'
+            if cancelled:
                 state, outcome = 'cancelled', None
             elif expired:
                 state, outcome = 'expired', None
@@ -394,7 +410,7 @@ def consume(process, evidence, stopping, seconds):
 
 def withdraw(ledger, job, receipt, placement):
     """Carry the native client's durable cancellation into an existing admission."""
-    if not os.path.lexists(job / 'cancelled'):
+    if not withdrawal_requested(job / 'cancelled'):
         return None
     check_receipt(job, receipt, placement, regular(job / 'request', 4 * MIB), withdrawn=True)
     row = ledger.inspect(receipt['submission'])
@@ -424,8 +440,8 @@ def reconcile(ledger, key, digest, attempt=None):
 
 
 @contextmanager
-def staged(source, attempt, workspace, unstarted):
-    """Hold one private source copy. Call unstarted only if staging failed and left nothing."""
+def staged(source, attempt, workspace, unstarted, ready):
+    """Yield the private copy, or None after cleanup if launch is no longer allowed."""
     directory = failure = None
     try:
         with tempfile.TemporaryDirectory(dir=workspace, prefix='source-' + attempt + '-') as directory:
@@ -436,16 +452,20 @@ def staged(source, attempt, workspace, unstarted):
                     dest.parent.mkdir(exist_ok=True, parents=True)
                     dest.write_bytes(blob)
                     dest.chmod(0o444)
+                launch = ready()
             except Exception as error:
                 failure = error
                 raise
-            yield root
+            if launch:
+                yield root
+                return
     except Exception as error:
         # A failed cleanup replaces the staging error. Any error after the
         # yield belongs to the caller, which may already have reached Docker.
         if directory is None or error is failure:
             unstarted()
         raise
+    yield None
 
 
 def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
@@ -489,7 +509,11 @@ exec "$@"''')
 
     def unstarted():
         # Docker was never called and no staged source remains.
-        return ledger.settle(key, attempt, 'worker-error', stopped=True, withdrawal=job / 'cancelled')
+        return ledger.settle(key, attempt, 'worker-error', stopped=True, withdrawal=job / 'cancelled',
+                             expired=time.time() >= record['deadline'])
+
+    def ready():
+        return not stopping() and time.time() < record['deadline']
 
     if not ledger.claim(key, attempt):
         return ledger.inspect(key)
@@ -500,7 +524,9 @@ exec "$@"''')
         raise
     if cancelled:
         return unstarted()
-    with staged(source, attempt, workspace, unstarted) as root:
+    with staged(source, attempt, workspace, unstarted, ready) as root:
+        if root is None:
+            return unstarted()
         # The disposable source copy is mounted read-only for this uid only.
         command = ['docker', 'create', '--pull=never', '--name', 'wf-' + attempt,
                    '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',

@@ -3,6 +3,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -280,6 +281,64 @@ class WorkerTests(unittest.TestCase):
             result = self.launch(attempt)
         self.assertEqual((result['state'], result['outcome'], result['releases']),
                          ('cancelled', None, 1))
+
+    def test_unreadable_cancellation_fence_cannot_certify_success(self):
+        attempt = self.reserve()['attempt']
+        marker = self.job / 'cancelled'
+        lstat = os.lstat
+        unavailable = False
+
+        def lookup(path, *args, **kwargs):
+            if unavailable and path == marker:
+                raise PermissionError('spool unavailable')
+            return lstat(path, *args, **kwargs)
+
+        def finish(*_):
+            nonlocal unavailable
+            marker.touch()
+            unavailable = True
+            return 'success'
+
+        with patch('worker.os.lstat', side_effect=lookup), \
+                patch('worker.subprocess.check_output', return_value='c' * 64), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', side_effect=finish):
+            result = self.launch(attempt)
+        self.assertEqual((result['state'], result['outcome'], result['releases']),
+                         ('complete', 'worker-error', 1))
+
+    def test_stop_or_expiry_during_staging_prevents_create_and_cleans_first(self):
+        write = Path.write_bytes
+        for stop in ('native', 'ledger', 'expiry'):
+            with self.subTest(stop):
+                attempt = self.fresh(stop)
+                staged = []
+
+                def stage(path, data):
+                    staged.append(path)
+                    if stop == 'native':
+                        (self.job / 'cancelled').touch()
+                    elif stop == 'ledger':
+                        self.ledger.cancel('first', attempt)
+                    else:
+                        clock.return_value = self.expires
+                    self.assertEqual(self.ledger.inspect('first')['releases'], 0)
+                    return write(path, data)
+
+                settle = self.ledger.settle
+
+                def after_cleanup(*args, **kwargs):
+                    self.assertFalse(staged[0].parent.exists())
+                    return settle(*args, **kwargs)
+
+                with patch('worker.time.time', return_value=self.expires - 1) as clock, \
+                        patch('worker.Path.write_bytes', autospec=True, side_effect=stage), \
+                        patch.object(self.ledger, 'settle', side_effect=after_cleanup), \
+                        patch('worker.subprocess.check_output', side_effect=TimeoutError) as create:
+                    row = self.launch(attempt)
+                create.assert_not_called()
+                (self.job / 'cancelled').unlink(missing_ok=True)
+                expected = 'expired' if stop == 'expiry' else 'cancelled'
+                self.assertEqual((row['state'], row['outcome'], row['releases']), (expected, None, 1))
 
     def test_failed_source_cleanup_keeps_the_slot(self):
         attempt = self.reserve()['attempt']
