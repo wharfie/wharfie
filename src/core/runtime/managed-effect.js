@@ -381,7 +381,7 @@ function hasSameAttemptFence(candidate, fence) {
  * @returns {boolean} - Whether the attempt is current, running, and unchanged.
  */
 function isLiveAttempt({ run, invocation, attempt }, fence) {
-  const cancellation = run?.cancellationRequest ?? null;
+  const cancel = run?.cancellationRequest ?? null;
   return (
     run?.status === RunStatus.RUNNING &&
     invocation?.status === InvocationStatus.RUNNING &&
@@ -391,8 +391,8 @@ function isLiveAttempt({ run, invocation, attempt }, fence) {
     invocation.invocationId === attempt.invocationId &&
     invocation.generation === attempt.generation &&
     hasSameAttemptFence(attempt, fence) &&
-    hasSameCanonicalJson(invocation.cancellationRequest ?? null, cancellation) &&
-    hasSameCanonicalJson(attempt.cancellationRequest ?? null, cancellation)
+    hasSameCanonicalJson(invocation.cancellationRequest ?? null, cancel) &&
+    hasSameCanonicalJson(attempt.cancellationRequest ?? null, cancel)
   );
 }
 
@@ -1092,10 +1092,12 @@ export async function executeManagedEffect(options) {
 
   let delivery = await readDelivery();
 
-  const readRun = () => readSettledView(runId, () => ledger.rebuildRun(runId));
+  const rebuild = () => ledger.rebuildRun(runId);
+  const readRun = () => readSettledView(runId, rebuild);
   /** @type {{error: unknown, version: number} | undefined} */
   let requestConflict;
-  for (let conflicts = 0; !delivery; ) {
+  let requestConflicts = 0;
+  while (!delivery) {
     let view = await readRun();
     if (signal?.aborted && !view?.run.cancellationRequest) {
       view = await readRun();
@@ -1108,7 +1110,7 @@ export async function executeManagedEffect(options) {
       !isRetryableVersionConflict(
         requestConflict.error,
         runId,
-        conflicts,
+        requestConflicts,
         requestConflict.version,
         view.run.version,
       )
@@ -1164,7 +1166,7 @@ export async function executeManagedEffect(options) {
               !isRetryableVersionConflict(
                 requestError,
                 runId,
-                conflicts,
+                requestConflicts,
                 view.run.version,
                 delivery.run.version,
               )))
@@ -1176,7 +1178,7 @@ export async function executeManagedEffect(options) {
       if (!(requestError instanceof ExecutionLedgerConflictError)) {
         throw requestError;
       }
-      conflicts += 1;
+      requestConflicts += 1;
       requestConflict = { error: requestError, version: view.run.version };
       continue;
     }
@@ -1188,13 +1190,16 @@ export async function executeManagedEffect(options) {
 
   /** @type {Record<string, any> | undefined} */
   let started;
-  for (let conflicts = 0; ; ) {
+  let startConflicts = 0;
+  for (;;) {
     const retained = settledResult(delivery);
     if (retained) return retained;
     if (signal?.aborted && !delivery.run.cancellationRequest) {
       // The cancellation may have committed while the pending read folded.
       const current = await readDelivery();
-      if (!current) throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+      if (!current) {
+        throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+      }
       const result = settledResult(current);
       if (result) return result;
       delivery = current;
@@ -1253,13 +1258,13 @@ export async function executeManagedEffect(options) {
           afterStart.run.cancellationRequest.reason,
         );
       }
-      conflicts += 1;
+      startConflicts += 1;
       if (
         afterStart.effect.version !== delivery.effect.version ||
         !isRetryableVersionConflict(
           startError,
           runId,
-          conflicts,
+          startConflicts,
           delivery.run.version,
           afterStart.run.version,
         )
@@ -1269,13 +1274,14 @@ export async function executeManagedEffect(options) {
       delivery = afterStart;
     }
   }
+  const { destinationEffectId } = delivery.effect;
   if (
     started?.applied !== true ||
     !started.effect ||
     started.effect.status !== EffectStatus.STARTED ||
     started.effect.version !== delivery.effect.version + 1 ||
     started.effect.effectId !== effectId ||
-    started.effect.destinationEffectId !== delivery.effect.destinationEffectId ||
+    started.effect.destinationEffectId !== destinationEffectId ||
     started.run?.runId !== runId ||
     started.invocation?.invocationId !== invocationId ||
     !hasSameAttemptFence(started.effect.startedBy, fence) ||
