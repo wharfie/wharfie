@@ -303,7 +303,7 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             tool.setup(tool.digest)
         self.port.create_stack(dict(StackName=NAME, Parameters=[], Tags=[dict(Key=provision.TAG, Value='x')],
-                                    TemplateBody=encode(tool.plan['template'])))
+                                    TemplateBody=encode(tool.plan['template']).decode()))
         for operation in (tool.inventory, lambda: tool.teardown(tool.digest)):
             with self.assertRaisesRegex(ValueError, 'not owned'):
                 operation()
