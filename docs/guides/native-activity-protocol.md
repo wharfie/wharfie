@@ -80,11 +80,16 @@ error. An input that breaks these rules fails with
 A reply that breaks any rule here is a transport failure, even if the work
 succeeded. Check values that your program doesn't control before starting work.
 
-An attempt can send 256 logs and 9 MiB of payloads in total on the Node host.
-The four-byte length prefixes are counted separately. The Node package host ends a
-program that sends `effect-request`. The Node-free Rust resident also supports
-the `activity-effects` role for [opted-in direct activities](rust-applications.md#write-application-state).
-The SDK sends sequenced `effect-request` frames and waits for the resident's
+On the Node host, two separate limits apply per attempt: durable log retention
+allows at most 256 `log` frames and 8 MiB of cumulative canonical compact JSON
+log payloads, while the stdout wire cap allows at most 257 frames and 9 MiB of
+raw frame payloads including the terminal frame (with up to 257 four-byte
+length prefixes counted separately). Exceeding either limit leaves the attempt
+without a committed outcome. The Node package host ends a program that sends
+`effect-request`. The Node-free Rust resident also supports the
+`activity-effects` role for
+[opted-in direct activities](rust-applications.md#write-application-state). The
+SDK sends sequenced `effect-request` frames and waits for the resident's
 matching `effect-result` before continuing. Ordinary `activity` mode does not
 grant this capability.
 

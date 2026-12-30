@@ -27,15 +27,39 @@ mean a different revision. The Node host uses a different store.
 ### Stores from earlier builds
 
 Builds up to 0.0.19 kept stores in `rust-demo/`. Newer builds look there first
-and keep using such a store in place, including its locks and transcripts.
-Upgrade, rollback, backup and restore need no extra steps. A restored copy
-keeps the directory name that its source had. Don't rename the directory:
-the executables of earlier builds look nowhere else.
+and keep using an existing store in place, including its locks and transcripts.
+A restored copy keeps the directory name that its source had. Don't rename the
+directory: executables up to 0.0.19 look nowhere else.
 
-Those executables can't see a store in `wharfie/`. Started on the same root,
-they create an empty one in `rust-demo/`. If both directories hold a database
-for one app ID, every command that opens the store fails with an error that
-names them, and a running worker starts no more activities. To settle it:
+Check the v0.0.19 compatibility boundary **before** switching to a newer build
+and [back up](#back-up-and-restore-one-application) with the v0.0.19 executable
+first, keeping both `manifestSha256` and that exact executable:
+
+- **Fresh roots.** A store first created by a newer build lives in `wharfie/`.
+  Executables up to 0.0.19 can't see `wharfie/`; started on the same root, they
+  create a separate empty store in `rust-demo/`.
+- **Old reader limitations.** Even in an existing `rust-demo/` store, v0.0.19
+  executables can't decode a `Retried` event once an actual
+  [`retryInterrupted`](rust-applications.md#restrict-standalone-execution-and-repeat-interrupted-steps)
+  workflow step retry has occurred, even after that run completes or otherwise
+  settles. They also can't read a store in which any runtime job (even a
+  removed one) ever had a `timeout` or recurring writer policy, and can't carry
+  scheduled jobs across handoff. On any unsupported event or record, v0.0.19
+  inspection of affected runs, full-store scans (`status`, `doctor`, `list`,
+  `admission status`, `prune`, `backup`, `restore`) and `admission handoff`
+  fail closed before mutating the store.
+- **Compatible recovery and rollback.** Once a store uses `wharfie/` or holds
+  newer records such as a `Retried` event, use a compatible newer build to
+  inspect, back up, restore, recover or roll back (for example, by handing off
+  to a compatible newer revision). Returning to v0.0.19 after that point
+  requires fencing the current store and restoring your pre-upgrade v0.0.19
+  backup into a nonexistent root with the saved v0.0.19 executable; that
+  snapshot drops work recorded after the backup and does not undo external
+  effects performed since then.
+
+If both `rust-demo/` and `wharfie/` hold a database for one app ID, every
+command that opens the store fails with an error that names them, and a running
+worker starts no more activities. To settle it:
 
 1. Stop every worker, service and producer that uses the root.
 2. Copy the root and give each copy only one of the two directories. Compare
@@ -588,8 +612,14 @@ writer group to the next attempt in the same transaction. Resolve remaining
 uncertainty as below.
 
 With a `timeout`, `lastRun.deadlineUnixMs` shows when the claimed attempt has
-to end. One that stopped in time is `FAILED` with `terminalType`
-`deadline-exceeded`, and one that had to be killed is `UNCERTAIN`.
+to end. Only a verified cooperative stop—a valid `deadline-exceeded` terminal
+with clean exit and every started managed write settled—commits as `FAILED`
+with `terminalType` `deadline-exceeded` (already-committed managed writes stay
+`COMPLETED`). If the deadline expires while a managed-write reply is still
+pending or unconfirmed, or if the attempt has to be killed or otherwise ends
+without a verified terminal, the run becomes `UNCERTAIN`, keeping any writer
+hold and any unsettled managed write for
+[settlement](#protect-writers-and-settle-unknown-outcomes).
 
 Every `generation` of a key is listed. Those after the first have an ID that
 ends in `.2`, `.3` and so on, and `remove-job` affects only the one you name.
@@ -621,7 +651,9 @@ that is running isn't listed: its open run blocks the handoff until it ends.
 Executables up to 0.0.19 can't carry jobs. Before you roll back to one, remove
 every scheduled job with the current executable. They also can't read a store
 in which any job, even a removed one, ever had a `timeout` or recurring
-writer policy.
+writer policy. Check [stores from earlier builds](#stores-from-earlier-builds)
+for the full v0.0.19 compatibility boundary (including fresh `wharfie/` roots
+and `Retried` workflow events) before switching.
 
 ## Prune old runs
 
@@ -669,6 +701,12 @@ until cleanup succeeds and the transaction commits.
 Keep both binaries at distinct permanent paths. New runs use the selected
 revision. Completed runs keep their original plan, revision and result.
 Upgrading and rolling back use the same operation, with the roles reversed.
+Before switching from a v0.0.19 or older build, check the
+[v0.0.19 compatibility boundary](#stores-from-earlier-builds) and back up with
+the old executable first: once a store uses a fresh `wharfie/` root or records
+newer data (such as a `Retried` workflow event, even after completion, or a
+timed or recurring-writer job), v0.0.19 executables fail closed before mutating
+the store and cannot hand off back onto it.
 
 1. With the **current** binary, run `wharfie admission status`. Record
    `recorded.revisionId` and `version`. Pause with that version:
@@ -719,8 +757,12 @@ Upgrading and rolling back use the same operation, with the roles reversed.
 5. Regenerate the unit with `"$next" wharfie service unit`, replace the
    previous unit, run `systemctl --user daemon-reload` and start the service.
    Check `"$next" wharfie doctor --require-worker`. For rollback, pause the
-   new revision and hand off to the saved executable. Restoring a pre-upgrade
-   snapshot would lose work done since the backup.
+   new revision and hand off to a compatible saved executable. If the store
+   has crossed the [v0.0.19 compatibility boundary](#stores-from-earlier-builds),
+   hand off to a compatible newer build instead, or fence the source and
+   restore your pre-upgrade v0.0.19 backup into a nonexistent root—restoring a
+   pre-upgrade snapshot drops work recorded since the backup and does not undo
+   later external effects.
 
 ## Back up and restore one application
 
@@ -807,13 +849,22 @@ process is running before acting. Use the epoch you just inspected.
 
 Takeover fences the old coordinator. Original timer deadlines and signal
 waits survive. An attempt that started without a committed outcome becomes
-`UNCERTAIN`. Starting another worker does not retry it unless it is an
-[explicitly retryable runtime job](#operate-runtime-jobs).
+`UNCERTAIN`. Foreground `resume --takeover` stops there without retrying. On a
+normal worker takeover (or when another worker or service starts), an
+`UNCERTAIN` attempt is not retried unless it is an
+[explicitly retryable runtime job](#operate-runtime-jobs) or an eligible
+workflow step with
+[`retryInterrupted`](rust-applications.md#restrict-standalone-execution-and-repeat-interrupted-steps).
+An eligible `retryInterrupted` workflow step can repeat once its backoff
+expires and the prior attempt has stopped, **even while admission is paused**
+(pause holds back runtime job retries, not steps of an already-started
+workflow), unless cancelled, exhausted or deferred by an opted-in schedule's
+[`waitForFullWake`](#wait-for-full-wake-on-macos) gate.
 
 These commands can execute work, so they need every
 [activity setting](#configure-activity-settings) before they take over. To
-settle a crashed attempt without the app's settings or secrets, append
-`--recovery-only`:
+fence a crashed coordinator and mark its started attempts `UNCERTAIN` without
+settings, secrets or any execution, append `--recovery-only`:
 
 ```sh
 "$app" wharfie resume --name NAME --takeover EPOCH --recovery-only
@@ -823,12 +874,14 @@ settle a crashed attempt without the app's settings or secrets, append
 Use the first for a foreground run and the second for a worker or service.
 Each needs the same executable revision and the current epoch, and at least
 one `STARTED` attempt. It fences the old coordinator, marks its started
-attempts `UNCERTAIN` and leaves the store `IDLE`. It launches nothing and
-leaves queued work, timers and signal waits as they were. It exits 0 once that
-is recorded. If a check fails, nothing changes. It also refuses a worker that
-is still running. A foreground run has no such check, so confirm that its
-process is gone. Then [settle the attempt](#protect-writers-and-settle-unknown-outcomes).
-Continuing the queue still takes a worker with valid settings.
+attempts `UNCERTAIN` and leaves the store `IDLE`. It launches nothing—no queued
+work and no automatic retries (including eligible `retryInterrupted` workflow
+steps and retryable jobs)—and leaves queued work, timers and signal waits as
+they were. It exits 0 once that is recorded. If a check fails, nothing changes.
+It also refuses a worker that is still running. A foreground run has no such
+check, so confirm that its process is gone. Then
+[settle the attempt](#protect-writers-and-settle-unknown-outcomes). Continuing
+the queue still takes a worker with valid settings.
 
 ## Protect writers and settle unknown outcomes
 

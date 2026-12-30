@@ -319,9 +319,14 @@ supervised immediate MCP activities and read-only activities cannot submit jobs.
 - `timeout` limits each attempt to that many milliseconds (at most 2⁵²),
   counted from the moment a worker claims it. Time in the queue is free, and
   every retry gets the whole limit again. It works like `timeoutMs` of a
-  workflow step: call `ctx.checkpoint()?` or watch the deadline to stop in
-  time. A handler that ignores it for 5 more seconds is killed and becomes
-  `UNCERTAIN`. A timeout never repeats anything by itself. Without `timeout` an attempt has no deadline.
+  workflow step: call `ctx.checkpoint()?` or watch the deadline to return a
+  verified cooperative `deadline-exceeded` failure (`FAILED`), with any
+  started managed writes settled. If the deadline expires while a managed-write
+  reply is still pending or unconfirmed—or if the handler ignores it for 5 more
+  seconds and is killed or ends without a verified terminal—the attempt becomes
+  `UNCERTAIN` instead (already-committed managed writes stay `COMPLETED`). A
+  timeout never repeats anything by itself. Without `timeout` an attempt has no
+  deadline.
 - After an [upgrade](rust-operations.md#upgrade-or-roll-back), an idle
   recurring read continues if the new revision still allows the same direct,
   read-only activity without managed writes. The new handler gets the old
@@ -353,8 +358,17 @@ The interrupted writer holds its group through the backoff and until the
 previous attempt stops. Each retry has a new attempt ID and fence. A known
 step failure is final; a job's `retry` also covers known failures.
 
-Cancellation or exhaustion leaves an unknown outcome for reconciliation,
-with the group held. A coalesced schedule waits for the run to settle.
+An eligible `retryInterrupted` step can repeat on a running worker (including
+after a normal takeover) even while admission is paused, unless deferred by an
+opted-in schedule's
+[`waitForFullWake`](rust-operations.md#wait-for-full-wake-on-macos) gate;
+[`--recovery-only`](rust-operations.md#recover-a-stopped-coordinator) fences a
+crashed coordinator without launching retries. Cancellation or exhaustion
+leaves an unknown outcome for reconciliation, with the group held. A coalesced
+schedule waits for the run to settle. Once an actual workflow retry records a
+`Retried` event, executables up to v0.0.19 can't decode that store even after
+the run completes; back up before switching and see
+[stores from earlier builds](rust-operations.md#stores-from-earlier-builds).
 See the [write-then-verify example](../../experiments/rust-runtime/apps/src/bin/repeatable/wharfie.app.json).
 
 ## Declare activity settings
