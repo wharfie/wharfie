@@ -335,7 +335,7 @@ const MALFORMED_INPUTS = Object.freeze([
  * @param {(input: any, runtime: Readonly<Record<string, any>>) => any} handler - Activity code.
  * @param {(ledger: Record<string, any>, controls: {attemptSignal: () => AbortSignal}) => Record<string, any>} [wrapLedger] - Ledger seen by the runner and effect handler.
  * @param {AbortSignal} [signal] - Foreground interruption.
- * @returns {Promise<{outcome: Record<string, any>, view: Record<string, any> | null, stored: (Record<string, any> | null | undefined)[]}>} - Durable result and the four business rows.
+ * @returns {Promise<{outcome: Record<string, any>, view: Record<string, any> | null, stored: (Record<string, any> | null)[]}>} - Durable result and the four business rows.
  */
 async function runAuthoredActivity(
   handler,
@@ -394,9 +394,11 @@ async function runAuthoredActivity(
       outcome,
       view: await ledger.rebuildRun(RUN_ID),
       stored: await Promise.all(
-        [0, 1, 2, 3].map((index) =>
-          readBusiness(appHarness.baseDb, APP_ID, `key-${index}`),
-        ),
+        [0, 1, 2, 3].map(async (index) => {
+          const key = `key-${index}`;
+          const row = await readBusiness(appHarness.baseDb, APP_ID, key);
+          return row || null;
+        }),
       ),
     };
   } finally {
