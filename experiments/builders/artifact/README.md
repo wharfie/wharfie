@@ -16,14 +16,23 @@ The caller owns the private destination directory and the transfer deadline.
 The receiver checks the digest, ELF target, entry and loader, then atomically
 links the file without replacing a previous download. It never executes it.
 
-Only the hosted target test executes the moved fixture, with an empty search
-path and a fresh data root. It checks ordinary arguments, durable output,
+The local hosted test executes the moved fixture with an empty search path
+and a fresh data root. It checks ordinary arguments, durable output,
 replay and the resident revision computed from the actual executable and the
 fixture's embedded manifest. The job prints both digests after a clean second
 link. It also checks and links a copy with an invalid embedded manifest and
 requires the resident to reject it. The receipt is not application verification.
 
-Keep remote build dispatch gated on check parity. Real remote work will need
-the exact approved image digest, the client's ordered source manifest, a
-separate build authorization and terminal-attempt lookup, bounded upload
-and retention, repeat-build measurements and a clean recipient machine.
+The [worker workflow](../../../.github/workflows/builder-worker.yml) also
+transfers **only the SSH-downloaded public fixture** as a one-day Actions
+artifact. The first job passes the winning receipt's SHA-256 separately.
+On a second runner, [recipient.py](recipient.py) checks the file against
+that digest before execution and again inside a clean, offline Ubuntu 24.04
+container. Only the binary is mounted. The target has no source, Node,
+Cargo or builder state. The same CLI, revision and paused replay assertions
+run there. This tests the received copy, not a second download after
+revocation. The Actions artifact is not a release or a signed receipt.
+
+The controller and SSH host still share the first runner. A real named-host
+trial needs an approved image and independent laptop, and repeat-link
+measurements on that host. CodeBuild only supports the check recipe.
