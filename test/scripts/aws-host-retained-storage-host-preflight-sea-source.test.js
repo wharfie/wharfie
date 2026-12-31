@@ -658,6 +658,23 @@ describe('AWS retained-storage host-preflight SEA source snapshot', () => {
         ]),
       /file exceeds its byte limit/i,
     ],
+    [
+      'oversized expanded tree',
+      () => {
+        // Fill the 36 MiB content budget with individually valid files.
+        // Required files push it over, while the tar still fits in 40 MiB.
+        const content = Buffer.alloc(2 * 1024 * 1024);
+        return createRawTar([
+          ...requiredArchiveEntries(),
+          ...Array.from({ length: 18 }, (_, index) => ({
+            path: `part-${index}`,
+            type: /** @type {const} */ ('File'),
+            content,
+          })),
+        ]);
+      },
+      /expanded byte limit/i,
+    ],
   ])(
     'rejects a structurally unsafe %s archive without materializing it',
     async (_label, createArchive, expectedError) => {

@@ -284,7 +284,7 @@ describe('AWS retained-storage host preflight SEA artifact record', () => {
     [
       'source archive',
       (record) => {
-        record.sourceArchive.size = 32 * 1024 * 1024 + 1;
+        record.sourceArchive.size = 40 * 1024 * 1024 + 1;
       },
     ],
     [

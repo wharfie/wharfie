@@ -29,6 +29,12 @@ reported file, line, domain and rule. During cutover the integrator also
 passes `--base <frozen SHA> --map docs/plans/agent-reorg-map.json` to compare
 the index with the frozen tree. Ordinary changes need no map updates.
 
+For the retained-storage host preflight, validate a clean `git archive` of
+the selected commit, including tests and historical files. The source
+snapshot allows 40 MiB of tar bytes, 36 MiB of file content, 2 MiB per
+file and 4,096 entries including directories. The archive and extracted
+files must match the full commit tree in paths, modes and bytes.
+
 ## Inspect hosted Jest coverage
 
 Ordinary PRs and master pushes run `--shard=1/2` and `--shard=2/2` with
