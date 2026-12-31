@@ -1,13 +1,13 @@
 # wharfie-builder: native SSH check and offline recorder
 
-This experiment supports one trusted operator and the **locked
-[count-words fixture](../../../test/fixtures/apps/builder-count-words)**.
+This experiment supports one trusted operator per service. The native
+client checks the locked [count-words fixture](../../../test/fixtures/apps/builder-count-words)
+(protocol 1) or [registered Marginal](../registered-check.md) (protocol 2).
 Use an installed `wharfie-builder` and system `/usr/bin/ssh` on Linux
 x64 or Apple silicon macOS. The laptop needs the application, a portable
-host profile and its own SSH identity. No checkout, Cargo, Python, Node,
-Docker, Git executable or local daemon is needed to run the binary.
-This is protocol 1, check only. There is no application registration,
-executable download or provider fallback in this client.
+host profile and its own SSH identity. No Wharfie checkout, Cargo, Python,
+Node, Docker, Git executable or local daemon is needed to run the binary.
+Both protocols are check only, without executable downloads or provider fallback.
 
 Only `host probe`, `ssh check`, `ssh inspect` and `ssh cancel` open SSH.
 `ssh plan check`, `ssh list`, `host import`, `--help`, `--version` and all
@@ -16,8 +16,8 @@ Only `host probe`, `ssh check`, `ssh inspect` and `ssh cancel` open SSH.
 
 ## Register a host
 
-The operator prepares the matching supervisor, private ledger, image,
-dedicated account and forced command using the [host kit](../host/README.md).
+For protocol 1 the operator prepares the matching supervisor, private ledger,
+image, account and forced command using the [host kit](../host/README.md).
 Download the [matching client and starter](../candidate.md).
 The operator exports one JSON file like this
 (substitute the real values, including the port and the exact image ID):
@@ -43,6 +43,26 @@ The operator exports one JSON file like this
 }
 ```
 
+For protocol 2 use a **separate, matching Marginal service**. Its operator
+reviews the public locked dependencies and exports the same portable fields
+with `schemaVersion: 2`, `builds: false` and this additional top-level
+`project` (a sibling of `profile`). Substitute the two approved lowercase
+64-digit SHA-256 digests over the original file bytes:
+
+```json
+{
+  "package": "marginal-intelligence",
+  "bin": "mi",
+  "manifest": "<Cargo.toml hash>",
+  "lock": "<Cargo.lock hash>"
+}
+```
+
+The registration selects exactly `marginal-intelligence/mi-check-v2`.
+The client checks the complete greeting, including `project`, on probe
+and before each exchange. A protocol 1 service cannot handle this profile.
+Changing either Cargo file requires a new operator approval and placement.
+
 Use a lowercase DNS name or IPv4, port 1–65535, 1–32 slots, 1–900
 seconds, 1–16,777,216 bytes and an unsigned 32-bit rate. The SSH key is
 the host's public key **without comment**, not the user's key. The
@@ -55,8 +75,8 @@ pair alone cannot establish provenance.
 must match the service config exactly. `image` and `seed` are 64 lowercase
 hex digits. Omit `seed` entirely for cold hosts. If present, the approved
 seed is used automatically and the receipt must confirm dependency reuse.
-`builds: true` requires the corresponding two-recipe greeting but grants
-no native build command. `NAME` is the lowercase suffix of `host-NAME`,
+Only protocol 1 allows `builds: true`; this requires a two-recipe greeting
+but grants no native build command. `NAME` is the lowercase suffix of `host-NAME`,
 1–80 ASCII letters, digits or hyphens, starting with a letter or digit.
 
 Use a trusted, owned, non-group/world-writable home. Keep the profile and
@@ -91,11 +111,27 @@ authorized.
 ## Check an edit
 
 Work from the app root. Keep both Cargo files **byte-identical** to the
-locked fixture; even trailing whitespace matters. Edit `src/main.rs`,
-`src/app.json` or ordinary Rust modules. For a linked worktree, export
+operator's inputs; even trailing whitespace matters.
+
+- **Protocol 1:** use the locked fixture. Edit `src/main.rs`, `src/app.json`
+  or ordinary Rust modules under `src/`.
+- **Protocol 2:** the [fixed Linux dev check](../marginal.md#register-marginal-itself)
+  selects `marginal-intelligence` 0.2.0, edition 2024, binary `mi`, default
+  root features. The client checks the registered root manifest including
+  its profiles, SDK revision, resident dependency's `mcp` feature and bundled
+  SQLite. It trusts the operator's review of the locked graph.
+  In addition to `Cargo.toml` and `Cargo.lock`, it requires
+  `dispatcher/src/main.rs` and `dispatcher/crew.example.json`. Only
+  nonignored Rust modules below `dispatcher/src/` may be added, including
+  nested modules. It skips other `dispatcher/` content, root `tests/`,
+  `local/` and `src/`. The example crew file is the only asset.
+
+For a linked worktree, export
 `WHARFIE_BUILDER_GIT_COMMON_DIR` pointing to the trusted main `.git`
 directory. The [selection rules below](#offline-recorder) apply, including
-the dispatch path rules. Only put shareable content in selected files.
+the same dispatch path, depth and size limits on the full relative paths.
+The client reads the filesystem, not the index; nonignored new modules can
+be selected before `git add`. Only put shareable content in selected files.
 
 ```sh
 wharfie-builder ssh plan check --host forge --json
@@ -138,6 +174,12 @@ original ID. An exact repeat of `ssh check` with the same worktree and
 registration polls the original; a different edit or approval conflicts.
 Even a crash just before upload consumes the ID. No retry resends source.
 
+A validated protocol 2 `busy` reply **settles the ID**. The host was full:
+`deadline: 0`, `releases: 1`, `outcome: null`, no diagnostics or check
+receipt. Check exits 1 with `certified: false`. Inspect and cancel return
+the same refusal; a later launch requires a new ID. A lost reply still
+requires recovery by the original ID.
+
 Only explicit `ssh cancel` requests a stop. It saves a local fence first;
 repeat it if acknowledgement is lost. The host can fence a delayed upload
 even before admission. `stopping` still holds a slot: inspect until
@@ -145,17 +187,20 @@ even before admission. `stopping` still holds a slot: inspect until
 winner. A check receipt can disappear on revocation or one day after the
 admission deadline; historical success alone never passes a check.
 
-Private state lives in `~/.wharfie-builder/ssh-v1/` (0700). Protect it and
+Both protocols share `~/.wharfie-builder/ssh-v1/` (0700). Protect it and
 its backups. Each `job-…` contains the original registration, ID and hashes
 in `record`, the exact `request`, and staged `blobs/`. `attempt`, `cancelled`
-and `settled` are durable markers. A validated settlement prunes local
-blobs, retaining recovery metadata. `stage-…` directories left by a crash
+and `settled` are durable markers. Protocol 2 also binds the first known
+`deadline` to distinguish a refusal from an admitted attempt after restart.
+A validated settlement prunes local blobs, retaining recovery metadata.
+`stage-…` directories left by a crash
 can contain source; remove abandoned ones only when all clients have
 stopped. Never clear a job to reuse an ID or reset the service ledger.
 
 ## Machine contract (schemaVersion 1)
 
-Use `--json`. Parse **stdout** as one JSON object per line; keep stderr
+Use `--json`. All outer objects use `schemaVersion: 1` for either protocol.
+Parse **stdout** as one JSON object per line; keep stderr
 separate. Import, describe, probe, plan, list and control commands return one object.
 Check emits a stream ending in exactly one `event: "result"` on normal
 process exit. Without `--json`, check prints progress and human diagnostics
@@ -169,6 +214,12 @@ on stderr and just the final object on stdout.
 | `ssh list` | `wharfie.builder.ssh.list`: `jobs[]` with `submission`, `placement`, `digest`, nullable `attempt`, `cancelRequested`. |
 | `ssh check` / `inspect` / `cancel` | `wharfie.builder.ssh`: `action`, `event`, `submission`, `placement`, `planDigest`, `digest` (the exact protocol request hash), nullable `attempt`. |
 | Refusal before a job is available | `wharfie.builder.error`: `event: "result"`, `exitCode: 1`, bounded `error`. |
+
+`host` in the plan envelope is the full portable configuration, without
+the private identity path. For protocol 2, `host.project` and `plan.project`
+are identical, `host.schemaVersion` is 2, and `plan.policy` is
+`operator-dispatch/registered-source-v2`. The live receipt has kind
+`wharfie.builder.check.v2` and binds the same `project`.
 
 For check, `recorded` includes `retry`; `status` reports state changes and
 `releases`. `diagnostic` includes `location` (`current` or `stale` at
@@ -229,13 +280,14 @@ are files other than `.rs` modules and `src/app.json`. Recordings without
 length and depth limits.
 
 From this directory on Apple silicon macOS or Linux, build once with Rust
-1.100.1. For development tests only, Python 3.9+ runs a pipe peer using the
-reference protocol, SQLite admission and synthetic Cargo evidence. The tests
-need no network, SSH server or Docker once locked crates are available:
+1.100.1. For development tests only, Python 3.9+ runs local pipe peers:
+protocol 1 with SQLite admission and an independent synthetic protocol 2
+peer. Both use synthetic Cargo evidence. The tests need no network, SSH
+server or Docker once locked crates are available:
 
 ```sh
-cargo test --locked
-cargo build --locked --release
+cargo --offline test --locked
+cargo --offline build --locked --release
 builder="$PWD/target/release/wharfie-builder"
 ```
 

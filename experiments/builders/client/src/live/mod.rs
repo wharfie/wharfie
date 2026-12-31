@@ -17,7 +17,7 @@ use std::{
 use store::Job;
 
 pub const HELP: &str = "\
-wharfie-builder — locked count-words experiment
+wharfie-builder — locked count-words (v1) and registered Marginal (v2) checks
   host import NAME --profile PATH --identity ABSOLUTE_PATH
   host describe NAME
   host probe NAME
