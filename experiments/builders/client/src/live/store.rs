@@ -230,6 +230,15 @@ impl Job {
         // responses from other processes using this same private home.
         let attempt = row["attempt"].as_str().context("missing attempt")?;
         durable(&self.path.join("attempt"), attempt.as_bytes()).context("cannot bind attempt")?;
+        if self.plan.project.is_some() {
+            // A zero-deadline refusal must be the original result, never a
+            // new release for an attempt we already saw admitted.
+            durable(
+                &self.path.join("deadline"),
+                &serde_json::to_vec(&row["deadline"])?,
+            )
+            .context("conflicting admission deadline")?;
+        }
         let settled = self.path.join("settled");
         if wire::terminal(row) {
             let summary = json!({

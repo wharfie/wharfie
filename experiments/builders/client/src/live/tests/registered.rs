@@ -229,6 +229,35 @@ fn busy_settles_once_even_if_the_submission_reply_was_lost() {
 }
 
 #[test]
+fn a_known_admission_cannot_turn_into_a_capacity_refusal_after_restart() {
+    let t = Trial::new(false);
+    t.register_marginal(false);
+    let (job, _) = t.review("active", None).unwrap();
+    let mut row = t.exchange(&job, "submit", "admit", &mut false).unwrap();
+    job.remember(&row).unwrap();
+
+    let active = Job::load(&t.state, "active").unwrap();
+    row["state"] = json!("busy");
+    row["deadline"] = json!(0);
+    row["releases"] = json!(1);
+    row["diagnostics"] = json!([]);
+    let result = waiter("inspect").drive(&active, false, |job, op, _, _| {
+        wire::validate(job, op, &row, false)?;
+        Ok(row.clone())
+    });
+    assert!(result.is_err());
+    assert!(active.path.join("blobs").exists());
+    assert!(!active.path.join("settled").exists());
+    let winner = waiter("cancel")
+        .drive(&active, false, |job, op, _, sent| {
+            t.exchange(job, op, "draining", sent)
+        })
+        .unwrap();
+    assert_eq!(winner["state"], "cancelled");
+    assert_eq!(winner["deadline"], active.plan.expires);
+}
+
+#[test]
 fn unresolved_checks_recover_from_the_original_spool_alongside_v1() {
     let t = Trial::new(false);
     let (v1, _) = t.prepare("old");
