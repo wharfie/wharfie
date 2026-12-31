@@ -386,13 +386,16 @@ class Evidence:
             self.finished = event['success']
         elif binary and event['reason'] == 'compiler-artifact':
             directory = f'/work/target/{TARGET}/' + ('release/' if self.linked else 'debug/')
-            require(not self.artifact and unit.get('crate_types') == ['bin']
-                    and event['features'] == ([] if registered else ['resident']) and event['fresh'] is False
-                    and (not registered or mi_output(event, directory))
-                    and (not self.linked or (event.get('executable') == directory + 'count-words'
-                                             and event['executable'] in event['filenames']))
-                    and any(f.startswith(directory) and '..' not in Path(f).parts
-                            for f in event['filenames']), 'wrong output')
+            require(not self.artifact and unit.get('crate_types') == ['bin'] and event['fresh'] is False,
+                    'wrong output')
+            if registered:
+                require(event['features'] == [] and mi_output(event, directory), 'wrong output')
+            else:
+                require(event['features'] == ['resident']
+                        and (not self.linked or (event.get('executable') == directory + 'count-words'
+                                                 and event['executable'] in event['filenames']))
+                        and any(f.startswith(directory) and '..' not in Path(f).parts
+                                for f in event['filenames']), 'wrong output')
             self.fresh = event['fresh']
             self.artifact = True
         elif (self.seeded and event['reason'] == 'compiler-artifact'
@@ -422,8 +425,7 @@ class Evidence:
                     self.mapped += 1
                     self.emit({k: self.record[k] for k in ('submission', 'digest', 'attempt')} |
                               {'sourceDigest': self.source_digest, 'path': name,
-                               'line': span['line_start'], 'column': span['column_start'],
-                                'code': code,
+                               'line': span['line_start'], 'column': span['column_start'], 'code': code,
                                'message': message['message'][:480]})
                     break
 

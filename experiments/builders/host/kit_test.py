@@ -165,6 +165,7 @@ class Installed(unittest.TestCase):
                         glibc='2.39', slots=1, placement='host-forge', profile=profile, seed=SEED)
         self.assertEqual(init, greeting)
         supervisor = self.tools / 'supervisor.py'
+
         def source_free(argv, **kwargs):
             self.assertEqual(argv[-1], PROBE)
             self.assertEqual(argv[argv.index('-p') + 1], '2202')

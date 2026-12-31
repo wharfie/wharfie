@@ -51,8 +51,9 @@ RUN --network=none set -eu; \
         --target x86_64-unknown-linux-gnu --message-format=json --jobs 2 >/dev/null; \
       cargo clean --frozen --package marginal-intelligence --target x86_64-unknown-linux-gnu; \
       rm -rf /work/target/*/debug/incremental /work/target/*/debug/.fingerprint/marginal-intelligence-*; \
-      test -z "$(find /work/target \( -name '*marginal-intelligence*' -o -name '*marginal_intelligence*' \
-        -o -name 'mi' -o -name 'mi-*' -o -name 'libmi-*' -o -name 'libmi.rmeta' \) -print -quit)"; \
+      leftover=$(find /work/target \( -name '*marginal-intelligence*' -o -name '*marginal_intelligence*' \
+        -o -name 'mi' -o -name 'mi-*' -o -name 'libmi-*' -o -name 'libmi.rmeta' \) -print -quit); \
+      test -z "$leftover"; \
     else \
       cargo check --frozen --target x86_64-unknown-linux-gnu --package count-words \
         --bin count-words --no-default-features --features resident --profile dev --jobs 2; \

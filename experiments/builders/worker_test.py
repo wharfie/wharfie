@@ -848,6 +848,18 @@ class RegisteredCheck(unittest.TestCase):
             self.service.admit(self.packet())
         self.assertIsNone(self.service.ledger.inspect('Edit'))
 
+    def test_module_limits_include_the_dispatcher_prefix(self):
+        prefix = 'dispatcher/src/'
+        deepest = prefix + 'x/' * 29 + '_ok.rs'
+        wide = prefix + 'd' * 255 + '/'
+        longest = wide + 'e' * 240 + '/' + 'f' * 252 + '.rs'
+        for bad in (wide + 'e' * 241 + '/m.rs', prefix + 'x/' * 30 + 'm.rs',
+                    prefix + 'd' * 256 + '/m.rs', prefix + 'f' * 253 + '.rs'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'unsupported source path'):
+                self.service.admit(self.packet(source=self.source | {bad: b''}))
+        packet = self.packet(source=self.source | {deepest: b'', longest: b''})
+        self.assertEqual(self.service.admit(packet)['state'], 'queued')
+
     def test_race_last_slot_busy_replay_cancel_and_drain(self):
         gate = threading.Barrier(2)
         packets = {k: self.packet(k) for k in ('First', 'Second')}
