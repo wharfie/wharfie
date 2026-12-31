@@ -2241,6 +2241,119 @@ describe('resident schedule observer', () => {
     },
   );
 
+  test.each(['activation', 'advance', 'admission'])(
+    'keeps the selected source when an update wins the %s transaction after polling',
+    async (stage) => {
+      const harness = createHarness();
+      const { execution, binding } = createExecutionContext(
+        stage === 'advance' ? '5 * * * *' : '* * * * *',
+      );
+      const { revisionId } = binding;
+      await activateManagedRevision(harness.activation, revisionId);
+      const resident = await selectResident(harness, execution);
+      let interrupt = stage === 'activation';
+      const db = {
+        ...harness.db,
+        async transactionWrite(
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
+        ) {
+          if (interrupt) {
+            interrupt = false;
+            expect(
+              params.putRequests?.some(
+                ({ record }) => record.record_kind === 'schedule-occurrence',
+              ),
+            ).toBe(stage === 'admission');
+            await harness.activation.beginChange({
+              appId: APP_ID,
+              action: LocalApplicationActivationAction.UPDATE,
+              source: { artifactId: ARTIFACT_A, revisionId },
+              target: { artifactId: ARTIFACT_B, revisionId: REVISION_B },
+              observedAt: 3 * MINUTE,
+            });
+          }
+          return harness.db.transactionWrite(params);
+        },
+      };
+      const observer = createResidentScheduleObserver({
+        ...resident,
+        artifactId: ARTIFACT_A,
+        controlContext: { db, tableName: TABLE_NAME },
+        ledger: createExecutionLedger({
+          db,
+          tableName: TABLE_NAME,
+          payloadStore: harness.payloadStore,
+          coordinatorAuthority: resident.ledger.getCoordinatorAuthority(),
+        }),
+      });
+      if (!interrupt) await observer.observe({ observedAt: ACTIVATION_AT });
+      const schedule = { appId: APP_ID, scheduleId: SCHEDULE_ID };
+      const cursor = await harness.scheduleControl.getCursor(schedule);
+      interrupt = true;
+      await expect(
+        observer.observe({ observedAt: 3 * MINUTE }),
+      ).resolves.toMatchObject({ admitted: 0, advanced: 0, replayed: 0 });
+      const intent = await harness.activation.get({ appId: APP_ID });
+      if (!intent?.transition) throw new Error('Missing update intent.');
+      const { transitionId } = intent.transition;
+      const { runId, cause } = expectedOccurrence(binding, 3 * MINUTE);
+      expect(await harness.ledger.rebuildRun(runId)).toBeNull();
+      expect(
+        await harness.scheduleControl.getOccurrence({
+          occurrenceId: cause.occurrenceId,
+        }),
+      ).toBeNull();
+      expect(await harness.scheduleControl.getCursor(schedule)).toEqual(cursor);
+      await expect(
+        harness.activation.markQuiescent({
+          appId: APP_ID,
+          transitionId,
+          observedAt: 3 * MINUTE + 1,
+        }),
+      ).rejects.toThrow(/still holds coordinator authority/);
+      await harness.activation.abortChange({
+        appId: APP_ID,
+        transitionId,
+        observedAt: 3 * MINUTE + 2,
+      });
+      await expect(
+        observer.observe({ observedAt: 3 * MINUTE + 3 }),
+      ).resolves.toMatchObject({
+        admitted: Number(stage === 'admission'),
+        advanced: Number(stage === 'advance'),
+      });
+      expect(await harness.scheduleControl.getCursor(schedule)).toMatchObject({
+        horizon: 3 * MINUTE,
+      });
+    },
+  );
+
+  test.each([
+    new Error('storage unavailable'),
+    Object.assign(new Error('cursor changed'), {
+      name: 'ConditionalCheckFailedException',
+    }),
+  ])('propagates a lost observation with open admission: %s', async (error) => {
+    const harness = createHarness();
+    const { execution, binding } = createExecutionContext();
+    await activateManagedRevision(harness.activation, binding.revisionId);
+    const resident = await selectResident(harness, execution);
+    const observer = createResidentScheduleObserver({
+      ...resident,
+      artifactId: ARTIFACT_A,
+      ledger: {
+        ...resident.ledger,
+        async createWorkflowRun() {
+          throw error;
+        },
+      },
+    });
+    await observer.observe({ observedAt: ACTIVATION_AT });
+    await expect(observer.observe({ observedAt: 3 * MINUTE })).rejects.toBe(
+      error,
+    );
+  });
+
   test.each(['foreground', 'different coordinator session', 'wrong artifact'])(
     'refuses ordinary quiescence deferral for an initialized observer: %s',
     async (scenario) => {

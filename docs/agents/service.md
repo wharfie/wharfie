@@ -13,7 +13,8 @@ Keep read-only status free of writes and store creation.
 In `QUIESCING`, closed run admission alone does not evict the exact selected
 source. Check `resident-schedule-observer.js` and
 `test/service/resident-schedule-observer.test.js` for the service-start fence,
-coordinator and session checks. A manual pause is distinct from a drain.
+coordinator and session checks. Exercise both a closed poll and a write
+that loses to activation after the poll. A manual pause is distinct from a drain.
 `local-admission-client.js` checks the owner session and admission receipt
 for both the command and systemd drain.
 

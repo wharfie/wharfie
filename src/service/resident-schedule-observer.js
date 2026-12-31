@@ -514,8 +514,11 @@ export function createResidentScheduleObserver(options) {
     return true;
   }
 
-  /** @returns {Promise<boolean>} Whether observation may continue. */
-  async function probeAuthority() {
+  /**
+   * @param {Error} [failedWrite] A schedule transaction that lost its fence.
+   * @returns {Promise<boolean>} Whether observation may continue.
+   */
+  async function probeAuthority(failedWrite) {
     if (signal?.aborted) return false;
     const observed = await ownershipStore.getOwnership({
       serviceId: ownership.serviceId,
@@ -561,6 +564,8 @@ export function createResidentScheduleObserver(options) {
       }
       throw error;
     }
+    // Open activation (even with a local pause) does not explain a lost CAS.
+    if (failedWrite) throw failedWrite;
     if (coordinatorAuthority && scheduleBindings.length > 0) {
       const barrier = await admission.get({ appId: ownership.appId });
       assertLocalAdmissionRevision(
@@ -575,6 +580,27 @@ export function createResidentScheduleObserver(options) {
       }
     }
     return !signal?.aborted;
+  }
+
+  /**
+   * Activation can close after the poll, even during payload publication.
+   * The ledger diagnoses closed admission; cursor-only transactions may
+   * return the raw conditional failure. Recheck the same owner, coordinator
+   * and selected artifact before leaving the uncommitted window for later.
+   * @param {unknown} error
+   * @returns {Promise<false>}
+   */
+  async function deferLostObservation(error) {
+    if (
+      !(error instanceof Error) ||
+      (error.name !== 'ConditionalCheckFailedException' &&
+        !(error instanceof LocalApplicationAdmissionClosedError &&
+          error.operation === 'run-creation'))
+    ) {
+      throw error;
+    }
+    await probeAuthority(error);
+    return false;
   }
 
   /** @param {number} observedAt */
@@ -604,14 +630,17 @@ export function createResidentScheduleObserver(options) {
       }
       // Canonical and bounded by the strict manifest schedule count.
       // eslint-disable-next-line no-await-in-loop
-      const result = await scheduleControl.activate({
-        appId: binding.appId,
-        scheduleId: binding.scheduleId,
-        revisionId: binding.revisionId,
-        definitionId: binding.definitionId,
-        owner: ownership,
-        observedAt,
-      });
+      const result = await scheduleControl
+        .activate({
+          appId: binding.appId,
+          scheduleId: binding.scheduleId,
+          revisionId: binding.revisionId,
+          definitionId: binding.definitionId,
+          owner: ownership,
+          observedAt,
+        })
+        .catch(deferLostObservation);
+      if (!result) return false;
       const receipt = await scheduleControl.getCursorLogin(result.cursor);
       if (
         (result.cursor.loginOccurrenceId &&
@@ -1040,7 +1069,10 @@ export function createResidentScheduleObserver(options) {
       )
         continue;
       // eslint-disable-next-line no-await-in-loop
-      const result = await evaluateSchedule(binding, cursor, observedAt);
+      const result = await evaluateSchedule(binding, cursor, observedAt).catch(
+        deferLostObservation,
+      );
+      if (!result) break;
       if (result === 'advanced') advanced += 1;
       if (result === 'admitted') admitted += 1;
       if (result === 'replayed' || result === 'joined') replayed += 1;

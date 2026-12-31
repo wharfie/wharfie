@@ -136,8 +136,10 @@ start. During an update or rollback, the selected source alone has a narrow
 
 During an ordinary update or rollback, the selected resident can still
 report `READY` while activation reports `QUIESCING`. When the schedule observer
-sees that phase at its admission check, it waits without starting runs
-or advancing cursors. This lets the manager read the store through the
+sees that phase at its admission check or loses a schedule write to the
+update, it verifies the selected source and waits. The failed write neither
+starts a run nor advances its cursor. If the update is aborted, the next
+poll covers the missed window. This lets the manager read the store through the
 resident. A recorded `READY` alone does not prove the worker is live.
 The manager must stop that resident and verify release of coordinator
 authority before selecting the target. If the command is interrupted, use
