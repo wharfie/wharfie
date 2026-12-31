@@ -28,6 +28,7 @@ MARGINAL = 'marginal-intelligence/mi-check-v2'
 REGISTERED = 'operator-dispatch/registered-source-v2'
 MI_MAIN = 'dispatcher/src/main.rs'
 MI_ASSET = 'dispatcher/crew.example.json'
+MI_SDK_REV = 'f1c396428850b2c00190f431dba2e8acb0d7d942'
 MIB = 1024 * 1024
 OUTCOMES = {'success', 'compile-error', 'unavailable-input', 'stale-lock',
             'unsupported-toolchain', 'output-limit', 'timeout', 'worker-error'}
@@ -404,6 +405,11 @@ class Evidence:
         elif (self.seeded and event['reason'] == 'compiler-artifact'
               and unit.get('kind') == ['lib'] and unit.get('name') == 'wharfie_app'
               and event.get('fresh') is True):
+            if registered:
+                # The crate target name alone is not a package identity.
+                require(event.get('package_id') in (
+                    f'git+https://github.com/wharfie/wharfie{suffix}?rev={MI_SDK_REV}#wharfie-app@0.1.0'
+                    for suffix in ('', '.git')), 'wrong registered seed dependency')
             self.reused_dependency = True
         elif event['reason'] == 'compiler-message':
             message = event['message']

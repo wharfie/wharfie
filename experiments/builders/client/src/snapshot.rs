@@ -426,8 +426,18 @@ impl Snapshot {
                 .all(|dep| dep.get("path").is_none() && dep.get("registry").is_none()),
             "unsupported dependency override"
         );
+        for name in ["wharfie-app", "wharfie-resident", "rusqlite"] {
+            let dep = deps.get(name).context("missing registered dependency")?;
+            ensure!(
+                dep.get("package").is_none_or(|v| v.as_str() == Some(name))
+                    && dep
+                        .get("optional")
+                        .is_none_or(|v| v.as_bool() == Some(false)),
+                "expected required dependency {name}"
+            );
+        }
         for name in ["wharfie-app", "wharfie-resident"] {
-            let dep = deps.get(name).context("missing Wharfie dependency")?;
+            let dep = &deps[name];
             ensure!(
                 matches!(
                     dep.get("git").and_then(toml::Value::as_str),
@@ -436,10 +446,7 @@ impl Snapshot {
                             | "https://github.com/wharfie/wharfie"
                     )
                 ) && dep.get("rev").and_then(toml::Value::as_str)
-                    == Some("f1c396428850b2c00190f431dba2e8acb0d7d942")
-                    && dep
-                        .get("optional")
-                        .is_none_or(|v| v.as_bool() == Some(false)),
+                    == Some("f1c396428850b2c00190f431dba2e8acb0d7d942"),
                 "expected the public Marginal SDK revision"
             );
         }

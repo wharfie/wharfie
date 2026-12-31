@@ -978,6 +978,16 @@ class RegisteredCheck(unittest.TestCase):
             proof.observe(encode(dict(reason='build-finished', success=False)))
             self.assertEqual(proof.result(101), 'worker-error')
 
+    def test_registered_seed_reuse_requires_the_pinned_package_not_just_a_target_name(self):
+        manifest = decode(decode(self.packet())['request'])['manifest']
+        event = dict(reason='compiler-artifact', fresh=True, target=dict(kind=['lib'], name='wharfie_app'))
+        for change in ({}, dict(package_id='path+file:///source#wharfie-app@0.1.0'),
+                       dict(package_id='git+https://github.com/wharfie/wharfie?rev=other#wharfie-app@0.1.0')):
+            proof = Evidence({}, manifest, self.fail, seeded=True, project=self.project)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'seed dependency'):
+                proof.observe(encode(event | change))
+            self.assertFalse(proof.reused_dependency)
+
     def test_cold_success_and_seeded_compiler_error_publish_actual_evidence(self):
         container = 'c' * 64
         popen = subprocess.Popen
@@ -1015,6 +1025,8 @@ class RegisteredCheck(unittest.TestCase):
                              package_id=self.artifact()['package_id'], manifest_path='/source/Cargo.toml', message=dict(
                     level='error', message='x' * 500, code=dict(code='E0599'), spans=[span]))
                 events = [dict(reason='compiler-artifact', fresh=True,
+                               package_id='git+https://github.com/wharfie/wharfie?rev='
+                                          'f1c396428850b2c00190f431dba2e8acb0d7d942#wharfie-app@0.1.0',
                                target=dict(kind=['lib'], name='wharfie_app'))] + [error] * 25
             else:
                 packet = self.packet()
@@ -1045,8 +1057,22 @@ class RegisteredCheck(unittest.TestCase):
                     code='E0599', message='x' * 480))
             self.assertFalse(list(self.service.root.glob('source-*')))
             self.assertIsNone(self.service.db.execute('SELECT packet FROM payloads').fetchone()[0])
-            self.service.ledger.retire(revoke=True)
-            self.assertNotIn('check', self.control(row, 'inspect'))
+            if status:
+                self.service.ledger.retire(revoke=True)
+                self.assertNotIn('check', self.control(row, 'inspect'))
+            else:
+                self.service.ledger.retire()
+                self.service = Supervisor(self.service.root)
+                self.addCleanup(self.service.db.close)
+                with patch('supervisor.time.time', return_value=row['deadline'] + 86399) as clock:
+                    self.assertEqual(self.control(row, 'inspect')['check'], receipt)
+                    clock.return_value += 1
+                    # Expiry is checked on read, before the daemon's next tick.
+                    historical = self.control(row, 'cancel')
+                    self.assertNotIn('check', historical)
+                    self.assertEqual(historical['outcome'], 'success')
+                    self.service.tick()
+                    self.assertEqual(self.control(row, 'inspect'), historical)
 
 
 if __name__ == '__main__':

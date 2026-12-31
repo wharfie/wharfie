@@ -427,6 +427,8 @@ class Images(unittest.TestCase):
                           dict(reason='build-finished', success=True)]
                 if reuse:
                     events.insert(0, dict(reason='compiler-artifact', fresh=True,
+                                          package_id='git+https://github.com/wharfie/wharfie.git?rev='
+                                                     'f1c396428850b2c00190f431dba2e8acb0d7d942#wharfie-app@0.1.0',
                                           target=dict(kind=['lib'], name='wharfie_app')))
                 script = 'print(' + repr('\n'.join(map(json.dumps, events))) + ')'
                 return popen([sys.executable, '-B', '-c', script], **kwargs)
