@@ -20,7 +20,7 @@ import {
   withOperatorStdoutReserved,
 } from './durable-workflow-start-command.js';
 import { createDurableWorkflowStartReceipt } from './durable-operation-receipt.js';
-import { inspectExecutionLedgerRun } from './execution-ledger-operator.js';
+import { inspectExecutionLedgerRun } from './operations/inspection.js';
 import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 200;

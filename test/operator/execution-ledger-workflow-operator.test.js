@@ -29,10 +29,8 @@ import {
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
 } from '../../src/contracts/activity-protocol.js';
-import {
-  reconcileExecutionLedgerRun,
-  recoverExecutionLedgerRun,
-} from '../../src/operator/execution-ledger-operator.js';
+import { reconcileExecutionLedgerRun } from '../../src/operator/operations/run-reconciliation.js';
+import { recoverExecutionLedgerRun } from '../../src/operator/operations/recovery.js';
 import {
   WorkflowLedgerRecoveryAction,
   requestWorkflowLedgerRunCancellation,

@@ -10,7 +10,7 @@ import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
 import { cloneJsonValue } from '../contracts/json-value.js';
 import { assertLogicalId } from '../contracts/logical-id.js';
 import { signalLocalDurableWorkflow } from '../service/resident-activity-worker.js';
-import { inspectExecutionLedgerRun } from './execution-ledger-operator.js';
+import { inspectExecutionLedgerRun } from './operations/inspection.js';
 import { resolveExecutionLedgerStoreConfiguration } from '../service/execution-ledger-store.js';
 
 export const DURABLE_WORKFLOW_SIGNAL_RECEIPT_SCHEMA_VERSION = 1;

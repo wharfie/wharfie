@@ -31,9 +31,11 @@ import {
   createManualLedgerRunId,
   runManualLedgerActivity,
 } from '../../src/execution/manual-ledger-run.js';
-import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/operator/execution-ledger-operator.js';
 import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
-import { createLocalOwnerCommandServer } from '../../src/service/local-owner-command.js';
+import {
+  createLocalOwnerCommandServer,
+  EXECUTION_LEDGER_CANCEL_OWNER_COMMAND,
+} from '../../src/service/local-owner-command.js';
 import { acquireLocalLedgerServiceSession } from '../../src/service/ledger-service.js';
 import { deliverWorkflowLedgerSignal } from '../../src/execution/workflow-ledger-continuation.js';
 import {
@@ -45,8 +47,8 @@ const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 // Most cases assert routing and durable outcomes, not the 1.5 s default bound,
 // which a loaded host can exceed and so turn a real answer into 'unconfirmed'.
 const OWNER_COMMAND_TIMEOUT_MS = 10_000;
-const EXECUTION_LEDGER_OPERATOR_MODULE_URL = new URL(
-  '../../src/operator/execution-ledger-operator.js',
+const CANCELLATION_MODULE_URL = new URL(
+  '../../src/operator/operations/cancellation.js',
   import.meta.url,
 ).href;
 
@@ -85,7 +87,7 @@ async function cancelFromExternalProcess(options) {
       '--input-type=module',
       '--eval',
       EXTERNAL_CANCELLATION_CLIENT,
-      EXECUTION_LEDGER_OPERATOR_MODULE_URL,
+      CANCELLATION_MODULE_URL,
       JSON.stringify({ ...options, timeoutMs }),
     ],
     {

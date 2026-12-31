@@ -19,7 +19,7 @@ import { createLocalAppStorageLayout } from '../../src/host/local-app-storage.js
 import { inspectCoordinatorAuthority } from '../../src/operator/coordinator-authority-command.js';
 import { readExecutionLedgerActivityLogPage } from '../../src/operator/execution-ledger-activity-log-command.js';
 import { listExecutionLedgerRuns } from '../../src/operator/execution-ledger-history-command.js';
-import { inspectExecutionLedgerRun } from '../../src/operator/execution-ledger-operator.js';
+import { inspectExecutionLedgerRun } from '../../src/operator/operations/inspection.js';
 import { readExecutionLedgerRunOutput } from '../../src/operator/execution-ledger-run-output-command.js';
 import { resolveExecutionLedgerStoreConfiguration } from '../../src/service/execution-ledger-store.js';
 import { routeLocalResidentMutation } from '../../src/service/resident-activity-worker.js';

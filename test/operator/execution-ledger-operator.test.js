@@ -71,17 +71,19 @@ import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activit
 import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   ExecutionLedgerOperatorScopeError,
-  EXECUTION_LEDGER_RECONCILIATION_EVIDENCE_FILE_MAX_BYTES,
-  cancelExecutionLedgerRun,
   inspectExecutionLedgerRun,
-  readExecutionLedgerReconciliationEvidenceFile,
+} from '../../src/operator/operations/inspection.js';
+import { EXECUTION_LEDGER_RECONCILIATION_EVIDENCE_FILE_MAX_BYTES } from '../../src/operator/operations/reconciliation-input.js';
+import { cancelExecutionLedgerRun } from '../../src/operator/operations/cancellation.js';
+import { readExecutionLedgerReconciliationEvidenceFile } from '../../src/operator/reconciliation-evidence.js';
+import {
   reconcileExecutionLedgerEffect,
-  reconcileExecutionLedgerRun,
   reconcileUncertainManagedEffectAtOperatorBoundary,
-  recoverExecutionLedgerRun,
-  recoverStoppedManagedEffectsAtOperatorBoundary,
-  retryExecutionLedgerEffect,
-} from '../../src/operator/execution-ledger-operator.js';
+} from '../../src/operator/operations/effect-reconciliation.js';
+import { reconcileExecutionLedgerRun } from '../../src/operator/operations/run-reconciliation.js';
+import { recoverExecutionLedgerRun } from '../../src/operator/operations/recovery.js';
+import { recoverStoppedManagedEffectsAtOperatorBoundary } from '../../src/execution/stopped-effect-recovery.js';
+import { retryExecutionLedgerEffect } from '../../src/operator/operations/successor-retry.js';
 import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
 import {
   createExecutionLedgerEffectReconciliationOperatorView,
