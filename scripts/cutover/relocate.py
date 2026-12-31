@@ -188,7 +188,9 @@ def repair(old, dest, text, table):
             if old != dest or target != table[target]:
                 return relative(dest, table[target])
             return value
-        if value.startswith('.') and target == '.' and old.startswith('test/'):
+        roots = ("new URL('", "path.resolve(testDir, '", "path.resolve(import.meta.dirname, '")
+        if (value.startswith('.') and target == '.' and old.startswith('test/')
+                and text.startswith("'", match.end()) and text.endswith(roots, 0, match.start())):
             return p.relpath('.', p.dirname(dest)) + ('/' if value.endswith('/') else '')
         if value.startswith('.') and target == 'src/core/lib/code-execution':
             return relative(dest, 'src/execution/activities')
@@ -226,6 +228,14 @@ def repair(old, dest, text, table):
         text = re.sub(r"^.*runtimeRoot, 'src', 'core'.*\n", '', text, flags=re.M)
         text = text.replace("await Promise.all([\n      fsp.mkdir(path.join(runtimeRoot, 'src', 'cli')),\n    ]);",
                             "await fsp.mkdir(path.join(runtimeRoot, 'src', 'cli'));")
+    if old == 'test/cli/app/then-export-loading.test.js':
+        # SeaBuild evaluates this string from the parent of the builder directory.
+        actor = 'src/core/resources/builds/actor-system.js'
+        before, after = (p.dirname(p.dirname(f)) for f in (actor, table[actor]))
+        for spec in ('./builds/packaged-app-entry.js', '../runtime/operator/durable-workflow-start-command.js'):
+            target = table[p.normpath(p.join(before, spec))]
+            assert text.count(repr(spec)) == 1
+            text = text.replace(repr(spec), repr(relative(p.join(after, 'stdin.js'), target)))
     if old == 'src/core/lib/config/db.js':
         text = text.replace('`src/core/lib`', '`src/storage`')
     if old == 'test/db/lmdb-open-choke-point.test.js':
@@ -283,6 +293,8 @@ Public app and single-node deployment entry points remain at this directory's ro
     if old in ('test/ci-jest.js', 'test/scripts/ci-workflow.test.js'):
         text = text.replace("['src/**/*.js']", "['src/**/*.js','quarantine/**/*.js']")
     if old == 'test/ci-jest.test.js':
+        text = text.replace("      'Coverage mismatch: src/shared.js',\n      'Coverage mismatch: src/untouched.js',",
+                            "      'Coverage mismatch: src/untouched.js',\n      'Coverage mismatch: src/shared.js',")
         text = text.replace('src/untouched.js', 'quarantine/unreferenced/src/untouched.js')
     if old == 'tsconfig.json':
         text = text.replace('"src/core/**/*.js",\n    "src/cli/**/*.js",', '"src/**/*.js",\n    "quarantine/**/*.js",')
