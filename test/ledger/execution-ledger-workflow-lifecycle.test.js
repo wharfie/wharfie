@@ -1705,6 +1705,89 @@ for (const adapter of getAdapterMatrix()) {
       }
     }, 30_000);
 
+    test('replays a consumed signal after a lost acknowledgement but refuses a missing receipt', async () => {
+      const { db, cleanup } = await adapter.create();
+      const tableName = 'workflow-signal-lost-ack';
+      const runId = workflowRunId(`${adapter.name}-signal-lost-ack`);
+      try {
+        const ledger = createExecutionLedger({ db, tableName });
+        const created = await ledger.createWorkflowRun(
+          workflowRun(runId, [{ id: 'approval', kind: 'signal' }]),
+        );
+        const request = {
+          appId: APP_ID,
+          runId,
+          signalId: 'approval',
+          deliveryId: 'lost-ack',
+          payload: { approved: true },
+          actor: ACTOR,
+          observedAt: CREATED_AT + 1,
+        };
+        const lost = new Error('lost acknowledgement');
+        const interrupted = createExecutionLedger({
+          tableName,
+          db: {
+            ...db,
+            async transactionWrite(params) {
+              await db.transactionWrite(params);
+              throw lost;
+            },
+          },
+        });
+        await expect(interrupted.deliverWorkflowSignal(request)).rejects.toBe(
+          lost,
+        );
+
+        const reopened = createExecutionLedger({ db, tableName });
+        const replay = await reopened.deliverWorkflowSignal({
+          ...request,
+          observedAt: CREATED_AT + 2,
+        });
+        expect(replay).toMatchObject({
+          applied: false,
+          outcome: 'accepted',
+          run: { status: RunStatus.COMPLETED, version: 2 },
+          signalDelivery: {
+            status: 'ACCEPTED',
+            deliveryId: request.deliveryId,
+          },
+          receipt: { type: 'workflow-signal-accepted', sequence: 2 },
+        });
+        await expect(
+          reopened.getWorkflowSignalWait(
+            runId,
+            created.signalWait.signalWaitId,
+          ),
+        ).resolves.toMatchObject({
+          status: 'CONSUMED',
+          acceptedAt: CREATED_AT + 1,
+        });
+        await expect(
+          reopened.deliverWorkflowSignal({
+            ...request,
+            payload: { approved: false },
+          }),
+        ).rejects.toBeInstanceOf(ExecutionLedgerTransitionConflictError);
+        await expect(reopened.getEvents(runId)).resolves.toHaveLength(2);
+
+        await db.remove({
+          tableName,
+          keyName: 'run_id',
+          keyValue: runId,
+          sortKeyName: 'sort_key',
+          sortKeyValue: replay.receipt.sort_key,
+        });
+        await expect(reopened.rebuildRun(runId)).rejects.toMatchObject({
+          reason: 'transition receipt count',
+        });
+        await expect(
+          reopened.deliverWorkflowSignal(request),
+        ).rejects.toBeInstanceOf(ExecutionLedgerProjectionError);
+      } finally {
+        await cleanup();
+      }
+    }, 30_000);
+
     test('returns the durable signal decision when an exact delivery race changes classification', async () => {
       const { db, cleanup } = await adapter.create();
       const tableName = 'execution-ledger-workflow-signal-race';
