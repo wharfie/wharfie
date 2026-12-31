@@ -227,6 +227,25 @@ class LeaseTests(unittest.TestCase):
             self.assertIn('servers', self.api.objects)
         self.assertEqual(host.retire.call_count, 2)
 
+    def test_archive_must_include_the_original_native_winner_even_before_first_poll(self):
+        self.state.update(registration=dict(placement='host-' + self.plan['name']))
+        host = node.Host(self.dir, self.state)
+        root = host.paired / '.wharfie-builder' / 'ssh-v1'
+        root.mkdir(mode=0o700, parents=True)
+        job = root / 'job-_edit'
+        job.mkdir(mode=0o700)
+        settled = dict(submission='Edit', attempt='a' * 32, digest='b' * 64,
+                       state='complete', outcome='success', deadline=1000)
+        lease.write(job / 'record', dict(submission='Edit', digest=settled['digest'],
+                                         registration=dict(config=self.state['registration'])))
+        lease.write(job / 'settled', settled)
+        row = dict(settled, releases=1, placement=self.state['registration']['placement'])
+        host.operator = Mock(side_effect=[[], [dict(row, attempt='c' * 32)], [row]])
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, 'native settlement'):
+                host.archive()
+        self.assertEqual(host.archive(), [row])
+
     def test_existing_resources_never_become_deletion_targets(self):
         self.api.objects['servers'] = dict(id=99, labels={}, name='original')
         self.plan['excluded'] = cloud.baseline(self.api)
@@ -317,7 +336,11 @@ class LeaseTests(unittest.TestCase):
         host.activity = Mock(return_value=dict(count=1, busy=0))
         host.mi = Mock(return_value=dict(enabled=False, unresolved=[],
                                          grant=dict(state='failed', host=self.plan['name'])))
+        record = dict(submission='first', digest='a' * 64, plan_digest='b' * 64)
+        host.native_records = Mock(return_value={'first': record})
         fence = dict(submission='first', placement='host-' + self.plan['name'], action='inspect',
+                     event='result', exitCode=0, diagnostics=[], digest=record['digest'],
+                     planDigest=record['plan_digest'],
                      state='cancelled', deadline=0, releases=1, outcome=None, certified=False)
         with patch.object(node.subprocess, 'check_output') as inspect:
             inspect.side_effect = subprocess.CalledProcessError(3, 'inspect')
@@ -325,26 +348,73 @@ class LeaseTests(unittest.TestCase):
                 host.confirm_fence('first')
             inspect.side_effect = None
             for change in (dict(submission='another'), dict(placement='wrong'), dict(deadline=500),
-                           dict(state='busy'), dict(state='unknown'), dict(releases=0)):
+                           dict(state='busy'), dict(state='unknown'), dict(releases=0),
+                           dict(digest='c' * 64), dict(diagnostics=[{}])):
                 inspect.return_value = encode({**fence, **change})
                 with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'fence'):
                     host.confirm_fence('first')
             inspect.return_value = encode(fence)
             self.assertEqual(host.confirm_fence('first'), fence)
+            host.native_records.return_value['other'] = dict(submission='other')
+            with self.assertRaisesRegex(ValueError, 'only native baseline'):
+                host.confirm_fence('first')
             host.mi.return_value['unresolved'] = [dict(submission='first')]
             with self.assertRaisesRegex(ValueError, 'settled'):
                 host.confirm_fence('first')
             self.assertTrue(all(args[0][1:3] == ['ssh', 'inspect'] for args, _ in inspect.call_args_list))
 
+    def test_recovered_proof_cannot_switch_grants_after_interruption(self):
+        self.cloud.create()
+        self.state.update(phase='ready', proof='requested', grant='original')
+        (self.dir / self.plan['name']).mkdir(mode=0o700)
+        lease.write(self.dir / 'active.json', self.state)
+        with patch.object(lease, 'ROOT', self.dir), patch.object(lease, 'Host') as host:
+            with self.assertRaisesRegex(ValueError, 'unchanged approval'):
+                lease.execute(Mock(command='prove', api=self.api, after_fence='first', grant='other'))
+            host.return_value.prove.assert_not_called()
+
     def test_no_combined_upload_on_expiry_or_changed_selection(self):
+        self.plan.update(revision='tip')
         host = node.Host(self.dir, self.state)
-        baseline = dict(enabled=True, state='passed', settled=True, stale=False)
+        baseline = dict(enabled=True, state='passed', settled=True, stale=False, revision='tip')
+        host.native_records = Mock(return_value={})
+        host.winning_check = Mock(return_value=dict(submission='first'))
         host.mi = Mock()
-        for digest, now in [('changed', 123), ('approved', self.state['deadline'])]:
-            host.grant = Mock(side_effect=[baseline, dict(digest=digest)])
-            with patch.object(node.time, 'time', return_value=now), self.assertRaisesRegex(ValueError, 'combined'):
+        for digest, tip, now in [('changed', 'tip', 123), ('approved', 'other', 123),
+                                 ('approved', 'tip', self.state['deadline'])]:
+            host.grant = Mock(side_effect=[baseline, dict(digest=digest, baseline=tip)])
+            with patch.object(node.time, 'time', side_effect=[123, now]), self.assertRaisesRegex(ValueError, 'combined'):
                 host.prove('approved')
+        host.grant = Mock(return_value=dict(baseline, revision='wrong'))
+        with self.assertRaisesRegex(ValueError, 'baseline refused'):
+            host.prove('approved')
         host.mi.assert_not_called()
+
+    def test_proof_needs_distinct_live_receipts_for_the_same_source(self):
+        self.plan.update(revision='tip', project=dict(bin='mi'))
+        host = node.Host(self.dir, self.state)
+        passed = dict(enabled=True, state='passed', settled=True, stale=False, revision='tip')
+        host.mi = Mock(return_value=passed)
+        records = {k: dict(submission=k) for k in ('first', 'second')}
+
+        def receipt(key, source='snapshot', certified=True):
+            return dict(state='complete', outcome='success', certified=certified,
+                        check=dict(kind='wharfie.builder.check.v2', project=self.plan['project'],
+                                   submission=key, attempt=key, source=source))
+
+        for jobs, last, error in [({'first': records['first']}, None, 'one new'),
+                                  (records, receipt('second', certified=False), 'live pilot'),
+                                  (records, receipt('second', source='other'), 'same snapshot'),
+                                  (records, receipt('second'), None)]:
+            host.grant = Mock(side_effect=[passed, dict(digest='approved', baseline='tip')])
+            host.native_records = Mock(side_effect=[{}, {'first': records['first']}, jobs])
+            host.inspect = Mock(side_effect=[receipt('first'), last])
+            if error:
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                    host.prove('approved')
+            else:
+                proof = host.prove('approved')
+                self.assertEqual([r['submission'] for r in proof['checks']], ['first', 'second'])
 
     def test_reopen_after_deadline_drains_even_if_activity_is_unreachable(self):
         self.cloud.create()

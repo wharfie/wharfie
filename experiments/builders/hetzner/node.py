@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 import time
 
-from dispatch import check_host_policy, decode, encode
+from dispatch import check_host_policy, decode, encode, job_path, private
 from host.placement import connection
 from host.register import endpoint
 from worker import marginal_project, read_marginal, regular, require, sha
@@ -145,36 +145,86 @@ class Host:
     def grant(self, action, *args):
         return self.mi(action, self.checked('builder'), self.paired, self.plan['name'], *args)
 
+    def native_records(self):
+        # The private pairing is exclusive to the owner during proof. Unlike
+        # `ssh list`, the original records include already settled submissions.
+        root = private(self.paired / '.wharfie-builder' / 'ssh-v1')
+        records = {}
+        for path in root.iterdir():
+            if path.name.startswith('job-'):
+                record = decode(regular(private(path) / 'record', 16384))
+                key = record['submission']
+                require(path == job_path(root, key)
+                        and record['registration']['config'] == self.state['registration'],
+                        'wrong pilot job registration')
+                records[key] = record
+        return records
+
+    def inspect(self, record):
+        key = record['submission']
+        row = decode(subprocess.check_output(
+            [self.checked('builder'), 'ssh', 'inspect', '--submission', key, '--json'],
+            env=dict(ENV, HOME=str(self.paired)), cwd=self.paired, timeout=135))
+        require(row['submission'] == key and row['placement'] == 'host-' + self.plan['name']
+                and row['action'] == 'inspect' and row['event'] == 'result' and row['exitCode'] == 0
+                and row['digest'] == record['digest'] and row['planDigest'] == record['plan_digest']
+                and row['releases'] == 1 and row['diagnostics'] == [],
+                'missing native settlement or fence')
+        return row
+
     def confirm_fence(self, submission):
         """Only recover a failed first baseline with affirmative proof of non-admission."""
         status = self.mi('status')
         require(status['enabled'] is False and status['unresolved'] == []
                 and status['grant']['state'] == 'failed' and status['grant']['host'] == self.plan['name'],
                 'need a failed, settled baseline in the private pilot store')
-        row = decode(subprocess.check_output(
-            [self.checked('builder'), 'ssh', 'inspect', '--submission', submission, '--json'],
-            env=dict(ENV, HOME=str(self.paired)), cwd=self.paired, timeout=135))
-        require(row['submission'] == submission and row['placement'] == 'host-' + self.plan['name']
-                and row['action'] == 'inspect' and row['state'] == 'cancelled' and row['deadline'] == 0
-                and row['releases'] == 1 and row['outcome'] is None and row['certified'] is False
+        records = self.native_records()
+        require(records.keys() == {submission}, 'fence must identify the only native baseline')
+        row = self.inspect(records[submission])
+        require(row['state'] == 'cancelled' and row['deadline'] == 0
+                and row['outcome'] is None and row['certified'] is False and 'check' not in row
                 and self.activity() == dict(count=1, busy=0), 'expected a single pre-admission fence')
         return row
 
+    def winning_check(self, previous, result):
+        records = self.native_records()
+        new = records.keys() - previous
+        require(previous <= records.keys() and len(new) == 1, 'expected one new pilot submission')
+        key, = new
+        require(result.get('submission', key) == key, 'wrong pilot submission')
+        row = self.inspect(records[key])
+        # The pinned native client validates the full receipt and its lifetime.
+        require(row['state'] == 'complete' and row['outcome'] == 'success' and row['certified'] is True
+                and row['check']['kind'] == 'wharfie.builder.check.v2'
+                and row['check']['project'] == self.plan['project'], 'missing live pilot receipt')
+        return row['check']
+
     def prove(self, consent):
         started = time.monotonic()
+        previous = {self.state['fence']['submission']} if 'fence' in self.state else set()
+        require(self.native_records().keys() == previous and time.time() < self.state['deadline'],
+                'expected an unused pilot pairing inside the lease window')
         baseline = self.grant('enable', consent)
         require(baseline['enabled'] is True and baseline['state'] == 'passed'
-                and baseline['settled'] is True and baseline['stale'] is False,
+                and baseline['settled'] is True and baseline['stale'] is False
+                and baseline.get('revision', self.plan['revision']) == self.plan['revision'],
                 'baseline refused; inspect status before another send')
         elapsed = time.monotonic() - started
-        require(self.grant('preview')['digest'] == consent and time.time() < self.state['deadline'],
+        first = self.winning_check(previous, baseline)
+        preview = self.grant('preview')
+        require(preview['digest'] == consent and preview['baseline'] == self.plan['revision']
+                and time.time() < self.state['deadline'],
                 'selection changed or lease expired before the combined check')
         combined = time.monotonic()
         result = self.mi('check')
         require(result['state'] == 'passed' and result['settled'] is True and result['stale'] is False
                 and result['revision'] == self.plan['revision'], 'combined commit not certified')
         finished = time.monotonic()
-        return dict(baseline=baseline, combined=result, baselineSeconds=round(elapsed, 3),
+        second = self.winning_check(previous | {first['submission']}, result)
+        require(second['source'] == first['source'] and second['attempt'] != first['attempt'],
+                'expected independent checks of the same snapshot')
+        return dict(baseline=baseline, combined=result, checks=[first, second], grant=consent,
+                    baselineSeconds=round(elapsed, 3),
                     combinedSeconds=round(finished - combined, 3), totalSeconds=round(finished - started, 3))
 
     def operator(self, script):
@@ -242,4 +292,12 @@ print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER 
                 and all(r['releases'] == 1 and r['placement'] == 'host-' + self.plan['name']
                         and r['state'] in ('complete', 'cancelled', 'expired', 'busy') for r in rows),
                 'missing jobs or unsettled ledger')
+        archived = {row['submission']: row for row in rows}
+        for key, record in self.native_records().items():
+            root = self.paired / '.wharfie-builder' / 'ssh-v1'
+            settled = decode(regular(job_path(root, key) / 'settled', 4096))
+            require(key in archived and archived[key]['digest'] == record['digest']
+                    and settled == {k: archived[key][k] for k in
+                                    ('attempt', 'digest', 'submission', 'state', 'outcome', 'deadline')},
+                    'missing or conflicting native settlement in worker archive')
         return rows

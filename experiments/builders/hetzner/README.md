@@ -97,8 +97,11 @@ python3 -I -B "$op" prove --grant "$GRANT_DIGEST"
 
 This probes the pinned worker without source, enables a clean baseline and
 rechecks the preview before checking the same clean commit through `mi`.
+Reserve the fresh pairing for this proof until both checks finish.
 Require an enabled baseline and a settled, non-stale pass on the expected
-revision. The operator records the result and elapsed times in private
+revision. The operator inspects the two new native IDs, requires distinct
+winning attempts on the same snapshot, and records both receipts, the
+approved digest, results and elapsed times in private
 `<name>/proof.json`. An interrupted proof must be reconciled, never blindly
 repeated. For recovery, set `MI_HOME` to the private `<name>/dispatch` directory
 under `~/.config/wharfie-builder` and use the installed `mi builder status` and
@@ -131,8 +134,9 @@ HOME="$PAIRED" "$BUILDER" ssh cancel --submission "$ID" --json
 Only a verified `cancelled` fence with `deadline: 0` and `releases: 1` proves
 the host barred that ID before admission. With approval for the unchanged
 inputs, `prove --grant "$GRANT_DIGEST" --after-fence "$ID"` permits one fresh
-baseline with a new ID. It requires a failed grant, no unresolved submissions,
-and exactly one fenced job on the worker. A lost cancellation reply, `busy`,
+baseline with a new ID. It requires the original approval digest, a failed
+grant, no unresolved submissions, and the same single fenced job in the
+paired home and on the worker. A lost cancellation reply, `busy`,
 an admitted cancellation or a previous completion cannot authorize that step.
 
 ## Stop and recover

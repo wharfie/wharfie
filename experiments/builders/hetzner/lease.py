@@ -221,8 +221,9 @@ def execute(args):
             elif args.command == 'prove':
                 require(phase == 'ready', 'pair the worker first')
                 if args.after_fence:
-                    require(state.get('proof') == 'requested' and 'fence' not in state,
-                            'only the first failed baseline can be recovered')
+                    require(state.get('proof') == 'requested' and 'fence' not in state
+                            and state.get('grant') == args.grant,
+                            'only the first failed baseline with unchanged approval can be recovered')
                 else:
                     require('proof' not in state, 'proof already requested; inspect the original')
                 preview = host.grant('preview')
@@ -232,7 +233,7 @@ def execute(args):
                 if args.after_fence:
                     state['fence'] = host.confirm_fence(args.after_fence)
                 require(time.time() < state['deadline'], 'outside pilot window')
-                state.update(proof='requested', active=now)
+                state.update(proof='requested', grant=args.grant, active=now)
                 save()
                 result = host.prove(args.grant)
                 write(directory / 'proof.json', result)
