@@ -11,6 +11,10 @@ Use `resident/src/ledger/triggers/tests/health.rs`, then
 `cargo test --locked --release -p resident-apps -- --include-ignored`.
 For durable identity changes run `node --test --test-timeout=60000 apps/identity.test.mjs`.
 
+For transcript cleanup, see `resident/src/native/prune.rs` and its tests.
+A busy copy must block pruning even for a replaced attempt. Verify the
+retry after unlocking with a duplicate descriptor still open.
+
 Keep native fixture default features independent of SDK all-feature tests.
 Use `--workspace --exclude resident-apps` for SDK-wide runs. For changes to
 the recurring fixture or public crates, run `python3 -B tests/git_consumers_test.py`,

@@ -238,6 +238,17 @@ mod tests {
         Ok(path)
     }
 
+    // A sibling test can fork while a transcript is locked. Keep a duplicate
+    // through the retry to model that child, and release the lock explicitly.
+    fn refuse_busy_copy(db: &mut Ledger, before: u64, locked: File) -> Result<File> {
+        super::super::guard::share(&locked);
+        let inherited = locked.try_clone()?;
+        let error = db.prune(before, false).unwrap_err();
+        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::WOULDBLOCK));
+        locked.unlock()?;
+        Ok(inherited)
+    }
+
     #[test]
     fn prune_recognizes_a_start_only_copy_after_a_launch_failure() -> Result<()> {
         let app = app()?;
@@ -335,18 +346,21 @@ mod tests {
             .open(&last)?
             .set_len(length - 1)?;
         assert!(db.prune(u64::MAX, false).is_err());
+        assert!(files.iter().all(|path| !path.exists()));
+        fs::remove_file(&last)?;
         leftover(&dir, &frame)?;
         for path in &files {
             File::create(path)?;
         }
         // Not even a replaced attempt accepts another one's transcript.
         fs::copy(&last, &files[0])?;
-        assert!(db.prune(u64::MAX, false).is_err());
-        File::create(&files[0])?;
-        let locked = File::open(&files[0])?;
-        super::super::guard::share(&locked);
-        assert!(db.prune(u64::MAX, false).is_err());
-        drop(locked);
+        let error = db.prune(u64::MAX, false).unwrap_err();
+        let reason = error.root_cause().to_string();
+        assert_eq!(reason, "transcript belongs to another attempt");
+        // Truncating the rejected copy would reuse its inode. A concurrent
+        // fork can still hold the verifier's exclusive lock until exec.
+        fs::remove_file(&files[0])?;
+        let _inherited = refuse_busy_copy(&mut db, u64::MAX, File::create_new(&files[0])?)?;
         leftover(&dir, &frame)?;
         assert_eq!(db.prune(u64::MAX, false)?["removed"], 1);
         assert!(files.iter().chain([&last]).all(|path| !path.exists()));
@@ -428,10 +442,7 @@ mod tests {
         assert_eq!(Ledger::inspect(root.path(), "old")?.output()?, "secret");
         fs::remove_file(&files[1])?;
         fs::rename(&elsewhere, &files[1])?;
-        let locked = File::open(&files[1])?;
-        super::super::guard::share(&locked);
-        assert!(db.prune(5, false).is_err());
-        drop(locked);
+        let _inherited = refuse_busy_copy(&mut db, 5, File::open(&files[1])?)?;
         let receipt = db.prune(5, false)?;
         assert_eq!(receipt["transcripts"], 1);
         assert_eq!(receipt["removed"], 1);
