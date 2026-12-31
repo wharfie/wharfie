@@ -14,6 +14,7 @@ from pathlib import Path
 import shlex
 import shutil
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -279,8 +280,14 @@ def review(root, app, paired, client, mi, plugin, worker, online):
             require(not any(s in text for s in ['E0599', 'passed', 'compile_error', 'diagnostics',
                                                 'synthetic private', 'findings', 'submission']),
                     'unsealed reviewer result')
-            return (len(worker.seen) == len(baseline) + 2 and (root / 'broken/pending').exists()
-                    and (root / 'stale/pending').exists())
+            if not ((root / 'broken/pending').exists() and (root / 'stale/pending').exists()
+                    and len(worker.seen) == len(baseline) + 2):
+                return False
+            # Prove actual local queuing, not simply a slow third reviewer.
+            with closing(sqlite3.connect(f'file:{private}/reviews.sqlite?mode=ro', uri=True)) as db:
+                jobs = db.execute('SELECT state,submission IS NOT NULL FROM builder_jobs '
+                                  'WHERE run=? AND ended IS NULL ORDER BY seq', (key,)).fetchall()
+            return jobs == [('sending', 1), ('sending', 1), ('waiting', 0)]
 
         try:
             worker.until(blocked, seconds=45)
@@ -303,17 +310,33 @@ def review(root, app, paired, client, mi, plugin, worker, online):
     require('synthetic private' not in json.dumps(cli('cards', SESSION)), 'diagnostic leaked on cards')
     sent = [v for k, v in worker.seen.items() if k not in baseline]
     initial = (app / worker.module).read_text()
-    edits = [initial.replace('words.len()', 'words.lun()')]
-    edits += [f'{initial}\n// {tag}\n' for tag in ('interactive', 'committed', 'fixed', 'automatic')]
-    require(sorted(sent) == sorted(sha(s.encode()) for s in edits),
+    edits = {tag: f'{initial}\n// {tag}\n'.encode()
+             for tag in ('interactive', 'committed', 'fixed', 'automatic')}
+    edits['broken'] = initial.replace('words.len()', 'words.lun()').encode()
+    require(sorted(sent) == sorted(map(sha, edits.values())),
             f'wrong interactive and patch checks: {len(sent)} jobs')
     for a in attempts:
         git('fetch', '--no-tags', a['bundle'], 'HEAD')
         tip = git('rev-parse', 'FETCH_HEAD').decode().strip()
-        require(tip == a['tip'] and sha(git('show', f'{tip}:{worker.module}')) in sent,
+        blob = git('show', f'{tip}:{worker.module}')
+        require(tip == a['tip'] and sha(blob) in sent
+                and a['builder']['recovered'] == (blob == edits['fixed']),
                 'proposed tip not covered')
     (app / worker.module).write_text(initial + '\n// combined\n')
     git('commit', '-qam', 'Combined edit')
+    if preview['client']['host']['schemaVersion'] == 2:
+        service = Supervisor(worker.root)
+        with closing(service.db):
+            held = [service.ledger.reserve(dict(submission=f'owner-held-{i}', placement='host-forge',
+                                                digest='d' * 64), int(time.time()) + 300)
+                    for i in range(2)]
+            try:
+                full = cli('builder', 'check')
+                require(full['state'] == 'busy' and full['settled'] and not cli('builder', 'status')['unresolved'],
+                        'registered busy reply held a permit or certified a patch')
+            finally:
+                for job in held:
+                    service.ledger.cancel(job['submission'], job['attempt'])
     combined = cli('builder', 'check')
     require(combined['state'] == 'passed' and not combined['stale']
             and combined['revision'] == git('rev-parse', 'HEAD').decode().strip()
