@@ -32,6 +32,8 @@ import {
   retainedTransitionId,
 } from './status.js';
 
+export const ACTIVATION_RECOVERY_REMEDIATION =
+  'Run service recover before retrying activation.';
 const CONVERGE_RECOVERY_REMEDIATION =
   'Retry service converge from this exact desired SEA.';
 const CONVERGE_ROLLBACK_RECOVERY_REMEDIATION =
