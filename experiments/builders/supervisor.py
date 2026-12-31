@@ -24,7 +24,7 @@ LAUNCH_LABEL = 'sh.wharfie.builder.launch'
 
 
 class Supervisor:
-    def __init__(self, root, *, initialize=False):
+    def __init__(self, root, *, initialize=False, admit_until=None):
         self.root = private(root)
         config = self.config = decode(regular(root / 'config.json', 8192))
         check_host_policy(config)
@@ -42,12 +42,16 @@ class Supervisor:
         # Per connection: every process that discards source or output must erase it.
         self.db.execute('PRAGMA secure_delete=ON')
         if initialize:
+            self.admit_until = admit_until
             self.initialize()
         else:
-            stored = self.db.execute('SELECT config FROM service').fetchone()
-            if not stored or stored[0] != encode(config):
+            stored = self.db.execute('SELECT * FROM service').fetchone()
+            if not stored or stored['config'] != encode(config):
                 self.db.close()
                 raise ValueError('wrong service policy')
+            # Older ledgers have no lease. The cutoff belongs to the original
+            # service, never to the client's request or portable profile.
+            self.admit_until = dict(stored).get('admit_until')
         # Also install on existing ledgers. Retire and erase in the same transaction.
         self.db.execute('''CREATE TRIGGER IF NOT EXISTS revoke_payloads AFTER UPDATE OF state ON policy
                            WHEN NEW.state='revoked' BEGIN
@@ -58,7 +62,7 @@ class Supervisor:
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS service (
               id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, heartbeat REAL NOT NULL,
-              engine TEXT);
+              engine TEXT, admit_until INTEGER);
             CREATE TABLE IF NOT EXISTS payloads (
               attempt TEXT PRIMARY KEY, packet BLOB, container TEXT, artifact BLOB,
               receipt BLOB, expires INTEGER, engine TEXT);
@@ -69,12 +73,17 @@ class Supervisor:
             END;
         ''')
         with self.ledger.write():
-            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL)', (encode(self.config),))
+            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL,?)',
+                            (encode(self.config), self.admit_until))
 
     def status(self):
         state, last = self.db.execute('SELECT state,heartbeat FROM policy,service').fetchone()
-        if state == 'accepting' and not 0 <= time.time() - last <= 15:
-            state = 'offline'
+        if state == 'accepting':
+            now = time.time()
+            if self.admit_until is not None and now >= self.admit_until:
+                state = 'draining'
+            elif not 0 <= now - last <= 15:
+                state = 'offline'
         return capabilities(self.config, state)
 
     def unpack(self, payload):
@@ -88,10 +97,16 @@ class Supervisor:
         _, _, receipt, plan = self.unpack(payload)
 
         def validate():
+            # Called inside reserve's write transaction, after the replay
+            # lookup. A pre-deadline greeting is not an admission permit.
             cap = self.status()
             require(cap['state'] == 'accepting' and plan['recipe'] in cap['recipes'],
                     'inactive placement or recipe')
             require('seed' not in plan or cap['seed'] == plan['seed'], 'wrong dependency seed')
+            if self.project is not None:
+                # Receipt retention is based on this untrusted timestamp.
+                # Allow one heartbeat of skew on the native ten-minute plan.
+                require(plan['expires'] <= time.time() + 615, 'excessive admission deadline')
 
         def persist(db, row):
             db.execute('INSERT INTO payloads(attempt,packet) VALUES(?,?)', (row['attempt'], payload))

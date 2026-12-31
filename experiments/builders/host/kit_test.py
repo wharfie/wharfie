@@ -150,7 +150,10 @@ class Installed(unittest.TestCase):
         directory.mkdir()
         for name, data in MI_FILES.items():
             (directory / name).write_bytes(data)
-        init = json.loads(self.init('--marginal', directory, '--slots', '1', '--seed', SEED))
+        cutoff = int(time.time()) + 7200
+        self.init('--marginal', directory, '--admit-until', '1', refused=True)
+        init = json.loads(self.init('--marginal', directory, '--slots', '1', '--seed', SEED,
+                                    '--admit-until', str(cutoff)))
         profile = dict(destination=PIN, target=TARGET, image=IMAGE, max_bytes=2**20,
                        max_seconds=900, micros_per_second=0)
         config = dict(placement='host-forge', slots=1, builds=False, profile=profile,
@@ -187,6 +190,7 @@ class Installed(unittest.TestCase):
                 preflight('forge', exported, pin, observed | change, control=True)
         service = Supervisor(self.root)
         with closing(service.db):
+            self.assertEqual(service.admit_until, cutoff)
             service.tick()
             preflight('forge', exported, pin, service.status())
         source = MI_FILES | {'dispatcher/src/main.rs': b'fn main() {}',

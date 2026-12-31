@@ -74,8 +74,9 @@ python3 -I -B "$op" install --console-key "$CONSOLE_KEY"
 
 `wharfie-install.service` runs once under systemd. Inspect its journal on the
 host if necessary. It builds and qualifies cold and seeded checks with synthetic
-source, then starts a restricted check-only SSH service. A persistent
-`wharfie-drain.timer` on the worker closes admissions at the absolute deadline
+source, then starts a restricted check-only SSH service. The service records
+the absolute cutoff at registration and checks it under the admission lock.
+A persistent `wharfie-drain.timer` also drains the ledger at that deadline
 even if the controller goes offline. It leaves supervision, recovery and
 receipts intact. After installation succeeds:
 

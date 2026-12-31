@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dispatch import decode, encode, private
@@ -75,6 +76,9 @@ def initialize(args):
         approved(FIXTURE)
     else:
         config['project'] = marginal_project(read_marginal(args.marginal))
+    if args.admit_until is not None:
+        require('project' in config and time.time() < args.admit_until < 2**63,
+                'expected a future registered service admission deadline')
     if args.seed is not None:
         require(re.fullmatch('[a-f0-9]{64}', args.seed), 'invalid seed digest')
         config['seed'] = args.seed
@@ -94,7 +98,7 @@ def initialize(args):
     (root / 'docker').mkdir(mode=0o700)
     write_new(root / 'endpoint.json', remote)
     write_new(root / 'config.json', config)
-    service = Supervisor(root, initialize=True)
+    service = Supervisor(root, initialize=True, admit_until=args.admit_until)
     with closing(service.db):
         return service.status()
 
@@ -129,6 +133,8 @@ def main():
     init.add_argument('--seed', help='qualified check seed, 64 lowercase hex')
     init.add_argument('--marginal', type=Path, metavar='DIR',
                       help='register protocol 2 with the approved Marginal Cargo.toml and Cargo.lock')
+    init.add_argument('--admit-until', type=int, metavar='UNIX_SECONDS',
+                      help='absolute local admission cutoff for a leased protocol 2 service')
     init.add_argument('--slots', type=int, default=2)
     init.add_argument('--max-seconds', type=int, default=900)
     init.add_argument('--max-bytes', type=int, default=MIB)

@@ -764,11 +764,11 @@ class RegisteredCheck(unittest.TestCase):
         self.expires = int(time.time()) + 600
         self.service = self.start('cold', self.config)
 
-    def start(self, name, config):
+    def start(self, name, config, **options):
         root = self.root / name
         root.mkdir(mode=0o700)
         (root / 'config.json').write_bytes(encode(config))
-        service = Supervisor(root, initialize=True)
+        service = Supervisor(root, initialize=True, **options)
         self.addCleanup(service.db.close)
         service.db.execute("UPDATE service SET engine='original'")
         service.tick()
@@ -822,7 +822,8 @@ class RegisteredCheck(unittest.TestCase):
             dict(recipe='count-words/resident-build-v1'), dict(placement='host-other'),
             dict(project=None), dict(project=dict(self.project, manifest='c' * 64)),
             dict(project=dict(self.project, extra='field')), dict(profile=dict(PROFILE, max_seconds=True)),
-            dict(seed=self.seed), dict(expires=self.expires - 1000), dict(command='build'))]
+            dict(seed=self.seed), dict(expires=self.expires - 1000), dict(expires=2**40),
+            dict(command='build'))]
         packet = decode(self.packet())
         plan = decode(packet['request'])
         del plan['project']
@@ -847,6 +848,28 @@ class RegisteredCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'inactive'):
             self.service.admit(self.packet())
         self.assertIsNone(self.service.ledger.inspect('Edit'))
+
+    def test_lease_cutoff_survives_restart_and_does_not_depend_on_timer_delivery(self):
+        cutoff = self.expires - 300
+        original = self.start('leased', self.config, admit_until=cutoff)
+        packet = self.packet()
+        row = original.admit(packet)
+        self.service = Supervisor(original.root)
+        self.addCleanup(self.service.db.close)
+        with patch('supervisor.time.time', return_value=cutoff - 1) as clock:
+            self.service.tick()
+            self.assertEqual(self.service.status()['state'], 'accepting')
+            clock.return_value = cutoff
+            self.assertEqual(self.service.status()['state'], 'draining')
+            # Even on an already-open channel, neither admission nor a new
+            # busy fence is permitted. Existing IDs still reconcile.
+            with self.assertRaisesRegex(ValueError, 'inactive'):
+                self.service.admit(self.packet('Late'))
+            self.assertEqual(self.service.admit(packet), row)
+            self.assertEqual(self.control(row, 'cancel')['state'], 'cancelled')
+            with self.assertRaisesRegex(ValueError, 'inactive'):
+                self.service.admit(self.packet('Late'))
+            self.assertIsNone(self.service.ledger.inspect('Late'))
 
     def test_module_limits_include_the_dispatcher_prefix(self):
         prefix = 'dispatcher/src/'

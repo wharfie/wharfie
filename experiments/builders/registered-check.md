@@ -30,6 +30,9 @@ or an arbitrary pattern. Keep protocol 1 unchanged.
   never a check receipt). Persist no packet. Same-ID replay, cancel and
   inspection see the same row, never a new admission. Native check exits 1.
   Otherwise retain the v1 uncertainty, recovery and cancellation rules.
+- New submissions use the native ten-minute expiry. The worker permits up
+  to 15 seconds of positive clock skew and rejects longer requests before
+  reservation, including when full. A host lease may close admissions earlier.
 
 ## Fixed recipe
 

@@ -42,7 +42,7 @@ worker "$tools/host/register.py" init "$name" --root "$state" --host "$(cat addr
     --host-key /etc/ssh/ssh_host_ed25519_key.pub --fingerprint "$(cat fingerprint)" \
     --image "$(field image)" --seed "$(field seed)" --marginal "$pair" \
     --user builder --slots 2 --max-seconds 180 --max-bytes 1048576 \
-    --micros-per-second "$(cat rate)"
+    --micros-per-second "$(cat rate)" --admit-until "$deadline"
 worker "$tools/host/register.py" export "$name" --root "$state" --output /srv/wharfie/profile.json
 
 # No project token or administrator key is available to the exchange account.
