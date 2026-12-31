@@ -42,8 +42,9 @@ progress. These commands neither start workers nor create a missing ledger.
 **Not in v0.0.20.** To try this, [pin both crates to a newer commit](../rust-applications.md#write-the-program).
 
 A healthy worker can keep starting a schedule whose runs all fail. `doctor`
-doesn't report that. Look at the outcomes of each schedule, or set thresholds
-for a monitor. Replace `nightly` with a schedule ID from your manifest:
+doesn't report that. List the schedules the worker has observed, then set
+thresholds for all of them or just one. Replace `nightly` with an ID from
+the `--human` output:
 
 ```sh
 "$app" wharfie trigger-status --human
@@ -51,8 +52,13 @@ for a monitor. Replace `nightly` with a schedule ID from your manifest:
 "$app" wharfie trigger-status --schedule nightly --max-success-age 2d
 ```
 
-Output is JSON unless you add `--human`. An age is a whole number of minutes,
-hours or days (`90m`, `24h`, `7d`). With a threshold, the command exits 2 if
+If `--human` says `No worker has observed a schedule.`, check the worker
+and its [schedule configuration](triggers.md#operate-schedules-and-webhooks).
+An unfiltered check can pass with an empty list. Selecting an unobserved
+schedule with `--schedule` exits 1, even if the manifest declares it.
+
+Output is JSON unless you add `--human`. An age is a positive whole number
+of minutes, hours or days (`90m`, `24h`, `7d`). With a threshold, the command exits 2 if
 any selected schedule has an issue, 0 if none has and 1 if the check itself
 failed. A healthy schedule never hides another one. Use `--schedule` to give
 schedules that run at different intervals their own thresholds. `check.issues`

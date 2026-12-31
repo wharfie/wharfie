@@ -14,6 +14,8 @@ it('distinguishes worker liveness from Rust schedule failure thresholds', async 
   expect(commands).toContain(
     'trigger-status --schedule nightly --max-success-age 2d',
   );
+  expect(health).toContain('No worker has observed a schedule.');
+  expect(health).toMatch(/unobserved\s+schedule with `--schedule` exits 1/u);
   expect(health).toMatch(/exits 2 if\s+any selected schedule has an issue/u);
   expect(health).toContain('`no-recent-success`');
   expect(health).toContain('`consecutive-failures-unknown`');
