@@ -60,6 +60,14 @@ def drained(root):
                 and not any(p.name.startswith('source-') for p in root.iterdir()),
                 'unsettled work or retained source; keep the original service and investigate')
         until = db.execute('SELECT max(expires) FROM payloads WHERE receipt IS NOT NULL').fetchone()[0]
+        if 'project' in config:
+            # All successful or mapped-error v2 settlements publish a check
+            # in the same transaction. Losing a payload (including due to
+            # clock skew during pruning) must not shorten the lease hold.
+            deadline = db.execute("""SELECT max(deadline) FROM jobs WHERE state='complete'
+                                     AND outcome IN ('success','compile-error')""").fetchone()[0]
+            if deadline is not None:
+                until = max(until or 0, deadline + 86400)
         return dict(placement=config['placement'], state='draining', outstanding=0,
                     last_receipt_expiry=until)
 

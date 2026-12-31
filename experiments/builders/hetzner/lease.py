@@ -105,13 +105,16 @@ def expiration(state, host, now, close):
 
 def progress(state, host, cloud, close=False):
     now = int(time.time())
-    if 'moving' in state:
-        # A lost reply may have changed the rule before the journal was updated.
-        cloud.move_source(state['moving'])
     expiration(state, host, now, close)
     cloud.save()
-    if state['phase'] in ('draining', 'archiving'):
+    draining = state['phase'] in ('draining', 'archiving')
+    if draining:
+        # A missing firewall action reply must not keep the grant or worker
+        # open. Reconcile it before advancing to retention or deletion.
         drained = host.retire()
+    if 'moving' in state:
+        cloud.move_source(state['moving'])
+    if draining:
         require(drained['state'] == 'draining' and drained['outstanding'] == 0
                 and drained['placement'] == 'host-' + state['plan']['name'], 'wrong drain evidence')
         until = drained['last_receipt_expiry']
@@ -237,7 +240,8 @@ def execute(args):
                 save()
                 result = host.prove(args.grant)
                 write(directory / 'proof.json', result)
-                state.update(proof='passed', active=int(time.time()))
+                observed = len(result['checks']) + int('fence' in state)
+                state.update(proof='passed', active=int(time.time()), count=max(state['count'], observed))
                 save()
                 return result
         return summary(state)

@@ -293,10 +293,13 @@ print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER 
                         and r['state'] in ('complete', 'cancelled', 'expired', 'busy') for r in rows),
                 'missing jobs or unsettled ledger')
         archived = {row['submission']: row for row in rows}
-        for key, record in self.native_records().items():
-            root = self.paired / '.wharfie-builder' / 'ssh-v1'
+        records = self.native_records()
+        require(len(archived) == len(rows) and archived.keys() == records.keys(),
+                'missing native settlement or worker job in pilot archive')
+        root = self.paired / '.wharfie-builder' / 'ssh-v1'
+        for key, record in records.items():
             settled = decode(regular(job_path(root, key) / 'settled', 4096))
-            require(key in archived and archived[key]['digest'] == record['digest']
+            require(archived[key]['digest'] == record['digest']
                     and settled == {k: archived[key][k] for k in
                                     ('attempt', 'digest', 'submission', 'state', 'outcome', 'deadline')},
                     'missing or conflicting native settlement in worker archive')

@@ -331,9 +331,11 @@ qualification and registration. Use the approved pair for the successor's
    drain on the original host before initializing the replacement.
 3. Keep old control, client, profile, host key, unit, image, ledger and
    backups through recovery and receipt retention (one day after each
-   admission deadline; `drained` reports the latest retained expiry as Unix
-   seconds). New submissions use new IDs. A drained ledger cannot reopen:
-   rollback means qualifying the earlier bits under another fresh identity.
+   admission deadline; `drained` reports the latest expiry as Unix seconds).
+   Protocol 2 includes the expiry implied by completed checks even if the
+   payloads have already been pruned. New submissions use new IDs. A drained
+   ledger cannot reopen: rollback means qualifying the earlier bits under
+   another fresh identity.
    After retention and reconciliation retire the old key and unit explicitly
    and preserve the ledger. Emergency `supervisor.py ROOT revoke` also
    requests stops **and immediately destroys retained receipts**; it is not

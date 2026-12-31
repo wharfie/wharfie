@@ -120,7 +120,10 @@ original resource IDs, labels and rule, with the firewall attached only to the
 pilot server. The endpoint, server key and controller grant stay pinned.
 Hetzner applies the rule asynchronously. If a response is lost, repeat the
 same `move-source` to reconcile its recorded intent; a pending change cannot
-be replaced by a new request. Confirm the connection with the paired client.
+be replaced by a new request. `down` still attempts to disable and drain.
+If the rule never changed, confirm the pending action with the provider
+and restore the exact intended `/32` before resuming cleanup. Confirm the
+connection with the paired client.
 
 If the baseline alone failed **before upload**, use the original submission ID
 and paired HOME from the isolated preview. Inspect first; `unknown` does not
@@ -152,8 +155,9 @@ does this automatically after 15 idle minutes or the two-hour deadline. It
 disables the isolated grant, drains the original host, checks both the
 dispatcher and `HOME="$PAIRED" "$BUILDER" ssh list --json` for unresolved
 sends, checks for retained payloads, and preserves the host through receipt expiry
-(one day after the last admission deadline). It rechecks settlement, archives
-terminal job metadata without diagnostics or source, then removes only the
+(one day after the last check receipt's admission deadline). It matches
+every worker job to its original local settlement in this single-controller
+pairing. It archives terminal metadata without diagnostics or source, then removes only the
 recorded server, IP, firewall and public key, in order. `closed` requires a
 final inventory showing all four absent. Local keys and records remain in
 the private session directory.

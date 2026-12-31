@@ -240,8 +240,9 @@ class LeaseTests(unittest.TestCase):
                                          registration=dict(config=self.state['registration'])))
         lease.write(job / 'settled', settled)
         row = dict(settled, releases=1, placement=self.state['registration']['placement'])
-        host.operator = Mock(side_effect=[[], [dict(row, attempt='c' * 32)], [row]])
-        for _ in range(2):
+        host.operator = Mock(side_effect=[[], [dict(row, attempt='c' * 32)],
+                                          [row, dict(row, submission='missing')], [row]])
+        for _ in range(3):
             with self.assertRaisesRegex(ValueError, 'native settlement'):
                 host.archive()
         self.assertEqual(host.archive(), [row])
@@ -329,6 +330,24 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(self.state['plan'], old_plan)
         self.assertEqual(cloud.Resources(self.api, self.state, Mock()).address(), '192.0.2.22')
         self.assertEqual(self.api.writes.count(('POST', 'firewalls/101/actions/set_rules')), 1)
+
+    def test_pending_firewall_change_blocks_deletion_but_not_early_drain(self):
+        self.cloud.create()
+        self.state.update(phase='ready', moving='8.8.8.8')
+        host = Mock(directory=self.dir)
+        host.retire.return_value = dict(placement='host-' + self.plan['name'], state='draining',
+                                        outstanding=0, last_receipt_expiry=None)
+        host.archive.return_value = []
+        before = self.api.writes.copy()
+        with self.assertRaisesRegex(ValueError, 'access rule'):
+            lease.progress(self.state, host, self.cloud, close=True)
+        self.assertEqual(self.saves[-1]['phase'], 'draining')
+        self.assertEqual(self.api.writes, before)
+        host.retire.assert_called_once()
+        host.archive.assert_not_called()
+        self.api.objects['firewalls']['rules'][0]['source_ips'] = ['8.8.8.8/32']
+        lease.progress(self.state, host, self.cloud)
+        self.assertEqual(self.api.writes[len(before):], [('DELETE', 'servers/103')])
 
     def test_a_timeout_or_admitted_cancellation_cannot_authorize_a_new_send(self):
         host = node.Host(self.dir, self.state)

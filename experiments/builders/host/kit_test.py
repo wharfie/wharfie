@@ -234,6 +234,24 @@ class Installed(unittest.TestCase):
         self.assertIsNone(changed['seed'])
         self.assertNotIn('seed', self.export())
 
+    def test_registered_drain_keeps_receipt_horizon_after_payload_pruning(self):
+        directory = self.home / 'metadata'
+        directory.mkdir()
+        for name, data in MI_FILES.items():
+            (directory / name).write_bytes(data)
+        self.init('--marginal', directory)
+        service = Supervisor(self.root)
+        with closing(service.db):
+            deadline = int(time.time()) + 600
+            receipt = dict(submission='Edit', digest='b' * 64, placement=service.placement)
+            attempt = service.ledger.reserve(receipt, deadline)['attempt']
+            self.assertTrue(service.ledger.claim('Edit', attempt))
+            service.ledger.settle('Edit', attempt, 'compile-error', stopped=True)
+            service.ledger.retire()
+        # Only the terminal metadata survived. It is too early to delete.
+        ready = json.loads(self.cli(self.register, 'drained', '--root', self.root))
+        self.assertEqual(ready['last_receipt_expiry'], deadline + 86400)
+
     def test_wrong_key_endpoint_limits_and_unapproved_cargo_never_initialize(self):
         for flag, bad in [('--fingerprint', 'SHA256:' + sha(KEY)), ('--fingerprint', PIN + '='),
                           ('--host', '127.0.0.999'), ('--host', 'host..example'), ('--port', '65536'),

@@ -237,12 +237,13 @@ class Resources:
 
     def move_source(self, source):
         """Replace the one SSH /32. On a lost reply only reconcile, never re-POST."""
+        pending = self.state.get('moving')
         require(self.state['phase'] in ('allocated', 'installing', 'pairing', 'ready',
-                                        'draining', 'retaining', 'archiving'),
+                                        'draining', 'retaining', 'archiving')
+                or (self.state['phase'] == 'deleting' and pending is not None),
                 'access changes require a live pilot')
         target = {**self.plan, 'source': source}
         desired = rules(target)
-        pending = self.state.get('moving')
         require(pending in (None, source), 'finish the pending access change first')
         path = f"firewalls/{self.ids['firewalls']}"
 
