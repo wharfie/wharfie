@@ -57,7 +57,8 @@ def assemble(clients, kit, out):
     manifest = dict(kind='wharfie.builder.candidate', schemaVersion=1, source=source, version=version,
                     hostChecksumsSha256=digest(kit / 'SHA256SUMS'),
                     protocol=1, recipe='count-words/resident-check-v1',
-                    registered={'protocol': 2, 'recipe': 'marginal-intelligence/mi-check-v2'}, files=files)
+                    registered={'protocol': 2, 'recipe': 'marginal-intelligence/mi-check-v2',
+                                'admitUntil': True}, files=files)
     (out / 'builder-candidate.json').write_text(json.dumps(manifest, indent=2) + '\n')
     (out / 'SHA256SUMS').write_text(''.join(f'{digest(f)}  {f.name}\n' for f in sorted(out.iterdir())))
 

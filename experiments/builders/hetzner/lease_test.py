@@ -237,7 +237,8 @@ class LeaseTests(unittest.TestCase):
         settled = dict(submission='Edit', attempt='a' * 32, digest='b' * 64,
                        state='complete', outcome='success', deadline=1000)
         lease.write(job / 'record', dict(submission='Edit', digest=settled['digest'],
-                                         registration=dict(config=self.state['registration'])))
+                                         registration=dict(config=self.state['registration'],
+                                                           identity=str(self.dir / 'controller'))))
         lease.write(job / 'settled', settled)
         row = dict(settled, releases=1, placement=self.state['registration']['placement'])
         host.operator = Mock(side_effect=[[], [dict(row, attempt='c' * 32)],
@@ -448,9 +449,14 @@ class LeaseTests(unittest.TestCase):
 
     def test_only_approved_pair_and_public_material_cross_admin_ssh(self):
         pair = {'Cargo.toml': b'toml', 'Cargo.lock': b'lock'}
-        manifest = dict(kind='wharfie.builder.candidate', registered=dict(protocol=2), source='commit',
+        client = 'wharfie-builder-aarch64-apple-darwin'
+        linux = 'wharfie-builder-x86_64-unknown-linux-gnu'
+        registered = dict(protocol=2, recipe='marginal-intelligence/mi-check-v2', admitUntil=True)
+        manifest = dict(kind='wharfie.builder.candidate', registered=registered, source='commit',
+                        files={client: dict(sha256=sha(b'binary')), linux: dict(sha256=sha(b'other'))},
                         hostChecksumsSha256='1' * 64)
-        assets = {'builder-candidate.json': encode(manifest), 'wharfie-builder-host.tar.gz': b'kit'}
+        assets = {'builder-candidate.json': encode(manifest), 'wharfie-builder-host.tar.gz': b'kit',
+                  client: b'binary', linux: b'other'}
         sums = ''.join(f'{sha(data)}  {name}\n' for name, data in assets.items()).encode()
         for name, data in {**pair, **assets, 'SHA256SUMS': sums, 'controller': b'private',
                            'main.rs': b'not approved'}.items():
@@ -458,7 +464,9 @@ class LeaseTests(unittest.TestCase):
         installer = node.HERE / 'install.sh'
         subprocess.run(['/bin/bash', '-n', installer], check=True)
         self.plan.update(candidate=str(self.dir), project=marginal_project(pair), commit='commit',
-                         sums=sha(sums), install=sha(installer.read_bytes()))
+                         sums=sha(sums), builder_digest=sha(b'binary'), install=sha(installer.read_bytes()))
+        with self.assertRaisesRegex(ValueError, 'native client'):
+            node.inputs(dict(self.plan, builder_digest=sha(b'changed')))
         self.state.update(address='192.0.2.1', deadline=1912345678)
         self.state.update(pin=node.pin(self.state, KEY))
         with tarfile.open(fileobj=io.BytesIO(node.payload(self.state))) as tar:
@@ -467,6 +475,16 @@ class LeaseTests(unittest.TestCase):
                              'deadline', 'rate'})
             self.assertEqual(tar.extractfile('deadline').read(), b'1912345678')
             self.assertEqual(tar.extractfile('controller.pub').read(), PUBLIC.encode())
+        with self.subTest('old kit with correct checksums but no lease support'):
+            del registered['admitUntil']
+            old = encode(manifest)
+            old_sums = sums.replace(sha(assets['builder-candidate.json']).encode(), sha(old).encode())
+            (self.dir / 'builder-candidate.json').write_bytes(old)
+            (self.dir / 'SHA256SUMS').write_bytes(old_sums)
+            with self.assertRaisesRegex(ValueError, 'lease support'):
+                node.inputs(dict(self.plan, sums=sha(old_sums)))
+            (self.dir / 'builder-candidate.json').write_bytes(assets['builder-candidate.json'])
+            (self.dir / 'SHA256SUMS').write_bytes(sums)
         (self.dir / 'Cargo.lock').write_bytes(b'different')
         with self.assertRaisesRegex(ValueError, 'unapproved Cargo'):
             node.payload(self.state)

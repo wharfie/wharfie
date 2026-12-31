@@ -28,6 +28,7 @@ Prefer an empty project. Existing IDs are excluded from the plan and cannot be
 adopted. Another live pilot, newcomers and paginated inventories are refused.
 
 Download and [verify the Actions candidate](../candidate.md#get-the-matching-files).
+Use a kit with `registered.admitUntil: true` in `builder-candidate.json`.
 Install the matching native client and a trusted builder-capable Marginal
 dispatcher outside either checkout. Set `DIST` to the unpacked artifact,
 `SUMS` to the digest of `SHA256SUMS` from the Actions summary, `SOURCE` to

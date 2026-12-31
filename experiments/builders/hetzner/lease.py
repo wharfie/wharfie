@@ -70,14 +70,12 @@ def plan(args, api):
                install=sha(regular(HERE / 'install.sh', 16384)), lifetime=LIFETIME,
                idle=IDLE, receiptRetention=86400, slots=2, expires=int(time.time()) + 600)
     rules(doc)
-    inputs(doc)
     for name, file in (('mi', args.mi), ('builder', args.builder)):
         binary = file.resolve(strict=True)
         require(repo not in binary.parents and os.access(binary, os.X_OK),
                 'install the pilot binaries outside the repository')
         doc[name], doc[name + '_digest'] = str(binary), sha(regular(binary, 64 * 1024 * 1024))
-    require(doc['builder_digest'] in [info['files']['wharfie-builder-' + target]['sha256']
-            for target in ('aarch64-apple-darwin', 'x86_64-unknown-linux-gnu')], 'wrong native client')
+    inputs(doc)
     directory = ROOT / doc['name']
     directory.mkdir(mode=0o700)
     doc.update(admin=key(directory, 'admin'), controller=key(directory, 'controller'))

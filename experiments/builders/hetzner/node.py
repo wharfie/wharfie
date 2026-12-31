@@ -13,7 +13,7 @@ import time
 from dispatch import check_host_policy, decode, encode, job_path, private
 from host.placement import connection
 from host.register import endpoint
-from worker import marginal_project, read_marginal, regular, require, sha
+from worker import MARGINAL, marginal_project, read_marginal, regular, require, sha
 
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +35,11 @@ def inputs(plan):
 
     info = decode(verified('builder-candidate.json'))
     require(info['kind'] == 'wharfie.builder.candidate' and info['registered']['protocol'] == 2
-            and info['source'] == plan['commit'], 'unexpected candidate')
+            and info['registered']['recipe'] == MARGINAL and info['registered'].get('admitUntil') is True
+            and info['source'] == plan['commit'], 'expected a registered candidate with lease support')
+    clients = ('wharfie-builder-aarch64-apple-darwin', 'wharfie-builder-x86_64-unknown-linux-gnu')
+    require(any(plan['builder_digest'] == files[name] == info['files'][name]['sha256'] for name in clients),
+            'wrong native client')
     pair = read_marginal(Path(plan['repo']))
     require(marginal_project(pair) == plan['project'], 'unapproved Cargo metadata')
     install = regular(HERE / 'install.sh', 16384)
@@ -155,6 +159,7 @@ class Host:
                 record = decode(regular(private(path) / 'record', 16384))
                 key = record['submission']
                 require(path == job_path(root, key)
+                        and record['registration']['identity'] == str(self.directory / 'controller')
                         and record['registration']['config'] == self.state['registration'],
                         'wrong pilot job registration')
                 records[key] = record

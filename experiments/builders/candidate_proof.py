@@ -138,7 +138,8 @@ def prove(root, dist, registered):
     qualified = decode(operator('prepare.py', 'build', '--kit-pins', '--seeded', *prepare))
     require(qualified.get('seed'), 'missing seed qualification')
     if registered:
-        register = [*prepare, '--seed', qualified['seed']]
+        cutoff = int(time.time()) + 7200
+        register = [*prepare, '--seed', qualified['seed'], '--admit-until', str(cutoff)]
     image = controller(root / 'context', dist / 'wharfie-builder-x86_64-unknown-linux-gnu', native=True)
     supervisor = [*python, str(tools / 'supervisor.py'), str(service)]
     with bridge() as (network, gateway), transport(
@@ -151,6 +152,9 @@ def prove(root, dist, registered):
         operator('register.py', 'export', 'forge', '--root', service, '--output', home / 'forge.json')
         with closing(sqlite3.connect(service / 'jobs.sqlite')) as db:
             db.row_factory = sqlite3.Row
+            if registered:
+                require(db.execute('SELECT admit_until FROM service').fetchone()[0] == cutoff,
+                        'installed kit lost the pilot admission deadline')
             started = time.time()
             process = subprocess.Popen([*supervisor, 'serve'], cwd=root,
                                        env={'HOME': str(root), 'PATH': '/usr/bin:/bin'})
