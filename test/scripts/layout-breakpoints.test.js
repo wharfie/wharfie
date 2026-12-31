@@ -269,7 +269,11 @@ describe('SEA breakpoint layout', () => {
     tree.replace(activation.harness, 'occurrence: 1,', 'occurrence: 2,');
     expect(tree.check()).toEqual([['breakpoint-harness', activation.id]]);
     tree.replace(activation.harness, 'occurrence: 2,', 'occurrence: 1,');
-    tree.replace(activation.harness, activation.breakpoint.sourceSuffix, injection.breakpoint.sourceSuffix);
+    tree.replace(
+      activation.harness,
+      `sourceSuffix: '${activation.breakpoint.sourceSuffix}'`,
+      `sourceSuffix: '${injection.breakpoint.sourceSuffix}'`,
+    );
     expect(tree.check()).toEqual([['breakpoint-harness', activation.id]]);
     tree.write(activation.harness, 'export {};');
     expect(tree.check()).toHaveLength(4);

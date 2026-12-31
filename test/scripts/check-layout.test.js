@@ -155,40 +155,46 @@ describe('direct product edges', () => {
     const file = 'src/host/probe.js';
     const other = `path.resolve(import.meta.dirname, '../packaging/builds/actor-system.js')`;
     const spec = "'./core-runtime-dependencies.js'";
-    expect(graph({
-      ...tree,
-      [file]: `
+    expect(
+      graph({
+        ...tree,
+        [file]: `
         const req = createRequire(${other});
         const locate = req.resolve;
         locate(${spec});
         createRequire(${other})(${spec});
         createRequire(input).resolve(${spec});
       `,
-    })).toEqual([
+      }),
+    ).toEqual([
       expect.stringContaining('dependency resolve → src/packaging/builds/'),
       expect.stringContaining('dependency require → src/packaging/builds/'),
       expect.stringContaining('unclassified-base'),
     ]);
-    expect(graph({
-      ...tree,
-      'src/host/lmdb-module.js': `createRequire(import.meta.url).resolve(${spec});`,
-    })).toEqual([]);
+    expect(
+      graph({
+        ...tree,
+        'src/host/lmdb-module.js': `createRequire(import.meta.url).resolve(${spec});`,
+      }),
+    ).toEqual([]);
   });
 
   it('applies contract I/O rules to builtin loads without banning HTTP URL construction', () => {
-    expect(graph({
-      'src/contracts/probe.js': `
+    expect(
+      graph({
+        'src/contracts/probe.js': `
         process.getBuiltinModule('fs');
         process.getBuiltinModule('node:sqlite');
         process.getBuiltinModule(name);
         process.getBuiltinModule('node:crypto');
       `,
-      'src/host/request.js': `
+        'src/host/request.js': `
         process.getBuiltinModule('node:fs');
         new URL(path.slice(1) + suffix, baseUrl + '/');
         new URL(name, import.meta.url);
       `,
-    })).toEqual([
+      }),
+    ).toEqual([
       expect.stringContaining('contract-io fs'),
       expect.stringContaining('contract-io node:sqlite'),
       expect.stringContaining('unclassified-load'),
@@ -204,6 +210,15 @@ describe('direct product edges', () => {
       'src/packaging/bundle/function-resource.js': alias,
     };
     expect(graph(tree)).toEqual([]);
+    expect(
+      graph({
+        ...tree,
+        'src/packaging/builds/sea-build.js': alias.replace(
+          'developerCliEntrypoint',
+          'other',
+        ),
+      }),
+    ).toEqual([expect.stringContaining('program-input developer-alias')]);
     expect(
       graph({
         ...tree,
@@ -276,10 +291,12 @@ describe('direct product edges', () => {
       "it.skip('disabled', () => importModuleNamespace(url));",
       "describe.skip('group', () => it('disabled', () => importModuleNamespace(url)));",
     ]) {
-      expect(graph({
-        [file]: code,
-        'test/packaging/then-export-loading.test.js': fake,
-      })).toEqual([expect.stringContaining('boundary-test')]);
+      expect(
+        graph({
+          [file]: code,
+          'test/packaging/then-export-loading.test.js': fake,
+        }),
+      ).toEqual([expect.stringContaining('boundary-test')]);
     }
     expect(graph({ [file]: `${code}\nimport(input);`, ...proof })).toEqual([
       expect.stringContaining('unclassified-load'),
@@ -298,18 +315,19 @@ describe('direct product edges', () => {
   it('rejects native LMDB opens that bypass the routed storage factory', () => {
     const reviewed = {
       'src/host/core-runtime-dependencies.js': '',
-      'src/host/lmdb-module.js':
-        `import { requirePackagedCoreRuntimeDependency } from './core-runtime-dependencies.js';
+      'src/host/lmdb-module.js': `import { requirePackagedCoreRuntimeDependency } from './core-runtime-dependencies.js';
          export function getLmdbModule() { return sourceRequire('lmdb'); }`,
       'src/storage/adapters/lmdb.js':
         "import { getLmdbModule } from '../../host/lmdb-module.js';",
       'src/storage/db.js': "const load = () => import('./adapters/lmdb.js');",
     };
     expect(graph(reviewed)).toEqual([]);
-    expect(graph({
-      ...reviewed,
-      'src/storage/db.js': `${reviewed['src/storage/db.js']} void load();`,
-    })).toEqual([expect.stringContaining('lmdb-boundary')]);
+    expect(
+      graph({
+        ...reviewed,
+        'src/storage/db.js': `${reviewed['src/storage/db.js']} void load();`,
+      }),
+    ).toEqual([expect.stringContaining('lmdb-boundary')]);
     for (const code of [
       "import { open as start } from 'lmdb'; start(path);",
       "const name = 'lmdb'; require(name).open(path);",
@@ -338,9 +356,12 @@ describe('direct product edges', () => {
     };
     const code = `const name = '@wharfie/aws'; function load() { const specifier = name; return import(specifier); }`;
     expect(graph({ ...proof, [file]: code })).toEqual([]);
-    expect(graph({ ...proof, [file]: `${code} function init() { load(); } init();` })).toEqual([
-      expect.stringContaining('provider-boundary'),
-    ]);
+    expect(
+      graph({
+        ...proof,
+        [file]: `${code} function init() { load(); } init();`,
+      }),
+    ).toEqual([expect.stringContaining('provider-boundary')]);
     expect(
       graph({
         ...proof,
@@ -371,6 +392,7 @@ describe('direct product edges', () => {
     };
     const code = `
       import cli from '../../cli/packaged/index.js';
+      function version(target) { return \`node\${target.nodeVersion}\`; }
       const dir = typeof import.meta.dirname === 'string' ? import.meta.dirname : fallback;
       const operator = path.resolve(dir,'..','..','cli','packaged', mcp ? 'with-mcp.js' : 'index.js');
       function entryCode() {
@@ -387,13 +409,18 @@ describe('direct product edges', () => {
     ]);
     for (const extra of [
       "await import('../../quarantine/old.js');",
+      'void loadDeveloperCliModule();',
       "require('../../test/helper.js');",
       '${unclassified}',
     ]) {
-      expect(graph({
-        ...tree,
-        [actor]: code.replace('${loader}', '${loader} ' + extra),
-      })).toEqual(expect.arrayContaining([expect.stringContaining('program-input')]));
+      expect(
+        graph({
+          ...tree,
+          [actor]: code.replace('${loader}', '${loader} ' + extra),
+        }),
+      ).toEqual(
+        expect.arrayContaining([expect.stringContaining('program-input')]),
+      );
     }
     expect(
       graph({ ...tree, [actor]: code.replace('import mod1', '// removed') }),
@@ -463,7 +490,10 @@ describe('checkout references', () => {
         ['.rwx/push.yaml', 'run: node scripts/missing.js'],
         ['scripts/install.js', `path.join(root, 'src', 'host', 'gone.js')`],
         ['docs/guides/app.md', `defineApp({ main: './src/cli/main.js' });`],
-        ['test/fixtures/app.js', `const entry = { path: './src/host/job.js' };`],
+        [
+          'test/fixtures/app.js',
+          `const entry = { path: './src/host/job.js' };`,
+        ],
       ]),
       report,
     );

@@ -28,14 +28,21 @@ function isolate(command) {
 
 /** @param {string} line - Inert guide syntax, never evaluated by a shell. */
 export function exampleWords(line) {
-  const command = line.replace(/^(?:node \.\/bin\/|\.\/node_modules\/\.bin\/)/u, '');
+  const command = line.replace(
+    /^(?:node \.\/bin\/|\.\/node_modules\/\.bin\/)/u,
+    '',
+  );
   const words = [];
-  for (const [token] of command.matchAll(/'[^']*'|"(?:\\.|[^"\\])*"|<[^>]+>(?:\.\.\.)?|[^\s[\]'"<]+/gu)) {
+  for (const [token] of command.matchAll(
+    /'[^']*'|"(?:\\.|[^"\\])*"|<[^>]+>(?:\.\.\.)?|[^\s[\]'"<]+/gu,
+  )) {
     if (token === '|') words.length = 0;
     else if (token === '>') break;
     else if (token.startsWith("'")) words.push(token.slice(1, -1));
-    else if (token.startsWith('"')) words.push(token.slice(1, -1).replace(/\\(["\\$`])/gu, '$1'));
-    else if (token.startsWith('<')) words.push(token === '<1..100>' ? '50' : 'example');
+    else if (token.startsWith('"'))
+      words.push(token.slice(1, -1).replace(/\\(["\\$`])/gu, '$1'));
+    else if (token.startsWith('<'))
+      words.push(token === '<1..100>' ? '50' : 'example');
     else words.push(token);
   }
   return words;

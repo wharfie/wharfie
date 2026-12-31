@@ -53,9 +53,11 @@ export async function rustExamples(name, page = '') {
       );
       const valid = matches.some((words) => {
         const syntax = words.join(' ');
-        const required = syntax.replace(/\[[^\]]*\]/gu, '').match(/--[\w-]+/gu) ?? [];
+        const required =
+          syntax.replace(/\[[^\]]*\]/gu, '').match(/--[\w-]+/gu) ?? [];
         const allowed = syntax.replace(/[[\]]/gu, '').split(' ');
-        return required.every((flag) => flags.includes(flag)) &&
+        return (
+          required.every((flag) => flags.includes(flag)) &&
           flags.every((flag) => {
             const index = allowed.indexOf(flag);
             if (index < 0) return false;
@@ -63,7 +65,8 @@ export async function rustExamples(name, page = '') {
             if (!next || next.startsWith('--')) return true;
             const value = args[args.indexOf(flag) + 1];
             return !!value && !value.startsWith('--');
-          });
+          })
+        );
       });
       if (!valid) throw new Error(`Invalid Rust guide command: ${command}`);
       commands.push(command);

@@ -219,8 +219,15 @@ export function selectors(files, report) {
   if (
     pkg.jest?.testMatch?.length !== 1 ||
     pkg.jest.testMatch[0] !== '<rootDir>/test/**/*.test.js' ||
-    ['testPathIgnorePatterns', 'modulePathIgnorePatterns', 'roots', 'projects',
-      'testRegex', 'filter', 'rootDir'].some((key) => key in pkg.jest)
+    [
+      'testPathIgnorePatterns',
+      'modulePathIgnorePatterns',
+      'roots',
+      'projects',
+      'testRegex',
+      'filter',
+      'rootDir',
+    ].some((key) => key in pkg.jest)
   )
     report(file, line('jest'), 'discovery', 'test/**/*.test.js');
   for (const [script, bases] of suites) {

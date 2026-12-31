@@ -2258,17 +2258,28 @@ describe('packaged deployment command adapter', () => {
   });
 
   it('reads historical status by app, not by the invoking release', async () => {
-    const journal = STATUS_HETZNER_ACTIVE_JOURNAL;
+    // The harness observes absent resources, as for a planned deployment.
+    const journal = STATUS_HETZNER_JOURNAL;
     const embedded = createPackagedEmbeddedFixture(STATUS_UPDATE_TARGET);
-    const args = ['status', '--deployment-instance', journal.deploymentInstanceId, '--json'];
-    expect(embedded.pair.runtime.revisionId).not.toBe(STATUS_AUTHORITY.revision.revisionId);
+    const args = [
+      'status',
+      '--deployment-instance',
+      journal.deploymentInstanceId,
+      '--json',
+    ];
+    expect(embedded.pair.runtime.revisionId).not.toBe(
+      STATUS_AUTHORITY.revision.revisionId,
+    );
     const newer = makeStatusHarness(journal, { embedded });
     await parse(newer.command, args);
-    expect(newer.output.json).toHaveBeenCalledWith(expect.objectContaining({
-      deployment: expect.objectContaining({
-        revisionId: STATUS_AUTHORITY.revision.revisionId,
+    expect(newer.output.failure).not.toHaveBeenCalled();
+    expect(newer.output.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deployment: expect.objectContaining({
+          revisionId: STATUS_AUTHORITY.revision.revisionId,
+        }),
       }),
-    }));
+    );
     expect(newer.readDeploymentPayload).not.toHaveBeenCalled();
     expectStatusJournalReadOnly(newer);
 
@@ -2279,7 +2290,11 @@ describe('packaged deployment command adapter', () => {
       }),
     });
     await parse(foreign.command, args);
-    expect(foreign.output.failure).toHaveBeenCalledTimes(1);
+    expect(foreign.output.failure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining('embedded application authority'),
+      }),
+    );
     expect(foreign.inspectHetznerStatus).not.toHaveBeenCalled();
     expect(foreign.inspectAwsStatus).not.toHaveBeenCalled();
     expect(foreign.inspectRemoteStatus).not.toHaveBeenCalled();

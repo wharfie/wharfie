@@ -25,11 +25,14 @@ import {
 
 /**
  * Check actual postconditions in order, not just the imported case inventory.
- * @param {ReadonlyArray<{label:string}>} cases - Reviewed matrix.
+ * @param {Readonly<Array<{label:string}>>} cases - Reviewed matrix.
  * @param {string[]} completed - Cases through recovery and cleanup.
  */
 export function assertCompletedCases(cases, completed) {
-  assert.deepEqual(completed, cases.map(({ label }) => label));
+  assert.deepEqual(
+    completed,
+    cases.map(({ label }) => label),
+  );
 }
 
 /**

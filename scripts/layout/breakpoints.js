@@ -222,15 +222,22 @@ function readHarness(file, content) {
           ? node.value.value
           : constants.get(node.value.name);
       if (value !== undefined) {
-        /** @param {string} key - Sibling field in this target. */
+        /**
+         * @param {string} key - Sibling field in this target.
+         * @returns {AstNode | undefined} Value from the same descriptor.
+         */
         const field = (key) =>
-          parents.at(-1)?.properties.find(
-            (/** @type {AstNode} */ item) => staticName(item.key) === key,
-          )?.value;
+          parents
+            .at(-1)
+            ?.properties.find(
+              (/** @type {AstNode} */ item) => staticName(item.key) === key,
+            )?.value;
         const ordinal = field('occurrence');
         const suffix = field('sourceSuffix');
         found.literals.push({
-          property, value, line,
+          property,
+          value,
+          line,
           occurrence: ordinal ? ordinal.value : 1,
           suffix: suffix?.value ?? constants.get(suffix?.name),
         });
@@ -417,7 +424,11 @@ export function checkBreakpoints(options = {}) {
       continue;
     }
     const content = readFileSync(path.join(root, harness), 'utf8');
-    if (!expected.length && !/breakpoints\.js|sourceSuffix|anchor/.test(content)) continue;
+    if (
+      !expected.length &&
+      !/breakpoints\.js|sourceSuffix|anchor/.test(content)
+    )
+      continue;
     const { literals, patterns, imports } = readHarness(harness, content);
     for (const name of imports) imported.add(name);
     /** @type {Array<{property: string, value: string}>} */

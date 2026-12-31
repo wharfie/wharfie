@@ -77,8 +77,14 @@ describe('Rust guide examples', () => {
     expect(commands).toContain('output --name "$idempotencyKey"');
   });
 
-  it.each(['output', 'output --name', 'output --name demo \\\n  --unsupported'])('rejects invalid Rust examples: %s', async (command) => {
-    await expect(rustExamples('mcp', `\`\`\`sh\n"$app" wharfie ${command}\n\`\`\``)).rejects.toThrow('Invalid Rust guide command');
+  it.each([
+    'output',
+    'output --name',
+    'output --name demo \\\n  --unsupported',
+  ])('rejects invalid Rust examples: %s', async (command) => {
+    await expect(
+      rustExamples('mcp', `\`\`\`sh\n"$app" wharfie ${command}\n\`\`\``),
+    ).rejects.toThrow('Invalid Rust guide command');
   });
 
   it('keeps the external Git checks separate from the published preview', async () => {

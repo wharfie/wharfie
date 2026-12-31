@@ -755,7 +755,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       rmSync(cancelled.caseRoot, { recursive: true, force: true });
     }
 
-    /** @type {Awaited<ReturnType<typeof pauseRelocatedSeaAtWorkflowBoundary>> | undefined} */
+    /** @type {Parameters<typeof cleanupWorkflowPause>[0]} */
     let paused;
     const claim = await createRelocatedSeaWorkflowCase(
       options,

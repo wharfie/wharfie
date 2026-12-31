@@ -751,8 +751,16 @@ function immediateFunctions(source) {
  * @returns {boolean} Call in an enabled test body.
  */
 function exercises(code, exercise) {
-  const suite = ts.createSourceFile('test.js', code, ts.ScriptTarget.Latest, true);
-  /** @param {ts.Node} node - Test syntax. @returns {boolean} Found. */
+  const suite = ts.createSourceFile(
+    'test.js',
+    code,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  /**
+   * @param {ts.Node} node - Test syntax.
+   * @returns {boolean} Whether this subtree exercises the boundary.
+   */
   function visit(node) {
     if (ts.isCallExpression(node)) {
       const name = node.expression.getText();
@@ -837,7 +845,10 @@ function inspect(source, files, resolve, report) {
      */
     function render(node, depth = 0) {
       if (depth > 8) return [];
-      /** @param {ts.Expression} part - Nested substitution. */
+      /**
+       * @param {ts.Expression} part - Nested substitution.
+       * @returns {string[]} Rendered alternatives.
+       */
       const expand = (part) => render(part, depth + 1);
       if (ts.isStringLiteralLike(node)) return [node.text];
       if (ts.isIdentifier(node)) {
@@ -846,7 +857,10 @@ function inspect(source, files, resolve, report) {
       }
       if (ts.isConditionalExpression(node))
         return [...expand(node.whenTrue), ...expand(node.whenFalse)];
-      if (ts.isCallExpression(node) && node.expression.getText() === 'JSON.stringify') {
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.getText() === 'JSON.stringify'
+      ) {
         const slot = `slot:${slots.size}`;
         slots.set(slot, node.arguments[0]);
         return [JSON.stringify(slot)];
@@ -868,30 +882,45 @@ function inspect(source, files, resolve, report) {
     const programs = render(template);
     const invalid = new Set();
     for (const program of programs) {
-      const stdin = ts.createSourceFile('stdin.js', program, ts.ScriptTarget.Latest, true);
+      const stdin = ts.createSourceFile(
+        'stdin.js',
+        program,
+        ts.ScriptTarget.Latest,
+        true,
+      );
       const missing = new Set(inputs);
+      const immediate = immediateFunctions(stdin);
       /** @param {ts.Node} node - Generated syntax. */
       function inspectInput(node) {
         if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
           const spec = node.moduleSpecifier;
           if (!spec) return;
-          const expression = ts.isStringLiteralLike(spec) && slots.get(spec.text);
+          const expression =
+            ts.isStringLiteralLike(spec) && slots.get(spec.text);
           const names = expression ? values(expression) : [];
           if (!names.length) invalid.add(spec.getText());
           for (const name of names) {
             const target = name.replace(/^\//u, '');
-            if (!missing.delete(target) || !files.has(target)) invalid.add(target);
+            if (!missing.delete(target) || !files.has(target))
+              invalid.add(target);
           }
         }
         if (ts.isCallExpression(node)) {
           const callee = node.expression;
           if (callee.kind === ts.SyntaxKind.ImportKeyword) {
             const arg = node.arguments[0];
-            const init = arg && ts.isStringLiteralLike(arg) && slots.get(arg.text);
+            const init =
+              arg && ts.isStringLiteralLike(arg) && slots.get(arg.text);
             const scope = deferred(node);
-            if (init && init.getText() === 'moduleNamespaceUrl(PACKAGED_CLI_SPECIFIER)' &&
-                scope && ts.isArrowFunction(scope) && ts.isVariableDeclaration(scope.parent) &&
-                scope.parent.name.getText() === 'loadDeveloperCliModule')
+            if (
+              init &&
+              init.getText() === 'moduleNamespaceUrl(PACKAGED_CLI_SPECIFIER)' &&
+              scope &&
+              ts.isArrowFunction(scope) &&
+              !immediate.has(scope) &&
+              ts.isVariableDeclaration(scope.parent) &&
+              scope.parent.name.getText() === 'loadDeveloperCliModule'
+            )
               seen.add('developer-loader');
             else invalid.add(node.getText());
           } else if (loader(callee)) invalid.add(node.getText());
@@ -902,14 +931,14 @@ function inspect(source, files, resolve, report) {
       for (const name of missing) invalid.add(name);
     }
     if (programs.length) inputs.clear();
-    for (const name of invalid) report(file, line(template.getStart()), 'program-input', name);
+    for (const name of invalid)
+      report(file, line(template.getStart()), 'program-input', name);
   }
   /** @type {(suite:string,exercise:string,at:number)=>void} */
   const proof = (suite, exercise, at) => {
     const test = `test/${suite}.test.js`;
     const code = files.get(test) ?? '';
-    if (!exercises(code, exercise))
-      report(file, at, 'boundary-test', test);
+    if (!exercises(code, exercise)) report(file, at, 'boundary-test', test);
   };
   /**
    * @param {ts.Expression} node - Candidate loader or a local alias.
@@ -1012,11 +1041,12 @@ function inspect(source, files, resolve, report) {
       return;
     }
     const scope = deferred(node);
-    const edge = scope && !(immediate ??= immediateFunctions(source)).has(scope)
-      ? `lazy-${kind}`
-      : kind === 'import'
-        ? 'eager-import'
-        : kind;
+    const edge =
+      scope && !(immediate ??= immediateFunctions(source)).has(scope)
+        ? `lazy-${kind}`
+        : kind === 'import'
+          ? 'eager-import'
+          : kind;
     for (const target of names) {
       if (product && target === '@wharfie/aws') {
         if (
@@ -1034,7 +1064,12 @@ function inspect(source, files, resolve, report) {
           if (!/^(?:file:)?\//u.test(base))
             report(file, at, 'unclassified-base', base);
           else
-            resolve(new URL(target, base.startsWith('/') ? `file://${base}` : base).href, edge, at);
+            resolve(
+              new URL(target, base.startsWith('/') ? `file://${base}` : base)
+                .href,
+              edge,
+              at,
+            );
         }
         continue;
       }
@@ -1052,8 +1087,17 @@ function inspect(source, files, resolve, report) {
       file === actor &&
       ts.isTemplateExpression(node) &&
       ts.isReturnStatement(node.parent)
-    )
-      generated(node);
+    ) {
+      const factory = deferred(node);
+      if (
+        factory &&
+        ((ts.isFunctionDeclaration(factory) &&
+          factory.name?.text === 'entryCode') ||
+          (ts.isPropertyAssignment(factory.parent) &&
+            factory.parent.name.getText() === 'entryCode'))
+      )
+        generated(node);
+    }
     if (
       providerBuilder &&
       ts.isVariableDeclaration(node) &&
@@ -1121,8 +1165,8 @@ function inspect(source, files, resolve, report) {
       for (const url of targets) {
         if (!url.startsWith('file:') || url.endsWith('/')) continue;
         const scope = deferred(node);
-    if (
-      aliasBuilder &&
+        if (
+          aliasBuilder &&
           url === 'file:///src/app.js' &&
           scope &&
           ts.isFunctionDeclaration(scope) &&
@@ -1143,15 +1187,18 @@ function inspect(source, files, resolve, report) {
       node.initializer.getText() === 'getWharfiePublicAppEntrypoint()'
     ) {
       seen.add('app-alias');
-    if (
+    } else if (
       file === seaBuilder &&
       ts.isPropertyAssignment(node) &&
       ts.isComputedPropertyName(node.name) &&
       values(node.name.expression).join() === 'wharfie:developer-cli' &&
       node.initializer.getText() === 'developerCliEntrypoint' &&
-      ts.findAncestor(node, (parent) =>
-        ts.isPropertyAssignment(parent) && parent.name.getText() === 'alias')
-    )
+      ts.findAncestor(
+        node,
+        (parent) =>
+          ts.isPropertyAssignment(parent) && parent.name.getText() === 'alias',
+      )
+    ) {
       seen.add('developer-alias');
     }
     ts.forEachChild(node, visit);

@@ -273,7 +273,9 @@ describe('relocated SEA evidence and process controls', () => {
         args: ['-e', "process.stdout.write('x'); setInterval(() => {}, 1000)"],
         consumeStdout: false,
       });
-      const close = jest.fn(() => expect(child.getExit()?.signal).toBe('SIGKILL'));
+      const close = jest.fn(() =>
+        expect(child.getExit()?.signal).toBe('SIGKILL'),
+      );
       async function verify() {
         try {
           await waitForPausedStdoutByte(child);
