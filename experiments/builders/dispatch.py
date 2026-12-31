@@ -8,8 +8,8 @@ import stat
 import time
 
 from artifact.receive import RECIPE as BUILD
-from worker import (CHECK, DISPATCH, MIB, TARGET, regular, require, sha, snapshot, unique,
-                    withdrawal_requested)
+from worker import (CHECK, DISPATCH, MARGINAL, MIB, REGISTERED, TARGET, regular, require, sha,
+                    snapshot, unique, valid_project, withdrawal_requested)
 
 
 MAX_PACKET = 32 * MIB
@@ -59,18 +59,26 @@ def pack(job, receipt, profile, placement):
     return data
 
 
-def unpack(root, payload, profile, placement):
+def unpack(root, payload, profile, placement, *, project=None):
     require(len(payload) <= MAX_PACKET, 'oversized transfer')
     packet = decode(payload)
     receipt = packet['receipt']
     job = job_path(root, receipt['submission'])
-    plan, _ = snapshot(job, receipt, profile, placement, policy=DISPATCH, packet=packet)
+    policy = REGISTERED if project is not None else DISPATCH
+    plan, _ = snapshot(job, receipt, profile, placement, policy=policy, packet=packet, project=project)
     return job, packet, receipt, plan
 
 
 def identity(plan, key, attempt):
-    return dict(source=sha(encode(plan['manifest'])), recipe=plan['recipe'],
-                target=TARGET, image=plan['profile']['image'], submission=key, attempt=attempt)
+    result = dict(source=sha(encode(plan['manifest'])), recipe=plan['recipe'],
+                  target=TARGET, image=plan['profile']['image'], submission=key, attempt=attempt)
+    if 'project' in plan:
+        result['project'] = plan['project']
+    return result
+
+
+def check_kind(project):
+    return 'wharfie.builder.check.v2' if project is not None else 'wharfie.builder.check.v1'
 
 
 def check_diagnostics(plan, row):
@@ -96,12 +104,17 @@ def check_diagnostics(plan, row):
 def check_receipt(plan, row):
     """Validate the winning check after the controller has authenticated the reply."""
     receipt = row.get('check')
-    require(plan['recipe'] == CHECK and row['state'] == 'complete'
+    if 'project' in plan:
+        require(valid_project(plan['project']) and plan['recipe'] == MARGINAL
+                and plan['policy'] == REGISTERED, 'wrong registered project or recipe')
+    else:
+        require(plan['recipe'] == CHECK, 'wrong check recipe')
+    require(row['state'] == 'complete'
             and type(row.get('releases')) is int and row['releases'] == 1
             and row['outcome'] in ('success', 'compile-error') and isinstance(receipt, dict),
             'missing completed check')
     expected = identity(plan, row['submission'], row['attempt'])
-    expected.update(kind='wharfie.builder.check.v1', digest=row['digest'], seed=plan.get('seed'))
+    expected.update(kind=check_kind(plan.get('project')), digest=row['digest'], seed=plan.get('seed'))
     success = row['outcome'] == 'success'
     require(set(receipt) == set(expected) | {'exit_code', 'fresh', 'reused_dependency'}
             and all(receipt[k] == v for k, v in expected.items())
@@ -114,9 +127,15 @@ def check_receipt(plan, row):
 
 
 def capabilities(config, state):
-    return dict(protocol=1, state=state, architecture='x86_64', system='Linux',
-                target=TARGET, image=config['profile']['image'], recipe=CHECK,
-                isolation='private-no-network-v1', rust='1.100.1', gcc='13.3.0',
-                cargo='1.100.1', glibc='2.39', slots=config['slots'], placement=config['placement'],
-                profile=config['profile'], seed=config.get('seed'),
-                recipes=[CHECK, BUILD] if config['builds'] else [CHECK])
+    registered = 'project' in config
+    recipe = MARGINAL if registered else CHECK
+    greeting = dict(protocol=2 if registered else 1, state=state, architecture='x86_64', system='Linux',
+                    target=TARGET, image=config['profile']['image'], recipe=recipe,
+                    isolation='private-no-network-v1', rust='1.100.1', gcc='13.3.0',
+                    cargo='1.100.1', glibc='2.39', slots=config['slots'], placement=config['placement'],
+                    profile=config['profile'], seed=config.get('seed'),
+                    recipes=[recipe, BUILD] if config['builds'] else [recipe])
+    if registered:
+        require(valid_project(config['project']) and config['builds'] is False, 'bad host policy')
+        greeting['project'] = config['project']
+    return greeting

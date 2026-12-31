@@ -14,10 +14,11 @@ import sys
 import time
 import uuid
 
-from dispatch import (BUILD, MAX_PACKET, capabilities, decode, encode, identity,
+from dispatch import (BUILD, MAX_PACKET, capabilities, check_kind, decode, encode, identity,
                       job_path, private, unpack)
 from host.placement import PROBE
-from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha, valid_limits
+from worker import (Ledger, TARGET, qualify, reconcile, regular, require, run, sha,
+                    valid_limits, valid_project)
 
 
 LAUNCH_LABEL = 'sh.wharfie.builder.launch'
@@ -28,8 +29,11 @@ class Supervisor:
         self.root = private(root)
         config = self.config = decode(regular(root / 'config.json', 8192))
         require(isinstance(config, dict)
-                and set(config) - {'seed'} == {'placement', 'slots', 'builds', 'profile'},
+                and set(config) - {'seed', 'project'} == {'placement', 'slots', 'builds', 'profile'}
+                and ('project' not in config or
+                     (valid_project(config['project']) and config['builds'] is False)),
                 'bad host policy')
+        self.project = config.get('project')
         self.profile = config['profile']
         self.placement = config['placement']
         require(isinstance(self.placement, str)
@@ -90,17 +94,27 @@ class Supervisor:
             state = 'offline'
         return capabilities(self.config, state)
 
-    def admit(self, payload):
-        _, _, receipt, plan = unpack(self.root, payload, self.profile, self.placement)
+    def unpack(self, payload):
+        job, packet, receipt, plan = unpack(self.root, payload, self.profile, self.placement,
+                                            project=self.project)
+        if self.project is not None:
+            require(plan.get('seed') == self.config.get('seed'), 'wrong dependency seed')
+        return job, packet, receipt, plan
 
-        def persist(db, row):
+    def admit(self, payload):
+        _, _, receipt, plan = self.unpack(payload)
+
+        def validate():
             cap = self.status()
             require(cap['state'] == 'accepting' and plan['recipe'] in cap['recipes'],
                     'inactive placement or recipe')
             require('seed' not in plan or cap['seed'] == plan['seed'], 'wrong dependency seed')
+
+        def persist(db, row):
             db.execute('INSERT INTO payloads(attempt,packet) VALUES(?,?)', (row['attempt'], payload))
 
-        return self.ledger.reserve(receipt, plan['expires'], persist)
+        return self.ledger.reserve(receipt, plan['expires'], persist, validate=validate,
+                                   fence_busy=self.project is not None)
 
     def inspect(self, key, digest, cancel=False):
         job_path(self.root, key)
@@ -126,9 +140,11 @@ class Supervisor:
                                         (attempt, time.time())).fetchone()
                 if found:
                     receipt = decode(found[0])
-                    if receipt['kind'] == 'wharfie.builder.check.v1':
+                    if (receipt['kind'] == check_kind(self.project)
+                            and receipt.get('project') == self.project):
                         row['check'] = receipt
-                    elif row['outcome'] == 'success' and receipt['kind'] == 'wharfie.builder.executable.v1':
+                    elif (self.project is None and row['outcome'] == 'success'
+                          and receipt['kind'] == 'wharfie.builder.executable.v1'):
                         row['artifact'] = receipt
             return row
 
@@ -143,7 +159,7 @@ class Supervisor:
         row = self.db.execute('SELECT packet FROM payloads WHERE attempt=?', (attempt,)).fetchone()
         if not row or not row[0]:
             return
-        job, packet, receipt, plan = unpack(self.root, row[0], self.profile, self.placement)
+        job, packet, receipt, plan = self.unpack(row[0])
 
         def launching(source):
             # Commit the daemon's original engine before Docker can create a
@@ -169,7 +185,7 @@ class Supervisor:
             if plan['recipe'] != BUILD:
                 # Publish the actual Cargo observations with the winning settlement.
                 # A later inspect must not infer freshness from a success label.
-                result.update(kind='wharfie.builder.check.v1', digest=winner['digest'],
+                result.update(kind=check_kind(self.project), digest=winner['digest'],
                               exit_code=evidence.exit_code, fresh=evidence.fresh,
                               seed=plan.get('seed'), reused_dependency=evidence.reused_dependency)
                 db.execute('UPDATE payloads SET receipt=?,expires=? WHERE attempt=?',
@@ -185,7 +201,8 @@ class Supervisor:
                        (data, encode(result), expires, attempt))
 
         return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
-                   packet=packet, workspace=self.root, launching=launching, created=created, publish=publish)
+                   packet=packet, project=self.project, workspace=self.root,
+                   launching=launching, created=created, publish=publish)
 
     def held(self):
         return [dict(row) for row in self.db.execute('''
@@ -303,6 +320,9 @@ class Supervisor:
             result = self.admit(line[:-1])
         else:
             require(op in ('inspect', 'cancel', 'download'), 'unsupported action')
+            if self.project is not None:
+                require(op != 'download' and set(command) - {'attempt'} == {'op', 'submission', 'digest'}
+                        and command.get('attempt') is None, 'invalid check control')
             result = self.inspect(command['submission'], command['digest'], op == 'cancel')
             if op == 'download':
                 require('artifact' in result and result['attempt'] == command['attempt'],

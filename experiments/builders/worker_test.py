@@ -2,18 +2,23 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+from dispatch import check_diagnostics, check_receipt, decode, encode
 from host.placement import preflight, probe
 from serverless.reservations import Reservations
+from supervisor import Supervisor
 from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, consume, qualify, reconcile, run, sha, submit
 
 
@@ -732,6 +737,271 @@ class WorkerTests(unittest.TestCase):
                 results = list(pool.map(send, ['one', 'two']))
             self.assertCountEqual(results, ['accepted', 'slot or compute allowance exhausted'])
             start.assert_called_once()
+
+
+class RegisteredCheck(unittest.TestCase):
+    """Real service database, wire packets and worker. Only the container CLI is simulated."""
+
+    recipe = 'marginal-intelligence/mi-check-v2'
+    policy = 'operator-dispatch/registered-source-v2'
+    seed = 'e' * 64
+    module = 'dispatcher/src/new_subdir/nested-2.rs'
+    target = dict(kind=['bin'], name='mi', crate_types=['bin'], edition='2024',
+                  src_path='/source/dispatcher/src/main.rs')
+    output = f'/work/target/{TARGET}/debug/build/marginal-intelligence/abc123/out/libmi-abc123.rmeta'
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.source = {'Cargo.toml': b'approved manifest\r\n', 'Cargo.lock': b'approved lock\n',
+                       'dispatcher/crew.example.json': b'{}', 'dispatcher/src/main.rs': b'fn main() {}',
+                       self.module: b'pub fn nested() {}'}
+        self.project = dict(package='marginal-intelligence', bin='mi',
+                            manifest=sha(self.source['Cargo.toml']), lock=sha(self.source['Cargo.lock']))
+        self.config = dict(placement='host-mi', profile=PROFILE, project=self.project, slots=1,
+                           builds=False)
+        self.expires = int(time.time()) + 600
+        self.service = self.start('cold', self.config)
+
+    def start(self, name, config):
+        root = self.root / name
+        root.mkdir(mode=0o700)
+        (root / 'config.json').write_bytes(encode(config))
+        service = Supervisor(root, initialize=True)
+        self.addCleanup(service.db.close)
+        service.db.execute("UPDATE service SET engine='original'")
+        service.tick()
+        return service
+
+    def packet(self, key='Edit', source=None, **changes):
+        source = self.source if source is None else source
+        files = {p: dict(sha256=sha(data), mode=0o644, size=len(data))
+                 for p, data in sorted(source.items())}
+        manifest = dict(files=files, excluded=[sha(b'[]')], bytes=sum(map(len, source.values())))
+        plan = dict(recipe=self.recipe, policy=self.policy, placement='host-mi', project=self.project,
+                    profile=PROFILE, manifest=manifest, expires=self.expires)
+        request = encode(plan | changes)
+        receipt = dict(kind='wharfie.builder.job', schemaVersion=1, submission=key, placement='host-mi',
+                       digest=sha(request), state='recorded')
+        return encode(dict(request=request.decode(), receipt=receipt,
+                           blobs={sha(b): base64.b64encode(b).decode() for b in source.values()}))
+
+    def control(self, row, op):
+        body = dict(op=op, submission=row['submission'], digest=row['digest'], attempt=None)
+        reply = io.BytesIO()
+        self.service.exchange(io.BytesIO(encode(body) + b'\n'), reply)
+        greeting, result = map(decode, reply.getvalue().splitlines())
+        self.assertEqual(greeting, self.service.status())
+        return result
+
+    def test_strict_service_identity_and_no_downgrade(self):
+        invalid = [dict(project=p) for p in (None, {}, dict(self.project, extra=1),
+                   dict(self.project, package='other'), dict(self.project, bin='count-words'),
+                   dict(self.project, manifest='A' * 64), dict(self.project, lock=None))]
+        invalid += [dict(builds=True), dict(profile=dict(PROFILE, project=self.project)),
+                    dict(schemaVersion=2)]
+        for i, changes in enumerate(invalid):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'bad host policy'):
+                self.start(str(i), self.config | changes)
+            self.assertFalse((self.root / str(i) / 'jobs.sqlite').exists())
+        v1 = self.config.copy()
+        del v1['project']
+        with self.assertRaises(ValueError):
+            self.start('old', v1).admit(self.packet())
+        config = self.service.root / 'config.json'
+        for different in (v1, dict(self.config, project=dict(self.project, lock='f' * 64))):
+            config.write_bytes(encode(different))
+            with self.assertRaisesRegex(ValueError, 'wrong service policy'):
+                Supervisor(self.service.root)
+
+    def test_invalid_requests_never_reserve_or_fence_even_when_full(self):
+        self.service.admit(self.packet('Occupant'))
+        invalid = [self.packet(**change) for change in (
+            dict(policy='operator-dispatch/locked-source-v1'), dict(recipe=CHECK),
+            dict(recipe='count-words/resident-build-v1'), dict(placement='host-other'),
+            dict(project=None), dict(project=dict(self.project, manifest='c' * 64)),
+            dict(project=dict(self.project, extra='field')), dict(profile=dict(PROFILE, max_seconds=True)),
+            dict(seed=self.seed), dict(expires=self.expires - 1000), dict(command='build'))]
+        packet = decode(self.packet())
+        plan = decode(packet['request'])
+        del plan['project']
+        for request in (encode(plan), packet['request'].replace('"bin":', '"bin":"mi","bin":').encode()):
+            invalid.append(encode(dict(packet, request=request.decode(),
+                                       receipt=dict(packet['receipt'], digest=sha(request)))))
+        invalid.append(encode(dict(packet, blobs=packet['blobs'] | {sha(b''): ''})))
+        invalid.append(encode(dict(packet, receipt=dict(packet['receipt'], schemaVersion=2))))
+        for path in ('Cargo.toml', 'Cargo.lock', 'dispatcher/src/main.rs', 'dispatcher/crew.example.json'):
+            invalid.append(self.packet(source={k: b for k, b in self.source.items() if k != path}))
+        for path in ('Cargo.toml', 'Cargo.lock', 'src/app.json', 'src/main.rs', 'tests/dispatcher.rs',
+                     'local/crew.json', 'dispatcher/crew.json', 'build.rs', '.cargo/config.toml',
+                     'rust-toolchain', 'dispatcher/src/../foo.rs', 'dispatcher/src/.hidden.rs',
+                     'dispatcher/src/New_Subdir/different.rs', 'dispatcher/src/a.b/mod.rs',
+                     'dispatcher/src/credentials.rs', 'dispatcher/src/' + 'a/' * 30 + 'm.rs',
+                     'dispatcher/src/' + 'x' * 253 + '.rs'):
+            invalid.append(self.packet(source=self.source | {path: b'changed'}))
+        for i, data in enumerate(invalid):
+            with self.subTest(case=i), self.assertRaises(ValueError):
+                self.service.admit(data)
+        self.service.db.execute('UPDATE service SET heartbeat=0')
+        with self.assertRaisesRegex(ValueError, 'inactive'):
+            self.service.admit(self.packet())
+        self.assertIsNone(self.service.ledger.inspect('Edit'))
+
+    def test_race_last_slot_busy_replay_cancel_and_drain(self):
+        gate = threading.Barrier(2)
+        packets = {k: self.packet(k) for k in ('First', 'Second')}
+
+        def race(data):
+            service = Supervisor(self.service.root)
+            try:
+                gate.wait(5)
+                return service.admit(data)
+            finally:
+                service.db.close()
+
+        with ThreadPoolExecutor(2) as pool:
+            busy, queued = sorted(pool.map(race, packets.values()), key=lambda row: row['state'])
+        self.assertEqual(queued['state'], 'queued')
+        self.assertNotEqual(queued['attempt'], busy['attempt'])
+        self.assertRegex(busy['attempt'], '^[0-9a-f]{32}$')
+        data = packets[busy['submission']]
+        self.assertEqual(busy, dict(submission=busy['submission'], digest=decode(data)['receipt']['digest'],
+                                    placement='host-mi', attempt=busy['attempt'], state='busy',
+                                    deadline=0, outcome=None, releases=1))
+        self.assertEqual([r[0] for r in self.service.db.execute('SELECT attempt FROM payloads')],
+                         [queued['attempt']])
+        self.assertFalse(self.service.ledger.claim(busy['submission'], busy['attempt']))
+        self.assertEqual(self.control(queued, 'cancel')['state'], 'cancelled')
+        self.assertEqual(self.service.admit(data), busy)  # capacity now free
+        with self.assertRaisesRegex(ValueError, 'conflicting'):
+            self.service.admit(self.packet(busy['submission'], expires=self.expires + 1))
+        self.service.ledger.retire()
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            self.service.admit(self.packet('Late'))
+        self.service = Supervisor(self.service.root)
+        self.addCleanup(self.service.db.close)
+        with patch('worker.time.time', return_value=self.expires + 1):
+            self.assertEqual(self.service.tick(), [])
+            self.assertEqual(self.service.admit(data), busy)
+            for op in ('inspect', 'cancel', 'cancel'):
+                self.assertEqual(self.control(busy, op), dict(busy, diagnostics=[]))
+
+    def test_delayed_send_and_stopping_claim_remain_fenced(self):
+        data = self.packet()
+        cancelled = self.control(decode(data)['receipt'], 'cancel')
+        self.assertEqual(cancelled['state'], 'cancelled')
+        self.assertEqual(self.service.admit(data)['attempt'], cancelled['attempt'])
+        job = self.service.admit(self.packet('Live'))
+        self.assertTrue(self.service.ledger.claim('Live', job['attempt']))
+        self.assertEqual(self.control(job, 'cancel')['state'], 'stopping')
+        self.assertEqual(self.service.admit(self.packet('Delayed'))['state'], 'busy')
+        self.service.db.execute("UPDATE payloads SET container=?,engine='original'", ('c' * 64,))
+        with patch.object(self.service, 'remove') as remove:
+            self.service.recover('original')
+            remove.assert_called_once_with('c' * 64, 'original')
+        settled = self.control(job, 'inspect')
+        self.assertEqual((settled['state'], settled['releases']), ('cancelled', 1))
+        self.assertIsNone(self.service.db.execute('SELECT packet FROM payloads').fetchone()[0])
+        self.assertEqual(self.service.admit(self.packet('Next'))['state'], 'queued')
+
+    def artifact(self, **changes):
+        return dict(reason='compiler-artifact', package_id='path+file:///source#marginal-intelligence@0.2.0',
+                    manifest_path='/source/Cargo.toml', target=self.target, features=[], fresh=False,
+                    executable=None, filenames=[self.output]) | changes
+
+    def test_require_new_selected_dev_metadata_and_mapped_errors(self):
+        manifest = decode(decode(self.packet())['request'])['manifest']
+        for bad in (dict(fresh=True), dict(features=['mcp']), dict(features=['resident']),
+                    dict(package_id='path+file:///source#other@0.2.0'),
+                    dict(filenames=[self.output.replace('/debug/', '/release/')]),
+                    dict(filenames=[self.output.replace('libmi-', 'libother-')]),
+                    dict(filenames=[self.output.replace('/build/', '/../build/')])):
+            proof = Evidence({}, manifest, print, project=self.project)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                proof.observe(encode(self.artifact(**bad)))
+        for target in (dict(self.target, name='count-words'), dict(self.target, src_path='/source/src/main.rs'),
+                       dict(self.target, kind=['lib'])):
+            proof = Evidence({}, manifest, print, project=self.project)
+            proof.observe(encode(self.artifact(target=target)))
+            proof.observe(encode(dict(reason='build-finished', success=True)))
+            self.assertEqual(proof.result(0), 'worker-error')
+        for span in (dict(file_name='src/main.rs', is_primary=True),
+                     dict(file_name=self.module, is_primary=False)):
+            proof = Evidence({}, manifest, self.fail, project=self.project)
+            proof.observe(encode(dict(reason='compiler-message', target=self.target,
+                                      message=dict(level='error', spans=[span]))))
+            proof.observe(encode(dict(reason='build-finished', success=False)))
+            self.assertEqual(proof.result(101), 'worker-error')
+
+    def test_cold_success_and_seeded_compiler_error_publish_actual_evidence(self):
+        container = 'c' * 64
+        popen = subprocess.Popen
+
+        def docker(argv, **kwargs):
+            if argv[1] == 'create':
+                self.assertEqual(argv[argv.index('cargo'):], [
+                    'cargo', 'check', '--frozen', '--package', 'marginal-intelligence', '--bin', 'mi',
+                    '--profile', 'dev', '--target', TARGET, '--message-format=json', '--jobs', '2'])
+                self.assertIn('--network=none', argv)
+                self.assertEqual('tar -xf /dependencies.tar' in ' '.join(argv), seeded)
+                mount = argv[argv.index('--mount') + 1]
+                source = Path(mount.split('src=')[1].split(',')[0])
+                self.assertEqual({p.relative_to(source).as_posix(): p.read_bytes()
+                                  for p in source.rglob('*') if p.is_file()}, self.source)
+            else:
+                self.assertEqual(argv, ['docker', 'rm', '-f', container])
+            return container
+
+        def start(argv, **kwargs):
+            self.assertEqual(argv, ['docker', 'start', '-a', container])
+            lines = b''.join(encode(event) + b'\n' for event in events)
+            cmd = f'import sys; sys.stdout.buffer.write({lines!r}); sys.exit({status})'
+            return popen([sys.executable, '-B', '-c', cmd], **kwargs)
+
+        for seeded, status in ((False, 0), (True, 101)):
+            if seeded:
+                self.service = self.start('seeded', dict(self.config, seed=self.seed))
+                with self.assertRaisesRegex(ValueError, 'wrong dependency seed'):
+                    self.service.admit(self.packet())
+                packet = self.packet(seed=self.seed)
+                span = dict(file_name='/source/' + self.module, is_primary=True,
+                            line_start=42, column_start=9)
+                error = dict(reason='compiler-message', target=self.target, message=dict(
+                    level='error', message='x' * 500, code=dict(code='E0599'), spans=[span]))
+                events = [dict(reason='compiler-artifact', fresh=True,
+                               target=dict(kind=['lib'], name='wharfie_app'))] + [error] * 25
+            else:
+                packet = self.packet()
+                events = [self.artifact()]
+            events.append(dict(reason='build-finished', success=status == 0))
+            plan = decode(decode(packet)['request'])
+            row = self.service.admit(packet)
+            with patch('worker.os.getuid', return_value=1001), \
+                    patch.object(self.service, 'engine', return_value='original'), \
+                    patch('worker.subprocess.check_output', side_effect=docker), \
+                    patch('worker.subprocess.Popen', side_effect=start):
+                self.service.execute(row['attempt'])
+            result = self.control(row, 'inspect')
+            self.assertEqual(result['outcome'], 'compile-error' if status else 'success')
+            check_diagnostics(plan, result)
+            receipt = check_receipt(plan, result)
+            self.assertEqual(receipt, dict(
+                kind='wharfie.builder.check.v2', project=self.project, target=TARGET, image=PROFILE['image'],
+                source=sha(encode(plan['manifest'])), recipe=self.recipe, submission='Edit',
+                attempt=row['attempt'], digest=row['digest'], exit_code=status, fresh=None if status else False,
+                seed=plan.get('seed'), reused_dependency=seeded))
+            self.assertEqual(self.control(row, 'cancel'), result)
+            if status:
+                self.assertEqual(len(result['diagnostics']), 24)
+                self.assertEqual(result['diagnostics'][0], dict(
+                    submission='Edit', attempt=row['attempt'], digest=row['digest'],
+                    sourceDigest=receipt['source'], path=self.module, line=42, column=9,
+                    code='E0599', message='x' * 480))
+            self.assertFalse(list(self.service.root.glob('source-*')))
+            self.assertIsNone(self.service.db.execute('SELECT packet FROM payloads').fetchone()[0])
+            self.service.ledger.retire(revoke=True)
+            self.assertNotIn('check', self.control(row, 'inspect'))
 
 
 if __name__ == '__main__':
