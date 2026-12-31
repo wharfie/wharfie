@@ -33,12 +33,15 @@ def smoke(client, home):
     path = home / 'forge.json'
     path.write_text(json.dumps(config))
     run('host', 'import', 'forge', '--profile', path, '--identity', home / 'identity')
+    local = json.loads(run('host', 'describe', 'forge', '--json'))
+    if local['host'] != config or local['sourceTransferred'] or str(home) in json.dumps(local):
+        raise ValueError('incorrect public profile or leaked private identity path')
     app = home / 'count-words'
     (app / 'src').mkdir(parents=True)
     for name in ('Cargo.toml', 'Cargo.lock', 'src/app.json', 'src/main.rs'):
         shutil.copyfile(FIXTURE / name, app / name)
     plan = json.loads(run('ssh', 'plan', 'check', '--host', 'forge', '--json', cwd=app))
-    if plan['plan']['profile'] != profile:
+    if plan['plan']['profile'] != profile or plan['registrationDigest'] != local['registrationDigest']:
         raise ValueError('plan has the wrong profile')
     (app / 'src/new.rs').write_text('pub const ADDED: bool = true;\n')
     run('ssh', 'check', '--host', 'forge', '--plan', plan['digest'], '--submission', 'changed',

@@ -118,6 +118,13 @@ pub fn registration(state: &Path, name: &str) -> Result<Registration> {
     Ok(reg)
 }
 
+impl Registration {
+    /// Bind the complete registration without disclosing the private identity path.
+    pub fn digest(&self) -> Result<String> {
+        Ok(digest(&serde_json::to_vec(self)?))
+    }
+}
+
 // Bind fields that protocol 1 cannot put in the request (endpoint, slots,
 // identity path, etc.) to the approval, not just to the current host name.
 #[derive(Serialize, Deserialize)]
@@ -352,6 +359,7 @@ pub fn preview(state: &Path, root: &Path, name: &str) -> Result<Value> {
         "kind":"wharfie.builder.ssh.plan", "schemaVersion":1, "digest":id,
         "requestDigest":draft.approval.digest, "sourceDigest":wire::source(&draft.plan)?,
         "plan":draft.plan, "localExclusions":draft.excluded, "host":cfg,
+        "registrationDigest":draft.approval.registration.digest()?,
         "computeMicros":u64::from(p.max_seconds)*u64::from(p.micros_per_second)
     }))
 }

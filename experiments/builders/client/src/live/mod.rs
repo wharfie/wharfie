@@ -19,6 +19,7 @@ use store::Job;
 pub const HELP: &str = "\
 wharfie-builder — locked count-words experiment
   host import NAME --profile PATH --identity ABSOLUTE_PATH
+  host describe NAME
   host probe NAME
   ssh plan check --host NAME
   ssh check --host NAME --submission ID [--plan DIGEST]
@@ -256,6 +257,14 @@ fn execute(args: &[String]) -> Result<i32> {
                 "kind":"wharfie.builder.host", "schemaVersion":1, "action":"import",
                 "name":name, "placement":reg.config.placement,
                 "destination":reg.config.profile.destination, "sourceTransferred":false
+            })
+        }
+        ["host", "describe", name] => {
+            let reg = store::registration(&store::state()?, name)?;
+            json!({
+                "kind":"wharfie.builder.host", "schemaVersion":1, "action":"describe",
+                "name":name, "host":reg.config, "registrationDigest":reg.digest()?,
+                "sourceTransferred":false
             })
         }
         ["host", "probe", name] => {
