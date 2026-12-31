@@ -1,11 +1,17 @@
 # Install one named check worker
 
-Operator kit for **one trusted principal** on a dedicated Linux x86-64 host.
-Protocol 1, `count-words/resident-check-v1` only. No other dependency graph,
-release builds or artifact downloads. The installed laptop client is separate.
-Use the unmodified starter in `test/fixtures/apps/builder-count-words/`:
-the worker compares both Cargo files byte for byte. The SDK tag is v0.0.19,
-locked to `f1c396428850b2c00190f431dba2e8acb0d7d942`.
+Operator kit for **one trusted principal and one project** on a dedicated
+Linux x86-64 host. Choose one check recipe per service identity. No release
+builds or artifact downloads. The matching laptop client is separate.
+
+- **Protocol 1 (default):** `count-words/resident-check-v1`. Use the
+  unmodified starter in `test/fixtures/apps/builder-count-words/`. Both
+  Cargo files must match the fixture byte for byte (SDK tag v0.0.19,
+  locked to `f1c396428850b2c00190f431dba2e8acb0d7d942`).
+- **Protocol 2:** `marginal-intelligence/mi-check-v2`. Follow the
+  [Marginal prerequisites](#approve-marginal-metadata-protocol-2) before
+  preparation. Use `--marginal DIR` for `build`, `qualify` and `init`.
+  The kit contains no Marginal files or preapproved Marginal hashes.
 
 ## Package and verify
 
@@ -60,6 +66,38 @@ exported profiles and editable copies of the starter **outside** it.
   **per slot**, plus OS/daemon headroom, space for Docker builds, images,
   the source staging area and the persistent ledger.
 
+## Approve Marginal metadata (protocol 2)
+
+The author and operator must review the **actual** `Cargo.toml` and
+`Cargo.lock` together before any fetch. Check every dependency and source
+for public access, integrity and permission to share, including Git sources,
+registry checksums, build scripts and procedural macros. Dependency code can
+execute during an offline check. Reject private registries, credentials,
+local paths, patches, project build scripts and Cargo or toolchain overrides.
+The kit trusts this review. It hashes bytes and runs the fixed frozen recipe;
+it does not audit the graph. `--kit-pins` covers the tools and base only.
+
+Verify the approved pair specifies:
+
+- One `marginal-intelligence` package, version `0.2.0`, edition `2024`,
+  `[[bin]]` named `mi` at `dispatcher/src/main.rs`, no `[workspace]` or
+  root features.
+- `wharfie-app` and `wharfie-resident` from the public Wharfie Git repository
+  at revision `f1c396428850b2c00190f431dba2e8acb0d7d942`, with `features = ["mcp"]`
+  on the resident dependency, and `rusqlite` with `bundled`.
+- `[profile.dev] debug = 0`, `[profile.dev.package.sha2] opt-level = 3`
+  and `[profile.release] strip = true`.
+
+Transfer only the approved pair to a stable, read-only directory outside the
+kit, service and all checkouts. Use regular, single-link files (each at most
+4 MiB). Set `pair=/srv/wharfie/approved-mi` to the approved directory.
+Compare `sha256sum "$pair/Cargo.toml" "$pair/Cargo.lock"` against
+independently recorded hashes. Preserve the original bytes, including comments
+and line endings. Protect the pair against changes throughout preparation and
+registration. The build context contains the pair and `Hostfile` only; the
+image creates a synthetic `dispatcher/src/main.rs` before the locked fetch.
+No author's source, crew file or project code execution is needed for fetch.
+
 ## Build and qualify on the host
 
 Run as `builder` from a trusted maintenance session. This is separate from
@@ -83,6 +121,13 @@ tools="$kit/experiments/builders"
 cd /srv/wharfie
 umask 077
 python3 -E -s -B "$tools/host/prepare.py" build --kit-pins --seeded
+```
+
+For protocol 2 replace the last command with:
+
+```sh
+pair=/srv/wharfie/approved-mi
+python3 -E -s -B "$tools/host/prepare.py" build --kit-pins --seeded --marginal "$pair"
 ```
 
 Omit `--seeded` for cold only. `host/Hostfile` consumes a fresh context
@@ -114,6 +159,22 @@ local image offline, set `IMAGE` and `SEED` from that record:
 python3 -E -s -B "$tools/host/prepare.py" qualify --image "$IMAGE" --seed "$SEED"
 ```
 
+For protocol 2 append `--marginal "$pair"` to `qualify` too. Record the
+returned `project` alongside `image` and optional `seed`. Its fields are
+`package: "marginal-intelligence"`, `bin: "mi"`, `manifest` (Cargo.toml
+SHA-256) and `lock` (Cargo.lock SHA-256). Compare both hashes with the
+approval record. Qualification and daemon startup verify them against the
+image. The offline smoke check adds synthetic `dispatcher/crew.example.json`
+and runs the same command as live checks:
+
+```sh
+cargo check --frozen --package marginal-intelligence --bin mi --profile dev \
+  --target x86_64-unknown-linux-gnu --message-format=json --jobs 2
+```
+
+It requires new `mi` metadata with an empty root feature list. A cached
+application artifact fails qualification even when dependencies were reused.
+
 For a cold registration omit `--seed "$SEED"` here and below. Do not prune
 images needed by a live or draining service.
 
@@ -124,6 +185,10 @@ machine console. Compare `ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key
 with the trusted record. Set `PIN` to that record's `SHA256:…` fingerprint
 (base64 without padding). Never enroll a first-contact scan. Set the actual
 DNS name or IPv4 address, account and port. Use the qualified image values.
+For protocol 2 append `--marginal "$pair"` to `init` below. Size
+`--max-bytes` for the full selected source. Compare the `project` in the
+`init` response with the qualification record before starting the service.
+`export` uses only the registered policy; it takes no project argument.
 
 ```sh
 state=/srv/wharfie/forge
@@ -160,8 +225,9 @@ systemctl status wharfie-builder-forge.service
 
 The unit runs `supervisor.py /srv/wharfie/forge serve` with restart enabled.
 As `builder` check `python3 -E -s -B "$tools/supervisor.py" "$state" status`.
-Require `accepting`, protocol 1, the exact profile, slots and only the
-check recipe before handing off.
+Require `accepting`, the selected protocol, exact profile, slots, seed,
+registered project (protocol 2) and only the chosen check recipe before
+handing off.
 
 Use a **different**, dedicated controller key pair per service identity.
 The private key stays on the laptop; only its public half goes to the
@@ -193,13 +259,37 @@ object contains `placement`, `host`, `port`, `user`, `public_key`, `slots`,
 `image`, `target`, `max_seconds`, `max_bytes`, `micros_per_second`. No
 identity path or private key travels with it.
 
+For Marginal use a protocol-2-capable native client. The export has
+`schemaVersion: 2`, `builds: false` and one additional top-level `project`,
+also present in `config.json` and the greeting, never inside `profile`.
+Require the complete pinned greeting on the upload connection, including
+`protocol: 2` and only `marginal-intelligence/mi-check-v2`. No downgrade.
+Only send approved, shareable inputs: both unchanged Cargo files,
+`dispatcher/src/main.rs`, `dispatcher/crew.example.json` and nonignored Rust
+modules under `dispatcher/src/` (ASCII letters, digits, `_` and `-` in
+components and before `.rs`). Exclude private crew data, `local/`, `tests/`,
+`src/app.json` and all other assets. The client applies ignore rules; the
+worker independently checks the layout, limits, hashes and registration.
+A check covers this Linux dev binary only. `wharfie.builder.check.v2`
+receipts bind the project as well as request, source, attempt, recipe,
+image, target and observed Cargo result.
+
+An accepting protocol 2 host can still be full. `busy` permanently settles
+that submission ID without retaining a packet or producing a check receipt.
+Inspect and cancel return the same attempt with one release and no
+diagnostics. A later launch requires a new ID. A lost response alone does
+not establish `busy`; reconcile the original ID first.
+
 ## Drain, rotate and recover
 
 Never edit policy, reuse an identity with a new ledger, replace a running
 kit in place or point an old key at a new root. For a simple restart use
 the same unit, engine, kit and state. For upgrades (including limits, pins,
 endpoint or key changes) prepare and qualify a separate kit first. A changed
-lock needs a separately reviewed and matched kit and client.
+protocol 1 lock needs a separately reviewed and matched kit and client.
+For Marginal, changing either Cargo file requires a new approval, image
+qualification and registration. Use the approved pair for the successor's
+`--marginal` option, including when using `init --after`.
 
 1. Stop new submissions. Keep the original daemon and restricted key active.
    As `builder`, retire admissions permanently and check settlement:
