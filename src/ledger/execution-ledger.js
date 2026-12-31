@@ -1,9 +1,4 @@
-import {
-  ACTIVITY_PROTOCOL_NAME,
-  ACTIVITY_PROTOCOL_VERSION,
-  validateActivityProtocolComponentFrame,
-  validateActivityProtocolHostFrame,
-} from '../contracts/activity-protocol.js';
+import { validateActivityProtocolComponentFrame } from '../contracts/activity-protocol.js';
 import { assertApplicationRevisionId } from '../contracts/application-revision.js';
 import {
   createExecutionPayloadId,
@@ -14,17 +9,13 @@ import {
   cloneJsonObject,
 } from '../contracts/json-value.js';
 import { assertLogicalId } from '../contracts/logical-id.js';
-import {
-  CONDITION_TYPE,
-  KEY_TYPE,
-  validateTransactionWrite,
-} from '../storage/base.js';
-import { comparePortablePageKeys } from '../storage/utils.js';
+import { validateTransactionWrite } from '../storage/base.js';
 import {
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthorityFence,
 } from './coordinator-authority.js';
 import { createCoordinatorQuiescenceBarrier } from './coordinator-quiescence-barrier.js';
+import { bindAttemptLog } from './execution/attempt-log.js';
 import {
   assertMatchingReceipt,
   bindCommit,
@@ -34,15 +25,7 @@ import {
   transitionResult,
 } from './execution/commit.js';
 import {
-  createReadyWorkCursor,
-  createReadyWorkPageItem,
-  createRunDirectoryCursor,
-  createRunDirectoryPageItem,
-  normalizeReadyWorkPageOptions,
-  normalizeRunDirectoryPageOptions,
   normalizeWorkflowCursorGuard,
-  parseReadyWorkCursor,
-  parseRunDirectoryCursor,
   workflowCursorAtOrBeforeSequence,
   workflowCursorGuard,
 } from './execution/cursors.js';
@@ -77,31 +60,27 @@ import {
   statusesForTerminal,
   validateLedgerAttemptEvidence,
 } from './execution/evidence.js';
-import { bindHistory, pkEq, skBegins } from './execution/history.js';
+import { bindHistory } from './execution/history.js';
+import { bindOutput } from './execution/output.js';
 import {
   createLedgerPayloadReader,
   putVerifiedPayload,
   readWorkflowCursorOutputs,
 } from './execution/payloads.js';
-import {
-  createLifecycleReadyWorkRecord,
-  createWorkflowReadyWorkRecord,
-  getReadyWorkAttempt,
-} from './execution/ready-projection.js';
+import { bindQueries } from './execution/queries.js';
+import { bindReadyWork } from './execution/ready-work.js';
 import { classifyWorkflowSignalDelivery } from './execution/signal-rules.js';
 import {
   ACTIVITY_EVIDENCE_PAYLOAD_SCHEMA,
   DEFAULT_PRE_START_EFFECT_CANCELLATION,
-  KEY_NAME,
-  SORT_KEY_NAME,
   STOPPED_ATTEMPT_SETTLEMENT_REASON_MAX_BYTES,
   SUPPORTED_WORKFLOW_ACTIVITY_TERMINAL_TYPES,
+  TERMINAL_RUN_STATUSES,
   TERMINAL_TYPES,
   UNCERTAIN_ATTEMPT_RECONCILIATION_VERIFIER,
   WorkflowSignalDeliveryStatus,
   WorkflowSignalWaitStatus,
   WorkflowTimerStatus,
-  assertRunDirectoryMatchesRun,
   assertStoppedAttemptClosureFits,
   assertSupportedKeys,
   assertWorkflowStoppedAttemptClosureFits,
@@ -119,7 +98,6 @@ import {
   normalizeCancellationReason,
   normalizeManagedEffectSuccessorRunInput,
   normalizeObservedAt,
-  normalizeRunDirectoryRecord,
   normalizeRunTrigger,
   normalizeUncertainAttemptReconciliation,
   normalizeWorkflowSignalDeliverySnapshot,
@@ -132,28 +110,6 @@ import {
   selectWorkflowStepOutput,
   workflowStepCompletionStatus,
 } from './execution/workflow-projection.js';
-import {
-  createExecutionLedgerAttemptLogPage,
-  createExecutionLedgerAttemptLogPageCursor,
-  normalizeExecutionLedgerAttemptLogPageOptions,
-  normalizeExecutionLedgerAttemptLogPageScope,
-  parseExecutionLedgerAttemptLogPageCursor,
-} from './records/attempt-log-page.js';
-import {
-  EXECUTION_LEDGER_ATTEMPT_LOG_DISCLOSURE,
-  EXECUTION_LEDGER_ATTEMPT_LOG_ENTRY_SORT_KEY_PREFIX,
-  EXECUTION_LEDGER_ATTEMPT_LOG_MAX_CUMULATIVE_PAYLOAD_BYTES,
-  EXECUTION_LEDGER_ATTEMPT_LOG_MAX_ENTRIES,
-  EXECUTION_LEDGER_ATTEMPT_LOG_PAYLOAD_SCHEMA,
-  advanceExecutionLedgerAttemptLogHeadRecord,
-  createExecutionLedgerAttemptLogEntryRecord,
-  createExecutionLedgerAttemptLogScope,
-  createInitialExecutionLedgerAttemptLogHeadRecord,
-  getExecutionLedgerAttemptLogEntrySortKey,
-  getExecutionLedgerAttemptLogHeadSortKey,
-  normalizeExecutionLedgerAttemptLogEntryRecord,
-  normalizeExecutionLedgerAttemptLogHeadRecord,
-} from './records/attempt-log.js';
 import {
   AttemptStatus,
   EXECUTION_LEDGER_MAX_EVENT_PAYLOAD_BYTES,
@@ -195,7 +151,6 @@ import {
   normalizeReplayProperties,
   verifyManagedEffectOutcome,
   verifyManagedEffectReconciliationEvidence,
-  verifyPayloadBytes,
 } from './records/execution-ledger-contract.js';
 import {
   MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID,
@@ -204,18 +159,6 @@ import {
   createManagedEffectSuccessorAuthorization,
   normalizeManagedEffectSuccessorAuthorization,
 } from './records/managed-effect-successor-contract.js';
-import {
-  EXECUTION_LEDGER_READY_WORK_SORT_KEY_PREFIX,
-  createExecutionLedgerReadyWorkRecord,
-  createExecutionLedgerReadyWorkScope,
-  normalizeExecutionLedgerReadyWorkRecord,
-  parseExecutionLedgerReadyWorkSortKey,
-} from './records/ready-work.js';
-import {
-  EXECUTION_LEDGER_RUN_DIRECTORY_SORT_KEY_PREFIX,
-  createExecutionLedgerRunDirectoryScope,
-} from './records/run-directory.js';
-import { EXECUTION_LEDGER_RUN_OUTPUT_MAX_BYTES } from './records/run-output.js';
 import { normalizeScheduleRunCause } from './records/schedule-occurrence.js';
 import {
   WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES as ACTIVITY_REQUEST_MAX_BYTES,
@@ -229,7 +172,6 @@ import {
   WORKFLOW_START_PAYLOAD_SCHEMA,
   WorkflowCursorDisposition,
   assertWorkflowRunId,
-  assertWorkflowSignalWaitId,
   assertWorkflowTimerId,
   isWorkflowActivityDispatchSupported,
   materializeFirstWorkflowStep,
@@ -250,7 +192,6 @@ import {
   normalizeWorkflowPlanPayload,
   normalizeWorkflowStartPayload,
 } from './records/workflow-execution-contract.js';
-import { observeWorkloadRun } from './records/workload-health.js';
 import { prepareRunNowStart } from './schedule-run-now.js';
 
 /**
@@ -289,12 +230,13 @@ const EXECUTION_LEDGER_STORE_SCOPES = new WeakMap();
 /**
  * @typedef {import('../storage/base.js').DBClient} DBClient
  */
-/**
- * @typedef {{appId: string, revisionId: string, activityId: string, runId: string, invocationId: string, attemptId: string, generation: number, coordinatorEpoch: number, fencingToken: string}} ActivityAttemptLogScope
- */
+
+/** @typedef {import('./execution/commit.js').ActivityAttemptLogScope} ActivityAttemptLogScope */
+
 /**
  * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain', receipt?: Record<string, any>, run: Record<string, any>, invocation: Record<string, any>, attempt?: Record<string, any>}} ManualCancellationResult
  */
+
 /**
  * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain', cancellationDeliveryRequired: boolean, receipt?: Record<string, any>, run: Record<string, any>, workflowCursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>}} WorkflowCancellationResult
  */
@@ -318,294 +260,6 @@ export {
   RunStatus,
   createManagedEffectDestinationId,
 };
-
-const RUN_DIRECTORY_MAX_ROW_RETRIES = 10;
-
-// Only these statuses have an output terminal. Retirement ends scheduling,
-// but never invents an activity result.
-const TERMINAL_RUN_STATUSES = new Set([
-  RunStatus.COMPLETED,
-  RunStatus.FAILED,
-  RunStatus.CANCELLED,
-]);
-
-const WORKFLOW_SUCCESSOR_ERRORS = new Map([
-  [
-    WorkflowCursorDisposition.ACTIVITY_SUCCESSOR_FAILED,
-    {
-      code: 'workflow-activity-successor-failed',
-      name: 'WorkflowActivitySuccessorError',
-    },
-  ],
-  [
-    WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED,
-    {
-      code: 'workflow-timer-successor-failed',
-      name: 'WorkflowTimerSuccessorError',
-    },
-  ],
-  [
-    WorkflowCursorDisposition.SIGNAL_SUCCESSOR_FAILED,
-    {
-      code: 'workflow-signal-successor-failed',
-      name: 'WorkflowSignalSuccessorError',
-    },
-  ],
-]);
-
-const EFFECT_NOT_APPLIED_RUN_OUTPUT_ERROR = Object.freeze({
-  code: 'managed-effect-not-applied',
-  name: 'ManagedEffectNotAppliedError',
-  message: 'The managed effect was verified as not applied.',
-  details: {},
-});
-
-/**
- * Strip Activity Protocol transport correlation from one already-reverified
- * terminal. The durable output surface retains only the logical type and
- * application value.
- * @param {unknown} value - Candidate persisted terminal frame.
- * @param {Record<string, any>} summary - Exact retained terminal summary.
- * @param {string} runId - Run identity for safe projection diagnostics.
- * @returns {{type: string, result?: any, error?: Record<string, any>}} - Sensitive logical terminal.
- */
-function projectRunOutputActivityTerminal(value, summary, runId) {
-  let terminal;
-  try {
-    terminal = validateActivityProtocolComponentFrame(
-      value,
-      'execution-ledger run output terminal',
-    );
-  } catch {
-    throw new ExecutionLedgerProjectionError(
-      runId,
-      'terminal evidence is unavailable or invalid',
-    );
-  }
-  if (
-    !TERMINAL_TYPES.has(terminal.type) ||
-    !hasSameCanonicalJson(createTerminalSummary(terminal), summary)
-  ) {
-    throw new ExecutionLedgerProjectionError(
-      runId,
-      'terminal evidence does not match its retained summary',
-    );
-  }
-  return terminal.type === 'completed'
-    ? { type: terminal.type, result: terminal.result }
-    : { type: terminal.type, error: terminal.error };
-}
-
-/**
- * Resolve the immutable Activity Protocol evidence behind one terminal
- * invocation. Normally the terminal attempt owns the reference; an uncertain
- * attempt reconciliation retains it only in the exact terminal event.
- * @param {Record<string, any>} state - Fully verified folded run.
- * @param {Record<string, any>} invocation - Exact terminal invocation.
- * @param {ReturnType<typeof createLedgerPayloadReader>} payloadReader - Fresh immutable reader.
- * @returns {Promise<{type: string, result?: any, error?: Record<string, any>}>} - Sensitive logical terminal.
- */
-async function readRunOutputActivityTerminal(state, invocation, payloadReader) {
-  const summary = invocation.terminal;
-  if (!summary) {
-    throw new ExecutionLedgerProjectionError(
-      state.run.runId,
-      'terminal invocation lacks a terminal summary',
-    );
-  }
-  const attempt = state.attempts.get(
-    attemptMapKey(invocation.invocationId, summary.attemptId),
-  );
-  if (!attempt) {
-    throw new ExecutionLedgerProjectionError(
-      state.run.runId,
-      'terminal invocation attempt is unavailable',
-    );
-  }
-  let evidenceRef = attempt.evidenceRef;
-  if (!evidenceRef) {
-    const matches = state.events.filter(
-      (/** @type {Record<string, any>} */ event) => {
-        if (
-          event.type !== 'uncertain-attempt-reconciled' &&
-          event.type !== 'workflow-activity-uncertainty-reconciled'
-        ) {
-          return false;
-        }
-        const reconciliation = event.payload?.reconciliation;
-        return (
-          reconciliation?.invocationId === invocation.invocationId &&
-          reconciliation?.attemptId === summary.attemptId &&
-          hasSameCanonicalJson(reconciliation.terminal, summary)
-        );
-      },
-    );
-    if (matches.length !== 1) {
-      throw new ExecutionLedgerProjectionError(
-        state.run.runId,
-        'terminal reconciliation evidence is unavailable',
-      );
-    }
-    evidenceRef = matches[0].payload.reconciliation.evidenceRef;
-  }
-  const evidence = await payloadReader.readEvidence(evidenceRef);
-  return projectRunOutputActivityTerminal(
-    evidence.terminal,
-    summary,
-    state.run.runId,
-  );
-}
-
-/**
- * Resolve one effect-successor aggregate directly from the exact verified
- * destination outcome. Reconciled NOT_APPLIED is a framework failure without
- * an application result, so it receives one fixed structured error.
- * @param {Record<string, any>} state - Fully verified folded run.
- * @param {ReturnType<typeof createLedgerPayloadReader>} payloadReader - Fresh immutable reader.
- * @returns {Promise<{type: string, result?: any, error?: Record<string, any>}>} - Sensitive logical terminal.
- */
-async function readRunOutputEffectTerminal(state, payloadReader) {
-  const effects = [...state.effects.values()];
-  if (effects.length !== 1) {
-    throw new ExecutionLedgerProjectionError(
-      state.run.runId,
-      'effect-successor terminal does not retain one exact effect',
-    );
-  }
-  const [effect] = effects;
-  if (
-    [EffectStatus.COMPLETED, EffectStatus.FAILED].includes(effect.status) &&
-    effect.outcomeRef
-  ) {
-    const outcome = await payloadReader.readManagedEffectOutcome(
-      effect.outcomeRef,
-    );
-    if (
-      (state.run.status === RunStatus.COMPLETED &&
-        (effect.status !== EffectStatus.COMPLETED || outcome.ok !== true)) ||
-      (state.run.status === RunStatus.FAILED &&
-        (effect.status !== EffectStatus.FAILED || outcome.ok !== false))
-    ) {
-      throw new ExecutionLedgerProjectionError(
-        state.run.runId,
-        'effect-successor outcome does not match aggregate status',
-      );
-    }
-    return outcome.ok
-      ? { type: 'completed', result: outcome.result }
-      : { type: 'failed', error: outcome.error };
-  }
-  if (
-    state.run.status === RunStatus.FAILED &&
-    effect.status === EffectStatus.NOT_APPLIED &&
-    !effect.outcomeRef
-  ) {
-    return {
-      type: 'failed',
-      error: EFFECT_NOT_APPLIED_RUN_OUTPUT_ERROR,
-    };
-  }
-  throw new ExecutionLedgerProjectionError(
-    state.run.runId,
-    'effect-successor terminal outcome is unavailable',
-  );
-}
-
-/**
- * Resolve one terminal aggregate without exposing evidence references or
- * internal reconciliation state.
- * @param {Record<string, any>} state - Fully verified folded run.
- * @param {Array<{binding: Record<string, any>, payload: Record<string, any>}>} outputs - Verified workflow output prefix.
- * @param {ReturnType<typeof createLedgerPayloadReader>} payloadReader - Fresh immutable reader.
- * @returns {Promise<{type: string, result?: any, error?: Record<string, any>} | null>} - Nullable aggregate terminal.
- */
-async function readVerifiedRunOutputTerminal(state, outputs, payloadReader) {
-  if (!TERMINAL_RUN_STATUSES.has(state.run.status)) return null;
-  if (state.run.status === RunStatus.CANCELLED) {
-    if (!state.run.cancellationRequest?.reason) {
-      throw new ExecutionLedgerProjectionError(
-        state.run.runId,
-        'cancelled run lacks its structured cancellation reason',
-      );
-    }
-    return {
-      type: 'cancelled',
-      error: state.run.cancellationRequest.reason,
-    };
-  }
-  if (state.run.trigger.kind === 'workflow') {
-    if (state.run.status === RunStatus.COMPLETED) {
-      const finalOutput = outputs.at(-1);
-      if (!finalOutput) {
-        throw new ExecutionLedgerProjectionError(
-          state.run.runId,
-          'completed workflow lacks its final output',
-        );
-      }
-      return { type: 'completed', result: finalOutput.payload.value };
-    }
-    const cursor = state.workflowCursor;
-    const successorError = WORKFLOW_SUCCESSOR_ERRORS.get(cursor?.disposition);
-    if (successorError) {
-      // The fold re-derived this failure from the immutable plan and values.
-      // The predecessor succeeded; no successor attempt ever existed.
-      const plan = await payloadReader.readWorkflowPlan(cursor.planRef);
-      const successor = plan.definition.steps[cursor.stepIndex + 1];
-      return {
-        type: 'failed',
-        error: {
-          ...successorError,
-          message:
-            successor.kind === 'activity'
-              ? 'The activity input and caller metadata exceed the workflow request byte limit.'
-              : 'The next timer due time exceeds the safe integer limit.',
-          details: { stepId: successor.id },
-        },
-      };
-    }
-    const invocationId = state.workflowCursor?.invocationId;
-    const invocation = invocationId
-      ? state.invocations.get(invocationId)
-      : undefined;
-    if (
-      !invocation ||
-      invocation.status !== InvocationStatus.FAILED ||
-      !invocation.terminal
-    ) {
-      throw new ExecutionLedgerProjectionError(
-        state.run.runId,
-        'failed workflow terminal invocation is unavailable',
-      );
-    }
-    return await readRunOutputActivityTerminal(
-      state,
-      invocation,
-      payloadReader,
-    );
-  }
-  if (state.run.trigger.kind === 'effect-successor') {
-    return await readRunOutputEffectTerminal(state, payloadReader);
-  }
-  const invocations = [...state.invocations.values()];
-  if (invocations.length !== 1) {
-    throw new ExecutionLedgerProjectionError(
-      state.run.runId,
-      'manual run does not retain one exact invocation',
-    );
-  }
-  const [invocation] = invocations;
-  const expectedStatus =
-    state.run.status === RunStatus.COMPLETED
-      ? InvocationStatus.COMPLETED
-      : InvocationStatus.FAILED;
-  if (invocation.status !== expectedStatus || !invocation.terminal) {
-    throw new ExecutionLedgerProjectionError(
-      state.run.runId,
-      'manual terminal invocation does not match aggregate status',
-    );
-  }
-  return await readRunOutputActivityTerminal(state, invocation, payloadReader);
-}
 
 /**
  * @param {Record<string, any>} state - Verified folded ledger state.
@@ -806,6 +460,23 @@ export function createExecutionLedger({
     ({ descriptor, verify }) => ({ ...descriptor, verify }),
   );
 
+  // Keep optional paging checks lazy and invoke adapter methods with their
+  // original receiver. Query and log handlers have no database writer.
+  /** @type {DBClient['get']} */
+  const get = (params) => db.get(params);
+  const pages = {
+    get,
+    /** @returns {DBClient['queryPage']} - Adapter paging capability. */
+    get queryPage() {
+      const queryPage = db.queryPage;
+      return typeof queryPage === 'function' ? queryPage.bind(db) : queryPage;
+    },
+  };
+  /** @type {Pick<LedgerOptions['payloadStore'], 'readBytes'>} */
+  const payloadReads = {
+    readBytes: (reference) => payloadStore.readBytes(reference),
+  };
+
   const {
     readSuccessorIdentityRecord,
     readSignalDeliveryIdentityRecord,
@@ -814,7 +485,7 @@ export function createExecutionLedger({
   } = bindHistory({
     db,
     resolvedTableName,
-    payloadStore,
+    payloadStore: payloadReads,
     effectVerifierRegistry,
   });
 
@@ -841,6 +512,53 @@ export function createExecutionLedger({
     resolvedCoordinatorAuthority,
     coordinatorAdmissionBarrier,
     readVerifiedRun,
+  });
+
+  const { readActivityAttemptLogPage, appendActivityAttemptLog } =
+    bindAttemptLog({
+      db: { get, query: (params) => db.query(params) },
+      resolvedTableName,
+      payloadStore,
+      readVerifiedRun,
+      now,
+      commitAttemptLog,
+      assertCurrentCoordinatorAuthority,
+    });
+
+  const { readRunOutput } = bindOutput({
+    hasRunProjectionAppScope,
+    readVerifiedRun,
+    payloadStore: payloadReads,
+  });
+
+  const {
+    listRuns,
+    getRun,
+    getInvocation,
+    getWorkflowTimer,
+    getWorkflowSignalWait,
+    getWorkflowSignalDelivery,
+    readManualRunRequest,
+    getAttempt,
+    getEffect,
+    readManagedEffectDelivery,
+    getEvents,
+    rebuildRun,
+  } = bindQueries({
+    db: pages,
+    resolvedTableName,
+    payloadStore: payloadReads,
+    readVerifiedRun,
+    effectVerifierRegistry,
+  });
+
+  const { repairReadyWork, listReadyWork } = bindReadyWork({
+    readVerifiedRun,
+    db: pages,
+    resolvedTableName,
+    commitReadyWorkRepair,
+    assertCurrentCoordinatorAuthority,
+    now,
   });
 
   /**
@@ -10747,1431 +10465,6 @@ export function createExecutionLedger({
       nextAttempt,
       currentAttempt: attempt,
     });
-  }
-
-  /**
-   * Reconcile one known run's replaceable ready-work locator from its
-   * authoritative event fold. This is a liveness repair only: the run head is
-   * condition-checked and the repaired row still grants no execution
-   * authority. Supplying an observed stale row also removes that exact extra
-   * locator in the same transaction.
-   * @param {{appId: string, revisionId: string, runId: string, observed?: Record<string, any>}} options - Exact run and optional stale locator.
-   * @returns {Promise<{applied: boolean, runId: string, expected?: Record<string, any>}>} - Repair result.
-   */
-  async function repairReadyWork(options) {
-    const value = cloneBoundedJsonObject(
-      options,
-      EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
-      'repairReadyWork',
-    );
-    assertSupportedKeys(
-      value,
-      ['appId', 'revisionId', 'runId', 'observed'],
-      'repairReadyWork',
-    );
-    assertLogicalId(value.appId, 'repairReadyWork.appId');
-    assertApplicationRevisionId(value.revisionId, 'repairReadyWork.revisionId');
-    const runId = assertOpaqueId(value.runId, 'repairReadyWork.runId');
-    const state = await readVerifiedRun(runId);
-    if (!state) throw new ExecutionLedgerNotFoundError(runId);
-    if (
-      state.run.appId !== value.appId ||
-      state.run.revisionId !== value.revisionId
-    ) {
-      throw new ExecutionLedgerConflictError(
-        runId,
-        'ready-work repair scope mismatch',
-      );
-    }
-    const invocations = [...state.invocations.values()];
-    const cursor = state.workflowCursor;
-    const invocation = cursor?.invocationId
-      ? state.invocations.get(cursor.invocationId)
-      : state.run.trigger.kind !== 'workflow' && invocations.length === 1
-        ? invocations[0]
-        : undefined;
-    if (state.run.trigger.kind !== 'workflow' && !invocation) {
-      throw new ExecutionLedgerProjectionError(
-        runId,
-        'ready-work repair cannot identify the current invocation',
-      );
-    }
-    const expected = cursor
-      ? createWorkflowReadyWorkRecord(
-          state.run,
-          cursor,
-          invocation,
-          invocation ? getReadyWorkAttempt(state, invocation) : undefined,
-          cursor.timerId ? state.timers.get(cursor.timerId) : undefined,
-        )
-      : invocation
-        ? createLifecycleReadyWorkRecord(
-            state.run,
-            invocation,
-            getReadyWorkAttempt(state, invocation),
-          )
-        : undefined;
-    const observed = Object.prototype.hasOwnProperty.call(value, 'observed')
-      ? createExecutionLedgerReadyWorkRecord(value.observed)
-      : undefined;
-    if (
-      observed &&
-      (observed.app_id !== value.appId ||
-        observed.revision_id !== value.revisionId ||
-        observed.ledger_run_id !== runId)
-    ) {
-      throw new TypeError(
-        'repairReadyWork.observed must name the exact requested run scope.',
-      );
-    }
-    const expectedStored = expected
-      ? await db.get({
-          tableName: resolvedTableName,
-          keyName: KEY_NAME,
-          keyValue: expected[KEY_NAME],
-          sortKeyName: SORT_KEY_NAME,
-          sortKeyValue: expected[SORT_KEY_NAME],
-          consistentRead: true,
-        })
-      : undefined;
-    const expectedIsExact = Boolean(
-      expectedStored && hasSameCanonicalJson(expectedStored, expected),
-    );
-    const observedNamesExpected = Boolean(
-      observed &&
-      expected &&
-      observed[KEY_NAME] === expected[KEY_NAME] &&
-      observed[SORT_KEY_NAME] === expected[SORT_KEY_NAME],
-    );
-    if (expected && expectedIsExact && (!observed || observedNamesExpected)) {
-      return {
-        applied: false,
-        runId,
-        expected: createReadyWorkPageItem(expected),
-      };
-    }
-    if (!expected && !observed) return { applied: false, runId };
-
-    try {
-      await commitReadyWorkRepair({
-        runId,
-        appId: value.appId,
-        head: state.head,
-        expected: expectedIsExact ? undefined : expected,
-        observed: observedNamesExpected ? undefined : observed,
-      });
-    } catch (error) {
-      if (isConditionalCheckFailed(error)) {
-        await assertCurrentCoordinatorAuthority();
-        throw new ExecutionLedgerConflictError(
-          runId,
-          'ready-work repair raced another transition',
-        );
-      }
-      throw error;
-    }
-    return {
-      applied: true,
-      runId,
-      ...(expected === undefined
-        ? {}
-        : { expected: createReadyWorkPageItem(expected) }),
-    };
-  }
-
-  /**
-   * Read the earliest bounded set of currently eligible work for one exact
-   * embedded application revision. Rows are strict locators only: callers
-   * must rebuild the named run and win its ordinary fenced transition before
-   * dispatch, recovery, timer firing, or continuation work.
-   * @param {{appId: string, revisionId: string, limit?: number, observedAt?: number, cursor?: string}} options - Exact revision-scoped query.
-   * @returns {Promise<{items: Record<string, any>[], nextCursor?: string}>} - Eligible locators in canonical order.
-   */
-  async function listReadyWork(options) {
-    if (typeof db.queryPage !== 'function') {
-      throw new Error(
-        'createExecutionLedger requires a DB client with queryPage for ready work.',
-      );
-    }
-    const request = normalizeReadyWorkPageOptions(options, now());
-    const scope = createExecutionLedgerReadyWorkScope({
-      appId: request.appId,
-      revisionId: request.revisionId,
-    });
-    const startAfter = parseReadyWorkCursor(request.cursor, scope);
-    const page = await db.queryPage({
-      tableName: resolvedTableName,
-      consistentRead: true,
-      keyConditions: [
-        pkEq(KEY_NAME, scope.readyWorkId),
-        skBegins(SORT_KEY_NAME, EXECUTION_LEDGER_READY_WORK_SORT_KEY_PREFIX),
-      ],
-      limit: request.limit,
-      ...(startAfter === undefined ? {} : { startAfter }),
-    });
-    if (
-      !page ||
-      typeof page !== 'object' ||
-      !Array.isArray(page.items) ||
-      page.items.length > request.limit
-    ) {
-      throw new Error('DB queryPage returned an invalid ready-work page.');
-    }
-
-    /** @type {Record<string, any>[]} */
-    const records = [];
-    let previousSortKey = startAfter;
-    let sawFutureBoundary = false;
-    for (const raw of page.items) {
-      if (
-        !raw ||
-        typeof raw !== 'object' ||
-        Array.isArray(raw) ||
-        typeof raw[SORT_KEY_NAME] !== 'string' ||
-        !raw[SORT_KEY_NAME].startsWith(
-          EXECUTION_LEDGER_READY_WORK_SORT_KEY_PREFIX,
-        )
-      ) {
-        throw new Error('DB queryPage returned an invalid ready-work key.');
-      }
-      const sortKey = raw[SORT_KEY_NAME];
-      if (
-        previousSortKey !== undefined &&
-        comparePortablePageKeys(sortKey, previousSortKey) <= 0
-      ) {
-        throw new Error('DB queryPage returned invalid ready-work order.');
-      }
-      previousSortKey = sortKey;
-      try {
-        if (
-          parseExecutionLedgerReadyWorkSortKey(sortKey).availableAt >
-          request.observedAt
-        ) {
-          sawFutureBoundary = true;
-        }
-      } catch {
-        // A malformed locator is never returned as authority. Keeping its raw
-        // key as the page boundary still lets the next page and healthy work
-        // progress; a known run can be repaired from its event stream.
-      }
-      try {
-        records.push(
-          normalizeExecutionLedgerReadyWorkRecord(raw, {
-            appId: request.appId,
-            revisionId: request.revisionId,
-          }),
-        );
-      } catch {
-        // The index is a replaceable liveness projection. Corrupt rows are
-        // skipped, never dispatched, and do not prevent cursor progress.
-      }
-    }
-    const nextStartAfter = page.nextStartAfter;
-    if (
-      nextStartAfter !== undefined &&
-      (typeof nextStartAfter !== 'string' ||
-        page.items.length === 0 ||
-        nextStartAfter !== page.items[page.items.length - 1][SORT_KEY_NAME])
-    ) {
-      throw new Error('DB queryPage returned an invalid ready-work cursor.');
-    }
-    return {
-      items: records
-        .filter((record) => record.available_at <= request.observedAt)
-        .map(createReadyWorkPageItem),
-      ...(nextStartAfter === undefined || sawFutureBoundary
-        ? {}
-        : { nextCursor: createReadyWorkCursor(scope, nextStartAfter) }),
-    };
-  }
-
-  /**
-   * Collect declared workload progress from one already-verified fold using
-   * that fold's own payload reader so verified evidence costs no extra read.
-   * @param {import('./records/workload-health.js').WorkloadScan | undefined} workloads - Optional workload collector.
-   * @param {{run: Record<string, any>, events: Record<string, any>[], invocations: Map<string, Record<string, any>>}} state - Verified run fold.
-   * @param {ReturnType<typeof createLedgerPayloadReader>} payloadReader - Verified reader created for this fold alone.
-   * @returns {Promise<void>}
-   */
-  async function observeWorkloadState(workloads, state, payloadReader) {
-    if (!workloads) return;
-    await observeWorkloadRun(workloads, state, async (invocation) => {
-      const terminal = await readRunOutputActivityTerminal(
-        state,
-        invocation,
-        payloadReader,
-      );
-      return terminal.result;
-    });
-  }
-
-  /**
-   * A live run can commit after its page was read. Its directory row changes
-   * in the same transaction, while the row's key never does. Refresh only that
-   * row: verifying the rest of the page again takes longer than the next
-   * transition of a busy run, so a page-wide retry need never succeed.
-   * @param {Record<string, any>} listed - Normalized row from the page.
-   * @param {import('./records/workload-health.js').WorkloadScan} [workloads] - Collects declared progress from this fold.
-   * @returns {Promise<Record<string, any>>} - Row that matches its verified run.
-   */
-  async function readVerifiedRunDirectoryRow(listed, workloads) {
-    const runId = listed.ledger_run_id;
-    let directory = listed;
-    for (let retry = 1; ; retry += 1) {
-      if (retry > 1) {
-        const row = await db.get({
-          tableName: resolvedTableName,
-          keyName: KEY_NAME,
-          keyValue: listed[KEY_NAME],
-          sortKeyName: SORT_KEY_NAME,
-          sortKeyValue: listed[SORT_KEY_NAME],
-          consistentRead: true,
-        });
-        if (!row) {
-          throw new ExecutionLedgerProjectionError(
-            runId,
-            'run directory row missing',
-          );
-        }
-        directory = normalizeRunDirectoryRecord(row, listed.app_id);
-      }
-      const payloadReader = createLedgerPayloadReader(payloadStore, runId);
-      let state;
-      try {
-        // A commit during the paged query also invalidates the directory row.
-        // Refresh both within the same retry budget, without nested retries.
-        state = await readVerifiedRun(runId, payloadReader, 1);
-      } catch (error) {
-        if (
-          !(error instanceof ExecutionLedgerConflictError) ||
-          error.runId !== runId ||
-          retry >= RUN_DIRECTORY_MAX_ROW_RETRIES
-        ) {
-          throw error;
-        }
-        continue;
-      }
-      if (!state) {
-        throw new ExecutionLedgerProjectionError(
-          runId,
-          'directory run missing',
-        );
-      }
-      try {
-        assertRunDirectoryMatchesRun(directory, state.run);
-      } catch (error) {
-        if (retry >= RUN_DIRECTORY_MAX_ROW_RETRIES) throw error;
-        continue;
-      }
-      await observeWorkloadState(workloads, state, payloadReader);
-      return directory;
-    }
-  }
-
-  /**
-   * Read a bounded, redacted page of one application's durable run history.
-   * The directory is only a locator: every row is matched to a fully rebuilt
-   * run projection before it is returned. This is deliberately not a ready
-   * queue and has no scheduling or cancellation authority.
-   * @param {{appId: string, limit?: number, cursor?: string}} options - Scoped page request.
-   * @param {import('./records/workload-health.js').WorkloadScan} [workloads] - Collects declared progress. The page itself never contains it.
-   * @returns {Promise<{items: ReturnType<typeof createRunDirectoryPageItem>[], nextCursor?: string}>} - Verified history page.
-   */
-  async function listRuns(options, workloads) {
-    if (typeof db.queryPage !== 'function') {
-      throw new Error(
-        'createExecutionLedger requires a DB client with queryPage for run history.',
-      );
-    }
-    const request = normalizeRunDirectoryPageOptions(options);
-    const scope = createExecutionLedgerRunDirectoryScope({
-      appId: request.appId,
-    });
-    const startAfter = parseRunDirectoryCursor(request.cursor, scope);
-    if (startAfter !== undefined) {
-      const cursorRow = await db.get({
-        tableName: resolvedTableName,
-        keyName: KEY_NAME,
-        keyValue: scope.directoryId,
-        sortKeyName: SORT_KEY_NAME,
-        sortKeyValue: startAfter,
-        consistentRead: true,
-      });
-      if (!cursorRow) {
-        throw new TypeError(
-          'listRuns.cursor no longer identifies a durable run-history boundary.',
-        );
-      }
-      normalizeRunDirectoryRecord(cursorRow, request.appId);
-    }
-
-    const page = await db.queryPage({
-      tableName: resolvedTableName,
-      consistentRead: true,
-      keyConditions: [
-        pkEq(KEY_NAME, scope.directoryId),
-        {
-          keyType: KEY_TYPE.SORT,
-          conditionType: CONDITION_TYPE.BEGINS_WITH,
-          propertyName: SORT_KEY_NAME,
-          propertyValue: EXECUTION_LEDGER_RUN_DIRECTORY_SORT_KEY_PREFIX,
-        },
-      ],
-      limit: request.limit,
-      ...(startAfter === undefined ? {} : { startAfter }),
-    });
-    if (
-      !page ||
-      typeof page !== 'object' ||
-      !Array.isArray(page.items) ||
-      page.items.length > request.limit
-    ) {
-      throw new Error('DB queryPage returned an invalid run-history page.');
-    }
-
-    /** @type {Record<string, any>[]} */
-    const directories = [];
-    let previousSortKey = startAfter;
-    const seenRunIds = new Set();
-    for (const raw of page.items) {
-      const directory = normalizeRunDirectoryRecord(raw, request.appId);
-      const sortKey = directory[SORT_KEY_NAME];
-      if (
-        (previousSortKey !== undefined &&
-          comparePortablePageKeys(sortKey, previousSortKey) <= 0) ||
-        seenRunIds.has(directory.ledger_run_id)
-      ) {
-        throw new ExecutionLedgerProjectionError(
-          directory.ledger_run_id,
-          'run directory page order',
-        );
-      }
-      previousSortKey = sortKey;
-      seenRunIds.add(directory.ledger_run_id);
-      directories.push(directory);
-    }
-    const nextStartAfter = page.nextStartAfter;
-    if (
-      nextStartAfter !== undefined &&
-      (typeof nextStartAfter !== 'string' ||
-        directories.length === 0 ||
-        nextStartAfter !== directories[directories.length - 1][SORT_KEY_NAME])
-    ) {
-      throw new Error('DB queryPage returned an invalid run-history cursor.');
-    }
-
-    const verified = [];
-    for (const directory of directories) {
-      verified.push(await readVerifiedRunDirectoryRow(directory, workloads));
-    }
-    return {
-      items: verified.map(createRunDirectoryPageItem),
-      ...(nextStartAfter === undefined
-        ? {}
-        : { nextCursor: createRunDirectoryCursor(scope, nextStartAfter) }),
-    };
-  }
-
-  /**
-   * @param {string} runId - Run identity.
-   * @returns {Promise<Record<string, any> | null>} - Current run projection after an event/projection verification.
-   */
-  async function getRun(runId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const state = await readVerifiedRun(normalizedRunId);
-    return state ? cloneJsonObject(state.run, 'run') : null;
-  }
-
-  /**
-   * @param {string} runId - Run identity.
-   * @param {string} invocationId - Invocation identity.
-   * @returns {Promise<Record<string, any> | null>} - Current invocation projection after verification.
-   */
-  async function getInvocation(runId, invocationId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const normalizedInvocationId = assertOpaqueId(invocationId, 'invocationId');
-    const state = await readVerifiedRun(normalizedRunId);
-    const invocation = state?.invocations.get(normalizedInvocationId);
-    return invocation ? cloneJsonObject(invocation, 'invocation') : null;
-  }
-
-  /**
-   * @param {string} runId - Run identity.
-   * @param {string} timerId - Timer identity.
-   * @returns {Promise<Record<string, any> | null>} - Verified timer snapshot.
-   */
-  async function getWorkflowTimer(runId, timerId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    assertWorkflowTimerId(timerId, 'timerId');
-    const normalizedTimerId = timerId;
-    const timer = (await readVerifiedRun(normalizedRunId))?.timers.get(
-      normalizedTimerId,
-    );
-    return timer ? cloneJsonObject(timer, 'workflow timer') : null;
-  }
-
-  /**
-   * @param {string} runId - Run identity.
-   * @param {string} signalWaitId - Signal-wait identity.
-   * @returns {Promise<Record<string, any> | null>} - Verified signal-wait snapshot.
-   */
-  async function getWorkflowSignalWait(runId, signalWaitId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    assertWorkflowSignalWaitId(signalWaitId, 'signalWaitId');
-    const normalizedWaitId = signalWaitId;
-    const wait = (await readVerifiedRun(normalizedRunId))?.signalWaits.get(
-      normalizedWaitId,
-    );
-    return wait ? cloneJsonObject(wait, 'workflow signal wait') : null;
-  }
-
-  /**
-   * @param {string} runId - Run identity.
-   * @param {string} deliveryId - Signal-delivery identity.
-   * @returns {Promise<Record<string, any> | null>} - Verified signal-delivery snapshot.
-   */
-  async function getWorkflowSignalDelivery(runId, deliveryId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const normalizedDeliveryId = assertOpaqueId(deliveryId, 'deliveryId');
-    const delivery = (
-      await readVerifiedRun(normalizedRunId)
-    )?.signalDeliveries.get(normalizedDeliveryId);
-    return delivery
-      ? cloneJsonObject(delivery, 'workflow signal delivery')
-      : null;
-  }
-
-  /**
-   * Read one manual invocation's immutable request and its exact creation
-   * actor after verifying the complete event stream, every projection, and
-   * the referenced request bytes. The creation actor is required when a
-   * resident owner replays `createManualRun`: changing it would change the
-   * immutable creation receipt instead of reaching the retained request.
-   * @param {string} runId - Run identity.
-   * @param {string} invocationId - Invocation identity.
-   * @returns {Promise<{run: Record<string, any>, invocation: Record<string, any>, request: {input: any, callerMetadata: Record<string, any>}, actor: {kind: string, id: string}} | null>} - Verified manual request authority, or null when the run or invocation does not exist.
-   */
-  async function readManualRunRequest(runId, invocationId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const normalizedInvocationId = assertOpaqueId(invocationId, 'invocationId');
-    const state = await readVerifiedRun(normalizedRunId);
-    const invocation = state?.invocations.get(normalizedInvocationId);
-    if (!state || !invocation) return null;
-
-    const creationEvent = state.events[0];
-    if (
-      state.run.trigger?.kind !== 'manual' ||
-      creationEvent?.sequence !== 1 ||
-      creationEvent?.type !== 'manual-run-created'
-    ) {
-      throw new ExecutionLedgerProjectionError(
-        normalizedRunId,
-        'manual run creation authority is unavailable',
-      );
-    }
-    const creation = eventSnapshots(creationEvent, normalizedRunId);
-    if (
-      creation.run.runId !== state.run.runId ||
-      creation.invocation.invocationId !== normalizedInvocationId ||
-      !hasSameCanonicalJson(
-        creation.invocation.requestRef,
-        invocation.requestRef,
-      )
-    ) {
-      throw new ExecutionLedgerProjectionError(
-        normalizedRunId,
-        'manual run creation authority disagrees with invocation',
-      );
-    }
-    const request = await createLedgerPayloadReader(
-      payloadStore,
-      normalizedRunId,
-    ).readActivityRequest(invocation.requestRef);
-    return {
-      run: cloneJsonObject(state.run, 'manual request run'),
-      invocation: cloneJsonObject(invocation, 'manual request invocation'),
-      request: {
-        input: cloneReferencedPayload(request.input, 'manual request input'),
-        callerMetadata: cloneJsonObject(
-          request.callerMetadata,
-          'manual request caller metadata',
-        ),
-      },
-      actor: {
-        kind: creationEvent.actor.kind,
-        id: creationEvent.actor.id,
-      },
-    };
-  }
-
-  /**
-   * @param {string} runId - Run identity.
-   * @param {string} invocationId - Invocation identity.
-   * @param {string} attemptId - Attempt identity.
-   * @returns {Promise<Record<string, any> | null>} - Current retained attempt projection after verification.
-   */
-  async function getAttempt(runId, invocationId, attemptId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const normalizedInvocationId = assertOpaqueId(invocationId, 'invocationId');
-    const normalizedAttemptId = assertOpaqueId(attemptId, 'attemptId');
-    const state = await readVerifiedRun(normalizedRunId);
-    const attempt = state?.attempts.get(
-      attemptMapKey(normalizedInvocationId, normalizedAttemptId),
-    );
-    return attempt ? cloneJsonObject(attempt, 'attempt') : null;
-  }
-
-  /**
-   * @param {string} runId - Run identity.
-   * @param {string} invocationId - Invocation identity.
-   * @param {string} effectId - Logical effect identity.
-   * @returns {Promise<Record<string, any> | null>} - Current retained effect projection after verification.
-   */
-  async function getEffect(runId, invocationId, effectId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const normalizedInvocationId = assertOpaqueId(invocationId, 'invocationId');
-    const normalizedEffectId = assertOpaqueId(effectId, 'effectId');
-    const state = await readVerifiedRun(normalizedRunId);
-    const effect = state?.effects.get(
-      effectMapKey(normalizedInvocationId, normalizedEffectId),
-    );
-    return effect ? cloneJsonObject(effect, 'effect') : null;
-  }
-
-  /**
-   * Read the immutable logical request and, when terminal, reverify and expose
-   * the exact Activity Protocol result that may be redelivered after response
-   * loss. A terminal projection alone is never sufficient authority: this
-   * method rehashes both payload references and reruns the versioned verifier.
-   * @param {string} runId - Run identity.
-   * @param {string} invocationId - Invocation identity.
-   * @param {string} effectId - Logical effect identity.
-   * @returns {Promise<{run: Record<string, any>, invocation: Record<string, any>, attempt: Record<string, any>, effect: Record<string, any>, request: Record<string, any>, outcome?: Record<string, any>, resultFrame?: Readonly<Record<string, any>>}|null>} - Verified resumable delivery state.
-   */
-  async function readManagedEffectDelivery(runId, invocationId, effectId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const normalizedInvocationId = assertOpaqueId(invocationId, 'invocationId');
-    const normalizedEffectId = assertOpaqueId(effectId, 'effectId');
-    const state = await readVerifiedRun(normalizedRunId);
-    const invocation = state?.invocations.get(normalizedInvocationId);
-    const effect = state?.effects.get(
-      effectMapKey(normalizedInvocationId, normalizedEffectId),
-    );
-    if (!state || !invocation || !effect) return null;
-    const attempt = state.attempts.get(
-      attemptMapKey(normalizedInvocationId, effect.requestedBy.attemptId),
-    );
-    if (!attempt) {
-      throw new ExecutionLedgerProjectionError(
-        normalizedRunId,
-        'managed effect attempt is unavailable',
-      );
-    }
-    const payloadReader = createLedgerPayloadReader(
-      payloadStore,
-      normalizedRunId,
-    );
-    const request = await payloadReader.readManagedEffectRequest(
-      effect.requestRef,
-    );
-    const result = {
-      run: cloneJsonObject(state.run, 'managed effect run'),
-      invocation: cloneJsonObject(invocation, 'managed effect invocation'),
-      attempt: cloneJsonObject(attempt, 'managed effect attempt'),
-      effect: cloneJsonObject(effect, 'managed effect'),
-      request: cloneJsonObject(request, 'managed effect request'),
-    };
-    if (
-      ![EffectStatus.COMPLETED, EffectStatus.FAILED].includes(effect.status)
-    ) {
-      return result;
-    }
-    if (!effect.outcomeRef || !effect.startedBy) {
-      throw new ExecutionLedgerProjectionError(
-        normalizedRunId,
-        'terminal managed effect lacks outcome authority',
-      );
-    }
-    const outcome = await payloadReader.readManagedEffectOutcome(
-      effect.outcomeRef,
-    );
-    try {
-      verifyManagedEffectOutcome(
-        effectVerifierRegistry,
-        effect,
-        request,
-        outcome,
-        'managed effect redelivery outcome',
-      );
-    } catch {
-      throw new ExecutionLedgerProjectionError(
-        normalizedRunId,
-        'managed effect redelivery evidence is invalid',
-      );
-    }
-    const resultFrame = validateActivityProtocolHostFrame(
-      {
-        protocol: ACTIVITY_PROTOCOL_NAME,
-        protocolVersion: ACTIVITY_PROTOCOL_VERSION,
-        type: 'effect-result',
-        attemptId: effect.startedBy.attemptId,
-        effectId: effect.effectId,
-        ok: outcome.ok,
-        ...(outcome.ok ? { result: outcome.result } : { error: outcome.error }),
-        substantiatedReplayProperties: outcome.substantiatedReplayProperties,
-        evidence: outcome.evidence,
-      },
-      'managed effect redelivery result',
-    );
-    return {
-      ...result,
-      outcome: cloneJsonObject(outcome, 'managed effect outcome'),
-      resultFrame,
-    };
-  }
-
-  /**
-   * Read and strictly normalize one auxiliary attempt-log entry. The ordinary
-   * run fold deliberately cannot see this separate partition.
-   * @param {ActivityAttemptLogScope} scope - Complete private attempt-log scope.
-   * @param {number} sequence - Activity Protocol component sequence.
-   * @returns {Promise<Readonly<Record<string, any>> | null>} - Canonical retained entry.
-   */
-  async function readActivityAttemptLogEntry(scope, sequence) {
-    const partition = createExecutionLedgerAttemptLogScope(scope);
-    const raw = await db.get({
-      tableName: resolvedTableName,
-      keyName: KEY_NAME,
-      keyValue: partition.attemptLogId,
-      sortKeyName: SORT_KEY_NAME,
-      sortKeyValue: getExecutionLedgerAttemptLogEntrySortKey(sequence),
-      consistentRead: true,
-    });
-    if (!raw) return null;
-    try {
-      return normalizeExecutionLedgerAttemptLogEntryRecord(raw, scope);
-    } catch {
-      throw new ExecutionLedgerProjectionError(
-        scope.runId,
-        'retained activity attempt-log entry is invalid',
-      );
-    }
-  }
-
-  /**
-   * Read and strictly normalize one auxiliary attempt-log head.
-   * @param {ActivityAttemptLogScope} scope - Complete private attempt-log scope.
-   * @returns {Promise<Readonly<Record<string, any>> | null>} - Canonical retained head.
-   */
-  async function readActivityAttemptLogHead(scope) {
-    const partition = createExecutionLedgerAttemptLogScope(scope);
-    const raw = await db.get({
-      tableName: resolvedTableName,
-      keyName: KEY_NAME,
-      keyValue: partition.attemptLogId,
-      sortKeyName: SORT_KEY_NAME,
-      sortKeyValue: getExecutionLedgerAttemptLogHeadSortKey(),
-      consistentRead: true,
-    });
-    if (!raw) return null;
-    try {
-      return normalizeExecutionLedgerAttemptLogHeadRecord(raw, scope);
-    } catch {
-      throw new ExecutionLedgerProjectionError(
-        scope.runId,
-        'retained activity attempt-log head is invalid',
-      );
-    }
-  }
-
-  /**
-   * Re-read, re-hash, and validate one retained log-frame payload.
-   * @param {ActivityAttemptLogScope} scope - Complete private attempt-log scope.
-   * @param {Readonly<Record<string, any>>} entry - Canonical retained entry.
-   * @returns {Promise<Readonly<Record<string, any>>>} - Exact validated log frame.
-   */
-  async function verifyActivityAttemptLogEntryPayload(scope, entry) {
-    try {
-      const verified = verifyPayloadBytes(
-        await payloadStore.readBytes(entry.payload_ref),
-        entry.payload_ref,
-        EXECUTION_LEDGER_ATTEMPT_LOG_PAYLOAD_SCHEMA,
-        'activity attempt-log payload verification',
-      );
-      const frame = validateActivityProtocolComponentFrame(
-        verified.value,
-        'retained activity attempt-log frame',
-      );
-      if (
-        frame.type !== 'log' ||
-        frame.attemptId !== scope.attemptId ||
-        frame.sequence !== entry.protocol_sequence ||
-        frame.level !== entry.level ||
-        encodeCanonicalJsonPayload(frame).byteLength !==
-          entry.canonical_payload_bytes
-      ) {
-        throw new TypeError(
-          'retained activity attempt-log frame does not match its entry.',
-        );
-      }
-      return frame;
-    } catch {
-      throw new ExecutionLedgerProjectionError(
-        scope.runId,
-        'retained activity attempt-log payload is invalid',
-      );
-    }
-  }
-
-  /**
-   * Read a stable bounded snapshot of the entire auxiliary hash chain and
-   * re-hash every retained payload. The head is only a compact mutation
-   * guard; it is not accepted as evidence for missing intermediate entries.
-   * @param {ActivityAttemptLogScope} scope - Complete private attempt-log scope.
-   * @returns {Promise<{head: Readonly<Record<string, any>>, entries: Readonly<Record<string, any>>[], frames: Readonly<Record<string, any>>[]} | null>} - Fully verified retained chain.
-   */
-  async function readVerifiedActivityAttemptLogChain(scope) {
-    const partition = createExecutionLedgerAttemptLogScope(scope);
-    for (let snapshotAttempt = 0; snapshotAttempt < 3; snapshotAttempt += 1) {
-      const firstHead = await readActivityAttemptLogHead(scope);
-      const rawEntries = await db.query({
-        tableName: resolvedTableName,
-        consistentRead: true,
-        keyConditions: [
-          pkEq(KEY_NAME, partition.attemptLogId),
-          skBegins(
-            SORT_KEY_NAME,
-            EXECUTION_LEDGER_ATTEMPT_LOG_ENTRY_SORT_KEY_PREFIX,
-          ),
-        ],
-      });
-      const secondHead = await readActivityAttemptLogHead(scope);
-      const stableHead =
-        firstHead === null
-          ? secondHead === null
-          : secondHead !== null && hasSameCanonicalJson(firstHead, secondHead);
-      if (!stableHead) continue;
-      if (rawEntries.length > EXECUTION_LEDGER_ATTEMPT_LOG_MAX_ENTRIES) {
-        throw new ExecutionLedgerProjectionError(
-          scope.runId,
-          'retained activity attempt-log contains too many entries',
-        );
-      }
-      /** @type {Readonly<Record<string, any>>[]} */
-      let entries;
-      try {
-        entries = rawEntries
-          .map((entry) =>
-            normalizeExecutionLedgerAttemptLogEntryRecord(entry, scope),
-          )
-          .sort((left, right) =>
-            left.protocol_sequence < right.protocol_sequence
-              ? -1
-              : left.protocol_sequence > right.protocol_sequence
-                ? 1
-                : 0,
-          );
-      } catch {
-        throw new ExecutionLedgerProjectionError(
-          scope.runId,
-          'retained activity attempt-log chain is invalid',
-        );
-      }
-      if (!firstHead) {
-        if (entries.length !== 0) {
-          throw new ExecutionLedgerProjectionError(
-            scope.runId,
-            'retained activity attempt-log entries lack a head',
-          );
-        }
-        return null;
-      }
-      if (entries.length !== firstHead.entry_count) {
-        throw new ExecutionLedgerProjectionError(
-          scope.runId,
-          'retained activity attempt-log entry count does not match its head',
-        );
-      }
-      /** @type {Readonly<Record<string, any>>[]} */
-      const frames = [];
-      let cumulativePayloadBytes = 0;
-      /** @type {Readonly<Record<string, any>> | null} */
-      let previous = null;
-      for (const entry of entries) {
-        if (
-          entry.previous_entry_id !== (previous?.entry_id || null) ||
-          (previous && entry.protocol_sequence <= previous.protocol_sequence)
-        ) {
-          throw new ExecutionLedgerProjectionError(
-            scope.runId,
-            'retained activity attempt-log hash chain is discontinuous',
-          );
-        }
-        cumulativePayloadBytes += entry.canonical_payload_bytes;
-        frames.push(await verifyActivityAttemptLogEntryPayload(scope, entry));
-        previous = entry;
-      }
-      if (
-        !previous ||
-        previous.protocol_sequence !== firstHead.last_protocol_sequence ||
-        previous.entry_id !== firstHead.last_entry_id ||
-        cumulativePayloadBytes !== firstHead.cumulative_payload_bytes
-      ) {
-        throw new ExecutionLedgerProjectionError(
-          scope.runId,
-          'retained activity attempt-log head does not match its hash chain',
-        );
-      }
-      return { head: firstHead, entries, frames };
-    }
-    throw new ExecutionLedgerConflictError(
-      scope.runId,
-      'activity attempt-log changed during bounded verification',
-    );
-  }
-
-  /**
-   * Rebuild the exact requested run and attempt, then expose one ascending
-   * page from a fully verified raw-log prefix. A continuation freezes the
-   * original prefix while still requiring every currently retained entry and
-   * payload to verify; valid later appends are deliberately outside its view.
-   * @param {{appId: string, runId: string, attemptId: string, limit?: number, cursor?: string}} options - Exact app-scoped page request.
-   * @returns {Promise<Readonly<{disclosure: 'application-sensitive-unredacted', scope: Readonly<Record<string, any>>, snapshot: Readonly<Record<string, any>>, items: Readonly<Record<string, any>>[], nextCursor?: string}> | null>} - Safe raw-log page, or null when the run/app/attempt does not match.
-   */
-  async function readActivityAttemptLogPage(options) {
-    const value = normalizeExecutionLedgerAttemptLogPageOptions(options);
-    const state = await readVerifiedRun(value.runId);
-    if (!state || state.run.appId !== value.appId) return null;
-
-    const matchingAttempts = [...state.attempts.values()].filter(
-      (candidate) => candidate.attemptId === value.attemptId,
-    );
-    if (matchingAttempts.length === 0) return null;
-    if (matchingAttempts.length !== 1) {
-      throw new ExecutionLedgerProjectionError(
-        value.runId,
-        'attempt identity is not unique within its run',
-      );
-    }
-    const attempt = matchingAttempts[0];
-    const invocation = state.invocations.get(attempt.invocationId);
-    if (
-      attempt.runId !== state.run.runId ||
-      attempt.appId !== state.run.appId ||
-      attempt.revisionId !== state.run.revisionId ||
-      !invocation ||
-      invocation.appId !== attempt.appId ||
-      invocation.revisionId !== attempt.revisionId ||
-      invocation.activityId !== attempt.activityId
-    ) {
-      throw new ExecutionLedgerProjectionError(
-        value.runId,
-        'activity attempt-log reader scope is inconsistent',
-      );
-    }
-
-    const scope = {
-      appId: attempt.appId,
-      revisionId: attempt.revisionId,
-      activityId: attempt.activityId,
-      runId: attempt.runId,
-      invocationId: attempt.invocationId,
-      attemptId: attempt.attemptId,
-      fencingToken: attempt.fencingToken,
-      generation: attempt.generation,
-      coordinatorEpoch: attempt.coordinatorEpoch,
-    };
-    const safeScope = normalizeExecutionLedgerAttemptLogPageScope({
-      appId: scope.appId,
-      revisionId: scope.revisionId,
-      activityId: scope.activityId,
-      runId: scope.runId,
-      invocationId: scope.invocationId,
-      attemptId: scope.attemptId,
-      generation: scope.generation,
-      coordinatorEpoch: scope.coordinatorEpoch,
-    });
-    const continuation = value.cursor
-      ? parseExecutionLedgerAttemptLogPageCursor(value.cursor, safeScope)
-      : null;
-    const chain = await readVerifiedActivityAttemptLogChain(scope);
-    if (chain && !Object.prototype.hasOwnProperty.call(attempt, 'startedAt')) {
-      throw new ExecutionLedgerProjectionError(
-        value.runId,
-        'never-started activity attempt retains logs',
-      );
-    }
-
-    const currentSnapshot = chain
-      ? {
-          entryCount: chain.head.entry_count,
-          cumulativePayloadBytes: chain.head.cumulative_payload_bytes,
-          lastSequence: chain.head.last_protocol_sequence,
-        }
-      : {
-          entryCount: 0,
-          cumulativePayloadBytes: 0,
-          lastSequence: null,
-        };
-    const snapshot = continuation?.snapshot || currentSnapshot;
-    const startIndex = continuation?.nextIndex || 0;
-    if (continuation) {
-      if (!chain || chain.entries.length < snapshot.entryCount) {
-        throw new TypeError(
-          'readActivityAttemptLogPage.cursor snapshot is unavailable.',
-        );
-      }
-      const prefix = chain.entries.slice(0, snapshot.entryCount);
-      const prefixLast = prefix.at(-1);
-      const cumulativePayloadBytes = prefix.reduce(
-        (total, entry) => total + entry.canonical_payload_bytes,
-        0,
-      );
-      if (
-        !prefixLast ||
-        prefixLast.protocol_sequence !== snapshot.lastSequence ||
-        cumulativePayloadBytes !== snapshot.cumulativePayloadBytes ||
-        chain.entries[startIndex - 1]?.protocol_sequence !==
-          continuation.previousSequence
-      ) {
-        throw new TypeError(
-          'readActivityAttemptLogPage.cursor does not match its retained prefix boundary.',
-        );
-      }
-    }
-
-    const endIndex = Math.min(startIndex + value.limit, snapshot.entryCount);
-    const items = chain
-      ? chain.entries.slice(startIndex, endIndex).map((entry, offset) => {
-          const frame = chain.frames[startIndex + offset];
-          return {
-            sequence: entry.protocol_sequence,
-            acceptedAt: entry.accepted_at,
-            level: frame.level,
-            message: frame.message,
-            fields: frame.fields,
-          };
-        })
-      : [];
-    const nextCursor =
-      chain && endIndex < snapshot.entryCount
-        ? createExecutionLedgerAttemptLogPageCursor({
-            scope: safeScope,
-            snapshot,
-            nextIndex: endIndex,
-            previousSequence: chain.entries[endIndex - 1].protocol_sequence,
-          })
-        : undefined;
-    return createExecutionLedgerAttemptLogPage({
-      disclosure: EXECUTION_LEDGER_ATTEMPT_LOG_DISCLOSURE,
-      scope: safeScope,
-      snapshot,
-      items,
-      ...(nextCursor ? { nextCursor } : {}),
-    });
-  }
-
-  /**
-   * Resolve an exact retained append before consulting current attempt state.
-   * This ordering lets a response-loss retry succeed after the attempt has
-   * since terminalized without allowing a new terminal-attempt append.
-   * @param {ActivityAttemptLogScope} scope - Complete private attempt-log scope.
-   * @param {Readonly<Record<string, any>>} requestedFrame - Caller-validated frame.
-   * @returns {Promise<{entry: Readonly<Record<string, any>>, head: Readonly<Record<string, any>>} | null>} - Exact replay, if retained.
-   */
-  async function readExactActivityAttemptLogReplay(scope, requestedFrame) {
-    const entry = await readActivityAttemptLogEntry(
-      scope,
-      requestedFrame.sequence,
-    );
-    if (!entry) return null;
-    const chain = await readVerifiedActivityAttemptLogChain(scope);
-    const entryIndex = chain?.entries.findIndex(
-      (candidate) => candidate.protocol_sequence === entry.protocol_sequence,
-    );
-    if (
-      !chain ||
-      entryIndex === undefined ||
-      entryIndex < 0 ||
-      !hasSameCanonicalJson(chain.entries[entryIndex], entry)
-    ) {
-      throw new ExecutionLedgerProjectionError(
-        scope.runId,
-        'retained activity attempt-log entry is not represented by its chain',
-      );
-    }
-    const retainedFrame = chain.frames[entryIndex];
-    if (!hasSameCanonicalJson(retainedFrame, requestedFrame)) {
-      throw new ExecutionLedgerConflictError(
-        scope.runId,
-        'activity attempt-log sequence was reused with different content',
-      );
-    }
-    return { entry, head: chain.head };
-  }
-
-  /**
-   * Append one raw Activity Protocol log frame to a fenced physical attempt's
-   * auxiliary partition. Positive component acknowledgement is authorized
-   * only after this method returns.
-   * @param {{appId: string, revisionId: string, activityId: string, runId: string, invocationId: string, attemptId: string, fencingToken: string, generation: number, coordinatorEpoch: number, frame: Record<string, any>}} options - Exact durable append request.
-   * @returns {Promise<{applied: boolean, attemptId: string, acknowledgedComponentSequence: number, entryId: string}>} - Durable append or exact replay result.
-   */
-  async function appendActivityAttemptLog(options) {
-    const value = cloneBoundedJsonObject(
-      options,
-      EXECUTION_LEDGER_MAX_REFERENCED_PAYLOAD_BYTES,
-      'appendActivityAttemptLog',
-    );
-    assertExactKeys(
-      value,
-      [
-        'appId',
-        'revisionId',
-        'activityId',
-        'runId',
-        'invocationId',
-        'attemptId',
-        'fencingToken',
-        'generation',
-        'coordinatorEpoch',
-        'frame',
-      ],
-      'appendActivityAttemptLog',
-    );
-    assertLogicalId(value.appId, 'appendActivityAttemptLog.appId');
-    assertApplicationRevisionId(
-      value.revisionId,
-      'appendActivityAttemptLog.revisionId',
-    );
-    assertLogicalId(value.activityId, 'appendActivityAttemptLog.activityId');
-    const runId = assertOpaqueId(value.runId, 'appendActivityAttemptLog.runId');
-    const invocationId = assertOpaqueId(
-      value.invocationId,
-      'appendActivityAttemptLog.invocationId',
-    );
-    const attemptId = assertOpaqueId(
-      value.attemptId,
-      'appendActivityAttemptLog.attemptId',
-    );
-    const fencingToken = assertOpaqueId(
-      value.fencingToken,
-      'appendActivityAttemptLog.fencingToken',
-    );
-    const generation = assertPositiveSafeInteger(
-      value.generation,
-      'appendActivityAttemptLog.generation',
-    );
-    const coordinatorEpoch = assertNonnegativeSafeInteger(
-      value.coordinatorEpoch,
-      'appendActivityAttemptLog.coordinatorEpoch',
-    );
-    const frame = validateActivityProtocolComponentFrame(
-      value.frame,
-      'appendActivityAttemptLog.frame',
-    );
-    if (frame.type !== 'log' || frame.attemptId !== attemptId) {
-      throw new TypeError(
-        'appendActivityAttemptLog.frame must be a log frame for the exact attempt.',
-      );
-    }
-    const scope = {
-      appId: value.appId,
-      revisionId: value.revisionId,
-      activityId: value.activityId,
-      runId,
-      invocationId,
-      attemptId,
-      fencingToken,
-      generation,
-      coordinatorEpoch,
-    };
-    const replay = await readExactActivityAttemptLogReplay(scope, frame);
-    if (replay) {
-      return {
-        applied: false,
-        attemptId,
-        acknowledgedComponentSequence: frame.sequence,
-        entryId: replay.entry.entry_id,
-      };
-    }
-
-    const state = await readVerifiedRun(runId);
-    if (!state) {
-      throw new ExecutionLedgerConflictError(
-        runId,
-        'activity attempt is not current and STARTED for log append',
-      );
-    }
-    const invocation = state.invocations.get(invocationId);
-    const attempt = state.attempts.get(attemptMapKey(invocationId, attemptId));
-    if (
-      state.run.appId !== scope.appId ||
-      state.run.revisionId !== scope.revisionId ||
-      state.run.status !== RunStatus.RUNNING ||
-      !invocation ||
-      invocation.appId !== scope.appId ||
-      invocation.revisionId !== scope.revisionId ||
-      invocation.activityId !== scope.activityId ||
-      invocation.status !== InvocationStatus.RUNNING ||
-      !attempt ||
-      attempt.appId !== scope.appId ||
-      attempt.revisionId !== scope.revisionId ||
-      attempt.activityId !== scope.activityId ||
-      attempt.status !== AttemptStatus.STARTED
-    ) {
-      throw new ExecutionLedgerConflictError(
-        runId,
-        'activity attempt is not current and STARTED for log append',
-      );
-    }
-    assertCurrentAttemptFence(
-      attempt,
-      { fencingToken, generation, coordinatorEpoch },
-      runId,
-    );
-
-    const verifiedChain = await readVerifiedActivityAttemptLogChain(scope);
-    const currentHead = verifiedChain?.head || null;
-    if (currentHead && frame.sequence <= currentHead.last_protocol_sequence) {
-      // An identical racing append may have committed after the first replay
-      // read but before this head read.
-      const racedReplay = await readExactActivityAttemptLogReplay(scope, frame);
-      if (racedReplay) {
-        return {
-          applied: false,
-          attemptId,
-          acknowledgedComponentSequence: frame.sequence,
-          entryId: racedReplay.entry.entry_id,
-        };
-      }
-      throw new ExecutionLedgerConflictError(
-        runId,
-        'activity attempt-log sequence did not increase',
-      );
-    }
-    const canonicalPayloadBytes = encodeCanonicalJsonPayload(frame).byteLength;
-    if (
-      currentHead &&
-      (currentHead.entry_count >= EXECUTION_LEDGER_ATTEMPT_LOG_MAX_ENTRIES ||
-        currentHead.cumulative_payload_bytes + canonicalPayloadBytes >
-          EXECUTION_LEDGER_ATTEMPT_LOG_MAX_CUMULATIVE_PAYLOAD_BYTES)
-    ) {
-      throw new RangeError(
-        'activity attempt-log append exceeds its retained attempt budget.',
-      );
-    }
-    const payloadRef = await putVerifiedPayload(payloadStore, {
-      value: frame,
-      payloadSchema: EXECUTION_LEDGER_ATTEMPT_LOG_PAYLOAD_SCHEMA,
-      label: 'activity attempt-log frame',
-    });
-    if (payloadRef.size !== canonicalPayloadBytes) {
-      throw new ExecutionLedgerProjectionError(
-        runId,
-        'activity attempt-log payload size changed during publication',
-      );
-    }
-    const acceptedAt = assertNonnegativeSafeInteger(
-      now(),
-      'appendActivityAttemptLog acceptedAt',
-    );
-    const entry = createExecutionLedgerAttemptLogEntryRecord({
-      scope,
-      sequence: frame.sequence,
-      level: frame.level,
-      payloadRef,
-      canonicalPayloadBytes,
-      acceptedAt,
-      previousEntryId: currentHead?.last_entry_id || null,
-    });
-    const nextHead = currentHead
-      ? advanceExecutionLedgerAttemptLogHeadRecord({
-          scope,
-          previousHead: currentHead,
-          entry,
-        })
-      : createInitialExecutionLedgerAttemptLogHeadRecord({ scope, entry });
-    try {
-      await commitAttemptLog({ scope, attempt, entry, currentHead, nextHead });
-    } catch (error) {
-      if (!isConditionalCheckFailed(error)) throw error;
-      const racedReplay = await readExactActivityAttemptLogReplay(scope, frame);
-      if (racedReplay) {
-        return {
-          applied: false,
-          attemptId,
-          acknowledgedComponentSequence: frame.sequence,
-          entryId: racedReplay.entry.entry_id,
-        };
-      }
-      await assertCurrentCoordinatorAuthority();
-      throw new ExecutionLedgerConflictError(
-        runId,
-        'activity attempt-log append lost its fence or ordering race',
-      );
-    }
-
-    const retained = await readExactActivityAttemptLogReplay(scope, frame);
-    if (!retained || !hasSameCanonicalJson(retained.entry, entry)) {
-      throw new ExecutionLedgerProjectionError(
-        runId,
-        'accepted activity attempt-log entry is unavailable',
-      );
-    }
-    return {
-      applied: true,
-      attemptId,
-      acknowledgedComponentSequence: frame.sequence,
-      entryId: retained.entry.entry_id,
-    };
-  }
-
-  /**
-   * Rebuild and rehash one exact app-scoped run, then return only its
-   * sensitive logical values and polling state. No payload reference,
-   * transcript, evidence, fence, actor, or storage identity crosses this
-   * boundary.
-   * @param {{appId: string, runId: string}} options - Exact app/run scope.
-   * @returns {Promise<Readonly<{scope: Readonly<{appId: string, revisionId: string, runId: string}>, snapshot: Readonly<{runKind: string, status: string, version: number, lastSequence: number}>, outputs: Readonly<Array<Readonly<{stepId: string, stepIndex: number, value: any}>>>, terminal: Readonly<{type: string, result?: any, error?: Record<string, any>}> | null}> | null>} - Verified bounded value snapshot or missing scope.
-   */
-  async function readRunOutput(options) {
-    const value = cloneBoundedJsonObject(
-      options,
-      EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
-      'readRunOutput',
-    );
-    assertExactKeys(value, ['appId', 'runId'], 'readRunOutput');
-    assertLogicalId(value.appId, 'readRunOutput.appId');
-    const runId = assertOpaqueId(value.runId, 'readRunOutput.runId');
-    if (!(await hasRunProjectionAppScope(runId, value.appId))) return null;
-    const state = await readVerifiedRun(runId);
-    if (!state || state.run.appId !== value.appId) return null;
-
-    const payloadReader = createLedgerPayloadReader(payloadStore, runId);
-    const resolvedOutputs = state.workflowCursor
-      ? await readWorkflowCursorOutputs(state.workflowCursor, payloadReader)
-      : [];
-    if (
-      (state.run.trigger.kind === 'workflow') !==
-      Boolean(state.workflowCursor)
-    ) {
-      throw new ExecutionLedgerProjectionError(
-        runId,
-        'run output workflow scope is inconsistent',
-      );
-    }
-    const outputs = resolvedOutputs.map(({ binding, payload }) => ({
-      stepId: binding.stepId,
-      stepIndex: binding.stepIndex,
-      value: payload.value,
-    }));
-    const terminal = await readVerifiedRunOutputTerminal(
-      state,
-      resolvedOutputs,
-      payloadReader,
-    );
-    const snapshot = cloneBoundedJsonObject(
-      {
-        scope: {
-          appId: state.run.appId,
-          revisionId: state.run.revisionId,
-          runId: state.run.runId,
-        },
-        snapshot: {
-          runKind: state.run.trigger.kind,
-          status: state.run.status,
-          version: state.run.version,
-          lastSequence: state.run.lastSequence,
-        },
-        outputs,
-        terminal,
-      },
-      EXECUTION_LEDGER_RUN_OUTPUT_MAX_BYTES,
-      'execution-ledger run output',
-    );
-    return deepFreezeJson(snapshot);
-  }
-
-  /**
-   * @param {string} runId - Run identity.
-   * @returns {Promise<Record<string, any>[]>} - Immutable event stream after verification.
-   */
-  async function getEvents(runId) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const state = await readVerifiedRun(normalizedRunId);
-    return state
-      ? state.events.map((event) => cloneJsonObject(event, 'event'))
-      : [];
-  }
-
-  /**
-   * Verify and expose a fully rebuilt run view for recovery/inspection. A
-   * projection mismatch rejects rather than authorizing any later mutation.
-   * @param {string} runId - Run identity.
-   * @param {import('./records/workload-health.js').WorkloadScan} [workloads] - Collects declared progress when this fold sees a terminal run. The returned view never contains it.
-   * @returns {Promise<{head: Record<string, any>, run: Record<string, any>, workflowCursor?: Record<string, any>, invocations: Record<string, any>[], timers: Record<string, any>[], signalWaits: Record<string, any>[], signalDeliveries: Record<string, any>[], attempts: Record<string, any>[], effects: Record<string, any>[], events: Record<string, any>[]}|null>} - Rebuilt run view.
-   */
-  async function rebuildRun(runId, workloads) {
-    const normalizedRunId = assertOpaqueId(runId, 'runId');
-    const payloadReader = createLedgerPayloadReader(
-      payloadStore,
-      normalizedRunId,
-    );
-    const state = await readVerifiedRun(normalizedRunId, payloadReader);
-    if (!state) return null;
-    await observeWorkloadState(workloads, state, payloadReader);
-    return {
-      head: cloneJsonObject(state.head, 'run head'),
-      run: cloneJsonObject(state.run, 'run'),
-      ...(state.workflowCursor
-        ? {
-            workflowCursor: cloneJsonObject(
-              state.workflowCursor,
-              'workflow cursor',
-            ),
-          }
-        : {}),
-      invocations: [...state.invocations.values()]
-        .sort((left, right) =>
-          left.invocationId < right.invocationId
-            ? -1
-            : left.invocationId > right.invocationId
-              ? 1
-              : 0,
-        )
-        .map((invocation) => cloneJsonObject(invocation, 'invocation')),
-      timers: [...state.timers.values()]
-        .sort((left, right) => left.timerId.localeCompare(right.timerId))
-        .map((timer) => cloneJsonObject(timer, 'workflow timer')),
-      signalWaits: [...state.signalWaits.values()]
-        .sort((left, right) =>
-          left.signalWaitId.localeCompare(right.signalWaitId),
-        )
-        .map((wait) => cloneJsonObject(wait, 'workflow signal wait')),
-      signalDeliveries: [...state.signalDeliveries.values()]
-        .sort((left, right) => left.deliveryId.localeCompare(right.deliveryId))
-        .map((delivery) =>
-          cloneJsonObject(delivery, 'workflow signal delivery'),
-        ),
-      attempts: [...state.attempts.values()]
-        .sort((left, right) =>
-          left.attemptId < right.attemptId
-            ? -1
-            : left.attemptId > right.attemptId
-              ? 1
-              : 0,
-        )
-        .map((attempt) => cloneJsonObject(attempt, 'attempt')),
-      effects: [...state.effects.values()]
-        .sort((left, right) => {
-          const leftKey = effectMapKey(left.invocationId, left.effectId);
-          const rightKey = effectMapKey(right.invocationId, right.effectId);
-          return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
-        })
-        .map((effect) => cloneJsonObject(effect, 'effect')),
-      events: state.events.map((event) => cloneJsonObject(event, 'event')),
-    };
   }
 
   /**

@@ -123,6 +123,14 @@ export const SUPPORTED_WORKFLOW_ACTIVITY_TERMINAL_TYPES = new Set([
   'protocol-failed',
 ]);
 
+// Only these statuses have an output terminal. Retirement ends scheduling,
+// but never invents an activity result.
+export const TERMINAL_RUN_STATUSES = new Set([
+  RunStatus.COMPLETED,
+  RunStatus.FAILED,
+  RunStatus.CANCELLED,
+]);
+
 export const ACTIVITY_EVIDENCE_PAYLOAD_SCHEMA =
   'wharfie.execution.activity-evidence.v1';
 
