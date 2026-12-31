@@ -671,7 +671,7 @@ async function foldAndVerifyRun(
 
 /**
  * @typedef {{
- *   db: Pick<import('../../storage/base.js').DBClient,'get'|'query'>,
+ *   db: Pick<import('../../storage/base.js').DBClient, 'get' | 'query'>,
  *   resolvedTableName: string,
  *   payloadStore: Parameters<typeof import('./payloads.js').createLedgerPayloadReader>[0],
  *   effectVerifierRegistry: ReturnType<typeof import('../records/execution-ledger-contract.js').normalizeEffectEvidenceVerifiers>,
