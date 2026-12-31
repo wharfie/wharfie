@@ -7,6 +7,8 @@ use std::{
     process::Command,
 };
 
+mod registered;
+
 struct Fixture {
     temp: tempfile::TempDir,
     app: PathBuf,

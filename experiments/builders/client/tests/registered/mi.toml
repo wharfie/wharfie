@@ -1,0 +1,23 @@
+[package]
+name = "marginal-intelligence"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "mi"
+path = "dispatcher/src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+wharfie-app = { git = "https://github.com/wharfie/wharfie.git", rev = "f1c396428850b2c00190f431dba2e8acb0d7d942" }
+wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", rev = "f1c396428850b2c00190f431dba2e8acb0d7d942", features = ["mcp"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+strip = true

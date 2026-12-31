@@ -182,6 +182,9 @@ impl Job {
                 && plan.placement == cfg.placement,
             "damaged SSH request"
         );
+        if let Some(project) = &cfg.project {
+            plan.manifest.registered(&project.manifest, &project.lock)?;
+        }
         let approval = Approval {
             policy: recipe.approval.into(),
             registration: record.registration.clone(),
@@ -268,12 +271,8 @@ pub fn outstanding(state: &Path) -> Result<Value> {
     Ok(json!({"kind":"wharfie.builder.ssh.list","schemaVersion":1,"jobs":jobs}))
 }
 
-fn capture(root: &Path, cfg: &Config) -> Result<(snapshot::Snapshot, BTreeSet<String>)> {
-    ensure!(
-        cfg.project.is_none(),
-        "expected the count-words registration"
-    );
-    let mut snap = snapshot::capture(root, cfg.profile.max_bytes)?;
+fn count_words(root: &Path, limit: usize) -> Result<snapshot::Snapshot> {
+    let snap = snapshot::capture(root, limit)?;
     snap.manifest.dispatchable()?;
     let files = &snap.manifest.files;
     ensure!(
@@ -287,6 +286,15 @@ fn capture(root: &Path, cfg: &Config) -> Result<(snapshot::Snapshot, BTreeSet<St
         app.is_object() && app.get("target").is_none_or(Value::is_object),
         "invalid app manifest"
     );
+    Ok(snap)
+}
+
+fn capture(root: &Path, cfg: &Config) -> Result<(snapshot::Snapshot, BTreeSet<String>)> {
+    let limit = cfg.profile.max_bytes;
+    let mut snap = match &cfg.project {
+        Some(p) => snapshot::capture_marginal(root, limit, &p.manifest, &p.lock)?,
+        None => count_words(root, limit)?,
+    };
     let excluded = snap.manifest.redact_exclusions();
     Ok((snap, excluded))
 }
