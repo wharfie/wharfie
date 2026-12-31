@@ -13,6 +13,9 @@ const docsToCheck = [
   'docs/guides/golden-path.md',
   'docs/guides/quickstart.md',
   'docs/guides/cli-reference.md',
+  'docs/guides/rust-applications.md',
+  'docs/guides/rust-operations.md',
+  'docs/guides/preview-release.md',
   'docs/guides/installation.md',
   'docs/guides/application-structure.md',
   'contributing/FAQ.md',
@@ -54,8 +57,14 @@ const staleClaims = [
 
 describe('docs command surface', () => {
   it('does not advertise unsupported command groups in public docs', async () => {
+    const paths = [...docsToCheck];
+    for await (const file of fsp.glob('docs/guides/{cli,rust}/**/*.md', {
+      cwd: repoRoot,
+    })) {
+      paths.push(file);
+    }
     const contents = await Promise.all(
-      docsToCheck.map((relativePath) =>
+      paths.map((relativePath) =>
         fsp.readFile(path.join(repoRoot, relativePath), 'utf8'),
       ),
     );
@@ -103,7 +112,11 @@ describe('docs command surface', () => {
     const source = `git = "https://github.com/wharfie/wharfie.git", tag = "v${publishedVersion}"`;
     expect(rustGuide).toContain(`wharfie-app = { ${source} }`);
     expect(rustGuide).toContain(`wharfie-resident = { ${source} }`);
-    expect(rustGuide).toContain(
+    const mcpGuide = await fsp.readFile(
+      path.join(repoRoot, 'docs/guides/rust/mcp.md'),
+      'utf8',
+    );
+    expect(mcpGuide).toContain(
       `wharfie-resident = { ${source}, features = ["mcp"] }`,
     );
     expect(installationDoc).toContain('not ready for production use');
