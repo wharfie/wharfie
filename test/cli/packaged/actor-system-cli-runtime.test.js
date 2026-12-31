@@ -152,6 +152,80 @@ describe('packaged application dispatch', () => {
     ).toHaveLength(1);
   });
 
+  it('renders both ordered help trees without resolving identity or loading an application', async () => {
+    const { createProgram } = await import(ACTOR_SYSTEM_CLI_IMPORT);
+    const { createSourceOpsCommand } = await import(SOURCE_OPS_CLI_IMPORT);
+    const load = jest.fn(async () => {
+      throw new Error('Help must not request a runtime binding.');
+    });
+    const packaged = createProgram({
+      resolveExpectedIdentity: load,
+      loadDeveloperCliModule: load,
+      loadDurableRunExecution: load,
+      loadDurableSubmitExecution: load,
+      loadDurableWorkerExecution: load,
+      loadDurableWorkflowRunExecution: load,
+      loadDurableWorkflowStartExecution: load,
+      loadSystemdUserServiceOperator: load,
+    });
+    const source = createSourceOpsCommand();
+    for (const root of [source, packaged]) {
+      for (const command of collectCommandTree(root)) command.helpInformation();
+    }
+    expect(load).not.toHaveBeenCalled();
+    const ledger = [
+      'inspect',
+      'recover',
+      'retire-unknown',
+      'reconcile',
+      'reconcile-effect',
+      'retry-effect',
+      'cancel',
+    ];
+    /** @param {import('commander').Command} command */
+    const name = (command) => command.name();
+    expect(source.commands.map(name)).toEqual([
+      'status',
+      'doctor',
+      'list',
+      'logs',
+      'output',
+      'coordinator',
+      ...ledger,
+      'signal',
+      'run',
+      'run-now',
+      'start',
+      'submit',
+      'admission',
+      'worker',
+    ]);
+    expect(packaged.commands.map(name)).toEqual([
+      'manifest',
+      'metadata',
+      'inputs',
+      'status',
+      'doctor',
+      'run',
+      'run-now',
+      'activity',
+      'start',
+      'submit',
+      'worker',
+      'admission',
+      'list',
+      'logs',
+      'output',
+      'backup',
+      'restore',
+      'coordinator',
+      ...ledger,
+      'signal',
+      'service',
+      'deployment',
+    ]);
+  });
+
   it('owns one fresh complete command tree in every packaged program', async () => {
     const { createProgram } = await import(ACTOR_SYSTEM_CLI_IMPORT);
     const first = createProgram();
