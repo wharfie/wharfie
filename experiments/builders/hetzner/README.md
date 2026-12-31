@@ -100,10 +100,10 @@ This probes the pinned worker without source, enables a clean baseline and
 rechecks the preview before checking the same clean commit through `mi`.
 Reserve the fresh pairing for this proof until both checks finish.
 Require an enabled baseline and a settled, non-stale pass on the expected
-revision. The operator inspects the two new native IDs, requires distinct
-winning attempts on the same snapshot, and records both receipts, the
-approved digest, results and elapsed times in private
-`<name>/proof.json`. An interrupted proof must be reconciled, never blindly
+revision. The operator inspects the two new native IDs and matches each receipt
+to the dispatcher's attempt. It requires distinct winners on the same snapshot
+and records both receipts, the approved digest, results and elapsed times in
+private `<name>/proof.json`. An interrupted proof must be reconciled, never blindly
 repeated. For recovery, set `MI_HOME` to the private `<name>/dispatch` directory
 under `~/.config/wharfie-builder` and use the installed `mi builder status` and
 `mi builder reconcile ID` in the original repository.
@@ -163,7 +163,11 @@ recorded server, IP, firewall and public key, in order. `closed` requires a
 final inventory showing all four absent. Local keys and records remain in
 the private session directory.
 
-The host timer stops new work; only the controller can end billing. A sleeping
+For a lease created before the worker cutoff was introduced, keep the original
+`profile.json`, native state and installed binaries. The operator can use that
+pairing for retirement only. Start a new lease for any new work.
+
+The host cutoff stops new work; only the controller can end billing. A sleeping
 Mac, changed public IP, lost credentials, missing state or ambiguous job can
 delay deletion. Restore access and resume `watch` on the same state. It
 rechecks overdue transitions immediately. Do not discard the ledger or delete

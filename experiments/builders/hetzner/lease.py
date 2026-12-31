@@ -67,7 +67,7 @@ def plan(args, api):
                quote=quote(api, args.size), binding=api.binding, excluded=baseline(api),
                repo=str(repo), revision=revision, project=marginal_project(read_marginal(repo)),
                candidate=str(candidate), commit=info['source'], sums=args.sums,
-               install=sha(regular(HERE / 'install.sh', 16384)), lifetime=LIFETIME,
+               install=sha(regular(HERE / 'install.sh', 16384)), lifetime=LIFETIME, admitUntil=True,
                idle=IDLE, receiptRetention=86400, slots=2, expires=int(time.time()) + 600)
     rules(doc)
     for name, file in (('mi', args.mi), ('builder', args.builder)):
@@ -86,9 +86,11 @@ def plan(args, api):
 
 def expiration(state, host, now, close):
     if state['phase'] in ('creating', 'allocated', 'installing'):
-        # No controller registration has ever been exposed in these phases.
         if close or now >= state['deadline']:
-            state['phase'] = 'deleting'
+            # Before the pairing journal, an interrupted import could leave
+            # a published profile in the installing phase.
+            exposed = state['phase'] == 'installing' and (host.directory / 'profile.json').exists()
+            state['phase'] = 'draining' if exposed else 'deleting'
         return
     if state['phase'] in ('pairing', 'ready'):
         if not close and now < state['deadline']:
@@ -193,6 +195,7 @@ def execute(args):
         else:
             require(phase in ('allocated', 'installing', 'pairing', 'ready') and now < state['deadline'],
                     'outside pilot window')
+            require(doc.get('admitUntil') is True, 'older pilot: retire with the original pairing')
             address = cloud.address()
             require(state.get('address', address) == address, 'IPv4 changed')
             if args.command == 'install':

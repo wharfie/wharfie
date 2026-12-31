@@ -149,19 +149,16 @@ impl Wait {
             if !checking || row["state"] == "unknown" {
                 return Ok(row);
             }
-            if let Some(items) = diagnostics {
-                if items.len() > seen.len() {
-                    let location =
-                        if env::current_dir().is_ok_and(|root| store::current(job, &root)) {
-                            "current"
-                        } else {
-                            "stale"
-                        };
-                    for item in &items[seen.len()..] {
-                        diagnostic(job, item, location, self.json)?;
-                    }
-                    seen.clone_from(items);
+            if let Some(items) = diagnostics.filter(|items| items.len() > seen.len()) {
+                let location = if env::current_dir().is_ok_and(|root| store::current(job, &root)) {
+                    "current"
+                } else {
+                    "stale"
+                };
+                for item in &items[seen.len()..] {
+                    diagnostic(job, item, location, self.json)?;
                 }
+                seen.clone_from(items);
             }
             if op == "inspect" && wire::terminal(&row) {
                 return Ok(row);

@@ -83,7 +83,7 @@ class LeaseTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.dir = Path(temp.name).resolve()
         self.api = Project()
-        self.plan = dict(name='mi-' + 'a' * 24, admin=PUBLIC, controller=PUBLIC, source='1.1.1.1',
+        self.plan = dict(name='mi-' + 'a' * 24, admin=PUBLIC, controller=PUBLIC, source='1.1.1.1', admitUntil=True,
                          excluded=cloud.baseline(self.api),
                          binding=self.api.binding, quote=cloud.quote(self.api, 'cpx42'), repo=str(self.dir))
         self.state = dict(phase='creating', ids={}, deadline=2**40, plan=self.plan, removed=[])
@@ -212,6 +212,34 @@ class LeaseTests(unittest.TestCase):
             native.return_value = encode(dict(jobs=[]))
             self.assertEqual(host.retire(), dict(state='draining'))
         self.assertEqual(host.operator.call_count, 3)
+
+    def test_pre_cutoff_pairing_can_only_be_recovered_for_retirement(self):
+        self.state.update(phase='installing', address='192.0.2.22')
+        self.state['pin'] = node.pin(self.state, KEY)
+        self.plan['project'] = marginal_project({'Cargo.toml': b'toml', 'Cargo.lock': b'lock'})
+        host = node.Host(self.dir, self.state)
+        host.stop_sends = Mock()
+        host.operator = Mock(return_value=dict(state='draining'))
+        profile = dict(schemaVersion=2, host=self.state['address'], port=22, user='builder',
+                       public_key=PUBLIC, placement='host-' + self.plan['name'], slots=2, builds=False,
+                       project=self.plan['project'], seed='a' * 64,
+                       profile=dict(destination=self.state['pin']['fingerprint'], image='b' * 64,
+                                    target='x86_64-unknown-linux-gnu', max_seconds=180, max_bytes=1048576,
+                                    micros_per_second=node.registered_rate(self.plan['quote'])))
+        lease.write(self.dir / 'profile.json', profile)
+        lease.expiration(self.state, host, 100, close=True)
+        self.assertEqual(self.state['phase'], 'draining')
+        with self.assertRaisesRegex(ValueError, 'journaled'):
+            host.retire()
+        del self.plan['admitUntil']
+        lease.write(self.dir / 'profile.json', dict(profile, placement='host-other'))
+        with self.assertRaisesRegex(ValueError, 'registration'):
+            host.retire()
+        host.operator.assert_not_called()
+        lease.write(self.dir / 'profile.json', profile)
+        self.assertEqual(host.retire(), dict(state='draining'))
+        self.assertEqual(self.state['registration'], profile)
+        host.stop_sends.assert_called_once()
 
     def test_interrupted_archive_rechecks_settlement_and_preserves_job_history(self):
         self.cloud.create()
@@ -414,19 +442,20 @@ class LeaseTests(unittest.TestCase):
         self.plan.update(revision='tip', project=dict(bin='mi'))
         host = node.Host(self.dir, self.state)
         passed = dict(enabled=True, state='passed', settled=True, stale=False, revision='tip')
-        host.mi = Mock(return_value=passed)
+        host.mi = Mock(return_value=dict(passed, attempt='second'))
         records = {k: dict(submission=k) for k in ('first', 'second')}
 
-        def receipt(key, source='snapshot', certified=True):
+        def receipt(key, source='snapshot', certified=True, attempt=None):
             return dict(state='complete', outcome='success', certified=certified,
                         check=dict(kind='wharfie.builder.check.v2', project=self.plan['project'],
-                                   submission=key, attempt=key, source=source))
+                                   submission=key, attempt=attempt or key, source=source))
 
         for jobs, last, error in [({'first': records['first']}, None, 'one new'),
                                   (records, receipt('second', certified=False), 'live pilot'),
+                                  (records, receipt('second', attempt='other'), 'live pilot'),
                                   (records, receipt('second', source='other'), 'same snapshot'),
                                   (records, receipt('second'), None)]:
-            host.grant = Mock(side_effect=[passed, dict(digest='approved', baseline='tip')])
+            host.grant = Mock(side_effect=[dict(passed, attempt='first'), dict(digest='approved', baseline='tip')])
             host.native_records = Mock(side_effect=[{}, {'first': records['first']}, jobs])
             host.inspect = Mock(side_effect=[receipt('first'), last])
             if error:

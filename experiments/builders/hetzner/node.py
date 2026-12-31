@@ -111,6 +111,12 @@ class Host:
 
     def registration(self):
         result = decode(self.ssh('cat /root/wharfie-pilot/profile.json'))
+        self.validate_registration(result)
+        self.paired.mkdir(mode=0o700, exist_ok=True)
+        self.store.mkdir(mode=0o700, exist_ok=True)
+        return result
+
+    def validate_registration(self, result):
         name = self.plan['name']
         expected = dict(schemaVersion=2, host=self.state['address'], port=22, user='builder',
                         public_key=self.state['pin']['key'])
@@ -122,9 +128,6 @@ class Host:
                 and config['profile']['micros_per_second'] == registered_rate(self.plan['quote'])
                 and config['profile']['destination'] == self.state['pin']['fingerprint']
                 and config.get('seed'), 'unexpected host registration')
-        self.paired.mkdir(mode=0o700, exist_ok=True)
-        self.store.mkdir(mode=0o700, exist_ok=True)
-        return result
 
     def pair(self):
         name = self.plan['name']
@@ -201,6 +204,7 @@ class Host:
         # The pinned native client validates the full receipt and its lifetime.
         require(row['state'] == 'complete' and row['outcome'] == 'success' and row['certified'] is True
                 and row['check']['kind'] == 'wharfie.builder.check.v2'
+                and row['check']['attempt'] == result['attempt']
                 and row['check']['project'] == self.plan['project'], 'missing live pilot receipt')
         return row['check']
 
@@ -230,7 +234,7 @@ class Host:
                 'expected independent checks of the same snapshot')
         return dict(baseline=baseline, combined=result, checks=[first, second], grant=consent,
                     baselineSeconds=round(elapsed, 3),
-                    combinedSeconds=round(finished - combined, 3), totalSeconds=round(finished - started, 3))
+                    combinedSeconds=round(finished - combined, 3), totalSeconds=round(time.monotonic() - started, 3))
 
     def operator(self, script):
         return decode(self.ssh(f'cd {TOOLS} && runuser -u builder -- /usr/bin/python3 -E -s -B -',
@@ -261,6 +265,7 @@ print(json.dumps(dict(count=count, busy=busy)))
     def ledger_script(self):
         config = {k: v for k, v in self.state['registration'].items()
                   if k not in ('schemaVersion', 'host', 'port', 'user', 'public_key')}
+        cutoff = int(self.state['deadline']) if self.plan.get('admitUntil') is True else None
         return f'''
 from pathlib import Path
 from dispatch import encode
@@ -269,11 +274,19 @@ from host.register import drained
 from worker import require, sha
 root = Path("{STATE}")
 service = Supervisor(root)
-require(sha(encode(service.config)) == "{sha(encode(config))}" and service.admit_until == {int(self.state['deadline'])},
+require(sha(encode(service.config)) == "{sha(encode(config))}" and getattr(service, 'admit_until', None) == {cutoff},
         "wrong pilot service")
 '''
 
     def retire(self):
+        # Pre-cutoff pilots saved the original exported profile separately.
+        # Recover it only for shutdown, never to enable new work.
+        if 'registration' not in self.state:
+            require('admitUntil' not in self.plan and self.state['phase'] in ('draining', 'archiving'),
+                    'missing journaled registration')
+            saved = decode(regular(self.directory / 'profile.json', 8192))
+            self.validate_registration(saved)
+            self.state['registration'] = saved
         # Even if one side is unreachable, close admissions on the other.
         # Neither failure allows the caller to progress to deletion.
         try:
@@ -291,6 +304,9 @@ print(encode(drained(root)).decode())
 import time
 until = drained(root)['last_receipt_expiry']
 require(until is None or time.time() >= until, "worker still retaining receipts")
+require(not service.db.execute("""SELECT 1 FROM jobs WHERE state='complete'
+        AND outcome IN ('success','compile-error') AND deadline > ? LIMIT 1""",
+        (time.time() - 86400,)).fetchone(), "check retention has not elapsed")
 print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER BY submission")]).decode())
 ''')
         require(isinstance(rows, list) and len(rows) >= self.state.get('count', 0)
