@@ -458,7 +458,8 @@ describe('LMDB open choke point', () => {
       'scripts/application-state-readiness-proof.js': 1,
       // Static path constant for the dependency guard; no adapter load.
       'scripts/layout/dependencies.js': 1,
-      'scripts/verify-package-sea.js': 2,
+      'scripts/packaging/sea/installed-ledger.js': 1,
+      'scripts/packaging/sea/installed-store.js': 1,
       'scripts/verify-systemd-user-service-linux.js': 1,
     });
     // Every `.default(` call in scripts/, whatever the binding is called: a
@@ -490,6 +491,8 @@ describe('LMDB open choke point', () => {
       'application-state-readiness-proof.js',
       'installed-store-open.js',
       'layout/dependencies.js',
+      'packaging/sea/installed-ledger.js',
+      'packaging/sea/installed-store.js',
       'verify-package-sea.js',
       'verify-systemd-user-service-linux.js',
     ]) {
@@ -514,6 +517,6 @@ describe('LMDB open choke point', () => {
         /from 'lmdb'|require\('lmdb'\)|import\('lmdb'\)/g,
         SCRIPTS,
       ),
-    ).toEqual({ 'scripts/verify-package-sea.js': 1 });
+    ).toEqual({ 'scripts/packaging/sea/source-fixture.js': 1 });
   });
 });

@@ -28,7 +28,7 @@ import { resolveSourceMapAnchor } from '../../scripts/sea-inspector.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const CLI = 'scripts/layout/breakpoints.js';
-const VERIFIER = 'scripts/verify-package-sea.js';
+const SUCCESSORS = 'scripts/packaging/sea/successors.js';
 const RECORDS = [
   ...reviewed.SEA_BREAKPOINT_INVENTORY,
   ...reviewed.HARNESS_BREAKPOINT_INVENTORY,
@@ -277,7 +277,7 @@ describe('SEA breakpoint layout', () => {
     );
     const pattern = `${bundled.breakpoint.sourceSuffix.replace(/[/.]/g, '\\$&')}$`;
     tree.replace(bundled.harness, pattern, 'stale-entry\\.js$');
-    tree.replace(VERIFIER, '  SEA_SUCCESSOR_CRASH_CASES,\n', '');
+    tree.replace(SUCCESSORS, '  SEA_SUCCESSOR_CRASH_CASES,\n', '');
     // A split scenario may import the table by its sibling path.
     tree.write(
       'scripts/packaging/sea/scenario.js',
