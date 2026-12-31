@@ -3,6 +3,7 @@ import { describe, expect, it } from '@jest/globals';
 import { promises as fsp } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { checkExamples } from './commands.js';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 
@@ -32,6 +33,7 @@ describe('docs command surface', () => {
       path.join(repoRoot, 'docs/guides/developer-preview.md'),
       'utf8',
     );
+    await checkExamples(document);
     const normalized = document
       .replace(/\\\s*\n\s*/g, ' ')
       .replace(/\s+/g, ' ');

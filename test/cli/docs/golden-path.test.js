@@ -3,6 +3,7 @@ import { describe, expect, it } from '@jest/globals';
 import { promises as fsp } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { checkExamples } from './commands.js';
 import { createSourceAppCommand } from '../../../src/cli/cmds/app.js';
 import { createSourceOpsCommand } from '../../../src/cli/cmds/ops.js';
 import { createProgram as createPackagedOperatorProgram } from '../../../src/cli/packaged/index.js';
@@ -66,6 +67,7 @@ describe('docs command surface', () => {
       path.join(repoRoot, 'docs/guides/golden-path.md'),
       'utf8',
     );
+    await checkExamples(document);
     const normalized = document
       .replace(/\\\s*\n\s*/g, ' ')
       .replace(/\s+/g, ' ');
