@@ -284,7 +284,7 @@ class Supervisor:
         engine = self.engine()
         require(engine, 'missing Docker engine identity')
         self.recover(engine)
-        qualify(self.profile['image'], self.config.get('seed'))
+        qualify(self.profile['image'], self.config.get('seed'), project=self.project)
         self.db.execute('UPDATE service SET engine=?', (engine,))
         active = {}
 

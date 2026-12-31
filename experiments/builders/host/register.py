@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dispatch import decode, encode, private
 from host.bundle import approved
 from supervisor import Supervisor
-from worker import FIXTURE, MIB, TARGET, regular, require, valid_limits
+from worker import FIXTURE, MIB, TARGET, marginal_project, read_marginal, regular, require, valid_limits
 
 
 def endpoint(host, port, user, public_key, fingerprint):
@@ -64,7 +64,6 @@ def drained(root):
 
 
 def initialize(args):
-    approved(FIXTURE)
     require(re.fullmatch('[a-z0-9][a-z0-9-]{0,79}', args.name), 'invalid placement name')
     profile = dict(destination=args.fingerprint, image=args.image, target=TARGET,
                    max_seconds=args.max_seconds, max_bytes=args.max_bytes,
@@ -72,6 +71,10 @@ def initialize(args):
     require(valid_limits(profile) and 1 <= args.slots <= 32 and re.fullmatch('[a-f0-9]{64}', args.image),
             'invalid limits, slots or image ID')
     config = dict(placement='host-' + args.name, profile=profile, slots=args.slots, builds=False)
+    if args.marginal is None:
+        approved(FIXTURE)
+    else:
+        config['project'] = marginal_project(read_marginal(args.marginal))
     if args.seed is not None:
         require(re.fullmatch('[a-f0-9]{64}', args.seed), 'invalid seed digest')
         config['seed'] = args.seed
@@ -106,7 +109,7 @@ def export(root, name, output):
         require(isinstance(saved, dict) and set(saved) == {'host', 'port', 'user', 'public_key'},
                 'unexpected endpoint fields')
         remote = endpoint(**saved, fingerprint=service.profile['destination'])
-        write_new(output, dict(schemaVersion=1, **remote, **config))
+        write_new(output, dict(schemaVersion=2 if service.project is not None else 1, **remote, **config))
         return dict(placement=service.placement, destination=service.profile['destination'])
 
 
@@ -124,6 +127,8 @@ def main():
     init.add_argument('--fingerprint', required=True, help='independently verified SHA256:…')
     init.add_argument('--image', required=True, help='qualified local image ID, 64 lowercase hex')
     init.add_argument('--seed', help='qualified check seed, 64 lowercase hex')
+    init.add_argument('--marginal', type=Path, metavar='DIR',
+                      help='register protocol 2 with the approved Marginal Cargo.toml and Cargo.lock')
     init.add_argument('--slots', type=int, default=2)
     init.add_argument('--max-seconds', type=int, default=900)
     init.add_argument('--max-bytes', type=int, default=MIB)

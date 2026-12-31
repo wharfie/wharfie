@@ -49,8 +49,8 @@ def unique(pairs):
     return obj
 
 
-def regular(path, limit):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def regular(path, limit, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, 'rb') as stream:
         meta = os.fstat(fd)
         require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1, 'unsafe input')
@@ -88,6 +88,17 @@ def valid_limits(profile):
             and all(type(profile[k]) is int for k in ('max_seconds', 'max_bytes', 'micros_per_second'))
             and 0 <= profile['micros_per_second'] < 2**32 and 0 < profile['max_seconds'] <= 900
             and 0 < profile['max_bytes'] <= 16 * MIB)
+
+
+def read_marginal(directory):
+    """The operator approves the public graph. Pin exactly those two files, once."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        files = {name: regular(name, 4 * MIB, dir_fd=fd) for name in ('Cargo.toml', 'Cargo.lock')}
+        require(all(files.values()), 'empty Cargo input')
+        return files
+    finally:
+        os.close(fd)
 
 
 def marginal_project(files):
@@ -441,10 +452,14 @@ rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu' || exit 78
 '''
 
 
-def qualify(image, seed=None):
+def qualify(image, seed=None, *, project=None):
     """Check the operator-selected local image before admitting any requests."""
     require(re.fullmatch('[0-9a-f]{64}', image), 'expected local image digest')
     check = TOOLCHAIN + 'test -r /seed/git && test -r /seed/registry || exit 66'
+    if project is not None:
+        require(valid_project(project), 'invalid registered project')
+        for field, name in (('manifest', 'Cargo.toml'), ('lock', 'Cargo.lock')):
+            check += f'\necho "{project[field]}  /source/{name}" | sha256sum -c - || exit 66'
     if seed is not None:
         require(re.fullmatch('[0-9a-f]{64}', seed), 'invalid dependency seed')
         check += '\necho "' + seed + '  /dependencies.tar" | sha256sum -c - || exit 66'

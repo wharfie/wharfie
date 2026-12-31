@@ -1,4 +1,4 @@
-"""Assemble the protocol-1 host directory from a trusted checkout, or check a copy."""
+"""Assemble the named-host kit from a trusted checkout, or check a copy."""
 
 import argparse
 import hashlib
