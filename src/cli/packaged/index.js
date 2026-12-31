@@ -56,7 +56,7 @@ import { createPackagedDeploymentCommand } from './control_cmds/deployment.js';
  * @property {(request: {appId: string, runId: string}) => unknown | Promise<unknown>} [readForegroundRunOutput] - Read the followed run's result.
  * @property {(request: {runId: string, expectedAppId: string}) => Record<string, any> | null | Promise<Record<string, any> | null>} [inspectForegroundRun] - Observe foreground progress.
  * @property {() => Promise<import('../../operator/durable-workflow-start-command.js').DurableWorkflowStartExecutionHandle>} [loadDurableWorkflowStartExecution] - Bind workflow admission.
- * @property {() => Promise<Record<string, any> | null> | Record<string, any> | null} [loadDeveloperCliModule] - Load the application argument adapter on demand.
+ * @property {import('../../operator/durable-workflow-start-command.js').DurableWorkflowCliModuleLoader} [loadDeveloperCliModule] - Load the application argument adapter for the bound execution on demand.
  * @property {Partial<import('../../operator/durable-workflow-start-command.js').DurableWorkflowStartCommandOutput>} [durableWorkflowStartOutput] - Start receipt.
  * @property {import('../../operator/operations/workflow-start.js').DurableWorkflowStarter} [startWorkflow] - Admit the workflow.
  * @property {Partial<import('../../operator/durable-workflow-signal-command.js').DurableWorkflowSignalCommandOutput>} [durableWorkflowSignalOutput] - Delivery receipt.
