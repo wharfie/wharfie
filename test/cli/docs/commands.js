@@ -26,21 +26,24 @@ function isolate(command) {
   }
 }
 
-/**
- * Expand the reference's optional groups and give placeholders sample
- * values. Only argv is parsed; shell setup and redirection stay inert.
- * @param {string} line
- */
+/** @param {string} line - Inert guide syntax, never evaluated by a shell. */
+export function exampleWords(line) {
+  const command = line.replace(/^(?:node \.\/bin\/|\.\/node_modules\/\.bin\/)/u, '');
+  const words = [];
+  for (const [token] of command.matchAll(/'[^']*'|"(?:\\.|[^"\\])*"|<[^>]+>(?:\.\.\.)?|[^\s[\]'"<]+/gu)) {
+    if (token === '|') words.length = 0;
+    else if (token === '>') break;
+    else if (token.startsWith("'")) words.push(token.slice(1, -1));
+    else if (token.startsWith('"')) words.push(token.slice(1, -1).replace(/\\(["\\$`])/gu, '$1'));
+    else if (token.startsWith('<')) words.push(token === '<1..100>' ? '50' : 'example');
+    else words.push(token);
+  }
+  return words;
+}
+
+/** @param {string} line */
 async function parseExample(line) {
-  const words = line
-    .replace(/^.*\| /u, '')
-    .replace(/ > .+$/u, '')
-    .replace(/^(?:node \.\/bin\/|\.\/node_modules\/\.bin\/)/u, '')
-    .replace(/\[([^\]]+)\]/gu, '$1')
-    .replace(/<1\.\.100>/gu, '50')
-    .replace(/<[^>]+>(?:\.\.\.)?/gu, 'example')
-    .replaceAll("'", '')
-    .split(/\s+/u);
+  const words = exampleWords(line);
   const isSource = words[0] === 'wharfie';
   const config = process.env.CONFIG_DIR;
   const program = isSource

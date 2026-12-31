@@ -218,7 +218,9 @@ export function selectors(files, report) {
     report(file, line('jest'), 'coverage', '70/80/75/75');
   if (
     pkg.jest?.testMatch?.length !== 1 ||
-    pkg.jest.testMatch[0] !== '<rootDir>/test/**/*.test.js'
+    pkg.jest.testMatch[0] !== '<rootDir>/test/**/*.test.js' ||
+    ['testPathIgnorePatterns', 'modulePathIgnorePatterns', 'roots', 'projects',
+      'testRegex', 'filter', 'rootDir'].some((key) => key in pkg.jest)
   )
     report(file, line('jest'), 'discovery', 'test/**/*.test.js');
   for (const [script, bases] of suites) {
@@ -665,6 +667,13 @@ export function references(files, report) {
           normalized.lastIndexOf('\n', last) + 1,
           last,
         );
+        // Authored entrypoints are relative to the example app, not this repo.
+        if (
+          /(?:^|[,{ \t])['"]?(?:main|entrypoint|path)['"]?\s*:\s*['"`]\.\/$/u.test(
+            prefix,
+          )
+        )
+          continue;
         if (
           /\b(?:not\.to(?:Contain|Match|Equal|Be)|doesNotMatch|notEqual)\([^;]*$/u.test(
             prefix,

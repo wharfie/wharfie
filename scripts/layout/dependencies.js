@@ -286,7 +286,8 @@ export function checkDependencies(files, report, note = () => {}) {
         report(from, line, 'lmdb-boundary', name);
       if (
         from === 'src/storage/lmdb-holder-lock.js' &&
-        !['node:crypto', 'node:fs', 'node:path', 'node:url'].includes(name)
+        !['node:crypto', 'node:fs', 'node:path', 'node:url'].includes(name) &&
+        !(name === 'node:sqlite' && kind === 'lazy-builtin')
       ) {
         report(from, line, 'holder-lock-import', name);
       }
@@ -309,7 +310,7 @@ export function checkDependencies(files, report, note = () => {}) {
         product &&
         owner === 'contracts' &&
         kind !== 'type' &&
-        /^(?:node:)?(?:fs|net|tls|http2?|https|dgram|child_process|worker_threads)(?:\/|$)/u.test(
+        /^(?:node:)?(?:fs|sqlite|net|tls|http2?|https|dgram|child_process|worker_threads)(?:\/|$)/u.test(
           name,
         )
       ) {
@@ -367,6 +368,8 @@ export function checkDependencies(files, report, note = () => {}) {
         storageClient &&
         kind !== 'type' &&
         ((to === 'src/host/lmdb-module.js' && from !== lmdbAdapter) ||
+          (to === 'src/host/core-runtime-dependencies.js' &&
+            from !== 'src/host/lmdb-module.js') ||
           (to === lmdbAdapter &&
             (from !== 'src/storage/db.js' || kind !== 'lazy-import')))
       )
@@ -699,6 +702,78 @@ function deferred(node) {
 }
 
 /**
+ * Follow local calls from module initialization. A named wrapper is no more
+ * deferred than an IIFE when the module itself invokes it.
+ * @param {ts.SourceFile} source - Parsed module.
+ * @returns {Set<ts.Node>} Functions reached during initialization.
+ */
+function immediateFunctions(source) {
+  /** @type {Map<string,ts.Node>} */
+  const functions = new Map();
+  /** @type {Map<ts.Node,string[]>} */
+  const calls = new Map();
+  /** @param {ts.Node} node - Syntax node. */
+  function collect(node) {
+    if (ts.isFunctionDeclaration(node) && node.name)
+      functions.set(node.name.text, node);
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      ts.isFunctionLike(node.initializer)
+    )
+      functions.set(node.name.text, node.initializer);
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const owner = deferred(node) ?? source;
+      const names = calls.get(owner) ?? [];
+      names.push(node.expression.text);
+      calls.set(owner, names);
+    }
+    ts.forEachChild(node, collect);
+  }
+  collect(source);
+  /** @type {Set<ts.Node>} */
+  const immediate = new Set([source]);
+  for (const owner of immediate) {
+    for (const name of calls.get(owner) ?? []) {
+      const target = functions.get(name);
+      if (target) immediate.add(target);
+    }
+  }
+  return immediate;
+}
+
+/**
+ * A marker in a comment, string, skipped suite or unrelated helper does not
+ * exercise a dynamic loader.
+ * @param {string} code - Test source.
+ * @param {string} exercise - Expected call suffix.
+ * @returns {boolean} Call in an enabled test body.
+ */
+function exercises(code, exercise) {
+  const suite = ts.createSourceFile('test.js', code, ts.ScriptTarget.Latest, true);
+  /** @param {ts.Node} node - Test syntax. @returns {boolean} Found. */
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const name = node.expression.getText();
+      if (/^(?:describe|it|test)\.skip\b/u.test(name)) return false;
+      if (`${name}(` === exercise || `${name}(`.endsWith(`.${exercise}`)) {
+        return !!ts.findAncestor(
+          node,
+          (parent) =>
+            ts.isCallExpression(parent) &&
+            /^(?:test|it)(?:\.each\([\s\S]*\))?$/u.test(
+              parent.expression.getText(),
+            ),
+        );
+      }
+    }
+    return !!ts.forEachChild(node, visit);
+  }
+  return visit(suite);
+}
+
+/**
  * @param {ts.SourceFile} source - Parsed syntax tree.
  * @param {Map<string,string>} files - Tracked files.
  * @param {(name:string,kind:string,line:number)=>void} resolve - Edge sink.
@@ -712,6 +787,8 @@ function inspect(source, files, resolve, report) {
   /** @type {ReturnType<typeof constants>} */
   const lookup = (identifier) => (bindings ??= constants(source))(identifier);
   const values = paths(source, lookup);
+  /** @type {Set<ts.Node> | undefined} */
+  let immediate;
   const seen = new Set();
   const inputs = new Set([
     'src/cli/packaged/packaged-app-entry.js',
@@ -747,67 +824,97 @@ function inspect(source, files, resolve, report) {
   const aliasBuilder = file === functionBuilder || file === seaBuilder;
   /** @type {(pos:number)=>number} */
   const line = (pos) => source.getLineAndCharacterOfPosition(pos).line + 1;
-  // The emitted program has its own entry edges. Follow the actual JSON
-  // interpolations, including both branches of the MCP switch.
+  // Expand executable substitutions as code, not as empty strings. JSON
+  // interpolation is data; retain its source so we can resolve module paths.
   /** @param {ts.TemplateExpression} template - Generated stdin. */
   function generated(template) {
+    /** @type {Map<string,ts.Expression>} */
     const slots = new Map();
-    let program = template.head.text;
-    for (const { expression, literal } of template.templateSpans) {
-      if (
-        ts.isCallExpression(expression) &&
-        expression.expression.getText() === 'JSON.stringify'
-      ) {
+    /**
+     * @param {ts.Expression} node - Code fragment.
+     * @param {number} [depth] - Alias bound.
+     * @returns {string[]} Finite alternatives.
+     */
+    function render(node, depth = 0) {
+      if (depth > 8) return [];
+      /** @param {ts.Expression} part - Nested substitution. */
+      const expand = (part) => render(part, depth + 1);
+      if (ts.isStringLiteralLike(node)) return [node.text];
+      if (ts.isIdentifier(node)) {
+        const init = lookup(node);
+        if (init) return expand(init);
+      }
+      if (ts.isConditionalExpression(node))
+        return [...expand(node.whenTrue), ...expand(node.whenFalse)];
+      if (ts.isCallExpression(node) && node.expression.getText() === 'JSON.stringify') {
         const slot = `slot:${slots.size}`;
-        slots.set(slot, expression);
-        program += JSON.stringify(slot);
+        slots.set(slot, node.arguments[0]);
+        return [JSON.stringify(slot)];
       }
-      program += literal.text;
-    }
-    const stdin = ts.createSourceFile(
-      'stdin.js',
-      program,
-      ts.ScriptTarget.Latest,
-    );
-    for (const statement of stdin.statements) {
-      if (
-        !ts.isImportDeclaration(statement) &&
-        !ts.isExportDeclaration(statement)
-      )
-        continue;
-      const spec = statement.moduleSpecifier;
-      if (!spec) continue;
-      const expression = ts.isStringLiteralLike(spec) && slots.get(spec.text);
-      const at = line(expression ? expression.getStart() : template.getStart());
-      const names = expression ? values(expression.arguments[0]) : [];
-      if (!names.length)
-        report(
-          file,
-          at,
-          'program-input',
-          expression ? expression.getText() : spec.getText(stdin),
-        );
-      for (const name of names) {
-        const target = name.replace(/^\//u, '');
-        if (!inputs.delete(target) || !files.has(target))
-          report(file, at, 'program-input', target);
+      if (ts.isTemplateExpression(node)) {
+        let variants = [node.head.text];
+        for (const span of node.templateSpans) {
+          const parts = expand(span.expression);
+          if (!parts.length || variants.length * parts.length > 16) return [];
+          variants = variants.flatMap((prefix) =>
+            parts.map((part) => prefix + part + span.literal.text),
+          );
+        }
+        return variants;
       }
+      report(file, line(node.getStart()), 'program-input', node.getText());
+      return [];
     }
+    const programs = render(template);
+    const invalid = new Set();
+    for (const program of programs) {
+      const stdin = ts.createSourceFile('stdin.js', program, ts.ScriptTarget.Latest, true);
+      const missing = new Set(inputs);
+      /** @param {ts.Node} node - Generated syntax. */
+      function inspectInput(node) {
+        if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+          const spec = node.moduleSpecifier;
+          if (!spec) return;
+          const expression = ts.isStringLiteralLike(spec) && slots.get(spec.text);
+          const names = expression ? values(expression) : [];
+          if (!names.length) invalid.add(spec.getText());
+          for (const name of names) {
+            const target = name.replace(/^\//u, '');
+            if (!missing.delete(target) || !files.has(target)) invalid.add(target);
+          }
+        }
+        if (ts.isCallExpression(node)) {
+          const callee = node.expression;
+          if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+            const arg = node.arguments[0];
+            const init = arg && ts.isStringLiteralLike(arg) && slots.get(arg.text);
+            const scope = deferred(node);
+            if (init && init.getText() === 'moduleNamespaceUrl(PACKAGED_CLI_SPECIFIER)' &&
+                scope && ts.isArrowFunction(scope) && ts.isVariableDeclaration(scope.parent) &&
+                scope.parent.name.getText() === 'loadDeveloperCliModule')
+              seen.add('developer-loader');
+            else invalid.add(node.getText());
+          } else if (loader(callee)) invalid.add(node.getText());
+        }
+        ts.forEachChild(node, inspectInput);
+      }
+      inspectInput(stdin);
+      for (const name of missing) invalid.add(name);
+    }
+    if (programs.length) inputs.clear();
+    for (const name of invalid) report(file, line(template.getStart()), 'program-input', name);
   }
   /** @type {(suite:string,exercise:string,at:number)=>void} */
   const proof = (suite, exercise, at) => {
     const test = `test/${suite}.test.js`;
     const code = files.get(test) ?? '';
-    if (
-      !/^\s*(?:it|test)(?:\.each)?\s*\(/mu.test(code) ||
-      !code.includes(exercise)
-    )
+    if (!exercises(code, exercise))
       report(file, at, 'boundary-test', test);
   };
   /**
    * @param {ts.Expression} node - Candidate loader or a local alias.
    * @param {number} [depth] - Bound alias chains.
-   * @returns {string | undefined} Recognized load operation.
+   * @returns {{kind:string, bases?:string[]} | undefined} Operation and createRequire origins.
    */
   function loader(node, depth = 0) {
     if (depth > 16) return;
@@ -820,17 +927,20 @@ function inspect(source, files, resolve, report) {
         (ts.isPropertyAccessExpression(factory) &&
           factory.name.text === 'createRequire')
       )
-        return 'require';
+        return { kind: 'require', bases: values(node.arguments[0]) };
       return;
     }
     if (ts.isIdentifier(node)) {
       if (loaderFactories.has(node.text)) return;
-      if (namespaces.has(node.text)) return 'namespace';
+      if (namespaces.has(node.text)) return { kind: 'namespace' };
+      const init = hasLoader && lookup(node);
+      if (init) {
+        const alias = loader(init, depth + 1);
+        if (alias) return alias;
+      }
       if (/^(?:require|requireRef|[\w$]*Require)$/u.test(node.text))
-        return 'require';
-      if (!hasLoader) return;
-      const init = lookup(node);
-      return init && loader(init, depth + 1);
+        return { kind: 'require' };
+      return;
     }
     if (
       ts.isPropertyAccessExpression(node) ||
@@ -841,13 +951,14 @@ function inspect(source, files, resolve, report) {
         : ts.isStringLiteralLike(node.argumentExpression)
           ? node.argumentExpression.text
           : undefined;
-      if (key === 'require') return 'require';
-      if (
-        key === 'resolve' &&
-        (ts.isMetaProperty(node.expression) ||
-          loader(node.expression, depth + 1) === 'require')
-      )
-        return 'resolve';
+      if (key === 'require') return { kind: 'require' };
+      if (key === 'getBuiltinModule') return { kind: 'builtin' };
+      if (key === 'resolve') {
+        if (ts.isMetaProperty(node.expression)) return { kind: 'resolve' };
+        const receiver = loader(node.expression, depth + 1);
+        if (receiver?.kind === 'require')
+          return { ...receiver, kind: 'resolve' };
+      }
     }
   }
   /** @param {ts.CallExpression} node - Possible module loader. */
@@ -855,6 +966,7 @@ function inspect(source, files, resolve, report) {
     const callee = node.expression;
     const arg = node.arguments[0];
     let kind;
+    let bases;
     if (callee.kind === ts.SyntaxKind.ImportKeyword) kind = 'import';
     else if (
       file === 'src/execution/activities/runner.worker.js' &&
@@ -870,7 +982,11 @@ function inspect(source, files, resolve, report) {
       callee.expression.getText() === 'jest'
     )
       kind = 'mock';
-    else kind = loader(callee);
+    else {
+      const operation = loader(callee);
+      kind = operation?.kind;
+      bases = operation?.bases;
+    }
     if (!kind) return;
     const at = line(node.getStart());
     const names = values(arg);
@@ -895,7 +1011,8 @@ function inspect(source, files, resolve, report) {
       else report(file, at, 'unclassified-load', expression);
       return;
     }
-    const edge = deferred(node)
+    const scope = deferred(node);
+    const edge = scope && !(immediate ??= immediateFunctions(source)).has(scope)
       ? `lazy-${kind}`
       : kind === 'import'
         ? 'eager-import'
@@ -908,7 +1025,18 @@ function inspect(source, files, resolve, report) {
         )
           report(file, at, 'provider-boundary', target);
         else if (file === 'src/host/aws-provider-module.js')
-          proof('host/aws-provider-module', 'validateAwsProviderModule(', at);
+          proof('host/aws-provider-seal', 'loadAwsProviderBindings(', at);
+      }
+      if (bases && /^\.\.?\//u.test(target)) {
+        if (!bases.length && product)
+          report(file, at, 'unclassified-base', callee.getText());
+        for (const base of bases) {
+          if (!/^(?:file:)?\//u.test(base))
+            report(file, at, 'unclassified-base', base);
+          else
+            resolve(new URL(target, base.startsWith('/') ? `file://${base}` : base).href, edge, at);
+        }
+        continue;
       }
       resolve(target, edge, at);
     }
@@ -984,13 +1112,17 @@ function inspect(source, files, resolve, report) {
     ) {
       const at = line(node.getStart());
       const targets = values(node);
-      if (!targets.length && product)
+      if (
+        !targets.length &&
+        product &&
+        values(node.arguments[1]).some((base) => base.startsWith('file:'))
+      )
         report(file, at, 'unclassified-url', node.getText());
       for (const url of targets) {
         if (!url.startsWith('file:') || url.endsWith('/')) continue;
         const scope = deferred(node);
-        if (
-          aliasBuilder &&
+    if (
+      aliasBuilder &&
           url === 'file:///src/app.js' &&
           scope &&
           ts.isFunctionDeclaration(scope) &&
@@ -1011,6 +1143,16 @@ function inspect(source, files, resolve, report) {
       node.initializer.getText() === 'getWharfiePublicAppEntrypoint()'
     ) {
       seen.add('app-alias');
+    if (
+      file === seaBuilder &&
+      ts.isPropertyAssignment(node) &&
+      ts.isComputedPropertyName(node.name) &&
+      values(node.name.expression).join() === 'wharfie:developer-cli' &&
+      node.initializer.getText() === 'developerCliEntrypoint' &&
+      ts.findAncestor(node, (parent) =>
+        ts.isPropertyAssignment(parent) && parent.name.getText() === 'alias')
+    )
+      seen.add('developer-alias');
     }
     ts.forEachChild(node, visit);
   }
@@ -1034,6 +1176,8 @@ function inspect(source, files, resolve, report) {
     }
   }
   const required = [];
+  if (file === actor) required.push('developer-loader');
+  if (file === seaBuilder) required.push('developer-alias');
   if (aliasBuilder) required.push('app-url', 'app-alias');
   if (nativeBuilder)
     required.push(

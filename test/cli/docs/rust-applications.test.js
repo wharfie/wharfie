@@ -74,6 +74,11 @@ describe('Rust guide examples', () => {
     expect(commands).toContain('mcp');
     expect(commands).toContain('usage --since 7d --json');
     expect(commands).toContain('inspect --name "$idempotencyKey"');
+    expect(commands).toContain('output --name "$idempotencyKey"');
+  });
+
+  it.each(['output', 'output --name', 'output --name demo \\\n  --unsupported'])('rejects invalid Rust examples: %s', async (command) => {
+    await expect(rustExamples('mcp', `\`\`\`sh\n"$app" wharfie ${command}\n\`\`\``)).rejects.toThrow('Invalid Rust guide command');
   });
 
   it('keeps the external Git checks separate from the published preview', async () => {

@@ -1,7 +1,15 @@
 import { describe, expect, it } from '@jest/globals';
-import { cliExamples } from './commands.js';
+import { checkExamples, cliExamples, exampleWords } from './commands.js';
 
 describe('docs command surface', () => {
+  it('preserves quoted JSON while expanding optional command arguments', async () => {
+    const input = '{"names":["Ada Lovelace","a | b > c"]}';
+    const line = `wharfie app run greet --input '${input}' [--dir ./app]`;
+    expect(exampleWords(line).slice(-4)).toEqual(['--input', input, '--dir', './app']);
+    await checkExamples(`\`\`\`sh\n${line}\n\`\`\``);
+    await expect(checkExamples(`\`\`\`sh\n${line} extra\n\`\`\``)).rejects.toThrow('Invalid guide command');
+  });
+
   it('documents working source and packaged commands in the CLI reference', async () => {
     const app = await cliExamples('app');
     expect(app.page).toContain('wharfie.app.js');

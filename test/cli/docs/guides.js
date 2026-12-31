@@ -26,8 +26,8 @@ export async function readLeaf(file) {
  * share the packaged Node prefix but accept different options.
  * @param {string} name
  */
-export async function rustExamples(name) {
-  const page = await readLeaf(`rust/${name}.md`);
+export async function rustExamples(name, page = '') {
+  page ||= await readLeaf(`rust/${name}.md`);
   const help = await Promise.all(
     ['operator.rs', 'native.rs', 'native/tools.rs', 'native/mcp/usage.rs'].map(
       (file) => readDoc(`sdk/rust/resident/src/${file}`),
@@ -38,20 +38,34 @@ export async function rustExamples(name) {
   );
   const commands = [];
   for (const [, block] of page.matchAll(/^ *```sh\n([\s\S]*?)^ *```$/gmu)) {
-    for (const [, command] of block.matchAll(
+    const logical = block.replace(/[ \t]*\\\n[ \t]*/gu, ' ');
+    for (const [, command] of logical.matchAll(
       /"\$(?:app|next)" wharfie (.+)$/gmu,
     )) {
-      const [group, action] = command.split(' ');
-      const flags = command.match(/--[\w-]+/gu) ?? [];
+      const args = command.split(/\s+/u);
+      const [group, action] = args;
+      const flags = args.filter((word) => word.startsWith('--'));
       const matches = usage.filter(
         ([verb, subcommand]) =>
           verb === group &&
           (!['service', 'tools', 'admission'].includes(group) ||
             action === subcommand),
       );
-      expect(
-        matches.map((words) => words.join(' ').match(/--[\w-]+/gu) ?? []),
-      ).toContainEqual(expect.arrayContaining(flags));
+      const valid = matches.some((words) => {
+        const syntax = words.join(' ');
+        const required = syntax.replace(/\[[^\]]*\]/gu, '').match(/--[\w-]+/gu) ?? [];
+        const allowed = syntax.replace(/[[\]]/gu, '').split(' ');
+        return required.every((flag) => flags.includes(flag)) &&
+          flags.every((flag) => {
+            const index = allowed.indexOf(flag);
+            if (index < 0) return false;
+            const next = allowed[index + 1];
+            if (!next || next.startsWith('--')) return true;
+            const value = args[args.indexOf(flag) + 1];
+            return !!value && !value.startsWith('--');
+          });
+      });
+      if (!valid) throw new Error(`Invalid Rust guide command: ${command}`);
       commands.push(command);
     }
   }

@@ -9,7 +9,9 @@ Use `resident/src/ledger/triggers/tests/health.rs`, then
 `apps/tests/native/health.rs`. Update `docs/guides/rust/health.md`. Run
 `cargo test --locked -p wharfie-resident` and
 `cargo test --locked --release -p resident-apps -- --include-ignored`.
-For durable identity changes run `node --test --test-timeout=60000 apps/identity.test.mjs`.
+For durable identity changes build the debug fixtures with
+`cargo build --locked -p resident-apps` before running
+`node --test --test-timeout=60000 apps/identity.test.mjs`.
 
 For transcript cleanup, see `resident/src/native/prune.rs` and its tests.
 A busy copy must block pruning even for a replaced attempt. Verify the

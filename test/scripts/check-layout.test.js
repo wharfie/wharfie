@@ -24,7 +24,10 @@ const alias = `
     const url = import.meta.url;
     return fileURLToPath(new URL('../../app.js', url));
   }
-  const options = { alias: { ['@wharfie/wharfie/app']: getWharfiePublicAppEntrypoint() } };
+  const options = { alias: {
+    ['@wharfie/wharfie/app']: getWharfiePublicAppEntrypoint(),
+    ['wharfie:developer-cli']: developerCliEntrypoint,
+  } };
 `;
 
 describe('direct product edges', () => {
@@ -144,6 +147,55 @@ describe('direct product edges', () => {
     ]);
   });
 
+  it('resolves require and resolve aliases from the factory origin', () => {
+    const tree = {
+      'src/host/core-runtime-dependencies.js': '',
+      'src/packaging/builds/core-runtime-dependencies.js': '',
+    };
+    const file = 'src/host/probe.js';
+    const other = `path.resolve(import.meta.dirname, '../packaging/builds/actor-system.js')`;
+    const spec = "'./core-runtime-dependencies.js'";
+    expect(graph({
+      ...tree,
+      [file]: `
+        const req = createRequire(${other});
+        const locate = req.resolve;
+        locate(${spec});
+        createRequire(${other})(${spec});
+        createRequire(input).resolve(${spec});
+      `,
+    })).toEqual([
+      expect.stringContaining('dependency resolve → src/packaging/builds/'),
+      expect.stringContaining('dependency require → src/packaging/builds/'),
+      expect.stringContaining('unclassified-base'),
+    ]);
+    expect(graph({
+      ...tree,
+      'src/host/lmdb-module.js': `createRequire(import.meta.url).resolve(${spec});`,
+    })).toEqual([]);
+  });
+
+  it('applies contract I/O rules to builtin loads without banning HTTP URL construction', () => {
+    expect(graph({
+      'src/contracts/probe.js': `
+        process.getBuiltinModule('fs');
+        process.getBuiltinModule('node:sqlite');
+        process.getBuiltinModule(name);
+        process.getBuiltinModule('node:crypto');
+      `,
+      'src/host/request.js': `
+        process.getBuiltinModule('node:fs');
+        new URL(path.slice(1) + suffix, baseUrl + '/');
+        new URL(name, import.meta.url);
+      `,
+    })).toEqual([
+      expect.stringContaining('contract-io fs'),
+      expect.stringContaining('contract-io node:sqlite'),
+      expect.stringContaining('unclassified-load'),
+      expect.stringContaining('unclassified-url'),
+    ]);
+  });
+
   it('permits only source app lazy preparation and actual output aliases', () => {
     const tree = {
       'src/app.js': `const path = './packaging/revision/load-app.js'; export const load = () => import(path);`,
@@ -218,6 +270,17 @@ describe('direct product edges', () => {
     expect(graph({ [file]: code })).toEqual([
       expect.stringContaining('boundary-test'),
     ]);
+    for (const fake of [
+      "it('other', () => {}); // importModuleNamespace(url)",
+      "test('other', () => 'importModuleNamespace(url)');",
+      "it.skip('disabled', () => importModuleNamespace(url));",
+      "describe.skip('group', () => it('disabled', () => importModuleNamespace(url)));",
+    ]) {
+      expect(graph({
+        [file]: code,
+        'test/packaging/then-export-loading.test.js': fake,
+      })).toEqual([expect.stringContaining('boundary-test')]);
+    }
     expect(graph({ [file]: `${code}\nimport(input);`, ...proof })).toEqual([
       expect.stringContaining('unclassified-load'),
     ]);
@@ -234,18 +297,27 @@ describe('direct product edges', () => {
 
   it('rejects native LMDB opens that bypass the routed storage factory', () => {
     const reviewed = {
+      'src/host/core-runtime-dependencies.js': '',
       'src/host/lmdb-module.js':
-        "export function getLmdbModule() { return sourceRequire('lmdb'); }",
+        `import { requirePackagedCoreRuntimeDependency } from './core-runtime-dependencies.js';
+         export function getLmdbModule() { return sourceRequire('lmdb'); }`,
       'src/storage/adapters/lmdb.js':
         "import { getLmdbModule } from '../../host/lmdb-module.js';",
       'src/storage/db.js': "const load = () => import('./adapters/lmdb.js');",
     };
     expect(graph(reviewed)).toEqual([]);
+    expect(graph({
+      ...reviewed,
+      'src/storage/db.js': `${reviewed['src/storage/db.js']} void load();`,
+    })).toEqual([expect.stringContaining('lmdb-boundary')]);
     for (const code of [
       "import { open as start } from 'lmdb'; start(path);",
       "const name = 'lmdb'; require(name).open(path);",
       "import { getLmdbModule } from '../host/lmdb-module.js'; getLmdbModule().open(path);",
       "async function open() { return (await import('./adapters/lmdb.js')).default(); }",
+      "import { requirePackagedCoreRuntimeDependency as get } from '../host/core-runtime-dependencies.js'; get('lmdb').open(path);",
+      "import * as runtime from '../host/core-runtime-dependencies.js'; runtime.requirePackagedCoreRuntimeDependency('lmdb').open(path);",
+      "export * from '../host/core-runtime-dependencies.js';",
     ]) {
       expect(graph({ ...reviewed, 'src/storage/other.js': code })).toEqual([
         expect.stringContaining('lmdb-boundary'),
@@ -261,11 +333,14 @@ describe('direct product edges', () => {
   it('restricts the optional companion to the tested lazy fixed-package loader', () => {
     const file = 'src/host/aws-provider-module.js';
     const proof = {
-      'test/host/aws-provider-module.test.js':
-        "test('bindings', () => validateAwsProviderModule(provider));",
+      'test/host/aws-provider-seal.test.js':
+        "test('bindings', () => boundary.loadAwsProviderBindings());",
     };
     const code = `const name = '@wharfie/aws'; function load() { const specifier = name; return import(specifier); }`;
     expect(graph({ ...proof, [file]: code })).toEqual([]);
+    expect(graph({ ...proof, [file]: `${code} function init() { load(); } init();` })).toEqual([
+      expect.stringContaining('provider-boundary'),
+    ]);
     expect(
       graph({
         ...proof,
@@ -299,10 +374,27 @@ describe('direct product edges', () => {
       const dir = typeof import.meta.dirname === 'string' ? import.meta.dirname : fallback;
       const operator = path.resolve(dir,'..','..','cli','packaged', mcp ? 'with-mcp.js' : 'index.js');
       function entryCode() {
+        const loader = enabled
+          ? \`const loadDeveloperCliModule = () => import(\${JSON.stringify(moduleNamespaceUrl(PACKAGED_CLI_SPECIFIER))});\`
+          : 'const loadDeveloperCliModule = null;';
         return \`import op from \${JSON.stringify(operator)};
+          \${loader}
           ${targets.map((name, i) => `import mod${i} from \${JSON.stringify(path.resolve(dir,'../../../${name}'))};`).join('\n')}\`;
       }`;
     expect(graph({ ...tree, [actor]: code })).toEqual([]);
+    expect(graph({ ...tree, [actor]: code.replace('${loader}', '') })).toEqual([
+      expect.stringContaining('program-input developer-loader'),
+    ]);
+    for (const extra of [
+      "await import('../../quarantine/old.js');",
+      "require('../../test/helper.js');",
+      '${unclassified}',
+    ]) {
+      expect(graph({
+        ...tree,
+        [actor]: code.replace('${loader}', '${loader} ' + extra),
+      })).toEqual(expect.arrayContaining([expect.stringContaining('program-input')]));
+    }
     expect(
       graph({ ...tree, [actor]: code.replace('import mod1', '// removed') }),
     ).toEqual([
@@ -370,6 +462,8 @@ describe('checkout references', () => {
         ],
         ['.rwx/push.yaml', 'run: node scripts/missing.js'],
         ['scripts/install.js', `path.join(root, 'src', 'host', 'gone.js')`],
+        ['docs/guides/app.md', `defineApp({ main: './src/cli/main.js' });`],
+        ['test/fixtures/app.js', `const entry = { path: './src/host/job.js' };`],
       ]),
       report,
     );
@@ -390,6 +484,28 @@ describe('checkout references', () => {
       ['.rwx/push.yaml', 1, 'caller-path', 'scripts/missing.js'],
       ['scripts/install.js', 1, 'missing-path', 'src/host/gone.js'],
     ]);
+  });
+
+  it('rejects discovery filters even when all named suites still exist', () => {
+    const files = new Map();
+    for (const ignored of [false, true]) {
+      const report = jest.fn();
+      files.set(
+        'package.json',
+        JSON.stringify({
+          jest: {
+            testMatch: ['<rootDir>/test/**/*.test.js'],
+            ...(ignored && {
+              testPathIgnorePatterns: ['/test/recovery/resident-authored'],
+            }),
+          },
+        }),
+      );
+      selectors(files, report);
+      expect(report.mock.calls.some(([, , rule]) => rule === 'discovery')).toBe(
+        ignored,
+      );
+    }
   });
 
   it('rejects a duplicate replacing one death suite, missing flags and unknown workflow commands', () => {

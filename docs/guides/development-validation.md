@@ -25,8 +25,11 @@ Linux SEA result.
 `npm run lint` also runs `node scripts/check-layout.js` offline. Stage new
 files before checking: the checker uses Git for membership and reads the
 working tree for content. It checks direct imports and types, generated
-entry points, test selectors, guide links and crash breakpoints. Follow the
-reported file, line, domain and rule.
+entry points, test selectors, guide links and crash breakpoints. Resolve
+relative `require` calls from the file passed to `createRequire`. Keep the
+SEA's developer CLI lazy and native LMDB behind the storage factory. Add
+an enabled test exercising each runtime-computed loader. Do not filter Jest
+discovery separately from the named suite lists.
 
 For the retained-storage host preflight, validate a clean `git archive` of
 the selected commit, including tests and historical files. The source
@@ -480,7 +483,8 @@ The four checked programs have distinct jobs:
 - `tsconfig.sea-verifier.json` checks the bounded native/host proof harnesses
   under the temporary strictness boundary above.
 
-Apart from the extensionless `bin/wharfie` wrapper documented above, tracked
-runtime, test, or verifier JavaScript outside `scratch/` must belong to one of
-those programs. A same-name declaration is not evidence that its JavaScript
-implementation was checked.
+Tracked runtime, test, or verifier JavaScript outside `scratch/` must belong
+to one of those programs. The extensionless `bin/wharfie` wrapper documented
+above and the standalone `scripts/soak-controller/gate.mjs` entry point in
+the installed soak harness are outside these four programs. A same-name
+declaration is not evidence that its JavaScript implementation was checked.
