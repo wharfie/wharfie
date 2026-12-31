@@ -67,11 +67,8 @@ export const SEA_EFFECT_DESTINATION_RESOLVED_BREAKPOINT = Object.freeze({
   anchor: 'let resolution;',
 });
 export const SEA_EFFECT_EVIDENCE_PUBLISHED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/ledger/execution-ledger.js',
+  sourceSuffix: 'src/ledger/execution/managed-effects.js',
   anchor: 'const reconciliation = {',
-  // The first reconciliation object belongs to the dedicated successor
-  // lifecycle. This matrix verifies ordinary effect reconciliation.
-  occurrence: 2,
 });
 export const SEA_EFFECT_LEDGER_RECONCILED_BREAKPOINT = Object.freeze({
   sourceSuffix: 'src/operator/execution-ledger-operator.js',
@@ -82,7 +79,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'request-payload-published',
     label: 'managed-effect request payload publication',
     breakpoint: {
-      sourceSuffix: 'src/ledger/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution/managed-effects.js',
       anchor:
         "const requestDigest = createTransitionRequestDigest('effect-requested', {",
       occurrence: 2,
@@ -164,7 +161,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'outcome-payload-published',
     label: 'managed-effect outcome payload publication',
     breakpoint: {
-      sourceSuffix: 'src/ledger/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution/managed-effects.js',
       anchor: 'const eventType = candidateOutcome.ok',
     },
     runVersion: 5,
@@ -244,7 +241,7 @@ export const SEA_MIXED_SETTLEMENT_CRASH_CASES = Object.freeze([
     boundary: 'recovered-outcome-published',
     label: 'mixed-effect recovered outcome payload publication',
     breakpoint: {
-      sourceSuffix: 'src/ledger/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution/managed-effects.js',
       anchor: 'const digestDecisions = prepared.map((item) => ({',
     },
     settledAtBoundary: false,
@@ -253,10 +250,8 @@ export const SEA_MIXED_SETTLEMENT_CRASH_CASES = Object.freeze([
     boundary: 'compound-transaction-committed',
     label: 'mixed-effect compound settlement transaction',
     breakpoint: {
-      sourceSuffix: 'src/ledger/execution-ledger.js',
-      // appendOrReplay's post-commit read, after the two creation paths.
+      sourceSuffix: 'src/ledger/execution/commit.js',
       anchor: 'const next = await readVerifiedRun(',
-      occurrence: 3,
     },
     settledAtBoundary: true,
   },
@@ -301,7 +296,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-target-request-published',
     label: 'successor target-request payload publication',
     breakpoint: {
-      sourceSuffix: 'src/ledger/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution/successors.js',
       // This is the first statement after the immutable target request is
       // published and before the atomic source/target transaction is built.
       anchor: 'const sourceSequence = state.head.sequence + 1;',
@@ -317,7 +312,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-authorization-committed',
     label: 'atomic successor authorization and target creation',
     breakpoint: {
-      sourceSuffix: 'src/ledger/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution/successors.js',
       // The cross-partition transaction has returned; the following readback
       // has not yet influenced control flow or authorized adapter entry.
       anchor: 'const [acceptedSource, acceptedTarget] = await Promise.all([',
@@ -379,7 +374,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-terminal-payloads-published',
     label: 'successor terminal payload publication before ledger append',
     breakpoint: {
-      sourceSuffix: 'src/ledger/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution/successors.js',
       // This dedicated digest declaration runs after both outcome and terminal
       // evidence payloads have been published, but before any receipt read or
       // ledger append. Its transition-specific name keeps the source-map
@@ -552,7 +547,7 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
   {
     id: 'managed-effect/request-payload-published',
     breakpoint: caseBreakpoint(SEA_CRASH_CASES, 'request-payload-published'),
-    enclosingFunction: 'createExecutionLedger > recordManagedEffectRequest',
+    enclosingFunction: 'bindManagedEffects > recordManagedEffectRequest',
     total: 2,
     phase: {
       side: 'before',
@@ -605,7 +600,7 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
   {
     id: 'managed-effect/outcome-payload-published',
     breakpoint: caseBreakpoint(SEA_CRASH_CASES, 'outcome-payload-published'),
-    enclosingFunction: 'createExecutionLedger > commitManagedEffectOutcome',
+    enclosingFunction: 'bindManagedEffects > commitManagedEffectOutcome',
     total: 1,
     phase: {
       side: 'before',
@@ -649,7 +644,7 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
       'recovered-outcome-published',
     ),
     enclosingFunction:
-      'createExecutionLedger > settleStoppedAttemptManagedEffects',
+      'bindManagedEffects > settleStoppedAttemptManagedEffects',
     total: 1,
     phase: {
       side: 'before',
@@ -659,14 +654,13 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
     intendedHits: [1],
   },
   {
-    // Occurrences one and two belong to manual and workflow run creation.
     id: 'mixed-settlement/compound-transaction-committed',
     breakpoint: caseBreakpoint(
       SEA_MIXED_SETTLEMENT_CRASH_CASES,
       'compound-transaction-committed',
     ),
-    enclosingFunction: 'createExecutionLedger > appendOrReplay',
-    total: 3,
+    enclosingFunction: 'bindCommit > appendOrReplay',
+    total: 1,
     phase: {
       side: 'after',
       operation: 'await appendTransition(input);',
@@ -703,12 +697,10 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
     intendedHits: [1],
   },
   {
-    // Occurrence one reconciles a successor; three, a manual attempt.
     id: 'reconciliation/03-payload-before-ledger',
     breakpoint: SEA_EFFECT_EVIDENCE_PUBLISHED_BREAKPOINT,
-    enclosingFunction:
-      'createExecutionLedger > reconcileUncertainManagedEffect',
-    total: 3,
+    enclosingFunction: 'bindManagedEffects > reconcileUncertainManagedEffect',
+    total: 1,
     phase: {
       side: 'before',
       operation: 'return await appendOrReplay({',
@@ -734,12 +726,11 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
       SEA_SUCCESSOR_CRASH_CASES,
       'successor-target-request-published',
     ),
-    enclosingFunction:
-      'createExecutionLedger > authorizeManagedEffectSuccessorRetry',
+    enclosingFunction: 'bindSuccessors > authorizeManagedEffectSuccessorRetry',
     total: 1,
     phase: {
       side: 'before',
-      operation: 'await transactionWrite(',
+      operation: 'await commitSuccessorAuthorization({',
       from: "label: 'authorizeManagedEffectSuccessorRetry.targetRequestRef',",
     },
     intendedHits: [1],
@@ -750,12 +741,11 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
       SEA_SUCCESSOR_CRASH_CASES,
       'successor-authorization-committed',
     ),
-    enclosingFunction:
-      'createExecutionLedger > authorizeManagedEffectSuccessorRetry',
+    enclosingFunction: 'bindSuccessors > authorizeManagedEffectSuccessorRetry',
     total: 1,
     phase: {
       side: 'after',
-      operation: 'await transactionWrite(',
+      operation: 'await commitSuccessorAuthorization({',
       until:
         'const acceptedSourceInvocation = acceptedSource?.invocations.get(',
     },
@@ -797,8 +787,7 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
       SEA_SUCCESSOR_CRASH_CASES,
       'successor-terminal-payloads-published',
     ),
-    enclosingFunction:
-      'createExecutionLedger > commitManagedEffectSuccessorOutcome',
+    enclosingFunction: 'bindSuccessors > commitManagedEffectSuccessorOutcome',
     total: 1,
     phase: {
       side: 'before',
