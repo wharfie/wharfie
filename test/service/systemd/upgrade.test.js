@@ -3,6 +3,11 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 
 import { hasOpenLmdbEnvironment } from '../../../src/storage/adapters/lmdb.js';
+import createVanillaDB from '../../../src/storage/adapters/vanilla.js';
+import {
+  createCoordinatorAuthority,
+  createCoordinatorAuthorityToken,
+} from '../../../src/ledger/coordinator-authority.js';
 import { createLocalApplicationActivation } from '../../../src/ledger/local-application-activation.js';
 import { inspectArtifactBytes } from '../../../src/host/packaged-artifact.js';
 import {
@@ -41,6 +46,101 @@ async function beginActivationSourceRestore(harness) {
 }
 
 describe('systemd user service manager', () => {
+  it('excludes a competing update through the confirmed takeover CAS and release', async () => {
+    const harness = await createHarness();
+    await harness.operator.install();
+    await harness.operator.stop();
+    const { controlPath, executionLedgerTable: tableName } = harness.layout;
+    const seed = createVanillaDB({ path: controlPath });
+    const { authority: observedAuthority } = await createCoordinatorAuthority({
+      db: seed,
+      tableName,
+    }).acquire({
+      appId: APP_ID,
+      coordinatorId: 'old-owner',
+      requestId: 'original-acquisition',
+    });
+    await seed.close();
+    const before = await readActivationRecord(harness);
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    harness.calls.length = 0;
+
+    /** @type {string[]} */
+    const trace = [];
+    let held = false;
+    const acquireOperationLock = async () => {
+      if (held) {
+        trace.push('busy');
+        throw new Error('service lock busy');
+      }
+      held = true;
+      trace.push('lock');
+      return async () => {
+        held = false;
+        trace.push('unlock');
+      };
+    };
+    const reader = harness.createOperatorForTarget(TARGET, {
+      acquireOperationLock,
+    });
+    const openForUpdate = jest.fn(harness.controlDBClient);
+    const writer = harness.createOperatorForTarget(TARGET, {
+      acquireOperationLock,
+      createActivationControlDBClient: openForUpdate,
+    });
+    await reader.withLockedStatus(
+      { retainedTransition: true },
+      async (/** @type {Record<string, any>} */ status) => {
+        expect(status.activation.selected).toEqual(before?.selected);
+        const db = createVanillaDB({ path: controlPath });
+        const store = createCoordinatorAuthority({ db, tableName });
+        const write = db.transactionWrite;
+        jest
+          .spyOn(db, 'transactionWrite')
+          .mockImplementationOnce(async (input) => {
+            trace.push('takeover');
+            await expect(writer.update()).rejects.toThrow('service lock busy');
+            return await write(input);
+          });
+        try {
+          const successor = await store.takeover({
+            appId: APP_ID,
+            coordinatorId: 'replacement',
+            requestId: 'replace-owner',
+            observedAuthority,
+            confirmAuthorityReplacement: true,
+          });
+          const released = await store.release({
+            authority: createCoordinatorAuthorityToken(successor.authority),
+            requestId: 'release-replacement',
+          });
+          expect(released.applied).toBe(true);
+          trace.push('release');
+          return released;
+        } finally {
+          await db.close();
+          trace.push('close');
+        }
+      },
+    );
+    expect(trace).toEqual([
+      'lock',
+      'takeover',
+      'busy',
+      'release',
+      'close',
+      'unlock',
+    ]);
+    expect(openForUpdate).not.toHaveBeenCalled();
+    expect(systemdMutations(harness.calls)).toEqual([]);
+    expect(await readActivationRecord(harness)).toEqual(before);
+    await harness.operator.start();
+    await expect(writer.update()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      outcome: 'target-active',
+    });
+  }, 30_000);
+
   it('installs exact bytes, enables the fixed unit, and reports durable health', async () => {
     const harness = await createHarness();
     const source = await inspectArtifactBytes(harness.artifactPath);
@@ -1330,6 +1430,121 @@ describe('systemd user service manager', () => {
       activeArtifactId: target.artifactId,
     });
   });
+
+  it('resumes the same update after selector rename but before installation receipt publication', async () => {
+    const harness = await createHarness();
+    await harness.operator.install();
+    const { layout, artifactPath } = harness;
+    const source = await readActivationRecord(harness);
+    const oldReceipt = await fsp.readFile(layout.installationPath);
+    await fsp.writeFile(artifactPath, 'packaged-artifact-v2');
+    const { artifactId } = await inspectArtifactBytes(artifactPath);
+    const target = { artifactId, revisionId: REVISION_ID };
+    /** @type {string[]} */
+    const trace = [];
+    const interrupted = harness.createOperatorForTarget(TARGET, {
+      acquireOperationLock: async () => {
+        trace.push('lock');
+        return async () => {
+          trace.push('unlock');
+        };
+      },
+      createActivationControlDBClient: async (
+        /** @type {string} */ adapter,
+        /** @type {{path:string, ledgerTable:string, routeWrites:boolean}} */ options,
+      ) => {
+        expect(options).toEqual({
+          path: layout.controlPath,
+          ledgerTable: layout.executionLedgerTable,
+          routeWrites: true,
+        });
+        const db = await harness.controlDBClient(adapter, options);
+        trace.push('open');
+        const close = db.close;
+        db.close = async () => {
+          await close();
+          trace.push('close');
+        };
+        return db;
+      },
+      execute: async (
+        /** @type {string} */ command,
+        /** @type {string[]} */ args,
+      ) => {
+        if (command === 'systemctl' && args[1] !== 'show') trace.push(args[1]);
+        return await harness.execute(command, args);
+      },
+      fsOps: {
+        ...fsp,
+        async rename(/** @type {string} */ from, /** @type {string} */ to) {
+          if (to === layout.installationPath) {
+            trace.push('receipt failed');
+            throw new Error('interrupted before receipt rename');
+          }
+          await fsp.rename(from, to);
+          if (to === layout.currentLink) trace.push('selected');
+        },
+      },
+    });
+    await expect(interrupted.update()).rejects.toMatchObject({
+      code: 'systemd-user-service-activation-recovery-required',
+      cause: expect.objectContaining({
+        message: 'interrupted before receipt rename',
+      }),
+    });
+    expect(trace).toEqual([
+      'lock',
+      'open',
+      'close',
+      'stop',
+      'open',
+      'selected',
+      'receipt failed',
+      'close',
+      'unlock',
+    ]);
+    expect(await fsp.readlink(layout.currentLink)).toBe(
+      path.join('releases', artifactId),
+    );
+    expect(await fsp.readFile(layout.installationPath)).toEqual(oldReceipt);
+    const pending = await readActivationRecord(harness);
+    expect(pending).toMatchObject({
+      phase: 'QUIESCENT',
+      selected: source?.selected,
+      selectionGeneration: source?.selectionGeneration,
+      transition: { action: 'update', source: source?.selected, target },
+    });
+
+    harness.calls.length = 0;
+    const restarted = harness.createOperatorForTarget(TARGET);
+    await expect(restarted.update()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeArtifactId: artifactId,
+      rollbackArtifactId: source?.selected.artifactId,
+    });
+    const settled = await readActivationRecord(harness);
+    expect(settled).toMatchObject({
+      phase: 'ACTIVE',
+      selected: target,
+      rollbackCandidate: source?.selected,
+      selectionGeneration: pending?.selectionGeneration + 1,
+      lastTransition: { transitionId: pending?.transition.transitionId },
+    });
+    expect(systemdMutations(harness.calls).map(({ args }) => args[1])).toEqual([
+      'daemon-reload',
+      'enable',
+      'start',
+    ]);
+    harness.calls.length = 0;
+    await expect(
+      harness.createOperatorForTarget(TARGET).update(),
+    ).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeArtifactId: artifactId,
+    });
+    expect(await readActivationRecord(harness)).toEqual(settled);
+    expect(systemdMutations(harness.calls)).toEqual([]);
+  }, 30_000);
 
   it('rejects a foreign uninstalled tombstone during durable update', async () => {
     const harness = await createHarness();
