@@ -19,6 +19,7 @@ sys.path.insert(0, str(HERE.parent))
 from dispatch import encode
 from host import bundle, prepare
 from host.placement import PROBE, preflight, probe
+from hetzner import lease_test
 from supervisor import Supervisor
 from worker import BUILD, CHECK, DISPATCH, TARGET, sha
 
@@ -525,6 +526,11 @@ class Images(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unavailable-input'):
                 prepare.check(IMAGE, SEED)
             self.assertEqual(len(created), 5)
+
+
+def load_tests(loader, tests, pattern):
+    tests.addTests(loader.loadTestsFromModule(lease_test))
+    return tests
 
 
 if __name__ == '__main__':

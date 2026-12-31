@@ -1,0 +1,192 @@
+"""Install the verified CI download, then operate a private Marginal pairing."""
+
+import base64
+from decimal import Decimal, ROUND_CEILING
+import hashlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import time
+
+from dispatch import check_host_policy, decode, encode
+from host.placement import connection
+from host.register import endpoint
+from worker import marginal_project, read_marginal, regular, require, sha
+
+
+HERE = Path(__file__).resolve().parent
+TOOLS = '/opt/wharfie/forge/experiments/builders'
+STATE = '/srv/wharfie/forge'
+ENV = dict(PATH='/usr/bin:/bin', LANG='C')
+
+
+def inputs(plan):
+    dist = Path(plan['candidate'])
+    manifest = regular(dist / 'SHA256SUMS', 8192)
+    require(sha(manifest) == plan['sums'], 'check the SHA256SUMS digest in the Actions summary')
+    files = dict(line.split('  ')[::-1] for line in manifest.decode().splitlines())
+
+    def verified(name):
+        data = regular(dist / name, 2**20)
+        require(sha(data) == files[name], 'candidate bytes changed')
+        return data
+
+    info = decode(verified('builder-candidate.json'))
+    require(info['kind'] == 'wharfie.builder.candidate' and info['registered']['protocol'] == 2
+            and info['source'] == plan['commit'], 'unexpected candidate')
+    pair = read_marginal(Path(plan['repo']))
+    require(marginal_project(pair) == plan['project'], 'unapproved Cargo metadata')
+    install = regular(HERE / 'install.sh', 16384)
+    require(sha(install) == plan['install'], 'installer changed')
+    return {**pair, 'kit.tar.gz': verified('wharfie-builder-host.tar.gz'),
+            'kit.digest': info['hostChecksumsSha256'].encode(), 'install.sh': install}
+
+
+def pin(state, blob):
+    key = 'ssh-ed25519 ' + blob
+    digest = hashlib.sha256(base64.b64decode(blob, validate=True)).digest()
+    fingerprint = 'SHA256:' + base64.b64encode(digest).decode().rstrip('=')
+    endpoint(state['address'], 22, 'builder', key, fingerprint)
+    return dict(key=key, fingerprint=fingerprint)
+
+
+def payload(state):
+    plan = state['plan']
+    files = inputs(plan)
+    # Registered rate is USD micros, not a conversion from another billing currency.
+    price = plan['quote']
+    rate = (Decimal(price['hourly']) * 1000000 / 3600).to_integral_value(rounding=ROUND_CEILING)
+    files.update({'controller.pub': plan['controller'].encode(), 'name': plan['name'].encode(),
+                  'address': state['address'].encode(), 'fingerprint': state['pin']['fingerprint'].encode(),
+                  'rate': str(rate if price['currency'] == 'USD' else 0).encode()})
+    files['inputs.sha256'] = ''.join(f'{sha(data)}  {name}\n' for name, data in files.items()).encode()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode='w') as archive:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+class Host:
+    def __init__(self, directory, state):
+        self.directory, self.state, self.plan = directory, state, state['plan']
+        self.repo = Path(self.plan['repo'])
+        self.paired = directory / 'paired'
+        self.store = directory / 'dispatch'
+
+    def ssh(self, command, data=b'', timeout=45):
+        with connection(self.state['address'], 'root', self.directory / 'admin',
+                        self.state['pin']['key']) as (_, ssh):
+            return subprocess.check_output([*ssh, command], input=data, env=ENV, timeout=timeout)
+
+    def install(self):
+        # Never repeat a partial bootstrap. systemd owns it across SSH disconnects.
+        self.ssh('set -eu; umask 077; mkdir /root/wharfie-pilot; cd /root/wharfie-pilot; '
+                 'tar -xf -; systemd-run --unit=wharfie-install --property=RuntimeMaxSec=2700 '
+                 '/bin/bash /root/wharfie-pilot/install.sh', payload(self.state), timeout=90)
+
+    def client(self, *args):
+        binary = self.checked('builder')
+        return decode(subprocess.check_output([binary, 'host', *args, '--json'], env=dict(ENV, HOME=str(self.paired)),
+                                              cwd=self.paired, timeout=60))
+
+    def checked(self, name):
+        path = Path(self.plan[name])
+        require(sha(regular(path, 64 * 1024 * 1024)) == self.plan[name + '_digest'],
+                'installed binary changed')
+        return path
+
+    def pair(self):
+        result = decode(self.ssh('cat /root/wharfie-pilot/profile.json'))
+        name = self.plan['name']
+        expected = dict(schemaVersion=2, host=self.state['address'], port=22, user='builder',
+                        public_key=self.state['pin']['key'])
+        config = {k: v for k, v in result.items() if k not in expected}
+        check_host_policy(config)
+        require(result == {**config, **expected} and config['placement'] == 'host-' + name
+                and config['project'] == self.plan['project'] and config['slots'] == 2
+                and config['profile']['max_seconds'] == 180 and config['profile']['max_bytes'] == 1048576
+                and config['profile']['destination'] == self.state['pin']['fingerprint']
+                and config.get('seed'), 'unexpected host registration')
+        self.paired.mkdir(mode=0o700, exist_ok=True)
+        self.store.mkdir(mode=0o700, exist_ok=True)
+        profile = self.directory / 'profile.json'
+        if not profile.exists():
+            with profile.open('xb') as stream:
+                stream.write(encode(result))
+        require(decode(regular(profile, 8192)) == result, 'registration changed')
+        if not (self.paired / '.wharfie-builder' / 'ssh-v1' / f'host-{name}.json').exists():
+            self.client('import', name, '--profile', profile, '--identity', self.directory / 'controller')
+        require(self.client('describe', name)['host'] == result, 'wrong imported profile')
+        greeting = self.client('probe', name)
+        require(greeting['capabilities']['state'] == 'accepting'
+                and greeting['sourceTransferred'] is False, 'host not ready')
+
+    def mi(self, action, *args):
+        env = dict(ENV, HOME=str(self.directory), MI_HOME=str(self.store),
+                   TMPDIR=os.environ.get('TMPDIR', '/tmp'))
+        return decode(subprocess.check_output([self.checked('mi'), 'builder', action, *args],
+                                              cwd=self.repo, env=env, timeout=330))
+
+    def grant(self, action, *args):
+        return self.mi(action, self.checked('builder'), self.paired, self.plan['name'], *args)
+
+    def prove(self, consent):
+        started = time.monotonic()
+        baseline = self.grant('enable', consent)
+        require(baseline['enabled'] is True, 'baseline refused; inspect status before another send')
+        elapsed = time.monotonic() - started
+        result = self.mi('check')
+        require(result['state'] == 'passed' and result['settled'] is True and result['stale'] is False
+                and result['revision'] == self.plan['revision'], 'combined commit not certified')
+        return dict(baseline=baseline, combined=result, baselineSeconds=round(elapsed, 3),
+                    totalSeconds=round(time.monotonic() - started, 3))
+
+    def operator(self, script):
+        return decode(self.ssh(f'cd {TOOLS} && runuser -u builder -- /usr/bin/python3 -E -s -B -',
+                               script.encode()))
+
+    def activity(self):
+        return self.operator(f'''
+import json, sqlite3
+db = sqlite3.connect("file:{STATE}/jobs.sqlite?mode=ro", uri=True)
+count, busy = db.execute("SELECT count(*),count(*) FILTER (WHERE releases=0) FROM jobs").fetchone()
+print(json.dumps(dict(count=count, busy=busy)))
+''')
+
+    def retire(self):
+        status = self.mi('status')
+        require(status['unresolved'] == [], 'resolve pending sends before retiring')
+        if status.get('grant', {}).get('state') in ('active', 'pending'):
+            require(status['grant']['host'] == self.plan['name'], 'different grant in pilot store')
+            status = self.mi('disable')
+        require(status['enabled'] is False and status['unresolved'] == [], 'controller still busy')
+        return self.operator(f'''
+from pathlib import Path
+from dispatch import encode
+from supervisor import Supervisor
+from host.register import drained
+root = Path("{STATE}")
+service = Supervisor(root)
+service.ledger.retire()
+print(encode(drained(root)).decode())
+''')
+
+    def archive(self):
+        # Store just the terminal job ledger. No diagnostics, source or container state.
+        rows = self.operator(f'''
+import json, sqlite3
+from pathlib import Path
+from host.register import drained
+root = Path("{STATE}")
+drained(root)
+db = sqlite3.connect("file:{STATE}/jobs.sqlite?mode=ro", uri=True)
+db.row_factory = sqlite3.Row
+print(json.dumps([dict(row) for row in db.execute("SELECT * FROM jobs ORDER BY submission")]))
+''')
+        require(all(r['releases'] == 1 for r in rows), 'ledger still busy')
+        return rows
