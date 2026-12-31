@@ -69,9 +69,14 @@ The path is stored privately; the client never copies the private key.
 ```sh
 wharfie-builder --version
 wharfie-builder host import forge --profile "$HOME/forge.json" --identity "$HOME/.ssh/forge"
+wharfie-builder host describe forge --json
 wharfie-builder host probe forge --json
 ```
 
+`describe` reads the imported policy **offline**. `registrationDigest`
+identifies the complete local registration, including the SSH identity path
+without exposing that path. It is also present in `ssh plan check` so
+dispatchers can compare the registration they authorized with each new plan.
 Import is idempotent for identical settings. A policy change requires a
 distinct service placement and name. Probe sends no source or job request.
 Fix pin, host, batch authentication, forced-command or service heartbeat
@@ -151,7 +156,7 @@ stopped. Never clear a job to reuse an ID or reset the service ledger.
 ## Machine contract (schemaVersion 1)
 
 Use `--json`. Parse **stdout** as one JSON object per line; keep stderr
-separate. Import, probe, plan, list and control commands return one object.
+separate. Import, describe, probe, plan, list and control commands return one object.
 Check emits a stream ending in exactly one `event: "result"` on normal
 process exit. Without `--json`, check prints progress and human diagnostics
 on stderr and just the final object on stdout.
@@ -159,7 +164,8 @@ on stderr and just the final object on stdout.
 | Command | `kind` and fields |
 | --- | --- |
 | `host import` / `host probe` | `wharfie.builder.host`: `action`, `name`, `placement`, `destination`, `sourceTransferred: false`; probe adds `state: "compatible"` and `capabilities`. |
-| `ssh plan check` | `wharfie.builder.ssh.plan`: `digest` for `--plan`, `requestDigest`, `sourceDigest`, `host`, `plan` (including `expires`, Unix seconds, and `manifest.files`), `localExclusions`, `computeMicros`. |
+| `host describe` | `wharfie.builder.host`: `action: "describe"`, `name`, `host` (portable profile), `registrationDigest`, `sourceTransferred: false`. |
+| `ssh plan check` | `wharfie.builder.ssh.plan`: `digest` for `--plan`, `requestDigest`, `sourceDigest`, `host`, `registrationDigest`, `plan` (including `expires`, Unix seconds, and `manifest.files`), `localExclusions`, `computeMicros`. |
 | `ssh list` | `wharfie.builder.ssh.list`: `jobs[]` with `submission`, `placement`, `digest`, nullable `attempt`, `cancelRequested`. |
 | `ssh check` / `inspect` / `cancel` | `wharfie.builder.ssh`: `action`, `event`, `submission`, `placement`, `planDigest`, `digest` (the exact protocol request hash), nullable `attempt`. |
 | Refusal before a job is available | `wharfie.builder.error`: `event: "result"`, `exitCode: 1`, bounded `error`. |

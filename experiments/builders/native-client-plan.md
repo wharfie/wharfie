@@ -7,8 +7,9 @@ for a dirty edit and checks the fix. The laptop needs system OpenSSH, a
 key and the app. No Wharfie checkout, Node, Python, Rust, Docker, cloud
 account or local daemon. A trusted operator runs the Linux worker.
 
-For the protocol 1 pilot see the [candidate guide](candidate.md). The
-registered-project protocol, public release and native executable
+See the [candidate guide](candidate.md) for protocol 1 and the first
+[registered layout](registered-check.md), Marginal's `mi` binary.
+General project registration, public release and native executable
 handoff below remain proposals. The original experiment uses
 [the recorder](client/README.md) and [Python controller](remote.md).
 The [hosted proof](https://github.com/wharfie/wharfie/actions/runs/52824108592)

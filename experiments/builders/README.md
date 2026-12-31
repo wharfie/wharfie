@@ -13,8 +13,9 @@ and [one submission](remote.md#serverless-preview) offline. The
 collects cold and seeded trials on a registered SSH host.
 The [native client plan](native-client-plan.md) describes the boundary
 between this fixture pilot and support for registered applications.
-The [Marginal design](marginal.md) proposes how parallel agents could
-check edits and verify their final patches on one named worker.
+For parallel reviewers, see [pair a client with Marginal](candidate.md#use-with-marginal),
+the [registered mi recipe](registered-check.md) and
+[agent acceptance tests](marginal.md#local-loopback-trial).
 
 ## Acceptance plan
 

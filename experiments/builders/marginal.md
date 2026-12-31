@@ -1,16 +1,17 @@
 # Remote Rust checks for Marginal reviewers
 
-**Proposal: the author enables one project once, then asks Marginal for
+**Pilot: the author enables one project once, then asks Marginal for
 reviews as usual.** Agents and Git stay local. Marginal sends selected Rust
 inputs to one named Linux worker and checks the final patch even if the
 reviewer forgets. The only additions to a working `mi`/OpenCode/Git laptop
 are a native `wharfie-builder` and system OpenSSH. No local Cargo, Docker,
 Node, Python, project scripts or persistent builder daemon.
 
-Today the [candidate](candidate.md) checks only locked `count-words` over
-SSH. Marginal at `e14282b8` has no builder route. All `mi` changes below
-are proposed. Prove the feedback loop on that fixture with protocol 1,
-then qualify Marginal itself as the first registered project.
+Start with the [pairing guide](candidate.md#use-with-marginal).
+Use the locked `count-words` starter for protocol 1 or the
+[registered Marginal project](registered-check.md) for protocol 2.
+This is the design and acceptance contract, including rollout gates.
+The `mi` dispatcher ships separately; `e14282b8` predates this route.
 
 ## What an agent does
 
@@ -189,7 +190,7 @@ and `dispatcher/crew.example.json` for `plan.rs`'s `include_str!`. No
 `src/app.json`. Never substitute the private crew configuration.
 
 ```sh
-# Proposed fixed worker recipe, not a command supplied by the agent.
+# Fixed worker recipe, not a command supplied by the agent.
 cargo check --frozen --package marginal-intelligence --bin mi --profile dev \
   --target x86_64-unknown-linux-gnu --message-format=json --jobs 2
 ```
@@ -232,4 +233,28 @@ execution isolation. Keep executable handoff separate: `runtime.rs` embeds
    matching evidence without author intervention on at least 9 of the first
    10 eligible real patches, counting unresolved jobs as misses. Consider
    more hosts only for measured queue delays; warm leases only if both modes
-   miss latency or compute cost. Missing trial data isn't a miss.
+    miss latency or compute cost. Missing trial data isn't a miss.
+
+## Local loopback trial
+
+For developers with the matching Marginal checkout, installed OpenCode,
+Git, Python 3 and an unprivileged `/usr/sbin/sshd` supporting inetd mode:
+
+```sh
+# From Wharfie's root. Use absolute paths to both compiled binaries.
+proof=experiments/builders/marginal_proof.py
+plugin="$MARGINAL/opencode/fixtures/dispatcher.js"
+python3 -B "$proof" "$BUILDER" --mi "$MI" --plugin "$plugin"
+python3 -B "$proof" "$BUILDER" --mi "$MI" --plugin "$plugin" --registered
+```
+
+Omit both `--mi` and `--plugin` for the native-only subset. This creates
+disposable SSH keys, binds only to IPv4 loopback and uses a fresh local
+ledger and an isolated OpenCode home. The native binary uses real OpenSSH
+and checks actual supervisor admissions, control replies and receipts.
+The compiler result and OpenCode provider are **synthetic**. The full trial
+includes a slow two-slot worker, a third reviewer, interactive diagnostics,
+an edit changed at commit, a missed helper call, bundle checks and transport
+loss during cancellation. The [candidate workflow](../../.github/workflows/builder-client.yml)
+exercises real Cargo in Linux containers on both fixture layouts. Neither
+test measures independent-host latency or cost.

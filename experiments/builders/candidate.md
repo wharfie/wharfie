@@ -1,6 +1,7 @@
 # Try a native check on a named host
 
-This is a **protocol 1 evaluation kit** for the included `count-words` app.
+This evaluation kit checks the included `count-words` app (protocol 1)
+or a separately registered Marginal `mi` binary (protocol 2).
 It checks uncommitted Rust edits for Linux x64. Bring a dedicated Linux
 worker and an SSH key. The author needs only the native client and system
 OpenSSH. The worker runs Python and Docker.
@@ -98,5 +99,33 @@ the reply was lost and inspect until settled:
 Keep the original binary, profile and job state through recovery. Install
 an upgrade alongside the old binary and re-run the probe. Use the old
 installation for outstanding IDs if the new one is incompatible.
-This kit doesn't accept a different Cargo manifest or lock, link an app,
-deploy anything or use a cloud account.
+
+## Use with Marginal
+
+Use a `mi` version whose help lists `builder`. The `count-words` trial needs
+a standalone Git repository with the starter files tracked. For `mi` itself,
+the operator must prepare and register a **different** service with
+`--marginal DIR` as described in the host kit. Only the two approved Cargo
+files go into `DIR`. A change to either requires fresh registration.
+
+Choose a separate private HOME outside the repository for this pairing.
+Substitute the registered service name for `forge` throughout. Run from a
+clean Git repository:
+
+```sh
+paired="$HOME/forge-trial/paired"
+mkdir -m 700 "$paired"
+HOME="$paired" "$builder" host import forge --profile "$HOME/forge.json" --identity "$HOME/.ssh/forge"
+HOME="$paired" "$builder" host probe forge --json
+mi builder preview "$builder" "$paired" forge
+```
+
+Review the paths, destination and limits first. `mi builder enable "$builder"
+"$paired" forge DIGEST` authorizes a baseline upload and future checks at
+those paths. Use the preview's actual digest. Only a successful baseline
+activates the grant. The slot driver gives eligible cooperative reviewers
+`mi builder-check`; it also checks the proposed patch. Use `mi builder check`
+for a clean combined commit. Inspect `mi builder status`, `mi builder disable`
+to stop using the grant and `mi builder reconcile` to settle uncertain jobs.
+These are Linux dev checks; they do not run tests, link a deployable app
+or provision infrastructure.
