@@ -70,6 +70,16 @@ describe('CI build contract', () => {
     },
   );
 
+  it('keeps the checkout index available to layout lint on RWX', () => {
+    const push = readFileSync(
+      new URL('../../.rwx/push.yaml', import.meta.url),
+      'utf8',
+    );
+    const checkout = push.split('  - key: code\n')[1]?.split('\n  - key:')[0];
+    expect(checkout).toContain('ref: ${{ init.commit-sha }}');
+    expect(checkout).toMatch(/^ {6}preserve-git-dir: true$/mu);
+  });
+
   it('runs every non-Jest test:ci check once and retains the full local and release path', () => {
     expect(scripts.lint.split(' && ')).toEqual([
       'npm run lint:js',

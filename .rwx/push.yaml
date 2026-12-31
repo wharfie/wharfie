@@ -17,6 +17,8 @@ tasks:
     with:
       repository: https://github.com/wharfie/wharfie.git
       ref: ${{ init.commit-sha }}
+      # Layout lint reads tracked paths and ignore rules from this checkout.
+      preserve-git-dir: true
 
   - key: node
     call: nodejs/install 1.1.12

@@ -11,8 +11,9 @@ in `.nvmrc`/`package.json#devEngines` and npm pin in
    with its own `npm ci`. The `coverage` job checks both shards on another
    clean runner. `build` runs with `always()` and requires all these jobs to
    succeed. A failure, skip or cancellation blocks the aggregate.
-2. RWX independently clones the proposed commit, runs `npm ci`, and runs lint,
-   the ordinary test suite, and all four TypeScript programs.
+2. RWX independently clones the proposed commit, retains the Git index for
+   layout lint, runs `npm ci`, and runs lint, the ordinary test suite, and
+   all four TypeScript programs.
 3. `test:ci` means lint, all four TypeScript programs, coverage thresholds,
    package-content and provider-boundary verification, and a production-only
    dependency audit. It is not shorthand for the host-native or generated-SEA proofs.
