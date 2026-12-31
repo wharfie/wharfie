@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from dispatch import encode
 from host import bundle, prepare
-from host.placement import PROBE, preflight
+from host.placement import PROBE, preflight, probe
 from supervisor import Supervisor
 from worker import BUILD, CHECK, DISPATCH, TARGET, sha
 
@@ -156,17 +156,37 @@ class Installed(unittest.TestCase):
                       seed=SEED, project=PROJECT)
         self.assertEqual(json.loads((self.root / 'config.json').read_bytes()), config)
         (directory / 'Cargo.lock').unlink()  # export and exchange use only the ledger-bound policy
-        self.assertEqual(self.export(), dict(schemaVersion=2, host='forge.example.org', port=2202,
-                                             user='builder', public_key=PUBLIC, **config))
+        exported = self.export()
+        self.assertEqual(exported, dict(schemaVersion=2, host='forge.example.org', port=2202,
+                                        user='builder', public_key=PUBLIC, **config))
         greeting = dict(protocol=2, recipe=MI_CHECK, recipes=[MI_CHECK], project=PROJECT, state='offline',
                         architecture='x86_64', system='Linux', target=TARGET, image=IMAGE,
                         isolation='private-no-network-v1', rust='1.100.1', cargo='1.100.1', gcc='13.3.0',
                         glibc='2.39', slots=1, placement='host-forge', profile=profile, seed=SEED)
         self.assertEqual(init, greeting)
         supervisor = self.tools / 'supervisor.py'
-        self.assertEqual(json.loads(self.cli(supervisor, self.root, 'exchange', command=PROBE)), greeting)
-        with closing((service := Supervisor(self.root)).db):
+        def source_free(argv, **kwargs):
+            self.assertEqual(argv[-1], PROBE)
+            self.assertEqual(argv[argv.index('-p') + 1], '2202')
+            self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+            data = self.cli(supervisor, self.root, 'exchange', command=PROBE)
+            return subprocess.CompletedProcess(argv, 0, data)
+
+        pin, observed = probe(exported['host'], exported['user'], self.home / 'identity', PUBLIC,
+                              call=source_free, port=exported['port'])
+        self.assertEqual(observed, greeting)
+        self.assertFalse(preflight('forge', exported, pin, observed, control=True)['sourceTransferred'])
+        with self.assertRaises(ValueError):
+            preflight('forge', exported, pin, observed)
+        for change in (dict(project=None), dict(project=dict(PROJECT, lock='0' * 64)),
+                       dict(slots=True), dict(seed=None), dict(protocol=1), dict(recipes=[MI_CHECK, CHECK]),
+                       dict(profile=dict(profile, micros_per_second=False)), dict(extra=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                preflight('forge', exported, pin, observed | change, control=True)
+        service = Supervisor(self.root)
+        with closing(service.db):
             service.tick()
+            preflight('forge', exported, pin, service.status())
         source = MI_FILES | {'dispatcher/src/main.rs': b'fn main() {}',
                              'dispatcher/crew.example.json': b'{}', 'dispatcher/src/sub/mod.rs': b''}
         files = {p: dict(sha256=sha(data), mode=420, size=len(data)) for p, data in sorted(source.items())}

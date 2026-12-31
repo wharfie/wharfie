@@ -9,7 +9,7 @@ import time
 
 from artifact.receive import RECIPE as BUILD
 from worker import (CHECK, DISPATCH, MARGINAL, MIB, REGISTERED, TARGET, regular, require, sha,
-                    snapshot, unique, valid_project, withdrawal_requested)
+                    snapshot, unique, valid_limits, valid_project, withdrawal_requested)
 
 
 MAX_PACKET = 32 * MIB
@@ -124,6 +124,28 @@ def check_receipt(plan, row):
             and receipt['reused_dependency'] is ('seed' in plan),
             'wrong check identity or Cargo evidence')
     return receipt
+
+
+def check_host_policy(config):
+    """The ledger and the portable registration pin the same service fields."""
+    require(isinstance(config, dict)
+            and set(config) - {'seed', 'project'} == {'placement', 'slots', 'builds', 'profile'}
+            and ('project' not in config or
+                 (valid_project(config['project']) and config['builds'] is False)),
+            'bad host policy')
+    profile = config['profile']
+    require(isinstance(config['placement'], str)
+            and re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', config['placement'])
+            and isinstance(profile, dict) and valid_limits(profile)
+            and isinstance(profile['destination'], str)
+            and re.fullmatch(r'SHA256:([A-Za-z0-9+/]{43}|[0-9a-f]{64})', profile['destination'])
+            and isinstance(profile['image'], str)
+            and re.fullmatch('[0-9a-f]{64}', profile['image'])
+            and ('seed' not in config or (isinstance(config['seed'], str)
+                                          and re.fullmatch('[0-9a-f]{64}', config['seed'])))
+            and profile['target'] == TARGET and type(config['builds']) is bool
+            and type(config['slots']) is int and 1 <= config['slots'] <= 32,
+            'bad host policy')
 
 
 def capabilities(config, state):

@@ -14,11 +14,10 @@ import sys
 import time
 import uuid
 
-from dispatch import (BUILD, MAX_PACKET, capabilities, check_kind, decode, encode, identity,
-                      job_path, private, unpack)
+from dispatch import (BUILD, MAX_PACKET, capabilities, check_host_policy, check_kind, decode,
+                      encode, identity, job_path, private, unpack)
 from host.placement import PROBE
-from worker import (Ledger, TARGET, qualify, reconcile, regular, require, run, sha,
-                    valid_limits, valid_project)
+from worker import Ledger, qualify, reconcile, regular, require, run, sha
 
 
 LAUNCH_LABEL = 'sh.wharfie.builder.launch'
@@ -28,26 +27,10 @@ class Supervisor:
     def __init__(self, root, *, initialize=False):
         self.root = private(root)
         config = self.config = decode(regular(root / 'config.json', 8192))
-        require(isinstance(config, dict)
-                and set(config) - {'seed', 'project'} == {'placement', 'slots', 'builds', 'profile'}
-                and ('project' not in config or
-                     (valid_project(config['project']) and config['builds'] is False)),
-                'bad host policy')
+        check_host_policy(config)
         self.project = config.get('project')
         self.profile = config['profile']
         self.placement = config['placement']
-        require(isinstance(self.placement, str)
-                and re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', self.placement)
-                and isinstance(self.profile, dict) and valid_limits(self.profile)
-                and isinstance(self.profile['destination'], str)
-                and re.fullmatch(r'SHA256:([A-Za-z0-9+/]{43}|[0-9a-f]{64})', self.profile['destination'])
-                and isinstance(self.profile['image'], str)
-                and re.fullmatch('[0-9a-f]{64}', self.profile['image'])
-                and ('seed' not in config or (isinstance(config['seed'], str)
-                                              and re.fullmatch('[0-9a-f]{64}', config['seed'])))
-                and self.profile['target'] == TARGET and type(config['builds']) is bool
-                and type(config['slots']) is int and 1 <= config['slots'] <= 32,
-                'bad host policy')
         path = root / 'jobs.sqlite'
         if initialize:
             path.touch(mode=0o600, exist_ok=False)
