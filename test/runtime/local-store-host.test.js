@@ -77,6 +77,24 @@ function recordKey(sk) {
   };
 }
 
+/** @param {string} endpoint @param {number} version @param {string} storeRoot */
+async function rejectedOpen(endpoint, version, storeRoot) {
+  const socket = net.createConnection(endpoint);
+  await once(socket, 'connect');
+  const body = Buffer.from(
+    JSON.stringify({ version, kind: 'open', storeRoot }),
+  );
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(body.byteLength, 0);
+  socket.end(Buffer.concat([header, body]));
+  /** @type {Buffer[]} */
+  const chunks = [];
+  for await (const chunk of socket) chunks.push(chunk);
+  const frame = Buffer.concat(chunks);
+  expect(frame.readUInt32BE(0)).toBe(frame.length - 4);
+  return v8.deserialize(frame.subarray(4));
+}
+
 /** @param {string} storePath @param {number} [serveDelayMs] @param {string[]} [nodeArgs] @param {number} [bulkRecords] */
 async function startHostChild(
   storePath,
@@ -245,6 +263,17 @@ describeOnUnix('local store host', () => {
       }),
     ).rejects.toBeInstanceOf(LocalStoreHostedError);
   }, 30_000);
+
+  test('a bound host answers unavailable before serving any store reads', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await acquireLocalStoreHost({ storePath });
+    if (!host) throw new Error('Expected a bound local store host.');
+    cleanups.push(host.release);
+    // Hold the host before serve() instead of racing startup in a child.
+    await expect(
+      rejectedOpen(host.endpoint, 1, realpathSync(storePath)),
+    ).resolves.toEqual({ version: 1, kind: 'unavailable' });
+  });
 
   test('waits for a host that has not started serving and fails closed after its timeout', async () => {
     const storePath = join(createRoot(), 'control');
@@ -1358,18 +1387,7 @@ describeOnUnix('local store host', () => {
     const host = await startHostChild(storePath);
 
     // An older or newer client against this host.
-    const socket = net.createConnection(host.endpoint);
-    await once(socket, 'connect');
-    const body = Buffer.from(
-      JSON.stringify({ version: 2, kind: 'open', storeRoot: '/elsewhere' }),
-    );
-    const header = Buffer.alloc(4);
-    header.writeUInt32BE(body.byteLength, 0);
-    socket.end(Buffer.concat([header, body]));
-    /** @type {Buffer[]} */
-    const chunks = [];
-    for await (const chunk of socket) chunks.push(chunk);
-    const answer = v8.deserialize(Buffer.concat(chunks).subarray(4));
+    const answer = await rejectedOpen(host.endpoint, 2, '/elsewhere');
     expect(answer).toMatchObject({
       kind: 'error',
       error: { code: 'local-store-host-protocol' },
