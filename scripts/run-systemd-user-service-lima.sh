@@ -268,6 +268,13 @@ cleanup() {
   trap - EXIT INT TERM
   set +e
   if [[ "${status}" -ne 0 && "${CREATED}" -eq 1 && -n "${RECEIPT_STAGING}" && ! -f "${RECEIPT_STAGING}/SHA256SUMS" ]]; then
+    if [[ "${HOST_OS}" == Linux ]]; then
+      # Preserve the emulator's reason for startup failure before deleting it.
+      local agent_log="${PROOF_LIMA_HOME}/${INSTANCE}/ha.stderr.log"
+      if [[ -f "${agent_log}" && ! -L "${agent_log}" ]]; then
+        grep -F 'qemu-system-x86_64:' "${agent_log}" | tail -c 4096 >> "${HOST_LOG}" || true
+      fi
+    fi
     if instance_is_listed; then
       if [[ "${SCENARIO}" == "remote-recovery" ]]; then
         for evidence in remote-recovery-prepare.json remote-recovery-final.json remote-recovery-failure.json; do
@@ -419,7 +426,16 @@ if [[ "${SCENARIO}" == "lifecycle" ]]; then
     "${INSTANCE}:${GUEST_PREPARE_PATH}" \
     "${PREPARE_CAPTURE}"
 
+  # Lima removes qemu.pid immediately after signalling the driver. A second
+  # start can race the old process while it still owns the writable disk.
+  if [[ "${HOST_OS}" == Linux ]]; then
+    qemu_pid="$(< "${PROOF_LIMA_HOME}/${INSTANCE}/qemu.pid")"
+    [[ "${qemu_pid}" =~ ^[1-9][0-9]*$ && -d "/proc/${qemu_pid}" ]]
+  fi
   lima stop --tty=false --force "${INSTANCE}"
+  if [[ "${HOST_OS}" == Linux ]]; then
+    host wait-qemu "${qemu_pid}" >> "${HOST_LOG}"
+  fi
   lima start --tty=false "${INSTANCE}"
   lima shell --tty=false --workdir "${GUEST_REPO}" "${INSTANCE}" \
     /usr/bin/env "WHARFIE_SYSTEMD_PROOF_COMMIT=${COMMIT}" \

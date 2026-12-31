@@ -31,6 +31,7 @@ import {
   sealProofReceipt,
   verifyLimaImage,
   verifyProofHostHelper,
+  waitForQemuExit,
   writeHostCleanup,
 } from '../../scripts/systemd-proof-host.js';
 
@@ -818,6 +819,27 @@ describe('scenario-bound host cleanup evidence', () => {
 });
 
 describe('pinned one-image Lima configuration', () => {
+  test('waits for QEMU to exit before reusing its disk', async () => {
+    const states = ['State:\tD (disk sleep)', 'State:\tZ (zombie)'];
+    await waitForQemuExit('123', {
+      readStatus(file) {
+        expect(file).toBe('/proc/123/status');
+        return states.shift() ?? '';
+      },
+    });
+    expect(states).toEqual([]);
+    await expect(
+      waitForQemuExit('123', {
+        readStatus: () => 'State:\tR (running)',
+        timeoutMs: 0,
+      }),
+    ).rejects.toThrow('did not exit');
+    await waitForQemuExit('123', {
+      readStatus: () => readFileSync(join(ownedRoot(), 'missing'), 'utf8'),
+    });
+    await expect(waitForQemuExit('../self')).rejects.toThrow();
+  });
+
   test('accepts official Lima release tags without lowering the host version floor', () => {
     const limaHome = ownedRoot();
     const infoPath = join(limaHome, 'info.json');

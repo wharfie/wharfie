@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
@@ -784,6 +786,37 @@ export function assertLimaSocketPath({ limaHome, instance }) {
 }
 
 /**
+ * Wait for the previous Linux driver to release its files. A zombie has
+ * already closed them, even if its parent has not yet reaped it.
+ * @param {string} pid - Captured before the forced stop.
+ * @param {{readStatus?: (file: string) => string, timeoutMs?: number}} [options] - Bounded procfs observation.
+ * @returns {Promise<void>} - Refuses to restart while the driver is live.
+ */
+export async function waitForQemuExit(
+  pid,
+  { readStatus = (f) => fs.readFileSync(f, 'utf8'), timeoutMs = 30000 } = {},
+) {
+  assert.match(pid, /^[1-9]\d*$/);
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    let status;
+    try {
+      status = readStatus(`/proc/${pid}/status`);
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+        return;
+      }
+      throw error;
+    }
+    if (/^State:\s+[ZX]\b/m.test(status)) return;
+    if (performance.now() >= deadline) {
+      throw new Error(`QEMU driver ${pid} did not exit after forced stop.`);
+    }
+    await delay(50);
+  }
+}
+
+/**
  * A closed parser for this repository's pinned config, not a general YAML
  * parser. The images block changes and x64 hosts omit the fixed Rosetta block;
  * provision/probes remain byte-identical.
@@ -1391,9 +1424,9 @@ export function publishProofReceipt(
 
 /**
  * @param {string[]} args - Small host-only command surface used by the driver.
- * @returns {void} - Only bounded source/private-state/receipt operations.
+ * @returns {Promise<void>} - Only bounded source/private-state/receipt operations.
  */
-function main(args) {
+async function main(args) {
   const [command, ...values] = args;
   switch (command) {
     case 'source': {
@@ -1408,6 +1441,11 @@ function main(args) {
     case 'paths':
       assert.equal(values.length, 2);
       assertLimaSocketPath({ limaHome: values[0], instance: values[1] });
+      break;
+    case 'wait-qemu':
+      assert.equal(values.length, 1);
+      await waitForQemuExit(values[0]);
+      process.stdout.write(`QEMU driver ${values[0]} exited before restart.\n`);
       break;
     case 'image-plan': {
       assert.equal(values.length, 5);
@@ -1490,7 +1528,7 @@ if (
       'v24.13.1',
       'Systemd proof host tools require Node 24.13.1.',
     );
-    main(process.argv.slice(2));
+    await main(process.argv.slice(2));
   } catch (error) {
     process.stderr.write(
       `${error instanceof Error ? error.message : 'Systemd proof host operation failed.'}\n`,
