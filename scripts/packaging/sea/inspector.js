@@ -50,6 +50,7 @@ function assertExactInspectorPause(pause, breakpoint, label) {
   const expectedIds = new Set(
     breakpoint.breakpointIds || [breakpoint.breakpointId],
   );
+  /** @type {string[]} */
   const hitBreakpoints = pause.hitBreakpoints || [];
   assert.ok(
     hitBreakpoints.length > 0 &&
@@ -93,6 +94,7 @@ export async function resumeToSeaCrashBoundary(
           `${scenario.label} did not reach ${JSON.stringify(targetBreakpoint)}; continuation marker present=${existsSync(markerPath)}; inspector error=${error instanceof Error ? error.message : String(error)}.`,
         );
       }
+      /** @type {string[]} */
       const hits = pause.hitBreakpoints || [];
       const forbidden = forbiddenBreakpoints.find((breakpoint) => {
         const ids = new Set(
@@ -205,6 +207,7 @@ export async function resumeToSeaSuccessorCrashBoundary(
         `${scenario.label} did not reach ${targetBreakpoint.name}; inspector error=${error instanceof Error ? error.message : String(error)}.`,
       );
     }
+    /** @type {string[]} */
     const hits = pause.hitBreakpoints || [];
     const findHit = (
       /** @type {{breakpointId: string, breakpointIds?: string[], name: string}[]} */ breakpoints,
@@ -308,6 +311,7 @@ export async function pauseRelocatedSeaAtWorkflowBoundary(
             SEA_WORKFLOW_DISPATCH_BREAKPOINT,
           ),
         );
+    const session = inspector;
     const forbidden = await Promise.all(
       [
         {
@@ -324,7 +328,7 @@ export async function pauseRelocatedSeaAtWorkflowBoundary(
         },
       ].map(
         async (item) =>
-          await inspector.setSourceBreakpoint(
+          await session.setSourceBreakpoint(
             item.name,
             bindInstalledBreakpointSource(
               options.installedPackageRoot,
@@ -340,7 +344,9 @@ export async function pauseRelocatedSeaAtWorkflowBoundary(
       const ids = new Set(
         breakpoint.breakpointIds || [breakpoint.breakpointId],
       );
-      return (pause.hitBreakpoints || []).some((id) => ids.has(id));
+      return (pause.hitBreakpoints || []).some((/** @type {string} */ id) =>
+        ids.has(id),
+      );
     };
     let workflowDispatchObserved = false;
     await inspector.resume();
@@ -448,10 +454,11 @@ export async function runInspectorGuardedSeaJson(artifactPath, args, options) {
         options.writeBreakpointTarget || SEA_CRASH_DESTINATION_WRITE_BREAKPOINT,
       ),
     );
+    const session = inspector;
     const additionalForbiddenBreakpoints = await Promise.all(
       (options.forbiddenTargets || []).map(
         async ({ name, target }) =>
-          await inspector.setSourceBreakpoint(
+          await session.setSourceBreakpoint(
             name,
             bindInstalledBreakpointSource(options.installedPackageRoot, target),
           ),
@@ -460,9 +467,12 @@ export async function runInspectorGuardedSeaJson(artifactPath, args, options) {
     let adapterEntries = 0;
     let applicationStateWrites = 0;
     const waitForPause = () =>
-      inspector.waitForPause().then(
-        (value) => ({ kind: 'pause', value }),
-        (error) => ({ kind: 'inspector-error', error }),
+      session.waitForPause().then(
+        (/** @type {Record<string, any>} */ value) => ({
+          kind: 'pause',
+          value,
+        }),
+        (/** @type {unknown} */ error) => ({ kind: 'inspector-error', error }),
       );
     let pause = waitForPause();
     await inspector.resume();
@@ -479,6 +489,7 @@ export async function runInspectorGuardedSeaJson(artifactPath, args, options) {
         })),
       ]);
       if (next.kind === 'pause') {
+        /** @type {string[]} */
         const hits = next.value.hitBreakpoints || [];
         const forbidden = additionalForbiddenBreakpoints.find((breakpoint) => {
           const ids = new Set(

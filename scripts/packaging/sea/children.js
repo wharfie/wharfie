@@ -169,11 +169,11 @@ export async function waitForPausedStdoutByte(service) {
       service.child.removeListener('exit', rejectFromExit);
       stdout.pause();
     };
-    const rejectWith = (error) => {
+    const rejectWith = (/** @type {unknown} */ error) => {
       cleanup();
       reject(error);
     };
-    const rejectFromStream = (error) => {
+    const rejectFromStream = (/** @type {unknown} */ error) => {
       rejectWith(
         residentServiceError(
           service,
@@ -243,7 +243,7 @@ export async function stopResidentServiceForCleanup(service) {
  * @param {{read: () => Promise<Record<string, any> | null>}} observer - Durable lifecycle observer.
  * @param {(snapshot: Record<string, any> | null) => boolean} predicate - Required durable state.
  * @param {string} label - State being awaited.
- * @returns {Promise<Record<string, any>>} - Matching lifecycle snapshot.
+ * @returns {Promise<Record<string, any> | null>} - Snapshot accepted by the predicate.
  */
 export async function waitForDurableLifecycle(observer, predicate, label) {
   const deadline = Date.now() + RESIDENT_SERVICE_TIMEOUT_MS;
@@ -279,7 +279,7 @@ export async function waitForDurableLifecycle(observer, predicate, label) {
  * @param {{getExit: () => ResidentServiceExit | null, getOutput: () => {stdout: string, stderr: string}}} service - Relocated SEA child.
  * @param {string} label - State being awaited.
  * @param {number} [timeoutMs] - Settlement allowance.
- * @returns {Promise<Record<string, any>>} - Matching durable run.
+ * @returns {Promise<Record<string, any> | null>} - Run accepted by the predicate.
  */
 export async function waitForDurableRun(
   observer,
@@ -333,7 +333,7 @@ export async function waitForDurableRun(
  * @param {(snapshot: Record<string, any> | null) => boolean} predicate - Required durable state.
  * @param {{getExit: () => ResidentServiceExit | null, getOutput: () => {stdout: string, stderr: string}}} service - Resident child to diagnose.
  * @param {string} label - State being awaited.
- * @returns {Promise<Record<string, any>>} - Matching lifecycle snapshot.
+ * @returns {Promise<Record<string, any> | null>} - Snapshot accepted by the predicate.
  */
 export async function waitForResidentLifecycle(
   observer,
