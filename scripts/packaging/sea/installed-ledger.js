@@ -8,11 +8,45 @@ import {
 } from './installed-store.js';
 
 /**
+ * @typedef {{
+ *   payloadStoreId: string,
+ *   createDestinationEffectId: (appId: string, runId: string, effectId: string) => string,
+ *   createRunId: (appId: string, idempotencyKey: string) => string,
+ *   createWorkflowRunId: (appId: string, idempotencyKey: string) => string,
+ *   createCompletedWorkflowEvidence: (runId: string, result: unknown) => Promise<Record<string, any>>,
+ *   listReadyWork: (appId: string, revisionId: string, observedAt?: number) => Promise<Record<string, any>[]>,
+ *   createClaimedRun: (appId: string, idempotencyKey: string) => Promise<string>,
+ *   createApplicationStateRecoveryBatchRun: (appId: string, idempotencyKey: string, effectSpecs: {effectId: string, state: 'PENDING'|'STARTED_RECEIPT'|'STARTED_ABSENT'|'TERMINAL'}[], fixtureOptions?: {actor?: {kind: string, id: string}}) => Promise<{runId: string, attemptId: string, storeId: string, payloadStoreId: string, effects: {effectId: string, initialStatus: string, destinationEffectId: string, requestKey: string, receiptPresent: boolean, recoveryAction?: string, recoveredStatus?: string}[], secrets: string[]}>,
+ *   materializeApplicationStateReceipt: (appId: string, runId: string, effectId: string) => Promise<Readonly<Record<string, any>>>,
+ *   readApplicationStateDestination: (appId: string, destinationEffectId: string, logicalKey: string) => Promise<{receipt: Record<string, any> | null, resolution: Record<string, any> | null, business: Record<string, any> | null}>,
+ *   readApplicationStateReceipt: (appId: string, destinationEffectId: string) => Promise<Record<string, any> | null>,
+ *   readApplicationStateReceipts: (appId: string, destinationEffectIds: string[]) => Promise<Map<string, Record<string, any> | null>>,
+ *   writeApplicationStateExternalValue: (appId: string, logicalKey: string, value: Record<string, any>, suffix: string, expectedStoreId: string) => Promise<{destinationEffectId: string, value: Record<string, any>, outcome: Record<string, any>}>,
+ *   readExecutionPayload: (reference: Record<string, any>) => Promise<any>,
+ *   readManagedEffectDelivery: (runId: string, effectId: string) => Promise<Record<string, any> | null>,
+ *   readRawLedgerRunRows: (runId: string) => Promise<Record<string, any>[]>,
+ *   listRunDirectory: (appId: string) => Promise<Record<string, any>[]>,
+ *   readCoordinatorAuthority: (appId: string) => Promise<Record<string, any> | null>,
+ *   readSuccessorIdentity: (appId: string, successorId: string) => Promise<Record<string, any> | null>,
+ *   readRun: (runId: string) => Promise<Record<string, any> | null>,
+ *   createManagedEffectSuccessorAuthorization: (options: Record<string, any>) => Record<string, any>,
+ *   encodeCanonicalJsonPayload: (value: unknown) => Buffer,
+ *   createExecutionPayloadReference: (options: {bytes: Buffer, payloadSchema: string, storeId: string}) => Record<string, any>,
+ *   ApplicationStateAdapterDescriptor: Record<string, any>,
+ *   ApplicationStateReconciliationVerifierDescriptor: Record<string, any>,
+ *   AttemptStatus: Record<string, string>,
+ *   EffectStatus: Record<string, string>,
+ *   InvocationStatus: Record<string, string>,
+ *   RunStatus: Record<string, string>
+ * }} InstalledExecutionLedgerFixture
+ */
+
+/**
  * Load the installed ledger implementation used to seed and observe exact-run
  * operator fixtures. The moved SEA still performs every operation under test;
  * this host helper only prepares independently verifiable durable state.
  * @param {{installedPackageRoot: string, controlPath: string, tableName: string, payloadPath: string, applicationStatePath: string, revisionId: string}} options - Installed-package fixture inputs.
- * @returns {Promise<{payloadStoreId: string, createDestinationEffectId: (appId: string, runId: string, effectId: string) => string, createRunId: (appId: string, idempotencyKey: string) => string, createWorkflowRunId: (appId: string, idempotencyKey: string) => string, createCompletedWorkflowEvidence: (runId: string, result: unknown) => Promise<Record<string, any>>, listReadyWork: (appId: string, revisionId: string, observedAt?: number) => Promise<Record<string, any>[]>, createClaimedRun: (appId: string, idempotencyKey: string) => Promise<string>, createApplicationStateRecoveryBatchRun: (appId: string, idempotencyKey: string, effectSpecs: {effectId: string, state: 'PENDING'|'STARTED_RECEIPT'|'STARTED_ABSENT'|'TERMINAL'}[], fixtureOptions?: {actor?: {kind: string, id: string}}) => Promise<{runId: string, attemptId: string, storeId: string, payloadStoreId: string, effects: {effectId: string, initialStatus: string, destinationEffectId: string, requestKey: string, receiptPresent: boolean, recoveryAction?: string, recoveredStatus?: string}[], secrets: string[]}>, materializeApplicationStateReceipt: (appId: string, runId: string, effectId: string) => Promise<Readonly<Record<string, any>>>, readApplicationStateDestination: (appId: string, destinationEffectId: string, logicalKey: string) => Promise<{receipt: Record<string, any> | null, resolution: Record<string, any> | null, business: Record<string, any> | null}>, readApplicationStateReceipt: (appId: string, destinationEffectId: string) => Promise<Record<string, any> | null>, readApplicationStateReceipts: (appId: string, destinationEffectIds: string[]) => Promise<Map<string, Record<string, any> | null>>, writeApplicationStateExternalValue: (appId: string, logicalKey: string, value: Record<string, any>, suffix: string, expectedStoreId: string) => Promise<{destinationEffectId: string, value: Record<string, any>, outcome: Record<string, any>}>, readExecutionPayload: (reference: Record<string, any>) => Promise<any>, readManagedEffectDelivery: (runId: string, effectId: string) => Promise<Record<string, any> | null>, readRawLedgerRunRows: (runId: string) => Promise<Record<string, any>[]>, listRunDirectory: (appId: string) => Promise<Record<string, any>[]>, readCoordinatorAuthority: (appId: string) => Promise<Record<string, any> | null>, readSuccessorIdentity: (appId: string, successorId: string) => Promise<Record<string, any> | null>, readRun: (runId: string) => Promise<Record<string, any> | null>, createManagedEffectSuccessorAuthorization: (options: Record<string, any>) => Record<string, any>, encodeCanonicalJsonPayload: (value: unknown) => Buffer, createExecutionPayloadReference: (options: {bytes: Buffer, payloadSchema: string, storeId: string}) => Record<string, any>, ApplicationStateAdapterDescriptor: Record<string, any>, ApplicationStateReconciliationVerifierDescriptor: Record<string, any>, AttemptStatus: Record<string, string>, EffectStatus: Record<string, string>, InvocationStatus: Record<string, string>, RunStatus: Record<string, string>}>} - Exact-run fixture API.
+ * @returns {Promise<InstalledExecutionLedgerFixture>} - Exact-run fixture API.
  */
 export async function createInstalledExecutionLedgerFixture(options) {
   const installedModule = async (/** @type {string} */ relativePath) =>

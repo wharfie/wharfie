@@ -173,12 +173,22 @@ export async function createInstalledControlReader(
 }
 
 /**
+ * @typedef {{
+ *   serviceId: string,
+ *   getSessionEndpoint: (sessionId: string, sessionRoot: string) => string,
+ *   read: () => Promise<Record<string, any> | null>,
+ *   readOwnership: () => Promise<Record<string, any> | null>,
+ *   assertReady: (snapshot: Record<string, any> | null) => Promise<Readonly<Record<string, any>>>
+ * }} InstalledLedgerLifecycleObserver
+ */
+
+/**
  * Load a host-side durable lifecycle reader from the installed tarball. The
  * observer is intentionally not part of the clean process environment; it
  * only reads the control and separate application stores written by the copied
  * standalone SEA. Live READY observations also require the exact adopted pin.
  * @param {{installedPackageRoot: string, controlPath: string, applicationStatePath: string, tableName: string, appId: string}} options - Observer inputs.
- * @returns {Promise<{serviceId: string, getSessionEndpoint: (sessionId: string, sessionRoot: string) => string, read: () => Promise<Record<string, any> | null>, readOwnership: () => Promise<Record<string, any> | null>, assertReady: (snapshot: Record<string, any> | null) => Promise<Readonly<Record<string, any>>>}>} - Lifecycle observer.
+ * @returns {Promise<InstalledLedgerLifecycleObserver>} - Lifecycle observer.
  */
 export async function createInstalledLedgerLifecycleObserver(options) {
   const lifecycleModule = await import(
