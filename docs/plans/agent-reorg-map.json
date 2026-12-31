@@ -1,5 +1,5 @@
 {
-  "base": "cd3ffffc00c7112be61e9d9c9c3e8e827b03037d",
+  "base": "51ca5837229de15cfe7d82640e291ddd982fbb16",
   "files": [
     {
       "old": ".editorconfig",
@@ -40,7 +40,7 @@
     {
       "old": ".github/workflows/builder-client.yml",
       "mode": "100644",
-      "blob": "0ddb5c86730a5f746c3487328c53c2c1ca2c7f03",
+      "blob": "36fb6bb3b5b40358abd6084ba21cbef03207e46c",
       "destinations": [".github/workflows/builder-client.yml"],
       "disposition": "keep",
       "writer": "integrator",
@@ -1856,7 +1856,7 @@
     {
       "old": "experiments/builders/Controllerfile",
       "mode": "100644",
-      "blob": "90d9bd521a7fbca0f91b82700fae18037c73cc1f",
+      "blob": "441b4bf30d8d3b3721a8d8057994468baab3736e",
       "destinations": ["experiments/builders/Controllerfile"],
       "disposition": "keep",
       "writer": "integrator",
@@ -1868,7 +1868,7 @@
     {
       "old": "experiments/builders/README.md",
       "mode": "100644",
-      "blob": "f708994f73238da4382057ff040a70e645aee87d",
+      "blob": "65a157ea17a294ab4c07d3dd83114cf1baa5eb9e",
       "destinations": ["experiments/builders/README.md"],
       "disposition": "keep",
       "writer": "integrator",
@@ -1962,6 +1962,54 @@
       "faultIds": []
     },
     {
+      "old": "experiments/builders/candidate.md",
+      "mode": "100644",
+      "blob": "e75a145f77cab1c196b5c9528ab34d3d50852328",
+      "destinations": ["experiments/builders/candidate.md"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/candidate.py",
+      "mode": "100644",
+      "blob": "d6037ff55a9c41579b7f910e45ac0d650dff0187",
+      "destinations": ["experiments/builders/candidate.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/candidate_proof.py",
+      "mode": "100644",
+      "blob": "79183f39bb39ec927a209b4566f0840d7894bbcd",
+      "destinations": ["experiments/builders/candidate_proof.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/candidate_smoke.py",
+      "mode": "100644",
+      "blob": "ff69a2066507e672df5dad893ab3ec4378ce6bb4",
+      "destinations": ["experiments/builders/candidate_smoke.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
       "old": "experiments/builders/client/.gitignore",
       "mode": "100644",
       "blob": "b83d22266ac8aa2f8df2edef68082c789727841d",
@@ -1976,7 +2024,7 @@
     {
       "old": "experiments/builders/client/Cargo.lock",
       "mode": "100644",
-      "blob": "e8e9595ba71b2974e301cab68e6a642e55c21edb",
+      "blob": "cdf970319ad787b964067b42c962b71cbddcacd3",
       "destinations": ["experiments/builders/client/Cargo.lock"],
       "disposition": "keep",
       "writer": "integrator",
@@ -1988,7 +2036,7 @@
     {
       "old": "experiments/builders/client/Cargo.toml",
       "mode": "100644",
-      "blob": "41cffc0b39ddd28394da5c5c9aef7f685e97ef30",
+      "blob": "068fd8008e995cb9f624601a33ea4171d5d823f2",
       "destinations": ["experiments/builders/client/Cargo.toml"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2000,8 +2048,82 @@
     {
       "old": "experiments/builders/client/README.md",
       "mode": "100644",
-      "blob": "a19cd05b7e5c7f0bc253fb6611cfaf8bc8583fb3",
+      "blob": "07c8cb03fbc243190f4c43e174fb113a7d536a5c",
       "destinations": ["experiments/builders/client/README.md"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/src/live/mod.rs",
+      "mode": "100644",
+      "blob": "10bf7822b737948d3255930e1f9fd75435dad79e",
+      "destinations": ["experiments/builders/client/src/live/mod.rs"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/src/live/store.rs",
+      "mode": "100644",
+      "blob": "2d4890deb2a099e6f58f1c298183c6a153847ffe",
+      "destinations": ["experiments/builders/client/src/live/store.rs"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/src/live/tests.rs",
+      "mode": "100644",
+      "blob": "f21cc9b782df881439a44a62017e811cced51437",
+      "destinations": ["experiments/builders/client/src/live/tests.rs"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/src/live/tests/registered.rs",
+      "mode": "100644",
+      "blob": "491936109711a5fa860a632f7286dc984ab43e46",
+      "destinations": [
+        "experiments/builders/client/src/live/tests/registered.rs"
+      ],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/src/live/transport.rs",
+      "mode": "100644",
+      "blob": "d602377926dbe87fdcf04745d10ae75945c95c91",
+      "destinations": ["experiments/builders/client/src/live/transport.rs"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/src/live/wire.rs",
+      "mode": "100644",
+      "blob": "b23d70281cf84c202ae93efdd7215bc5b620b9ec",
+      "destinations": ["experiments/builders/client/src/live/wire.rs"],
       "disposition": "keep",
       "writer": "integrator",
       "pack": null,
@@ -2012,7 +2134,7 @@
     {
       "old": "experiments/builders/client/src/main.rs",
       "mode": "100644",
-      "blob": "f09e7dd2d2cb2fe64bd71c0edb29786e5c62791b",
+      "blob": "ee60dec144f3f610381558ac61c6d9ba14e4df33",
       "destinations": ["experiments/builders/client/src/main.rs"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2024,7 +2146,7 @@
     {
       "old": "experiments/builders/client/src/snapshot.rs",
       "mode": "100644",
-      "blob": "de868ce4e82fc00d8c756a007f28556fd8eb389a",
+      "blob": "7dc2955b0d99a2029dd9ad640dad0ab925138f19",
       "destinations": ["experiments/builders/client/src/snapshot.rs"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2036,8 +2158,80 @@
     {
       "old": "experiments/builders/client/tests/client.rs",
       "mode": "100644",
-      "blob": "5d8ac3e340f7915fc8c921c901d4eb4fa3f58736",
+      "blob": "67cc70a0efed0541fc40bdafc2a77a0208e47692",
       "destinations": ["experiments/builders/client/tests/client.rs"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/tests/forge.json",
+      "mode": "100644",
+      "blob": "2b617727410306917bcc2dfa273978d2743c520c",
+      "destinations": ["experiments/builders/client/tests/forge.json"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/tests/peer.py",
+      "mode": "100644",
+      "blob": "3f9ffc3749b3f8256882673a8a41e91dbf540279",
+      "destinations": ["experiments/builders/client/tests/peer.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/tests/registered/mi.lock",
+      "mode": "100644",
+      "blob": "c69493a4e2ec2bb1ffdfe237b1b6377fa9ef24ba",
+      "destinations": ["experiments/builders/client/tests/registered/mi.lock"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/tests/registered/mi.toml",
+      "mode": "100644",
+      "blob": "daa5bd8307eb7fd2a4c0ed67c4144794d8c26cb6",
+      "destinations": ["experiments/builders/client/tests/registered/mi.toml"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/tests/registered/mod.rs",
+      "mode": "100644",
+      "blob": "e6c51693e46e06bb5a68bf310d0b64b3fec6294f",
+      "destinations": ["experiments/builders/client/tests/registered/mod.rs"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/client/tests/registered/peer.py",
+      "mode": "100644",
+      "blob": "702892536d9bf9d5a8c928ce6861c9e95c2efe48",
+      "destinations": ["experiments/builders/client/tests/registered/peer.py"],
       "disposition": "keep",
       "writer": "integrator",
       "pack": null,
@@ -2132,7 +2326,7 @@
     {
       "old": "experiments/builders/controller_proof.py",
       "mode": "100644",
-      "blob": "4a113ef24e6d5a752a9f2e6335add1f1ff0af185",
+      "blob": "d0a40b31d481c80221094bcfc77b26584b3121e2",
       "destinations": ["experiments/builders/controller_proof.py"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2144,8 +2338,194 @@
     {
       "old": "experiments/builders/dispatch.py",
       "mode": "100644",
-      "blob": "1f4530658ced567e9493ca800e4e9291821b6205",
+      "blob": "75a4bd955fda94d2e6a51b161e7353ec50aa6d1c",
       "destinations": ["experiments/builders/dispatch.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/fixtures/marginal/Cargo.lock",
+      "mode": "100644",
+      "blob": "020a4124cf458a3fe00538d8d30b85debc632113",
+      "destinations": ["experiments/builders/fixtures/marginal/Cargo.lock"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/fixtures/marginal/Cargo.toml",
+      "mode": "100644",
+      "blob": "a827aade0172b53ffa8abaf4b280451d1bd23453",
+      "destinations": ["experiments/builders/fixtures/marginal/Cargo.toml"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/fixtures/marginal/dispatcher/crew.example.json",
+      "mode": "100644",
+      "blob": "9cbd1a6e244edbf7184f9c822444255c2e3aa007",
+      "destinations": [
+        "experiments/builders/fixtures/marginal/dispatcher/crew.example.json"
+      ],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/fixtures/marginal/dispatcher/src/main.rs",
+      "mode": "100644",
+      "blob": "1af2f7abed5aefe8229c34945b37fa05f042bd2c",
+      "destinations": [
+        "experiments/builders/fixtures/marginal/dispatcher/src/main.rs"
+      ],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/fixtures/marginal/dispatcher/src/plan.rs",
+      "mode": "100644",
+      "blob": "768ec30061d8ff1dac4af7caaeffdc9e10689270",
+      "destinations": [
+        "experiments/builders/fixtures/marginal/dispatcher/src/plan.rs"
+      ],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/hetzner/README.md",
+      "mode": "100644",
+      "blob": "c67ee102d10217209ae6a16c96a45fa0afa87f24",
+      "destinations": ["experiments/builders/hetzner/README.md"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/hetzner/cloud.py",
+      "mode": "100644",
+      "blob": "3eff9892112535f72192bdbbf5381ae839f13e79",
+      "destinations": ["experiments/builders/hetzner/cloud.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/hetzner/install.sh",
+      "mode": "100644",
+      "blob": "9070fc15b40fdcd78c394f74caa54b5da881941c",
+      "destinations": ["experiments/builders/hetzner/install.sh"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/hetzner/lease.py",
+      "mode": "100644",
+      "blob": "39d36b49cd05b57878882a897b06f5b5cd20b610",
+      "destinations": ["experiments/builders/hetzner/lease.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/hetzner/lease_test.py",
+      "mode": "100644",
+      "blob": "82cd7902890fb40942d1ff59b99b8c1efb9825c3",
+      "destinations": ["experiments/builders/hetzner/lease_test.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/hetzner/node.py",
+      "mode": "100644",
+      "blob": "cc0f78029d0f88353e78317055c81da751cd9da6",
+      "destinations": ["experiments/builders/hetzner/node.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/host/Hostfile",
+      "mode": "100644",
+      "blob": "3fd39c0915be68d18b232f60ca4211448fd7f99e",
+      "destinations": ["experiments/builders/host/Hostfile"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/host/README.md",
+      "mode": "100644",
+      "blob": "e40c52b75b99d598b55bb6f0303fd224dfcde757",
+      "destinations": ["experiments/builders/host/README.md"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/host/bundle.py",
+      "mode": "100644",
+      "blob": "005a527da07d0718c01339ca9ca21197431b0945",
+      "destinations": ["experiments/builders/host/bundle.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/host/kit_test.py",
+      "mode": "100644",
+      "blob": "363fb16a32c7cefb68169897612f21338dc59544",
+      "destinations": ["experiments/builders/host/kit_test.py"],
       "disposition": "keep",
       "writer": "integrator",
       "pack": null,
@@ -2156,8 +2536,44 @@
     {
       "old": "experiments/builders/host/placement.py",
       "mode": "100644",
-      "blob": "fee197df9795005cdc56047ee695fcf99a068098",
+      "blob": "36c95305d42d859d00471fce4b2ed7e79c5f5e9c",
       "destinations": ["experiments/builders/host/placement.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/host/prepare.py",
+      "mode": "100644",
+      "blob": "38490396710232f38ebbfb49ffe0a6254da67dbd",
+      "destinations": ["experiments/builders/host/prepare.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/host/register.py",
+      "mode": "100644",
+      "blob": "0861fafc628484b89c4a613187a693162f0eafa4",
+      "destinations": ["experiments/builders/host/register.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/host/wharfie-builder.service",
+      "mode": "100644",
+      "blob": "98620be502119a1196af118e4c32de28b16e5e48",
+      "destinations": ["experiments/builders/host/wharfie-builder.service"],
       "disposition": "keep",
       "writer": "integrator",
       "pack": null,
@@ -2262,10 +2678,58 @@
       "faultIds": []
     },
     {
+      "old": "experiments/builders/marginal.md",
+      "mode": "100644",
+      "blob": "1e4f8e248c56edaf9fac79da3eeaba01d55dfd99",
+      "destinations": ["experiments/builders/marginal.md"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/marginal_proof.py",
+      "mode": "100644",
+      "blob": "043b6baaad55be1d9bf80ac60ba77f46bc6856f1",
+      "destinations": ["experiments/builders/marginal_proof.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/native-client-plan.md",
+      "mode": "100644",
+      "blob": "45153b35fd25e84d7fcb263b9cfbdbccc675b9c2",
+      "destinations": ["experiments/builders/native-client-plan.md"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
       "old": "experiments/builders/provision.py",
       "mode": "100644",
       "blob": "b2dd24a98b4af1ced07cef3b2b003624b8fd8364",
       "destinations": ["experiments/builders/provision.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "experiments/builders/registered-check.md",
+      "mode": "100644",
+      "blob": "1e2c448bdd46bb20ab4604a2ad35af830985ae45",
+      "destinations": ["experiments/builders/registered-check.md"],
       "disposition": "keep",
       "writer": "integrator",
       "pack": null,
@@ -2300,7 +2764,7 @@
     {
       "old": "experiments/builders/remote_test.py",
       "mode": "100644",
-      "blob": "b3ac2c48a834636bf8011d68dcb64b56d2afb9ce",
+      "blob": "e1e0ba9501e7ae2e96aba15096f7fce8b62719dc",
       "destinations": ["experiments/builders/remote_test.py"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2358,6 +2822,18 @@
       "faultIds": []
     },
     {
+      "old": "experiments/builders/serverless/microvms.md",
+      "mode": "100644",
+      "blob": "60e48bff02560b1f6951602515526e7700d9e0e8",
+      "destinations": ["experiments/builders/serverless/microvms.md"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
       "old": "experiments/builders/serverless/provision_test.py",
       "mode": "100644",
       "blob": "3a2e504324d3e6ad6b03ea43b88a54cba58d8150",
@@ -2396,7 +2872,7 @@
     {
       "old": "experiments/builders/ssh_fault_host.py",
       "mode": "100644",
-      "blob": "037194eb16a0ba9c0dfc723f269ef0f315ee4556",
+      "blob": "a2388bb9ee43dfd2896a45dd53a9d0d6ffb92fe2",
       "destinations": ["experiments/builders/ssh_fault_host.py"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2408,7 +2884,7 @@
     {
       "old": "experiments/builders/ssh_proof.py",
       "mode": "100644",
-      "blob": "1cf270d6f954c516415402bd4b1bd06ab8e774ba",
+      "blob": "083610ebe81ebf2996ee75d19d239dc2839586e6",
       "destinations": ["experiments/builders/ssh_proof.py"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2420,7 +2896,7 @@
     {
       "old": "experiments/builders/supervisor.py",
       "mode": "100644",
-      "blob": "178d352f6600b8e2383131085789eb2e8cb6fc12",
+      "blob": "e4fb6cd6fb27ee947d232d0c0a8b9401f2b0c652",
       "destinations": ["experiments/builders/supervisor.py"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2456,7 +2932,7 @@
     {
       "old": "experiments/builders/worker.py",
       "mode": "100644",
-      "blob": "59d6dab8c26709a4661d52e9ecd86a8772690234",
+      "blob": "3071c943cb2593878d4c804b4cdf23357a60c5a2",
       "destinations": ["experiments/builders/worker.py"],
       "disposition": "keep",
       "writer": "integrator",
@@ -2480,7 +2956,7 @@
     {
       "old": "experiments/builders/worker_test.py",
       "mode": "100644",
-      "blob": "571e7152e717ffae88a4726de7544637e723a9c9",
+      "blob": "c1b5114e40f18b85f98f0084c0a6a1fe159d02a5",
       "destinations": ["experiments/builders/worker_test.py"],
       "disposition": "keep",
       "writer": "integrator",
