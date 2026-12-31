@@ -13,6 +13,8 @@ and [one submission](remote.md#serverless-preview) offline. The
 collects cold and seeded trials on a registered SSH host.
 The [native client plan](native-client-plan.md) describes the boundary
 between this fixture pilot and support for registered applications.
+The [Marginal design](marginal.md) proposes how parallel agents could
+check edits and verify their final patches on one named worker.
 
 ## Acceptance plan
 

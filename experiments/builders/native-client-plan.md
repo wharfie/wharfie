@@ -145,6 +145,11 @@ For each, the operator:
    key local. On first import compare the fingerprint out of band. Test
    wrong pins, changed settings and incompatible versions before any upload.
 
+The [Marginal pilot](marginal.md#register-marginal-itself) proposes a
+second single-package layout: a registered binary path, explicit source
+root and named compile-time assets. Qualify that recipe separately from
+the guide's `src/main.rs` and `src/app.json` layout.
+
 The host bundle must prepare dependencies with just the approved metadata
 and a synthetic entry point. Document one-time `init`, forced-command
 installation, supervised `serve`, profile export and source-free probe.
