@@ -92,7 +92,7 @@
     "test:full": "npm run test:ci && npm run test:native && npm run verify:package:sea",
     "audit:prod": "npm audit --omit=dev --audit-level=moderate",
     "lint:js": "eslint --max-warnings=0 . && prettier --check \"{*,**/*}.{js,json}\"",
-    "lint": "npm run lint:js",
+    "lint": "npm run lint:js && node scripts/check-layout.js",
     "lint:fix": "eslint --max-warnings=0 --fix . && prettier --write \"{*,**/*}.{js,json}\"",
     "verify:package": "node ./scripts/verify-package-contents.js",
     "verify:magnetic-first-run": "node ./scripts/verify-magnetic-first-run.js",

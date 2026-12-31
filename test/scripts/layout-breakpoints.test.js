@@ -215,8 +215,8 @@ describe('SEA breakpoint layout', () => {
     const content = readFileSync(path.join(tree.root, file), 'utf8');
     tree.write(file, `${'// moved\n'.repeat(100)}${content}`);
     expect(tree.check()).toEqual([]);
-    // The inspector counts comments, so this would silently select the
-    // successor's reconciliation instead of the ordinary one.
+    // The inspector counts comments. An extra match before the ordinary
+    // reconciliation would displace its only executable anchor.
     tree.write(file, `// ${breakpoint.anchor}\n${content}`);
     expect(tree.check()).toEqual([['breakpoint-anchor', id]]);
   }, 30_000);

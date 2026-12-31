@@ -71,6 +71,10 @@ describe('CI build contract', () => {
   );
 
   it('runs every non-Jest test:ci check once and retains the full local and release path', () => {
+    expect(scripts.lint.split(' && ')).toEqual([
+      'npm run lint:js',
+      'node scripts/check-layout.js',
+    ]);
     const commands = scripts['test:ci'].split(' && ');
     expect(commands).toEqual([
       'npm run lint',

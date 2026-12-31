@@ -39,10 +39,13 @@ AWS and Hetzner when the selected artifact carries the needed capability.
 
 ## Validate a change
 
-Use a focused suite while editing:
+Start with the [task index](../AGENTS.md) and the card for the decision
+you are changing. Stage new files so the offline layout check can see them.
+For example, to change signal delivery:
 
 ```sh
-npm test -- --runInBand test/app-api.test.js
+npm test -- --runInBand --runTestsByPath test/ledger/execution-ledger-workflow-lifecycle.test.js
+node scripts/check-layout.js
 ```
 
 The complete ordinary merge gate is:
@@ -51,7 +54,7 @@ The complete ordinary merge gate is:
 npm run test:ci
 ```
 
-It runs lint/format checks, all four TypeScript programs, coverage thresholds,
+It runs lint (including the layout check), formatting, all four TypeScript programs, coverage thresholds,
 package-content verification, provider-boundary verification, and the production
 dependency audit. It requires registry access for the package/provider checks
 and audit. `npm test` alone is coverage-free.
