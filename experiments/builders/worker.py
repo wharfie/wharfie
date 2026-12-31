@@ -24,6 +24,11 @@ TARGET = 'x86_64-unknown-linux-gnu'
 CHECK = 'count-words/resident-check-v1'
 DISPATCH = 'operator-dispatch/locked-source-v1'
 LOCAL = 'local-recording-only/locked-source-v1'
+MARGINAL = 'marginal-intelligence/mi-check-v2'
+REGISTERED = 'operator-dispatch/registered-source-v2'
+MI_MAIN = 'dispatcher/src/main.rs'
+MI_ASSET = 'dispatcher/crew.example.json'
+MI_SDK_REV = 'f1c396428850b2c00190f431dba2e8acb0d7d942'
 MIB = 1024 * 1024
 OUTCOMES = {'success', 'compile-error', 'unavailable-input', 'stale-lock',
             'unsupported-toolchain', 'output-limit', 'timeout', 'worker-error'}
@@ -45,8 +50,8 @@ def unique(pairs):
     return obj
 
 
-def regular(path, limit):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def regular(path, limit, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, 'rb') as stream:
         meta = os.fstat(fd)
         require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1, 'unsafe input')
@@ -86,23 +91,82 @@ def valid_limits(profile):
             and 0 < profile['max_bytes'] <= 16 * MIB)
 
 
-def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
+def read_marginal(directory):
+    """The operator approves the public graph. Pin exactly those two files, once."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        files = {name: regular(name, 4 * MIB, dir_fd=fd) for name in ('Cargo.toml', 'Cargo.lock')}
+        require(all(files.values()), 'empty Cargo input')
+        return files
+    finally:
+        os.close(fd)
+
+
+def marginal_project(files):
+    return dict(package='marginal-intelligence', bin='mi',
+                manifest=sha(files['Cargo.toml']), lock=sha(files['Cargo.lock']))
+
+
+def valid_project(project):
+    return (isinstance(project, dict) and set(project) == {'package', 'bin', 'manifest', 'lock'}
+            and project['package'] == 'marginal-intelligence' and project['bin'] == 'mi'
+            and all(isinstance(project[k], str) and re.fullmatch('[0-9a-f]{64}', project[k])
+                    for k in ('manifest', 'lock')))
+
+
+def module_path(name, prefix):
+    return (name.startswith(prefix) and len(name.rpartition('/')[0]) < 512 and name.count('/') < 32
+            and re.fullmatch(r'(?:[a-zA-Z0-9_-]{1,255}/)*[a-zA-Z0-9_-]{1,252}\.rs',
+                             name[len(prefix):]))
+
+
+def marginal_paths(files):
+    # The client excludes credentials and rejects case aliases at every level,
+    # even when two directories have different children.
+    directories = {}
+    for name in files:
+        if name in ('Cargo.toml', 'Cargo.lock', MI_ASSET):
+            continue
+        require(module_path(name, 'dispatcher/src/'), 'unsupported source path')
+        parent = ''
+        for part in name.split('/'):
+            require(part.lower().split('.')[0] not in
+                    ('credentials', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519'),
+                    'unsupported source path')
+            parent += '/' + part
+            require(directories.setdefault(parent.lower(), parent) == parent, 'ambiguous source path')
+
+
+def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None, project=None):
     """The private local spool is trusted; the serialized plan and blobs are not."""
     data = regular(job / 'request', 4 * MIB) if packet is None else packet['request'].encode()
     check_receipt(job, receipt, placement, data)
     plan = json.loads(data, object_pairs_hook=unique)
     require(profile['target'] == TARGET and plan['profile']['target'] == TARGET,
             'unsupported target')
+    fields = {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
+    required = {'Cargo.toml', 'Cargo.lock'}
+    if project is not None:
+        # Only the trusted service can select v2. Never infer it from the packet.
+        require(policy == REGISTERED and valid_project(project) and plan.get('project') == project
+                and plan['recipe'] == MARGINAL, 'wrong registered project or recipe')
+        fields.add('project')
+        required.update((MI_MAIN, MI_ASSET))
+    else:
+        require(policy in (LOCAL, DISPATCH)
+                and (plan['recipe'] == CHECK or (policy == DISPATCH and plan['recipe'] == BUILD)),
+                'wrong recipe or placement')
+        required.update(('src/main.rs', 'src/app.json'))
     if 'seed' in plan:
-        require(policy == DISPATCH and plan['recipe'] == CHECK
+        require(policy != LOCAL and plan['recipe'] != BUILD
                 and re.fullmatch('[0-9a-f]{64}', plan['seed']), 'invalid check seed')
-    require(set(plan) - {'seed'} == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
+    require(set(plan) - {'seed'} == fields
             and plan['policy'] == policy
-            and (plan['recipe'] == CHECK or (policy == DISPATCH and plan['recipe'] == BUILD))
             and plan['placement'] == placement
             and plan['profile'] == profile
             and re.fullmatch('[a-f0-9]{64}', profile['image'])
-            and type(plan['expires']) is int, 'wrong recipe or placement')
+            and type(plan['expires']) is int
+            and (project is None or 0 < plan['expires'] < 2**63 - 86400), 'wrong recipe or placement')
     require(valid_limits(profile) and valid_limits(plan['profile']), 'invalid limit')
     manifest = plan['manifest']
     files = manifest['files']
@@ -110,11 +174,12 @@ def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
             and type(manifest['bytes']) is int and isinstance(files, dict)
             and len(files) <= 2048 and list(files) == sorted(files)
             and len({p.lower() for p in files}) == len(files)
-            and {'Cargo.toml', 'Cargo.lock', 'src/main.rs', 'src/app.json'} <= files.keys(),
-            'invalid manifest')
+            and required <= files.keys(), 'invalid manifest')
+    if project is not None:
+        marginal_paths(files)
     source = {}
     total = 0
-    if policy == DISPATCH:
+    if policy != LOCAL:
         require(isinstance(manifest['excluded'], list) and len(manifest['excluded']) == 1
                 and re.fullmatch('[0-9a-f]{64}', manifest['excluded'][0]), 'unredacted exclusions')
     if packet is not None:
@@ -122,10 +187,9 @@ def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
                 and {entry['sha256'] for entry in files.values()} == packet['blobs'].keys(),
                 'unexpected payload')
     for name, entry in files.items():
-        require(name in ('Cargo.toml', 'Cargo.lock', 'src/app.json') or
-                (len(name.rpartition('/')[0]) < 512 and name.count('/') < 32 and
-                 re.fullmatch(r'src/(?:[a-zA-Z0-9_-]{1,255}/)*[a-zA-Z0-9_-]{1,252}\.rs', name)),
-                'unsupported source path')
+        if project is None:
+            require(name in ('Cargo.toml', 'Cargo.lock', 'src/app.json') or module_path(name, 'src/'),
+                    'unsupported source path')
         require(set(entry) == {'sha256', 'size', 'mode'}
                 and re.fullmatch('[a-f0-9]{64}', entry['sha256'])
                 and type(entry['size']) is int and type(entry['mode']) is int
@@ -138,6 +202,9 @@ def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
         total += len(blob)
         source[name] = blob
     require(total == manifest['bytes'], 'wrong source size')
+    if project is not None:
+        require(marginal_project(source) == project, 'registered Cargo inputs changed')
+        return plan, source
     for name in ('Cargo.toml', 'Cargo.lock'):
         require(source[name] == (FIXTURE / name).read_bytes(),
                 'stale-lock' if name == 'Cargo.lock' else 'unsupported dependency graph')
@@ -174,7 +241,7 @@ class Ledger:
         row = self.db.execute('SELECT * FROM jobs WHERE submission=?', (key,)).fetchone()
         return dict(row) if row else None
 
-    def reserve(self, receipt, expires, persist=None):
+    def reserve(self, receipt, expires, persist=None, *, validate=None, fence_busy=False):
         key = receipt['submission']
         with self.write():
             # An unclaimed expired job can never start, so it must not hold a slot.
@@ -187,8 +254,16 @@ class Ledger:
                 return old
             slots, state = self.db.execute('SELECT slots,state FROM policy').fetchone()
             count = self.db.execute('SELECT count(*) FROM jobs WHERE releases=0').fetchone()[0]
-            require(state == 'accepting' and count < slots, 'placement unavailable')
+            require(state == 'accepting' and (count < slots or fence_busy), 'placement unavailable')
+            if validate:
+                validate()
             require(time.time() < expires, 'expired')
+            if count >= slots:
+                # Settle the ID under the same lock as admission. No source
+                # or queue entry survives a refusal, even if the reply is lost.
+                self.db.execute("""INSERT INTO jobs VALUES(?,?,?,?,0,'busy',NULL,1)""",
+                                (key, receipt['digest'], receipt['placement'], uuid.uuid4().hex))
+                return self.inspect(key)
             self.db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,'queued',NULL,0)""",
                             (key, receipt['digest'], receipt['placement'], uuid.uuid4().hex, expires))
             if persist:
@@ -253,10 +328,20 @@ class Ledger:
             return self.inspect(key)
 
 
+def mi_output(event, directory):
+    # Cargo check emits metadata, not an executable. Cargo 1.100 also
+    # uses a per-package build/<package>/<hash>/out layout.
+    files = event['filenames']
+    return (isinstance(files, list) and len(files) == 1 and event.get('executable') is None
+            and re.fullmatch(re.escape(directory) + r'(?:deps/(?:lib)?mi(?:-[0-9a-f]+)?'
+                             r'|build/marginal-intelligence/([0-9a-f]+)/out/libmi-\1)\.rmeta',
+                             files[0]))
+
+
 class Evidence:
     """Accept only the selected, newly checked binary. Never return arbitrary worker output."""
 
-    def __init__(self, record, manifest, emit, linked=False, seeded=False):
+    def __init__(self, record, manifest, emit, linked=False, seeded=False, *, project=None):
         self.record = record
         self.paths = manifest['files']
         self.source_digest = sha(json.dumps(manifest, separators=(',', ':'),
@@ -272,6 +357,9 @@ class Evidence:
         self.binary = None
         self.seeded = seeded
         self.reused_dependency = False
+        self.project = project
+        if project is not None:
+            require(not linked and valid_project(project), 'invalid registered check')
 
     def observe(self, line):
         if self.linked and self.finished is True and self.artifact:
@@ -285,24 +373,43 @@ class Evidence:
         event = json.loads(line, object_pairs_hook=unique)
         require(self.finished is None, 'output after finish')
         unit = event.get('target', {})
-        binary = (unit.get('kind') == ['bin'] and unit.get('name') == 'count-words'
-                  and unit.get('src_path') == '/source/src/main.rs')
+        registered = self.project is not None
+        binary = (unit.get('kind') == ['bin'] and unit.get('name') == ('mi' if registered else 'count-words')
+                  and unit.get('src_path') == '/source/' + (MI_MAIN if registered else 'src/main.rs'))
+        if registered and binary:
+            package = 'path+file:///source#marginal-intelligence@0.2.0'
+            require(event.get('package_id') == package
+                    and event.get('manifest_path') == '/source/Cargo.toml'
+                    and unit.get('edition') == '2024'
+                    and unit.get('crate_types') == ['bin'], 'wrong binary target')
         if event['reason'] == 'build-finished':
             require(type(event['success']) is bool, 'invalid finish')
             self.finished = event['success']
         elif binary and event['reason'] == 'compiler-artifact':
             directory = f'/work/target/{TARGET}/' + ('release/' if self.linked else 'debug/')
-            require(not self.artifact and unit.get('crate_types') == ['bin']
-                    and event['features'] == ['resident'] and event['fresh'] is False
-                    and (not self.linked or (event.get('executable') == directory + 'count-words'
-                                             and event['executable'] in event['filenames']))
-                    and any(f.startswith(directory) and '..' not in Path(f).parts
-                            for f in event['filenames']), 'wrong output')
+            require(not self.artifact and unit.get('crate_types') == ['bin'] and event['fresh'] is False,
+                    'wrong output')
+            if registered:
+                profile = event.get('profile')
+                require(isinstance(profile, dict) and profile.get('opt_level') == '0'
+                        and profile.get('test') is False and profile.get('debug_assertions') is True
+                        and event['features'] == [] and mi_output(event, directory), 'wrong output')
+            else:
+                require(event['features'] == ['resident']
+                        and (not self.linked or (event.get('executable') == directory + 'count-words'
+                                                 and event['executable'] in event['filenames']))
+                        and any(f.startswith(directory) and '..' not in Path(f).parts
+                                for f in event['filenames']), 'wrong output')
             self.fresh = event['fresh']
             self.artifact = True
         elif (self.seeded and event['reason'] == 'compiler-artifact'
               and unit.get('kind') == ['lib'] and unit.get('name') == 'wharfie_app'
               and event.get('fresh') is True):
+            if registered:
+                # The crate target name alone is not a package identity.
+                require(event.get('package_id') in (
+                    f'git+https://github.com/wharfie/wharfie{suffix}?rev={MI_SDK_REV}#wharfie-app@0.1.0'
+                    for suffix in ('', '.git')), 'wrong registered seed dependency')
             self.reused_dependency = True
         elif event['reason'] == 'compiler-message':
             message = event['message']
@@ -311,18 +418,23 @@ class Evidence:
             self.failed = True
             # A failure writing metadata, for example, can name the selected
             # target without pointing to any error in the recorded source.
-            library = (unit.get('kind') == ['lib'] and unit.get('name') == 'count_words'
+            library = (not registered and unit.get('kind') == ['lib'] and unit.get('name') == 'count_words'
                        and unit.get('src_path') == '/source/src/lib.rs' and 'src/lib.rs' in self.paths)
             if not (binary or library) or self.mapped >= 24:
                 return
             for span in message['spans']:
                 name = span['file_name'].removeprefix('/source/')
                 if span['is_primary'] is True and name in self.paths:
+                    code = (message.get('code') or {}).get('code')
+                    if registered:
+                        require(all(type(span[k]) is int and span[k] > 0
+                                    for k in ('line_start', 'column_start'))
+                                and (code is None or isinstance(code, str) and len(code) <= 64)
+                                and isinstance(message['message'], str), 'invalid compiler diagnostic')
                     self.mapped += 1
                     self.emit({k: self.record[k] for k in ('submission', 'digest', 'attempt')} |
                               {'sourceDigest': self.source_digest, 'path': name,
-                               'line': span['line_start'], 'column': span['column_start'],
-                               'code': (message.get('code') or {}).get('code'),
+                               'line': span['line_start'], 'column': span['column_start'], 'code': code,
                                'message': message['message'][:480]})
                     break
 
@@ -351,10 +463,14 @@ rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu' || exit 78
 '''
 
 
-def qualify(image, seed=None):
+def qualify(image, seed=None, *, project=None):
     """Check the operator-selected local image before admitting any requests."""
     require(re.fullmatch('[0-9a-f]{64}', image), 'expected local image digest')
     check = TOOLCHAIN + 'test -r /seed/git && test -r /seed/registry || exit 66'
+    if project is not None:
+        require(valid_project(project), 'invalid registered project')
+        for field, name in (('manifest', 'Cargo.toml'), ('lock', 'Cargo.lock')):
+            check += f'\necho "{project[field]}  /source/{name}" | sha256sum -c - || exit 66'
     if seed is not None:
         require(re.fullmatch('[0-9a-f]{64}', seed), 'invalid dependency seed')
         check += '\necho "' + seed + '  /dependencies.tar" | sha256sum -c - || exit 66'
@@ -472,7 +588,7 @@ def staged(source, attempt, workspace, unstarted, ready):
 
 
 def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
-        workspace=None, created=None, publish=None, launching=None):
+        project=None, workspace=None, created=None, publish=None, launching=None):
     """The trusted supervisor alone invokes Docker and confirms teardown by exact ID."""
     require(attempt is not None, 'missing attempt')
     record = reconcile(ledger, receipt['submission'], receipt['digest'], attempt)
@@ -482,8 +598,9 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
     withdrawn = withdraw(ledger, job, receipt, placement)
     if withdrawn:
         return withdrawn
-    plan, source = snapshot(job, receipt, profile, placement, packet=packet,
-                            policy=DISPATCH if packet is not None else LOCAL)
+    policy = REGISTERED if project is not None else DISPATCH
+    plan, source = snapshot(job, receipt, profile, placement, packet=packet, project=project,
+                            policy=policy if packet is not None else LOCAL)
     linked = plan['recipe'] == BUILD
     require(not linked or publish is not None, 'build not enabled')
     require(record['placement'] == placement and record['deadline'] == plan['expires'],
@@ -498,7 +615,11 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
         return ledger.inspect(key)['state'] == 'stopping'
 
     seconds = profile['max_seconds']
-    recipe = list(RECIPE)
+    if project is not None:
+        recipe = ['check', '--frozen', '--package', 'marginal-intelligence', '--bin', 'mi',
+                  '--profile', 'dev', '--target', TARGET, '--message-format=json', '--jobs', '2']
+    else:
+        recipe = [*RECIPE, '--target', TARGET, '--jobs', '2']
     prepare = PREPARE
     if linked:
         recipe[0] = 'build'
@@ -542,13 +663,13 @@ exec "$@"''')
                    '--env=CARGO_HOME=/work/cargo', '--env=CARGO_TARGET_DIR=/work/target',
                    '--entrypoint=/usr/bin/timeout', 'sha256:' + profile['image'],
                    '-k', '3s', f'{seconds}s', '/bin/sh', '-c', prepare, 'prepare',
-                   'cargo', *recipe, '--target', TARGET, '--jobs', '2']
+                   'cargo', *recipe]
         container = subprocess.check_output(command, text=True, timeout=30).strip()
         require(re.fullmatch('[0-9a-f]{64}', container), 'unknown container')
         outcome = 'worker-error'
         failure = None
         expired = False
-        evidence = Evidence(record, plan['manifest'], emit, linked, seeded='seed' in plan)
+        evidence = Evidence(record, plan['manifest'], emit, linked, seeded='seed' in plan, project=project)
         try:
             if created:
                 created(container)

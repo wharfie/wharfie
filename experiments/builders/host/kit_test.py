@@ -1,8 +1,9 @@
 """Offline host-kit cases. No Docker engine, compiler, sshd or private key."""
 
 import base64
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from dispatch import encode
 from host import bundle, prepare
-from host.placement import PROBE, preflight
+from host.placement import PROBE, preflight, probe
+from hetzner import lease_test
 from supervisor import Supervisor
 from worker import BUILD, CHECK, DISPATCH, TARGET, sha
 
@@ -28,6 +30,16 @@ PIN = 'SHA256:' + base64.b64encode(hashlib.sha256(KEY).digest()).decode().rstrip
 IMAGE = '1a' * 32
 SEED = 'b7' * 32
 BASE = 'docker.io/library/buildpack-deps@sha256:' + '4' * 64
+MI_CHECK = 'marginal-intelligence/mi-check-v2'
+# Synthetic metadata, not a fetchable graph. Preserve comments and line endings.
+MI_FILES = {
+    'Cargo.toml': (b'[package]\r\nname = "marginal-intelligence"\r\nversion = "0.2.0"\r\n'
+                   b'edition = "2024"\r\n[[bin]]\r\nname = "mi"\r\npath = "dispatcher/src/main.rs"\r\n'),
+    'Cargo.lock': b'# approved\nversion = 4\n',
+}
+PROJECT = dict(package='marginal-intelligence', bin='mi',
+               manifest=hashlib.sha256(MI_FILES['Cargo.toml']).hexdigest(),
+               lock=hashlib.sha256(MI_FILES['Cargo.lock']).hexdigest())
 
 
 class Installed(unittest.TestCase):
@@ -132,6 +144,113 @@ class Installed(unittest.TestCase):
         preflight('forge', dict(expected, recipe=CHECK), hashlib.sha256(KEY).digest(), answer, control=True)
         self.assertEqual((answer['slots'], answer['seed']), (3, SEED))
         self.assertEqual(bundle.verify(self.kit), self.digest)
+
+    def test_registered_pair_in_installed_kit_export_probe_and_exchange(self):
+        directory = self.home / 'approved pair'
+        directory.mkdir()
+        for name, data in MI_FILES.items():
+            (directory / name).write_bytes(data)
+        cutoff = int(time.time()) + 7200
+        self.init('--marginal', directory, '--admit-until', '1', refused=True)
+        init = json.loads(self.init('--marginal', directory, '--slots', '1', '--seed', SEED,
+                                    '--admit-until', str(cutoff)))
+        profile = dict(destination=PIN, target=TARGET, image=IMAGE, max_bytes=2**20,
+                       max_seconds=900, micros_per_second=0)
+        config = dict(placement='host-forge', slots=1, builds=False, profile=profile,
+                      seed=SEED, project=PROJECT)
+        self.assertEqual(json.loads((self.root / 'config.json').read_bytes()), config)
+        (directory / 'Cargo.lock').unlink()  # export and exchange use only the ledger-bound policy
+        exported = self.export()
+        self.assertEqual(exported, dict(schemaVersion=2, host='forge.example.org', port=2202,
+                                        user='builder', public_key=PUBLIC, **config))
+        greeting = dict(protocol=2, recipe=MI_CHECK, recipes=[MI_CHECK], project=PROJECT, state='offline',
+                        architecture='x86_64', system='Linux', target=TARGET, image=IMAGE,
+                        isolation='private-no-network-v1', rust='1.100.1', cargo='1.100.1', gcc='13.3.0',
+                        glibc='2.39', slots=1, placement='host-forge', profile=profile, seed=SEED)
+        self.assertEqual(init, greeting)
+        supervisor = self.tools / 'supervisor.py'
+
+        def source_free(argv, **kwargs):
+            self.assertEqual(argv[-1], PROBE)
+            self.assertEqual(argv[argv.index('-p') + 1], '2202')
+            self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+            data = self.cli(supervisor, self.root, 'exchange', command=PROBE)
+            return subprocess.CompletedProcess(argv, 0, data)
+
+        pin, observed = probe(exported['host'], exported['user'], self.home / 'identity', PUBLIC,
+                              call=source_free, port=exported['port'])
+        self.assertEqual(observed, greeting)
+        self.assertFalse(preflight('forge', exported, pin, observed, control=True)['sourceTransferred'])
+        with self.assertRaises(ValueError):
+            preflight('forge', exported, pin, observed)
+        for change in (dict(project=None), dict(project=dict(PROJECT, lock='0' * 64)),
+                       dict(slots=True), dict(seed=None), dict(protocol=1), dict(recipes=[MI_CHECK, CHECK]),
+                       dict(profile=dict(profile, micros_per_second=False)), dict(extra=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                preflight('forge', exported, pin, observed | change, control=True)
+        service = Supervisor(self.root)
+        with closing(service.db):
+            self.assertEqual(service.admit_until, cutoff)
+            service.tick()
+            preflight('forge', exported, pin, service.status())
+        source = MI_FILES | {'dispatcher/src/main.rs': b'fn main() {}',
+                             'dispatcher/crew.example.json': b'{}', 'dispatcher/src/sub/mod.rs': b''}
+        files = {p: dict(sha256=sha(data), mode=420, size=len(data)) for p, data in sorted(source.items())}
+        manifest = dict(files=files, excluded=[sha(b'[]')], bytes=sum(map(len, source.values())))
+        plan = dict(policy='operator-dispatch/registered-source-v2', recipe=MI_CHECK, project=PROJECT,
+                    placement='host-forge', profile=profile, seed=SEED, manifest=manifest,
+                    expires=int(time.time()) + 600)
+        request = encode(plan)
+        receipt = dict(kind='wharfie.builder.job', schemaVersion=1, submission='Edit', digest=sha(request),
+                       state='recorded', placement='host-forge')
+        packet = dict(request=request.decode(), receipt=receipt,
+                      blobs={sha(b): base64.b64encode(b).decode() for b in source.values()})
+        self.assertEqual(self.exchange(packet)['state'], 'queued')
+        refused = dict(packet, receipt=dict(receipt, submission='Other'))
+        busy = self.exchange(refused)
+        self.assertEqual(busy['state'], 'busy')
+        control = dict(op='cancel', attempt=None, digest=receipt['digest'])
+        self.assertEqual(self.exchange(dict(control, submission='Edit'))['state'], 'cancelled')
+        self.assertEqual(self.exchange(refused), busy)
+        self.assertEqual(self.exchange(dict(control, submission='Other')), dict(busy, diagnostics=[]))
+        self.assertEqual(bundle.verify(self.kit), self.digest)
+
+    def test_marginal_requires_two_bounded_regular_files_before_init(self):
+        directory = self.home / 'metadata'
+        directory.mkdir()
+        (directory / 'Cargo.toml').write_bytes(MI_FILES['Cargo.toml'])
+        lock = directory / 'Cargo.lock'
+        self.init('--marginal', directory, refused=True)
+        for install in (lambda: lock.symlink_to(self.key), lambda: os.link(self.key, lock),
+                        lambda: os.mkfifo(lock), lambda: lock.write_bytes(b''),
+                        lambda: lock.write_bytes(b'x' * (4 * 1024 * 1024 + 1))):
+            install()
+            self.init('--marginal', directory, refused=True)
+            self.assertFalse(self.root.exists())
+            lock.unlink()
+        lock.write_bytes(MI_FILES['Cargo.lock'] + b'# another reviewed pair\n')
+        changed = json.loads(self.init('--marginal', directory))
+        self.assertEqual(changed['project'], dict(PROJECT, lock=sha(lock.read_bytes())))
+        self.assertIsNone(changed['seed'])
+        self.assertNotIn('seed', self.export())
+
+    def test_registered_drain_keeps_receipt_horizon_after_payload_pruning(self):
+        directory = self.home / 'metadata'
+        directory.mkdir()
+        for name, data in MI_FILES.items():
+            (directory / name).write_bytes(data)
+        self.init('--marginal', directory)
+        service = Supervisor(self.root)
+        with closing(service.db):
+            deadline = int(time.time()) + 600
+            receipt = dict(submission='Edit', digest='b' * 64, placement=service.placement)
+            attempt = service.ledger.reserve(receipt, deadline)['attempt']
+            self.assertTrue(service.ledger.claim('Edit', attempt))
+            service.ledger.settle('Edit', attempt, 'compile-error', stopped=True)
+            service.ledger.retire()
+        # Only the terminal metadata survived. It is too early to delete.
+        ready = json.loads(self.cli(self.register, 'drained', '--root', self.root))
+        self.assertEqual(ready['last_receipt_expiry'], deadline + 86400)
 
     def test_wrong_key_endpoint_limits_and_unapproved_cargo_never_initialize(self):
         for flag, bad in [('--fingerprint', 'SHA256:' + sha(KEY)), ('--fingerprint', PIN + '='),
@@ -240,6 +359,101 @@ class Installed(unittest.TestCase):
 
 
 class Images(unittest.TestCase):
+    def test_marginal_build_and_qualify_use_the_same_metadata_and_synthetic_source(self):
+        container = 'c' * 64
+        popen = subprocess.Popen
+        created = []
+        builds = []
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp).resolve()
+            for name, data in MI_FILES.items():
+                (directory / name).write_bytes(data)
+            (directory / 'dispatcher').mkdir()
+            (directory / 'dispatcher/crew.example.json').write_bytes(b'private')
+            (directory / 'build.rs').write_bytes(b'not part of the approved inputs')
+
+            def run(argv, **kwargs):
+                if argv[1] == 'build':
+                    builds.append(argv)
+                    self.assertIn('MARGINAL=1', argv)
+                    self.assertEqual(argv[argv.index('--target') + 1], 'seeded')
+                    context = Path(argv[-1])
+                    self.assertEqual({p.name: p.read_bytes() for p in context.iterdir()},
+                                     MI_FILES | {'Dockerfile': (HERE / 'Hostfile').read_bytes()})
+                    recipe = (context / 'Dockerfile').read_text().replace('\\\n', '')
+                    self.assertIn('>dispatcher/src/main.rs', recipe)
+                    self.assertIn('cargo check --frozen --package marginal-intelligence --bin mi', recipe)
+                    self.assertIn('cargo clean --frozen --package marginal-intelligence', recipe)
+                    Path(argv[argv.index('--iidfile') + 1]).write_text('sha256:' + IMAGE)
+                    (directory / 'Cargo.lock').write_bytes(b'drift after context creation')
+                else:
+                    self.assertEqual(argv[:2], ['docker', 'run'])
+                    self.assertIn('--network=none', argv)
+                    self.assertIn('sha256:' + IMAGE, argv)
+                    self.assertIn(PROJECT['manifest'] + '  /source/Cargo.toml', argv[-1])
+                    self.assertIn(PROJECT['lock'] + '  /source/Cargo.lock', argv[-1])
+                return subprocess.CompletedProcess(argv, 0)
+
+            def docker(argv, **kwargs):
+                if argv[1] == 'run':
+                    self.assertIn('--network=none', argv)
+                    self.assertEqual(argv[-1], '/dependencies.tar')
+                    return SEED + '  /dependencies.tar\n'
+                if argv[1] == 'create':
+                    created.append('tar -xf /dependencies.tar' in ' '.join(argv))
+                    self.assertIn('--network=none', argv)
+                    self.assertNotIn('--features', argv)
+                    self.assertNotIn('--no-default-features', argv)
+                    self.assertEqual(argv[argv.index('--bin') + 1], 'mi')
+                    mount = argv[argv.index('--mount') + 1]
+                    source = Path(mount.split('src=')[1].split(',')[0])
+                    self.assertEqual({p.relative_to(source).as_posix(): p.read_bytes()
+                                      for p in source.rglob('*') if p.is_file()},
+                                     MI_FILES | {'dispatcher/crew.example.json': b'{}',
+                                                 'dispatcher/src/main.rs': b'fn main() {}\n'})
+                else:
+                    self.assertEqual(argv, ['docker', 'rm', '-f', container])
+                return container
+
+            def start(argv, **kwargs):
+                self.assertEqual(argv, ['docker', 'start', '-a', container])
+                events = [dict(reason='compiler-artifact', fresh=False, features=[],
+                               package_id='path+file:///source#marginal-intelligence@0.2.0',
+                               manifest_path='/source/Cargo.toml',
+                               profile=dict(opt_level='0', test=False, debug_assertions=True),
+                               filenames=[f'/work/target/{TARGET}/debug/deps/libmi-123.rmeta'],
+                               target=dict(kind=['bin'], crate_types=['bin'], name='mi', edition='2024',
+                                           src_path='/source/dispatcher/src/main.rs')),
+                          dict(reason='build-finished', success=True)]
+                if reuse:
+                    events.insert(0, dict(reason='compiler-artifact', fresh=True,
+                                          package_id='git+https://github.com/wharfie/wharfie.git?rev='
+                                                     'f1c396428850b2c00190f431dba2e8acb0d7d942#wharfie-app@0.1.0',
+                                          target=dict(kind=['lib'], name='wharfie_app')))
+                script = 'print(' + repr('\n'.join(map(json.dumps, events))) + ')'
+                return popen([sys.executable, '-B', '-c', script], **kwargs)
+
+            def cli(*args):
+                out = io.StringIO()
+                with patch.object(sys, 'argv', ['prepare.py', *args, '--marginal', str(directory)]), \
+                        patch.dict(os.environ), redirect_stdout(out):
+                    prepare.main()
+                return json.loads(out.getvalue())
+
+            self.addCleanup(os.umask, os.umask(0o077))
+            with patch('platform.system', return_value='Linux'), patch('platform.machine', return_value='x86_64'), \
+                    patch('os.getuid', return_value=1001), patch('subprocess.run', side_effect=run), \
+                    patch('subprocess.check_output', side_effect=docker), patch('subprocess.Popen', side_effect=start):
+                reuse = True
+                self.assertEqual(cli('build', '--kit-pins', '--seeded'), dict(image=IMAGE, seed=SEED, project=PROJECT))
+                (directory / 'Cargo.lock').write_bytes(MI_FILES['Cargo.lock'])
+                reuse = False
+                self.assertEqual(cli('qualify', '--image', IMAGE), dict(image=IMAGE, project=PROJECT))
+                with self.assertRaisesRegex(ValueError, 'seeded offline check failed'):
+                    cli('qualify', '--image', IMAGE, '--seed', SEED)
+                self.assertEqual(len(builds), 1)
+                self.assertEqual(created, [False, True, False, False, True])
+
     def test_only_approved_metadata_and_recipe_sent_to_docker(self):
         def build(argv, **kwargs):
             self.assertEqual(argv[:2], ['docker', 'build'])
@@ -336,6 +550,11 @@ class Images(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unavailable-input'):
                 prepare.check(IMAGE, SEED)
             self.assertEqual(len(created), 5)
+
+
+def load_tests(loader, tests, pattern):
+    tests.addTests(loader.loadTestsFromModule(lease_test))
+    return tests
 
 
 if __name__ == '__main__':

@@ -16,7 +16,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from dispatch import encode, job_path
 from host.bundle import approved
-from worker import (CHECK, DISPATCH, FIXTURE, Ledger, MIB, TARGET, qualify, regular,
+from worker import (CHECK, DISPATCH, FIXTURE, Ledger, MARGINAL, MIB, MI_ASSET, MI_MAIN,
+                    REGISTERED, TARGET, marginal_project, qualify, read_marginal, regular,
                     require, run, sha)
 
 
@@ -30,23 +31,25 @@ KIT_PINS = (
 )
 
 
-def build(base, rust, cmake, seeded):
+def build(base, rust, cmake, seeded, *, marginal=None):
     require(re.fullmatch(r'docker\.io/library/buildpack-deps@sha256:' + HEX, base)
             and re.fullmatch(HEX, rust) and re.fullmatch(HEX, cmake),
             'need verified Noble base digest and Rust and CMake SHA-256 pins')
-    files = approved(FIXTURE)
+    files = approved(FIXTURE) if marginal is None else marginal
+    layout = [] if marginal is None else ['--build-arg', 'MARGINAL=1']
     with tempfile.TemporaryDirectory() as tmp:
         context = Path(tmp).resolve() / 'context'
         context.mkdir()
         iid = Path(tmp) / 'image'
         # Do not send the kit, the starter's src, user files or a .dockerignore.
-        for name, data in {**files, 'Dockerfile': regular(HERE / 'Hostfile', 16384)}.items():
+        for name in ('Cargo.toml', 'Cargo.lock', 'Dockerfile'):
+            data = regular(HERE / 'Hostfile', 16384) if name == 'Dockerfile' else files[name]
             (context / name).write_bytes(data)
             (context / name).chmod(0o644)
         subprocess.run(['docker', 'build', '--platform=linux/amd64', '--iidfile', str(iid),
                         '--target', 'seeded' if seeded else 'cold',
                         '--build-arg', 'BASE=' + base, '--build-arg', 'RUST_SHA256=' + rust,
-                        '--build-arg', 'CMAKE_SHA256=' + cmake, str(context)],
+                        '--build-arg', 'CMAKE_SHA256=' + cmake, *layout, str(context)],
                        stdin=subprocess.DEVNULL, stdout=sys.stderr, check=True)
         result = regular(iid, 128).decode().strip()
         require(re.fullmatch('sha256:' + HEX, result), 'missing full local image ID')
@@ -62,16 +65,23 @@ def build(base, rust, cmake, seeded):
     return image, output[:64]
 
 
-def smoke(image, seed):
+def smoke(image, seed, *, marginal=None):
     """Exercise the actual isolated worker, selectors and Cargo evidence with no service or SSH."""
-    source = {**approved(FIXTURE), 'src/app.json': b'{}', 'src/main.rs': b'fn main() {}\n'}
+    if marginal is None:
+        project = None
+        source = {**approved(FIXTURE), 'src/app.json': b'{}', 'src/main.rs': b'fn main() {}\n'}
+    else:
+        project = marginal_project(marginal)
+        source = {**marginal, MI_ASSET: b'{}', MI_MAIN: b'fn main() {}\n'}
     files = {name: dict(sha256=sha(blob), size=len(blob), mode=0o644)
              for name, blob in sorted(source.items())}
     manifest = dict(files=files, bytes=sum(map(len, source.values())), excluded=[sha(b'[]')])
     profile = dict(destination='local-qualification', image=image, target=TARGET,
-                   max_seconds=900, max_bytes=MIB, micros_per_second=0)
+                   max_seconds=900, max_bytes=16 * MIB if project else MIB, micros_per_second=0)
     plan = dict(recipe=CHECK, policy=DISPATCH, placement='host-qualification', profile=profile,
                 manifest=manifest, expires=int(time.time()) + 600)
+    if project is not None:
+        plan.update(project=project, recipe=MARGINAL, policy=REGISTERED)
     if seed is not None:
         plan['seed'] = seed
     request = encode(plan)
@@ -86,18 +96,22 @@ def smoke(image, seed):
         print(f'qualifying {mode} check: wf-{attempt}', file=sys.stderr)
         root = Path(directory)
         row = run(ledger, job_path(root, receipt['submission']), receipt, profile, plan['placement'],
-                  attempt, lambda event: None, packet=packet, workspace=root)
+                  attempt, lambda event: None, packet=packet, project=project, workspace=root)
         require(row['state'] == 'complete' and row['releases'] == 1 and row['outcome'] == 'success',
                 f"{mode} offline check failed: {row['outcome'] or row['state']}")
 
 
-def check(image, seed):
-    approved(FIXTURE)
-    qualify(image, seed)
-    smoke(image, None)
+def check(image, seed, *, marginal=None):
+    if marginal is None:
+        approved(FIXTURE)
+    project = marginal_project(marginal) if marginal is not None else None
+    qualify(image, seed, project=project)
+    smoke(image, None, marginal=marginal)
     result = dict(image=image)
+    if project is not None:
+        result['project'] = project
     if seed is not None:
-        smoke(image, seed)
+        smoke(image, seed, marginal=marginal)
         result['seed'] = seed
     return result
 
@@ -114,6 +128,9 @@ def main():
     existing = commands.add_parser('qualify', help='test offline without fetching or building an image')
     existing.add_argument('--image', required=True, help='64 hex digits, no sha256: prefix')
     existing.add_argument('--seed', help='expected SHA-256 of /dependencies.tar')
+    for command in (create, existing):
+        command.add_argument('--marginal', type=Path, metavar='DIR',
+                             help='use only the approved Marginal Cargo.toml and Cargo.lock (protocol 2)')
     args = parser.parse_args()
     if args.op == 'build':
         pins = (args.base, args.rust_sha256, args.cmake_sha256)
@@ -124,6 +141,8 @@ def main():
     require(platform.system() == 'Linux' and platform.machine() == 'x86_64' and os.getuid() != 0,
             'need unprivileged Linux x64')
     os.umask(0o077)
+    # Hold the same reviewed bytes from build context through both offline checks.
+    marginal = read_marginal(args.marginal) if args.marginal is not None else None
     # The worker also invokes the Docker CLI. Pin every invocation to the local
     # socket and keep ambient credentials, proxies and builder contexts out.
     with tempfile.TemporaryDirectory() as config:
@@ -131,10 +150,10 @@ def main():
         os.environ.update(PATH='/usr/bin:/bin', HOME=config, DOCKER_CONFIG=config,
                           DOCKER_HOST='unix:///var/run/docker.sock', DOCKER_BUILDKIT='1')
         if args.op == 'build':
-            image, seed = build(*pins, args.seeded)
+            image, seed = build(*pins, args.seeded, marginal=marginal)
         else:
             image, seed = args.image, args.seed
-        print(encode(check(image, seed)).decode())
+        print(encode(check(image, seed, marginal=marginal)).decode())
 
 
 if __name__ == '__main__':

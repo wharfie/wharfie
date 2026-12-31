@@ -17,8 +17,9 @@ use std::{
 use store::Job;
 
 pub const HELP: &str = "\
-wharfie-builder — locked count-words experiment
+wharfie-builder — locked count-words (v1) and registered Marginal (v2) checks
   host import NAME --profile PATH --identity ABSOLUTE_PATH
+  host describe NAME
   host probe NAME
   ssh plan check --host NAME
   ssh check --host NAME --submission ID [--plan DIGEST]
@@ -134,7 +135,13 @@ impl Wait {
         let mut previous = Value::Null;
         let mut seen = Vec::new();
         loop {
-            let row = request(job, op, deadline, &mut self.uncertain)?;
+            let mut row = request(job, op, deadline, &mut self.uncertain)?;
+            // Reject a rewritten diagnostic stream before a terminal reply
+            // can settle the ID and prune the source needed for recovery.
+            let diagnostics = row["diagnostics"].as_array();
+            if let Some(items) = diagnostics {
+                ensure!(items.starts_with(&seen), "inconsistent diagnostic history");
+            }
             job.remember(&row)?;
             if let Some(attempt) = row["attempt"].as_str() {
                 self.attempt = Some(attempt.to_owned());
@@ -142,19 +149,16 @@ impl Wait {
             if !checking || row["state"] == "unknown" {
                 return Ok(row);
             }
-            if let Some(items) = row["diagnostics"].as_array() {
-                ensure!(items.starts_with(&seen), "inconsistent diagnostic history");
-                if items.len() > seen.len() {
-                    let location = if store::current(&job.plan) {
-                        "current"
-                    } else {
-                        "stale"
-                    };
-                    for item in &items[seen.len()..] {
-                        diagnostic(job, item, location, self.json)?;
-                    }
-                    seen.clone_from(items);
+            if let Some(items) = diagnostics.filter(|items| items.len() > seen.len()) {
+                let location = if env::current_dir().is_ok_and(|root| store::current(job, &root)) {
+                    "current"
+                } else {
+                    "stale"
+                };
+                for item in &items[seen.len()..] {
+                    diagnostic(job, item, location, self.json)?;
                 }
+                seen.clone_from(items);
             }
             if op == "inspect" && wire::terminal(&row) {
                 return Ok(row);
@@ -169,6 +173,12 @@ impl Wait {
                     eprintln!("attempt {}: {}", row["attempt"], row["state"]);
                 }
                 previous = row["state"].clone();
+            }
+            if row["state"] == "busy" {
+                // The bare submission reply already proves refusal. No
+                // diagnostic or receipt can ever appear for this attempt.
+                row["diagnostics"] = json!([]);
+                return Ok(row);
             }
             if op == "inspect" {
                 for _ in 0..10 {
@@ -256,6 +266,14 @@ fn execute(args: &[String]) -> Result<i32> {
                 "kind":"wharfie.builder.host", "schemaVersion":1, "action":"import",
                 "name":name, "placement":reg.config.placement,
                 "destination":reg.config.profile.destination, "sourceTransferred":false
+            })
+        }
+        ["host", "describe", name] => {
+            let reg = store::registration(&store::state()?, name)?;
+            json!({
+                "kind":"wharfie.builder.host", "schemaVersion":1, "action":"describe",
+                "name":name, "host":reg.config, "registrationDigest":reg.digest()?,
+                "sourceTransferred":false
             })
         }
         ["host", "probe", name] => {

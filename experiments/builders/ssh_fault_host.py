@@ -47,9 +47,9 @@ def install(evidence):
             worker.require(time.monotonic() < end, 'proof did not release ' + gate)
             time.sleep(0.05)
 
-    def reserve(ledger, receipt, expires, persist=None):
+    def reserve(ledger, receipt, expires, persist=None, **options):
         try:
-            row = admitted(ledger, receipt, expires, persist)
+            row = admitted(ledger, receipt, expires, persist, **options)
         except ValueError as error:
             note('refused', str(error))
             raise

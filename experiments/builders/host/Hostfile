@@ -23,12 +23,17 @@ COPY --from=tools /opt /opt
 ENV PATH=/opt/rust/bin:/opt/cmake/bin:/usr/bin:/bin
 WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
+ARG MARGINAL=0
 RUN --network=none set -eu; \
     test "$(gcc -dumpfullversion)" = 13.3.0; test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.39"; \
     rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu'; \
     test "$(rustc --version | cut -d' ' -f2)" = 1.100.1; \
     test "$(cargo --version | cut -d' ' -f2)" = 1.100.1; \
-    mkdir src; printf 'fn main() {}\n' >src/main.rs
+    case "$MARGINAL" in \
+      0) mkdir src; printf 'fn main() {}\n' >src/main.rs ;; \
+      1) mkdir -p dispatcher/src; printf 'fn main() {}\n' >dispatcher/src/main.rs ;; \
+      *) exit 1 ;; \
+    esac
 # Only Cargo fetch sees the network with the approved metadata. No local
 # Cargo config, source tree, credentials, project compilation or shared cache.
 RUN env -i PATH="$PATH" HOME=/tmp CARGO_HOME=/seed \
@@ -41,11 +46,21 @@ USER 65534:65534
 RUN --network=none set -eu; \
     export HOME=/work/home CARGO_HOME=/work/cargo CARGO_TARGET_DIR=/work/target; \
     mkdir /work/home /work/cargo; cp -R /seed/. /work/cargo/; \
-    cargo check --frozen --target x86_64-unknown-linux-gnu --package count-words \
-      --bin count-words --no-default-features --features resident --profile dev --jobs 2; \
-    cargo clean --frozen --package count-words --target x86_64-unknown-linux-gnu; \
-    rm -rf /work/target/*/debug/incremental /work/target/*/debug/.fingerprint/count-words-*; \
-    test -z "$(find /work/target \( -name '*count_words*' -o -name '*count-words*' \) -print -quit)"; \
+    if [ "$MARGINAL" = 1 ]; then \
+      cargo check --frozen --package marginal-intelligence --bin mi --profile dev \
+        --target x86_64-unknown-linux-gnu --message-format=json --jobs 2 >/dev/null; \
+      cargo clean --frozen --package marginal-intelligence --target x86_64-unknown-linux-gnu; \
+      rm -rf /work/target/*/debug/incremental /work/target/*/debug/.fingerprint/marginal-intelligence-*; \
+      leftover=$(find /work/target \( -name '*marginal-intelligence*' -o -name '*marginal_intelligence*' \
+        -o -name 'mi' -o -name 'mi-*' -o -name 'libmi-*' -o -name 'libmi.rmeta' \) -print -quit); \
+      test -z "$leftover"; \
+    else \
+      cargo check --frozen --target x86_64-unknown-linux-gnu --package count-words \
+        --bin count-words --no-default-features --features resident --profile dev --jobs 2; \
+      cargo clean --frozen --package count-words --target x86_64-unknown-linux-gnu; \
+      rm -rf /work/target/*/debug/incremental /work/target/*/debug/.fingerprint/count-words-*; \
+      test -z "$(find /work/target \( -name '*count_words*' -o -name '*count-words*' \) -print -quit)"; \
+    fi; \
     tar --format=posix -cf /work/dependencies.tar -C /work target; \
     chmod 444 /work/dependencies.tar
 

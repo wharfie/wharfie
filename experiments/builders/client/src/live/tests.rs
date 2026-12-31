@@ -7,6 +7,8 @@ use std::{
     process::Command,
 };
 
+mod registered;
+
 const PROFILE: &[u8] = include_bytes!("../../tests/forge.json");
 
 struct Trial {
@@ -61,8 +63,13 @@ impl Trial {
 
     fn exchange(&self, job: &Job, op: &str, mode: &str, sent: &mut bool) -> Result<Value> {
         let mut peer = Command::new("python3");
+        let script = if job.plan.project.is_some() {
+            "tests/registered/peer.py"
+        } else {
+            "tests/peer.py"
+        };
         peer.arg("-B")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peer.py"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(script))
             .arg(&self.state)
             .arg(mode);
         let until = Instant::now() + Duration::from_secs(if mode == "hang" { 2 } else { 10 });
@@ -130,6 +137,63 @@ fn portable_policy_is_strict_including_nested_keys_and_pin() {
         assert!(wire::Config::parse(&serde_json::to_vec(&cfg).unwrap(), "forge").is_err());
     }
     assert!(wire::decode(br#"{"check":{"seed":null,"se\u0065d":null}}"#).is_err());
+}
+
+fn registered_profile(manifest: &[u8], lock: &[u8]) -> Value {
+    let mut cfg = wire::decode(PROFILE).unwrap();
+    cfg["schemaVersion"] = json!(2);
+    cfg["project"] = json!({
+        "package":"marginal-intelligence", "bin":"mi",
+        "manifest":digest(manifest), "lock":digest(lock)
+    });
+    cfg
+}
+
+#[test]
+fn registration_requires_the_exact_project_and_protocol_pair() {
+    let good = registered_profile(b"manifest", b"lock");
+    let parse = |cfg: &Value| wire::Config::parse(cfg.to_string().as_bytes(), "forge");
+    assert_eq!(json!(parse(&good).unwrap()), good);
+    for (field, wrong) in [
+        ("/schemaVersion", json!(1)),
+        ("/schemaVersion", json!(3)),
+        ("/builds", json!(true)),
+        ("/project", Value::Null),
+        ("/project/package", json!("count-words")),
+        ("/project/bin", json!("other")),
+        ("/project/manifest", json!("A".repeat(64))),
+        ("/project/lock", json!("0".repeat(63))),
+        ("/project/lock", Value::Null),
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(field).unwrap() = wrong;
+        assert!(parse(&bad).is_err(), "{field}");
+    }
+    let mut bad = good.clone();
+    bad["project"]["path"] = json!("dispatcher");
+    assert!(parse(&bad).is_err());
+    bad["project"].as_object_mut().unwrap().remove("path");
+    bad["project"].as_object_mut().unwrap().remove("lock");
+    assert!(parse(&bad).is_err());
+    let mut nested = good.clone();
+    nested["profile"]["project"] = nested.as_object_mut().unwrap().remove("project").unwrap();
+    assert!(parse(&nested).is_err());
+    let mut v1 = wire::decode(PROFILE).unwrap();
+    v1["project"] = Value::Null;
+    assert!(parse(&v1).is_err());
+    let array = &good["project"];
+    let mut positional = good.clone();
+    positional["project"] = json!([
+        array["package"],
+        array["bin"],
+        array["manifest"],
+        array["lock"]
+    ]);
+    assert!(parse(&positional).is_err());
+    let duplicate = good
+        .to_string()
+        .replace(r#""bin":"mi""#, r#""bin":"mi","b\u0069n":"mi""#);
+    assert!(wire::Config::parse(duplicate.as_bytes(), "forge").is_err());
 }
 
 #[test]
@@ -204,6 +268,17 @@ fn cross_language_packets_poll_and_require_the_real_winner() {
         assert_eq!(preview["requestDigest"], job.record.digest);
         assert_ne!(preview["digest"], preview["requestDigest"]);
         assert_eq!(preview["sourceDigest"], wire::source(&job.plan).unwrap());
+        // Protocol 1 requests predate native registrations and retain the
+        // recorder's exact order and omission of absent fields.
+        let bytes = fs::read(job.path.join("request")).unwrap();
+        let old: crate::Plan = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&old).unwrap(), bytes);
+        assert!(preview["host"].get("project").is_none());
+        let busy = json!({
+            "submission":"Edit", "digest":job.record.digest, "placement":"host-forge",
+            "attempt":"a".repeat(32), "deadline":0, "state":"busy", "releases":1, "outcome":null
+        });
+        assert!(wire::validate(&job, "submit", &busy, false).is_err());
         assert!(
             preview["localExclusions"]
                 .to_string()
@@ -452,7 +527,7 @@ fn expired_approval_and_stopping_are_not_permission_to_launch_or_claim_a_release
     row["outcome"] = json!("success");
     row["check"] = json!({
         "kind":"wharfie.builder.check.v1", "source":wire::source(&job.plan).unwrap(),
-        "recipe":wire::CHECK, "target":job.plan.profile.target, "image":job.plan.profile.image,
+        "recipe":wire::COUNT_WORDS.check, "target":job.plan.profile.target, "image":job.plan.profile.image,
         "submission":"pending", "attempt":row["attempt"], "digest":job.record.digest,
         "seed":null, "exit_code":0, "fresh":false, "reused_dependency":false
     });

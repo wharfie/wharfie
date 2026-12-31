@@ -14,36 +14,23 @@ import sys
 import time
 import uuid
 
-from dispatch import (BUILD, MAX_PACKET, capabilities, decode, encode, identity,
-                      job_path, private, unpack)
+from dispatch import (BUILD, MAX_PACKET, capabilities, check_host_policy, check_kind, decode,
+                      encode, identity, job_path, private, unpack)
 from host.placement import PROBE
-from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha, valid_limits
+from worker import Ledger, qualify, reconcile, regular, require, run, sha
 
 
 LAUNCH_LABEL = 'sh.wharfie.builder.launch'
 
 
 class Supervisor:
-    def __init__(self, root, *, initialize=False):
+    def __init__(self, root, *, initialize=False, admit_until=None):
         self.root = private(root)
         config = self.config = decode(regular(root / 'config.json', 8192))
-        require(isinstance(config, dict)
-                and set(config) - {'seed'} == {'placement', 'slots', 'builds', 'profile'},
-                'bad host policy')
+        check_host_policy(config)
+        self.project = config.get('project')
         self.profile = config['profile']
         self.placement = config['placement']
-        require(isinstance(self.placement, str)
-                and re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', self.placement)
-                and isinstance(self.profile, dict) and valid_limits(self.profile)
-                and isinstance(self.profile['destination'], str)
-                and re.fullmatch(r'SHA256:([A-Za-z0-9+/]{43}|[0-9a-f]{64})', self.profile['destination'])
-                and isinstance(self.profile['image'], str)
-                and re.fullmatch('[0-9a-f]{64}', self.profile['image'])
-                and ('seed' not in config or (isinstance(config['seed'], str)
-                                              and re.fullmatch('[0-9a-f]{64}', config['seed'])))
-                and self.profile['target'] == TARGET and type(config['builds']) is bool
-                and type(config['slots']) is int and 1 <= config['slots'] <= 32,
-                'bad host policy')
         path = root / 'jobs.sqlite'
         if initialize:
             path.touch(mode=0o600, exist_ok=False)
@@ -55,12 +42,16 @@ class Supervisor:
         # Per connection: every process that discards source or output must erase it.
         self.db.execute('PRAGMA secure_delete=ON')
         if initialize:
+            self.admit_until = admit_until
             self.initialize()
         else:
-            stored = self.db.execute('SELECT config FROM service').fetchone()
-            if not stored or stored[0] != encode(config):
+            stored = self.db.execute('SELECT * FROM service').fetchone()
+            if not stored or stored['config'] != encode(config):
                 self.db.close()
                 raise ValueError('wrong service policy')
+            # Older ledgers have no lease. The cutoff belongs to the original
+            # service, never to the client's request or portable profile.
+            self.admit_until = dict(stored).get('admit_until')
         # Also install on existing ledgers. Retire and erase in the same transaction.
         self.db.execute('''CREATE TRIGGER IF NOT EXISTS revoke_payloads AFTER UPDATE OF state ON policy
                            WHEN NEW.state='revoked' BEGIN
@@ -71,7 +62,7 @@ class Supervisor:
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS service (
               id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, heartbeat REAL NOT NULL,
-              engine TEXT);
+              engine TEXT, admit_until INTEGER);
             CREATE TABLE IF NOT EXISTS payloads (
               attempt TEXT PRIMARY KEY, packet BLOB, container TEXT, artifact BLOB,
               receipt BLOB, expires INTEGER, engine TEXT);
@@ -82,25 +73,46 @@ class Supervisor:
             END;
         ''')
         with self.ledger.write():
-            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL)', (encode(self.config),))
+            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL,?)',
+                            (encode(self.config), self.admit_until))
 
     def status(self):
         state, last = self.db.execute('SELECT state,heartbeat FROM policy,service').fetchone()
-        if state == 'accepting' and not 0 <= time.time() - last <= 15:
-            state = 'offline'
+        if state == 'accepting':
+            now = time.time()
+            if self.admit_until is not None and now >= self.admit_until:
+                state = 'draining'
+            elif not 0 <= now - last <= 15:
+                state = 'offline'
         return capabilities(self.config, state)
 
-    def admit(self, payload):
-        _, _, receipt, plan = unpack(self.root, payload, self.profile, self.placement)
+    def unpack(self, payload):
+        job, packet, receipt, plan = unpack(self.root, payload, self.profile, self.placement,
+                                            project=self.project)
+        if self.project is not None:
+            require(plan.get('seed') == self.config.get('seed'), 'wrong dependency seed')
+        return job, packet, receipt, plan
 
-        def persist(db, row):
+    def admit(self, payload):
+        _, _, receipt, plan = self.unpack(payload)
+
+        def validate():
+            # Called inside reserve's write transaction, after the replay
+            # lookup. A pre-deadline greeting is not an admission permit.
             cap = self.status()
             require(cap['state'] == 'accepting' and plan['recipe'] in cap['recipes'],
                     'inactive placement or recipe')
             require('seed' not in plan or cap['seed'] == plan['seed'], 'wrong dependency seed')
+            if self.project is not None:
+                # Receipt retention is based on this untrusted timestamp.
+                # Allow one heartbeat of skew on the native ten-minute plan.
+                require(plan['expires'] <= time.time() + 615, 'excessive admission deadline')
+
+        def persist(db, row):
             db.execute('INSERT INTO payloads(attempt,packet) VALUES(?,?)', (row['attempt'], payload))
 
-        return self.ledger.reserve(receipt, plan['expires'], persist)
+        return self.ledger.reserve(receipt, plan['expires'], persist, validate=validate,
+                                   fence_busy=self.project is not None)
 
     def inspect(self, key, digest, cancel=False):
         job_path(self.root, key)
@@ -126,9 +138,11 @@ class Supervisor:
                                         (attempt, time.time())).fetchone()
                 if found:
                     receipt = decode(found[0])
-                    if receipt['kind'] == 'wharfie.builder.check.v1':
+                    if (receipt['kind'] == check_kind(self.project)
+                            and receipt.get('project') == self.project):
                         row['check'] = receipt
-                    elif row['outcome'] == 'success' and receipt['kind'] == 'wharfie.builder.executable.v1':
+                    elif (self.project is None and row['outcome'] == 'success'
+                          and receipt['kind'] == 'wharfie.builder.executable.v1'):
                         row['artifact'] = receipt
             return row
 
@@ -143,7 +157,7 @@ class Supervisor:
         row = self.db.execute('SELECT packet FROM payloads WHERE attempt=?', (attempt,)).fetchone()
         if not row or not row[0]:
             return
-        job, packet, receipt, plan = unpack(self.root, row[0], self.profile, self.placement)
+        job, packet, receipt, plan = self.unpack(row[0])
 
         def launching(source):
             # Commit the daemon's original engine before Docker can create a
@@ -169,7 +183,7 @@ class Supervisor:
             if plan['recipe'] != BUILD:
                 # Publish the actual Cargo observations with the winning settlement.
                 # A later inspect must not infer freshness from a success label.
-                result.update(kind='wharfie.builder.check.v1', digest=winner['digest'],
+                result.update(kind=check_kind(self.project), digest=winner['digest'],
                               exit_code=evidence.exit_code, fresh=evidence.fresh,
                               seed=plan.get('seed'), reused_dependency=evidence.reused_dependency)
                 db.execute('UPDATE payloads SET receipt=?,expires=? WHERE attempt=?',
@@ -185,7 +199,8 @@ class Supervisor:
                        (data, encode(result), expires, attempt))
 
         return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
-                   packet=packet, workspace=self.root, launching=launching, created=created, publish=publish)
+                   packet=packet, project=self.project, workspace=self.root,
+                   launching=launching, created=created, publish=publish)
 
     def held(self):
         return [dict(row) for row in self.db.execute('''
@@ -267,7 +282,7 @@ class Supervisor:
         engine = self.engine()
         require(engine, 'missing Docker engine identity')
         self.recover(engine)
-        qualify(self.profile['image'], self.config.get('seed'))
+        qualify(self.profile['image'], self.config.get('seed'), project=self.project)
         self.db.execute('UPDATE service SET engine=?', (engine,))
         active = {}
 
@@ -303,6 +318,9 @@ class Supervisor:
             result = self.admit(line[:-1])
         else:
             require(op in ('inspect', 'cancel', 'download'), 'unsupported action')
+            if self.project is not None:
+                require(op != 'download' and set(command) - {'attempt'} == {'op', 'submission', 'digest'}
+                        and command.get('attempt') is None, 'invalid check control')
             result = self.inspect(command['submission'], command['digest'], op == 'cancel')
             if op == 'download':
                 require('artifact' in result and result['attempt'] == command['attempt'],

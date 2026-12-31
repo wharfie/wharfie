@@ -8,7 +8,13 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dispatch import capabilities as greeting, check_host_policy, decode
+from worker import MARGINAL, require
 
 
 PROBE = 'wharfie-builder-host capabilities --json'
@@ -48,20 +54,38 @@ def connection(host, user, identity, public_key, port=22):
         yield pin, command
 
 
-def probe(host, user, identity, public_key, call=subprocess.run):
-    with connection(host, user, identity, public_key) as (pin, command):
+def probe(host, user, identity, public_key, call=subprocess.run, *, port=22):
+    with connection(host, user, identity, public_key, port) as (pin, command):
         result = call(command + [PROBE],
                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                       check=True, timeout=15)
     if len(result.stdout) > 4096:
         raise ValueError('oversized capability response')
-    return pin, json.loads(result.stdout)
+    return pin, decode(result.stdout)
 
 
 def preflight(name, request, pin, capabilities, *, control=False):
     profile = request['profile']
     fingerprints = {'SHA256:' + pin.hex(),
                     'SHA256:' + base64.b64encode(pin).decode().rstrip('=')}
+    if 'project' in request or request.get('schemaVersion') == 2:
+        # For v2 probe against the export, not a plan lacking the slot policy.
+        state = capabilities.get('state')
+        endpoint = {'schemaVersion', 'host', 'port', 'user', 'public_key'}
+        config = {k: v for k, v in request.items() if k not in endpoint and k != 'recipe'}
+        check_host_policy(config)
+        require(type(request.get('schemaVersion')) is int and request['schemaVersion'] == 2
+                and endpoint <= request.keys() and 'project' in config
+                and request.get('recipe', MARGINAL) == MARGINAL
+                and request['placement'] == 'host-' + name
+                and profile['destination'] in fingerprints
+                and (state == 'accepting' or control and state in ('offline', 'draining', 'revoked')),
+                'ineligible host or placement')
+        # JSON numeric types matter: bool and float compare equal to int in Python.
+        require(json.dumps(capabilities, sort_keys=True) == json.dumps(greeting(config, state), sort_keys=True),
+                'host policy changed')
+        return {'name': name, 'slots': request['slots'], 'state': 'compatible',
+                'sourceTransferred': False}
     expected = {'protocol': 1, 'state': 'accepting', 'architecture': 'x86_64',
                 'system': 'Linux', 'target': 'x86_64-unknown-linux-gnu',
                 'placement': request['placement'], 'profile': profile, 'image': profile['image'],
@@ -97,6 +121,12 @@ if __name__ == '__main__':
     parser.add_argument('--identity', required=True, type=Path)
     parser.add_argument('--host-key', required=True, type=Path)
     args = parser.parse_args()
-    request = json.loads(args.request.read_bytes())
-    pin, capabilities = probe(args.host, args.user, args.identity, args.host_key.read_text())
+    request = decode(args.request.read_bytes())
+    key = args.host_key.read_text()
+    port = 22
+    if request.get('schemaVersion') == 2:
+        require((args.host, args.user, key.strip()) == (request['host'], request['user'], request['public_key']),
+                'wrong registered endpoint')
+        port = request['port']
+    pin, capabilities = probe(args.host, args.user, args.identity, key, port=port)
     print(json.dumps(preflight(args.name, request, pin, capabilities)))

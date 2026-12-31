@@ -1,0 +1,23 @@
+# Synthetic direct dependencies for the pipe peer, never passed to Cargo.
+version = 4
+
+[[package]]
+name = "marginal-intelligence"
+version = "0.2.0"
+dependencies = ["rusqlite", "wharfie-app", "wharfie-resident"]
+
+[[package]]
+name = "rusqlite"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "165ca6e57b20e1351573e3729b958bc62f0e48025386970b6e4d29e7a7e71f3f"
+
+[[package]]
+name = "wharfie-app"
+version = "0.1.0"
+source = "git+https://github.com/wharfie/wharfie.git?rev=f1c396428850b2c00190f431dba2e8acb0d7d942#f1c396428850b2c00190f431dba2e8acb0d7d942"
+
+[[package]]
+name = "wharfie-resident"
+version = "0.1.0"
+source = "git+https://github.com/wharfie/wharfie.git?rev=f1c396428850b2c00190f431dba2e8acb0d7d942#f1c396428850b2c00190f431dba2e8acb0d7d942"

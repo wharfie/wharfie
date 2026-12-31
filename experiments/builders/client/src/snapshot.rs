@@ -11,6 +11,45 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Fixed selectors, never paths or patterns from the registration. Include
+// the trailing slash so e.g. dispatcher/src-private cannot match.
+#[derive(Clone, Copy)]
+struct Layout {
+    modules: &'static str,
+    asset: &'static str,
+}
+
+const COUNT_WORDS: Layout = Layout {
+    modules: "src/",
+    asset: "src/app.json",
+};
+const MARGINAL: Layout = Layout {
+    modules: "dispatcher/src/",
+    asset: "dispatcher/crew.example.json",
+};
+
+impl Layout {
+    fn selects(self, path: &str, name: &str, directory: bool) -> Result<bool> {
+        if matches!(path, "Cargo.toml" | "Cargo.lock") || path == self.asset {
+            ensure!(!directory, "expected regular file: {path}");
+            return Ok(true);
+        }
+        // Above the module tree descend only into its exact ancestors.
+        // In particular dispatcher/ itself is not a source directory.
+        if !path.starts_with(self.modules) {
+            let ancestor = self
+                .modules
+                .strip_prefix(path)
+                .is_some_and(|s| s.starts_with('/'));
+            ensure!(!ancestor || directory, "expected source directory: {path}");
+            return Ok(ancestor);
+        }
+        Ok(!name.starts_with('.')
+            && !credential(&name.to_ascii_lowercase())
+            && (directory || name.ends_with(".rs")))
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     pub(crate) files: BTreeMap<String, Entry>,
@@ -28,20 +67,41 @@ impl Manifest {
     // Refuse selected source that the receiver would refuse. Excluded paths
     // are never transferred, so this rule does not apply to them.
     pub fn dispatchable(&self) -> Result<()> {
+        self.check_paths(COUNT_WORDS)
+    }
+
+    fn check_paths(&self, layout: Layout) -> Result<()> {
         for path in self.files.keys() {
             ensure!(
-                dispatch_path(path),
+                dispatch_path(path, layout),
                 "unsupported source path for dispatch; use only letters, digits, _ and - \
                  in directory names and before .rs: {path}"
             );
         }
         Ok(())
     }
+
+    // Also usable after settlement, when the blobs have been pruned.
+    pub fn registered(&self, manifest: &str, lock: &str) -> Result<()> {
+        self.check_paths(MARGINAL)?;
+        for (path, pin) in [("Cargo.toml", manifest), ("Cargo.lock", lock)] {
+            ensure!(
+                self.files
+                    .get(path)
+                    .is_some_and(|entry| entry.sha256 == pin),
+                "missing or changed registered {path}"
+            );
+        }
+        for path in ["dispatcher/src/main.rs", MARGINAL.asset] {
+            ensure!(self.files.contains_key(path), "missing {path}");
+        }
+        Ok(())
+    }
 }
 
 // Keep this equal to the source path rule in ../../worker.py (snapshot).
-fn dispatch_path(path: &str) -> bool {
-    if matches!(path, "Cargo.toml" | "Cargo.lock" | "src/app.json") {
+fn dispatch_path(path: &str, layout: Layout) -> bool {
+    if matches!(path, "Cargo.toml" | "Cargo.lock") || path == layout.asset {
         return true;
     }
     let valid = |name: &str, limit: usize| {
@@ -51,7 +111,7 @@ fn dispatch_path(path: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     };
     let Some(module) = path
-        .strip_prefix("src/")
+        .strip_prefix(layout.modules)
         .and_then(|p| p.strip_suffix(".rs"))
     else {
         return false;
@@ -71,6 +131,7 @@ pub(crate) struct Entry {
 }
 
 pub struct Snapshot {
+    layout: Layout,
     pub manifest: Manifest,
     pub blobs: BTreeMap<String, Vec<u8>>,
 }
@@ -273,19 +334,13 @@ impl Snapshot {
                 directory || kind == FileType::RegularFile,
                 "links and special files are not source"
             );
-            let allowed = if prefix.is_empty() {
-                matches!(name.as_str(), "Cargo.toml" | "Cargo.lock" | "src")
-            } else {
-                !name.starts_with('.')
-                    && !credential(&name.to_ascii_lowercase())
-                    && (directory || name.ends_with(".rs") || path == "src/app.json")
-            };
-            if !allowed || ignored(parents, &root.join(&path), directory) {
+            if !self.layout.selects(&path, &name, directory)?
+                || ignored(parents, &root.join(&path), directory)
+            {
                 self.manifest.excluded.insert(path);
                 continue;
             }
             if directory {
-                ensure!(!prefix.is_empty() || name == "src", "expected regular file");
                 let sub = File::from(openat(
                     dir,
                     name.as_str(),
@@ -294,7 +349,6 @@ impl Snapshot {
                 )?);
                 self.walk(root, &sub, &format!("{path}/"), parents, limit, remaining)?;
             } else {
-                ensure!(name != "src", "expected source directory");
                 let (mode, bytes) = regular(
                     dir,
                     &name,
@@ -326,6 +380,86 @@ impl Snapshot {
         std::str::from_utf8(&self.blobs[&file.sha256])?
             .parse()
             .context("invalid Cargo input")
+    }
+
+    // Check the fixed root recipe only after matching both original byte
+    // digests. The operator reviews the locked graph; we do not resolve it.
+    fn validate_marginal(&self) -> Result<()> {
+        let doc = self.toml("Cargo.toml")?;
+        let package = doc.get("package").context("missing package")?;
+        ensure!(
+            package.get("name").and_then(toml::Value::as_str) == Some("marginal-intelligence")
+                && package.get("version").and_then(toml::Value::as_str) == Some("0.2.0")
+                && package.get("edition").and_then(toml::Value::as_str) == Some("2024")
+                && package.get("workspace").is_none()
+                && package
+                    .get("build")
+                    .is_none_or(|v| v.as_bool() == Some(false))
+                && ["workspace", "features", "patch", "replace", "lib"]
+                    .iter()
+                    .all(|key| !doc.contains_key(*key)),
+            "unsupported Marginal package or override"
+        );
+        let recipe = toml::toml! {
+            [[bin]]
+            name = "mi"
+            path = "dispatcher/src/main.rs"
+            [profile.dev]
+            debug = 0
+            [profile.dev.package.sha2]
+            opt-level = 3
+            [profile.release]
+            strip = true
+        };
+        ensure!(
+            recipe
+                .iter()
+                .all(|(key, value)| doc.get(key) == Some(value)),
+            "expected the registered mi binary and Cargo profiles"
+        );
+        let deps = doc
+            .get("dependencies")
+            .and_then(toml::Value::as_table)
+            .context("missing Marginal dependencies")?;
+        ensure!(
+            deps.values()
+                .all(|dep| dep.get("path").is_none() && dep.get("registry").is_none()),
+            "unsupported dependency override"
+        );
+        for name in ["wharfie-app", "wharfie-resident", "rusqlite"] {
+            let dep = deps.get(name).context("missing registered dependency")?;
+            ensure!(
+                dep.get("package").is_none_or(|v| v.as_str() == Some(name))
+                    && dep
+                        .get("optional")
+                        .is_none_or(|v| v.as_bool() == Some(false)),
+                "expected required dependency {name}"
+            );
+        }
+        for name in ["wharfie-app", "wharfie-resident"] {
+            let dep = &deps[name];
+            ensure!(
+                matches!(
+                    dep.get("git").and_then(toml::Value::as_str),
+                    Some(
+                        "https://github.com/wharfie/wharfie.git"
+                            | "https://github.com/wharfie/wharfie"
+                    )
+                ) && dep.get("rev").and_then(toml::Value::as_str)
+                    == Some("f1c396428850b2c00190f431dba2e8acb0d7d942"),
+                "expected the public Marginal SDK revision"
+            );
+        }
+        for (name, feature) in [("wharfie-resident", "mcp"), ("rusqlite", "bundled")] {
+            ensure!(
+                deps.get(name)
+                    .and_then(|dep| dep.get("features"))
+                    .and_then(toml::Value::as_array)
+                    .is_some_and(|features| features.iter().any(|f| f.as_str() == Some(feature))),
+                "missing {name} feature {feature}"
+            );
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -435,8 +569,9 @@ impl Snapshot {
     }
 }
 
-pub fn capture(root: &Path, limit: usize) -> Result<Snapshot> {
+fn scan(root: &Path, limit: usize, layout: Layout) -> Result<Snapshot> {
     let mut snapshot = Snapshot {
+        layout,
         manifest: Manifest {
             files: BTreeMap::new(),
             // Root build output is always outside this recipe. Creating it
@@ -456,6 +591,18 @@ pub fn capture(root: &Path, limit: usize) -> Result<Snapshot> {
         limit,
         &mut remaining,
     )?;
+    Ok(snapshot)
+}
+
+pub fn capture(root: &Path, limit: usize) -> Result<Snapshot> {
+    let snapshot = scan(root, limit, COUNT_WORDS)?;
     snapshot.validate()?;
+    Ok(snapshot)
+}
+
+pub fn capture_marginal(root: &Path, limit: usize, manifest: &str, lock: &str) -> Result<Snapshot> {
+    let snapshot = scan(root, limit, MARGINAL)?;
+    snapshot.manifest.registered(manifest, lock)?;
+    snapshot.validate_marginal()?;
     Ok(snapshot)
 }
