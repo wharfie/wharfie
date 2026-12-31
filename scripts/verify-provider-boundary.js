@@ -294,12 +294,25 @@ async function verifyGeneratedEntryBoundary(installedCoreRoot, root) {
     copyFileSync(original, file);
   }
   writeFileSync(changed, 'export const authored = true;\n');
+  // Exercise the importing file's directory, not only the build's cwd.
+  // The generated entry itself imports the original, so just finding it
+  // in the input list would miss an externalized snapshot dependency.
+  const importer = path.join(copies, 'snapshot', ENTRYPOINTS.packaged);
+  const absolute = [same, changed, other];
+  const specifiers = absolute.map((file) =>
+    path.relative(path.dirname(importer), file).split(path.sep).join('/'),
+  );
+  /**
+   * @param {string[]} files - Provider boundary probes.
+   * @returns {string} - One side-effect import for each probe.
+   */
+  const imports = (files) =>
+    files.map((file) => `import ${JSON.stringify(file)};\n`).join('');
+  mkdirSync(path.dirname(importer), { recursive: true });
+  writeFileSync(importer, imports(specifiers));
   const entry = await installedWrapper.withEmbeddedAwsProvider({
     stdin: {
-      contents:
-        [same, changed, other]
-          .map((file) => `import ${JSON.stringify(file)};\n`)
-          .join('') + GENERATED_ENTRY_FIXTURE,
+      contents: imports([importer, ...absolute]) + GENERATED_ENTRY_FIXTURE,
       resolveDir: copies,
       sourcefile: 'index.js',
     },
@@ -315,11 +328,32 @@ async function verifyGeneratedEntryBoundary(installedCoreRoot, root) {
     external: ['./operator.js', '*/version.js'],
   });
   assert.ok(metafile);
-  const inputs = new Set(
-    Object.keys(metafile.inputs).map((file) => path.resolve(copies, file)),
+  const inputs = new Map(
+    Object.entries(metafile.inputs).map(([file, input]) => [
+      path.resolve(copies, file),
+      input,
+    ]),
   );
   assert.ok(inputs.has(original) && !inputs.has(same));
   assert.ok(inputs.has(changed) && inputs.has(other));
+  for (const [file, probes] of new Map([
+    [importer, specifiers],
+    [path.join(copies, 'index.js'), absolute],
+  ])) {
+    const edges = inputs.get(file)?.imports;
+    assert.ok(edges);
+    for (const [index, specifier] of probes.entries()) {
+      const matches = edges.filter((edge) => edge.original === specifier);
+      assert.equal(matches.length, 1, specifier);
+      const [edge] = matches;
+      assert.equal(edge.kind, 'import-statement');
+      assert.ok(!edge.external, specifier);
+      assert.equal(
+        path.resolve(copies, edge.path),
+        [original, changed, other][index],
+      );
+    }
+  }
 }
 
 /**
