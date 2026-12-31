@@ -257,22 +257,24 @@ def review(root, app, paired, client, mi, plugin, worker, online):
     (app / '.gitignore').write_text('local/\n')
     git('add', '.')
     git('commit', '-qm', 'Locked fixture')
-    trial = dict(key='builders', base='HEAD^', claim='PUBLIC_TASK BUILDER_TRIAL', seconds=120,
+    trial = dict(key='builders', base='HEAD^', claim='Synthetic check', seconds=120,
+                 context='PUBLIC_TASK BUILDER_TRIAL',
                  strategy='parallel', reviewers=names, answer='no', action='hold',
                  evidence='PRIVATE_BASELINE')
     pair = [client, paired, 'forge']
     count = len(worker.seen)
     preview = cli('builder', 'preview', *pair)
     require(len(worker.seen) == count, 'preview uploaded source')
-    cli('builder', 'enable', *pair, preview['digest'])
-    require(len(worker.seen) == count + 1, 'missing enabled baseline')
+    enabled = cli('builder', 'enable', *pair, preview['digest'])
+    require(enabled['enabled'] and len(worker.seen) == count + 1, f'baseline failed: {enabled}')
     baseline = list(worker.seen)
     worker.hold.set()
     key = cli('start', data=trial)['run']
     try:
         def blocked():
             card = cli('cards', SESSION)['cards'][0]
-            require(card['phase'] == 'running', f'early completion: {cli("status", key)}')
+            if card['phase'] != 'running':
+                raise RuntimeError(f'early completion: {cli("status", key)["attempts"]}')
             text = json.dumps(card)
             require(not any(s in text for s in ['E0599', 'passed', 'compile_error', 'diagnostics',
                                                 'synthetic private', 'findings', 'submission']),
@@ -280,14 +282,23 @@ def review(root, app, paired, client, mi, plugin, worker, online):
             return (len(worker.seen) == len(baseline) + 2 and (root / 'broken/pending').exists()
                     and (root / 'stale/pending').exists())
 
-        worker.until(blocked, seconds=30)
+        try:
+            worker.until(blocked, seconds=45)
+        except TimeoutError as exc:
+            card = cli('cards', SESSION)['cards'][0]
+            roles = [p.name for p in root.iterdir() if p.name in ('broken', 'stale', 'automatic')]
+            cli('cancel', key)
+            worker.until(lambda: cli('status', key)['phase'] not in ('running', 'cancelling'))
+            raise RuntimeError(f'roles={roles}, stalled review: {card["rows"]}') from exc
         require(len(worker.seen) == len(baseline) + 2, 'third launch before release')
         require(cli('start', data=trial)['run'] == key, 'duplicate enrollment')
     finally:
         worker.hold.clear()
     attempts = finish(key, 'awaiting_finish')
-    require(len(attempts) == 3 and all(a.get('bundle') and not a['dirty'] for a in attempts),
-            'lost proposed patch')
+    require(len(attempts) == 3 and all(a.get('bundle') and not a['dirty']
+                                       and a['builder']['state'] == 'passed'
+                                       and a['builder']['coverage'] == 'linux-dev' for a in attempts),
+            f'missing verified patch: {[a.get("builder") for a in attempts]}')
     require(all(not Path(a['directory']).exists() for a in attempts), 'checkout not removed')
     require('synthetic private' not in json.dumps(cli('cards', SESSION)), 'diagnostic leaked on cards')
     sent = [v for k, v in worker.seen.items() if k not in baseline]
@@ -303,8 +314,10 @@ def review(root, app, paired, client, mi, plugin, worker, online):
                 'proposed tip not covered')
     (app / worker.module).write_text(initial + '\n// combined\n')
     git('commit', '-qam', 'Combined edit')
-    cli('builder', 'check')
-    require(list(worker.seen.values())[-1] == sha((app / worker.module).read_bytes()),
+    combined = cli('builder', 'check')
+    require(combined['state'] == 'passed' and not combined['stale']
+            and combined['revision'] == git('rev-parse', 'HEAD').decode().strip()
+            and list(worker.seen.values())[-1] == sha((app / worker.module).read_bytes()),
             'missing separate combined check')
     print('Three OpenCode reviewers, two slots: bounded helper, sealed cards, five edit/patch checks, '
           'bundle cleanup and combined check passed.', flush=True)
@@ -320,11 +333,20 @@ def review(root, app, paired, client, mi, plugin, worker, online):
         cli('cancel', key)
         finish(key, 'cancelled')
         offline = cli('builder', 'status')
-        require('unresolved' in json.dumps(offline), 'lost unresolved launch')
+        require([j['submission'] for j in offline['unresolved']] == [list(worker.seen)[-1]],
+                'lost unresolved launch')
+        disabled = cli('builder', 'disable')
+        require(not disabled['enabled'] and disabled['unresolved'], 'disable lost the pending ID')
+        # Remove only the mutable alias in this disposable native HOME. The
+        # original job remains authoritative for control after a rotation.
+        (paired / '.wharfie-builder/ssh-v1/host-forge.json').unlink()
     finally:
         online.set()
-    cli('builder', 'reconcile')
-    cli('builder', 'disable')
+    recovered = cli('builder', 'reconcile')
+    require(not recovered['unresolved'] and recovered['reconciled'][0]['recovered'],
+            f'owner recovery failed: {recovered}')
+    require(not recovered['enabled'], 'recovery reactivated a grant')
+    require(not any(paired.rglob('blobs')), 'retained settled client source')
     require(len(worker.seen) == count + 1, 'unexpected retry')
     ledger = Supervisor(worker.root)
     with closing(ledger.db):
