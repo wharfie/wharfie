@@ -299,11 +299,9 @@ fn capture(root: &Path, cfg: &Config) -> Result<(snapshot::Snapshot, BTreeSet<St
     Ok((snap, excluded))
 }
 
-pub fn current(job: &Job) -> bool {
-    env::current_dir().is_ok_and(|root| {
-        capture(&root, &job.record.registration.config)
-            .is_ok_and(|(s, _)| s.manifest == job.plan.manifest)
-    })
+pub fn current(job: &Job, root: &Path) -> bool {
+    capture(root, &job.record.registration.config)
+        .is_ok_and(|(s, _)| s.manifest == job.plan.manifest)
 }
 
 struct Draft {

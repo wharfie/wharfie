@@ -7,6 +7,8 @@ use std::{
     process::Command,
 };
 
+mod registered;
+
 const PROFILE: &[u8] = include_bytes!("../../tests/forge.json");
 
 struct Trial {
@@ -61,8 +63,13 @@ impl Trial {
 
     fn exchange(&self, job: &Job, op: &str, mode: &str, sent: &mut bool) -> Result<Value> {
         let mut peer = Command::new("python3");
+        let script = if job.plan.project.is_some() {
+            "tests/registered/peer.py"
+        } else {
+            "tests/peer.py"
+        };
         peer.arg("-B")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peer.py"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(script))
             .arg(&self.state)
             .arg(mode);
         let until = Instant::now() + Duration::from_secs(if mode == "hang" { 2 } else { 10 });

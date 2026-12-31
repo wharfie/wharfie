@@ -146,11 +146,12 @@ impl Wait {
             if let Some(items) = row["diagnostics"].as_array() {
                 ensure!(items.starts_with(&seen), "inconsistent diagnostic history");
                 if items.len() > seen.len() {
-                    let location = if store::current(job) {
-                        "current"
-                    } else {
-                        "stale"
-                    };
+                    let location =
+                        if env::current_dir().is_ok_and(|root| store::current(job, &root)) {
+                            "current"
+                        } else {
+                            "stale"
+                        };
                     for item in &items[seen.len()..] {
                         diagnostic(job, item, location, self.json)?;
                     }
