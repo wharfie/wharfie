@@ -25,7 +25,7 @@ import {
 import { inspectLocalApplicationQuiescence } from '../service/local-application-quiescence.js';
 import { readRunNowRun } from '../service/resident-run-now.js';
 import { verifyCoalescedRunStatus } from '../service/resident-schedule-observer.js';
-import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
+import { withOperatorStdoutReserved } from './reserved-stdout.js';
 import { describeWorkerStartup } from './execution-timing.js';
 import {
   resolveExecutionLedgerStoreConfiguration,

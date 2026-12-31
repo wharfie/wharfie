@@ -24,7 +24,7 @@ import {
   createRunNowRequest,
   readRunNowDecision,
 } from '../service/resident-run-now.js';
-import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
+import { withOperatorStdoutReserved } from './reserved-stdout.js';
 import {
   isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,

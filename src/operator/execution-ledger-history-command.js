@@ -1,7 +1,7 @@
 import { Command, InvalidArgumentError } from 'commander';
 
 import { assertLogicalId } from '../contracts/logical-id.js';
-import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
+import { withOperatorStdoutReserved } from './reserved-stdout.js';
 import {
   isMissingReadOnlyStore,
   withExecutionLedger,

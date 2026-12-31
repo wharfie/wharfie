@@ -1,10 +1,8 @@
 import { Command, InvalidArgumentError } from 'commander';
 
 import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
-import { resolveManifestWorkflowStartBinding } from '../execution/durable-workflow-host.js';
 import { LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE } from '../host/local-app-storage.js';
 import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
-import { createWorkflowRunId } from '../ledger/records/workflow-execution-contract.js';
 import { LocalServiceSessionActiveError } from '../storage/local-service-session.js';
 import { LocalStoreHeldError } from '../storage/local-store-host.js';
 import {
@@ -15,10 +13,9 @@ import {
   projectExecutionLedgerRunOutput,
   readExecutionLedgerRunOutput,
 } from './execution-ledger-run-output-command.js';
-import {
-  projectVerifiedDurableCliInput,
-  withOperatorStdoutReserved,
-} from './durable-workflow-start-command.js';
+import { expectedWorkflowStart } from './operations/workflow-start.js';
+import { withOperatorStdoutReserved } from './reserved-stdout.js';
+import { projectVerifiedDurableCliInput } from './workflow-cli-input.js';
 import { createDurableWorkflowStartReceipt } from './durable-operation-receipt.js';
 import { inspectExecutionLedgerRun } from './operations/inspection.js';
 import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
@@ -64,9 +61,7 @@ const STOP_FOLLOWING_STATUSES = new Set([
  * @typedef {(execution: import('../execution/app-runs.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowRunCliModuleLoader
  */
 
-/**
- * @typedef {(options: {execution: import('../execution/app-runs.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowRunStarter
- */
+/** @typedef {import('./operations/workflow-start.js').DurableWorkflowStarter} DurableWorkflowRunStarter */
 
 /**
  * @typedef {(options: {execution: import('../execution/app-runs.js').ManifestActivityExecution, foregroundRunId: string, signal: AbortSignal}) => Promise<unknown> | unknown} DurableWorkflowForegroundWorker
@@ -455,14 +450,12 @@ export function createDurableWorkflowRunCommand(options) {
             'This application does not declare cli.durable; use `wharfie start --workflow ...` for expert workflow admission.',
           );
         }
-        const workflow = resolveManifestWorkflowStartBinding({
+        const expected = expectedWorkflowStart(
           identity,
-          workflowId: durableCli.workflow,
-        });
-        runId = createWorkflowRunId({
-          appId,
-          idempotencyKey: commandOptions.name,
-        });
+          durableCli.workflow,
+          commandOptions.name,
+        );
+        runId = expected.runId;
         resumeCommand = formatResumeCommand(
           processRef,
           commandOptions.name,
@@ -490,15 +483,10 @@ export function createDurableWorkflowRunCommand(options) {
             id: identity.revisionId,
           },
         });
-        const startReceipt = createDurableWorkflowStartReceipt(started, {
-          runId,
-          appId,
-          revisionId: identity.revisionId,
-          workflowId: durableCli.workflow,
-          idempotencyKey: commandOptions.name,
-          planId: workflow.planId,
-          definition: workflow.planPayload.definition,
-        });
+        const startReceipt = createDurableWorkflowStartReceipt(
+          started,
+          expected,
+        );
         const reused = startReceipt.reused;
         const retainedTimers = new Set();
         const admittedTimerId = started?.outcome?.workflowCursor?.timerId;

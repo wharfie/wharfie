@@ -3,23 +3,20 @@ import { randomUUID } from 'node:crypto';
 import { Command } from 'commander';
 
 import { parseLosslessJson } from '../execution/activities/native-json.js';
-import { unwrapModuleNamespace } from '../host/module-namespace.js';
 
 import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
-import { resolveManifestWorkflowStartBinding } from '../execution/durable-workflow-host.js';
-import {
-  WORKFLOW_START_PAYLOAD_MAX_BYTES,
-  createWorkflowRunId,
-} from '../ledger/records/workflow-execution-contract.js';
+import { WORKFLOW_START_PAYLOAD_MAX_BYTES } from '../ledger/records/workflow-execution-contract.js';
 import {
   cloneBoundedJsonObject,
   cloneBoundedJsonValue,
 } from '../contracts/json-value.js';
 import { startLocalDurableManifestWorkflow } from '../service/resident-activity-worker.js';
-import {
-  createDurableWorkflowStartReceipt,
-  formatDurableWorkflowStartHumanRow,
-} from './durable-operation-receipt.js';
+import { formatDurableWorkflowStartHumanRow } from './durable-operation-receipt.js';
+import { startWorkflowWithReceipt } from './operations/workflow-start.js';
+import { withOperatorStdoutReserved } from './reserved-stdout.js';
+import { projectVerifiedDurableCliInput } from './workflow-cli-input.js';
+
+export { projectVerifiedDurableCliInput };
 
 /**
  * @typedef DurableWorkflowStartCommandOutput
@@ -45,9 +42,7 @@ import {
  * @typedef {(execution: import('../execution/app-runs.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowCliModuleLoader
  */
 
-/**
- * @typedef {(options: {execution: import('../execution/app-runs.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowStarter
- */
+/** @typedef {import('./operations/workflow-start.js').DurableWorkflowStarter} DurableWorkflowStarter */
 
 /**
  * @param {Partial<DurableWorkflowStartCommandOutput> | undefined} provided - Optional host output hooks.
@@ -99,142 +94,6 @@ function resolveIdempotencyKey(value) {
     );
   }
   return value;
-}
-
-/**
- * @typedef {(chunk: string | Uint8Array, encoding?: NodeJS.BufferEncoding | (() => void), callback?: (() => void)) => boolean} StreamWrite
- */
-
-/**
- * Reserve stdout for the single operator receipt while trusted application
- * modules load and project CLI arguments. Their diagnostics remain visible on
- * stderr, but cannot corrupt a JSON receipt.
- * @template T
- * @param {() => Promise<T>} operation - Admission and start operation.
- * @returns {Promise<T>} - Operation result.
- */
-export async function withOperatorStdoutReserved(operation) {
-  const originalStdoutWrite = process.stdout.write;
-  const stderrWrite = process.stderr.write;
-  /** @type {StreamWrite} */
-  const redirectedWrite = function redirectedWrite(chunk, encoding, callback) {
-    const resolvedEncoding =
-      typeof encoding === 'string' ? encoding : undefined;
-    let resolvedCallback = typeof encoding === 'function' ? encoding : callback;
-    if (typeof resolvedCallback !== 'function') resolvedCallback = undefined;
-    return /** @type {StreamWrite} */ (stderrWrite).call(
-      process.stderr,
-      chunk,
-      resolvedEncoding,
-      resolvedCallback,
-    );
-  };
-
-  process.stdout.write = /** @type {typeof process.stdout.write} */ (
-    redirectedWrite
-  );
-  try {
-    return await operation();
-  } finally {
-    process.stdout.write = originalStdoutWrite;
-  }
-}
-
-/**
- * Resolve the application-owned durable CLI projection without giving it
- * operator options, ambient argv, or mutable argument storage.
- * @param {{moduleLike: Record<string, any> | null, exportName: string, appArgs: string[]}} options - Adapter invocation.
- * @returns {Promise<any>} - Bounded JSON workflow input.
- */
-async function projectDurableCliInput(options) {
-  const moduleLike = unwrapModuleNamespace(options.moduleLike);
-  const mapper = moduleLike?.[options.exportName];
-  if (typeof mapper !== 'function') {
-    throw new TypeError(
-      `cli.durable.export '${options.exportName}' is not a callable export of cli.entrypoint.path.`,
-    );
-  }
-  const projected = await mapper(Object.freeze([...options.appArgs]));
-  return cloneBoundedJsonValue(
-    projected,
-    WORKFLOW_START_PAYLOAD_MAX_BYTES,
-    'cli.durable adapter output',
-  );
-}
-
-/**
- * Recheck a prepared source runtime after async application code returns.
- * Packaged executions are already bound to embedded runtime bytes.
- * @param {import('../execution/app-runs.js').ManifestActivityExecution} execution - Bound execution.
- * @returns {Promise<void>} - Resolves when the source runtime remains stable.
- */
-async function verifyPreparedSourceRuntime(execution) {
-  if (execution.kind === 'prepared-source') {
-    await execution.prepared.verifyRuntime();
-  }
-}
-
-/**
- * Project application arguments and retain both an adapter failure and a
- * concurrent prepared-runtime drift failure when they happen together.
- * @param {{execution: import('../execution/app-runs.js').ManifestActivityExecution, moduleLike: Record<string, any> | null, exportName: string, appArgs: string[]}} options - Adapter invocation.
- * @returns {Promise<any>} - Bounded JSON workflow input.
- */
-export async function projectVerifiedDurableCliInput(options) {
-  let projected;
-  let projectionFailed = false;
-  /** @type {unknown} */
-  let projectionError;
-  try {
-    projected = await projectDurableCliInput(options);
-  } catch (error) {
-    projectionFailed = true;
-    projectionError = error;
-  }
-
-  try {
-    await verifyPreparedSourceRuntime(options.execution);
-  } catch (verificationError) {
-    if (projectionFailed) {
-      throw new AggregateError(
-        [projectionError, verificationError],
-        'The durable CLI adapter and prepared runtime verification both failed.',
-      );
-    }
-    throw verificationError;
-  }
-  if (projectionFailed) throw projectionError;
-  return projected;
-}
-
-/**
- * Admit a named workflow and verify the redacted receipt against this revision.
- * @param {ReturnType<typeof resolveManifestActivityExecutionIdentity>} identity - Bound application.
- * @param {Parameters<DurableWorkflowStarter>[0]} request - Trusted admission request.
- * @param {DurableWorkflowStarter} [startWorkflow] - Local admission service.
- * @returns {Promise<Readonly<Record<string, any>>>} - Validated start receipt.
- */
-export async function startWorkflowWithReceipt(
-  identity,
-  request,
-  startWorkflow = startLocalDurableManifestWorkflow,
-) {
-  const { workflowId, idempotencyKey } = request;
-  const workflow = resolveManifestWorkflowStartBinding({
-    identity,
-    workflowId,
-  });
-  const runId = createWorkflowRunId({ appId: identity.appId, idempotencyKey });
-  const result = await startWorkflow(request);
-  return createDurableWorkflowStartReceipt(result, {
-    runId,
-    appId: identity.appId,
-    revisionId: identity.revisionId,
-    workflowId,
-    idempotencyKey,
-    planId: workflow.planId,
-    definition: workflow.planPayload.definition,
-  });
 }
 
 /**

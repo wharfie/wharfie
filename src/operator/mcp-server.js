@@ -23,10 +23,8 @@ import {
 } from '../execution/app-runs.js';
 import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 import { compileMcpInputSchema } from '../contracts/mcp-input-schema.js';
-import {
-  startWorkflowWithReceipt,
-  withOperatorStdoutReserved,
-} from './durable-workflow-start-command.js';
+import { startWorkflowWithReceipt } from './operations/workflow-start.js';
+import { withOperatorStdoutReserved } from './reserved-stdout.js';
 
 /**
  * @param {string} text - Safe client-facing diagnostic.

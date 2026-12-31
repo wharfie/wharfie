@@ -8,7 +8,7 @@ import {
   createDurableActivitySubmitReceipt,
   formatDurableActivitySubmitHumanRow,
 } from './durable-operation-receipt.js';
-import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
+import { withOperatorStdoutReserved } from './reserved-stdout.js';
 
 /**
  * @typedef DurableSubmitCommandOutput

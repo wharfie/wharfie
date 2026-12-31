@@ -632,6 +632,59 @@ describe('durable workflow start command', () => {
     expect(processRef.exitCode).toBeUndefined();
   });
 
+  it('reserves stdout through adapter load and cleanup failures and restores it before reporting', async () => {
+    const loaderError = new Error('adapter unavailable');
+    const cleanupError = new Error('cleanup failed');
+    const cleanup = jest.fn(async () => {
+      process.stdout.write('cleanup diagnostic\n');
+      throw cleanupError;
+    });
+    const startWorkflow = jest.fn(async () => ({}));
+    const processRef = { exitCode: undefined };
+    const output = makeOutput();
+    const command = createDurableWorkflowStartCommand({
+      loadExecution: async () => ({
+        execution: makeEmbeddedExecution(),
+        cleanup,
+      }),
+      loadCliModule: async () => {
+        process.stdout.write('loader diagnostic\n');
+        throw loaderError;
+      },
+      startWorkflow,
+      output,
+      processRef,
+    });
+    const stdout = jest.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const stderr = jest.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const writer = process.stdout.write;
+    output.failure.mockImplementation(() => {
+      expect(process.stdout.write).toBe(writer);
+    });
+    try {
+      await command.parseAsync(nodeArgv(['--json', '--', 'argument']));
+      expect(process.stdout.write).toBe(writer);
+      expect(stdout).not.toHaveBeenCalled();
+      expect(stderr.mock.calls.map(([chunk]) => String(chunk))).toEqual([
+        'loader diagnostic\n',
+        'cleanup diagnostic\n',
+      ]);
+    } finally {
+      stdout.mockRestore();
+      stderr.mockRestore();
+    }
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(startWorkflow).not.toHaveBeenCalled();
+    expect(output.json).not.toHaveBeenCalled();
+    expect(output.table).not.toHaveBeenCalled();
+    expect(output.success).not.toHaveBeenCalled();
+    expect(output.failure).toHaveBeenCalledTimes(1);
+    expect(output.failure.mock.calls[0][0]).toMatchObject({
+      errors: [loaderError, cleanupError],
+    });
+    expect(processRef.exitCode).toBe(1);
+  });
+
   it('rechecks a prepared runtime after the async adapter before admitting work', async () => {
     const execution = makePreparedExecution(makeEmbeddedExecution());
     const driftError = new Error(
