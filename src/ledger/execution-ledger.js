@@ -1,5 +1,9 @@
 import { cloneBoundedJsonObject } from '../contracts/json-value.js';
-import { validateTransactionWrite } from '../storage/base.js';
+import {
+  DB_ADAPTER_IDENTITY,
+  readDBClientAdapterIdentity,
+  validateTransactionWrite,
+} from '../storage/base.js';
 import {
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthorityFence,
@@ -211,9 +215,11 @@ export function createExecutionLedger({
   );
 
   // Keep optional paging checks lazy and invoke adapter methods with their
-  // original receiver. Query and log handlers have no database writer.
+  // original receiver. Only the commit binding gets the database writer.
   /** @type {DBClient['get']} */
   const get = (params) => db.get(params);
+  /** @type {Pick<DBClient, 'get' | 'query'>} */
+  const reads = { get, query: (params) => db.query(params) };
   const pages = {
     get,
     /** @returns {DBClient['queryPage']} - Adapter paging capability. */
@@ -233,7 +239,13 @@ export function createExecutionLedger({
     hasRunProjectionAppScope,
     readVerifiedRun,
   } = bindHistory({
-    db,
+    db: reads,
+    // Check the original client's own descriptor at read time. A copied
+    // adapter brand would turn an invalid accessor into a trusted value.
+    adapterIdentity: () =>
+      Object.hasOwn(db, DB_ADAPTER_IDENTITY)
+        ? readDBClientAdapterIdentity(db)
+        : undefined,
     resolvedTableName,
     payloadStore: payloadReads,
     effectVerifierRegistry,
@@ -266,7 +278,7 @@ export function createExecutionLedger({
 
   const { readActivityAttemptLogPage, appendActivityAttemptLog } =
     bindAttemptLog({
-      db: { get, query: (params) => db.query(params) },
+      db: reads,
       resolvedTableName,
       payloadStore,
       readVerifiedRun,

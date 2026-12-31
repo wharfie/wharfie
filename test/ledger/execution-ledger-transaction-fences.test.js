@@ -381,6 +381,49 @@ test('ordinary claim atomically advances the head, receipt, projections and read
     return winner;
   }));
 
+test('a claim with inherited fences commits at 100 items and never splits at 101', () =>
+  acrossAdapters(async ({ db, ledger, payloadStore, writes }) => {
+    // The claim puts eight records, deletes the runnable locator and checks
+    // coordinator authority. Only 90 additional checks fit alongside them.
+    const fences = Array.from({ length: 91 }, (_, index) => ({
+      ...keys,
+      keyValue: 'dispatch',
+      sortKeyValue: `guard-${index}`,
+      conditions: absent,
+    }));
+    const atLimit = extendExecutionLedgerTransactionFences(ledger, {
+      db,
+      tableName,
+      payloadStore,
+      transactionFences: fences.slice(0, 90),
+    });
+    const overflow = extendExecutionLedgerTransactionFences(atLimit, {
+      db,
+      tableName,
+      payloadStore,
+      transactionFences: fences.slice(90),
+    });
+    const before = await ledger.listReadyWork(scope);
+    const index = writes.length;
+    await expect(claim(overflow)).rejects.toThrow(
+      'transactionWrite requires between 1 and 100 items',
+    );
+    expect(writes).toHaveLength(index + 1);
+    expect(writes[index].conditionChecks).toHaveLength(92);
+    await expect(ledger.getEvents(runId)).resolves.toHaveLength(1);
+    await expect(ledger.listReadyWork(scope)).resolves.toEqual(before);
+
+    const winner = await claim(atLimit);
+    expect(winner.applied).toBe(true);
+    expect(writes[index + 1].conditionChecks).toHaveLength(91);
+    await expect(claim(overflow)).resolves.toEqual({
+      ...winner,
+      applied: false,
+    });
+    expect(writes).toHaveLength(index + 2);
+    return winner;
+  }));
+
 test('repair restores only the missing locator under the exact folded head', () =>
   acrossAdapters(async ({ db, ledger, probe }) => {
     const page = await ledger.listReadyWork(scope);

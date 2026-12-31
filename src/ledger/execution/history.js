@@ -6,10 +6,8 @@ import {
 import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   CONDITION_TYPE,
-  DB_ADAPTER_IDENTITY,
   DB_ADAPTER_NAMES,
   KEY_TYPE,
-  readDBClientAdapterIdentity,
 } from '../../storage/base.js';
 import {
   EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
@@ -95,7 +93,8 @@ export function skBegins(propertyName, propertyValue) {
 }
 
 /**
- * @param {Pick<import('../../storage/base.js').DBClient,'get'|'query'>} db - Backing database client.
+ * @param {HistoryCapabilities['db']} db - Store-scoped reads.
+ * @param {HistoryCapabilities['adapterIdentity']} adapterIdentity - Original adapter identity probe.
  * @param {string} tableName - One-table ledger namespace.
  * @param {string} runId - Run identity.
  * @param {number} [maxAttempts] - Limit complete queries when the head moves.
@@ -103,6 +102,7 @@ export function skBegins(propertyName, propertyValue) {
  */
 async function readRunRecords(
   db,
+  adapterIdentity,
   tableName,
   runId,
   maxAttempts = RUN_READ_MAX_ATTEMPTS,
@@ -120,9 +120,7 @@ async function readRunRecords(
   };
   // Local adapters scan synchronously in one snapshot, including when the
   // resident performs the scan for a remote facade.
-  const adapter = Object.hasOwn(db, DB_ADAPTER_IDENTITY)
-    ? readDBClientAdapterIdentity(db)
-    : undefined;
+  const adapter = adapterIdentity();
   if (adapter === DB_ADAPTER_NAMES.LMDB || adapter === DB_ADAPTER_NAMES.VANILLA)
     return await db.query(query);
 
@@ -672,6 +670,7 @@ async function foldAndVerifyRun(
 /**
  * @typedef {{
  *   db: Pick<import('../../storage/base.js').DBClient, 'get' | 'query'>,
+ *   adapterIdentity: () => import('../../storage/base.js').DBAdapterIdentity | undefined,
  *   resolvedTableName: string,
  *   payloadStore: Parameters<typeof import('./payloads.js').createLedgerPayloadReader>[0],
  *   effectVerifierRegistry: ReturnType<typeof import('../records/execution-ledger-contract.js').normalizeEffectEvidenceVerifiers>,
@@ -682,6 +681,7 @@ async function foldAndVerifyRun(
 export const bindHistory = (
   /** @type {HistoryCapabilities} */ {
     db,
+    adapterIdentity,
     resolvedTableName,
     payloadStore,
     effectVerifierRegistry,
@@ -829,7 +829,13 @@ export const bindHistory = (
     maxAttempts,
   ) {
     return await foldAndVerifyRun(
-      await readRunRecords(db, resolvedTableName, runId, maxAttempts),
+      await readRunRecords(
+        db,
+        adapterIdentity,
+        resolvedTableName,
+        runId,
+        maxAttempts,
+      ),
       runId,
       payloadReader,
       effectVerifierRegistry,
