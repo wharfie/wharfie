@@ -1,6 +1,6 @@
 //! Crash recovery, fencing and reconciliation of activities that are roles of
 //! the resident's own executable. The ledger rules themselves have tests in
-//! `../../tests`, with the same library behind a Node host.
+//! `experiments/rust-runtime/tests`, with the same library behind a Node host.
 use crate::{
     CRASH, TYPED,
     support::{Gate, Resident, Sandbox, wait},

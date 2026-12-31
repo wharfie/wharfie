@@ -118,7 +118,7 @@ def build(root, install, public):
             example = examples / "sdk/rust/resident/examples/mcp-greetings.rs"
             shutil.copyfile(example, src / "main.rs")
         else:
-            fixture = examples / "experiments/rust-runtime/apps/src/bin/recurring"
+            fixture = examples / "sdk/rust/apps/src/bin/recurring"
             for file in ("main.rs", "wharfie.app.json"):
                 shutil.copyfile(fixture / file, src / file)
         (project / "Cargo.toml").write_text(source.manifest(name))

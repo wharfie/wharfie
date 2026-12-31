@@ -23,8 +23,8 @@ APPS = {
     "hello": REPO / "examples/hello-world/showcase/resumable-hello/app",
     "steady": REPO / "examples/steady-file",
 }
-# The same workflows with activities in Rust. See apps/src/bin.
-NATIVE = {"typed": "typed-workflows", "gate": "workflow-crash", "steady": "steady-file"}
+# The same workflows with activities in Rust. See sdk/rust/apps/src/bin.
+NATIVE = {"typed": "typed-workflows", "gate": "workflow-crash", "steady": "fixture-steady-file"}
 
 
 def build(directory):
@@ -32,6 +32,9 @@ def build(directory):
     host = {"Linux": "linux-x64-glibc", "Darwin": "darwin-arm64"}[platform.system()]
     target = "node" + (REPO / ".nvmrc").read_text().strip() + "-" + host
     binaries = {runtime: {} for runtime in RUNTIMES}
+    # Both the bridge and the SDK example can produce a steady-file-rs.
+    bridge_target = directory / "cargo-bridge"
+    native_target = directory / "cargo-native"
     for name, source in APPS.items():
         # The hello example lives in another npm workspace. Put identical
         # sources under this package's self-reference for both builders.
@@ -45,14 +48,13 @@ def build(directory):
         receipt = json.loads(subprocess.check_output(cmd, cwd=REPO, env=env))
         artifact, = receipt["artifacts"]
         binaries["sea"][name] = Path(artifact["path"])
-        cargo_target = directory / "cargo"
         subprocess.run(
             ["cargo", "build", "--locked", "--release", "--features", "bundled-node",
-             "--target-dir", cargo_target],
+             "--target-dir", bridge_target],
             cwd=HERE, env=env, check=True,
         )
         binaries["rust"][name] = Path(shutil.copy(
-            cargo_target / "release/steady-file-rs", directory / (name + "-rust")
+            bridge_target / "release/steady-file-rs", directory / (name + "-rust")
         ))
     # Only Rust and a C compiler: any attempt to run Node would end this build.
     shims = directory / "no-node"
@@ -62,12 +64,12 @@ def build(directory):
         (shims / tool).chmod(0o755)
     subprocess.run(
         ["cargo", "build", "--locked", "--release", "--package", "resident-apps",
-         "--target-dir", cargo_target],
+         "--manifest-path", REPO / "sdk/rust/Cargo.toml", "--target-dir", native_target],
         cwd=HERE, env=dict(os.environ, PATH=f"{shims}{os.pathsep}{os.environ['PATH']}"), check=True,
     )
     for name, program in NATIVE.items():
         binaries["native"][name] = Path(shutil.copy(
-            cargo_target / "release" / program, directory / (name + "-native")
+            native_target / "release" / program, directory / (name + "-native")
         ))
     return binaries
 

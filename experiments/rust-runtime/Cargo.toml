@@ -5,7 +5,6 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["apps"]
 
 [features]
 bundled-node = ["dep:flate2", "dep:rustix", "dep:sha2"]

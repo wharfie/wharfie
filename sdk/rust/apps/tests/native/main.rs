@@ -19,7 +19,7 @@ mod tools;
 mod triggers;
 mod writers;
 
-const STEADY: &str = env!("CARGO_BIN_EXE_steady-file");
+const STEADY: &str = env!("CARGO_BIN_EXE_fixture-steady-file");
 const TYPED: &str = env!("CARGO_BIN_EXE_typed-workflows");
 const TYPED_V2: &str = env!("CARGO_BIN_EXE_typed-workflows-v2");
 const CRASH: &str = env!("CARGO_BIN_EXE_workflow-crash");

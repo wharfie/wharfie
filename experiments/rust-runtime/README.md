@@ -43,7 +43,7 @@ fn main() -> ExitCode {
 The `App` stays the same. The manifest is the `wharfie.app.json` described in
 that guide, except that you may leave out `target` and every `entrypoint`,
 because this program is both. It must declare exactly the activities that the
-program registers. [`apps/src/bin`](apps/src/bin) has integration fixtures.
+program registers. [`sdk/rust/apps/src/bin`](../../sdk/rust/apps/src/bin) has integration fixtures.
 See [operate schedules and webhooks](../../docs/guides/rust-operations.md#operate-schedules-and-webhooks)
 for trigger configuration and recovery.
 
@@ -51,8 +51,9 @@ Build on the platform that will run the program, with Rust and a C compiler for
 SQLite. Node and npm aren't needed. From `experiments/rust-runtime`:
 
 ```sh
-cargo build --locked --release --package resident-apps --bin steady-file
-app="$PWD/target/release/steady-file"
+cargo build --locked --release --manifest-path ../../sdk/rust/Cargo.toml \
+  --package resident-apps --bin fixture-steady-file --target-dir target/native
+app="$PWD/target/native/release/fixture-steady-file"
 "$app" README.md
 ```
 
@@ -584,13 +585,15 @@ uses the builder's absolute Node path.
 ## Verify
 
 The [Linux CI job](../../.github/workflows/ci.yml) uses Rust 1.100.1 and runs
-everything below. For Rust applications, only the last command needs Node:
+everything below. Run the Rust fixtures from `sdk/rust` with their default
+features, separately from SDK-wide `--workspace --exclude resident-apps`
+checks. Only the last command needs Node:
 
 ```sh
-cargo test --locked --release --manifest-path ../../sdk/rust/Cargo.toml --package wharfie-resident
+cargo test --locked --release --package wharfie-resident
 cargo test --locked --release --package resident-apps -- --include-ignored
 cargo build --locked --package resident-apps
-node --test apps/identity.test.mjs
+node --test --test-timeout=60000 apps/identity.test.mjs
 ```
 
 They kill residents during activities, timers and signal waits, take over from
@@ -600,8 +603,9 @@ with handlers that answer and handlers that don't, and check that no process is
 left, also once the resident is gone. The last command checks every derived ID and a real
 transcript against the code that Wharfie itself uses.
 
-For JavaScript applications, the selected app determines which integration
-tests Cargo compiles:
+For JavaScript applications, return to `experiments/rust-runtime`. Use a
+separate Cargo target directory: both this bridge and the SDK example build
+`steady-file-rs`. The selected app determines which integration tests Cargo compiles:
 
 ```sh
 node --test bridge.test.mjs
@@ -680,8 +684,9 @@ queued workflows; it checks the harness, not a performance threshold.
 `paired.py` copies each JavaScript source once under the checkout's package
 scope and builds it with `wharfie app package` for the host and `cargo build
 --locked --release --features bundled-node` in an isolated target directory.
-It builds the `native` counterparts from [`apps/src/bin`](apps/src/bin) with the
-same release profile, and that build fails if anything runs Node. Runs use
+It builds the `native` counterparts from [the SDK fixtures](../../sdk/rust/apps/src/bin)
+in a separate target directory with the same release profile, and that build
+fails if anything runs Node. Runs use
 fresh private roots, an empty command path, synthetic inputs and absolute
 markers. The harness uses each binary's public CLI, including explicit SEA
 output confirmation. It kills only the resident it started and reaps it before

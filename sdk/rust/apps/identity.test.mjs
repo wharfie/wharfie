@@ -1,6 +1,6 @@
 // The resident derives identities and speaks the activity protocol in Rust.
 // Check both against the implementations that Wharfie itself uses. Only this
-// test needs Node: `cargo build --package resident-apps` first.
+// test needs Node: `cargo build --locked --package resident-apps` in sdk/rust first.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -44,8 +44,7 @@ import {
   findDueScheduleOccurrences,
 } from '../../../src/contracts/schedule-definition.js';
 
-const TARGET =
-  process.env.CARGO_TARGET_DIR ?? path.join(import.meta.dirname, '../target');
+import { program as sdkProgram } from '../tests/host.mjs';
 
 /**
  * @param {import('node:test').TestContext} t - Owns the data root.
@@ -55,7 +54,7 @@ const TARGET =
 function sandbox(t, app) {
   const root = mkdtempSync(path.join(tmpdir(), 'wharfie-native-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const program = path.resolve(TARGET, 'debug', app);
+  const program = sdkProgram(app);
   const options = { cwd: root, env: { WHARFIE_DATA_ROOT: root } };
   return {
     root,
@@ -311,10 +310,7 @@ test('a retained managed-effect transcript is valid Activity Protocol v1 with ma
 });
 
 test('the resident knows the time zones that Wharfie accepts', () => {
-  const zones = path.join(
-    import.meta.dirname,
-    '../../../sdk/rust/resident/src/zones.txt',
-  );
+  const zones = path.join(import.meta.dirname, '../resident/src/zones.txt');
   const names = readFileSync(zones, 'utf8').trim().split('\n');
   assert.deepEqual(names, Intl.supportedValuesOf('timeZone'));
 });

@@ -9,9 +9,9 @@ publish = false
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-steady-file-example = { path = "../../../sdk/rust/examples/steady-file" }
-wharfie-app = { path = "../../../sdk/rust" }
-wharfie-resident = { path = "../../../sdk/rust/resident" }
+steady-file-example = { path = "../examples/steady-file" }
+wharfie-app = { path = ".." }
+wharfie-resident = { path = "../resident" }
 
 [dev-dependencies]
 anyhow = "1"

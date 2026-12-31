@@ -8,7 +8,7 @@ repository = "https://github.com/wharfie/wharfie"
 publish = false
 
 [workspace]
-members = ["examples/steady-file", "resident", "tests/guest"]
+members = ["apps", "examples/steady-file", "resident", "tests/guest"]
 resolver = "3"
 
 [dependencies]
