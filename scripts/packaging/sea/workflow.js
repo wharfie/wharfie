@@ -43,6 +43,7 @@ import {
 import { createInstalledExecutionLedgerFixture } from './installed-ledger.js';
 import { readPayloadReachability } from './payloads.js';
 import {
+  cleanupWorkflowPause,
   pauseRelocatedSeaAtWorkflowBoundary,
   runInspectorGuardedSeaJson,
 } from './inspector.js';
@@ -754,12 +755,14 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       rmSync(cancelled.caseRoot, { recursive: true, force: true });
     }
 
+    /** @type {Awaited<ReturnType<typeof pauseRelocatedSeaAtWorkflowBoundary>> | undefined} */
+    let paused;
     const claim = await createRelocatedSeaWorkflowCase(
       options,
       'claim-committed',
     );
     try {
-      const paused = await pauseRelocatedSeaAtWorkflowBoundary(
+      paused = await pauseRelocatedSeaAtWorkflowBoundary(
         options.artifactPath,
         ['wharfie', 'worker'],
         {
@@ -787,6 +790,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         false,
       );
       await killPausedWorkflowBoundary(paused, options, claim);
+      paused = undefined;
       const recovery = await runSeaWorkflowRecovery(
         options,
         claim,
@@ -860,6 +864,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         ],
       });
     } finally {
+      await cleanupWorkflowPause(paused);
       rmSync(claim.caseRoot, { recursive: true, force: true });
     }
 
@@ -868,7 +873,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       'start-committed',
     );
     try {
-      const paused = await pauseRelocatedSeaAtWorkflowBoundary(
+      paused = await pauseRelocatedSeaAtWorkflowBoundary(
         options.artifactPath,
         ['wharfie', 'worker'],
         {
@@ -898,6 +903,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         false,
       );
       await killPausedWorkflowBoundary(paused, options, started);
+      paused = undefined;
       const recovery = await runSeaWorkflowRecovery(
         options,
         started,
@@ -987,6 +993,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         await stopResidentServiceForCleanup(parkedWorker);
       }
     } finally {
+      await cleanupWorkflowPause(paused);
       rmSync(started.caseRoot, { recursive: true, force: true });
     }
 
@@ -995,7 +1002,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       'terminal-committed',
     );
     try {
-      const paused = await pauseRelocatedSeaAtWorkflowBoundary(
+      paused = await pauseRelocatedSeaAtWorkflowBoundary(
         options.artifactPath,
         ['wharfie', 'worker'],
         {
@@ -1047,6 +1054,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         0,
       );
       await killPausedWorkflowBoundary(paused, options, terminal);
+      paused = undefined;
       const completed = await completeSeaWorkflow(
         options,
         terminal,
@@ -1058,6 +1066,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       );
       await assertCompletedSeaWorkflow(options, terminal, completed);
     } finally {
+      await cleanupWorkflowPause(paused);
       rmSync(terminal.caseRoot, { recursive: true, force: true });
     }
 
@@ -1068,7 +1077,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       'operator-response-loss',
     );
     try {
-      const evidencePaused = await pauseRelocatedSeaAtWorkflowBoundary(
+      paused = await pauseRelocatedSeaAtWorkflowBoundary(
         options.artifactPath,
         ['wharfie', 'worker'],
         {
@@ -1091,7 +1100,8 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       assert.ok(startedBeforeRecovery);
       assert.equal(startedBeforeRecovery.run.version, 3);
       assert.equal(startedBeforeRecovery.attempts[0].status, 'STARTED');
-      await killPausedWorkflowBoundary(evidencePaused, options, response);
+      await killPausedWorkflowBoundary(paused, options, response);
+      paused = undefined;
 
       const recoveryArgs = [
         'wharfie',
@@ -1101,7 +1111,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         '--confirm-runner-stopped',
         '--json',
       ];
-      const recoveryPaused = await pauseRelocatedSeaAtWorkflowBoundary(
+      paused = await pauseRelocatedSeaAtWorkflowBoundary(
         options.artifactPath,
         recoveryArgs,
         {
@@ -1119,7 +1129,8 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       assert.equal(blocked.run.status, 'BLOCKED');
       assert.equal(blocked.workflowCursor.disposition, 'ACTIVITY_UNCERTAIN');
       const retainedAttempt = JSON.parse(JSON.stringify(blocked.attempts[0]));
-      await killPausedWorkflowResponse(recoveryPaused, options, response);
+      await killPausedWorkflowResponse(paused, options, response);
+      paused = undefined;
       const recoveryReplay = await runSeaWorkflowRecovery(
         options,
         response,
@@ -1156,7 +1167,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         '--confirm-runner-stopped',
         '--json',
       ];
-      const reconciliationPaused = await pauseRelocatedSeaAtWorkflowBoundary(
+      paused = await pauseRelocatedSeaAtWorkflowBoundary(
         options.artifactPath,
         reconcileArgs,
         {
@@ -1201,7 +1212,8 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
           .length,
         0,
       );
-      await killPausedWorkflowResponse(reconciliationPaused, options, response);
+      await killPausedWorkflowResponse(paused, options, response);
+      paused = undefined;
       const reconciliationReplay = await runInspectorGuardedSeaJson(
         options.artifactPath,
         reconcileArgs,
@@ -1274,6 +1286,7 @@ export async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         ],
       });
     } finally {
+      await cleanupWorkflowPause(paused);
       rmSync(response.caseRoot, { recursive: true, force: true });
     }
   } finally {

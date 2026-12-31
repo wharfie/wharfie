@@ -37,6 +37,7 @@ import {
   bindInstalledBreakpointSource,
   resumeToSeaCrashBoundary,
   runInspectorGuardedSeaJson,
+  assertCompletedCases,
 } from './inspector.js';
 
 /**
@@ -200,6 +201,7 @@ export async function verifyRelocatedSeaCrashMatrix(options) {
     kind: 'packaged-operator',
     id: options.revisionId,
   };
+  const completed = [];
   for (const scenario of SEA_CRASH_CASES) {
     const caseRoot = path.join(options.root, scenario.boundary);
     const {
@@ -593,5 +595,7 @@ export async function verifyRelocatedSeaCrashMatrix(options) {
       if (staleEndpoint) rmSync(staleEndpoint, { force: true });
       rmSync(caseRoot, { recursive: true, force: true });
     }
+    completed.push(scenario.label);
   }
+  assertCompletedCases(SEA_CRASH_CASES, completed);
 }

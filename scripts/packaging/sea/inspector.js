@@ -24,6 +24,26 @@ import {
 /** @typedef {import('./children.js').ResidentServiceExit} ResidentServiceExit */
 
 /**
+ * Check actual postconditions in order, not just the imported case inventory.
+ * @param {ReadonlyArray<{label:string}>} cases - Reviewed matrix.
+ * @param {string[]} completed - Cases through recovery and cleanup.
+ */
+export function assertCompletedCases(cases, completed) {
+  assert.deepEqual(completed, cases.map(({ label }) => label));
+}
+
+/**
+ * A failed read or assertion can precede the intended kill. Reap the paused
+ * process before detaching so cleanup cannot let it advance the workflow.
+ * @param {{service: Parameters<typeof stopResidentServiceForCleanup>[0], inspector: Record<string, any>} | undefined} paused - Current boundary.
+ */
+export async function cleanupWorkflowPause(paused) {
+  if (!paused) return;
+  await stopResidentServiceForCleanup(paused.service);
+  paused.inspector.close();
+}
+
+/**
  * Bind a breakpoint to the exact installed source bytes packaged into the SEA.
  * @param {string} installedPackageRoot - Installed tarball root.
  * @param {Record<string, any>} target - Original-source anchor.
@@ -153,15 +173,12 @@ export async function resumeToSeaCrashBoundary(
         `${scenario.label} exited before its continuation marker was durable.`,
       );
     }
-    if (existsSync(markerPath)) {
-      try {
-        return {
-          adapterEntries,
-          marker: JSON.parse(readFileSync(markerPath, 'utf8')),
-        };
-      } catch {
-        // The authored activity fsyncs before returning; retry a partial read.
-      }
+    // Readable bytes alone do not establish that both fsyncs returned.
+    if (existsSync(`${markerPath}.synced`)) {
+      return {
+        adapterEntries,
+        marker: JSON.parse(readFileSync(markerPath, 'utf8')),
+      };
     }
     await delay(CRASH_RECOVERY_POLL_INTERVAL_MS);
   }

@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   SEA_CRASH_CASES,
+  SEA_MIXED_SETTLEMENT_CRASH_CASES,
   SEA_SUCCESSOR_CRASH_CASES,
 } from '../../scripts/packaging/sea/breakpoints.js';
 import {
@@ -23,6 +24,8 @@ import {
   waitForResidentLifecycle,
 } from '../../scripts/packaging/sea/children.js';
 import {
+  assertCompletedCases,
+  cleanupWorkflowPause,
   resumeToSeaCrashBoundary,
   resumeToSeaSuccessorCrashBoundary,
 } from '../../scripts/packaging/sea/inspector.js';
@@ -69,6 +72,14 @@ afterEach(() => {
 });
 
 describe('relocated SEA evidence and process controls', () => {
+  it('rejects missing or reordered completions with an intact case table', () => {
+    const cases = SEA_MIXED_SETTLEMENT_CRASH_CASES;
+    const labels = cases.map(({ label }) => label);
+    assertCompletedCases(cases, labels);
+    expect(() => assertCompletedCases(cases, labels.slice(0, -1))).toThrow();
+    expect(() => assertCompletedCases(cases, labels.reverse())).toThrow();
+  });
+
   it('requires a durable continuation marker after the single adapter hit', async () => {
     const marker = join(workspace(), 'continuation.json');
     const session = inspector(['a']);
@@ -76,10 +87,18 @@ describe('relocated SEA evidence and process controls', () => {
       if (session.resume.mock.calls.length === 2)
         writeFileSync(marker, '{"nonce":"delivered"}');
     });
+    let checks = 0;
     await expect(
       resumeToSeaCrashBoundary(
         session,
-        service,
+        {
+          ...service,
+          getExit() {
+            // The marker is visible before the sync acknowledgement.
+            if (++checks === 3) writeFileSync(`${marker}.synced`, '');
+            return null;
+          },
+        },
         SEA_CRASH_CASES[7],
         adapter,
         null,
@@ -87,6 +106,7 @@ describe('relocated SEA evidence and process controls', () => {
       ),
     ).resolves.toEqual({ adapterEntries: 1, marker: { nonce: 'delivered' } });
     expect(session.resume).toHaveBeenCalledTimes(2);
+    expect(checks).toBeGreaterThanOrEqual(3);
   });
 
   it('counts adapter and transaction separately and stops on the mapped target', async () => {
@@ -242,6 +262,29 @@ describe('relocated SEA evidence and process controls', () => {
       expect(result.stdout.trim()).toBe('reopened');
     },
     45000,
+  );
+
+  itOnUnix(
+    'reaps a paused child before detaching when the boundary assertion fails',
+    async () => {
+      const child = spawnResidentService(process.execPath, {
+        cwd: workspace(),
+        env: {},
+        args: ['-e', "process.stdout.write('x'); setInterval(() => {}, 1000)"],
+        consumeStdout: false,
+      });
+      const close = jest.fn(() => expect(child.getExit()?.signal).toBe('SIGKILL'));
+      async function verify() {
+        try {
+          await waitForPausedStdoutByte(child);
+          throw new Error('wrong workflow version');
+        } finally {
+          await cleanupWorkflowPause({ service: child, inspector: { close } });
+        }
+      }
+      await expect(verify()).rejects.toThrow('wrong workflow version');
+      expect(close).toHaveBeenCalledTimes(1);
+    },
   );
 
   itOnUnix(

@@ -218,6 +218,7 @@ export async function persistOnce(
       executable: process.execPath,
       effect,
     });
+    writeFileSync(input.crash.continuationMarkerPath + '.synced', '', { flag: 'wx' });
     waitForever();
   }
   return {

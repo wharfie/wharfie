@@ -261,6 +261,20 @@ describe('SEA breakpoint layout', () => {
     expect(tree.check()).toEqual([['breakpoint-source', injected.id]]);
   }, 30_000);
 
+  it('binds the harness ordinal and source to the same anchor', () => {
+    const activation = record('systemd/activation-write-committed');
+    const injection = record('systemd/failing-resident-injection');
+    if (!('harness' in activation)) throw new Error('Expected harness record');
+    const tree = checkout();
+    tree.replace(activation.harness, 'occurrence: 1,', 'occurrence: 2,');
+    expect(tree.check()).toEqual([['breakpoint-harness', activation.id]]);
+    tree.replace(activation.harness, 'occurrence: 2,', 'occurrence: 1,');
+    tree.replace(activation.harness, activation.breakpoint.sourceSuffix, injection.breakpoint.sourceSuffix);
+    expect(tree.check()).toEqual([['breakpoint-harness', activation.id]]);
+    tree.write(activation.harness, 'export {};');
+    expect(tree.check()).toHaveLength(4);
+  }, 30_000);
+
   it('rejects harness stops that bypass or drop the reviewed table', () => {
     const activation = record('systemd/activation-write-committed');
     const readiness = record(

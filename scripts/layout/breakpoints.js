@@ -185,7 +185,7 @@ function listJavaScript(root, directory) {
  * name a module constant are resolved; other expressions are left alone.
  * @param {string} file - Repository-relative harness path.
  * @param {string} content - Harness source.
- * @returns {{literals: Array<{property: string, value: string, line: number}>, patterns: Array<{value: RegExp, line: number}>, imports: string[]}} - Static uses.
+ * @returns {{literals: Array<{property: string, value: string, line: number, suffix?: string, occurrence: number}>, patterns: Array<{value: RegExp, line: number}>, imports: string[]}} - Static uses.
  */
 function readHarness(file, content) {
   const program = parseModule(content);
@@ -201,7 +201,7 @@ function readHarness(file, content) {
   }
   /** @type {ReturnType<typeof readHarness>} */
   const found = { literals: [], patterns: [], imports: [] };
-  walk(program, (node) => {
+  walk(program, (node, parents) => {
     if (
       node.type === 'ImportDeclaration' &&
       path.posix.join(path.posix.dirname(file), node.source.value) ===
@@ -221,7 +221,20 @@ function readHarness(file, content) {
         node.value.type === 'StringLiteral'
           ? node.value.value
           : constants.get(node.value.name);
-      if (value !== undefined) found.literals.push({ property, value, line });
+      if (value !== undefined) {
+        /** @param {string} key - Sibling field in this target. */
+        const field = (key) =>
+          parents.at(-1)?.properties.find(
+            (/** @type {AstNode} */ item) => staticName(item.key) === key,
+          )?.value;
+        const ordinal = field('occurrence');
+        const suffix = field('sourceSuffix');
+        found.literals.push({
+          property, value, line,
+          occurrence: ordinal ? ordinal.value : 1,
+          suffix: suffix?.value ?? constants.get(suffix?.name),
+        });
+      }
     }
     const pattern = node.value.arguments?.[0];
     if (property === 'source' && pattern?.type === 'RegExpLiteral') {
@@ -404,7 +417,7 @@ export function checkBreakpoints(options = {}) {
       continue;
     }
     const content = readFileSync(path.join(root, harness), 'utf8');
-    if (!/breakpoints\.js|sourceSuffix|anchor/.test(content)) continue;
+    if (!expected.length && !/breakpoints\.js|sourceSuffix|anchor/.test(content)) continue;
     const { literals, patterns, imports } = readHarness(harness, content);
     for (const name of imports) imported.add(name);
     /** @type {Array<{property: string, value: string}>} */
@@ -431,7 +444,10 @@ export function checkBreakpoints(options = {}) {
       if (
         !literals.some(
           (item) =>
-            item.property === 'anchor' && item.value === breakpoint.anchor,
+            item.property === 'anchor' &&
+            item.value === breakpoint.anchor &&
+            item.occurrence === (breakpoint.occurrence ?? 1) &&
+            item.suffix === breakpoint.sourceSuffix,
         )
       ) {
         fail('harness', id, harness, 1, 'the harness no longer uses this stop');

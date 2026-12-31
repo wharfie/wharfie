@@ -12,4 +12,7 @@ identity and `test/packaging/bundle/aws-provider-embedding.test.js` for
 provider sealing. Compare checkout with an isolated packed install. Run
 `npm run verify:package`, `npm run verify:provider-boundary` and the Linux
 SEA proof when locators change. Check source-map breakpoints in
-`scripts/packaging/sea/breakpoints.js`. See `docs/guides/package-inputs.md`.
+`scripts/packaging/sea/breakpoints.js`. Match each harness's source, anchor
+and ordinal. Record case completion only after recovery and cleanup; use
+`test/scripts/package-sea-controls.test.js` for negative controls.
+See `docs/guides/package-inputs.md`.

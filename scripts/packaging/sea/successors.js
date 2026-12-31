@@ -42,6 +42,7 @@ import {
   bindInstalledBreakpointSource,
   resumeToSeaSuccessorCrashBoundary,
   runInspectorGuardedSeaJson,
+  assertCompletedCases,
 } from './inspector.js';
 
 const SEA_SUCCESSOR_SOURCE_EFFECT_ID = 'successor-source-effect';
@@ -868,6 +869,7 @@ export async function verifyRelocatedSeaManagedEffectSuccessorCrashMatrix(
 ) {
   mkdirSync(options.root, { recursive: true, mode: 0o700 });
   try {
+    const completed = [];
     for (const [
       scenarioIndex,
       scenario,
@@ -1929,7 +1931,9 @@ export async function verifyRelocatedSeaManagedEffectSuccessorCrashMatrix(
           rmSync(endpoint, { force: true });
         rmSync(caseRoot, { recursive: true, force: true });
       }
+      completed.push(scenario.label);
     }
+    assertCompletedCases(SEA_SUCCESSOR_CRASH_CASES, completed);
   } finally {
     rmSync(options.root, { recursive: true, force: true });
   }

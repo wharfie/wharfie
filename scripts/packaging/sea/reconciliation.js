@@ -42,6 +42,7 @@ import {
   bindInstalledBreakpointSource,
   resumeToSeaCrashBoundary,
   runInspectorGuardedSeaJson,
+  assertCompletedCases,
 } from './inspector.js';
 
 const SEA_EFFECT_RECONCILIATION_SPECS = Object.freeze([
@@ -470,6 +471,7 @@ export async function verifyRelocatedSeaEffectReconciliationCrashMatrix(
     let currentRun = lateAfter;
     let currentPayload = latePayloadAfter;
     let currentDestinations = lateDestinations;
+    const completed = [];
     for (const scenario of SEA_EFFECT_RECONCILIATION_CRASH_CASES) {
       const privateReason = `sea-private-${scenario.effectId}-${randomUUID()}`;
       const reconciliationArgs = [
@@ -982,7 +984,9 @@ export async function verifyRelocatedSeaEffectReconciliationCrashMatrix(
         inspector?.close();
         await stopResidentServiceForCleanup(service);
       }
+      completed.push(scenario.label);
     }
+    assertCompletedCases(SEA_EFFECT_RECONCILIATION_CRASH_CASES, completed);
 
     assert.deepEqual(
       currentRun.effects.map((effect) => ({

@@ -401,15 +401,20 @@ function spawnProcessGroupSync(command, args, options) {
     error: reviveSupervisorError(value.error),
   };
 }
+const READINESS_SOURCE = 'src/application-state/application-state-readiness.js';
 const READINESS_CRASH_BOUNDARIES = Object.freeze([
   Object.freeze({
     name: 'retained-adopted-before-destination-advance',
+    sourceSuffix: READINESS_SOURCE,
+    occurrence: 1,
     anchor:
       'const destinationAuthority = await table.adoptCoordinatorAuthority(',
     destinationAdopted: false,
   }),
   Object.freeze({
     name: 'destination-advanced-before-adopted-control-cas',
+    sourceSuffix: READINESS_SOURCE,
+    occurrence: 1,
     anchor: 'return await readiness.advanceAdopted({',
     destinationAdopted: true,
   }),
@@ -1943,9 +1948,8 @@ async function proveReadinessCrashHandoffs(options) {
       WHARFIE_RUNTIME_ARGS: '[]',
     },
   };
-  const sourceSuffix = 'src/application-state/application-state-readiness.js';
   const expectedSourceContent = readFileSync(
-    path.join(options.installedPackageRoot, sourceSuffix),
+    path.join(options.installedPackageRoot, READINESS_SOURCE),
     'utf8',
   );
   const sourceSha256 = createHash('sha256')
@@ -2001,9 +2005,9 @@ async function proveReadinessCrashHandoffs(options) {
         timeoutMs: STATUS_TIMEOUT_MS,
       });
       const breakpoint = await inspector.setSourceBreakpoint(boundary.name, {
-        sourceSuffix,
+        sourceSuffix: boundary.sourceSuffix,
         anchor: boundary.anchor,
-        occurrence: 1,
+        occurrence: boundary.occurrence,
         expectedSourceContent,
       });
       announce(`${boundary.name}-source-bound-breakpoint-ready`);
@@ -2146,7 +2150,7 @@ async function proveReadinessCrashHandoffs(options) {
         processId: command.child.pid,
         processExit: exit,
         breakpoint: {
-          sourceSuffix,
+          sourceSuffix: boundary.sourceSuffix,
           sourceSha256,
           anchor: boundary.anchor,
           originalLine: breakpoint.originalLine,

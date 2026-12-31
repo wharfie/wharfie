@@ -1065,13 +1065,29 @@ describe('boot native read-only evidence', () => {
     );
     expect(evidence).toEqual(value.evidence.readinessEvidence);
     expect(value.opens).toEqual([
-      { path: value.controlPath, readOnly: true },
-      { path: value.applicationStatePath, readOnly: true },
+      { path: value.controlPath, readOnly: true, holderLock: true },
+      { path: value.applicationStatePath, readOnly: true, holderLock: true },
     ]);
     expect(value.closes).toEqual([
       value.applicationStatePath,
       value.controlPath,
     ]);
+    expect(value.mutation).not.toHaveBeenCalled();
+  });
+
+  test('a competing destination holder releases the control read without an unlocked retry', async () => {
+    const value = await fixture();
+    await expect(
+      readBootNativeEvidence(value.config, {
+        openReadOnlyDB(options) {
+          expect(options.holderLock).toBe(true);
+          if (options.path === value.applicationStatePath)
+            throw new Error('resident holds destination');
+          return value.nativePorts.openReadOnlyDB(options);
+        },
+      }),
+    ).rejects.toThrow('resident holds destination');
+    expect(value.closes).toEqual([value.controlPath]);
     expect(value.mutation).not.toHaveBeenCalled();
   });
 
@@ -1145,7 +1161,9 @@ describe('boot native read-only evidence', () => {
     await expect(
       readBootNativeEvidence(value.config, value.nativePorts),
     ).rejects.toThrow();
-    expect(value.opens).toEqual([{ path: value.controlPath, readOnly: true }]);
+    expect(value.opens).toEqual([
+      { path: value.controlPath, readOnly: true, holderLock: true },
+    ]);
     expect(value.closes).toEqual([value.controlPath]);
   });
 });
