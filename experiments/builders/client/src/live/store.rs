@@ -1,9 +1,9 @@
 //! Native SSH state is a separate authorization domain. Only the process
 //! publishing a new job may submit. Even a crash before writing to SSH
 //! consumes the ID: no on-disk record ever grants permission to (re)send.
-use super::wire::{self, CHECK, Config, DISPATCH, Registration};
+use super::wire::{self, Config, Registration, Request};
 use crate::{
-    Plan, check_workspace, digest, identifier, job_name, now, read, save, snapshot, trusted_dir,
+    check_workspace, digest, identifier, job_name, now, read, save, snapshot, trusted_dir,
     valid_digest,
 };
 use anyhow::{Context, Result, ensure};
@@ -17,7 +17,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const POLICY: &str = "native-ssh/locked-source-v1";
 // worker.snapshot requires the exact locked fixture, including whitespace.
 const CARGO: &str = "03e3e76cc8f6f16e2c51b3ee9ea54d656b1e34ba962735b9d8108c404750be5e";
 const LOCK: &str = "5f9b7568ef4eb2b90ecc68b12fe99b9534ed62a9af307f9b3e6eac97895a53e3";
@@ -125,7 +124,7 @@ impl Registration {
     }
 }
 
-// Bind fields that protocol 1 cannot put in the request (endpoint, slots,
+// Bind fields that do not go in the request (endpoint, slots,
 // identity path, etc.) to the approval, not just to the current host name.
 #[derive(Serialize, Deserialize)]
 struct Approval {
@@ -145,7 +144,7 @@ pub struct Record {
 
 pub struct Job {
     pub path: PathBuf,
-    pub plan: Plan,
+    pub plan: Request,
     pub record: Record,
 }
 
@@ -165,24 +164,26 @@ impl Job {
             "unexpected submission"
         );
         let bytes = read(&path.join("request"))?;
-        let plan: Plan = canonical(&bytes)?;
+        let plan: Request = canonical(&bytes)?;
         let cfg = &record.registration.config;
         cfg.validate(
             plan.placement
                 .strip_prefix("host-")
                 .context("invalid placement")?,
         )?;
+        let recipe = cfg.recipe();
         ensure!(
             digest(&bytes) == record.digest
-                && plan.recipe == CHECK
-                && plan.policy == DISPATCH
+                && plan.recipe == recipe.check
+                && plan.policy == recipe.dispatch
+                && plan.project == cfg.project
                 && plan.seed == cfg.seed
                 && plan.profile == cfg.profile
                 && plan.placement == cfg.placement,
             "damaged SSH request"
         );
         let approval = Approval {
-            policy: POLICY.into(),
+            policy: recipe.approval.into(),
             registration: record.registration.clone(),
             digest: record.digest.clone(),
             expires: plan.expires,
@@ -268,6 +269,10 @@ pub fn outstanding(state: &Path) -> Result<Value> {
 }
 
 fn capture(root: &Path, cfg: &Config) -> Result<(snapshot::Snapshot, BTreeSet<String>)> {
+    ensure!(
+        cfg.project.is_none(),
+        "expected the count-words registration"
+    );
     let mut snap = snapshot::capture(root, cfg.profile.max_bytes)?;
     snap.manifest.dispatchable()?;
     let files = &snap.manifest.files;
@@ -286,17 +291,15 @@ fn capture(root: &Path, cfg: &Config) -> Result<(snapshot::Snapshot, BTreeSet<St
     Ok((snap, excluded))
 }
 
-pub fn current(plan: &Plan) -> bool {
-    let manifest = || -> Result<snapshot::Manifest> {
-        let mut m = snapshot::capture(&env::current_dir()?, plan.profile.max_bytes)?.manifest;
-        m.redact_exclusions();
-        Ok(m)
-    };
-    manifest().is_ok_and(|m| m == plan.manifest)
+pub fn current(job: &Job) -> bool {
+    env::current_dir().is_ok_and(|root| {
+        capture(&root, &job.record.registration.config)
+            .is_ok_and(|(s, _)| s.manifest == job.plan.manifest)
+    })
 }
 
 struct Draft {
-    plan: Plan,
+    plan: Request,
     approval: Approval,
     blobs: std::collections::BTreeMap<String, Vec<u8>>,
     excluded: BTreeSet<String>,
@@ -312,17 +315,19 @@ impl Draft {
         );
         let cfg = &reg.config;
         let (snap, excluded) = capture(root, cfg)?;
-        let plan = Plan {
-            recipe: CHECK.into(),
-            policy: DISPATCH.into(),
+        let recipe = cfg.recipe();
+        let plan = Request {
+            recipe: recipe.check.into(),
+            policy: recipe.dispatch.into(),
             seed: cfg.seed.clone(),
             placement: cfg.placement.clone(),
             profile: cfg.profile.clone(),
+            project: cfg.project.clone(),
             manifest: snap.manifest,
             expires,
         };
         let approval = Approval {
-            policy: POLICY.into(),
+            policy: recipe.approval.into(),
             registration: reg,
             digest: digest(&serde_json::to_vec(&plan)?),
             expires,

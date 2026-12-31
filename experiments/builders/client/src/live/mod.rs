@@ -135,7 +135,7 @@ impl Wait {
         let mut previous = Value::Null;
         let mut seen = Vec::new();
         loop {
-            let row = request(job, op, deadline, &mut self.uncertain)?;
+            let mut row = request(job, op, deadline, &mut self.uncertain)?;
             job.remember(&row)?;
             if let Some(attempt) = row["attempt"].as_str() {
                 self.attempt = Some(attempt.to_owned());
@@ -146,7 +146,7 @@ impl Wait {
             if let Some(items) = row["diagnostics"].as_array() {
                 ensure!(items.starts_with(&seen), "inconsistent diagnostic history");
                 if items.len() > seen.len() {
-                    let location = if store::current(&job.plan) {
+                    let location = if store::current(job) {
                         "current"
                     } else {
                         "stale"
@@ -170,6 +170,12 @@ impl Wait {
                     eprintln!("attempt {}: {}", row["attempt"], row["state"]);
                 }
                 previous = row["state"].clone();
+            }
+            if row["state"] == "busy" {
+                // The bare submission reply already proves refusal. No
+                // diagnostic or receipt can ever appear for this attempt.
+                row["diagnostics"] = json!([]);
+                return Ok(row);
             }
             if op == "inspect" {
                 for _ in 0..10 {

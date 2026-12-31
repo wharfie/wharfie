@@ -1,7 +1,9 @@
-//! Protocol 1. Hash the original request and the ordered Manifest struct,
+//! Native check protocols. Hash the original request and the ordered Manifest struct,
 //! never a round trip through serde_json::Value (which sorts object keys).
 use super::store::Job;
-use crate::{Plan, Profile, digest, identifier, now, read, trusted_dir, valid_digest};
+use crate::{
+    Profile, digest, identifier, now, read, snapshot::Manifest, trusted_dir, valid_digest,
+};
 use anyhow::{Context, Result, ensure};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -9,8 +11,25 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt, net::Ipv4Addr, path::PathBuf};
 
-pub const CHECK: &str = "count-words/resident-check-v1";
-pub const DISPATCH: &str = "operator-dispatch/locked-source-v1";
+pub struct Recipe {
+    pub check: &'static str,
+    pub dispatch: &'static str,
+    pub approval: &'static str,
+    receipt: &'static str,
+}
+
+pub const COUNT_WORDS: Recipe = Recipe {
+    check: "count-words/resident-check-v1",
+    dispatch: "operator-dispatch/locked-source-v1",
+    approval: "native-ssh/locked-source-v1",
+    receipt: "wharfie.builder.check.v1",
+};
+const MARGINAL: Recipe = Recipe {
+    check: "marginal-intelligence/mi-check-v2",
+    dispatch: "operator-dispatch/registered-source-v2",
+    approval: "native-ssh/registered-source-v2",
+    receipt: "wharfie.builder.check.v2",
+};
 pub const MAX_PACKET: usize = 32 * 1024 * 1024;
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -120,6 +139,32 @@ fn fingerprint(public: &str) -> Result<String> {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct Project {
+    package: String,
+    bin: String,
+    pub manifest: String,
+    pub lock: String,
+}
+
+// Keep the recorder's Plan closed to native-only fields. Field order here
+// and omission of absent fields are part of the existing v1 spool format.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub recipe: String,
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+    pub placement: String,
+    pub profile: Profile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
+    pub manifest: Manifest,
+    pub expires: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(rename = "schemaVersion")]
     schema_version: u32,
@@ -133,6 +178,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
     pub profile: Profile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -171,7 +218,10 @@ impl Config {
         ensure!(data.len() <= 8192, "oversized host profile");
         let value = decode(data)?;
         let cfg: Self = serde_json::from_value(value.clone()).context("invalid host profile")?;
-        ensure!(json!(cfg) == value, "unexpected fields or null seed");
+        ensure!(
+            json!(cfg) == value,
+            "unexpected fields or null host setting"
+        );
         cfg.validate(name)?;
         Ok(cfg)
     }
@@ -179,9 +229,21 @@ impl Config {
     pub fn validate(&self, name: &str) -> Result<()> {
         host_name(name)?;
         ensure!(
-            self.schema_version == 1 && self.placement == format!("host-{name}"),
-            "unsupported host profile or placement mismatch"
+            self.placement == format!("host-{name}"),
+            "placement mismatch"
         );
+        match (self.schema_version, &self.project) {
+            (1, None) => (),
+            (2, Some(project)) => ensure!(
+                !self.builds
+                    && project.package == "marginal-intelligence"
+                    && project.bin == "mi"
+                    && valid_digest(&project.manifest)
+                    && valid_digest(&project.lock),
+                "unsupported registered project or build permission"
+            ),
+            _ => anyhow::bail!("unsupported host profile or project"),
+        }
         let account = self.user.as_bytes();
         ensure!(
             endpoint(&self.host)
@@ -211,6 +273,15 @@ impl Config {
         Ok(())
     }
 
+    // Selected by the validated registration, never by the peer.
+    pub fn recipe(&self) -> &'static Recipe {
+        if self.project.is_some() {
+            &MARGINAL
+        } else {
+            &COUNT_WORDS
+        }
+    }
+
     pub fn verify(&self, greeting: &Value, control: bool) -> Result<()> {
         let state = greeting["state"]
             .as_str()
@@ -220,18 +291,22 @@ impl Config {
                 || (control && matches!(state, "offline" | "draining" | "revoked")),
             "builder not accepting work"
         );
-        let mut recipes = vec![CHECK];
+        let recipe = self.recipe().check;
+        let mut recipes = vec![recipe];
         if self.builds {
             recipes.push("count-words/resident-build-v1");
         }
-        let expected = json!({
-            "protocol":1, "state":state, "architecture":"x86_64", "system":"Linux",
-            "target":TARGET, "image":self.profile.image, "recipe":CHECK,
+        let mut expected = json!({
+            "protocol":self.schema_version, "state":state, "architecture":"x86_64", "system":"Linux",
+            "target":TARGET, "image":self.profile.image, "recipe":recipe,
             "isolation":"private-no-network-v1", "rust":"1.100.1", "gcc":"13.3.0",
             "cargo":"1.100.1", "glibc":"2.39", "slots":self.slots,
             "placement":self.placement, "profile":self.profile, "seed":self.seed,
             "recipes":recipes
         });
+        if let Some(project) = &self.project {
+            expected["project"] = json!(project);
+        }
         ensure!(
             *greeting == expected,
             "incompatible builder capabilities or policy drift"
@@ -301,7 +376,7 @@ pub fn packet(job: &Job) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub fn source(plan: &Plan) -> Result<String> {
+pub fn source(plan: &Request) -> Result<String> {
     Ok(digest(&serde_json::to_vec(&plan.manifest)?))
 }
 
@@ -315,11 +390,11 @@ pub fn valid_attempt(attempt: &str) -> bool {
 pub fn terminal(row: &Value) -> bool {
     matches!(
         row["state"].as_str(),
-        Some("complete" | "cancelled" | "expired")
+        Some("complete" | "cancelled" | "expired" | "busy")
     )
 }
 
-fn diagnostics(plan: &Plan, row: &Value, source: &str) -> Result<()> {
+fn diagnostics(plan: &Request, row: &Value, source: &str) -> Result<()> {
     let events = row["diagnostics"]
         .as_array()
         .context("missing diagnostics")?;
@@ -369,6 +444,15 @@ pub fn validate(job: &Job, op: &str, row: &Value, revoked: bool) -> Result<()> {
         return Ok(());
     }
     let complete = state == "complete";
+    let busy = state == "busy";
+    if busy {
+        ensure!(
+            plan.project.is_some()
+                && row["deadline"] == 0
+                && (op == "submit" || row["diagnostics"].as_array().is_some_and(Vec::is_empty)),
+            "invalid capacity refusal"
+        );
+    }
     let finished = terminal(row);
     let outcome = &row["outcome"];
     let fields = [
@@ -389,7 +473,9 @@ pub fn validate(job: &Job, op: &str, row: &Value, revoked: bool) -> Result<()> {
             && (op != "cancel" || state == "stopping" || finished)
             && row["placement"] == plan.placement
             && row["attempt"].as_str().is_some_and(valid_attempt)
-            && (row["deadline"] == plan.expires || (state == "cancelled" && row["deadline"] == 0))
+            && (busy
+                || row["deadline"] == plan.expires
+                || (state == "cancelled" && row["deadline"] == 0))
             && row["releases"].as_u64() == Some(if finished { 1 } else { 0 })
             && if complete {
                 matches!(
@@ -424,13 +510,18 @@ pub fn validate(job: &Job, op: &str, row: &Value, revoked: bool) -> Result<()> {
                 && now()? < plan.expires.saturating_add(86400),
             "unexpected or expired check receipt"
         );
-        let expected = json!({
-            "kind":"wharfie.builder.check.v1", "source":source, "recipe":CHECK,
+        let cfg = &job.record.registration.config;
+        let recipe = cfg.recipe();
+        let mut expected = json!({
+            "kind":recipe.receipt, "source":source, "recipe":recipe.check,
             "target":TARGET, "image":plan.profile.image, "submission":job.record.submission,
             "attempt":row["attempt"], "digest":job.record.digest, "seed":plan.seed,
             "exit_code":if success { 0 } else { 101 }, "fresh":success.then_some(false),
             "reused_dependency":plan.seed.is_some()
         });
+        if let Some(project) = &cfg.project {
+            expected["project"] = json!(project);
+        }
         ensure!(*check == expected, "wrong check receipt or Cargo evidence");
     }
     Ok(())
