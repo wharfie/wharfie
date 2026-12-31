@@ -141,8 +141,8 @@ separate private data roots.
   tool error, latency buckets, no test payload markers in the report or
   store, then zero calls after purge.
 - [Schedule health](rust/health.md#find-a-schedule-that-keeps-failing):
-  allow about four minutes for real calendar slots. `trigger-status
-  --max-consecutive-failures 3` exits 0 below the threshold and 2 on the
+  allow about four minutes for real calendar slots.
+  `trigger-status --max-consecutive-failures 3` exits 0 below the threshold and 2 on the
   third failure. `--max-success-age 1m` then reports `no-recent-success`
   while `doctor --require-worker` reports healthy. Both thresholds pass
   after the next success. Invalid input exits 1.

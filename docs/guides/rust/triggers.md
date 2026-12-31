@@ -95,7 +95,12 @@ resident refuses this policy. Omit it for portable work.
 
 For the `count-words` example, set `app` to the built executable
 and supply a private random bearer token in `WHARFIE_WEBHOOK_TOKEN_COUNT`.
-Start the worker with `WHARFIE_WEBHOOK_PORT=8080 "$app" wharfie worker`.
+Start the worker in that environment:
+
+```sh
+WHARFIE_WEBHOOK_PORT=8080 "$app" wharfie worker
+```
+
 Without a port there is no listener. Provide the variables to the actual
 worker process, for example via a private systemd `EnvironmentFile` in a
 service override. The generated unit and plist do not copy credentials.
