@@ -1420,6 +1420,8 @@ export function classifyNotAppliedManagedEffectSuccessorSource(input) {
   return 'effect-successor';
 }
 
+/** @typedef {{run?: Record<string, any>, workflowCursor?: Record<string, any>, invocations: Map<string, Record<string, any>>, timers: Map<string, Record<string, any>>, signalWaits: Map<string, Record<string, any>>, signalDeliveries: Map<string, Record<string, any>>, attempts: Map<string, Record<string, any>>, effects: Map<string, Record<string, any>>, eventsBySequence: Map<number, Record<string, any>>, eventsById: Map<string, Record<string, any>>}} FoldState */
+
 /**
  * Return the retained physical attempt for an invocation's current generation.
  * Generation zero is the only state with no attempt. Any other missing or
