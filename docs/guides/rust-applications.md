@@ -535,7 +535,7 @@ executable, [build the resident example](#run-it-without-node). For the Node
 package, from `sdk/rust`:
 
 ```sh
-cargo build --release --locked --workspace
+cargo build --locked --release --package steady-file-example
 target/release/steady-file-rs Cargo.toml
 ```
 
@@ -729,10 +729,19 @@ attempt and checks every frame with Wharfie's own validator. The SDK's tests
 run from `sdk/rust` with Node 24.13.1, after `npm ci` at the repository root:
 
 ```sh
-cargo test --locked --workspace --all-features
-cargo build --locked --workspace
+cargo test --locked --workspace --exclude resident-apps --all-features
+cargo build --locked --workspace --exclude resident-apps
 cargo build --locked -p wharfie-resident --features mcp --example mcp-greetings
-node --test tests/*.test.mjs
+node --test --test-timeout=60000 tests/*.test.mjs
+```
+
+Build the [native fixtures](../../sdk/rust/apps/) separately so they use
+their default features. The identity check compares the resulting programs'
+IDs and transcripts with the Node host's:
+
+```sh
+cargo build --locked --package resident-apps
+node --test --test-timeout=60000 apps/identity.test.mjs
 ```
 
 To check the complete Node-hosted package, including the one-minute timer,

@@ -27,6 +27,17 @@ describe('Rust guide examples', () => {
     expect(delivery).toContain('"waitForFullWake": true');
   });
 
+  it('uses the CI commands for the SDK and the separate native fixtures', async () => {
+    const guide = await readDoc('docs/guides/rust-applications.md');
+    const workflow = await readDoc('.github/workflows/ci.yml');
+    const checks = guide.split('## Test your program')[1];
+    const commands = checks.match(/^(?:cargo |node --test ).+$/gmu) ?? [];
+    expect(commands).toContain('cargo build --locked --package resident-apps');
+    expect(commands).toContainEqual(expect.stringContaining('--all-features'));
+    const hosted = workflow.split('\n').map((line) => line.trim());
+    for (const command of commands) expect(hosted).toContain(command);
+  });
+
   it('pairs activity settings with worker environment diagnostics', async () => {
     const { page: settings, commands } = await rustExamples('settings');
     const example = JSON.parse(settings.split('```json\n')[1].split('```')[0]);
