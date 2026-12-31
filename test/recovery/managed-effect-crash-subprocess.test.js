@@ -43,7 +43,7 @@ import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
 } from '../../src/execution/manual-ledger-run.js';
-import { recoverExecutionLedgerRun } from '../../src/operator/execution-ledger-operator.js';
+import { recoverExecutionLedgerRun } from '../../src/operator/operations/recovery.js';
 
 const CHILD_PATH = fileURLToPath(
   new URL('../fixtures/managed-effect-crash-child.js', import.meta.url),

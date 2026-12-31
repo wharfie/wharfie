@@ -43,13 +43,13 @@ export const SEA_WORKFLOW_TERMINAL_COMMITTED_BREAKPOINT = Object.freeze({
   anchor: 'return outcomeFromCurrent(current, { dispatched: true });',
 });
 export const SEA_WORKFLOW_RECOVERY_RETURNED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/operator/execution-ledger-operator.js',
+  sourceSuffix: 'src/operator/ledger-commands/recover.js',
   // The mutating service has closed and relinquished ownership; the public
   // command has not yet constructed or emitted its redacted response.
   anchor: 'createExecutionLedgerRecoveryOperatorView(',
 });
 export const SEA_WORKFLOW_RECONCILIATION_RETURNED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/operator/execution-ledger-operator.js',
+  sourceSuffix: 'src/operator/ledger-commands/reconcile.js',
   // The mutating service has closed and relinquished ownership; the public
   // command has not yet constructed or emitted its redacted response.
   anchor: 'createExecutionLedgerReconciliationOperatorView(',
@@ -63,7 +63,7 @@ export const SEA_EFFECT_RESOLUTION_WRITE_BREAKPOINT = Object.freeze({
   anchor: 'receiptAbsentCondition(input.destinationEffectId),',
 });
 export const SEA_EFFECT_DESTINATION_RESOLVED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/operator/execution-ledger-operator.js',
+  sourceSuffix: 'src/operator/operations/effect-reconciliation.js',
   anchor: 'let resolution;',
 });
 export const SEA_EFFECT_EVIDENCE_PUBLISHED_BREAKPOINT = Object.freeze({
@@ -71,7 +71,7 @@ export const SEA_EFFECT_EVIDENCE_PUBLISHED_BREAKPOINT = Object.freeze({
   anchor: 'const reconciliation = {',
 });
 export const SEA_EFFECT_LEDGER_RECONCILED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/operator/execution-ledger-operator.js',
+  sourceSuffix: 'src/operator/operations/effect-reconciliation.js',
   anchor: 'const current = await options.ledger.rebuildRun(options.runId);',
 });
 export const SEA_CRASH_CASES = Object.freeze([
@@ -259,7 +259,7 @@ export const SEA_MIXED_SETTLEMENT_CRASH_CASES = Object.freeze([
     boundary: 'recovery-helper-returned',
     label: 'mixed-effect recovery helper return before operator readback',
     breakpoint: {
-      sourceSuffix: 'src/operator/execution-ledger-operator.js',
+      sourceSuffix: 'src/operator/operations/recovery.js',
       // This unique guard runs after ordinary mixed-effect recovery and
       // application-state cleanup, but before the operator readback.
       anchor: 'if (!recovery) {',
@@ -399,7 +399,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-atomic-terminal-committed',
     label: 'atomic successor terminal before operator response',
     breakpoint: {
-      sourceSuffix: 'src/operator/execution-ledger-operator.js',
+      sourceSuffix: 'src/operator/operations/successor-retry.js',
       // The first occurrence is retained-target replay. Fresh execution reaches
       // this second read only after executeManagedEffectSuccessorRun returns.
       anchor: 'const sourceView = await ledger.rebuildRun(current.run.runId);',
@@ -869,7 +869,7 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
   {
     id: 'workflow/recovery-response-returned',
     breakpoint: SEA_WORKFLOW_RECOVERY_RETURNED_BREAKPOINT,
-    enclosingFunction: 'createExecutionLedgerOperatorCommands',
+    enclosingFunction: 'createRecoverCommand',
     total: 1,
     phase: {
       side: 'after',
@@ -881,7 +881,7 @@ export const SEA_BREAKPOINT_INVENTORY = Object.freeze([
   {
     id: 'workflow/reconciliation-response-returned',
     breakpoint: SEA_WORKFLOW_RECONCILIATION_RETURNED_BREAKPOINT,
-    enclosingFunction: 'createExecutionLedgerOperatorCommands',
+    enclosingFunction: 'createReconcileCommand',
     total: 1,
     phase: {
       side: 'after',

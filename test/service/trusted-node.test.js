@@ -29,7 +29,7 @@ import {
 import { submitDurableManifestActivity } from '../../src/service/durable-activity-host.js';
 import { startDurableManifestWorkflow } from '../../src/execution/durable-workflow-host.js';
 import { runManualLedgerActivity } from '../../src/execution/manual-ledger-run.js';
-import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/operator/execution-ledger-operator.js';
+import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/service/local-owner-command.js';
 import { LOCAL_ADMISSION_COMMAND } from '../../src/service/local-admission.js';
 import { createTrustedWorkflowDispatch } from '../../src/service/trusted-nodes/dispatch.js';
 import {

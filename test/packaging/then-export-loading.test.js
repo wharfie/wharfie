@@ -14,7 +14,7 @@ import { createProject } from '../helpers/package-inputs-project.js';
 import ActorSystem from '../../src/packaging/builds/actor-system.js';
 import SeaBuild from '../../src/packaging/builds/sea-build.js';
 import { invokeManifestActivity } from '../../src/execution/app-runs.js';
-import { projectVerifiedDurableCliInput } from '../../src/operator/durable-workflow-start-command.js';
+import { projectVerifiedDurableCliInput } from '../../src/operator/workflow-cli-input.js';
 import {
   loadPreparedDurableCliModule,
   loadPreparedDurableExecution,
@@ -131,7 +131,7 @@ async function bundlePackagedEntry(options) {
   }
   const harnessCode = `
     import { runPackagedApp } from '../cli/packaged/packaged-app-entry.js';
-    import { projectVerifiedDurableCliInput } from '../operator/durable-workflow-start-command.js';
+    import { projectVerifiedDurableCliInput } from '../operator/workflow-cli-input.js';
     ${loaderMatch[0]}
     runPackagedApp({
       loadDeveloperCliModule,

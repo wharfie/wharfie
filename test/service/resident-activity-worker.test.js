@@ -50,10 +50,10 @@ import {
   createManualLedgerRunId,
 } from '../../src/execution/manual-ledger-run.js';
 import {
+  EXECUTION_LEDGER_CANCEL_OWNER_COMMAND,
   LOCAL_OWNER_COMMAND_MAX_REQUEST_BYTES,
   LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
 } from '../../src/service/local-owner-command.js';
-import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/operator/execution-ledger-operator.js';
 import { projectExecutionLedgerRunOutput } from '../../src/operator/execution-ledger-run-output-command.js';
 import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
 import {

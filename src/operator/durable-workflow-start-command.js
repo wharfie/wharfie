@@ -16,8 +16,6 @@ import { startWorkflowWithReceipt } from './operations/workflow-start.js';
 import { withOperatorStdoutReserved } from './reserved-stdout.js';
 import { projectVerifiedDurableCliInput } from './workflow-cli-input.js';
 
-export { projectVerifiedDurableCliInput };
-
 /**
  * @typedef DurableWorkflowStartCommandOutput
  * @property {(value: Record<string, any>) => void} json - Write one redacted JSON receipt.

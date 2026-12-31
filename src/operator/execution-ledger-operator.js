@@ -62,9 +62,3 @@ export function createExecutionLedgerOperatorCommands(options = {}) {
 }
 
 export default createExecutionLedgerOperatorCommands;
-
-// Also consumed directly by the recovery and resident process harnesses.
-export { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../service/local-owner-command.js';
-export { cancelExecutionLedgerRun } from './operations/cancellation.js';
-export { recoverExecutionLedgerRun } from './operations/recovery.js';
-export { reconcileExecutionLedgerEffect } from './operations/effect-reconciliation.js';

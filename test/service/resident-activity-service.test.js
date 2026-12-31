@@ -646,7 +646,7 @@ describe('local resident activity service', () => {
       },
     });
     const operatorModuleUrl = new URL(
-      '../../src/operator/execution-ledger-operator.js',
+      '../../src/operator/operations/cancellation.js',
       import.meta.url,
     ).href;
     const cancelExternally = async (

@@ -39,10 +39,8 @@ import {
   createManualLedgerRunId,
 } from '../../src/execution/manual-ledger-run.js';
 import { executeManagedEffectSuccessorRun } from '../../src/execution/managed-effect-successor.js';
-import {
-  reconcileExecutionLedgerEffect,
-  recoverExecutionLedgerRun,
-} from '../../src/operator/execution-ledger-operator.js';
+import { reconcileExecutionLedgerEffect } from '../../src/operator/operations/effect-reconciliation.js';
+import { recoverExecutionLedgerRun } from '../../src/operator/operations/recovery.js';
 import {
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
