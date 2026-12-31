@@ -337,17 +337,18 @@ describe('package SEA verification handoff', () => {
   });
 
   it('keeps both native consumers on the public receipt boundary', () => {
-    const verifierSource = readFileSync(
-      new URL('../../scripts/verify-package-sea.js', import.meta.url),
-      'utf8',
-    );
-
-    expect(verifierSource.match(/parsePackageSeaReceipt\(/g)).toHaveLength(2);
-    expect(
-      verifierSource.match(/verifyPackageSeaArtifactHandoff\(\{/g),
-    ).toHaveLength(2);
-    expect(verifierSource).not.toMatch(/packageResult\.revision/);
-    expect(verifierSource).not.toMatch(/packagedArtifact\.revisionId/);
-    expect(verifierSource).not.toMatch(/packagedArtifact\.record\b/);
+    for (const consumer of [
+      '../../scripts/verify-package-sea.js',
+      '../../scripts/packaging/sea/schedule.js',
+    ]) {
+      const source = readFileSync(new URL(consumer, import.meta.url), 'utf8');
+      expect(source.match(/parsePackageSeaReceipt\(/g)).toHaveLength(1);
+      expect(source.match(/verifyPackageSeaArtifactHandoff\(\{/g)).toHaveLength(
+        1,
+      );
+      expect(source).not.toMatch(/packageResult\.revision/);
+      expect(source).not.toMatch(/packagedArtifact\.revisionId/);
+      expect(source).not.toMatch(/packagedArtifact\.record\b/);
+    }
   });
 });
