@@ -2178,6 +2178,198 @@ describe('resident schedule observer', () => {
     });
   });
 
+  test.each([0, 1])(
+    'keeps the selected resident through ordinary update quiescence with %i schedules',
+    async (scheduleCount) => {
+      const harness = createHarness();
+      const execution = scheduleCount
+        ? createExecutionContext().execution
+        : createUnscheduledExecution();
+      const revisionId = execution.embeddedRevision.revision.revisionId;
+      await activateManagedRevision(harness.activation, revisionId);
+      const resident = await selectResident(harness, execution);
+      const observer = createResidentScheduleObserver({
+        ...resident,
+        artifactId: ARTIFACT_A,
+      });
+      await observer.observe({ observedAt: ACTIVATION_AT });
+      const schedule = { appId: APP_ID, scheduleId: SCHEDULE_ID };
+      const cursor = await harness.scheduleControl.getCursor(schedule);
+
+      // Ordinary update commits intent without a managed admission pause.
+      // Recovery still needs the source's store host for its pre-stop scan.
+      const begun = await harness.activation.beginChange({
+        appId: APP_ID,
+        action: LocalApplicationActivationAction.UPDATE,
+        source: { artifactId: ARTIFACT_A, revisionId },
+        target: { artifactId: ARTIFACT_B, revisionId: REVISION_B },
+        observedAt: ACTIVATION_AT + 1,
+      });
+      await expect(
+        observer.observe({ observedAt: 3 * MINUTE }),
+      ).resolves.toMatchObject({
+        scheduleCount,
+        admitted: 0,
+        replayed: 0,
+        advanced: 0,
+      });
+      // A deferred observer still holds authority. Selection cannot start
+      // until the manager actually stops the source and proves its release.
+      await expect(
+        harness.activation.markQuiescent({
+          appId: APP_ID,
+          transitionId: begun.activation.transition.transitionId,
+          observedAt: 3 * MINUTE,
+        }),
+      ).rejects.toThrow(/still holds coordinator authority/);
+      expect(await harness.activation.get({ appId: APP_ID })).toEqual(
+        begun.activation,
+      );
+      expect(await harness.scheduleControl.getCursor(schedule)).toEqual(cursor);
+      expect((await harness.ledger.listRuns({ appId: APP_ID })).items).toEqual(
+        [],
+      );
+
+      await harness.activation.abortChange({
+        appId: APP_ID,
+        transitionId: begun.activation.transition.transitionId,
+        observedAt: 3 * MINUTE + 1,
+      });
+      await expect(
+        observer.observe({ observedAt: 3 * MINUTE + 2 }),
+      ).resolves.toMatchObject({ admitted: scheduleCount });
+    },
+  );
+
+  test.each(['foreground', 'different coordinator session', 'wrong artifact'])(
+    'refuses ordinary quiescence deferral for an initialized observer: %s',
+    async (scenario) => {
+      const harness = createHarness();
+      const { execution, binding } = createExecutionContext();
+      const { revisionId } = binding;
+      await activateManagedRevision(harness.activation, revisionId);
+      const ownership = await claimResident(harness.ownershipStore);
+      const { authority } = await createCoordinatorAuthority(
+        harness.controlContext,
+      ).acquire({
+        appId: APP_ID,
+        coordinatorId:
+          scenario === 'different coordinator session'
+            ? createLedgerServiceSessionId()
+            : ownership.sessionId,
+        requestId: 'acquire-before-update',
+      });
+      const observer = createResidentScheduleObserver({
+        execution,
+        ownership,
+        ledger: harness.ledger.bindCoordinatorAuthority(authority),
+        controlContext: harness.controlContext,
+        ownershipOnly: scenario === 'foreground',
+        artifactId: scenario === 'wrong artifact' ? ARTIFACT_B : ARTIFACT_A,
+      });
+      await observer.observe({ observedAt: ACTIVATION_AT });
+      const schedule = { appId: APP_ID, scheduleId: SCHEDULE_ID };
+      const cursor = await harness.scheduleControl.getCursor(schedule);
+
+      // A rebuild can share the source revision without being selected.
+      await harness.activation.beginChange({
+        appId: APP_ID,
+        action: LocalApplicationActivationAction.UPDATE,
+        source: { artifactId: ARTIFACT_A, revisionId },
+        target: { artifactId: ARTIFACT_B, revisionId },
+        observedAt: ACTIVATION_AT + 1,
+      });
+      await expect(
+        observer.observe({ observedAt: 3 * MINUTE }),
+      ).rejects.toMatchObject({
+        name: 'LocalApplicationAdmissionClosedError',
+        phase: LocalApplicationActivationPhase.QUIESCING,
+        operation:
+          scenario === 'wrong artifact' ? 'service-start' : 'run-creation',
+      });
+      expect(await harness.scheduleControl.getCursor(schedule)).toEqual(cursor);
+      expect((await harness.ledger.listRuns({ appId: APP_ID })).items).toEqual(
+        [],
+      );
+    },
+  );
+
+  test.each(['owner', 'coordinator'])(
+    'stops on %s replacement even after deferring an ordinary update',
+    async (displaced) => {
+      const harness = createHarness();
+      const execution = createUnscheduledExecution();
+      const revisionId = execution.embeddedRevision.revision.revisionId;
+      await activateManagedRevision(harness.activation, revisionId);
+      const resident = await selectResident(harness, execution);
+      const observer = createResidentScheduleObserver({
+        ...resident,
+        artifactId: ARTIFACT_A,
+      });
+      await observer.observe({ observedAt: ACTIVATION_AT });
+      await harness.activation.beginChange({
+        appId: APP_ID,
+        action: LocalApplicationActivationAction.UPDATE,
+        source: { artifactId: ARTIFACT_A, revisionId },
+        target: { artifactId: ARTIFACT_B, revisionId: REVISION_B },
+        observedAt: ACTIVATION_AT + 1,
+      });
+      await observer.observe({ observedAt: ACTIVATION_AT + 2 });
+
+      if (displaced === 'owner') {
+        await resident.stop();
+        await claimResident(harness.ownershipStore);
+      } else {
+        const store = createCoordinatorAuthority(harness.controlContext);
+        await store.takeover({
+          appId: APP_ID,
+          coordinatorId: createLedgerServiceSessionId(),
+          requestId: 'replace-during-update',
+          observedAuthority: await store.get({ appId: APP_ID }),
+          confirmAuthorityReplacement: true,
+        });
+      }
+      await expect(
+        observer.observe({ observedAt: ACTIVATION_AT + 3 }),
+      ).rejects.toBeInstanceOf(
+        displaced === 'owner'
+          ? ResidentScheduleOwnershipLostError
+          : CoordinatorAuthorityStaleError,
+      );
+    },
+  );
+
+  test('an independent pause is not an ordinary draining-source deferral', async () => {
+    const harness = createHarness();
+    const { execution, binding } = createExecutionContext();
+    const { revisionId } = binding;
+    await activateManagedRevision(harness.activation, revisionId);
+    const resident = await selectResident(harness, execution);
+    const observer = createResidentScheduleObserver({
+      ...resident,
+      artifactId: ARTIFACT_A,
+    });
+    await observer.observe({ observedAt: ACTIVATION_AT });
+    await resident.change('pause', 0, 3);
+    const barrier = createCoordinatorQuiescenceBarrier(harness.controlContext);
+    const paused = await barrier.get({ appId: APP_ID });
+    expect(paused?.state).toBe('CLOSED');
+    await harness.activation.beginChange({
+      appId: APP_ID,
+      action: LocalApplicationActivationAction.UPDATE,
+      source: { artifactId: ARTIFACT_A, revisionId },
+      target: { artifactId: ARTIFACT_B, revisionId: REVISION_B },
+      observedAt: 3 * MINUTE + 1,
+    });
+    await expect(
+      observer.observe({ observedAt: 4 * MINUTE }),
+    ).rejects.toBeInstanceOf(LocalApplicationAdmissionClosedError);
+    expect(await barrier.get({ appId: APP_ID })).toEqual(paused);
+    expect((await harness.ledger.listRuns({ appId: APP_ID })).items).toEqual(
+      [],
+    );
+  });
+
   test('fails promptly when managed activation closes within one schedule minute', async () => {
     const harness = createHarness();
     const ownership = await claimResident(harness.ownershipStore);

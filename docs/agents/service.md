@@ -10,6 +10,11 @@ systemctl and cleanup. Revalidate selection and admission after waits. A
 prior status cannot authorize takeover; never undo a later manual pause.
 Keep read-only status free of writes and store creation.
 
+In `QUIESCING`, closed run admission alone does not evict the exact selected
+source. Check `resident-schedule-observer.js` and
+`test/service/resident-schedule-observer.test.js` for the service-start fence,
+coordinator and session checks. A manual pause is distinct from a drain.
+
 Run `test/storage/lmdb-open-choke-point.test.js`, `npm run verify:service:systemd:lima`
 and the remote update and restore proofs for release switches. For resident
 IPC, pair `local-owner-command.js` with `test/service/local-owner-command.test.js`;

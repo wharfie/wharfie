@@ -951,6 +951,13 @@ starting it, records `ACTIVATING`, and only then admits the separate systemd
 start. During an update or rollback, the selected source alone has a narrow
 `QUIESCING` start exception so it can drain or be retained safely.
 
+During an ordinary update or rollback, the selected resident can still
+report `READY` while activation reports `QUIESCING`. Its store stays
+available to the manager, but the schedule observer waits without starting
+runs or advancing cursors. The manager must stop that resident and verify
+release of coordinator authority before selecting the target. If the command
+is interrupted, use `service recover` to resume the recorded transition.
+
 Run `service update` from the new packaged artifact. One local coordinator
 serializes the change, closes both durable-run and service-start admission,
 and scans the verified run directory before and after stopping the resident.

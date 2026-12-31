@@ -11,6 +11,7 @@ import {
 import { assertCoordinatorAuthorityCurrent } from '../ledger/coordinator-authority.js';
 import { createCoordinatorQuiescenceBarrier } from '../ledger/coordinator-quiescence-barrier.js';
 import {
+  LocalApplicationActivationPhase,
   LocalApplicationAdmissionClosedError,
   getLocalApplicationRunCreationFence,
   getLocalApplicationServiceStartFence,
@@ -491,6 +492,28 @@ export function createResidentScheduleObserver(options) {
     }
   }
 
+  /** @param {string | undefined} phase */
+  async function canDeferForActivation(phase) {
+    if (!initialized) return true;
+    if (!coordinatorAuthority) return false;
+    const barrier = await admission.get({ appId: ownership.appId });
+    const pause = localPause(barrier);
+    if (pause) return !!pause.drain;
+
+    // Ordinary changes close run creation without a managed pause. The
+    // manager still needs the selected source's store host until it stops
+    // that service. Require the same exact service fence as a source restart.
+    if (
+      phase !== LocalApplicationActivationPhase.QUIESCING ||
+      options.ownershipOnly ||
+      coordinatorAuthority.coordinatorId !== ownership.sessionId
+    ) {
+      return false;
+    }
+    assertLocalAdmissionRevision(barrier, executionBinding.identity.revisionId);
+    return true;
+  }
+
   /** @returns {Promise<boolean>} Whether observation may continue. */
   async function probeAuthority() {
     if (signal?.aborted) return false;
@@ -524,9 +547,7 @@ export function createResidentScheduleObserver(options) {
       if (
         error instanceof LocalApplicationAdmissionClosedError &&
         artifactId !== undefined &&
-        (!initialized ||
-          (coordinatorAuthority &&
-            localPause(await admission.get({ appId: ownership.appId }))?.drain))
+        (await canDeferForActivation(error.phase))
       ) {
         await getLocalApplicationServiceStartFence({
           db: options.controlContext.db,
