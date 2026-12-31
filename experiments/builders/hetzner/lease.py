@@ -92,9 +92,10 @@ def expiration(state, host, now, close):
         if close or now >= state['deadline']:
             state['phase'] = 'deleting'
         return
-    if state['phase'] == 'ready':
+    if state['phase'] in ('pairing', 'ready'):
         if not close and now < state['deadline']:
             activity = host.activity()
+            require(activity['count'] >= state.get('count', 0), 'worker job history shrank')
             if activity['busy'] or state.get('count') != activity['count']:
                 state.update(count=activity['count'], active=now)
             if now < state['active'] + IDLE:
@@ -109,7 +110,7 @@ def progress(state, host, cloud, close=False):
         cloud.move_source(state['moving'])
     expiration(state, host, now, close)
     cloud.save()
-    if state['phase'] == 'draining':
+    if state['phase'] in ('draining', 'archiving'):
         drained = host.retire()
         require(drained['state'] == 'draining' and drained['outstanding'] == 0
                 and drained['placement'] == 'host-' + state['plan']['name'], 'wrong drain evidence')
@@ -117,15 +118,14 @@ def progress(state, host, cloud, close=False):
         require(until is None or type(until) is int and until > 0, 'invalid receipt expiry')
         if until is not None and now < until:
             state.update(phase='retaining', until=until)
+            cloud.save()
         else:
-            state['phase'] = 'archiving'
-        cloud.save()
+            # On interruption recheck both ledgers, not just the archive.
+            write(host.directory / 'jobs.json', host.archive())
+            state['phase'] = 'deleting'
+            cloud.save()
     if state['phase'] == 'retaining' and now >= state['until']:
         state['phase'] = 'draining'  # revalidate host, controller and settlement after retention
-        cloud.save()
-    if state['phase'] == 'archiving':
-        write(host.directory / 'jobs.json', host.archive())
-        state['phase'] = 'deleting'
         cloud.save()
     if state['phase'] == 'deleting':
         cloud.delete_one()
@@ -184,12 +184,13 @@ def execute(args):
             # Hetzner applies the rule asynchronously. install/pair/prove verify
             # the applied attachment and original address before using SSH.
         elif args.command == 'status':
-            return {**summary(state), 'observed': {k: obj['id'] for k, obj in cloud.inventory().items()}}
+            observed = cloud.inventory()  # may reconcile and persist a lost create reply
+            return {**summary(state), 'observed': {k: obj['id'] for k, obj in observed.items()}}
         elif args.command in ('down', 'watch'):
             require(phase != 'preview', 'no active pilot')
             return progress(state, host, cloud, args.command == 'down')
         else:
-            require(phase in ('allocated', 'installing', 'ready') and now < state['deadline'],
+            require(phase in ('allocated', 'installing', 'pairing', 'ready') and now < state['deadline'],
                     'outside pilot window')
             address = cloud.address()
             require(state.get('address', address) == address, 'IPv4 changed')
@@ -201,9 +202,17 @@ def execute(args):
                 save()
                 host.install()
             elif args.command == 'pair':
-                require(phase == 'installing', 'expected an installed host')
+                require(phase in ('installing', 'pairing'), 'expected an installed host')
+                registration = host.registration()
+                require(state.get('registration', registration) == registration, 'registration changed')
+                # From the first possible exposure of a profile, even a lost
+                # import/probe reply requires a real drain before deletion.
+                state.update(phase='pairing', registration=registration, active=now)
+                save()
+                write(directory / 'profile.json', registration)
                 host.pair()
-                state.update(phase='ready', active=now, count=0)
+                state.update(phase='ready', active=now)
+                state.setdefault('count', 0)
                 save()
                 return host.grant('preview')
             elif args.command == 'preview':

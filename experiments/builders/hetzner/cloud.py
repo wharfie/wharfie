@@ -141,14 +141,21 @@ def validate(plan, kind, obj, ids):
         require(len(obj['rules']) == 1 and
                 all(obj['rules'][0][key] == value for key, value in rules(plan)[0].items()),
                 'unexpected access rule')
+        targets = obj['applied_to']
+        require(targets == [] or (len(targets) == 1 and targets[0]['type'] == 'server'
+                and not targets[0].get('label_selector') and not targets[0].get('applied_to_resources')
+                and 'servers' in ids and targets[0]['server']['id'] == ids['servers']),
+                'expected a firewall directly attached to this server alone')
     elif kind == 'primary_ips':
-        require(obj['type'] == 'ipv4' and obj['auto_delete'] is False
+        require(obj['type'] == 'ipv4' and obj['assignee_type'] == 'server' and obj['auto_delete'] is False
                 and obj['location']['name'] == 'hel1'
                 and obj['assignee_id'] in (None, ids.get('servers')), 'unexpected primary IP')
     else:
+        net = obj['public_net']
         require(obj['server_type']['name'] == expected['server_type']
                 and obj['location']['name'] == 'hel1' and obj['image']['name'] == expected['image']
-                and obj['public_net']['ipv4']['id'] == ids['primary_ips']
+                and net['ipv4']['id'] == ids['primary_ips'] and net.get('ipv6') is None
+                and len(net['firewalls']) == 1 and net['firewalls'][0]['id'] == ids['firewalls']
                 and not obj['volumes'] and not obj['private_net'], 'unexpected server configuration')
 
 
@@ -178,6 +185,13 @@ class Resources:
         observed = {**self.ids, **{k: v['id'] for k, v in found.items() if k not in self.ids}}
         for kind, obj in found.items():
             validate(self.plan, kind, obj, observed)
+        missing = set(self.ids) - set(found) - set(self.state['removed'])
+        require(missing <= {self.state.get('deleting')}, 'unexpected resource loss')
+        if 'servers' in found:
+            vm, ip = found['servers'], found['primary_ips']
+            require(ip['assignee_id'] == vm['id'] and vm['public_net']['ipv4']['ip'] == ip['ip']
+                    and self.state.get('address', ip['ip']) == ip['ip']
+                    and found['firewalls']['applied_to'], 'wait for the original network attachments')
         if pending:
             self.ids[pending] = found[pending]['id']
             del self.state['creating']
@@ -216,15 +230,15 @@ class Resources:
     def address(self):
         found = self.inventory()
         vm, ip = found['servers'], found['primary_ips']
-        require(vm['status'] == 'running' and not vm['locked'] and ip['assignee_id'] == vm['id']
-                and vm['public_net']['ipv4']['ip'] == ip['ip']
+        require(vm['status'] == 'running' and vm['locked'] is False
                 and vm['public_net']['firewalls'] == [dict(id=self.ids['firewalls'], status='applied')],
                 'wait for the server, IPv4 and firewall to settle')
         return str(IPv4Address(ip['ip']))
 
     def move_source(self, source):
         """Replace the one SSH /32. On a lost reply only reconcile, never re-POST."""
-        require(self.state['phase'] in ('allocated', 'installing', 'ready', 'draining', 'retaining', 'archiving'),
+        require(self.state['phase'] in ('allocated', 'installing', 'pairing', 'ready',
+                                        'draining', 'retaining', 'archiving'),
                 'access changes require a live pilot')
         target = {**self.plan, 'source': source}
         desired = rules(target)
@@ -235,7 +249,7 @@ class Resources:
         def attached(plan):
             obj = self.api.request('GET', path)['firewall']
             validate(plan, 'firewalls', obj, self.ids)
-            require(obj['applied_to'] == [dict(type='server', server=dict(id=self.ids['servers']))],
+            require(obj['applied_to'],
                     'expected a firewall directly attached to this server alone')
 
         if pending is None:
@@ -280,6 +294,10 @@ class Resources:
             path = f'{kind}/{self.ids[kind]}'
             current = self.api.request('GET', path)[kind[:-1]]
             validate(self.plan, kind, current, self.ids)
+            if kind == 'servers':
+                require(current['locked'] is False and current['status'] != 'deleting'
+                        and current['public_net']['ipv4']['ip'] == present['primary_ips']['ip'],
+                        'server changed during deletion')
             require(not current.get('applied_to') and current.get('assignee_id') is None,
                     'still attached to a resource')
             self.state['deleting'] = kind

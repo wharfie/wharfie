@@ -52,17 +52,20 @@ def pin(state, blob):
     return dict(key=key, fingerprint=fingerprint)
 
 
+def registered_rate(price):
+    # Registered rate is USD micros, not a conversion from another billing currency.
+    rate = (Decimal(price['hourly']) * 1000000 / 3600).to_integral_value(rounding=ROUND_CEILING)
+    return int(rate) if price['currency'] == 'USD' else 0
+
+
 def payload(state):
     plan = state['plan']
     files = inputs(plan)
     require(type(state['deadline']) is int and state['deadline'] > 0, 'invalid lease deadline')
-    # Registered rate is USD micros, not a conversion from another billing currency.
-    price = plan['quote']
-    rate = (Decimal(price['hourly']) * 1000000 / 3600).to_integral_value(rounding=ROUND_CEILING)
     files.update({'controller.pub': plan['controller'].encode(), 'name': plan['name'].encode(),
                   'deadline': str(state['deadline']).encode(),
                   'address': state['address'].encode(), 'fingerprint': state['pin']['fingerprint'].encode(),
-                  'rate': str(rate if price['currency'] == 'USD' else 0).encode()})
+                  'rate': str(registered_rate(plan['quote'])).encode()})
     files['inputs.sha256'] = ''.join(f'{sha(data)}  {name}\n' for name, data in files.items()).encode()
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode='w') as archive:
@@ -102,7 +105,7 @@ class Host:
                 'installed binary changed')
         return path
 
-    def pair(self):
+    def registration(self):
         result = decode(self.ssh('cat /root/wharfie-pilot/profile.json'))
         name = self.plan['name']
         expected = dict(schemaVersion=2, host=self.state['address'], port=22, user='builder',
@@ -112,22 +115,22 @@ class Host:
         require(result == {**config, **expected} and config['placement'] == 'host-' + name
                 and config['project'] == self.plan['project'] and config['slots'] == 2
                 and config['profile']['max_seconds'] == 180 and config['profile']['max_bytes'] == 1048576
+                and config['profile']['micros_per_second'] == registered_rate(self.plan['quote'])
                 and config['profile']['destination'] == self.state['pin']['fingerprint']
                 and config.get('seed'), 'unexpected host registration')
         self.paired.mkdir(mode=0o700, exist_ok=True)
         self.store.mkdir(mode=0o700, exist_ok=True)
+        return result
+
+    def pair(self):
+        name = self.plan['name']
         profile = self.directory / 'profile.json'
-        if not profile.exists():
-            with profile.open('xb') as stream:
-                stream.write(encode(result))
-        require(decode(regular(profile, 8192)) == result, 'registration changed')
-        if not (self.paired / '.wharfie-builder' / 'ssh-v1' / f'host-{name}.json').exists():
-            self.client('import', name, '--profile', profile, '--identity', self.directory / 'controller')
+        self.client('import', name, '--profile', profile, '--identity', self.directory / 'controller')
         self.probe()
 
     def probe(self):
         name = self.plan['name']
-        result = decode(regular(self.directory / 'profile.json', 8192))
+        result = self.state['registration']
         require(self.client('describe', name)['host'] == result, 'wrong imported profile')
         greeting = self.client('probe', name)
         require(greeting['capabilities']['state'] == 'accepting'
@@ -186,35 +189,57 @@ count, busy = db.execute("SELECT count(*),count(*) FILTER (WHERE releases=0) FRO
 print(json.dumps(dict(count=count, busy=busy)))
 ''')
 
-    def retire(self):
+    def stop_sends(self):
         status = self.mi('status')
-        require(status['unresolved'] == [], 'resolve pending sends before retiring')
-        if status.get('grant', {}).get('state') in ('active', 'pending'):
-            require(status['grant']['host'] == self.plan['name'], 'different grant in pilot store')
-            status = self.mi('disable')
+        grant = status.get('grant')
+        if grant is not None:
+            require(isinstance(grant, dict) and grant['host'] == self.plan['name'],
+                    'different grant in pilot store')
+            if grant['state'] in ('active', 'pending') or status['enabled'] is True:
+                status = self.mi('disable')
         require(status['enabled'] is False and status['unresolved'] == [], 'controller still busy')
-        return self.operator(f'''
+        pending = decode(subprocess.check_output(
+            [self.checked('builder'), 'ssh', 'list', '--json'],
+            env=dict(ENV, HOME=str(self.paired)), cwd=self.paired, timeout=60))
+        require(pending['jobs'] == [], 'resolve pending native sends before retiring')
+
+    def ledger_script(self):
+        config = {k: v for k, v in self.state['registration'].items()
+                  if k not in ('schemaVersion', 'host', 'port', 'user', 'public_key')}
+        return f'''
 from pathlib import Path
 from dispatch import encode
 from supervisor import Supervisor
 from host.register import drained
+from worker import require, sha
 root = Path("{STATE}")
 service = Supervisor(root)
+require(sha(encode(service.config)) == "{sha(encode(config))}" and service.admit_until == {int(self.state['deadline'])},
+        "wrong pilot service")
+'''
+
+    def retire(self):
+        # Even if one side is unreachable, close admissions on the other.
+        # Neither failure allows the caller to progress to deletion.
+        try:
+            self.stop_sends()
+        finally:
+            result = self.operator(self.ledger_script() + '''
 service.ledger.retire()
 print(encode(drained(root)).decode())
 ''')
+        return result
 
     def archive(self):
         # Store just the terminal job ledger. No diagnostics, source or container state.
-        rows = self.operator(f'''
-import json, sqlite3
-from pathlib import Path
-from host.register import drained
-root = Path("{STATE}")
-drained(root)
-db = sqlite3.connect("file:{STATE}/jobs.sqlite?mode=ro", uri=True)
-db.row_factory = sqlite3.Row
-print(json.dumps([dict(row) for row in db.execute("SELECT * FROM jobs ORDER BY submission")]))
+        rows = self.operator(self.ledger_script() + '''
+import time
+until = drained(root)['last_receipt_expiry']
+require(until is None or time.time() >= until, "worker still retaining receipts")
+print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER BY submission")]).decode())
 ''')
-        require(all(r['releases'] == 1 for r in rows), 'ledger still busy')
+        require(isinstance(rows, list) and len(rows) >= self.state.get('count', 0)
+                and all(r['releases'] == 1 and r['placement'] == 'host-' + self.plan['name']
+                        and r['state'] in ('complete', 'cancelled', 'expired', 'busy') for r in rows),
+                'missing jobs or unsettled ledger')
         return rows

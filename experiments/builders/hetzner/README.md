@@ -85,8 +85,10 @@ python3 -I -B "$op" pair
 python3 -I -B "$op" preview
 ```
 
-`pair` validates the exported registration, imports and probes it, and shows
-the offline repository grant. Review the exact paths, hash pins, destination,
+`pair` validates the exported registration, records `pairing` before import,
+probes the host and shows the offline repository grant. If interrupted,
+repeat `pair` on the same registration or use `down` to drain it.
+Review the exact paths, hash pins, destination,
 exclusions, budgets and expiry. Only with owner approval for that transfer:
 
 ```sh
@@ -143,8 +145,9 @@ python3 -I -B "$op" watch   # only if the original watcher stopped
 
 `down` requests early retirement and advances cleanup one step. The watcher
 does this automatically after 15 idle minutes or the two-hour deadline. It
-disables the isolated grant, drains the original host, checks for retained
-payloads and unsettled jobs, and preserves the host through receipt expiry
+disables the isolated grant, drains the original host, checks both the
+dispatcher and `HOME="$PAIRED" "$BUILDER" ssh list --json` for unresolved
+sends, checks for retained payloads, and preserves the host through receipt expiry
 (one day after the last admission deadline). It rechecks settlement, archives
 terminal job metadata without diagnostics or source, then removes only the
 recorded server, IP, firewall and public key, in order. `closed` requires a

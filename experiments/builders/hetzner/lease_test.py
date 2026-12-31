@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from dispatch import encode
+from dispatch import decode, encode
 from hetzner import cloud, lease, node
 from worker import marginal_project, sha
 
@@ -60,6 +60,8 @@ class Project:
             return {}
         assert method == 'POST' and kind not in self.objects
         obj = self.objects[kind] = dict(body, id=100 + len(self.objects))
+        if kind == 'firewalls':
+            obj['applied_to'] = []
         if kind == 'primary_ips':
             obj.update(location=LOCATION, ip='192.0.2.22', assignee_id=None)
         if kind == 'servers':
@@ -166,6 +168,65 @@ class LeaseTests(unittest.TestCase):
         self.assertNotIn('servers', self.api.objects)
         self.assertFalse(machine.mock_calls)
 
+    def test_interrupted_import_is_not_an_unpaired_disposable_server(self):
+        self.cloud.create()
+        self.state.update(phase='installing', address=self.cloud.address())
+        directory = self.dir / self.plan['name']
+        directory.mkdir(mode=0o700)
+        lease.write(self.dir / 'active.json', self.state)
+        machine = Mock(directory=directory)
+        machine.registration.return_value = dict(placement='host-' + self.plan['name'])
+        machine.pair.side_effect = TimeoutError('lost probe after import')
+        machine.retire.side_effect = ValueError('unresolved')
+        with patch.object(lease, 'ROOT', self.dir), patch.object(lease, 'Host', return_value=machine):
+            with self.assertRaises(TimeoutError):
+                lease.execute(Mock(command='pair', api=self.api))
+            saved = decode((self.dir / 'active.json').read_bytes())
+            self.assertEqual(saved['phase'], 'pairing')
+            self.assertEqual(saved['registration'], decode((directory / 'profile.json').read_bytes()))
+            with self.assertRaisesRegex(ValueError, 'unresolved'):
+                lease.execute(Mock(command='down', api=self.api))
+        machine.retire.assert_called_once()
+        self.assertIn('servers', self.api.objects)
+
+    def test_drain_stops_new_work_while_reconciliation_is_pending(self):
+        self.state.update(registration=dict(placement='host-' + self.plan['name']))
+        host = node.Host(self.dir, self.state)
+        host.checked = Mock(return_value=self.dir / 'unused')
+        host.operator = Mock(return_value=dict(state='draining'))
+        host.mi = Mock(side_effect=[
+            dict(enabled=True, grant=dict(host=self.plan['name'], state='active'), unresolved=['lost']),
+            dict(enabled=False, unresolved=['lost'])])
+        with self.assertRaisesRegex(ValueError, 'controller still busy'):
+            host.retire()
+        self.assertEqual([c.args for c in host.mi.call_args_list], [('status',), ('disable',)])
+        host.operator.assert_called_once()
+
+        # A paired service may have no grant at all. Check the native
+        # outstanding IDs too, even when the dispatcher reports none.
+        host.mi = Mock(return_value=dict(grant=None, enabled=False, unresolved=[]))
+        with patch.object(node.subprocess, 'check_output') as native:
+            native.return_value = encode(dict(jobs=[dict(submission='lost')]))
+            with self.assertRaisesRegex(ValueError, 'native sends'):
+                host.retire()
+            native.return_value = encode(dict(jobs=[]))
+            self.assertEqual(host.retire(), dict(state='draining'))
+        self.assertEqual(host.operator.call_count, 3)
+
+    def test_interrupted_archive_rechecks_settlement_and_preserves_job_history(self):
+        self.cloud.create()
+        self.state.update(phase='draining', count=1, registration={})
+        host = node.Host(self.dir, self.state)
+        host.retire = Mock(return_value=dict(placement='host-' + self.plan['name'], state='draining',
+                                             outstanding=0, last_receipt_expiry=None))
+        host.operator = Mock(side_effect=[TimeoutError('lost archive'), []])
+        for error in (TimeoutError, ValueError):
+            with self.assertRaises(error):
+                lease.progress(self.state, host, self.cloud)
+            self.assertEqual(self.saves[-1]['phase'], 'draining')
+            self.assertIn('servers', self.api.objects)
+        self.assertEqual(host.retire.call_count, 2)
+
     def test_existing_resources_never_become_deletion_targets(self):
         self.api.objects['servers'] = dict(id=99, labels={}, name='original')
         self.plan['excluded'] = cloud.baseline(self.api)
@@ -175,6 +236,55 @@ class LeaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'pre-existing'):
             cloud.Resources(self.api, self.state, Mock())
         self.assertEqual(self.api.writes, [])
+
+    def test_lost_create_requires_the_original_network_before_adoption_or_deletion(self):
+        self.api.fail = 'servers'
+        with self.assertRaises(TimeoutError):
+            self.cloud.create()
+        vm = self.api.objects['servers']
+        original = deepcopy(vm['public_net'])
+        self.state['phase'] = 'deleting'
+        for change in (dict(firewalls=[]), dict(firewalls=[dict(id=9, status='applied')]),
+                       dict(ipv6=dict(id=17)), dict(ipv4=dict(id=102, ip='192.0.2.23'))):
+            vm['public_net'] = original | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.cloud.delete_one()
+            self.assertNotIn('servers', self.state['ids'])
+            self.assertEqual(self.state['creating'], 'servers')
+        vm['public_net'] = original
+        self.cloud.inventory()
+        self.assertEqual(self.state['ids']['servers'], vm['id'])
+        # Drift between list and the final by-ID read also bars deletion.
+        changed = deepcopy(vm)
+        changed['public_net']['firewalls'] = []
+        with patch.object(self.api, 'request', return_value=dict(server=changed)) as request:
+            with self.assertRaisesRegex(ValueError, 'configuration'):
+                self.cloud.delete_one()
+            request.assert_called_once_with('GET', 'servers/103')
+        del self.api.objects['firewalls']
+        with self.assertRaisesRegex(ValueError, 'resource loss'):
+            self.cloud.delete_one()
+        self.assertNotIn(('DELETE', 'servers/103'), self.api.writes)
+
+    def test_lost_server_delete_resumes_from_saved_intent(self):
+        self.cloud.create()
+        self.state['phase'] = 'deleting'
+        send = self.api.request
+
+        def lose_delete(method, path):
+            reply = send(method, path)
+            if method == 'DELETE':
+                raise TimeoutError('lost delete response')
+            return reply
+
+        with patch.object(self.api, 'request', side_effect=lose_delete), self.assertRaises(TimeoutError):
+            self.cloud.delete_one()
+        reopened = cloud.Resources(self.api, self.saves[-1], Mock())
+        self.assertEqual(reopened.state['deleting'], 'servers')
+        for _ in range(4):
+            reopened.delete_one()
+        self.assertEqual(reopened.state['phase'], 'closed')
+        self.assertEqual(self.api.writes.count(('DELETE', 'servers/103')), 1)
 
     def test_roaming_replaces_only_private_firewall_and_reconciles_without_resend(self):
         self.cloud.create()
