@@ -18,22 +18,12 @@ export function createPackagedCoordinatorAuthorityCommand(options) {
       const identity = await options.resolveExpectedIdentity();
       return { appId: identity.appId };
     },
-    ...(options.inspectAuthority === undefined
-      ? {}
-      : { inspectAuthority: options.inspectAuthority }),
-    ...(options.takeoverAuthority === undefined
-      ? {}
-      : { takeoverAuthority: options.takeoverAuthority }),
-    ...(options.readJsonObjectFile === undefined
-      ? {}
-      : { readJsonObjectFile: options.readJsonObjectFile }),
-    ...(options.readJsonObjectStdin === undefined
-      ? {}
-      : { readJsonObjectStdin: options.readJsonObjectStdin }),
-    ...(options.output === undefined ? {} : { output: options.output }),
-    ...(options.processRef === undefined
-      ? {}
-      : { processRef: options.processRef }),
+    inspectAuthority: options.inspectAuthority,
+    takeoverAuthority: options.takeoverAuthority,
+    readJsonObjectFile: options.readJsonObjectFile,
+    readJsonObjectStdin: options.readJsonObjectStdin,
+    output: options.output,
+    processRef: options.processRef,
   });
 }
 

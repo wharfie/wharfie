@@ -438,6 +438,58 @@ describe('packaged application dispatch', () => {
     expect(packaged.helpInformation()).toContain('output');
   });
 
+  it.each([
+    { command: 'logs', mode: 'human' },
+    { command: 'logs', mode: 'json' },
+    { command: 'output', mode: 'human' },
+    { command: 'output', mode: 'json' },
+  ])(
+    'gates $command ($mode) before a throwing identity resolver and emits no partial data',
+    async ({ command, mode }) => {
+      const { createProgram } = await import(ACTOR_SYSTEM_CLI_IMPORT);
+      const resolveExpectedIdentity = jest.fn(async () => {
+        throw new Error('identity-sentinel\u001b[2J\u202e');
+      });
+      const readRunOutput = jest.fn(async () => null);
+      const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+      const table = jest.spyOn(console, 'table').mockImplementation(() => {});
+      const failure = jest.spyOn(console, 'error').mockImplementation(() => {});
+      const args = [command, '--run-id', 'historical-run'];
+      if (command === 'logs') args.push('--attempt-id', 'attempt');
+      if (mode === 'json') args.push('--json');
+      const options = { resolveExpectedIdentity, readRunOutput };
+      await createProgram(options).parseAsync(args, { from: 'user' });
+      expect(resolveExpectedIdentity).not.toHaveBeenCalled();
+      expect(failure.mock.calls).toEqual([
+        [
+          expect.stringContaining(
+            `${command} requires --confirm-sensitive-output`,
+          ),
+        ],
+      ]);
+      expect(process.exitCode).toBe(1);
+
+      process.exitCode = originalExitCode;
+      failure.mockClear();
+      await createProgram(options).parseAsync(
+        [...args, '--confirm-sensitive-output'],
+        { from: 'user' },
+      );
+      expect(resolveExpectedIdentity).toHaveBeenCalledTimes(1);
+      expect(readRunOutput).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+      expect(table).not.toHaveBeenCalled();
+      expect(failure.mock.calls).toEqual([
+        [
+          command === 'logs'
+            ? 'Sensitive durable activity logs could not be read safely. No partial page was emitted.'
+            : 'Sensitive durable run output could not be read safely. No partial output was emitted.',
+        ],
+      ]);
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
   it('gates packaged run output before identity and reads only through embedded app scope', async () => {
     const { createProgram } = await import(ACTOR_SYSTEM_CLI_IMPORT);
     const appId = 'packaged-run-output-demo';

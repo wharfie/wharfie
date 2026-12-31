@@ -2,13 +2,14 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { describe, expect, it, jest } from '@jest/globals';
+import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
+import { mountedCommand } from './mounted-command.js';
 import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
-import { createPackagedDurableWorkflowStartCommand } from '../../src/cli/packaged/control_cmds/start.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
@@ -315,9 +316,14 @@ describe('durable workflow start command', () => {
     );
     expect(source).toBeDefined();
 
-    const packaged = createPackagedDurableWorkflowStartCommand({
-      loadExecution: async () => ({ execution: makeEmbeddedExecution() }),
-    });
+    const packaged = mountedCommand(
+      createPackagedOperatorProgram({
+        loadDurableWorkflowStartExecution: async () => ({
+          execution: makeEmbeddedExecution(),
+        }),
+      }),
+      'start',
+    );
     const sourceFlags = source?.options.map((option) => option.flags);
     const packagedFlags = packaged.options.map((option) => option.flags);
     expect(sourceFlags).toEqual([
@@ -454,14 +460,19 @@ describe('durable workflow start command', () => {
       toDurableInput: jest.fn(),
     }));
     const output = makeOutput();
-    const processRef = { exitCode: undefined };
-    const command = createPackagedDurableWorkflowStartCommand({
-      loadExecution,
-      loadCliModule,
-      startWorkflow,
-      output,
-      processRef,
+    const processRef = Object.assign(new EventEmitter(), {
+      exitCode: undefined,
     });
+    const command = mountedCommand(
+      createPackagedOperatorProgram({
+        loadDurableWorkflowStartExecution: loadExecution,
+        loadDeveloperCliModule: loadCliModule,
+        startWorkflow,
+        durableWorkflowStartOutput: output,
+        processRef,
+      }),
+      'start',
+    );
 
     await command.parseAsync(
       nodeArgv([
@@ -552,7 +563,9 @@ describe('durable workflow start command', () => {
         makeStartResult(execution, request.idempotencyKey),
     );
     const output = makeOutput();
-    const processRef = { exitCode: undefined };
+    const processRef = Object.assign(new EventEmitter(), {
+      exitCode: undefined,
+    });
     /** @type {string[]} */
     const stdoutWrites = [];
     /** @type {string[]} */
@@ -569,13 +582,16 @@ describe('durable workflow start command', () => {
         stderrWrites.push(String(chunk));
         return true;
       });
-    const command = createPackagedDurableWorkflowStartCommand({
-      loadExecution,
-      loadCliModule,
-      startWorkflow,
-      output,
-      processRef,
-    });
+    const command = mountedCommand(
+      createPackagedOperatorProgram({
+        loadDurableWorkflowStartExecution: loadExecution,
+        loadDeveloperCliModule: loadCliModule,
+        startWorkflow,
+        durableWorkflowStartOutput: output,
+        processRef,
+      }),
+      'start',
+    );
 
     try {
       await command.parseAsync(
@@ -738,13 +754,18 @@ describe('durable workflow start command', () => {
       output: sourceOutput,
       processRef: { cwd: () => SOURCE_DIR, exitCode: undefined },
     });
-    const packaged = createPackagedDurableWorkflowStartCommand({
-      loadExecution: async () => ({ execution: embedded }),
-      startWorkflow: async () =>
-        makeStartResult(embedded, idempotencyKey, false),
-      output: packagedOutput,
-      processRef: { exitCode: undefined },
-    });
+    const packaged = mountedCommand(
+      createPackagedOperatorProgram({
+        loadDurableWorkflowStartExecution: async () => ({
+          execution: embedded,
+        }),
+        startWorkflow: async () =>
+          makeStartResult(embedded, idempotencyKey, false),
+        durableWorkflowStartOutput: packagedOutput,
+        processRef: Object.assign(new EventEmitter(), { exitCode: undefined }),
+      }),
+      'start',
+    );
     const options = [
       '--workflow',
       WORKFLOW_ID,

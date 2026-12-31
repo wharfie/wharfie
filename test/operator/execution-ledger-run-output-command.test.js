@@ -10,7 +10,8 @@ import {
 } from '../../src/ledger/records/run-output.js';
 import { createExecutionLedgerRunOutputCommand } from '../../src/operator/execution-ledger-run-output-command.js';
 import { renderBoundedTerminalSafeJson } from '../../src/host/json/terminal-safe-json.js';
-import { createSourceExecutionLedgerRunOutputCommand } from '../../src/cli/cmds/ops_cmds/output.js';
+import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
+import { mountedCommand } from './mounted-command.js';
 
 const APP_ID = 'run-output-command-demo';
 const OTHER_APP_ID = 'other-run-output-command-demo';
@@ -743,8 +744,8 @@ describe('execution-ledger run-output command', () => {
   });
 
   it('creates fresh source and packaged commands with exact identity-specific options', async () => {
-    const sourceOne = createSourceExecutionLedgerRunOutputCommand();
-    const sourceTwo = createSourceExecutionLedgerRunOutputCommand();
+    const sourceOne = mountedCommand(createSourceOpsCommand(), 'output');
+    const sourceTwo = mountedCommand(createSourceOpsCommand(), 'output');
     expect(sourceOne).not.toBe(sourceTwo);
     expect(sourceOne.name()).toBe('output');
     expect(sourceOne.description()).toBe(

@@ -6,9 +6,8 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
+import { mountedCommand } from './mounted-command.js';
 import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
-import { createPackagedDurableSubmitCommand } from '../../src/cli/packaged/control_cmds/submit.js';
-import { createPackagedDurableWorkerCommand } from '../../src/cli/packaged/control_cmds/worker.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
@@ -377,12 +376,15 @@ describe('resident activity operator commands', () => {
       output: { json: sourceJson },
       processRef: { exitCode: undefined, cwd: () => '/source' },
     });
-    const packaged = createPackagedDurableSubmitCommand({
-      loadExecution: async () => ({ execution }),
-      submit: async () => result,
-      output: { json: packagedJson },
-      processRef: { exitCode: undefined },
-    });
+    const packaged = mountedCommand(
+      createPackagedOperatorProgram({
+        loadDurableSubmitExecution: async () => ({ execution }),
+        submitActivity: async () => result,
+        durableSubmitOutput: { json: packagedJson },
+        processRef: Object.assign(new EventEmitter(), { exitCode: undefined }),
+      }),
+      'submit',
+    );
     const commonArguments = [
       '--activity',
       'greet',
@@ -692,12 +694,22 @@ describe('resident activity operator commands', () => {
   });
 
   it('rejects --dir on both packaged resident commands', async () => {
-    const submit = createPackagedDurableSubmitCommand({
-      loadExecution: async () => ({ execution: makeEmbeddedExecution() }),
-    });
-    const worker = createPackagedDurableWorkerCommand({
-      loadExecution: async () => ({ execution: makeEmbeddedExecution() }),
-    });
+    const submit = mountedCommand(
+      createPackagedOperatorProgram({
+        loadDurableSubmitExecution: async () => ({
+          execution: makeEmbeddedExecution(),
+        }),
+      }),
+      'submit',
+    );
+    const worker = mountedCommand(
+      createPackagedOperatorProgram({
+        loadDurableWorkerExecution: async () => ({
+          execution: makeEmbeddedExecution(),
+        }),
+      }),
+      'worker',
+    );
     submit.exitOverride();
     worker.exitOverride();
     submit.configureOutput({ writeErr: () => undefined });

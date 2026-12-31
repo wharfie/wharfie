@@ -13,8 +13,8 @@ import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
 } from '../../src/host/embedded/revision-runtime-assets.js';
+import { mountedCommand } from './mounted-command.js';
 import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
-import { createPackagedDurableRunCommand } from '../../src/cli/packaged/control_cmds/run.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
@@ -97,9 +97,17 @@ describe('shared durable run command', () => {
       createForegroundCancellation,
     );
 
-    const packaged = createPackagedDurableRunCommand({
-      loadExecution: async () => ({ execution: makeEmbeddedExecution() }),
-    });
+    const packaged = mountedCommand(
+      mountedCommand(
+        createPackagedOperatorProgram({
+          loadDurableRunExecution: async () => ({
+            execution: makeEmbeddedExecution(),
+          }),
+        }),
+        'activity',
+      ),
+      'run',
+    );
     const help = packaged.helpInformation();
     expect(help).toContain('--activity <activityName>');
     expect(help).toContain('--idempotency-key <idempotencyKey>');
@@ -306,14 +314,20 @@ describe('shared durable run command', () => {
         cwd: () => '/source',
       }),
     });
-    const packaged = createPackagedDurableRunCommand({
-      loadExecution: async () => ({ execution }),
-      runActivity: async () => result,
-      output: { json: packagedJson },
-      processRef: Object.assign(new EventEmitter(), {
-        exitCode: undefined,
-      }),
-    });
+    const packaged = mountedCommand(
+      mountedCommand(
+        createPackagedOperatorProgram({
+          loadDurableRunExecution: async () => ({ execution }),
+          runActivity: async () => result,
+          durableRunOutput: { json: packagedJson },
+          processRef: Object.assign(new EventEmitter(), {
+            exitCode: undefined,
+          }),
+        }),
+        'activity',
+      ),
+      'run',
+    );
 
     await source.parseAsync([
       'node',
