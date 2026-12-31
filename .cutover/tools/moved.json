@@ -1,0 +1,8 @@
+{
+  "compilerModule": "src/packaging/revision/compile-application-revision.js",
+  "appLoaderModule": "src/packaging/revision/load-app.js",
+  "revisionContractModule": "src/contracts/application-revision.js",
+  "versionModule": "src/host/version.js",
+  "excludedRuntimeDocPaths": ["src/README.md", "src/cli/README.md"],
+  "retiredRuntimeDocPaths": ["src/core/README.md"]
+}
