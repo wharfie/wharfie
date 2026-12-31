@@ -5,7 +5,7 @@ import {
   createHetznerPreviewApiClient,
   createHetznerStatusApiClient,
   HetznerApiError,
-} from '../../../../src/core/runtime/providers/hetzner/api-client.js';
+} from '../../../../src/deployment/providers/hetzner/api-client.js';
 
 const TOKEN = 'hcloud-test-token';
 const BASE_URL = 'https://api.example.test/v1';

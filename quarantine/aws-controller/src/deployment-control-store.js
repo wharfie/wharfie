@@ -1,8 +1,11 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact internal helpers and assertion signatures are not understood cleanly by the current JSDoc lint parser. */
 
-import { CONDITION_TYPE, readDBClientAdapterIdentity } from '../lib/db/base.js';
-import { assertArtifactId } from './artifact-record.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
+import {
+  CONDITION_TYPE,
+  readDBClientAdapterIdentity,
+} from '../../../src/storage/base.js';
+import { assertArtifactId } from '../../../src/contracts/artifact-record.js';
+import { assertDomainSeparatedSha256Id } from '../../../src/contracts/content-id.js';
 import {
   validateDeploymentArtifactStageIntent,
   validateDeploymentArtifactStageReceipt,
@@ -26,18 +29,18 @@ import {
 import {
   assertDeploymentInstanceId,
   PROVIDER_SCOPE_ID_PREFIX,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_PROFILE_ID_PREFIX,
   validateDeploymentProfile,
-} from './deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   DEPLOYMENT_CONTROL_HEAD_RECORD_KEY_PREFIX,
   DEPLOYMENT_CONTROL_HOST_ACTIVATION_AUTHORITY_RECORD_KEY_PREFIX,
   getDeploymentControlHeadRecordKey,
   getDeploymentControlHostActivationAuthorityRecordKey,
 } from './deployment-control-table.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
 
 export const DEPLOYMENT_CONTROL_RECORD_KEY_NAME = 'record_key';
 export const DEPLOYMENT_CONTROL_STORAGE_SCHEMA_VERSION = 1;
@@ -352,7 +355,7 @@ function exactJsonEqual(left, right) {
  * portable DB table. The table must use the String `record_key` as its sole
  * partition key. This module never discovers credentials, resolves environment
  * configuration, or creates provider resources.
- * @param {{db: import('../lib/db/base.js').DBClient, tableName: string}} options - Explicit existing DB client and table.
+ * @param {{db: import('../../../src/storage/base.js').DBClient, tableName: string}} options - Explicit existing DB client and table.
  * @returns {Readonly<Record<string, Function>>} - Controller-shaped store.
  */
 export function createDeploymentControlStore(options) {

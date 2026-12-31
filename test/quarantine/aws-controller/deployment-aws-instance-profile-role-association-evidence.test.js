@@ -4,14 +4,14 @@ import {
   AwsIamEvidenceConflictError,
   AwsIamEvidenceTransientError,
   AwsIamEvidenceUnknownError,
-} from '../../src/core/runtime/deployment-aws-iam-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-iam-evidence.js';
 import {
   corroborateAwsSingleNodeInstanceProfileRoleAssociationViews,
   decodeAwsSingleNodeInstanceProfileRoleAssociationProfileView,
   decodeAwsSingleNodeInstanceProfileRoleAssociationRoleView,
-} from '../../src/core/runtime/deployment-aws-instance-profile-role-association-evidence.js';
-import { AWS_SINGLE_NODE_RUNTIME_ROLE_PATH } from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-instance-profile-role-association-evidence.js';
+import { AWS_SINGLE_NODE_RUNTIME_ROLE_PATH } from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 const ROLE_NAME = 'wharfie-runtime-role-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const ROLE_ID = 'AROA1234567890EXAMPLE';

@@ -1,16 +1,16 @@
 import { Command } from 'commander';
-import { getLocalAppStorageLayout } from '../../../../lib/config/local-app-storage-context.js';
-import { assertApplicationRevisionId } from '../../../../runtime/application-revision.js';
+import { getLocalAppStorageLayout } from '../../../host/local-app-storage-context.js';
+import { assertApplicationRevisionId } from '../../../contracts/application-revision.js';
 import {
   backupColdCheckpoint,
   restoreColdCheckpoint,
-} from '../../../../runtime/cold-checkpoint.js';
-import { CheckpointRefusal } from '../../../../runtime/cold-checkpoint-history.js';
-import { LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE } from '../../../../runtime/local-app-storage.js';
+} from '../../../application-state/cold-checkpoint.js';
+import { CheckpointRefusal } from '../../../application-state/cold-checkpoint-history.js';
+import { LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE } from '../../../host/local-app-storage.js';
 import {
   getRunningExecutablePath,
   inspectArtifactBytes,
-} from '../../../../runtime/packaged-artifact.js';
+} from '../../../host/packaged-artifact.js';
 
 /**
  * @param {'backup'|'restore'} action - Cold maintenance operation.

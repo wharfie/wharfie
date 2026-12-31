@@ -2,7 +2,7 @@
 
 import path from 'node:path';
 
-import { createBoundedProcessRunner } from '../../bounded-process.js';
+import { createBoundedProcessRunner } from '../../../host/bounded-process.js';
 import { validateProviderScope } from '../../deployment-provider-scope.js';
 import { createDeploymentSshIdentityStore } from '../../deployment-ssh-identity.js';
 import { createSingleNodeCloudInit } from '../../single-node-cloud-init.js';
@@ -25,7 +25,7 @@ import {
 } from '../../single-node-deployment-journal.js';
 import { assertSingleNodeDeploymentInstanceId } from '../../single-node-deployment-identity.js';
 import { acquireSingleNodeDeploymentOperationLock } from '../../single-node-deployment-operation-lock.js';
-import { assertLogicalId } from '../../logical-id.js';
+import { assertLogicalId } from '../../../contracts/logical-id.js';
 import {
   AWS_SINGLE_NODE_OPERATION_AUTHORITY_KIND,
   AWS_SINGLE_NODE_OPERATION_AUTHORITY_SCHEMA_VERSION,

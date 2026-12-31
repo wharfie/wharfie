@@ -1,17 +1,17 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
-import { createApplicationStateReadinessStore } from '../../src/core/lib/db/tables/application-state-readiness.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createDynamoDBCoordinatorAuthorityProtocol } from '../../src/core/lib/db/tables/dynamodb-coordinator-authority.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createReplicatedExecutionPayloadStore } from '../../src/core/lib/payload-store/replicated.js';
-import { createApplicationStateTransportReadiness } from '../../src/core/runtime/application-state-snapshot.js';
-import { withReconstructedExecutionLedgerResidentAuthority } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { validateResidentReplacementInputReceipt } from '../../src/core/runtime/resident-replacement-input.js';
-import { reconstructResidentExecutionHistory } from '../../src/core/runtime/services/resident-execution-reconstruction.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
+import { createApplicationStateReadinessStore } from '../../src/ledger/destinations/application-state-readiness.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { createDynamoDBCoordinatorAuthorityProtocol } from '../../src/ledger/dynamodb-coordinator-authority.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createReplicatedExecutionPayloadStore } from '../../src/storage/payloads/replicated.js';
+import { createApplicationStateTransportReadiness } from '../../src/application-state/application-state-snapshot.js';
+import { withReconstructedExecutionLedgerResidentAuthority } from '../../src/service/execution-ledger-store.js';
+import { validateResidentReplacementInputReceipt } from '../../src/service/resident-replacement-input.js';
+import { reconstructResidentExecutionHistory } from '../../src/service/resident-execution-reconstruction.js';
 import { createFilesystemExecutionPayloadDistribution } from '../helpers/execution-payload-filesystem-distribution.js';
 import { createPersistentDynamoDBAuthorityTestClient } from '../helpers/persistent-dynamodb-authority-test-client.js';
 

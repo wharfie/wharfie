@@ -1,8 +1,8 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-returns-description -- TypeScript assertion signatures are not understood by the current JSDoc parser. */
 
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertArtifactId } from '../artifact-record.js';
-import { assertLogicalId } from '../logical-id.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
+import { assertArtifactId } from '../../contracts/artifact-record.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 
 export const SYSTEMD_USER_SERVICE_RELEASE_PRUNE_SCHEMA_VERSION = 1;
 export const SYSTEMD_USER_SERVICE_RELEASE_PRUNE_KIND =

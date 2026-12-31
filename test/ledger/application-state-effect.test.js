@@ -6,11 +6,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   APPLICATION_STATE_KEY_NAME,
   APPLICATION_STATE_SORT_KEY_NAME,
@@ -26,26 +26,26 @@ import {
   createApplicationStateReceiptRecord,
   createApplicationStateTable,
   validateApplicationStateNotAppliedResolutionRecord,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   createApplicationStateCoordinatorAuthorityKey,
   createApplicationStateCoordinatorAuthorityRecord,
-} from '../../src/core/lib/db/tables/application-state-authority.js';
+} from '../../src/ledger/destinations/application-state-authority.js';
 import {
   EffectStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
   createManagedEffectDestinationId,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   COORDINATOR_AUTHORITY_ID_DOMAIN,
   COORDINATOR_AUTHORITY_ID_PREFIX,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { runNodeActivityAttempt } from '../../src/contracts/activity-attempt.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   APPLICATION_STATE_ADAPTER_DESCRIPTOR,
   APPLICATION_STATE_CAPABILITY,
@@ -62,18 +62,18 @@ import {
   normalizeApplicationStatePutIfAbsentRequest,
   verifyApplicationStatePutIfAbsentOutcome,
   verifyApplicationStatePutIfAbsentNotAppliedEvidence,
-} from '../../src/core/runtime/effects/application-state.js';
+} from '../../src/ledger/destinations/application-state-effect.js';
 import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectHandler,
   createBuiltinManagedEffectReconciliationCatalog,
   createBuiltinManagedEffectRecoveryCatalog,
-} from '../../src/core/runtime/effects/builtin-catalog.js';
+} from '../../src/execution/builtin-catalog.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   runManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
 
 const APP_ID = 'application-state-test';
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
@@ -189,7 +189,7 @@ function destinationEffectId(effectId = EFFECT_ID) {
 }
 
 /**
- * @param {{wrapDb?: (db: import('../../src/core/lib/db/base.js').DBClient) => import('../../src/core/lib/db/base.js').DBClient, appId?: string, createStoreId?: () => string, coordinatorAuthority?: import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken | import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot}} [options]
+ * @param {{wrapDb?: (db: import('../../src/storage/base.js').DBClient) => import('../../src/storage/base.js').DBClient, appId?: string, createStoreId?: () => string, coordinatorAuthority?: import('../../src/ledger/coordinator-authority.js').CoordinatorAuthorityToken | import('../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot}} [options]
  */
 async function createCatalogHarness(options = {}) {
   const root = makeRoot('application-state-effect');
@@ -264,7 +264,7 @@ async function reconcileCatalogEffect(catalog, options = {}) {
   });
 }
 
-/** @param {import('../../src/core/lib/db/base.js').DBClient} db @param {string} [appId] @param {string} [key] */
+/** @param {import('../../src/storage/base.js').DBClient} db @param {string} [appId] @param {string} [key] */
 async function readBusiness(db, appId = APP_ID, key = 'answer') {
   const physical = createApplicationStateBusinessKey(appId, key);
   return await db.get({
@@ -977,12 +977,12 @@ describe('application-state put-if-absent destination semantics', () => {
     let failNextReceipt = false;
     const harness = await createCatalogHarness({
       wrapDb(
-        /** @type {import('../../src/core/lib/db/base.js').DBClient} */ baseDb,
+        /** @type {import('../../src/storage/base.js').DBClient} */ baseDb,
       ) {
         return {
           ...baseDb,
           async transactionWrite(
-            /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+            /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
           ) {
             if (failNextReceipt && params.putRequests?.length === 1) {
               failNextReceipt = false;
@@ -1016,12 +1016,12 @@ describe('application-state put-if-absent destination semantics', () => {
     let loseNextReceiptResponse = false;
     const harness = await createCatalogHarness({
       wrapDb(
-        /** @type {import('../../src/core/lib/db/base.js').DBClient} */ baseDb,
+        /** @type {import('../../src/storage/base.js').DBClient} */ baseDb,
       ) {
         return {
           ...baseDb,
           async transactionWrite(
-            /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+            /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
           ) {
             const result = await baseDb.transactionWrite(params);
             if (loseNextReceiptResponse && params.putRequests?.length === 1) {
@@ -1057,12 +1057,12 @@ describe('application-state put-if-absent destination semantics', () => {
     let loseResponse = true;
     const harness = await createCatalogHarness({
       wrapDb(
-        /** @type {import('../../src/core/lib/db/base.js').DBClient} */ baseDb,
+        /** @type {import('../../src/storage/base.js').DBClient} */ baseDb,
       ) {
         return {
           ...baseDb,
           async transactionWrite(
-            /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+            /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
           ) {
             const result = await baseDb.transactionWrite(params);
             if (loseResponse && params.putRequests?.length === 2) {
@@ -1111,12 +1111,12 @@ describe('application-state put-if-absent destination semantics', () => {
     });
     const harness = await createCatalogHarness({
       wrapDb(
-        /** @type {import('../../src/core/lib/db/base.js').DBClient} */ baseDb,
+        /** @type {import('../../src/storage/base.js').DBClient} */ baseDb,
       ) {
         return {
           ...baseDb,
           async get(
-            /** @type {import('../../src/core/lib/db/base.js').GetParams} */ params,
+            /** @type {import('../../src/storage/base.js').GetParams} */ params,
           ) {
             if (
               gateBusinessRead &&
@@ -1130,7 +1130,7 @@ describe('application-state put-if-absent destination semantics', () => {
             return await baseDb.get(params);
           },
           async transactionWrite(
-            /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+            /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
           ) {
             const recordKinds = new Set(
               (params.putRequests || []).map(
@@ -1177,12 +1177,12 @@ describe('application-state put-if-absent destination semantics', () => {
   test('rolls back the business value when the atomic transaction never commits', async () => {
     const harness = await createCatalogHarness({
       wrapDb(
-        /** @type {import('../../src/core/lib/db/base.js').DBClient} */ baseDb,
+        /** @type {import('../../src/storage/base.js').DBClient} */ baseDb,
       ) {
         return {
           ...baseDb,
           async transactionWrite(
-            /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+            /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
           ) {
             if (params.putRequests?.length === 2) {
               throw new Error('simulated application transaction rejection');
@@ -1652,12 +1652,12 @@ describe('application-state not-applied reconciliation', () => {
     });
     const harness = await createCatalogHarness({
       wrapDb(
-        /** @type {import('../../src/core/lib/db/base.js').DBClient} */ baseDb,
+        /** @type {import('../../src/storage/base.js').DBClient} */ baseDb,
       ) {
         return {
           ...baseDb,
           async get(
-            /** @type {import('../../src/core/lib/db/base.js').GetParams} */ params,
+            /** @type {import('../../src/storage/base.js').GetParams} */ params,
           ) {
             if (
               gateBusinessRead &&
@@ -1811,12 +1811,12 @@ describe('application-state not-applied reconciliation', () => {
     let loseResponse = true;
     const harness = await createCatalogHarness({
       wrapDb(
-        /** @type {import('../../src/core/lib/db/base.js').DBClient} */ baseDb,
+        /** @type {import('../../src/storage/base.js').DBClient} */ baseDb,
       ) {
         return {
           ...baseDb,
           async transactionWrite(
-            /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+            /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
           ) {
             const result = await baseDb.transactionWrite(params);
             if (
@@ -2221,7 +2221,7 @@ describe.each([
         for (const epoch of [floorEpoch, floorEpoch + 1]) {
           const transactionWrite = jest.fn(
             async (
-              /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+              /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
             ) => await harness.baseDb.transactionWrite(params),
           );
           await expect(
@@ -2255,7 +2255,7 @@ describe('application-state catalog authority replay and recovery', () => {
       wrapDb(baseDb) {
         const transactionWrite = jest.fn(
           async (
-            /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+            /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
           ) => await baseDb.transactionWrite(params),
         );
         write = transactionWrite;
@@ -2503,7 +2503,7 @@ describe('application-state production storage', () => {
 
   test('recovers the same receipt and store identity after a true LMDB reopen', async () => {
     const root = makeRoot('application-state-lmdb-reopen');
-    /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
+    /** @type {import('../../src/storage/base.js').DBClient | undefined} */
     let db;
     try {
       db = await createApplicationStateDBClient('lmdb', { path: root });
@@ -2545,7 +2545,7 @@ describe('application-state production storage', () => {
 
   test('retains a not-applied resolution and execution fence after a true LMDB reopen', async () => {
     const root = makeRoot('application-state-lmdb-resolution-reopen');
-    /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
+    /** @type {import('../../src/storage/base.js').DBClient | undefined} */
     let db;
     try {
       db = await createApplicationStateDBClient('lmdb', { path: root });

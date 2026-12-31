@@ -7,8 +7,8 @@ import {
   resolveApplicationStateAdapterName,
   resolveApplicationStateStorePath,
   resolveApplicationStateTableName,
-} from '../lib/config/db.js';
-import { assertMayCreateLocalStore } from '../lib/db/lmdb-holder-lock.js';
+} from '../storage/db.js';
+import { assertMayCreateLocalStore } from '../storage/lmdb-holder-lock.js';
 
 const CONFIGURATION_KEYS = new Set(['adapterName', 'storePath', 'tableName']);
 const ACCESS_OPTION_KEYS = new Set(['configuration', 'readOnly']);
@@ -86,7 +86,7 @@ function localStorePathsMayAlias(left, right) {
  * Store identity is deliberately absent: the finite effect/table contract
  * owns logical destination identity and its persistence rules.
  * @param {unknown} value - Candidate configuration.
- * @returns {Readonly<{adapterName: import('../lib/config/db.js').DBAdapterName, storePath: string, tableName: 'wharfie-application-state-v2'}>} - Canonical immutable configuration.
+ * @returns {Readonly<{adapterName: import('../storage/db.js').DBAdapterName, storePath: string, tableName: 'wharfie-application-state-v2'}>} - Canonical immutable configuration.
  */
 export function validateApplicationStateStoreConfiguration(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -143,7 +143,7 @@ export function validateApplicationStateStoreConfiguration(value) {
 
 /**
  * Resolve every ambient application-state input once for one host operation.
- * @returns {Readonly<{adapterName: import('../lib/config/db.js').DBAdapterName, storePath: string, tableName: 'wharfie-application-state-v2'}>} - Immutable routing configuration.
+ * @returns {Readonly<{adapterName: import('../storage/db.js').DBAdapterName, storePath: string, tableName: 'wharfie-application-state-v2'}>} - Immutable routing configuration.
  */
 export function resolveApplicationStateStoreConfiguration() {
   return validateApplicationStateStoreConfiguration({
@@ -158,7 +158,7 @@ export function resolveApplicationStateStoreConfiguration() {
  * environment. Distinct table names are not sufficient isolation: one native
  * root still shares lifecycle, failure, backup, and corruption domains.
  * @param {ReturnType<typeof resolveApplicationStateStoreConfiguration>} application - Resolved application-state route.
- * @param {{adapterName: import('../lib/config/db.js').DBAdapterName, controlPath: string}} control - Resolved execution-control route.
+ * @param {{adapterName: import('../storage/db.js').DBAdapterName, controlPath: string}} control - Resolved execution-control route.
  * @returns {void}
  */
 export function assertApplicationStateStoreIsolation(application, control) {
@@ -214,7 +214,7 @@ function resolveApplicationStateAccess(options) {
  * this lower-level form exists for durable runners that acquire resources
  * before STARTED and retain them through terminal/uncertain settlement.
  * @param {{configuration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, readOnly?: boolean}} [options] - Exact access options.
- * @returns {Promise<Readonly<{db: import('../lib/db/base.js').DBClient, context: Readonly<{adapterName: import('../lib/config/db.js').DBAdapterName, storePath: string, tableName: 'wharfie-application-state-v2', readOnly: boolean}>, close: () => Promise<void>}>>} - Owned store scope.
+ * @returns {Promise<Readonly<{db: import('../storage/base.js').DBClient, context: Readonly<{adapterName: import('../storage/db.js').DBAdapterName, storePath: string, tableName: 'wharfie-application-state-v2', readOnly: boolean}>, close: () => Promise<void>}>>} - Owned store scope.
  */
 export async function openApplicationStateDB(options = {}) {
   const { configuration, readOnly } = resolveApplicationStateAccess(options);
@@ -239,7 +239,7 @@ export async function openApplicationStateDB(options = {}) {
  * its client. The callback receives the fixed table separately from the DB
  * facade so catalog adapters cannot drift into the execution-ledger table.
  * @template T
- * @param {(db: import('../lib/db/base.js').DBClient, context: Readonly<{adapterName: import('../lib/config/db.js').DBAdapterName, storePath: string, tableName: 'wharfie-application-state-v2', readOnly: boolean}>) => Promise<T>|T} handler - Store operation.
+ * @param {(db: import('../storage/base.js').DBClient, context: Readonly<{adapterName: import('../storage/db.js').DBAdapterName, storePath: string, tableName: 'wharfie-application-state-v2', readOnly: boolean}>) => Promise<T>|T} handler - Store operation.
  * @param {{configuration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, readOnly?: boolean}} [options] - Exact access options.
  * @returns {Promise<T>} - Handler result.
  */

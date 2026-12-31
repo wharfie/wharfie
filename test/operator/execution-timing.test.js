@@ -8,27 +8,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as realDelay } from 'node:timers/promises';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import WharfieFunction from '../../src/core/resources/builds/function.js';
-import { getActivityAttemptProtocolSymbol } from '../../src/core/runtime/activity-attempt.js';
-import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import WharfieFunction from '../../src/execution/activities/function.js';
+import { getActivityAttemptProtocolSymbol } from '../../src/contracts/activity-attempt.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
 import {
   describeRunTiming,
   describeWorkerStartup,
   formatRunTimingRows,
-} from '../../src/core/runtime/operator/execution-timing.js';
+} from '../../src/operator/execution-timing.js';
 import {
   recoverWorkflowLedgerActivity,
   runWorkflowLedgerActivity,
-} from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/execution/workflow-ledger-run.js';
 
 const APP_ID = 'timing-app';
 const ACTIVITY_ID = 'perform-work';

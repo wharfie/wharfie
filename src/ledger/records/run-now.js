@@ -3,8 +3,8 @@
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../runtime/content-id.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+} from '../../contracts/content-id.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import { assertLedgerOpaqueId } from './record-key.js';
 import { createWorkflowRunId } from './workflow-execution-contract.js';
 

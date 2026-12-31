@@ -1,21 +1,21 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AwsIamEvidenceConflictError,
   AwsIamEvidenceUnknownError,
-} from '../../src/core/runtime/deployment-aws-iam-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-iam-evidence.js';
 import {
   decodeAwsSingleNodeRuntimeRoleEvidence,
   decodeAwsSingleNodeRuntimeRoleInstanceProfiles,
   decodeAwsSingleNodeRuntimeRoleResponse,
   getAwsSingleNodeRuntimeRoleOwnershipTags,
   validateAwsSingleNodeRuntimeRoleId,
-} from '../../src/core/runtime/deployment-aws-runtime-role-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-runtime-role-evidence.js';
 import {
   createAwsProviderScope,
   validateProviderScope,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   AWS_SINGLE_NODE_RUNTIME_ROLE_DESCRIPTION,
   AWS_SINGLE_NODE_RUNTIME_ROLE_MAX_SESSION_DURATION,
@@ -23,11 +23,11 @@ import {
   getAwsSingleNodeRuntimeRoleName,
   getAwsSingleNodeRuntimeRoleStateDigest,
   getAwsSingleNodeRuntimeRoleTrustPolicy,
-} from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
 import {
   createDeploymentIncarnationId,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 const ROLE_ID = 'AROA1234567890EXAMPLE';
 const OTHER_ROLE_ID = 'AROA0987654321EXAMPLE';

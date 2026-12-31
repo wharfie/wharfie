@@ -2,28 +2,28 @@ import { describe, expect, test } from '@jest/globals';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
-import { CONDITION_TYPE } from '../../src/core/lib/db/base.js';
+import { loadPreparedDurableExecution } from '../../src/packaging/revision/load-durable-execution.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import { CONDITION_TYPE } from '../../src/storage/base.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityFence,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   createExecutionLedger,
   extendExecutionLedgerTransactionFences,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
-import { startDurableManifestWorkflow } from '../../src/core/runtime/durable-workflow-host.js';
-import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-nodes/dispatch.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/execution/app-runs.js';
+import { startDurableManifestWorkflow } from '../../src/execution/durable-workflow-host.js';
+import { createTrustedWorkflowDispatch } from '../../src/service/trusted-nodes/dispatch.js';
 import {
   advanceNodeLease,
   createTrustedNodeRegistry,
   trustedNodeCapabilities,
-} from '../../src/core/runtime/trusted-nodes/registry.js';
-import { openTrustedNode } from '../../src/core/runtime/trusted-nodes/transport.js';
+} from '../../src/service/trusted-nodes/registry.js';
+import { openTrustedNode } from '../../src/service/trusted-nodes/transport.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,

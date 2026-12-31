@@ -13,7 +13,7 @@ import {
   decodeHetznerServerCreationResponse,
   decodeHetznerServerResponse,
   decodeHetznerServerType,
-} from '../../../../src/core/runtime/providers/hetzner/api-documents.js';
+} from '../../../../src/deployment/providers/hetzner/api-documents.js';
 
 function location(overrides = {}) {
   return {

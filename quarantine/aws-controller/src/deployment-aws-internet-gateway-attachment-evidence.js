@@ -1,7 +1,10 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact immutable provider-evidence contracts are clearer than repeated parser-specific expansions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { createCanonicalJsonSha256Id, sha256Base64Url } from './content-id.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import {
+  createCanonicalJsonSha256Id,
+  sha256Base64Url,
+} from '../../../src/contracts/content-id.js';
 import { validateAwsSingleNodeProviderSpec } from './deployment-aws-provider-spec.js';
 
 export const AWS_SINGLE_NODE_INTERNET_GATEWAY_ATTACHMENT_DEFAULT_MAX_ATTEMPTS = 3;

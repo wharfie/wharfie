@@ -1,10 +1,10 @@
-import { CONDITION_TYPE } from '../base.js';
+import { CONDITION_TYPE } from '../../storage/base.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
-import { assertCoordinatorAuthorityToken } from './coordinator-authority.js';
+} from '../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../contracts/json-value.js';
+import { assertCoordinatorAuthorityToken } from '../coordinator-authority.js';
 
 const KEY_NAME = 'resource_id';
 const SORT_KEY_NAME = 'sort_key';
@@ -157,7 +157,7 @@ export function validateApplicationStateCoordinatorAuthorityRecord(value) {
 
 /**
  * @param {Readonly<Record<string, any>>} record - Verified exact predecessor.
- * @returns {import('../base.js').KeyCondition[]} - Primitive equality CAS conditions.
+ * @returns {import('../../storage/base.js').KeyCondition[]} - Primitive equality CAS conditions.
  */
 export function applicationStateCoordinatorRecordConditions(record) {
   return RECORD_KEYS.map((key) => ({
@@ -172,7 +172,7 @@ export function applicationStateCoordinatorRecordConditions(record) {
  * writes require its absence, so adopting a namespace closes the legacy path
  * in this binary too. These conditions must share the destination transaction.
  * @param {{storeId: string, namespace: string, authority?: unknown}} input - Snapshotted write binding.
- * @returns {import('../base.js').TransactionConditionCheck} - Same-table write guard.
+ * @returns {import('../../storage/base.js').TransactionConditionCheck} - Same-table write guard.
  */
 export function createApplicationStateCoordinatorAuthorityFence(input) {
   const key = createApplicationStateCoordinatorAuthorityKey(input.namespace);

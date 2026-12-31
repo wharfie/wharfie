@@ -5,59 +5,59 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../../src/storage/adapters/vanilla.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../../src/ledger/coordinator-quiescence-barrier.js';
+import { createExecutionLedger } from '../../../src/ledger/execution-ledger.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalApplicationActivation } from '../../../src/core/lib/db/tables/local-application-activation.js';
-import { nextDrainId } from '../../../src/core/runtime/services/systemd-drain-fence.js';
+} from '../../../src/ledger/ledger-service-lifecycle.js';
+import { createLocalApplicationActivation } from '../../../src/ledger/local-application-activation.js';
+import { nextDrainId } from '../../../src/service/systemd/systemd-drain-fence.js';
 import {
   createScheduleControl,
   scheduleCursorFence,
-} from '../../../src/core/lib/db/tables/schedule-control.js';
+} from '../../../src/ledger/schedule-control.js';
 import {
   admissionRequestId,
   localPause,
   selectedLocalRevision,
-} from '../../../src/core/lib/ledger/local-admission.js';
-import { createWorkflowRunId } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+} from '../../../src/ledger/records/local-admission.js';
+import { createWorkflowRunId } from '../../../src/ledger/records/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../../src/storage/payloads/local.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
-} from '../../../src/core/runtime/activity-protocol.js';
+} from '../../../src/contracts/activity-protocol.js';
 import {
   createApplicationRevision,
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../../src/core/runtime/application-revision.js';
-import { createLocalWriterFence } from '../../../src/core/runtime/local-writer-fence.js';
+} from '../../../src/contracts/application-revision.js';
+import { createLocalWriterFence } from '../../../src/execution/local-writer-fence.js';
 import {
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
-} from '../../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../../src/service/execution-ledger-store.js';
 import {
   changeLocalAdmission,
   checkLocalWorkerSelection,
-} from '../../../src/core/runtime/services/local-admission.js';
-import { createLocalApplicationSystemdActivation } from '../../../src/core/runtime/services/local-application-systemd-activation.js';
-import { createResidentScheduleObserver } from '../../../src/core/runtime/services/resident-schedule-observer.js';
+} from '../../../src/service/local-admission.js';
+import { createLocalApplicationSystemdActivation } from '../../../src/service/systemd/local-application-systemd-activation.js';
+import { createResidentScheduleObserver } from '../../../src/service/resident-schedule-observer.js';
 import {
   ServiceDrainRefusedError,
   drainSystemdService,
-} from '../../../src/core/runtime/services/systemd-service-drain.js';
-import { deliverWorkflowLedgerSignal } from '../../../src/core/runtime/workflow-ledger-continuation.js';
-import { runWorkflowLedgerActivity } from '../../../src/core/runtime/workflow-ledger-run.js';
+} from '../../../src/service/systemd/systemd-service-drain.js';
+import { deliverWorkflowLedgerSignal } from '../../../src/execution/workflow-ledger-continuation.js';
+import { runWorkflowLedgerActivity } from '../../../src/execution/workflow-ledger-run.js';
 
 // Allow for persisted ledger writes across several resident starts on CI.
 // The actual drain deadline uses the injected clock below.
@@ -131,7 +131,7 @@ function packaged(label, cron = '* * * * *') {
     libc: 'glibc',
   };
   const pair =
-    /** @type {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ ({
+    /** @type {import('../../../src/host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ ({
       revision,
       runtime: {
         schemaVersion: 1,
@@ -183,7 +183,7 @@ async function fixture(changed = false, initialTick = true) {
   let clock = 0;
   /** @type {ReturnType<typeof ledger.bindCoordinatorAuthority>} */
   let writer;
-  /** @type {import('../../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} */
+  /** @type {import('../../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} */
   let held;
   /** @type {Readonly<Record<string, any>> | undefined} */
   let owner;
@@ -304,7 +304,7 @@ async function fixture(changed = false, initialTick = true) {
   await coordinator.install({ appId, target: a.release });
   if (initialTick) await tick(2);
   stopService.mockClear();
-  /** @param {import('../../../src/core/lib/ledger/local-admission.js').AdmissionChange} request */
+  /** @param {import('../../../src/ledger/records/local-admission.js').AdmissionChange} request */
   async function change(request) {
     if (!owner) throw new Error('no resident');
     if (faults.beforeOpen && request.action !== 'pause')
@@ -329,7 +329,7 @@ async function fixture(changed = false, initialTick = true) {
       });
     return receipt;
   }
-  /** @param {typeof b} [target] @param {boolean} [recover] @param {() => Promise<void>} [onWait] @param {string} [fromArtifactId] @param {import('../../../src/core/runtime/services/systemd-drain-fence.js').DrainGuard} [drainGuard] */
+  /** @param {typeof b} [target] @param {boolean} [recover] @param {() => Promise<void>} [onWait] @param {string} [fromArtifactId] @param {import('../../../src/service/systemd/systemd-drain-fence.js').DrainGuard} [drainGuard] */
   const run = (
     target = b,
     recover = false,

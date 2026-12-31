@@ -1,60 +1,60 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createDeploymentController } from '../../src/core/runtime/deployment-controller.js';
-import { createAwsSingleNodeProviderSpecResolver } from '../../src/core/runtime/deployment-aws-provider-spec-resolver.js';
-import { compareCanonicalStrings } from '../../src/core/runtime/canonical-order.js';
+import { createDeploymentController } from '../../../quarantine/aws-controller/src/deployment-controller.js';
+import { createAwsSingleNodeProviderSpecResolver } from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec-resolver.js';
+import { compareCanonicalStrings } from '../../../src/contracts/canonical-order.js';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
 import {
   createDeploymentArtifactStageIntent,
   createDeploymentArtifactStageReceipt,
-} from '../../src/core/runtime/deployment-artifact-stage.js';
+} from '../../../quarantine/aws-controller/src/deployment-artifact-stage.js';
 import {
   DEPLOYMENT_OPERATION_ID_PREFIX,
   createDeploymentHead,
   validateDeploymentHead,
-} from '../../src/core/runtime/deployment-head.js';
-import { createDeploymentInspection } from '../../src/core/runtime/deployment-inspection.js';
+} from '../../../quarantine/aws-controller/src/deployment-head.js';
+import { createDeploymentInspection } from '../../../quarantine/aws-controller/src/deployment-inspection.js';
 import {
   AWS_SINGLE_NODE_RESOURCE_GRAPH,
   getAwsSingleNodeResourceApplyOrder,
   getAwsSingleNodeResourceDestroyOrder,
-} from '../../src/core/runtime/deployment-resource-graph.js';
-import { AWS_SINGLE_NODE_RESOURCE_REPLAY_SAFE_CREATE_KEYS } from '../../src/core/runtime/deployment-aws-resource-observation.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
+import { AWS_SINGLE_NODE_RESOURCE_REPLAY_SAFE_CREATE_KEYS } from '../../../quarantine/aws-controller/src/deployment-aws-resource-observation.js';
 import {
   createDeploymentServiceHealthReceipt,
   getDeploymentServiceHealthObjectLocation,
-} from '../../src/core/runtime/deployment-service-health.js';
-import { validateDeploymentServiceHealthObservation } from '../../src/core/runtime/deployment-service-health-s3.js';
+} from '../../../quarantine/aws-controller/src/deployment-service-health.js';
+import { validateDeploymentServiceHealthObservation } from '../../../quarantine/aws-controller/src/deployment-service-health-s3.js';
 import {
   createDeploymentPlan,
   validateDeploymentPlan,
-} from '../../src/core/runtime/deployment-plan.js';
+} from '../../../quarantine/aws-controller/src/deployment-plan.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
   validateDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
   validateProviderScope,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_ACTION_ID_PREFIX,
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
-import { validateDeploymentRevision } from '../../src/core/runtime/deployment-revision.js';
-import { createLedgerServiceId } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
+import { createLedgerServiceId } from '../../../src/ledger/ledger-service-lifecycle.js';
 
 /** @template T @param {T} value @returns {T} */
 function clone(value) {

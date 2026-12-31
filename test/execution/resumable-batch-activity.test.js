@@ -8,13 +8,13 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-import worker from '../../src/core/lib/code-execution/worker.js';
-import WharfieFunction from '../../src/core/resources/builds/function.js';
-import FunctionResource from '../../src/core/resources/builds/function-resource.js';
+import worker from '../../src/execution/activities/worker.js';
+import WharfieFunction from '../../src/execution/activities/function.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 import {
   createBatchDirectory,
   progress,

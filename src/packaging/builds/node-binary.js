@@ -20,8 +20,8 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import JSZip from 'jszip';
 import { extract as _extract } from 'tar';
-import paths from '../../lib/paths.js';
-import BaseResource from '../base-resource.js';
+import paths from '../../storage/paths.js';
+import BaseResource from '../bundle/resources/base-resource.js';
 
 const INTEGRITY_RECEIPT_VERSION = 1;
 const MAX_METADATA_BYTES = 16 * 1024 * 1024;
@@ -128,9 +128,9 @@ function createAtomicTemporaryPath(finalPath) {
  * @typedef NodeBinaryOptions
  * @property {string} name - name.
  * @property {string} [parent] - parent.
- * @property {import('../reconcilable.js').default.Status} [status] - status.
- * @property {import('../reconcilable.js').default[]} [dependsOn] - dependsOn.
- * @property {NodeBinaryProperties & import('../../actors/typedefs.js').SharedProperties} properties - properties.
+ * @property {import('../bundle/resources/reconcilable.js').default.Status} [status] - status.
+ * @property {import('../bundle/resources/reconcilable.js').default[]} [dependsOn] - dependsOn.
+ * @property {NodeBinaryProperties & import('../bundle/resources/typedefs.js').SharedProperties} properties - properties.
  * @property {(progress: {version: string, downloadedBytes: number, totalBytes: number|null}) => unknown} [onDownloadProgress] - Optional throttled archive download observer.
  */
 

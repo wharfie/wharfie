@@ -2,27 +2,27 @@ import { createHash } from 'node:crypto';
 
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../../../../src/core/runtime/deployment-provider-scope.js';
-import { createSingleNodeCloudInit } from '../../../../src/core/runtime/single-node-cloud-init.js';
-import { createSingleNodeDeploymentDesired } from '../../../../src/core/runtime/single-node-deployment-desired.js';
-import { createSingleNodeDeploymentIncarnationId } from '../../../../src/core/runtime/single-node-deployment-identity.js';
+import { createApplicationRevision } from '../../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../../../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../../../../src/deployment/deployment-provider-scope.js';
+import { createSingleNodeCloudInit } from '../../../../src/deployment/single-node-cloud-init.js';
+import { createSingleNodeDeploymentDesired } from '../../../../src/deployment/single-node-deployment-desired.js';
+import { createSingleNodeDeploymentIncarnationId } from '../../../../src/deployment/single-node-deployment-identity.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../../../src/deployment/single-node-deployment-intent.js';
 
 const INTENT_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-provisioning-intent.js';
+  '../../../../src/deployment/providers/aws/single-node-provisioning-intent.js';
 const DESTROY_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-destroy.js';
+  '../../../../src/deployment/providers/aws/single-node-destroy.js';
 const JOURNAL_IMPORT =
-  '../../../../src/core/runtime/single-node-deployment-journal.js';
+  '../../../../src/deployment/single-node-deployment-journal.js';
 const EVIDENCE_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-journal-evidence.js';
+  '../../../../src/deployment/providers/aws/single-node-journal-evidence.js';
 
 /** @type {jest.Mock<(value: unknown) => Readonly<Record<string, any>>>} */
 const validateAwsSingleNodeProvisioningIntent = jest.fn((value) => {

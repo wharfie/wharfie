@@ -16,17 +16,17 @@ import {
   WORKFLOW_START_PAYLOAD_MAX_BYTES,
   createWorkflowRunId,
   normalizeWorkflowStartPayload,
-} from '../../lib/ledger/workflow-execution-contract.js';
+} from '../ledger/records/workflow-execution-contract.js';
 import {
   invokeManifestActivity,
   resolveManifestActivityExecutionBinding,
-} from '../app-runs.js';
-import { cloneBoundedJsonObject } from '../json-value.js';
-import { compileMcpInputSchema } from '../mcp-input-schema.js';
+} from '../execution/app-runs.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { compileMcpInputSchema } from '../contracts/mcp-input-schema.js';
 import {
   startWorkflowWithReceipt,
   withOperatorStdoutReserved,
-} from '../operator/durable-workflow-start-command.js';
+} from './durable-workflow-start-command.js';
 
 /**
  * @param {string} text - Safe client-facing diagnostic.
@@ -71,7 +71,7 @@ function hasReservedArgument(args) {
 /**
  * Bind discovery and calls to the same immutable allowlist. The transport
  * never supplies an activity name, workflow identity or admission options.
- * @param {import('../durable-activity-host.js').ManifestActivityExecution} source - Packaged execution.
+ * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} source - Packaged execution.
  * @param {Set<Promise<unknown>>} [inFlight] - Receives each call until it settles.
  * @returns {Server} - One MCP session.
  */
@@ -246,7 +246,7 @@ export function createMcpServer(source, inFlight = new Set()) {
 
 /**
  * Reserve stdout once for the entire session, including concurrent requests.
- * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Embedded execution.
+ * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Embedded execution.
  * @returns {Promise<void>} - Resolves after transport close and call settlement.
  */
 export async function serveMcp(execution) {

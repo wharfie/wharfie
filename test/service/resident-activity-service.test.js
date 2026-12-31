@@ -17,42 +17,42 @@ import { fileURLToPath } from 'node:url';
 import {
   APPLICATION_STATE_TABLE_NAME,
   resolveExecutionPayloadStoreId,
-} from '../../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   InvocationStatus,
   RunStatus,
   WorkflowSignalWaitStatus,
   WorkflowTimerStatus,
-} from '../../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   CoordinatorAuthorityConflictError,
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   LedgerServiceLifecycleStatus,
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../../src/core/runtime/application-revision.js';
-import { MANUAL_LEDGER_INVOCATION_ID } from '../../../src/core/runtime/manual-ledger-run.js';
-import { withExecutionLedger } from '../../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../src/contracts/application-revision.js';
+import { MANUAL_LEDGER_INVOCATION_ID } from '../../src/execution/manual-ledger-run.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
 import {
   runLocalResidentActivityService,
   signalLocalDurableWorkflow,
   startLocalDurableManifestWorkflow,
   submitLocalDurableManifestActivity,
-} from '../../../src/core/runtime/services/resident-activity-worker.js';
+} from '../../src/service/resident-activity-worker.js';
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',
@@ -87,7 +87,7 @@ function digest(value) {
 /**
  * @param {string} appId - Fixture application identity.
  * @param {Record<string, any>} [triggers] - Additional revision-bound definitions.
- * @returns {{kind: 'embedded', manifest: any, embeddedRevision: import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}} - Valid embedded execution fixture.
+ * @returns {{kind: 'embedded', manifest: any, embeddedRevision: import('../../src/host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}} - Valid embedded execution fixture.
  */
 function makeEmbeddedExecution(appId, triggers = {}) {
   const contract = {
@@ -563,13 +563,13 @@ describe('local resident activity service', () => {
       process.execPath,
       [
         fileURLToPath(
-          new URL('../../fixtures/local-store-host-child.js', import.meta.url),
+          new URL('../fixtures/local-store-host-child.js', import.meta.url),
         ),
         configuration.controlPath,
         '0',
       ],
       {
-        cwd: fileURLToPath(new URL('../../..', import.meta.url)),
+        cwd: fileURLToPath(new URL('../..', import.meta.url)),
         stdio: ['pipe', 'pipe', 'inherit'],
       },
     );
@@ -646,7 +646,7 @@ describe('local resident activity service', () => {
       },
     });
     const operatorModuleUrl = new URL(
-      '../../../src/core/runtime/operator/execution-ledger-operator.js',
+      '../../src/operator/execution-ledger-operator.js',
       import.meta.url,
     ).href;
     const cancelExternally = async (

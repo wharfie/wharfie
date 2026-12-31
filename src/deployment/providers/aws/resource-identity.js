@@ -5,8 +5,8 @@ import { createHash } from 'node:crypto';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from '../../canonical-order.js';
-import { assertManifestIsSecretFree } from '../../manifest-security.js';
+} from '../../../contracts/canonical-order.js';
+import { assertManifestIsSecretFree } from '../../../contracts/manifest-security.js';
 import {
   AWS_SINGLE_NODE_OWNERSHIP_MANAGED_BY,
   AWS_SINGLE_NODE_OWNERSHIP_SCHEMA,

@@ -7,31 +7,31 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer as createTlsServer } from 'node:tls';
 import { fileURLToPath } from 'node:url';
-import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
+import { loadPreparedDurableExecution } from '../../src/packaging/revision/load-durable-execution.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createLedgerServiceSessionId } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
-import { EXECUTION_LEDGER_ATTEMPT_LOG_ENTRY_SORT_KEY_PREFIX } from '../../src/core/lib/ledger/attempt-log.js';
-import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
-import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { createLedgerServiceSessionId } from '../../src/ledger/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../../src/ledger/schedule-control.js';
+import { EXECUTION_LEDGER_ATTEMPT_LOG_ENTRY_SORT_KEY_PREFIX } from '../../src/ledger/records/attempt-log.js';
+import { admissionRequestId } from '../../src/ledger/records/local-admission.js';
+import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 import {
   invokeManifestActivityAttemptWithStart,
   resolveManifestActivityExecutionIdentity,
-} from '../../src/core/runtime/app-runs.js';
-import { submitDurableManifestActivity } from '../../src/core/runtime/durable-activity-host.js';
-import { startDurableManifestWorkflow } from '../../src/core/runtime/durable-workflow-host.js';
-import { runManualLedgerActivity } from '../../src/core/runtime/manual-ledger-run.js';
-import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
-import { LOCAL_ADMISSION_COMMAND } from '../../src/core/runtime/services/local-admission.js';
-import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-nodes/dispatch.js';
+} from '../../src/execution/app-runs.js';
+import { submitDurableManifestActivity } from '../../src/service/durable-activity-host.js';
+import { startDurableManifestWorkflow } from '../../src/execution/durable-workflow-host.js';
+import { runManualLedgerActivity } from '../../src/execution/manual-ledger-run.js';
+import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/operator/execution-ledger-operator.js';
+import { LOCAL_ADMISSION_COMMAND } from '../../src/service/local-admission.js';
+import { createTrustedWorkflowDispatch } from '../../src/service/trusted-nodes/dispatch.js';
 import {
   advanceNodeLease,
   createTrustedNodeRegistry,
@@ -39,11 +39,11 @@ import {
   nodeAttemptToken,
   trustedNodeCapabilities,
   validateGrant,
-} from '../../src/core/runtime/trusted-nodes/registry.js';
+} from '../../src/service/trusted-nodes/registry.js';
 import {
   connectTrustedNode,
   openTrustedNode,
-} from '../../src/core/runtime/trusted-nodes/transport.js';
+} from '../../src/service/trusted-nodes/transport.js';
 import {
   createIsolatedAuthoredAppFixture,
   cleanupIsolatedAuthoredAppFixtures,
@@ -74,7 +74,7 @@ const source = fileURLToPath(
 );
 const unix = process.platform === 'win32' ? test.skip : test;
 /** @typedef {ReturnType<typeof spawnCrashChild>} Child */
-/** @typedef {import('../../src/core/runtime/trusted-nodes/registry.js').Lease} Lease */
+/** @typedef {import('../../src/service/trusted-nodes/registry.js').Lease} Lease */
 
 /** @param {Child} child @param {string} kind */
 function message(child, kind) {
@@ -90,7 +90,7 @@ function message(child, kind) {
  * A worker which completes mutual TLS, answers with a hello and never serves
  * an assignment. By default it then ends the connection.
  * @param {string} root
- * @param {import('../../src/core/runtime/trusted-nodes/registry.js').Grant} grant
+ * @param {import('../../src/service/trusted-nodes/registry.js').Grant} grant
  */
 async function openHelloWorker(root, grant) {
   const { key, cert, peerCert } = credentials(root);

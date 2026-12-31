@@ -5,7 +5,7 @@ import {
   AwsTaggedEc2RecoveryTransientError,
   AwsTaggedEc2RecoveryUnknownError,
   createAwsTaggedEc2RecoveryKernel,
-} from '../../src/core/runtime/deployment-aws-tagged-ec2-recovery.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-tagged-ec2-recovery.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

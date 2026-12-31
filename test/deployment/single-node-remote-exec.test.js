@@ -2,18 +2,18 @@ import { createHash } from 'node:crypto';
 
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { DEPLOYMENT_OPENSSH_MAX_REMOTE_ARGUMENTS } from '../../src/core/runtime/deployment-openssh-transport.js';
-import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/core/runtime/single-node-cloud-init.js';
+import { DEPLOYMENT_OPENSSH_MAX_REMOTE_ARGUMENTS } from '../../src/deployment/deployment-openssh-transport.js';
+import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/deployment/single-node-cloud-init.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
   prepareSingleNodeDeploymentReleaseUpdate,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
 import {
   SINGLE_NODE_REMOTE_EXEC_MAX_STDERR_BYTES,
   SINGLE_NODE_REMOTE_EXEC_MAX_STDOUT_BYTES,
   SINGLE_NODE_REMOTE_EXEC_TIMEOUT_MILLISECONDS,
   createSingleNodeRemoteExecutor,
-} from '../../src/core/runtime/single-node-remote-exec.js';
+} from '../../src/deployment/single-node-remote-exec.js';
 import {
   createHealthySingleNodeServiceStatus,
   createProcessOutcome,
@@ -79,7 +79,7 @@ function makeHarness(fixture, runRemoteArgv, overrides = {}) {
 
 /**
  * @param {Awaited<ReturnType<typeof createSingleNodeStatusAuthorityFixture>>} fixture
- * @param {import('../../src/core/runtime/bounded-process.js').BoundedProcessOutcome} applicationOutcome
+ * @param {import('../../src/host/bounded-process.js').BoundedProcessOutcome} applicationOutcome
  */
 function successfulRun(fixture, applicationOutcome = createProcessOutcome()) {
   const runRemoteArgv = /** @type {any} */ (jest.fn());

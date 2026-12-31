@@ -22,11 +22,11 @@ import { inject } from 'postject';
 import {
   AWS_PROVIDER_EMBEDDING_POLICY,
   withEmbeddedAwsProvider,
-} from '../src/core/lib/esbuild.js';
+} from '../src/packaging/bundle/esbuild.js';
 import {
   AWS_PROVIDER_CONTRACT_VERSION,
   AWS_PROVIDER_PACKAGE_VERSION,
-} from '../src/core/runtime/aws-provider-module.js';
+} from '../src/host/aws-provider-module.js';
 import { verifyRelocatedProviderFreeSea } from './verify-provider-free-sea.js';
 import {
   createPackageTarball,
@@ -47,8 +47,8 @@ const DEPLOYMENT_INSTANCE_ID = `wdi1_${'A'.repeat(43)}`;
 const PACKAGED_DEPLOYMENT_ID = 'provider-boundary';
 const ENTRYPOINTS = Object.freeze({
   source: 'src/cli/entry.js',
-  packaged: 'src/core/resources/builds/actor-system-cli/index.js',
-  packagedMcp: 'src/core/resources/builds/actor-system-cli/with-mcp.js',
+  packaged: 'src/cli/packaged/index.js',
+  packagedMcp: 'src/cli/packaged/with-mcp.js',
 });
 const GENERATED_ENTRY_FIXTURE = `
 import runtimeOperatorCli from './operator.js';
@@ -251,7 +251,7 @@ async function verifyGeneratedEntryBoundary(installedCoreRoot, root) {
   );
 
   const installedWrapper = await import(
-    `${pathToFileURL(path.join(installedCoreRoot, 'src/core/lib/esbuild.js')).href}?provider-free`
+    `${pathToFileURL(path.join(installedCoreRoot, 'src/packaging/bundle/esbuild.js')).href}?provider-free`
   );
   const providerFree = await installedWrapper.withEmbeddedAwsProvider({
     stdin: {
@@ -376,7 +376,7 @@ async function verifyRelocatedProviderSea(
   mkdirSync(relocatedRoot, { recursive: true, mode: 0o700 });
   const loaderEntrypoint = path.join(
     installedCoreRoot,
-    'src/core/runtime/aws-provider-module.js',
+    'src/host/aws-provider-module.js',
   );
   const operatorEntrypoint = path.join(seaRoot, 'operator.js');
   writeFileSync(operatorEntrypoint, 'export default null;\n');
@@ -416,8 +416,9 @@ async function verifyRelocatedProviderSea(
     '',
   ].join('\n');
   const installedWrapper = await import(
-    pathToFileURL(path.join(installedCoreRoot, 'src/core/lib/esbuild.js'))
-      .href + '?provider-sea'
+    pathToFileURL(
+      path.join(installedCoreRoot, 'src/packaging/bundle/esbuild.js'),
+    ).href + '?provider-sea'
   );
   const prepared = await installedWrapper.withEmbeddedAwsProvider(
     {
@@ -620,10 +621,7 @@ try {
   assert.equal(existsSync(runtimeDirectory), false);
 
   const packagedEntrypoint = pathToFileURL(
-    path.join(
-      installedRoot,
-      'src/core/resources/builds/actor-system-cli/index.js',
-    ),
+    path.join(installedRoot, 'src/cli/packaged/index.js'),
   ).href;
   /**
    * @param {'aws'|'hetzner'} provider - Explicit packaged provider.
@@ -752,7 +750,7 @@ try {
 
   const installedProviderBuildWrapper = await import(
     pathToFileURL(
-      path.join(installedProviderCoreRoot, 'src/core/lib/esbuild.js'),
+      path.join(installedProviderCoreRoot, 'src/packaging/bundle/esbuild.js'),
     ).href + '?provider-enabled'
   );
   const installedProviderEntry =
@@ -775,10 +773,7 @@ try {
   );
 
   const providerLoader = pathToFileURL(
-    path.join(
-      installedProviderCoreRoot,
-      'src/core/runtime/aws-provider-module.js',
-    ),
+    path.join(installedProviderCoreRoot, 'src/host/aws-provider-module.js'),
   ).href;
   const providerProbe = [
     `import * as provider from '@wharfie/aws';`,

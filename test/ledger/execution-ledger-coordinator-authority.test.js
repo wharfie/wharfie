@@ -10,16 +10,16 @@ import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
-import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
 import {
   createMockedDynamoDB,
   createVanillaDB,
@@ -35,13 +35,13 @@ const ACTIVITY_ID = 'greet';
 /**
  * @typedef {{
  *   name: string,
- *   create: (root: string) => Promise<import('../../src/core/lib/db/base.js').DBClient>,
+ *   create: (root: string) => Promise<import('../../src/storage/base.js').DBClient>,
  * }} AdapterCase
  */
 
 /**
  * @typedef {{
- *   db: import('../../src/core/lib/db/base.js').DBClient,
+ *   db: import('../../src/storage/base.js').DBClient,
  *   payloadStore: ReturnType<typeof createLocalExecutionPayloadStore>,
  *   authority: ReturnType<typeof createCoordinatorAuthority>,
  * }} TestEnvironment
@@ -154,8 +154,8 @@ async function takeover(authority, predecessor, suffix = 'b') {
 
 /**
  * @param {TestEnvironment} environment
- * @param {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken | import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} authority
- * @param {import('../../src/core/lib/db/base.js').DBClient} [db]
+ * @param {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthorityToken | import('../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} authority
+ * @param {import('../../src/storage/base.js').DBClient} [db]
  * @returns {ReturnType<typeof createExecutionLedger>}
  */
 function ledgerFor(environment, authority, db = environment.db) {
@@ -335,7 +335,7 @@ describe.each(adapterCases)(
       const delayedDb = {
         ...environment.db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           if (intercept) {
             intercept = false;
@@ -395,7 +395,7 @@ describe.each(adapterCases)(
       const delayedDb = {
         ...environment.db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           if (blockOnce) {
             blockOnce = false;
@@ -572,7 +572,7 @@ describe.each(adapterCases)(
       const faultedDb = {
         ...environment.db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           await environment.db.transactionWrite(params);
           if (loseResponse) {

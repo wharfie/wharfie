@@ -5,17 +5,20 @@ import { isIPv4 } from 'node:net';
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from './application-revision.js';
-import { ARTIFACT_ID_PREFIX, assertArtifactId } from './artifact-record.js';
-import { validateBuildTarget } from './build-target.js';
+} from '../contracts/application-revision.js';
+import {
+  ARTIFACT_ID_PREFIX,
+  assertArtifactId,
+} from '../contracts/artifact-record.js';
+import { validateBuildTarget } from '../contracts/build-target.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../contracts/canonical-order.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 import {
   SINGLE_NODE_DEPLOYMENT_DESIRED_ID_PREFIX,
   validateSingleNodeDeploymentDesired,

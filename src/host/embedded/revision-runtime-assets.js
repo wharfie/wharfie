@@ -2,18 +2,15 @@ import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import {
-  getAsset as nodeGetAsset,
-  isSea as nodeIsSea,
-} from '../../../lib/node-sea.js';
+import { getAsset as nodeGetAsset, isSea as nodeIsSea } from '../node-sea.js';
 import {
   assertApplicationRevisionId,
   validateApplicationRevision,
-} from '../../../runtime/application-revision.js';
-import { validateBuildTarget } from '../../../runtime/build-target.js';
-import { sortCanonicalJsonValue } from '../../../runtime/canonical-order.js';
-import { cloneJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
+} from '../../contracts/application-revision.js';
+import { validateBuildTarget } from '../../contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../../contracts/canonical-order.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 
 export const APPLICATION_REVISION_ASSET_NAME = '<WHARFIE_APP>/revision.json';
 export const ARTIFACT_RUNTIME_ASSET_NAME = '<WHARFIE_APP>/runtime.json';
@@ -34,12 +31,12 @@ const ARTIFACT_RUNTIME_KEYS = new Set([
  * @property {'artifactRuntime'} kind - Runtime metadata document kind.
  * @property {string} appId - Owning application logical ID.
  * @property {string} revisionId - Embedded immutable application revision.
- * @property {import('../../../runtime/build-target.js').BuildTarget} target - Exact executable target.
+ * @property {import('../../contracts/build-target.js').BuildTarget} target - Exact executable target.
  */
 
 /**
  * @typedef EmbeddedRevisionRuntimePair
- * @property {Readonly<import('../../../runtime/application-revision.js').ApplicationRevision>} revision - Validated embedded revision.
+ * @property {Readonly<import('../../contracts/application-revision.js').ApplicationRevision>} revision - Validated embedded revision.
  * @property {Readonly<ArtifactRuntime>} runtime - Validated target runtime metadata.
  */
 

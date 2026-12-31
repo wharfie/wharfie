@@ -3,37 +3,37 @@ import { describe, expect, it } from '@jest/globals';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   createDeploymentInspection,
   validateDeploymentInspection,
   validateDeploymentInspectionContext,
-} from '../../src/core/runtime/deployment-inspection.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
+} from '../../../quarantine/aws-controller/src/deployment-inspection.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
 import {
   createDeploymentPlan,
   validateDeploymentPlan,
   validateDeploymentPlanContext,
-} from '../../src/core/runtime/deployment-plan.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../quarantine/aws-controller/src/deployment-plan.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 /** @template T @param {T} value @returns {T} */
 function clone(value) {

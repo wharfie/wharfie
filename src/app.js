@@ -1,17 +1,17 @@
-import { isSea } from './core/lib/node-sea.js';
-import { createFileBatchStore } from './core/lib/batch/file-store.js';
-import { runResumableBatch } from './core/lib/batch/run.js';
-import { readEmbeddedAppManifest } from './core/resources/builds/lib/app-manifest-asset.js';
-import { readEmbeddedRevisionRuntimePair } from './core/resources/builds/lib/revision-runtime-assets.js';
-import { invokeManifestActivity } from './core/runtime/app-runs.js';
-import { workloadProgress } from './core/runtime/workload-progress.js';
+import { isSea } from './host/node-sea.js';
+import { createFileBatchStore } from './execution/batch/file-store.js';
+import { runResumableBatch } from './execution/batch/run.js';
+import { readEmbeddedAppManifest } from './host/embedded/app-manifest-asset.js';
+import { readEmbeddedRevisionRuntimePair } from './host/embedded/revision-runtime-assets.js';
+import { invokeManifestActivity } from './execution/app-runs.js';
+import { workloadProgress } from './contracts/workload-progress.js';
 
-const SOURCE_APP_LOADER_PATH = './cli/app/load-app.js';
+const SOURCE_APP_LOADER_PATH = './packaging/revision/load-app.js';
 const SOURCE_REVISION_COMPILER_PATH =
-  './cli/app/compile-application-revision.js';
+  './packaging/revision/compile-application-revision.js';
 
 /**
- * @typedef {{kind: 'prepared-source', prepared: import('./cli/app/compile-application-revision.js').PreparedApplicationRevision} | {kind: 'embedded', manifest: any, embeddedRevision: import('./core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}} RuntimeExecution
+ * @typedef {{kind: 'prepared-source', prepared: import('./packaging/revision/compile-application-revision.js').PreparedApplicationRevision} | {kind: 'embedded', manifest: any, embeddedRevision: import('./host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}} RuntimeExecution
  */
 
 const APP_SHORTHAND_KEYS = new Set([

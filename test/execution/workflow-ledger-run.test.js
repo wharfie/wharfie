@@ -8,54 +8,54 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   CoordinatorAuthorityConflictError,
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import WharfieFunction from '../../src/core/resources/builds/function.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import WharfieFunction from '../../src/execution/activities/function.js';
 import {
   getActivityAttemptProtocolSymbol,
   runNodeActivityAttempt,
   serializeActivityAttemptError,
-} from '../../src/core/runtime/activity-attempt.js';
-import { ResidentWorkerDrainExpired } from '../../src/core/runtime/activity-transport-diagnostic.js';
-import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
-import { describeRunTiming } from '../../src/core/runtime/operator/execution-timing.js';
-import { withExecutionLedgerCoordinatorAuthority } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
+} from '../../src/contracts/activity-attempt.js';
+import { ResidentWorkerDrainExpired } from '../../src/contracts/activity-transport-diagnostic.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
+import { describeRunTiming } from '../../src/operator/execution-timing.js';
+import { withExecutionLedgerCoordinatorAuthority } from '../../src/service/execution-ledger-store.js';
+import { ExecutionLedgerReadyWorkKind } from '../../src/ledger/records/ready-work.js';
 import {
   WorkflowCursorDisposition,
   createWorkflowRunId,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
-} from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 import {
   WORKFLOW_LEDGER_ACTIVE_CANCELLATION_PORT_VERSION,
   WorkflowLedgerRecoveryAction,
   recoverWorkflowLedgerActivity,
   requestWorkflowLedgerRunCancellation,
   runWorkflowLedgerActivity,
-} from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/execution/workflow-ledger-run.js';
 
 /**
- * @typedef {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore
- * @typedef {import('../../src/core/runtime/workflow-definition.js').WorkflowDefinition} WorkflowDefinition
+ * @typedef {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore
+ * @typedef {import('../../src/contracts/workflow-definition.js').WorkflowDefinition} WorkflowDefinition
  * @typedef {Parameters<typeof runWorkflowLedgerActivity>[0]} WorkflowRunOptions
  * @typedef {Readonly<Record<string, any>>} ActivityStartFrame
  * @typedef {(...args: any[]) => any} AnyLedgerMethod
- * @typedef {{ledger: ExecutionLedgerStore, runId: string, created: Record<string, any>, context: {db: import('../../src/core/lib/db/base.js').DBClient, tableName: string, readOnly: false}}} LedgerContext
+ * @typedef {{ledger: ExecutionLedgerStore, runId: string, created: Record<string, any>, context: {db: import('../../src/storage/base.js').DBClient, tableName: string, readOnly: false}}} LedgerContext
  */
 
 const APP_ID = 'workflow-ledger-run-app';
@@ -1242,7 +1242,7 @@ describe('workflow ledger activity runner', () => {
         try {
           await jest.isolateModulesAsync(async () => {
             const { default: PhysicalWorker } =
-              await import('../../src/core/resources/builds/function.js');
+              await import('../../src/execution/activities/function.js');
             const executeAttempt = jest.fn(
               (/** @type {ActivityStartFrame} */ start) =>
                 PhysicalWorker.runPreparedActivityAttempt(
@@ -1970,7 +1970,7 @@ describe('workflow ledger activity runner', () => {
     await withLedger(
       'cancel-rebase-activity-to-wait',
       async ({ ledger, runId, created }) => {
-        /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+        /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
         let port;
         let cancellation;
         const racingLedger = injectLedgerMethod(
@@ -2202,7 +2202,7 @@ describe('workflow ledger activity runner', () => {
     await withLedger(
       'cancel-started-through-port',
       async ({ ledger, runId, created }) => {
-        /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+        /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
         let port;
         const executeAttempt = jest.fn(
           async (
@@ -2295,7 +2295,7 @@ describe('workflow ledger activity runner', () => {
     await withLedger(
       'cancel-nonfinal-completion',
       async ({ ledger, runId, created }) => {
-        /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+        /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
         let port;
         const outcome = await runWorkflowLedgerActivity(
           runOptions(ledger, created, runId, {
@@ -2352,7 +2352,7 @@ describe('workflow ledger activity runner', () => {
     await withLedger(
       'cancel-final-completion',
       async ({ ledger, runId, created }) => {
-        /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+        /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
         let port;
         const outcome = await runWorkflowLedgerActivity(
           runOptions(ledger, created, runId, {
@@ -2392,7 +2392,7 @@ describe('workflow ledger activity runner', () => {
     await withLedger(
       'success-before-run-cancellation',
       async ({ ledger, runId, created }) => {
-        /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+        /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
         let port;
         let cancellation;
         const racingLedger = injectLedgerMethod(
@@ -2472,7 +2472,7 @@ describe('workflow ledger activity runner', () => {
       await withLedger(
         `port-cancels-next-${wait.kind}`,
         async ({ ledger, runId, created }) => {
-          /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+          /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
           let port;
           /** @type {AbortSignal | undefined} */
           let attemptSignal;
@@ -2555,7 +2555,7 @@ describe('workflow ledger activity runner', () => {
             return result;
           },
         );
-        /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+        /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
         let port;
         let aborts = 0;
         const outcome = await runWorkflowLedgerActivity(
@@ -2605,7 +2605,7 @@ describe('workflow ledger activity runner', () => {
     await withLedger(
       'cancel-protocol-failed-uncertain',
       async ({ ledger, runId, created }) => {
-        /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+        /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
         let port;
         const outcome = await runWorkflowLedgerActivity(
           runOptions(ledger, created, runId, {
@@ -2739,7 +2739,7 @@ describe('workflow ledger activity runner', () => {
       await withLedger(
         `timed-cancel-${persisted}-${delivery}`,
         async ({ ledger, runId, created }) => {
-          /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+          /** @type {import('../../src/execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
           let port;
           const outcome = await runWorkflowLedgerActivity(
             runOptions(ledger, created, runId, {

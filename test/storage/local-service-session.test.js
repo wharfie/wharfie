@@ -16,7 +16,7 @@ import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   probeLocalServiceSession,
-} from '../../src/core/runtime/local-service-session.js';
+} from '../../src/storage/local-service-session.js';
 
 /**
  * @param {(root: string) => Promise<void>} body - Test body.

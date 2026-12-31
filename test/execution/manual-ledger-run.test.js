@@ -6,21 +6,21 @@ import { mkdtempSync, promises as fsp, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   AttemptStatus,
   ExecutionLedgerConflictError,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import WharfieFunction from '../../src/core/resources/builds/function.js';
-import { createFrozenDependencyClosurePlan } from '../../src/core/resources/builds/lib/frozen-dependency-closure.js';
-import { getActivityAttemptProtocolSymbol } from '../../src/core/runtime/activity-attempt.js';
-import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import WharfieFunction from '../../src/execution/activities/function.js';
+import { createFrozenDependencyClosurePlan } from '../../src/packaging/bundle/frozen-dependency-closure.js';
+import { getActivityAttemptProtocolSymbol } from '../../src/contracts/activity-attempt.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   ManualLedgerRecoveryAction,
@@ -28,7 +28,7 @@ import {
   recoverManualLedgerActivity,
   runManualLedgerActivity,
   submitManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/execution/manual-ledger-run.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 
@@ -211,7 +211,7 @@ function createPayloadStore(directory) {
 }
 
 /**
- * @param {(ledger: import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore) => Promise<void>} test - Isolated ledger test body.
+ * @param {(ledger: import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore) => Promise<void>} test - Isolated ledger test body.
  * @returns {Promise<void>} - Resolves after cleanup.
  */
 async function withLedger(test) {
@@ -232,7 +232,7 @@ async function withLedger(test) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger - Test ledger.
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger - Test ledger.
  * @param {Record<string, any>} [overrides] - Per-test runner options.
  * @returns {any} - Bound runner options.
  */
@@ -1662,7 +1662,7 @@ describe('manual ledger activity runner', () => {
 
   it('records worker cancellation when a started source attempt is aborted during compilation', async () => {
     const appDir = mkdtempSync(join(tmpdir(), 'wharfie-cancel-compile-'));
-    const installer = '../../src/core/resources/builds/lib/install-deps.js';
+    const installer = '../../src/packaging/bundle/install-deps.js';
     const installForTarget = jest.fn(
       /** @param {Parameters<typeof createFrozenDependencyClosurePlan>[0] & {tmpBuildDir: string}} options */
       async (options) => {
@@ -1677,11 +1677,11 @@ describe('manual ledger activity runner', () => {
     jest.unstable_mockModule(installer, () => ({ installForTarget }));
     try {
       const { default: FunctionResource } =
-        await import('../../src/core/resources/builds/function-resource.js');
+        await import('../../src/packaging/bundle/function-resource.js');
       const { invokeManifestActivityAttemptWithStart } =
-        await import('../../src/core/runtime/app-runs.js');
+        await import('../../src/execution/app-runs.js');
       const { prepareApplicationRevision } =
-        await import('../../src/cli/app/compile-application-revision.js');
+        await import('../../src/packaging/revision/compile-application-revision.js');
       await fsp.writeFile(join(appDir, 'cli.js'), 'export function main() {}');
       await fsp.writeFile(
         join(appDir, 'work.js'),
@@ -2453,7 +2453,7 @@ describe('manual ledger activity runner', () => {
     const db = {
       ...baseDb,
       transactionWrite: async (
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) => {
         await baseDb.transactionWrite(params);
         const startEvent = params.putRequests?.find(
@@ -2518,7 +2518,7 @@ describe('manual ledger activity runner', () => {
     const db = {
       ...baseDb,
       transactionWrite: async (
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) => {
         const staleStart = params.putRequests?.find(
           (request) =>
@@ -2802,7 +2802,7 @@ describe('manual ledger activity runner', () => {
     const db = {
       ...baseDb,
       transactionWrite: async (
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) => {
         const abandon = params.putRequests?.find(
           (request) =>

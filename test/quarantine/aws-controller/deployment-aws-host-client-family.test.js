@@ -2,21 +2,21 @@ import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 
-import { createAwsProviderModule } from '../helpers/aws-provider.js';
+import { createAwsProviderModule } from '../../helpers/aws-provider.js';
 
-import { getAwsSingleNodeHostActivationIntentId } from '../../src/core/runtime/deployment-aws-host-activation.js';
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { createAwsSingleNodeHostActivationAuthorityRecord } from '../../src/core/runtime/deployment-aws-host-activation-authority-contract.js';
+import { getAwsSingleNodeHostActivationIntentId } from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { createAwsSingleNodeHostActivationAuthorityRecord } from '../../../quarantine/aws-controller/src/deployment-aws-host-activation-authority-contract.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_SCHEMA_VERSION,
-} from '../../src/core/runtime/deployment-aws-host-runtime-identity.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-identity.js';
 import {
   DEPLOYMENT_CONTROL_TABLE_NAME,
   DEPLOYMENT_CONTROL_TABLE_RECORD_KEY,
   getDeploymentControlHeadRecordKey,
-} from '../../src/core/runtime/deployment-control-table.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../quarantine/aws-controller/src/deployment-control-table.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   clone,
   expectDeepFrozen,
@@ -24,7 +24,7 @@ import {
 } from './fixtures/deployment-aws-host-activation.js';
 
 const HOST_CLIENT_FAMILY_IMPORT =
-  '../../src/core/runtime/deployment-aws-host-client-family.js';
+  '../../../quarantine/aws-controller/src/deployment-aws-host-client-family.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 
@@ -100,7 +100,7 @@ let s3SendImplementation;
 let s3DestroyImplementation;
 
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-aws-host-instance-credentials.js',
+  '../../../quarantine/aws-controller/src/deployment-aws-host-instance-credentials.js',
   () => ({
     openAwsSingleNodeHostInstanceCredentialSource: openCredentialSource,
   }),
@@ -122,7 +122,7 @@ jest.unstable_mockModule('@aws-sdk/client-s3', () => ({
 }));
 
 const { registerAwsProviderModule } =
-  await import('../../src/core/runtime/aws-provider-module.js');
+  await import('../../../src/host/aws-provider-module.js');
 registerAwsProviderModule(
   createAwsProviderModule({
     clientDynamoDB: { DynamoDBClient },

@@ -1,6 +1,6 @@
-import { compareCanonicalStrings } from '../../../runtime/canonical-order.js';
-import { createCanonicalJsonSha256Id } from '../../../runtime/content-id.js';
-import { CONDITION_TYPE } from '../base.js';
+import { compareCanonicalStrings } from '../contracts/canonical-order.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
+import { CONDITION_TYPE } from '../storage/base.js';
 import { getCoordinatorQuiescenceBarrierPartitionKey } from './coordinator-quiescence-barrier.js';
 import { getLocalApplicationRunCreationFence } from './local-application-activation.js';
 import {
@@ -11,12 +11,12 @@ import {
 } from './schedule-control.js';
 
 /**
- * @typedef {import('../../../runtime/manifest-schedule-binding.js').ManifestScheduleBinding} Binding
- * @typedef {{db: import('../base.js').DBClient, tableName: string}} Context
+ * @typedef {import('../execution/manifest-schedule-binding.js').ManifestScheduleBinding} Binding
+ * @typedef {{db: import('../storage/base.js').DBClient, tableName: string}} Context
  * @typedef {{appId: string, revisionId: string, version: number, schedules: {scheduleId: string, policyId: string, cursor: Readonly<Record<string, any>>}[]}} Watermark
- * @typedef {{conditionChecks: import('../base.js').TransactionConditionCheck[], putRequests: import('../base.js').TransactionPutRequest[]}} Changes
- * @typedef {{appId: string, revisionId: string, owner: Readonly<Record<string, any>>, context: Context, bindings: Readonly<Binding[]>, activationChange?: import('../base.js').TransactionPutRequest}} Selection
- * @typedef {{resetSchedules: string[], previous: Map<string, Readonly<Record<string, any>>>, fence: import('../base.js').TransactionConditionCheck}} HandoffReview
+ * @typedef {{conditionChecks: import('../storage/base.js').TransactionConditionCheck[], putRequests: import('../storage/base.js').TransactionPutRequest[]}} Changes
+ * @typedef {{appId: string, revisionId: string, owner: Readonly<Record<string, any>>, context: Context, bindings: Readonly<Binding[]>, activationChange?: import('../storage/base.js').TransactionPutRequest}} Selection
+ * @typedef {{resetSchedules: string[], previous: Map<string, Readonly<Record<string, any>>>, fence: import('../storage/base.js').TransactionConditionCheck}} HandoffReview
  */
 
 // The portable transaction limit is 100 distinct records. Reserve the

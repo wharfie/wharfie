@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createCanonicalJsonSha256Id } from '../content-id.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
 
 /**
  * Read only the audit session from the launchd security context. Never

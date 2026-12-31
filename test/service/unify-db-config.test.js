@@ -18,10 +18,10 @@ import {
   resolveLedgerServiceSessionPath,
   resolveResidentCoordinatorAuthorityConfiguration,
   resolveStateAdapterName,
-} from '../../src/core/lib/config/db.js';
-import { __resolveAdapterName as __resolveStateStoreAdapter } from '../../src/core/lib/db/state/store.js';
-import { resolveResidentReplacementExecutionLedgerStoreConfiguration } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { createResidentReplacementInputReceipt } from '../../src/core/runtime/resident-replacement-input.js';
+} from '../../src/storage/db.js';
+import { __resolveAdapterName as __resolveStateStoreAdapter } from '../../src/packaging/bundle/resources/state-store.js';
+import { resolveResidentReplacementExecutionLedgerStoreConfiguration } from '../../src/service/execution-ledger-store.js';
+import { createResidentReplacementInputReceipt } from '../../src/service/resident-replacement-input.js';
 import { createTestApplicationStateTransport } from '../helpers/application-state-snapshot.js';
 
 const TABLE_RESOURCE_ID = `wdtr1_${'A'.repeat(43)}`;

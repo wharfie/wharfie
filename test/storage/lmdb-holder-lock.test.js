@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, test } from '@jest/globals';
 
-import { createControlDBClient } from '../../src/core/lib/config/db.js';
+import { createControlDBClient } from '../../src/storage/db.js';
 import {
   LMDB_HOLDER_LOCK_FILE,
   LMDB_HOLDER_RECORD_FILE,
@@ -32,7 +32,7 @@ import {
   readLmdbHolderLockIdentity,
   readLmdbHolderRecord,
   tryAcquireLmdbHolderLock,
-} from '../../src/core/lib/db/lmdb-holder-lock.js';
+} from '../../src/storage/lmdb-holder-lock.js';
 
 // Holders use real processes. Creation policy can be tested before any open
 // with just the metadata that an unprivileged CI job cannot arrange itself.
@@ -741,7 +741,7 @@ describe('LMDB holder lock across processes', () => {
       const otherLink = join(sticky, 'others-link');
       spawnSync('/bin/ln', ['-s', otherTarget, otherLink], other);
       const moduleUrl = new URL(
-        '../../src/core/lib/db/lmdb-holder-lock.js',
+        '../../src/storage/lmdb-holder-lock.js',
         import.meta.url,
       ).href;
       const judge = (/** @type {string} */ dbRoot) => {

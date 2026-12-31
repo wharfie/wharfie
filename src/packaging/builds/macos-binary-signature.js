@@ -2,13 +2,13 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { lstatSync, promises, rmdirSync } from 'node:fs';
 
-import { execFileOutput, runCmd } from '../../lib/cmd.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
-import BaseResource from '../base-resource.js';
+import { execFileOutput, runCmd } from './cmd.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
+import BaseResource from '../bundle/resources/base-resource.js';
 import {
   removePrivateBuildFile,
   writePrivateBuildFile,
-} from './lib/private-build-file.js';
+} from '../bundle/private-build-file.js';
 import {
   assertSigningFile,
   digestSigningFile,
@@ -84,10 +84,10 @@ export function parseCodeSigningIdentities(output) {
  * @typedef MacOSBinarySignatureOptions
  * @property {string} name - name.
  * @property {string} [parent] - parent.
- * @property {import('../reconcilable.js').default.Status} [status] - status.
- * @property {import('../reconcilable.js').default[]} [dependsOn] - dependsOn.
+ * @property {import('../bundle/resources/reconcilable.js').default.Status} [status] - status.
+ * @property {import('../bundle/resources/reconcilable.js').default[]} [dependsOn] - dependsOn.
  * @property {Partial<import('./lib/macos-signing-credentials.js').MacOSSigningCredentials> | import('./lib/macos-signing-credentials.js').MacOSSigningCredentialsProvider} [credentials] - Ephemeral signing credentials or provider.
- * @property {MacOSBinarySignatureProperties & import('../../actors/typedefs.js').SharedProperties} properties - properties.
+ * @property {MacOSBinarySignatureProperties & import('../bundle/resources/typedefs.js').SharedProperties} properties - properties.
  */
 
 class MacOSBinarySignature extends BaseResource {

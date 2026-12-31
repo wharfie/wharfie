@@ -1,23 +1,23 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
-import { createHetznerPreviewApiClient } from '../../../../src/core/runtime/providers/hetzner/api-client.js';
+import { createApplicationRevision } from '../../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../../../src/contracts/content-id.js';
+import { createHetznerPreviewApiClient } from '../../../../src/deployment/providers/hetzner/api-client.js';
 import {
   createHetznerSingleNodePreview,
   createHetznerSingleNodePreviewFactory,
-} from '../../../../src/core/runtime/providers/hetzner/single-node-preview.js';
+} from '../../../../src/deployment/providers/hetzner/single-node-preview.js';
 import {
   HETZNER_SMALL_SERVER_TYPE_CANDIDATES,
   resolveHetznerSingleNodePlan,
-} from '../../../../src/core/runtime/providers/hetzner/single-node-plan.js';
-import { createSingleNodeDeploymentDesired } from '../../../../src/core/runtime/single-node-deployment-desired.js';
+} from '../../../../src/deployment/providers/hetzner/single-node-plan.js';
+import { createSingleNodeDeploymentDesired } from '../../../../src/deployment/single-node-deployment-desired.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../../../src/deployment/single-node-deployment-intent.js';
 
 const TOKEN = 'hcloud-preview-token-sentinel';
 const TARGET = Object.freeze({

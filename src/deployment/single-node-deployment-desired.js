@@ -4,18 +4,18 @@ import {
   assertApplicationRevisionId,
   validateApplicationRevision,
   validateSha256Digest,
-} from './application-revision.js';
+} from '../contracts/application-revision.js';
 import {
   assertArtifactId,
   validateArtifactRecordObservation,
-} from './artifact-record.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+} from '../contracts/artifact-record.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../contracts/content-id.js';
+import { cloneJsonObject } from '../contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 import {
   assertSingleNodeDeploymentInstanceId,
   getSingleNodeDeploymentInstanceId,

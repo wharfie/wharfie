@@ -23,17 +23,17 @@ import {
   validateDeploymentArtifactStageIntentContext,
   validateDeploymentArtifactStageReceipt,
   validateDeploymentArtifactStageReceiptContext,
-} from '../../src/core/runtime/deployment-artifact-stage.js';
+} from '../../../quarantine/aws-controller/src/deployment-artifact-stage.js';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { createOwnershipNonce } from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../src/deployment/deployment-profile.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { createOwnershipNonce } from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 /** @template T @param {T} value @returns {T} */
 function clone(value) {

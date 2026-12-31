@@ -6,42 +6,42 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   createControlDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   AttemptStatus,
   ExecutionLedgerTransitionConflictError,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ExecutionLedgerReadyWorkKind } from '../../src/ledger/records/ready-work.js';
 import {
   WorkflowCursorDisposition,
   createWorkflowRunId,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
-} from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 import {
   reconcileExecutionLedgerRun,
   recoverExecutionLedgerRun,
-} from '../../src/core/runtime/operator/execution-ledger-operator.js';
+} from '../../src/operator/execution-ledger-operator.js';
 import {
   WorkflowLedgerRecoveryAction,
   requestWorkflowLedgerRunCancellation,
   runWorkflowLedgerActivity,
-} from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/execution/workflow-ledger-run.js';
 
 /**
- * @typedef {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore
- * @typedef {import('../../src/core/runtime/workflow-definition.js').WorkflowDefinition} WorkflowDefinition
+ * @typedef {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore
+ * @typedef {import('../../src/contracts/workflow-definition.js').WorkflowDefinition} WorkflowDefinition
  * @typedef {Readonly<{adapterName: 'vanilla', controlPath: string, tableName: string, payloadPath: string, payloadStoreId: string, sessionPath: string}>} OperatorConfiguration
  */
 

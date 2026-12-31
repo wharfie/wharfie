@@ -17,27 +17,27 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect } from 'node:util';
 
-import { runNativeActivity } from '../../src/core/lib/code-execution/native-activity.js';
-import { NativeActivityWire } from '../../src/core/lib/code-execution/native-activity-wire.js';
-import worker from '../../src/core/lib/code-execution/worker.js';
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { build } from '../../src/core/lib/esbuild.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import FunctionResource from '../../src/core/resources/builds/function-resource.js';
+import { runNativeActivity } from '../../src/execution/activities/native-activity.js';
+import { NativeActivityWire } from '../../src/execution/activities/native-activity-wire.js';
+import worker from '../../src/execution/activities/worker.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { build } from '../../src/packaging/bundle/esbuild.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
 import WharfieFunction, {
   ActivityAttemptEvidenceError,
   ActivityAttemptTransportError,
-} from '../../src/core/resources/builds/function.js';
+} from '../../src/execution/activities/function.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../src/core/runtime/activity-protocol.js';
-import { transportDiagnosticFields } from '../../src/core/runtime/activity-transport-diagnostic.js';
-import { localActivityWorkerGuard } from '../../src/core/runtime/activity-worker-guard.js';
-import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
-import { runWorkflowLedgerActivity } from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/contracts/activity-protocol.js';
+import { transportDiagnosticFields } from '../../src/contracts/activity-transport-diagnostic.js';
+import { localActivityWorkerGuard } from '../../src/execution/activity-worker-guard.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
+import { runWorkflowLedgerActivity } from '../../src/execution/workflow-ledger-run.js';
 
 const NAME = 'native-example';
 // Generous enough that a loaded machine does not decide the outcome. Tests
@@ -101,7 +101,7 @@ beforeAll(async () => {
   );
   const root = path.resolve(
     import.meta.dirname,
-    '../../src/core/lib/code-execution',
+    '../../src/execution/activities',
   );
   const { outputFiles, metafile } = await build({
     absWorkingDir: root,

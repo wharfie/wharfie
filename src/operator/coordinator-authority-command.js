@@ -1,28 +1,28 @@
 import { Command, InvalidArgumentError, Option } from 'commander';
 
-import { createControlDBClient } from '../../lib/config/db.js';
+import { createControlDBClient } from '../storage/db.js';
 import {
   COORDINATOR_AUTHORITY_MAX_RECORD_BYTES,
   CoordinatorAuthorityAction,
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../lib/db/tables/coordinator-authority.js';
+} from '../ledger/coordinator-authority.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { createCanonicalJsonSha256Id } from '../content-id.js';
-import { cloneBoundedJsonObject } from '../json-value.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../ledger/ledger-service-lifecycle.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
-} from './execution-ledger-store.js';
-import { readOperatorJsonObjectFile } from './json-document-file.js';
-import { readOperatorJsonObjectStdin } from './json-document-stdin.js';
-import { renderTerminalSafeJson } from './terminal-safe-json.js';
+} from '../service/execution-ledger-store.js';
+import { readOperatorJsonObjectFile } from '../host/json/json-document-file.js';
+import { readOperatorJsonObjectStdin } from '../host/json/json-document-stdin.js';
+import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
 
 export const COORDINATOR_AUTHORITY_INSPECTION_SCHEMA_VERSION = 1;
 export const COORDINATOR_AUTHORITY_INSPECTION_KIND =
@@ -336,7 +336,7 @@ export function validateCoordinatorAuthorityInspectionDocument(
  * Open the coordinator authority namespace in the exact execution-ledger
  * table, run one operation, and close the command-local DB client.
  * @template T
- * @param {(store: ReturnType<typeof createCoordinatorAuthority>, control: {db: import('../../lib/db/base.js').DBClient, tableName:string, sessionPath:string}) => Promise<T>} handler - Authority operation.
+ * @param {(store: ReturnType<typeof createCoordinatorAuthority>, control: {db: import('../storage/base.js').DBClient, tableName:string, sessionPath:string}) => Promise<T>} handler - Authority operation.
  * @param {{readOnly?: boolean, exclusive?:boolean, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} [options] - Store routing.
  * @returns {Promise<T>} - Operation result.
  */
@@ -344,7 +344,7 @@ async function withCoordinatorAuthorityStore(handler, options = {}) {
   const configuration =
     options.configuration || resolveExecutionLedgerStoreConfiguration();
   const readOnly = options.readOnly === true;
-  /** @type {import('../../lib/db/base.js').DBClient | undefined} */
+  /** @type {import('../storage/base.js').DBClient | undefined} */
   let db;
   /** @type {T | undefined} */
   let result;
@@ -511,7 +511,7 @@ export async function takeoverCoordinatorAuthority(input) {
         });
         if (owner?.ownerKind === 'manual' || input.manualClaim !== undefined) {
           const { absentManualOwner } =
-            await import('../services/systemd-drain-fence.js');
+            await import('../service/systemd/systemd-drain-fence.js');
           if (
             !owner ||
             !input.manualClaim ||
@@ -845,7 +845,7 @@ function takeoverRows(receipt) {
   ];
 }
 
-/** @typedef {ReturnType<typeof import('../services/systemd-user-service-manager.js').createSystemdUserServiceOperator>['withLockedStatus']} LockedStatus */
+/** @typedef {ReturnType<typeof import('../service/systemd/systemd-user-service-manager.js').createSystemdUserServiceOperator>['withLockedStatus']} LockedStatus */
 
 /**
  * Create the shared source or packaged coordinator-authority command tree.
@@ -1105,14 +1105,14 @@ async function guardedTakeover(
   readLocked,
 ) {
   const { validateTakeoverGuard } =
-    await import('../services/systemd-drain-fence.js');
+    await import('../service/systemd/systemd-drain-fence.js');
   const guard = validateTakeoverGuard(value);
   const { createSystemdUserServiceOperator } =
-    await import('../services/systemd-user-service-manager.js');
+    await import('../service/systemd/systemd-user-service-manager.js');
   const {
     validateSingleNodeRemoteDrainSource,
     isSingleNodeRemoteResidentStopped,
-  } = await import('../single-node-remote-activation.js');
+  } = await import('../deployment/single-node-remote-activation.js');
   const withLockedStatus =
     readLocked ?? createSystemdUserServiceOperator().withLockedStatus;
   return await withLockedStatus(

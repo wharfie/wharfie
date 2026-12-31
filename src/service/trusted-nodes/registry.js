@@ -1,42 +1,42 @@
-import { CONDITION_TYPE } from '../../lib/db/base.js';
+import { CONDITION_TYPE } from '../../storage/base.js';
 import {
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthorityFence,
-} from '../../lib/db/tables/coordinator-authority.js';
+} from '../../ledger/coordinator-authority.js';
 import {
   createCoordinatorQuiescenceAdmissionFence,
   createCoordinatorQuiescenceBarrier,
   createCoordinatorQuiescenceBarrierFence,
-} from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../ledger/coordinator-quiescence-barrier.js';
 import {
   EXECUTION_LEDGER_SCHEMA_VERSION,
   assertExactKeys,
   assertPositiveSafeInteger,
   deepFreezeJson,
   hasSameCanonicalJson,
-} from '../../lib/ledger/execution-ledger-contract.js';
+} from '../../ledger/records/execution-ledger-contract.js';
 import {
   assertLocalAdmissionRevision,
   localPause,
-} from '../../lib/ledger/local-admission.js';
-import { getAttemptProjectionSortKey } from '../../lib/ledger/record-key.js';
+} from '../../ledger/records/local-admission.js';
+import { getAttemptProjectionSortKey } from '../../ledger/records/record-key.js';
 import {
   assertWorkflowInvocationId,
   assertWorkflowRunId,
-} from '../../lib/ledger/workflow-execution-contract.js';
-import { validateActivityProtocolHostFrame } from '../activity-protocol.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
+} from '../../ledger/records/workflow-execution-contract.js';
+import { validateActivityProtocolHostFrame } from '../../contracts/activity-protocol.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
 import {
   assertDomainSeparatedSha256Id,
   assertSha256Base64Url,
   createCanonicalJsonSha256Id,
-} from '../content-id.js';
-import { cloneBoundedJsonObject } from '../json-value.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 
-/** @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string}} Control */
-/** @typedef {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken} Authority */
-/** @typedef {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} Barrier */
+/** @typedef {{db: import('../../storage/base.js').DBClient, tableName: string}} Control */
+/** @typedef {import('../../ledger/coordinator-authority.js').CoordinatorAuthorityToken} Authority */
+/** @typedef {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} Barrier */
 /** @typedef {{runtime: string, platform: string, architecture: string}} Capabilities */
 /** @typedef {{appId: string, deploymentId: string, revisionId: string, activityId: string, nodeId: string, workerPin: string, coordinatorPin: string, required: Capabilities}} Grant */
 /** @typedef {{authority: Authority, generation: number, challenge: string, start: Readonly<Record<string, any>>}} Assignment */
@@ -253,7 +253,7 @@ function key(grant, sortKey) {
 /**
  * @param {Record<string, string | number>} record - Flat record.
  * @param {string} tableName - Control table.
- * @returns {import('../../lib/db/base.js').GetParams} - Strong read.
+ * @returns {import('../../storage/base.js').GetParams} - Strong read.
  */
 function readKey(record, tableName) {
   return {
@@ -267,7 +267,7 @@ function readKey(record, tableName) {
 
 /**
  * @param {Record<string, string | number>} record - Flat, exact portable conditions.
- * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Same-table check.
+ * @returns {import('../../storage/base.js').TransactionConditionCheck} - Same-table check.
  */
 function check(record) {
   const { run_id, sort_key, ...fields } = record;
@@ -327,7 +327,7 @@ function validateControl(control) {
 /**
  * @param {Grant} grant - Pinned node.
  * @param {Authority} authority - Current operator.
- * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Epoch fence.
+ * @returns {import('../../storage/base.js').TransactionConditionCheck} - Epoch fence.
  */
 function authorityCheck(grant, authority) {
   const token = assertCoordinatorAuthorityToken(authority);
@@ -425,7 +425,7 @@ export function assertPlacementAdmission(grant, barrier) {
 
 /**
  * @param {Grant} grant - Exact approval.
- * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Extra dispatch fence.
+ * @returns {import('../../storage/base.js').TransactionConditionCheck} - Extra dispatch fence.
  */
 export function activeGrantCheck(grant) {
   return check(active(grant));
@@ -494,7 +494,7 @@ function normalizeLease(grant, value) {
 /**
  * @param {Grant} policy - Expected approval.
  * @param {Lease} value - Exact issued lease.
- * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Additional log and terminal fence.
+ * @returns {import('../../storage/base.js').TransactionConditionCheck} - Additional log and terminal fence.
  */
 export function consumedLeaseCheck(policy, value) {
   const grant = validateGrant(policy);

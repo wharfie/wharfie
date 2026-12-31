@@ -1,4 +1,4 @@
-import { createCanonicalJsonSha256Id } from './content-id.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
 
 export const DYNAMODB_COORDINATOR_AUTHORITY_TOPOLOGY_SCHEMA_VERSION = 2;
 export const DYNAMODB_COORDINATOR_AUTHORITY_TOPOLOGY_KIND =

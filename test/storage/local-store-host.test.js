@@ -24,7 +24,7 @@ import {
   createControlDBClient,
   resolveExecutionPayloadStoreId,
   yieldToLocalStoreHost,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   LocalStoreHostReadError,
   LocalStoreHostedError,
@@ -32,9 +32,9 @@ import {
   connectLocalStoreHost,
   findLocalStoreHost,
   isLocalStoreHostClient,
-} from '../../src/core/runtime/local-store-host.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { routeLocalResidentMutation } from '../../src/core/runtime/services/resident-activity-worker.js';
+} from '../../src/storage/local-store-host.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
+import { routeLocalResidentMutation } from '../../src/service/resident-activity-worker.js';
 
 const CHILD = fileURLToPath(
   new URL('../fixtures/local-store-host-child.js', import.meta.url),
@@ -1629,10 +1629,8 @@ if (process.argv[4]) {
 }
 const endpoint = await findLocalStoreHost({ storePath: process.argv[2] });
 process.stdout.write(JSON.stringify(endpoint ?? null));`,
-            new URL(
-              '../../src/core/runtime/local-store-host.js',
-              import.meta.url,
-            ).href,
+            new URL('../../src/storage/local-store-host.js', import.meta.url)
+              .href,
             storePath,
             platform,
             failure,

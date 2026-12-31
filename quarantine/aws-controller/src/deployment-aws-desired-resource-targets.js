@@ -3,7 +3,7 @@
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   getAwsSingleNodeDefaultIpv4RouteProviderResourceId,
   getAwsSingleNodeDefaultIpv4RouteStateDigest,
@@ -42,19 +42,19 @@ import {
 import { getAwsSingleNodeVolumeStateDigest } from './deployment-aws-volume-resource.js';
 import { getAwsSingleNodeVpcStateDigest } from './deployment-aws-vpc-resource.js';
 import { validateDeploymentHead } from './deployment-head.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
 import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   AWS_SINGLE_NODE_RESOURCE_GRAPH,
   getAwsSingleNodeResourceDefinition,
 } from './deployment-resource-graph.js';
 import { assertDeploymentIncarnationId } from './deployment-resource-binding.js';
-import { validateDeploymentRevision } from './deployment-revision.js';
-import { cloneJsonObject } from './json-value.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 const INPUT_KEYS = new Set([
   'deploymentRevision',

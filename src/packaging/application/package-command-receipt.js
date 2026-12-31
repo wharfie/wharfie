@@ -4,18 +4,18 @@ import {
   assertApplicationRevisionId,
   validateApplicationRevision,
   validateSha256Digest,
-} from '../../core/runtime/application-revision.js';
+} from '../../contracts/application-revision.js';
 import {
   ARTIFACT_ID_PREFIX,
   assertArtifactId,
   validateArtifactRecordObservation,
-} from '../../core/runtime/artifact-record.js';
+} from '../../contracts/artifact-record.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../../core/runtime/build-target.js';
-import { cloneJsonObject } from '../../core/runtime/json-value.js';
-import { assertLogicalId } from '../../core/runtime/logical-id.js';
+} from '../../contracts/build-target.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 
 import { getPackageArtifactFileName } from './package-artifact-file-name.js';
 
@@ -139,11 +139,11 @@ function freezeJsonDocument(value) {
  *   artifactCount: number,
  *   artifacts: Array<{
  *     artifactId: string,
- *     target: import('../../core/runtime/build-target.js').BuildTarget,
+ *     target: import('../../contracts/build-target.js').BuildTarget,
  *     fileName: string,
  *     path: string,
  *     recordPath: string,
- *     byteDigest: import('../../core/runtime/application-revision.js').Sha256Digest,
+ *     byteDigest: import('../../contracts/application-revision.js').Sha256Digest,
  *     size: number
  *   }>
  * }>} - Exact recursively frozen independent receipt.
@@ -329,11 +329,11 @@ export function parseApplicationPackageReceiptOutput(
  *   artifactCount: number,
  *   artifacts: Array<{
  *     artifactId: string,
- *     target: import('../../core/runtime/build-target.js').BuildTarget,
+ *     target: import('../../contracts/build-target.js').BuildTarget,
  *     fileName: string,
  *     path: string,
  *     recordPath: string,
- *     byteDigest: import('../../core/runtime/application-revision.js').Sha256Digest,
+ *     byteDigest: import('../../contracts/application-revision.js').Sha256Digest,
  *     size: number
  *   }>
  * }>} - Exact recursively frozen package receipt.

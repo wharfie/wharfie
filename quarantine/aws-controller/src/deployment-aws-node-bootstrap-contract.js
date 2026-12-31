@@ -1,4 +1,7 @@
-import { assertSha256Base64Url, sha256Base64Url } from './content-id.js';
+import {
+  assertSha256Base64Url,
+  sha256Base64Url,
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_GECOS,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_GID,

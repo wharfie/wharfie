@@ -1,5 +1,5 @@
-import { CONDITION_TYPE, KEY_TYPE } from '../base.js';
-import envPaths from '../../env-paths.js';
+import { CONDITION_TYPE, KEY_TYPE } from '../../../storage/base.js';
+import envPaths from '../env-paths.js';
 
 /**
  * State table schema:
@@ -9,13 +9,13 @@ import envPaths from '../../env-paths.js';
  * Records:
  * - deployment: string (deployment name)
  * - resource_key: string (resource name, with parent prefix: "parent#child")
- * - status: import('../../../resources/reconcilable.js').StatusEnum
- * - serialized: import('../../../actors/typedefs.js').SerializedBaseResource
+ * - status: import('./reconcilable.js').StatusEnum
+ * - serialized: import('./typedefs.js').SerializedBaseResource
  * - version: string (deployment version)
  */
 
 /**
- * @typedef {import('../base.js').DBClient} DBClient
+ * @typedef {import('../../../storage/base.js').DBClient} DBClient
  */
 
 /**
@@ -30,7 +30,7 @@ const SORT_KEY_NAME = 'resource_key';
 /**
  * @param {string} propertyName - propertyName.
  * @param {any} propertyValue - propertyValue.
- * @returns {import('../base.js').KeyCondition} - Result.
+ * @returns {import('../../../storage/base.js').KeyCondition} - Result.
  */
 function pkEq(propertyName, propertyValue) {
   return {
@@ -44,7 +44,7 @@ function pkEq(propertyName, propertyValue) {
 /**
  * @param {string} propertyName - propertyName.
  * @param {any} propertyValue - propertyValue.
- * @returns {import('../base.js').KeyCondition} - Result.
+ * @returns {import('../../../storage/base.js').KeyCondition} - Result.
  */
 function skBegins(propertyName, propertyValue) {
   return {
@@ -67,7 +67,7 @@ function resourceKeyOf(resource) {
 
 /**
  * @param {any} resource - resource.
- * @returns {import('../../../actors/typedefs.js').DeploymentEnvironmentProperties} - Result.
+ * @returns {import('./typedefs.js').DeploymentEnvironmentProperties} - Result.
  */
 function requireDeployment(resource) {
   let has_deployment = false;
@@ -92,7 +92,7 @@ function requireDeployment(resource) {
 }
 
 /**
- * @param {import('../../../actors/typedefs.js').DeploymentEnvironmentProperties} deployment - deployment.
+ * @param {import('./typedefs.js').DeploymentEnvironmentProperties} deployment - deployment.
  * @param {(deploymentName: string) => string} tableNameResolver - tableNameResolver.
  * @returns {string} - Result.
  */

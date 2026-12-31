@@ -3,13 +3,13 @@ import { describe, expect, it, jest } from '@jest/globals';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../../../src/core/runtime/content-id.js';
-import { createSingleNodeDeploymentIncarnationId } from '../../../../src/core/runtime/single-node-deployment-identity.js';
+} from '../../../../src/contracts/content-id.js';
+import { createSingleNodeDeploymentIncarnationId } from '../../../../src/deployment/single-node-deployment-identity.js';
 
 const PLAN_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-plan.js';
+  '../../../../src/deployment/providers/aws/single-node-plan.js';
 const INTENT_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-provisioning-intent.js';
+  '../../../../src/deployment/providers/aws/single-node-provisioning-intent.js';
 const INTENT_ID_DOMAIN = 'wharfie:aws-single-node-provisioning-intent:v1';
 
 /** @type {jest.Mock<(value: unknown) => Readonly<Record<string, any>>>} */

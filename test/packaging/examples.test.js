@@ -6,15 +6,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { invokeActivity } from '../../../src/app.js';
-import { runLocalApp } from '../../../src/cli/app/local-app.js';
+import { invokeActivity } from '../../src/app.js';
+import { runLocalApp } from '../../src/packaging/application/local-app.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
-} from '../../helpers/isolated-authored-app.js';
+} from '../helpers/isolated-authored-app.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(testDir, '../../..');
+const repoRoot = path.resolve(testDir, '../..');
 const fixtureAppsDir = path.join(repoRoot, 'test', 'fixtures', 'apps');
 const authoredHelloWorldDir = path.join(fixtureAppsDir, 'authored-hello-world');
 /** @type {Array<ReturnType<typeof createIsolatedAuthoredAppFixture>>} */

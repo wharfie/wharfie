@@ -8,11 +8,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createLMDBDB } from '../helpers/db-adapters.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ExecutionLedgerReadyWorkKind } from '../../src/ledger/records/ready-work.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
 
 const APP_ID = 'workflow-activity-lmdb-app';
 const REVISION_ID = `wrv1_${createHash('sha256')

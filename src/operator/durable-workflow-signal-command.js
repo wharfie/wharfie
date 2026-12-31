@@ -1,17 +1,17 @@
 import { Command } from 'commander';
 
-import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
-import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
+import { parseLosslessJson } from '../execution/activities/native-json.js';
+import { RunStatus } from '../ledger/records/execution-ledger-contract.js';
 import {
   WorkflowCursorDisposition,
   assertWorkflowRunId,
-} from '../../lib/ledger/workflow-execution-contract.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { cloneJsonValue } from '../json-value.js';
-import { assertLogicalId } from '../logical-id.js';
-import { signalLocalDurableWorkflow } from '../services/resident-activity-worker.js';
+} from '../ledger/records/workflow-execution-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { cloneJsonValue } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { signalLocalDurableWorkflow } from '../service/resident-activity-worker.js';
 import { inspectExecutionLedgerRun } from './execution-ledger-operator.js';
-import { resolveExecutionLedgerStoreConfiguration } from './execution-ledger-store.js';
+import { resolveExecutionLedgerStoreConfiguration } from '../service/execution-ledger-store.js';
 
 export const DURABLE_WORKFLOW_SIGNAL_RECEIPT_SCHEMA_VERSION = 1;
 export const DURABLE_WORKFLOW_SIGNAL_RECEIPT_KIND =

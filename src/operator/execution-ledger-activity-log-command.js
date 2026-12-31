@@ -5,31 +5,31 @@ import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolComponentFrame,
-} from '../activity-protocol.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../contracts/activity-protocol.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   EXECUTION_LEDGER_ATTEMPT_LOG_DISCLOSURE,
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_CUMULATIVE_PAYLOAD_BYTES,
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_ENTRIES,
-} from '../../lib/ledger/attempt-log.js';
+} from '../ledger/records/attempt-log.js';
 import {
   EXECUTION_LEDGER_ATTEMPT_LOG_PAGE_CURSOR_MAX_BYTES,
   EXECUTION_LEDGER_ATTEMPT_LOG_PAGE_DEFAULT_LIMIT,
   EXECUTION_LEDGER_ATTEMPT_LOG_PAGE_MAX_LIMIT,
   createExecutionLedgerAttemptLogPage,
   parseExecutionLedgerAttemptLogPageCursor,
-} from '../../lib/ledger/attempt-log-page.js';
+} from '../ledger/records/attempt-log-page.js';
 import {
   assertNonnegativeSafeInteger,
   assertPositiveSafeInteger,
-} from '../../lib/ledger/execution-ledger-contract.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
+} from '../ledger/records/execution-ledger-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
 import {
   isMissingReadOnlyStore,
   withExecutionLedger,
-} from './execution-ledger-store.js';
-import { renderTerminalSafeJson } from './terminal-safe-json.js';
+} from '../service/execution-ledger-store.js';
+import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
 
 export const EXECUTION_LEDGER_ACTIVITY_LOG_PAGE_SCHEMA_VERSION = 1;
 export const EXECUTION_LEDGER_ACTIVITY_LOG_PAGE_KIND =

@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 
 import { describe, expect, it } from '@jest/globals';
 
-import { createHetznerApiClientForTest } from '../../src/core/runtime/providers/hetzner/api-client.js';
+import { createHetznerApiClientForTest } from '../../src/deployment/providers/hetzner/api-client.js';
 import { checkHetznerApiContract } from '../../scripts/verify-hetzner-api-contract.js';
 
 /**

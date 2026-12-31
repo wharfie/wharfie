@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createSourceOpsCommand } from '../../../src/cli/cmds/ops.js';
-import { createManualLedgerRunId } from '../../../src/core/runtime/manual-ledger-run.js';
+import { createManualLedgerRunId } from '../../../src/execution/manual-ledger-run.js';
 import { createIsolatedAuthoredAppFixture } from '../../helpers/isolated-authored-app.js';
 import { runCliAsync } from '../../helpers/source-cli.js';
 

@@ -2,14 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import paths from '../paths.js';
-import {
-  LocalStoreBusyError,
-  waitForLocalStore,
-} from '../db/lmdb-holder-lock.js';
-import { assertDomainSeparatedSha256Id } from '../../runtime/content-id.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
-import { getLocalAppStorageLayout } from './local-app-storage-context.js';
+import paths from './paths.js';
+import { LocalStoreBusyError, waitForLocalStore } from './lmdb-holder-lock.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { getLocalAppStorageLayout } from '../host/local-app-storage-context.js';
 import { localPayloadStoreId } from './local-payload-identity.js';
 
 export const DYNAMODB_RVN_COORDINATOR_AUTHORITY_PROFILE = 'dynamodb-rvn-v1';
@@ -29,7 +26,7 @@ const DYNAMODB_TABLE_RESOURCE_ID_PREFIX = 'wdtr1';
 /**
  * Centralized DB configuration for Wharfie core runtime.
  *
- * This module is intentionally the only place in `src/core/lib` that reads
+ * This module is intentionally the only place in `src/storage` that reads
  * Wharfie DB-related environment variables (adapter selection, local paths,
  * durable roots, and fixed runtime table names).
  */
@@ -487,13 +484,13 @@ function mkTempDir(prefix) {
  * Create the fixed provider-backed DynamoDB adapter only after the explicit
  * companion package has loaded.
  * @param {Record<string, any>} options - DynamoDB adapter options.
- * @returns {Promise<import('../db/base.js').DBClient>} - Provider-backed client.
+ * @returns {Promise<import('./base.js').DBClient>} - Provider-backed client.
  */
 async function createDynamoDBClient(options) {
   const [{ default: createDynamoDB }, { loadAwsProviderBindings }] =
     await Promise.all([
-      import('../db/adapters/dynamodb.js'),
-      import('../../runtime/aws-provider-module.js'),
+      import('./adapters/dynamodb.js'),
+      import('../host/aws-provider-module.js'),
     ]);
   const bindings = await loadAwsProviderBindings();
   return createDynamoDB(options, bindings);
@@ -502,7 +499,7 @@ async function createDynamoDBClient(options) {
 /**
  * Create a new DB client based on the resolved general adapter.
  * @param {DBAdapterName} [adapterName] - adapterName.
- * @returns {Promise<import('../db/base.js').DBClient>} - Result.
+ * @returns {Promise<import('./base.js').DBClient>} - Result.
  */
 export async function createDBClient(adapterName = resolveDBAdapterName()) {
   if (adapterName === 'dynamodb') {
@@ -510,12 +507,11 @@ export async function createDBClient(adapterName = resolveDBAdapterName()) {
   }
 
   if (adapterName === 'lmdb') {
-    const { default: createLMDB } = await import('../db/adapters/lmdb.js');
+    const { default: createLMDB } = await import('./adapters/lmdb.js');
     return createLMDB({ path: process.env.WHARFIE_DB_PATH });
   }
 
-  const { default: createVanillaDB } =
-    await import('../db/adapters/vanilla.js');
+  const { default: createVanillaDB } = await import('./adapters/vanilla.js');
 
   if (process.env.NODE_ENV === 'test') {
     // Isolate tests from developer machines by default.
@@ -532,7 +528,7 @@ const LOCAL_STORE_LOCK_RETRY_MS = 25;
 
 // Keep the native adapter lazy and private to DB configuration, including
 // when a long read rechecks its routing after losing a host.
-const loadControlLmdb = () => import('../db/adapters/lmdb.js');
+const loadControlLmdb = () => import('./adapters/lmdb.js');
 
 /**
  * Stop a long native read when its shared lock is blocking a new host.
@@ -545,7 +541,7 @@ export async function yieldToLocalStoreHost(options) {
   const { hasOpenLmdbEnvironment } = await loadControlLmdb();
   if (!hasOpenLmdbEnvironment(options.storePath)) return;
   const { findLocalStoreHost, LocalStoreHostedError } =
-    await import('../../runtime/local-store-host.js');
+    await import('./local-store-host.js');
   if ((await findLocalStoreHost(options)) !== undefined)
     throw new LocalStoreHostedError(
       'Stopped reading this local control store directly because another Wharfie process is waiting to serve it. Retry when that process is ready.',
@@ -559,10 +555,10 @@ export async function yieldToLocalStoreHost(options) {
  * until the deadline and then refused, naming the holder. An open that may
  * route through a store host re-checks for one on every retry, because a
  * holder that has just bound its endpoint takes the lock before it serves.
- * @param {(options: {path: string, readOnly: boolean, holderLock: boolean}) => import('../db/base.js').DBClient | Promise<import('../db/base.js').DBClient>} createLMDB - Adapter factory.
+ * @param {(options: {path: string, readOnly: boolean, holderLock: boolean}) => import('./base.js').DBClient | Promise<import('./base.js').DBClient>} createLMDB - Adapter factory.
  * @param {{path: string, readOnly: boolean}} options - Store and mode.
- * @param {{lockWaitMs: number, signal?: AbortSignal, route?: () => Promise<import('../db/base.js').DBClient | undefined>}} wait - Bound, the caller's stop signal, and how to look for a host again.
- * @returns {Promise<import('../db/base.js').DBClient>} - Locked native client, or a hosted one.
+ * @param {{lockWaitMs: number, signal?: AbortSignal, route?: () => Promise<import('./base.js').DBClient | undefined>}} wait - Bound, the caller's stop signal, and how to look for a host again.
+ * @returns {Promise<import('./base.js').DBClient>} - Locked native client, or a hosted one.
  */
 async function openHeldLmdb(createLMDB, options, wait) {
   const deadline = Date.now() + wait.lockWaitMs;
@@ -595,7 +591,7 @@ async function openHeldLmdb(createLMDB, options, wait) {
  * Create the dedicated durable control-store DB client.
  * @param {DBAdapterName} [adapterName] - Explicit adapter override.
  * @param {{readOnly?: boolean, routeWrites?: boolean, path?: string, ledgerTable?: string, region?: string, lockWaitMs?: number, signal?: AbortSignal}} [options] - Access mode, already-resolved routing, first ledger table to publish with a new local volume, how long a local open waits for a conflicting holder, and a signal that ends that wait. `routeWrites` lets a writable client write through the store's live host instead of refusing beside it; only commands that must change a held store use it.
- * @returns {Promise<import('../db/base.js').DBClient>} - Result.
+ * @returns {Promise<import('./base.js').DBClient>} - Result.
  */
 export async function createControlDBClient(
   adapterName = resolveControlAdapterName(),
@@ -622,14 +618,14 @@ export async function createControlDBClient(
     // another retry loop with a fresh budget when its own host disappears.
     /**
      * @param {boolean} reroute - Install the single read router.
-     * @returns {Promise<import('../db/base.js').DBClient>} - Hosted or native.
+     * @returns {Promise<import('./base.js').DBClient>} - Hosted or native.
      */
     async function open(reroute) {
       const route =
         (readOnly || writable) && !hasOpenLmdbEnvironment(controlPath)
           ? async () => {
               const { connectLocalStoreHost } =
-                await import('../../runtime/local-store-host.js');
+                await import('./local-store-host.js');
               return await connectLocalStoreHost({
                 storePath: controlPath,
                 writable,
@@ -654,8 +650,7 @@ export async function createControlDBClient(
 
   // Explicit vanilla is useful for tests and diagnostics, but is not crash
   // durable: its disk snapshot is written only from close().
-  const { default: createVanillaDB } =
-    await import('../db/adapters/vanilla.js');
+  const { default: createVanillaDB } = await import('./adapters/vanilla.js');
   return createVanillaDB({
     path: controlPath,
     readOnly: options.readOnly === true,
@@ -671,7 +666,7 @@ export async function createControlDBClient(
  * resolves from Wharfie's single verified core-runtime dependency closure.
  * @param {DBAdapterName} [adapterName] - Explicit adapter override.
  * @param {{readOnly?: boolean, path?: string}} [options] - Access mode and already-resolved local root.
- * @returns {Promise<import('../db/base.js').DBClient>} - Dedicated client.
+ * @returns {Promise<import('./base.js').DBClient>} - Dedicated client.
  */
 export async function createApplicationStateDBClient(
   adapterName = resolveApplicationStateAdapterName(),
@@ -719,7 +714,7 @@ export async function createApplicationStateDBClient(
 
   if (normalizedAdapter === 'lmdb') {
     // The resident writes this store too; it is only ever opened natively.
-    const { default: createLMDB } = await import('../db/adapters/lmdb.js');
+    const { default: createLMDB } = await import('./adapters/lmdb.js');
     return await openHeldLmdb(
       createLMDB,
       { path: storePath, readOnly },
@@ -729,15 +724,14 @@ export async function createApplicationStateDBClient(
 
   // Vanilla is an explicit test/diagnostic implementation. A read-only open
   // never writes its in-memory view or creates the resolved root on close.
-  const { default: createVanillaDB } =
-    await import('../db/adapters/vanilla.js');
+  const { default: createVanillaDB } = await import('./adapters/vanilla.js');
   return createVanillaDB({ path: storePath, readOnly });
 }
 
 /**
  * Create a new DB client for the actor runtime state store.
  * @param {DBAdapterName} [adapterName] - adapterName.
- * @returns {Promise<import('../db/base.js').DBClient>} - Result.
+ * @returns {Promise<import('./base.js').DBClient>} - Result.
  */
 export async function createStateDBClient(
   adapterName = resolveStateAdapterName(),
@@ -747,12 +741,11 @@ export async function createStateDBClient(
   }
 
   if (adapterName === 'lmdb') {
-    const { default: createLMDB } = await import('../db/adapters/lmdb.js');
+    const { default: createLMDB } = await import('./adapters/lmdb.js');
     return createLMDB({ path: process.env.WHARFIE_STATE_DB_PATH });
   }
 
-  const { default: createVanillaDB } =
-    await import('../db/adapters/vanilla.js');
+  const { default: createVanillaDB } = await import('./adapters/vanilla.js');
 
   if (process.env.NODE_ENV === 'test') {
     // Isolate tests from developer machines by default.
@@ -763,14 +756,14 @@ export async function createStateDBClient(
   return createVanillaDB({ path: process.env.WHARFIE_STATE_DB_PATH });
 }
 
-/** @type {import('../db/base.js').DBClient | undefined} */
+/** @type {import('./base.js').DBClient | undefined} */
 let _db;
-/** @type {Promise<import('../db/base.js').DBClient> | null} */
+/** @type {Promise<import('./base.js').DBClient> | null} */
 let _initPromise = null;
 
 /**
  * Get the shared singleton DB client (general DB, not the actor state store).
- * @returns {Promise<import('../db/base.js').DBClient>} - Result.
+ * @returns {Promise<import('./base.js').DBClient>} - Result.
  */
 export async function getDB() {
   if (_db) return _db;

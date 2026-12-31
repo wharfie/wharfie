@@ -1,7 +1,7 @@
 import {
   ExecutionLedgerConflictError,
   ExecutionLedgerProjectionError,
-} from '../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/records/execution-ledger-contract.js';
 
 /**
  * Retry only an opaque operational rejection that may represent response
@@ -26,7 +26,7 @@ function isRetryableActivityLogAppendError(error) {
  * Build the host-owned component sink for one durably STARTED physical
  * attempt. Non-log frames remain ordering barriers but are not duplicated
  * into the auxiliary log store.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, attempt: Readonly<Record<string, any>>}} options - Exact durable attempt authority.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, attempt: Readonly<Record<string, any>>}} options - Exact durable attempt authority.
  * @returns {(frame: Readonly<Record<string, any>>) => Promise<void>} - Ordered component sink.
  */
 export function createDurableActivityLogSink(options) {

@@ -8,8 +8,8 @@ import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../src/core/runtime/application-revision.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/application-revision.js';
+import { sha256Base64Url } from '../../../src/contracts/content-id.js';
 import {
   AwsSingleNodeHostRuntimeServiceAccountError,
   AwsSingleNodeHostRuntimeServiceArtifactError,
@@ -18,12 +18,12 @@ import {
   AwsSingleNodeHostRuntimeServiceResponseError,
   createAwsSingleNodeHostRuntimeServiceCommand,
   createAwsSingleNodeHostRuntimeServiceCommandForTest,
-} from '../../src/core/runtime/deployment-aws-host-runtime-service-command.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-service-command.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_GID,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_HOME,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID,
-} from '../../src/core/runtime/deployment-aws-host-runtime-account.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-account.js';
 
 const PROJECTION_ROOT = '/test/wharfie/app/v1';
 const RUNTIME_UID = AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID;

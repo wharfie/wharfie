@@ -1,16 +1,16 @@
 import { Command, InvalidArgumentError } from 'commander';
 
-import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
-import { resolveManifestWorkflowStartBinding } from '../durable-workflow-host.js';
-import { LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE } from '../local-app-storage.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { createWorkflowRunId } from '../../lib/ledger/workflow-execution-contract.js';
-import { LocalServiceSessionActiveError } from '../local-service-session.js';
-import { LocalStoreHeldError } from '../local-store-host.js';
+import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
+import { resolveManifestWorkflowStartBinding } from '../execution/durable-workflow-host.js';
+import { LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE } from '../host/local-app-storage.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { createWorkflowRunId } from '../ledger/records/workflow-execution-contract.js';
+import { LocalServiceSessionActiveError } from '../storage/local-service-session.js';
+import { LocalStoreHeldError } from '../storage/local-store-host.js';
 import {
   runLocalResidentActivityService,
   startLocalDurableManifestWorkflow,
-} from '../services/resident-activity-worker.js';
+} from '../service/resident-activity-worker.js';
 import {
   projectExecutionLedgerRunOutput,
   readExecutionLedgerRunOutput,
@@ -21,7 +21,7 @@ import {
 } from './durable-workflow-start-command.js';
 import { createDurableWorkflowStartReceipt } from './durable-operation-receipt.js';
 import { inspectExecutionLedgerRun } from './execution-ledger-operator.js';
-import { renderTerminalSafeJson } from './terminal-safe-json.js';
+import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 200;
 const DEFAULT_OWNER_RETRY_INTERVAL_MS = 500;
@@ -47,7 +47,7 @@ const STOP_FOLLOWING_STATUSES = new Set([
 
 /**
  * @typedef DurableWorkflowRunExecutionHandle
- * @property {import('../durable-activity-host.js').ManifestActivityExecution} execution - Embedded immutable execution descriptor.
+ * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution resources.
  */
 
@@ -61,15 +61,15 @@ const STOP_FOLLOWING_STATUSES = new Set([
  */
 
 /**
- * @typedef {(execution: import('../durable-activity-host.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowRunCliModuleLoader
+ * @typedef {(execution: import('../service/durable-activity-host.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowRunCliModuleLoader
  */
 
 /**
- * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowRunStarter
+ * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowRunStarter
  */
 
 /**
- * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, foregroundRunId: string, signal: AbortSignal}) => Promise<unknown> | unknown} DurableWorkflowForegroundWorker
+ * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, foregroundRunId: string, signal: AbortSignal}) => Promise<unknown> | unknown} DurableWorkflowForegroundWorker
  */
 
 /**

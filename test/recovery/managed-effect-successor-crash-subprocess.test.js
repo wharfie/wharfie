@@ -9,44 +9,44 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
 import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   createApplicationStateBusinessKey,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
+} from '../../src/ledger/destinations/application-state.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
 import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   AttemptStatus,
   EffectStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
-import { createBuiltinManagedEffectCatalog } from '../../src/core/runtime/effects/builtin-catalog.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/ledger/destinations/application-state-effect.js';
+import { createBuiltinManagedEffectCatalog } from '../../src/execution/builtin-catalog.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { executeManagedEffectSuccessorRun } from '../../src/core/runtime/managed-effect-successor.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { executeManagedEffectSuccessorRun } from '../../src/execution/managed-effect-successor.js';
 import {
   reconcileExecutionLedgerEffect,
   recoverExecutionLedgerRun,
-} from '../../src/core/runtime/operator/execution-ledger-operator.js';
+} from '../../src/operator/execution-ledger-operator.js';
 import {
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
-} from '../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../src/service/execution-ledger-store.js';
 
 const CHILD_PATH = fileURLToPath(
   new URL(
@@ -422,7 +422,7 @@ async function executeAuthorizedTarget(fixture, handoff) {
  * to infer takeover from an old timestamp or a missing process.
  * @param {SuccessorCrashFixture} fixture
  * @param {ChildExit & {message: Record<string, any>}} crashed
- * @returns {Promise<import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot>}
+ * @returns {Promise<import('../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot>}
  */
 async function releaseKnownStoppedCoordinator(fixture, crashed) {
   assert.deepEqual(

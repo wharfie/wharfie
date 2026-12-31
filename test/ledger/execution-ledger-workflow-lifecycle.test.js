@@ -16,21 +16,21 @@ import {
   InvocationStatus,
   RunStatus,
   createExecutionLedger as createProductionExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ExecutionLedgerReadyWorkKind } from '../../src/ledger/records/ready-work.js';
 import {
   createExecutionLedgerRunDirectoryScope,
   getExecutionLedgerRunDirectorySortKey,
-} from '../../src/core/lib/ledger/run-directory.js';
-import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../src/core/lib/ledger/managed-effect-successor-contract.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/run-directory.js';
+import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../src/ledger/records/managed-effect-successor-contract.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
-} from '../../src/core/runtime/activity-protocol.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/contracts/activity-protocol.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 
 const APP_ID = 'workflow-lifecycle-app';
 const REVISION_ID = `wrv1_${createHash('sha256')
@@ -201,7 +201,7 @@ async function claimAndStartWorkflowActivity(
 /**
  * Rewrite a rejected delivery and all of its content-bound per-run records so
  * only semantic classification verification can detect the contradiction.
- * @param {import('../../src/core/lib/db/base.js').DBClient} db - DB adapter.
+ * @param {import('../../src/storage/base.js').DBClient} db - DB adapter.
  * @param {string} tableName - Ledger table.
  * @param {string} runId - Workflow run identity.
  * @param {string} deliveryId - Rejected delivery identity.
@@ -1652,7 +1652,7 @@ for (const adapter of getAdapterMatrix()) {
         const ledger = createExecutionLedger({
           db: {
             ...db,
-            /** @param {import('../../src/core/lib/db/base.js').QueryParams} params - Run partition read. */
+            /** @param {import('../../src/storage/base.js').QueryParams} params - Run partition read. */
             async query(params) {
               if (commits > 0) {
                 commits -= 1;
@@ -1726,7 +1726,7 @@ for (const adapter of getAdapterMatrix()) {
         let injectWinner = true;
         const racingDb = {
           ...db,
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params - Losing accepted transaction. */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params - Losing accepted transaction. */
           async transactionWrite(params) {
             if (injectWinner) {
               injectWinner = false;

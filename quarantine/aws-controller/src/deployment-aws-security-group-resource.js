@@ -23,8 +23,8 @@ import {
 import { getAwsSingleNodeVpcStateDigest } from './deployment-aws-vpc-resource.js';
 import { validateDeploymentHead } from './deployment-head.js';
 import { validateDeploymentPlanContext } from './deployment-plan.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentResourceBinding,
   validateOwnershipNonce,

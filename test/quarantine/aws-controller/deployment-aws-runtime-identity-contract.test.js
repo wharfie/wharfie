@@ -26,18 +26,18 @@ import {
   getAwsSingleNodeRuntimeRoleTrustPolicy,
   validateAwsSingleNodeRuntimePolicy,
   validateAwsSingleNodeRuntimeRoleTrustPolicy,
-} from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   DEPLOYMENT_CONTROL_TABLE_NAME,
   getDeploymentControlHeadRecordKey,
   getDeploymentControlHostActivationAuthorityRecordKey,
-} from '../../src/core/runtime/deployment-control-table.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { createDeploymentIncarnationId } from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-control-table.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { createDeploymentIncarnationId } from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 const RUNTIME_ROLE_ID = 'AROA1234567890EXAMPLE';
 const INSTANCE_PROFILE_ID = 'AIPA1234567890EXAMPLE';

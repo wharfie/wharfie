@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_ACTION_ID_PREFIX,
   DEPLOYMENT_PROVIDER_RESOURCE_ID_MAX_BYTES,
@@ -10,7 +10,7 @@ import {
   createOwnershipNonce,
   validateDeploymentResourceBinding,
   validateProviderResourceId,
-} from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 const INVALID_PROVIDER_RESOURCE_ID_MESSAGE = `providerResourceId must be a nonempty JSON-stable printable ASCII provider resource ID without spaces, quotes, or backslashes and must not exceed ${DEPLOYMENT_PROVIDER_RESOURCE_ID_MAX_BYTES} bytes.`;
 

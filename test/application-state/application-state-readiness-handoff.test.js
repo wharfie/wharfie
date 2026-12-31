@@ -10,18 +10,18 @@ import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
   createControlDBClient,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   applicationStateCoordinatorRecordConditions,
   createApplicationStateCoordinatorAuthorityKey,
   createApplicationStateCoordinatorAuthorityRecord,
-} from '../../src/core/lib/db/tables/application-state-authority.js';
+} from '../../src/ledger/destinations/application-state-authority.js';
 import {
   APPLICATION_STATE_READINESS_SORT_KEY,
   applicationStateReadinessAuthority,
   applicationStateReadinessDestination,
   createApplicationStateReadinessStore,
-} from '../../src/core/lib/db/tables/application-state-readiness.js';
+} from '../../src/ledger/destinations/application-state-readiness.js';
 import {
   APPLICATION_STATE_KEY_NAME,
   APPLICATION_STATE_SORT_KEY_NAME,
@@ -30,25 +30,25 @@ import {
   ApplicationStateCoordinatorAuthorityStaleError,
   createApplicationStateRetirementAbsenceFence,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
-import { createBuiltinManagedEffectCatalog } from '../../src/core/runtime/effects/builtin-catalog.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/ledger/destinations/application-state-effect.js';
+import { createBuiltinManagedEffectCatalog } from '../../src/execution/builtin-catalog.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
-} from '../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/execution/manual-ledger-run.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionWriteParams} Transaction */
-/** @typedef {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken} Authority */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
+/** @typedef {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthorityToken} Authority */
 
 const APP_ID = 'application-state-readiness-handoff';
 const CONTROL_TABLE_NAME = 'application-state-readiness-handoff-control';
@@ -58,7 +58,7 @@ const ACTOR = Object.freeze({ kind: 'test', id: 'readiness-handoff' });
 const STORE_ID = fixtureId('was', 'retained-store');
 const OTHER_STORE_ID = fixtureId('was', 'replacement-store');
 const APPLICATION_STATE_STORE_IMPORT =
-  '../../src/core/runtime/application-state-store.js';
+  '../../src/application-state/application-state-store.js';
 
 /** @type {Array<() => Promise<void>>} */
 let cleanups = [];
@@ -104,7 +104,7 @@ jest.unstable_mockModule(APPLICATION_STATE_STORE_IMPORT, () => ({
   openApplicationStateDB,
 }));
 const { prepareApplicationStateReadiness } =
-  await import('../../src/core/runtime/application-state-readiness.js');
+  await import('../../src/application-state/application-state-readiness.js');
 
 afterEach(async () => {
   const scopes = openedDestinations;
@@ -726,7 +726,7 @@ describe('application-state readiness handoff over real separate LMDB stores', (
     const staleControlDb = {
       ...harness.controlDb,
       async get(
-        /** @type {import('../../src/core/lib/db/base.js').GetParams} */ params,
+        /** @type {import('../../src/storage/base.js').GetParams} */ params,
       ) {
         const retained = await harness.controlDb.get(params);
         if (

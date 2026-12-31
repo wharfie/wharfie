@@ -1,16 +1,16 @@
 import {
   assertCoordinatorAuthorityCurrent,
   assertCoordinatorAuthorityToken,
-} from '../lib/db/tables/coordinator-authority.js';
-import { assertLogicalId } from './logical-id.js';
+} from '../ledger/coordinator-authority.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 
 /**
  * Snapshot the exact coordinator held by a writable host before it opens a
  * catalog binding. The control read only refuses already-observed loss of
  * authority; destination-local transaction fencing remains independent and
  * cannot be made atomic with this read across the two stores.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, controlContext: {db: import('../lib/db/base.js').DBClient, tableName: string}}} options - Already-owned production capabilities.
- * @returns {Promise<import('../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken>} - Captured token, never a replacement read from current state.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, appId: string, controlContext: {db: import('../storage/base.js').DBClient, tableName: string}}} options - Already-owned production capabilities.
+ * @returns {Promise<import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken>} - Captured token, never a replacement read from current state.
  */
 export async function resolveApplicationStateCoordinatorAuthority(options) {
   const candidate =

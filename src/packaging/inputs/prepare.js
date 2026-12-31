@@ -2,18 +2,18 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { defineApp } from '../../../app.js';
-import { isSea } from '../../../core/lib/node-sea.js';
-import { WHARFIE_VERSION } from '../../../core/lib/version.js';
-import { validateAppManifest } from '../../../core/runtime/app-manifest.js';
-import { sha256Base64Url } from '../../../core/runtime/content-id.js';
-import { inspectHelpers } from '../../../core/runtime/package-input-helpers.js';
+import { defineApp } from '../../app.js';
+import { isSea } from '../../host/node-sea.js';
+import { WHARFIE_VERSION } from '../../host/version.js';
+import { validateAppManifest } from '../../contracts/app-manifest.js';
+import { sha256Base64Url } from '../../contracts/content-id.js';
+import { inspectHelpers } from '../../host/package-input-helpers.js';
 import {
   PACKAGE_INPUT_FILE,
   PACKAGE_INPUT_HEADER,
-} from '../../../core/runtime/package-input-receipt.js';
-import { compileApplicationRevision } from '../compile-application-revision.js';
-import { compileAppManifest } from '../load-app.js';
+} from '../../contracts/package-input-receipt.js';
+import { compileApplicationRevision } from '../revision/compile-application-revision.js';
+import { compileAppManifest } from '../revision/load-app.js';
 import { bundleInputs } from './bundle.js';
 import { DECLARATION_FILE, parseDeclaration } from './declaration.js';
 import { materializeDependencies } from './dependencies.js';

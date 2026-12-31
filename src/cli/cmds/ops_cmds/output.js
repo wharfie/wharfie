@@ -1,4 +1,4 @@
-import { createExecutionLedgerRunOutputCommand } from '../../../core/runtime/operator/execution-ledger-run-output-command.js';
+import { createExecutionLedgerRunOutputCommand } from '../../../operator/execution-ledger-run-output-command.js';
 
 /**
  * Build the source sensitive run-output command. Historical reads accept an

@@ -106,7 +106,7 @@ class NeverCreatedEvidenceTests(unittest.TestCase):
                          soak={'startedAt': 1800000000000, 'durationMs': 172800000}))
         script = '''
 import { readFileSync } from 'node:fs';
-import { createCanonicalJsonSha256Id } from './src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from './src/contracts/content-id.js';
 const runs = JSON.parse(readFileSync(0, 'utf8'));
 console.log(JSON.stringify(runs.map(value => createCanonicalJsonSha256Id({
   domain: 'wharfie:live-deployment-run:v1', prefix: 'wlrs1', value,

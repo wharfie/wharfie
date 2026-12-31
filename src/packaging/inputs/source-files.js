@@ -6,7 +6,7 @@ import {
   indexJavaScriptScopes,
   resolveJavaScriptBinding,
   walkJavaScriptAst,
-} from '../compile-application-revision.js';
+} from '../revision/compile-application-revision.js';
 
 /** @typedef {Record<string, any>} AstNode */
 

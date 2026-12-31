@@ -2,18 +2,18 @@
 
 import { isIPv4 } from 'node:net';
 
-import { validateBuildTarget } from './build-target.js';
+import { validateBuildTarget } from '../contracts/build-target.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../contracts/content-id.js';
+import { cloneJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 
 export const SINGLE_NODE_DEPLOYMENT_INTENT_SCHEMA_VERSION = 1;
 export const SINGLE_NODE_DEPLOYMENT_INTENT_KIND = 'singleNodeDeploymentIntent';

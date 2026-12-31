@@ -1,14 +1,14 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
 import {
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../src/contracts/content-id.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../src/deployment/deployment-profile.js';
 import {
   DEPLOYMENT_REVISION_ID_DOMAIN,
   DEPLOYMENT_REVISION_ID_PREFIX,
@@ -16,7 +16,7 @@ import {
   createRunningDeploymentRevision,
   validateDeploymentRevision,
   validateRunningDeploymentRevisionContext,
-} from '../../src/core/runtime/deployment-revision.js';
+} from '../../src/deployment/deployment-revision.js';
 
 const target = {
   nodeVersion: '24.13.1',

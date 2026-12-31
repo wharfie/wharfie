@@ -3,16 +3,13 @@ import semver from 'semver';
 import {
   validateDependencyLockInput,
   validateSha256Digest,
-} from '../../../runtime/application-revision.js';
-import {
-  getBuildTargetId,
-  validateBuildTarget,
-} from '../../../runtime/build-target.js';
+} from '../application-revision.js';
+import { getBuildTargetId, validateBuildTarget } from '../build-target.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from '../../../runtime/canonical-order.js';
-import { cloneJsonObject } from '../../../runtime/json-value.js';
+} from '../canonical-order.js';
+import { cloneJsonObject } from '../json-value.js';
 import {
   digestFrozenDependencyClosurePlan,
   validateFrozenDependencyClosurePlan,
@@ -39,7 +36,7 @@ export const CORE_RUNTIME_DEPENDENCY_ROOT = Object.freeze({
  * emitting an artifact that fails during bootstrap would be misleading.
  * @param {unknown} value - Candidate target.
  * @param {string} [valuePath] - Human-readable target label.
- * @returns {import('../../../runtime/build-target.js').BuildTarget} - Supported exact target.
+ * @returns {import('../build-target.js').BuildTarget} - Supported exact target.
  */
 export function assertCoreRuntimeDependencyTargetSupported(
   value,
@@ -81,12 +78,12 @@ const NPM_PACKAGE_NAME_PATTERN =
  * @property {3} schemaVersion - Strict document schema version.
  * @property {'coreRuntimeDependencyClosure'} kind - Fixed document kind.
  * @property {'localDurableStorage'} purpose - Fixed runtime use shared by control and application data stores.
- * @property {import('../../../runtime/build-target.js').BuildTarget} target - Exact target.
+ * @property {import('../build-target.js').BuildTarget} target - Exact target.
  * @property {CoreRuntimeDependencyRoot[]} roots - Exact root packages.
- * @property {import('../../../runtime/application-revision.js').LockedInputDescriptor} dependencyLockInput - Core-owned frozen lock receipt.
- * @property {import('../../../runtime/application-revision.js').Sha256Digest} closureDigest - Target-specific semantic closure receipt.
+ * @property {import('../application-revision.js').LockedInputDescriptor} dependencyLockInput - Core-owned frozen lock receipt.
+ * @property {import('../application-revision.js').Sha256Digest} closureDigest - Target-specific semantic closure receipt.
  * @property {Readonly<Record<string, any>>} plan - Full canonical target closure plan.
- * @property {{assetName: string, digest: import('../../../runtime/application-revision.js').Sha256Digest}} archive - Exact SEA archive asset receipt.
+ * @property {{assetName: string, digest: import('../application-revision.js').Sha256Digest}} archive - Exact SEA archive asset receipt.
  */
 
 /**

@@ -2,18 +2,18 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { CONDITION_TYPE } from '../base.js';
+import { CONDITION_TYPE } from '../../storage/base.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../../runtime/content-id.js';
+} from '../../contracts/content-id.js';
 import {
   assertWellFormedJsonText,
   cloneJsonObject,
   cloneJsonValue,
-} from '../../../runtime/json-value.js';
-import { assertLedgerOpaqueId } from '../../ledger/record-key.js';
-import { assertCoordinatorAuthorityToken } from './coordinator-authority.js';
+} from '../../contracts/json-value.js';
+import { assertLedgerOpaqueId } from '../records/record-key.js';
+import { assertCoordinatorAuthorityToken } from '../coordinator-authority.js';
 import {
   ApplicationStateCoordinatorAuthorityConflictError,
   ApplicationStateCoordinatorAuthorityStaleError,
@@ -214,7 +214,7 @@ export function createApplicationStateRetirementKey(storeId) {
   });
 }
 
-/** @param {string} storeId - Physical store identity. @returns {import('../base.js').TransactionConditionCheck} - Exact whole-store retirement-absence fence. */
+/** @param {string} storeId - Physical store identity. @returns {import('../../storage/base.js').TransactionConditionCheck} - Exact whole-store retirement-absence fence. */
 export function createApplicationStateRetirementAbsenceFence(storeId) {
   const key = createApplicationStateRetirementKey(storeId);
   return {
@@ -975,7 +975,7 @@ export function validateApplicationStateNotAppliedResolutionRecord(value) {
 
 /**
  * Create the provider-neutral physical v2 application-state table.
- * @param {{db: import('../base.js').DBClient, tableName: string, createStoreId?: () => string, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot}} options - Exact dependencies.
+ * @param {{db: import('../../storage/base.js').DBClient, tableName: string, createStoreId?: () => string, coordinatorAuthority?: import('../coordinator-authority.js').CoordinatorAuthorityToken | import('../coordinator-authority.js').CoordinatorAuthoritySnapshot}} options - Exact dependencies.
  */
 export function createApplicationStateTable(options) {
   if (!options?.db || typeof options.db.transactionWrite !== 'function') {
@@ -1175,7 +1175,7 @@ export function createApplicationStateTable(options) {
     return activation;
   }
 
-  /** @param {{storeId: string, namespace: string}} scope - Exact store scope. @returns {import('../base.js').TransactionConditionCheck} - Retirement-absence mutation guard. */
+  /** @param {{storeId: string, namespace: string}} scope - Exact store scope. @returns {import('../../storage/base.js').TransactionConditionCheck} - Retirement-absence mutation guard. */
   function retirementAbsentCondition(scope) {
     return createApplicationStateRetirementAbsenceFence(scope.storeId);
   }
@@ -1490,7 +1490,7 @@ export function createApplicationStateTable(options) {
     return retained;
   }
 
-  /** @param {Readonly<Record<string, any>>} retirement - Verified retirement. @returns {import('../base.js').KeyCondition[]} - Exact CAS conditions. */
+  /** @param {Readonly<Record<string, any>>} retirement - Verified retirement. @returns {import('../../storage/base.js').KeyCondition[]} - Exact CAS conditions. */
   function retirementRecordConditions(retirement) {
     return Object.keys(retirement).map((propertyName) => ({
       conditionType: CONDITION_TYPE.EQUALS,
@@ -1499,7 +1499,7 @@ export function createApplicationStateTable(options) {
     }));
   }
 
-  /** @param {Readonly<Record<string, any>>} activation - Verified activation. @returns {import('../base.js').KeyCondition[]} - Exact CAS conditions. */
+  /** @param {Readonly<Record<string, any>>} activation - Verified activation. @returns {import('../../storage/base.js').KeyCondition[]} - Exact CAS conditions. */
   function activationRecordConditions(activation) {
     return Object.keys(activation).map((propertyName) => ({
       conditionType: CONDITION_TYPE.EQUALS,
@@ -1743,7 +1743,7 @@ export function createApplicationStateTable(options) {
     }
   }
 
-  /** @param {import('../base.js').TransactionWriteParams} params - Destination mutation. @param {{storeId: string, namespace: string}} scope - Snapshotted mutation scope. @returns {Promise<void>} - Atomic locally fenced write. */
+  /** @param {import('../../storage/base.js').TransactionWriteParams} params - Destination mutation. @param {{storeId: string, namespace: string}} scope - Snapshotted mutation scope. @returns {Promise<void>} - Atomic locally fenced write. */
   async function writeWithCoordinatorFence(params, scope) {
     await db.transactionWrite({
       ...params,
@@ -1879,7 +1879,7 @@ export function createApplicationStateTable(options) {
     return resolution;
   }
 
-  /** @param {string} destinationEffectId - Destination identity. @returns {import('../base.js').TransactionConditionCheck} - Resolution-absence transaction guard. */
+  /** @param {string} destinationEffectId - Destination identity. @returns {import('../../storage/base.js').TransactionConditionCheck} - Resolution-absence transaction guard. */
   function resolutionAbsentCondition(destinationEffectId) {
     const key = createApplicationStateResolutionKey(destinationEffectId);
     return {
@@ -1896,7 +1896,7 @@ export function createApplicationStateTable(options) {
     };
   }
 
-  /** @param {string} destinationEffectId - Destination identity. @returns {import('../base.js').TransactionConditionCheck} - Receipt-absence transaction guard. */
+  /** @param {string} destinationEffectId - Destination identity. @returns {import('../../storage/base.js').TransactionConditionCheck} - Receipt-absence transaction guard. */
   function receiptAbsentCondition(destinationEffectId) {
     const key = createApplicationStateReceiptKey(destinationEffectId);
     return {
@@ -1913,7 +1913,7 @@ export function createApplicationStateTable(options) {
     };
   }
 
-  /** @returns {import('../base.js').TransactionConditionCheck} - Store identity transaction guard. */
+  /** @returns {import('../../storage/base.js').TransactionConditionCheck} - Store identity transaction guard. */
   function identityCondition(
     /** @type {string} */ storeId,
     /** @type {string} */ identityDigest,

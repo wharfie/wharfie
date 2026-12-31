@@ -1,15 +1,15 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createAwsProviderScope } from '../../../../src/core/runtime/deployment-provider-scope.js';
+import { createAwsProviderScope } from '../../../../src/deployment/deployment-provider-scope.js';
 import {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
-} from '../../../../src/core/runtime/providers/aws/single-node-evidence.js';
+} from '../../../../src/deployment/providers/aws/single-node-evidence.js';
 
 const JOURNAL_IMPORT =
-  '../../../../src/core/runtime/single-node-deployment-journal.js';
+  '../../../../src/deployment/single-node-deployment-journal.js';
 const STATUS_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-status.js';
+  '../../../../src/deployment/providers/aws/single-node-status.js';
 
 /** @type {jest.Mock<(value: unknown) => Readonly<Record<string, any>>>} */
 const validateSingleNodeDeploymentJournal = jest.fn(

@@ -6,7 +6,7 @@ import {
   createWorkflowPlanId,
   createWorkflowRunId,
   normalizeWorkflowPlanPayload,
-} from '../lib/ledger/workflow-execution-contract.js';
+} from '../ledger/records/workflow-execution-contract.js';
 import { ActivityWorkerStartError } from './activity-worker-guard.js';
 import {
   bootManifestActivityAttempt,
@@ -15,8 +15,8 @@ import {
   invokeManifestActivityAttemptWithStart,
   resolveManifestActivityExecutionBinding,
 } from './app-runs.js';
-import { cloneJsonObject, cloneJsonValue } from './json-value.js';
-import { validateWorkflowDefinition } from './workflow-definition.js';
+import { cloneJsonObject, cloneJsonValue } from '../contracts/json-value.js';
+import { validateWorkflowDefinition } from '../contracts/workflow-definition.js';
 import { runWorkflowLedgerActivity } from './workflow-ledger-run.js';
 
 const WORKFLOW_START_TRANSITION_ID = 'workflow-start';
@@ -101,7 +101,7 @@ export function resolveManifestWorkflowActivityBinding(options) {
  * Persist one exact manifest workflow start without executing user code. The
  * caller must hold the app mutation owner; source and packaged command hosts
  * share this boundary.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('./durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}}} options - Immutable workflow start request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('../service/durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}}} options - Immutable workflow start request.
  * @returns {Promise<Readonly<{appId: string, revisionId: string, workflowId: string, planId: string, idempotencyKey: string, runId: string, outcome: Record<string, any>}>>} - Durable start result.
  */
 export async function startDurableManifestWorkflow(options) {
@@ -187,7 +187,7 @@ export async function startDurableManifestWorkflow(options) {
  * Execute one exact persisted workflow activation against the workflow plan
  * sealed into the selected source or embedded revision. No managed-effect
  * handler is installed: workflow attempt effects remain deliberately closed.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('./durable-activity-host.js').ManifestActivityExecution, runId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: import('./workflow-ledger-run.js').WorkflowLedgerOwnerCancellation, registerActiveWorkflowCancellationPort?: import('./workflow-ledger-run.js').WorkflowLedgerActiveCancellationPortRegistrar, createFencingToken?: () => string}} options - Exact resident workflow activation.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('../service/durable-activity-host.js').ManifestActivityExecution, runId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: import('./workflow-ledger-run.js').WorkflowLedgerOwnerCancellation, registerActiveWorkflowCancellationPort?: import('./workflow-ledger-run.js').WorkflowLedgerActiveCancellationPortRegistrar, createFencingToken?: () => string}} options - Exact resident workflow activation.
  * @returns {Promise<WorkflowActivityResult>} - Durable activation result.
  */
 export async function runPersistedDurableManifestWorkflowActivity(options) {
@@ -265,7 +265,7 @@ export async function runPersistedDurableManifestWorkflowActivity(options) {
   // Start the worker before claiming. Once an attempt is recorded as started,
   // losing its worker leaves an unknown outcome that fences later writers. A
   // worker that has not received the bundle cannot have run application code.
-  /** @type {import('../resources/builds/function.js').BootedActivityAttempt | undefined} */
+  /** @type {import('./activities/function.js').BootedActivityAttempt | undefined} */
   let booted;
   let startFailed = false;
   if (!admissionSignal?.aborted) {

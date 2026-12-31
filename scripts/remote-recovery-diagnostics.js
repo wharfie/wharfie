@@ -13,7 +13,7 @@
  * Keep only bounded diagnostics for the proof's two public service commands.
  * @param {string} remotePath - Exact proof-owned artifact path.
  * @param {unknown} request - Request already validated by the real transport.
- * @param {import('../src/core/runtime/bounded-process.js').BoundedProcessOutcome} outcome - Real bounded process result.
+ * @param {import('../src/host/bounded-process.js').BoundedProcessOutcome} outcome - Real bounded process result.
  * @returns {RemoteRecoveryServiceFailure|null} - Allowed failure context only.
  */
 export function remoteRecoveryServiceFailureContext(

@@ -5,54 +5,54 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { workloadProgress } from '../../src/app.js';
-import { withLocalAppStorageLayout } from '../../src/core/lib/config/local-app-storage-context.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
+import { withLocalAppStorageLayout } from '../../src/host/local-app-storage-context.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../../src/ledger/schedule-control.js';
 import {
   createScheduleOccurrenceId,
   createScheduleRunCause,
-} from '../../src/core/lib/ledger/schedule-occurrence.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/schedule-occurrence.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   createWorkloadScan,
   observeWorkloadRun,
   summarizeWorkloads,
-} from '../../src/core/lib/ledger/workload-health.js';
-import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
+} from '../../src/ledger/records/workload-health.js';
+import { createProgram } from '../../src/cli/packaged/index.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
+import { runNodeActivityAttempt } from '../../src/contracts/activity-attempt.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/execution/app-runs.js';
 import {
   createApplicationRevision,
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../src/core/runtime/application-revision.js';
-import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
-import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest-schedule-binding.js';
+} from '../../src/contracts/application-revision.js';
+import { createLocalAppStorageLayout } from '../../src/host/local-app-storage.js';
+import { resolveManifestScheduleBindings } from '../../src/execution/manifest-schedule-binding.js';
 import {
   createManualLedgerRunId,
   runManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { summarizeOperatorWork } from '../../src/core/runtime/operator/operator-status-work.js';
-import { createResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
-import { readWorkloadProgress } from '../../src/core/runtime/workload-progress.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
+import { summarizeOperatorWork } from '../../src/operator/operator-status-work.js';
+import { createResidentScheduleObserver } from '../../src/service/resident-schedule-observer.js';
+import { readWorkloadProgress } from '../../src/contracts/workload-progress.js';
 import {
   requestWorkflowLedgerRunCancellation,
   runWorkflowLedgerActivity,
-} from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/execution/workflow-ledger-run.js';
 
-/** @typedef {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} Ledger */
+/** @typedef {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} Ledger */
 
 // Every write syncs to disk, which is slow on a busy machine.
 jest.setTimeout(60_000);
@@ -120,7 +120,7 @@ function build(appContract, source = 'A') {
   return {
     revisionId,
     execution:
-      /** @type {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} */ ({
+      /** @type {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} */ ({
         kind: 'embedded',
         manifest: { ...appContract, targets: [target] },
         embeddedRevision: {

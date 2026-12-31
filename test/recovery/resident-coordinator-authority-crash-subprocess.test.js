@@ -8,21 +8,21 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
 import {
   CoordinatorAuthorityStaleError,
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   CoordinatorQuiescenceBarrierState,
   createCoordinatorQuiescenceBarrier,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createResidentReplacementInputReceipt } from '../../src/core/runtime/resident-replacement-input.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createResidentReplacementInputReceipt } from '../../src/service/resident-replacement-input.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createTestApplicationStateHistory,
   createTestApplicationStateTransport,
@@ -233,7 +233,7 @@ describe('resident coordinator authority process crash', () => {
       let predecessor;
       /** @type {CrashChild | undefined} */
       let successor;
-      /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
+      /** @type {import('../../src/storage/base.js').DBClient | undefined} */
       let heldDb;
       let retainFixture = false;
       try {

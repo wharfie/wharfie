@@ -1,22 +1,22 @@
-import { assertApplicationRevisionId } from './application-revision.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { visitExecutionLedgerHistory } from './execution-ledger-history-inventory.js';
+} from '../contracts/content-id.js';
+import { visitExecutionLedgerHistory } from '../ledger/execution-ledger-history-inventory.js';
 import {
   APPLICATION_STATE_ADAPTER_DESCRIPTOR,
   APPLICATION_STATE_CAPABILITY,
   APPLICATION_STATE_SUBSTANTIATED_REPLAY_PROPERTIES,
   APPLICATION_STATE_VERIFIER_DESCRIPTOR,
   normalizeApplicationStateDestination,
-} from './effects/application-state.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
+} from '../ledger/destinations/application-state-effect.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   EffectStatus,
   EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
@@ -35,9 +35,9 @@ import {
   normalizeEffectVerifierDescriptor,
   normalizePayloadReference,
   normalizeReplayProperties,
-} from '../lib/ledger/execution-ledger-contract.js';
-import { normalizeManagedEffectSuccessorAuthorization } from '../lib/ledger/managed-effect-successor-contract.js';
-import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
+} from '../ledger/records/execution-ledger-contract.js';
+import { normalizeManagedEffectSuccessorAuthorization } from '../ledger/records/managed-effect-successor-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
 
 export const APPLICATION_STATE_HISTORY_CHECKPOINT_SCHEMA_VERSION = 1;
 export const APPLICATION_STATE_HISTORY_CHECKPOINT_KIND =
@@ -630,7 +630,7 @@ export function assertSettledApplicationStateHistory(value) {
 /**
  * Inventory every verified run and bind all built-in application-state effect
  * projections plus authorization-only successor targets into one digest.
- * @param {{ledger: Pick<import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, 'listRuns'|'rebuildRun'>, appId: string, signal?: AbortSignal}} options - Complete verified history scope.
+ * @param {{ledger: Pick<import('../ledger/execution-ledger.js').ExecutionLedgerStore, 'listRuns'|'rebuildRun'>, appId: string, signal?: AbortSignal}} options - Complete verified history scope.
  * @returns {Promise<ReturnType<typeof validateApplicationStateHistoryCheckpoint>>} - Immutable strict checkpoint summary.
  */
 export async function inventoryApplicationStateHistory(options) {

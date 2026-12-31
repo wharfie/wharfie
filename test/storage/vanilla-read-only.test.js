@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import createVanillaDB, {
   VANILLA_DATABASE_INTEGRITY_ERROR_CODE,
   VanillaDatabaseIntegrityError,
-} from '../../src/core/lib/db/adapters/vanilla.js';
+} from '../../src/storage/adapters/vanilla.js';
 
 /** @type {string[]} */
 const temporaryDirectories = [];

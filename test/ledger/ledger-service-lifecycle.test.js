@@ -6,23 +6,23 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
 import {
   createApplicationStateReadinessFence,
   createApplicationStateReadinessStore,
-} from '../../src/core/lib/db/tables/application-state-readiness.js';
+} from '../../src/ledger/destinations/application-state-readiness.js';
 import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityFence,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   LocalApplicationActivationDestination,
   LocalApplicationAdmissionClosedError,
   createLocalApplicationActivation,
-} from '../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../src/ledger/local-application-activation.js';
 import {
   LEDGER_SERVICE_LIFECYCLE_RECORD_KIND,
   LEDGER_SERVICE_LIFECYCLE_SCHEMA_VERSION,
@@ -37,9 +37,9 @@ import {
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
   getLedgerServiceLifecyclePartitionKey,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { normalizeApplicationStateDestination } from '../../src/core/runtime/effects/application-state.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
+import { normalizeApplicationStateDestination } from '../../src/ledger/destinations/application-state-effect.js';
 import { createMockedDynamoDB } from '../helpers/db-adapters.js';
 
 const APP_ID = 'demo';
@@ -56,7 +56,7 @@ const OTHER_PRINCIPAL_ID = 'other-developer';
 const READINESS_ADAPTERS = ['vanilla', 'mocked DynamoDB'];
 
 /** @typedef {Awaited<ReturnType<typeof createReadinessHarness>>} ReadinessHarness */
-/** @typedef {{beforeGet?: (input: import('../../src/core/lib/db/base.js').GetParams) => Promise<void>, beforeTransaction?: (input: import('../../src/core/lib/db/base.js').TransactionWriteParams) => Promise<void>, applicationStateReadiness?: unknown}} ReadinessObservationOptions */
+/** @typedef {{beforeGet?: (input: import('../../src/storage/base.js').GetParams) => Promise<void>, beforeTransaction?: (input: import('../../src/storage/base.js').TransactionWriteParams) => Promise<void>, applicationStateReadiness?: unknown}} ReadinessObservationOptions */
 
 /** @type {Array<() => Promise<void>>} */
 const cleanups = [];
@@ -100,7 +100,7 @@ function createStartInput(overrides = {}) {
   };
 }
 
-/** @param {import('../../src/core/lib/db/base.js').DBClient} db */
+/** @param {import('../../src/storage/base.js').DBClient} db */
 async function installThroughActivating(db) {
   const activation = createLocalApplicationActivation({
     db,
@@ -241,7 +241,7 @@ function observeReadinessLifecycle(harness, options = {}) {
     ...harness.db,
     get: jest.fn(
       async (
-        /** @type {import('../../src/core/lib/db/base.js').GetParams} */ input,
+        /** @type {import('../../src/storage/base.js').GetParams} */ input,
       ) => {
         await options.beforeGet?.(input);
         return await harness.db.get(input);
@@ -249,7 +249,7 @@ function observeReadinessLifecycle(harness, options = {}) {
     ),
     transactionWrite: jest.fn(
       async (
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ input,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ input,
       ) => {
         await options.beforeTransaction?.(input);
         return await harness.db.transactionWrite(input);
@@ -629,7 +629,7 @@ describe('ledger service lifecycle', () => {
       get: db.get.bind(db),
       transactionWrite: jest.fn(
         async (
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) => {
           if (closeAdmission) {
             closeAdmission = false;
@@ -1082,7 +1082,7 @@ for (const adapterName of READINESS_ADAPTERS) {
         expect(
           observed.db.get.mock.calls.every(
             (
-              /** @type {[import('../../src/core/lib/db/base.js').GetParams]} */ call,
+              /** @type {[import('../../src/storage/base.js').GetParams]} */ call,
             ) => call[0].consistentRead === true,
           ),
         ).toBe(true);

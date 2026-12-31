@@ -19,20 +19,20 @@ import {
   CORE_RUNTIME_DEPENDENCY_ASSET_SCHEMA_VERSION,
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_PURPOSE,
-} from '../../src/core/resources/builds/lib/core-runtime-dependency-asset.js';
+} from '../../src/contracts/assets/core-runtime-dependency-asset.js';
 import {
   FROZEN_DEPENDENCY_CLOSURE_DIGEST_DOMAIN,
   digestFrozenDependencyClosurePlan,
   validateFrozenDependencyClosurePlan,
-} from '../../src/core/resources/builds/lib/frozen-dependency-closure-plan.js';
-import { createFrozenDependencyClosurePlan } from '../../src/core/resources/builds/lib/frozen-dependency-closure.js';
-import { getCoreLmdbDependencyLock } from '../../src/core/resources/builds/core-runtime-dependencies.js';
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
+} from '../../src/contracts/assets/frozen-dependency-closure-plan.js';
+import { createFrozenDependencyClosurePlan } from '../../src/packaging/bundle/frozen-dependency-closure.js';
+import { getCoreLmdbDependencyLock } from '../../src/packaging/builds/core-runtime-dependencies.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
 import {
   _resetPackagedCoreRuntimeDependenciesForTest,
   preparePackagedCoreRuntimeDependencies,
   requirePackagedCoreRuntimeDependency,
-} from '../../src/core/runtime/core-runtime-dependencies.js';
+} from '../../src/host/core-runtime-dependencies.js';
 
 const PACKAGE_METADATA = JSON.parse(
   readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'),
@@ -149,7 +149,7 @@ async function killHolder(child) {
 }
 
 /**
- * @returns {import('../../src/core/runtime/build-target.js').BuildTarget} - Current test target.
+ * @returns {import('../../src/contracts/build-target.js').BuildTarget} - Current test target.
  */
 function currentTarget() {
   return {

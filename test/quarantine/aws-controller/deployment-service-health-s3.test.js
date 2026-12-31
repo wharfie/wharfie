@@ -1,26 +1,26 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createLedgerServiceId } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+import { createLedgerServiceId } from '../../../src/ledger/ledger-service-lifecycle.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
-import { compareCanonicalStrings } from '../../src/core/runtime/canonical-order.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
+import { compareCanonicalStrings } from '../../../src/contracts/canonical-order.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 import {
   DEPLOYMENT_SERVICE_HEALTH_CACHE_CONTROL,
   DEPLOYMENT_SERVICE_HEALTH_CONTENT_TYPE,
@@ -31,16 +31,16 @@ import {
   DeploymentServiceHealthUnknownError,
   createDeploymentServiceHealthS3,
   validateDeploymentServiceHealthObservation,
-} from '../../src/core/runtime/deployment-service-health-s3.js';
+} from '../../../quarantine/aws-controller/src/deployment-service-health-s3.js';
 import {
   createDeploymentServiceHealthReceipt,
   getDeploymentServiceHealthObjectLocation,
-} from '../../src/core/runtime/deployment-service-health.js';
+} from '../../../quarantine/aws-controller/src/deployment-service-health.js';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 
 const NOW = 1_800_000_000_000;
 const RUNTIME_ROLE_ID = 'AROA1234567890EXAMPLE';

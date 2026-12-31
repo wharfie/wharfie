@@ -14,8 +14,7 @@ export default function withMcp(argv, options) {
     .description('Serve this application’s declared MCP tools over stdio')
     .allowExcessArguments(false)
     .action(async () => {
-      const { serveMcp } =
-        await import('../../../runtime/services/mcp-server.js');
+      const { serveMcp } = await import('../../operator/mcp-server.js');
       const { execution } = await loadEmbeddedDurableExecution();
       await serveMcp(execution);
     });

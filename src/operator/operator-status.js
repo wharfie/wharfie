@@ -1,53 +1,53 @@
 import { randomUUID } from 'node:crypto';
 
-import { yieldToLocalStoreHost } from '../../lib/config/db.js';
-import { createCoordinatorAuthority } from '../../lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+import { yieldToLocalStoreHost } from '../storage/db.js';
+import { createCoordinatorAuthority } from '../ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../ledger/coordinator-quiescence-barrier.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalApplicationActivation } from '../../lib/db/tables/local-application-activation.js';
-import { inspectScheduleHandoff } from '../../lib/db/tables/local-schedule-handoff.js';
-import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
-import { hasSameCanonicalJson } from '../../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/ledger-service-lifecycle.js';
+import { createLocalApplicationActivation } from '../ledger/local-application-activation.js';
+import { inspectScheduleHandoff } from '../ledger/local-schedule-handoff.js';
+import { createScheduleControl } from '../ledger/schedule-control.js';
+import { hasSameCanonicalJson } from '../ledger/records/execution-ledger-contract.js';
 import {
   isLocalAdmission,
   localPause,
   selectedLocalRevision,
-} from '../../lib/ledger/local-admission.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { assertWorkflowRunId } from '../../lib/ledger/workflow-execution-contract.js';
+} from '../ledger/records/local-admission.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { assertWorkflowRunId } from '../ledger/records/workflow-execution-contract.js';
 import {
   createWorkloadScan,
   summarizeWorkloads,
-} from '../../lib/ledger/workload-health.js';
-import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
+} from '../ledger/records/workload-health.js';
+import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   localSessionEndpointsAbsent,
-} from '../local-service-session.js';
-import { isLocalStoreHostClient } from '../local-store-host.js';
-import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
-import { SCHEDULE_MINUTE_MS } from '../schedule-definition.js';
-import { RESIDENT_STATUS_COMMAND } from '../services/resident-activity-worker.js';
+} from '../storage/local-service-session.js';
+import { isLocalStoreHostClient } from '../storage/local-store-host.js';
+import { resolveManifestScheduleBindings } from '../execution/manifest-schedule-binding.js';
+import { SCHEDULE_MINUTE_MS } from '../contracts/schedule-definition.js';
+import { RESIDENT_STATUS_COMMAND } from '../service/resident-activity-worker.js';
 import {
   isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
-} from './execution-ledger-store.js';
+} from '../service/execution-ledger-store.js';
 import { inspectScheduleWindow } from './local-admission-command.js';
 import {
   LocalOwnerCommandError,
   sendLocalOwnerCommand,
-} from './local-owner-command.js';
+} from '../service/local-owner-command.js';
 import { summarizeOperatorWork } from './operator-status-work.js';
 
 /**
- * @typedef {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} Ledger
- * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string, controlPath: string, sessionPath: string}} Context
+ * @typedef {import('../ledger/execution-ledger.js').ExecutionLedgerStore} Ledger
+ * @typedef {{db: import('../storage/base.js').DBClient, tableName: string, controlPath: string, sessionPath: string}} Context
  * @typedef {{revisionId: string, foregroundRunId: string | null, activeWork: {kind: string, runId: string} | null, supervision: 'attached'|'unmanaged'|'lost'|'unknown'}} Serving
  * @typedef {'responding'|'endpoints-absent'|'unknown'|'none'} OwnerProbe
  * @typedef {{revisionId: string, status: string, updatedAt: number}} Lifecycle
@@ -67,7 +67,7 @@ import { summarizeOperatorWork } from './operator-status-work.js';
  * @property {{state: string, version: number, selectedRevisionId: string | null, pausedRevisionId: string | null} | null} admission - Local coordinator barrier.
  * @property {import('./operator-status-work.js').WorkSummary} work - All revisions of this app.
  * @property {Calendar[]} schedules - Calendar projections for the inspecting build.
- * @property {import('../../lib/ledger/workload-health.js').WorkloadHealth[]} [workloads] - Opt-in progress for this revision.
+ * @property {import('../ledger/records/workload-health.js').WorkloadHealth[]} [workloads] - Opt-in progress for this revision.
  */
 
 /**
@@ -257,7 +257,7 @@ async function observeResident(ledger, context, appId) {
 /**
  * Use the same verified schedule windows as admission status. A different
  * inspecting build can forecast its own calendar, not the serving build's.
- * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Sealed build.
+ * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Sealed build.
  * @param {Ledger | null} ledger - Verified history or absent volume.
  * @param {Context | null} context - Existing store or absent volume.
  * @returns {Promise<OperatorStatus>} - Status V1, without command-specific next steps.
@@ -382,7 +382,7 @@ async function observe(execution, ledger, context) {
 /**
  * One read-only handle for every table. The normal adapter routes these
  * reads to a live host and arbitrates races with the native holder lock.
- * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Inspected source or SEA.
+ * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Inspected source or SEA.
  * @returns {Promise<OperatorStatus>} - Non-authoritative observation.
  */
 export async function readOperatorStatus(execution) {

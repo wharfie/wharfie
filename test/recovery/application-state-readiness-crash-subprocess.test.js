@@ -21,64 +21,64 @@ import {
   APPLICATION_STATE_TABLE_NAME,
   createControlDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../src/core/lib/config/db.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
+} from '../../src/storage/db.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
 import {
   applicationStateReadinessAuthority,
   applicationStateReadinessDestination,
   createApplicationStateReadinessStore,
-} from '../../src/core/lib/db/tables/application-state-readiness.js';
+} from '../../src/ledger/destinations/application-state-readiness.js';
 import {
   createApplicationStateBusinessKey,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   AttemptStatus,
   EffectStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   LedgerServiceLifecycleStatus,
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 import { waitForHostedState } from '../helpers/hosted-control-store.js';
-import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
+import { openApplicationStateDB } from '../../src/application-state/application-state-store.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/ledger/destinations/application-state-effect.js';
 import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectHandler,
-} from '../../src/core/runtime/effects/builtin-catalog.js';
+} from '../../src/execution/builtin-catalog.js';
 import {
   getLocalServiceSessionEndpoint,
   getLocalServiceSessionOwnerCommandEndpoint,
   probeLocalServiceSession,
-} from '../../src/core/runtime/local-service-session.js';
+} from '../../src/storage/local-service-session.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
   runManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/execution/manual-ledger-run.js';
 
 /** @typedef {{code: number | null, signal: NodeJS.Signals | null}} ChildExit */
 /** @typedef {{child: import('node:child_process').ChildProcess, done: Promise<ChildExit>, exit?: ChildExit, spawnError?: Error, messages: Record<string, any>[], stdout: string, stderr: string}} Child */
@@ -189,7 +189,7 @@ function createFixture(root, boundary) {
 
 /** @typedef {ReturnType<typeof createFixture>} Fixture */
 
-/** @param {Fixture} fixture @param {import('../../src/core/lib/db/base.js').DBClient} db */
+/** @param {Fixture} fixture @param {import('../../src/storage/base.js').DBClient} db */
 function createControlStores(fixture, db) {
   const stores = { db, tableName: fixture.configuration.tableName };
   return {
@@ -310,7 +310,7 @@ function payloadBytes(root) {
   return snapshot;
 }
 
-/** @param {Fixture} fixture @param {import('../../src/core/lib/db/base.js').DBClient} db */
+/** @param {Fixture} fixture @param {import('../../src/storage/base.js').DBClient} db */
 async function readControlWithDb(fixture, db) {
   const control = createControlStores(fixture, db);
   return {

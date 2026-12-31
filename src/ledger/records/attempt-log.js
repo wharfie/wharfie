@@ -1,14 +1,14 @@
 import {
   ACTIVITY_PROTOCOL_LOG_LEVELS,
   ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
-} from '../../runtime/activity-protocol.js';
-import { assertApplicationRevisionId } from '../../runtime/application-revision.js';
+} from '../../contracts/activity-protocol.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+} from '../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
   EXECUTION_LEDGER_SCHEMA_VERSION,
@@ -348,7 +348,7 @@ function normalizePreviousEntryId(value, label) {
 
 /**
  * @param {number} value - Candidate canonical payload byte count.
- * @param {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} payloadRef - Exact payload reference.
+ * @param {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} payloadRef - Exact payload reference.
  * @param {string} label - Human-readable boundary label.
  * @returns {number} - Exact bounded canonical frame byte count.
  */

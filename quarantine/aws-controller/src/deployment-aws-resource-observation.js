@@ -1,7 +1,7 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact immutable observation and routing contracts are clearer than repeated parser-specific expansions. */
 
-import { validateSha256Digest } from './application-revision.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { validateSha256Digest } from '../../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDeploymentActionId,
   validateOwnershipNonce,
@@ -11,7 +11,7 @@ import {
   getAwsSingleNodeResourceApplyOrder,
   getAwsSingleNodeResourceDefinition,
 } from './deployment-resource-graph.js';
-import { cloneJsonObject } from './json-value.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 export const AWS_SINGLE_NODE_RESOURCE_OBSERVATION_PRESENCES = Object.freeze([
   'present',

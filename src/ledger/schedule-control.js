@@ -1,42 +1,42 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- Internal exact-schema helpers stay compact, and TypeScript assertion/readonly signatures are not understood by the current JSDoc lint parser. */
 
-import { assertApplicationRevisionId } from '../../../runtime/application-revision.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   SCHEDULE_MAX_UTC_TIMESTAMP_MS,
   SCHEDULE_MINUTE_MS,
   SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
-} from '../../../runtime/schedule-definition.js';
+} from '../contracts/schedule-definition.js';
 import {
   RunStatus,
   hasSameCanonicalJson,
   assertNonnegativeSafeInteger,
   assertPositiveSafeInteger,
-} from '../../ledger/execution-ledger-contract.js';
+} from './records/execution-ledger-contract.js';
 import {
   assertScheduleDefinitionId,
   assertScheduleMinute,
   assertScheduleOccurrenceId,
   createScheduleOccurrenceId,
   normalizeScheduleRunCause,
-} from '../../ledger/schedule-occurrence.js';
-import { assertRunNowId, createRunNowRunId } from '../../ledger/run-now.js';
-import { getRunHeadSortKey } from '../../ledger/record-key.js';
+} from './records/schedule-occurrence.js';
+import { assertRunNowId, createRunNowRunId } from './records/run-now.js';
+import { getRunHeadSortKey } from './records/record-key.js';
 import {
   assertWorkflowPlanId,
   assertWorkflowRunId,
   createWorkflowRunId,
-} from '../../ledger/workflow-execution-contract.js';
-import { CONDITION_TYPE } from '../base.js';
+} from './records/workflow-execution-contract.js';
+import { CONDITION_TYPE } from '../storage/base.js';
 import {
   assertLocalAdmissionRevision,
   isLocalAdmission,
-} from '../../ledger/local-admission.js';
+} from './records/local-admission.js';
 import {
   assertCoordinatorAuthorityCurrent,
   assertCoordinatorAuthorityToken,
@@ -512,7 +512,7 @@ export function scheduleCursorFence(cursor) {
 /**
  * Every transition, including cancellation, advances this exact head.
  * @param {Readonly<Record<string, any>>} run - Verified active projection.
- * @returns {import('../base.js').TransactionConditionCheck} - Same-transaction fence.
+ * @returns {import('../storage/base.js').TransactionConditionCheck} - Same-transaction fence.
  */
 export function joinableRunFence(run) {
   if (run.status !== RunStatus.RUNNING || run.cancellationRequest) {
@@ -570,7 +570,7 @@ function holdIndexKey(cursor) {
  * @param {Readonly<Record<string, any>>} cursor
  * @param {string} requestId
  * @param {boolean} joined
- * @returns {import('../base.js').TransactionPutRequest}
+ * @returns {import('../storage/base.js').TransactionPutRequest}
  */
 function holdIndexPut(cursor, requestId, joined) {
   return {
@@ -726,7 +726,7 @@ function parseRunNowHoldRecord(record, cursor) {
  * without a cleanup write, including one by a worker that predates holds.
  * @param {Readonly<Record<string, any>>} cursor
  * @param {string} requestId
- * @returns {import('../base.js').TransactionPutRequest[]}
+ * @returns {import('../storage/base.js').TransactionPutRequest[]}
  */
 export function prepareRunNowHold(cursor, requestId) {
   const current = normalizeCursor(cursor);
@@ -764,7 +764,7 @@ function priorLogin(cursor) {
  * newly selected calendar instead begins at the reviewed switch, never
  * before the old cursor, even after a backwards clock correction.
  * @param {{current: Readonly<Record<string, any>> | null, binding: {appId: string, revisionId: string, definitionId: string, scheduleId: string}, reset: boolean, observedAt: number}} options
- * @returns {import('../base.js').TransactionPutRequest}
+ * @returns {import('../storage/base.js').TransactionPutRequest}
  */
 export function prepareScheduleCursorHandoff({
   current,
@@ -1217,8 +1217,8 @@ function preparedMetadata(prepared, expected, context) {
  * that ledger adds the single authority item check to the combined transaction.
  * @param {unknown} prepared - Opaque prepared admission.
  * @param {unknown} expected - Exact caller-owned workflow identity.
- * @param {{db: import('../base.js').DBClient, tableName: string, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot}} context - Exact execution-ledger store and authority binding.
- * @returns {Readonly<{mode: 'create'|'replay', coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken, conditionChecks: readonly import('../base.js').TransactionConditionCheck[], putRequests: readonly import('../base.js').TransactionPutRequest[]}>}
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot}} context - Exact execution-ledger store and authority binding.
+ * @returns {Readonly<{mode: 'create'|'replay', coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken, conditionChecks: readonly import('../storage/base.js').TransactionConditionCheck[], putRequests: readonly import('../storage/base.js').TransactionPutRequest[]}>}
  */
 export function resolvePreparedScheduleWorkflowAdmission(
   prepared,
@@ -1270,7 +1270,7 @@ export function resolvePreparedScheduleWorkflowAdmission(
  * Classify the durable result after an ambiguous execution-ledger response.
  * @param {unknown} prepared - Opaque prepared admission.
  * @param {unknown} expected - Exact caller-owned workflow identity.
- * @param {{db: import('../base.js').DBClient, tableName: string, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot}} context - Exact execution-ledger store and authority binding.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot}} context - Exact execution-ledger store and authority binding.
  * @returns {Promise<Readonly<{status: 'absent'|'exact'|'conflict', occurrence?: Readonly<Record<string, any>>}>>}
  */
 export async function reconcilePreparedScheduleWorkflowAdmission(
@@ -1291,7 +1291,7 @@ export async function reconcilePreparedScheduleWorkflowAdmission(
 
 /**
  * Create the durable schedule cursor and occurrence-control kernel.
- * @param {{db: import('../base.js').DBClient, tableName: string, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot, now?: () => number}} options - Store dependencies.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot, now?: () => number}} options - Store dependencies.
  */
 export function createScheduleControl({
   db,
@@ -1343,7 +1343,7 @@ export function createScheduleControl({
    * Check the stable active authority tuple in the same transaction as every
    * cursor mutation, alongside the existing application and local-owner
    * fences. A diagnostic read before the transaction cannot provide fencing.
-   * @param {import('../base.js').TransactionWriteParams} params
+   * @param {import('../storage/base.js').TransactionWriteParams} params
    * @param {string} appId
    */
   async function transactionWrite(params, appId) {

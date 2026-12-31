@@ -25,10 +25,10 @@ import {
   createCoordinatorAuthorityFence,
   createCoordinatorAuthorityToken,
   getCoordinatorAuthorityPartitionKey,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { CONDITION_TYPE } from '../../src/core/lib/db/base.js';
-import { encodeLedgerKeySegment } from '../../src/core/lib/ledger/record-key.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { CONDITION_TYPE } from '../../src/storage/base.js';
+import { encodeLedgerKeySegment } from '../../src/ledger/records/record-key.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createMockedDynamoDB,
   createVanillaDB,
@@ -41,7 +41,7 @@ const APP_ID = 'example-app';
  * @typedef {{
  *   name: string,
  *   create: () => Promise<{
- *     db: import('../../src/core/lib/db/base.js').DBClient,
+ *     db: import('../../src/storage/base.js').DBClient,
  *     cleanup: () => Promise<void>,
  *   }>,
  * }} AdapterCase
@@ -269,7 +269,7 @@ describe.each(adapterCases)(
       const faulted = {
         ...db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           if (failBeforeCommit) {
             failBeforeCommit = false;
@@ -308,7 +308,7 @@ describe.each(adapterCases)(
       const faulted = {
         ...db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           await db.transactionWrite(params);
           if (loseResponse) {
@@ -467,7 +467,7 @@ describe.each(adapterCases)(
       const faulted = {
         ...db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           await db.transactionWrite(params);
           if (loseResponse) {
@@ -503,7 +503,7 @@ describe.each(adapterCases)(
       const interleavedDb = {
         ...db,
         async get(
-          /** @type {import('../../src/core/lib/db/base.js').GetParams} */ params,
+          /** @type {import('../../src/storage/base.js').GetParams} */ params,
         ) {
           if (
             injectWinner &&

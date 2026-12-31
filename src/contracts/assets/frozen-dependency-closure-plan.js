@@ -6,14 +6,14 @@ import semver from 'semver';
 import {
   validateDependencyLockInput,
   validateSha256Digest,
-} from '../../../runtime/application-revision.js';
-import { validateBuildTarget } from '../../../runtime/build-target.js';
+} from '../application-revision.js';
+import { validateBuildTarget } from '../build-target.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from '../../../runtime/canonical-order.js';
-import { cloneJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
+} from '../canonical-order.js';
+import { cloneJsonObject } from '../json-value.js';
+import { assertLogicalId } from '../logical-id.js';
 
 export const FROZEN_DEPENDENCY_CLOSURE_SCHEMA_VERSION = 2;
 export const FROZEN_DEPENDENCY_CLOSURE_KIND = 'frozenDependencyClosure';
@@ -200,7 +200,7 @@ function constraintListMatches(targetValue, constraints) {
  * Match normalized package target constraints against one exact build target.
  * Builders and packaged runtime validation use this same interpretation.
  * @param {Record<string, any> | undefined} constraints - Canonical target constraints.
- * @param {import('../../../runtime/build-target.js').BuildTarget} target - Exact target.
+ * @param {import('../build-target.js').BuildTarget} target - Exact target.
  * @returns {boolean} - Whether the package is eligible for the target.
  */
 export function frozenTargetConstraintsMatch(constraints, target) {
@@ -976,7 +976,7 @@ export function validateFrozenDependencyClosurePlan(
  * Compute the canonical domain-separated digest of a strict closure plan.
  * @param {unknown} value - Candidate plan.
  * @param {string} [valuePath] - Human-readable value path.
- * @returns {import('../../../runtime/application-revision.js').Sha256Digest} - Canonical SHA-256 receipt.
+ * @returns {import('../application-revision.js').Sha256Digest} - Canonical SHA-256 receipt.
  */
 export function digestFrozenDependencyClosurePlan(
   value,

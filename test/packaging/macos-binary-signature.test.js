@@ -15,9 +15,8 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const CMD_IMPORT = '../../../src/core/lib/cmd.js';
-const SIGNATURE_IMPORT =
-  '../../../src/core/resources/builds/macos-binary-signature.js';
+const CMD_IMPORT = '../../src/packaging/builds/cmd.js';
+const SIGNATURE_IMPORT = '../../src/packaging/builds/macos-binary-signature.js';
 const IDENTITY_HASH = '0123456789ABCDEF0123456789ABCDEF01234567';
 const CODE_SIGNING_IDENTIFIER_PREFIX = 'io.wharfie.sea.sha256.';
 
@@ -69,7 +68,7 @@ function createGenerationBuild(binaryPath) {
  */
 async function prepareSigningAttempt(root, pinned = false) {
   const { default: SeaBuild } =
-    await import('../../../src/core/resources/builds/sea-build.js');
+    await import('../../src/packaging/builds/sea-build.js');
   const { default: MacOSBinarySignature } = await import(SIGNATURE_IMPORT);
   const binaries = path.join(root, 'binaries');
   jest.replaceProperty(SeaBuild, 'BUILD_DIR', path.join(root, 'builds'));

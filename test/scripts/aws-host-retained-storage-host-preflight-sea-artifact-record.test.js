@@ -16,7 +16,7 @@ import {
   createAwsRetainedStorageHostPreflightSeaDeliveryManifest,
   stringifyAwsRetainedStorageHostPreflightSeaDeliveryManifest,
 } from '../../scripts/aws-host-retained-storage-host-preflight-sea-delivery.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 
 const SOURCE_COMMIT = 'ab'.repeat(20);
 

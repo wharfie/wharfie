@@ -18,19 +18,19 @@ import { brotliCompressSync } from 'node:zlib';
 import {
   FUNCTION_ASSET_SCHEMA_VERSION,
   serializeFunctionAssetDescription,
-} from '../../../src/core/resources/builds/lib/function-asset.js';
+} from '../../src/contracts/assets/function-asset.js';
 import {
   createApplicationRevision,
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 
-const NODE_SEA_IMPORT = '../../../src/core/lib/node-sea.js';
+const NODE_SEA_IMPORT = '../../src/host/node-sea.js';
 const EMBEDDED_ACTIVITY_TIMEOUT_MS = 15_000;
 
 const embeddedManifest = {
@@ -147,8 +147,7 @@ describe('embedded app manifest asset helpers', () => {
       },
     }));
 
-    const mod =
-      await import('../../../src/core/resources/builds/lib/app-manifest-asset.js');
+    const mod = await import('../../src/host/embedded/app-manifest-asset.js');
 
     await expect(mod.readEmbeddedAppManifest()).resolves.toEqual(
       embeddedManifest,
@@ -156,8 +155,7 @@ describe('embedded app manifest asset helpers', () => {
   });
 
   it('serializes canonical manifest keys in host-independent order', async () => {
-    const mod =
-      await import('../../../src/core/resources/builds/lib/app-manifest-asset.js');
+    const mod = await import('../../src/host/embedded/app-manifest-asset.js');
     const value = {
       schemaVersion: 4,
       cli: {
@@ -193,8 +191,7 @@ describe('embedded app manifest asset helpers', () => {
   });
 
   it('rejects unversioned compatibility manifests at the embedded boundary', async () => {
-    const mod =
-      await import('../../../src/core/resources/builds/lib/app-manifest-asset.js');
+    const mod = await import('../../src/host/embedded/app-manifest-asset.js');
 
     await expect(
       mod.readEmbeddedAppManifest({
@@ -225,8 +222,7 @@ describe('embedded app manifest asset helpers', () => {
         },
       },
     };
-    const mod =
-      await import('../../../src/core/resources/builds/actor-system-cli/lib/app-manifest.js');
+    const mod = await import('../../src/cli/packaged/lib/app-manifest.js');
 
     const error = await captureRejection(
       mod.loadProvidedAppManifest({
@@ -255,8 +251,7 @@ describe('embedded app manifest asset helpers', () => {
         },
       },
     };
-    const mod =
-      await import('../../../src/core/resources/builds/lib/app-manifest-asset.js');
+    const mod = await import('../../src/host/embedded/app-manifest-asset.js');
 
     const error = await captureRejection(
       mod.readEmbeddedAppManifest({
@@ -275,8 +270,7 @@ describe('embedded app manifest asset helpers', () => {
   });
 
   it('uses private temporary manifest files with explicit cleanup', async () => {
-    const mod =
-      await import('../../../src/core/resources/builds/lib/app-manifest-asset.js');
+    const mod = await import('../../src/host/embedded/app-manifest-asset.js');
     const asset = await mod.createEmbeddedAppManifestAsset(embeddedManifest);
 
     expect((await fsp.stat(path.dirname(asset.path))).mode & 0o777).toBe(0o700);
@@ -294,8 +288,7 @@ describe('embedded app manifest asset helpers', () => {
   it.each([false, true])(
     'keeps the original error after a partial manifest write (cleanup fails: %s)',
     async (cleanupFails) => {
-      const mod =
-        await import('../../../src/core/resources/builds/lib/app-manifest-asset.js');
+      const mod = await import('../../src/host/embedded/app-manifest-asset.js');
       const { writeFile } = fsp;
       const failure = Object.assign(new Error('no space left on device'), {
         code: 'ENOSPC',
@@ -329,8 +322,7 @@ describe('embedded app manifest asset helpers', () => {
   it('prints a provided manifest without requiring SEA assets', async () => {
     /** @type {string[]} */
     const writes = [];
-    const mod =
-      await import('../../../src/core/resources/builds/actor-system-cli/control_cmds/manifest.js');
+    const mod = await import('../../src/cli/packaged/control_cmds/manifest.js');
 
     await mod.printEmbeddedManifest(
       { pretty: false, manifest: JSON.stringify(embeddedManifest) },
@@ -353,8 +345,7 @@ describe('embedded app manifest asset helpers', () => {
 
     /** @type {string[]} */
     const writes = [];
-    const mod =
-      await import('../../../src/core/resources/builds/actor-system-cli/control_cmds/manifest.js');
+    const mod = await import('../../src/cli/packaged/control_cmds/manifest.js');
 
     await mod.printEmbeddedManifest(
       { pretty: false },
@@ -443,10 +434,11 @@ describe('embedded app manifest asset helpers', () => {
       const previousCwd = process.cwd();
       process.chdir(tmpDir);
 
-      const { runLocalApp } = await import('../../../src/cli/app/local-app.js');
-      const { invokeActivity } = await import('../../../src/app.js');
+      const { runLocalApp } =
+        await import('../../src/packaging/application/local-app.js');
+      const { invokeActivity } = await import('../../src/app.js');
       const { default: sandboxWorker } =
-        await import('../../../src/core/lib/code-execution/worker.js');
+        await import('../../src/execution/activities/worker.js');
 
       try {
         const { manifest, result } = await runLocalApp({

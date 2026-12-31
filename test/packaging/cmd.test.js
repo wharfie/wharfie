@@ -12,7 +12,7 @@ import {
 import EventEmitter from 'node:events';
 
 const CHILD_PROCESS_IMPORT = 'node:child_process';
-const CMD_IMPORT = '../../../src/core/lib/cmd.js';
+const CMD_IMPORT = '../../src/packaging/builds/cmd.js';
 
 /** @type {EventEmitter} */
 let child;

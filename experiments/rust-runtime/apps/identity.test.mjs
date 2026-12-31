@@ -23,7 +23,7 @@ import { setTimeout } from 'node:timers/promises';
 import {
   createScheduleDefinitionId,
   createScheduleOccurrenceId,
-} from '../../../src/core/lib/ledger/schedule-occurrence.js';
+} from '../../../src/ledger/records/schedule-occurrence.js';
 import {
   createWorkflowContinuationId,
   createWorkflowInvocationId,
@@ -31,18 +31,18 @@ import {
   createWorkflowRunId,
   createWorkflowSignalWaitId,
   createWorkflowTimerId,
-} from '../../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createManagedEffectDestinationId } from '../../../src/core/lib/ledger/execution-ledger-contract.js';
-import { ActivityProtocolTranscriptValidator } from '../../../src/core/runtime/activity-protocol.js';
-import { createCanonicalJsonSha256Id } from '../../../src/core/runtime/content-id.js';
+} from '../../../src/ledger/records/workflow-execution-contract.js';
+import { createManagedEffectDestinationId } from '../../../src/ledger/records/execution-ledger-contract.js';
+import { ActivityProtocolTranscriptValidator } from '../../../src/contracts/activity-protocol.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   createManualLedgerRunId,
   MANUAL_LEDGER_INVOCATION_ID,
-} from '../../../src/core/runtime/manual-ledger-run.js';
+} from '../../../src/execution/manual-ledger-run.js';
 import {
   SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
   findDueScheduleOccurrences,
-} from '../../../src/core/runtime/schedule-definition.js';
+} from '../../../src/contracts/schedule-definition.js';
 
 const TARGET =
   process.env.CARGO_TARGET_DIR ?? path.join(import.meta.dirname, '../target');

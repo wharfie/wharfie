@@ -1,12 +1,12 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   APP_MANIFEST_SCHEMA_VERSION,
   validateAppManifest,
-} from '../../src/core/runtime/app-manifest.js';
-import { SCHEDULE_MAX_DEFINITIONS } from '../../src/core/runtime/schedule-definition.js';
+} from '../../src/contracts/app-manifest.js';
+import { SCHEDULE_MAX_DEFINITIONS } from '../../src/contracts/schedule-definition.js';
 
 /** @typedef {[string, (manifest: Record<string, any>) => void, RegExp]} InvalidDurableCliCase */
 

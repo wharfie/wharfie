@@ -8,7 +8,7 @@ import {
   validateWorkflowDefinition,
   validateWorkflowDefinitions,
   validateWorkflowStep,
-} from '../../src/core/runtime/workflow-definition.js';
+} from '../../src/contracts/workflow-definition.js';
 
 describe('static workflow definition codec', () => {
   it('normalizes a finite sequence and clones every input value', () => {

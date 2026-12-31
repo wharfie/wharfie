@@ -15,12 +15,12 @@ import appApi, {
 } from '../../src/app.js';
 import { createSourceAppCommand } from '../../src/cli/cmds/app.js';
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
-import { createProgram as createPackagedOperatorProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
+import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
 import {
   isOperatorInvocation,
   OPERATOR_NAMESPACE,
-} from '../../src/core/resources/builds/packaged-app-entry.js';
-import { renderTerminalSafeJson as renderCanonicalTerminalSafeJson } from '../../src/core/runtime/operator/terminal-safe-json.js';
+} from '../../src/cli/packaged/packaged-app-entry.js';
+import { renderTerminalSafeJson as renderCanonicalTerminalSafeJson } from '../../src/host/json/terminal-safe-json.js';
 import * as singleNodeDeploymentApi from '../../src/single-node-deployment.js';
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
@@ -382,7 +382,20 @@ describe('docs command surface', () => {
       await fsp.readFile(path.join(repoRoot, 'package.json'), 'utf8'),
     );
 
-    expect(packageJson.files).toContain('src/core/**');
+    expect(packageJson.files).not.toContain('src/core/**');
+    for (const root of [
+      'application-state',
+      'contracts',
+      'deployment',
+      'execution',
+      'host',
+      'ledger',
+      'operator',
+      'packaging',
+      'service',
+      'storage',
+    ])
+      expect(packageJson.files).toContain(`src/${root}/**`);
     expect(packageJson.files).toContain('src/cli/**');
     expect(packageJson.files).not.toContain('src/');
     expect(

@@ -13,35 +13,35 @@ import {
   APPLICATION_STATE_TABLE_NAME,
   createControlDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ExecutionLedgerReadyWorkKind } from '../../src/ledger/records/ready-work.js';
 import { waitForHostedState } from '../helpers/hosted-control-store.js';
 import { startCli } from '../helpers/source-cli.js';
 import {
   createManualLedgerRunId,
   runManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/execution/manual-ledger-run.js';
 import {
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
-} from '../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../src/service/execution-ledger-store.js';
 import {
   ResidentExecutionReconstructionPolicy,
   reconstructResidentExecutionHistory,
-} from '../../src/core/runtime/services/resident-execution-reconstruction.js';
+} from '../../src/service/resident-execution-reconstruction.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
@@ -184,7 +184,7 @@ function payloadStore(fixture) {
   });
 }
 
-/** @param {Fixture} fixture @param {import('../../src/core/lib/db/base.js').DBClient} db @param {string} runId @param {string} revisionId */
+/** @param {Fixture} fixture @param {import('../../src/storage/base.js').DBClient} db @param {string} runId @param {string} revisionId */
 async function readLedgerState(fixture, db, runId, revisionId) {
   const ledger = createExecutionLedger({
     db,

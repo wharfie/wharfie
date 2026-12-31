@@ -1,4 +1,4 @@
-import { assertApplicationRevisionId } from '../../../runtime/application-revision.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_TERMINAL_TYPES,
@@ -6,18 +6,18 @@ import {
   ActivityProtocolTranscriptValidator,
   validateActivityProtocolComponentFrame,
   validateActivityProtocolHostFrame,
-} from '../../../runtime/activity-protocol.js';
-import { createCanonicalJsonSha256Id } from '../../../runtime/content-id.js';
+} from '../contracts/activity-protocol.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
 import {
   createExecutionPayloadId,
   encodeCanonicalJsonPayload,
-} from '../../../runtime/execution-payload.js';
+} from '../contracts/execution-payload.js';
 import {
   assertWellFormedJsonText,
   cloneBoundedJsonObject,
   cloneJsonObject,
-} from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
+} from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   AttemptStatus,
   EffectStatus,
@@ -62,7 +62,7 @@ import {
   verifyManagedEffectOutcome,
   verifyManagedEffectReconciliationEvidence,
   verifyPayloadBytes,
-} from '../../ledger/execution-ledger-contract.js';
+} from './records/execution-ledger-contract.js';
 import {
   EXECUTION_LEDGER_ATTEMPT_LOG_DISCLOSURE,
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_CUMULATIVE_PAYLOAD_BYTES,
@@ -77,14 +77,14 @@ import {
   getExecutionLedgerAttemptLogHeadSortKey,
   normalizeExecutionLedgerAttemptLogEntryRecord,
   normalizeExecutionLedgerAttemptLogHeadRecord,
-} from '../../ledger/attempt-log.js';
+} from './records/attempt-log.js';
 import {
   createExecutionLedgerAttemptLogPage,
   createExecutionLedgerAttemptLogPageCursor,
   normalizeExecutionLedgerAttemptLogPageOptions,
   normalizeExecutionLedgerAttemptLogPageScope,
   parseExecutionLedgerAttemptLogPageCursor,
-} from '../../ledger/attempt-log-page.js';
+} from './records/attempt-log-page.js';
 import {
   EXECUTION_LEDGER_SORT_KEY_PREFIX,
   getAttemptProjectionSortKey,
@@ -98,15 +98,15 @@ import {
   getWorkflowSignalDeliveryProjectionSortKey,
   getWorkflowSignalWaitProjectionSortKey,
   getWorkflowTimerProjectionSortKey,
-} from '../../ledger/record-key.js';
+} from './records/record-key.js';
 import {
   EXECUTION_LEDGER_RUN_DIRECTORY_SORT_KEY_PREFIX,
   createExecutionLedgerRunDirectoryScope,
   getExecutionLedgerRunDirectorySortKey,
   parseExecutionLedgerRunDirectorySortKey,
-} from '../../ledger/run-directory.js';
-import { EXECUTION_LEDGER_RUN_OUTPUT_MAX_BYTES } from '../../ledger/run-output.js';
-import { observeWorkloadRun } from '../../ledger/workload-health.js';
+} from './records/run-directory.js';
+import { EXECUTION_LEDGER_RUN_OUTPUT_MAX_BYTES } from './records/run-output.js';
+import { observeWorkloadRun } from './records/workload-health.js';
 import {
   EXECUTION_LEDGER_READY_WORK_SORT_KEY_PREFIX,
   ExecutionLedgerReadyWorkKind,
@@ -114,9 +114,9 @@ import {
   createExecutionLedgerReadyWorkScope,
   normalizeExecutionLedgerReadyWorkRecord,
   parseExecutionLedgerReadyWorkSortKey,
-} from '../../ledger/ready-work.js';
-import { normalizeScheduleRunCause } from '../../ledger/schedule-occurrence.js';
-import { assertLocalAdmissionRevision } from '../../ledger/local-admission.js';
+} from './records/ready-work.js';
+import { normalizeScheduleRunCause } from './records/schedule-occurrence.js';
+import { assertLocalAdmissionRevision } from './records/local-admission.js';
 import {
   MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID,
   assertInitialManagedEffectSuccessorRetryEligible,
@@ -124,7 +124,7 @@ import {
   createManagedEffectSuccessorAuthorization,
   createManagedEffectSuccessorRequestDigest,
   normalizeManagedEffectSuccessorAuthorization,
-} from '../../ledger/managed-effect-successor-contract.js';
+} from './records/managed-effect-successor-contract.js';
 import {
   WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES as ACTIVITY_REQUEST_MAX_BYTES,
   WORKFLOW_ACTIVITY_REQUEST_PAYLOAD_SCHEMA as ACTIVITY_REQUEST_PAYLOAD_SCHEMA,
@@ -159,7 +159,7 @@ import {
   normalizeWorkflowOutputPayload,
   normalizeWorkflowPlanPayload,
   normalizeWorkflowStartPayload,
-} from '../../ledger/workflow-execution-contract.js';
+} from './records/workflow-execution-contract.js';
 import {
   CONDITION_TYPE,
   DB_ADAPTER_IDENTITY,
@@ -167,8 +167,8 @@ import {
   KEY_TYPE,
   readDBClientAdapterIdentity,
   validateTransactionWrite,
-} from '../base.js';
-import { comparePortablePageKeys } from '../utils.js';
+} from '../storage/base.js';
+import { comparePortablePageKeys } from '../storage/utils.js';
 import {
   assertCoordinatorAuthorityCurrent,
   assertCoordinatorAuthorityToken,
@@ -232,7 +232,7 @@ const SORT_KEY_NAME = 'sort_key';
  * @property {LedgerOptions['payloadStore']} payloadStore - Bound immutable payload store.
  * @property {boolean} coordinatorAuthorityBound - Whether this view already has an authority.
  * @property {import('./coordinator-authority.js').CoordinatorAuthorityToken | undefined} coordinatorAuthority - Exact epoch token for bound views.
- * @property {import('../base.js').TransactionConditionCheck[]} additionalFences - Inherited write conditions.
+ * @property {import('../storage/base.js').TransactionConditionCheck[]} additionalFences - Inherited write conditions.
  * @property {LedgerOptions['effectEvidenceVerifiers']} effectEvidenceVerifiers - Effect verifiers for this binding.
  * @property {() => number} now - Ledger clock shared across derived views.
  * @property {ExecutionLedgerStore['bindCoordinatorAuthority']} bindCoordinatorAuthority - One-way authority binding.
@@ -380,7 +380,7 @@ const WORKFLOW_ATTEMPT_UNCERTAINTY_REASON_RESERVE = Object.freeze({
   message: 'x'.repeat(WORKFLOW_ATTEMPT_UNCERTAINTY_REASON_MAX_BYTES),
 });
 /**
- * @typedef {import('../base.js').DBClient} DBClient
+ * @typedef {import('../storage/base.js').DBClient} DBClient
  */
 /**
  * @typedef {{appId: string, revisionId: string, activityId: string, runId: string, invocationId: string, attemptId: string, generation: number, coordinatorEpoch: number, fencingToken: string}} ActivityAttemptLogScope
@@ -395,7 +395,7 @@ const WORKFLOW_ATTEMPT_UNCERTAINTY_REASON_RESERVE = Object.freeze({
 /**
  * @param {string} propertyName - Property name.
  * @param {unknown} propertyValue - Required value.
- * @returns {import('../base.js').KeyCondition} - Equality condition.
+ * @returns {import('../storage/base.js').KeyCondition} - Equality condition.
  */
 function eq(propertyName, propertyValue) {
   return {
@@ -430,7 +430,7 @@ function workflowCursorAtOrBeforeSequence(state, sequence) {
 
 /**
  * @param {string} propertyName - Property name.
- * @returns {import('../base.js').KeyCondition} - Nonexistence condition.
+ * @returns {import('../storage/base.js').KeyCondition} - Nonexistence condition.
  */
 function notExists(propertyName) {
   return {
@@ -442,7 +442,7 @@ function notExists(propertyName) {
 /**
  * @param {string} propertyName - Property name.
  * @param {string} propertyValue - Required primary-key value.
- * @returns {import('../base.js').KeyCondition} - Primary-key equality condition.
+ * @returns {import('../storage/base.js').KeyCondition} - Primary-key equality condition.
  */
 function pkEq(propertyName, propertyValue) {
   return {
@@ -456,7 +456,7 @@ function pkEq(propertyName, propertyValue) {
 /**
  * @param {string} propertyName - Sort-key field.
  * @param {string} propertyValue - Required sort-key prefix.
- * @returns {import('../base.js').KeyCondition} - Sort-key prefix condition.
+ * @returns {import('../storage/base.js').KeyCondition} - Sort-key prefix condition.
  */
 function skBegins(propertyName, propertyValue) {
   return {
@@ -676,7 +676,7 @@ function normalizeManagedEffectSuccessorRunInput(value, label) {
  * call keeps the ledger boundary equally strict for later providers.
  * @param {{putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}} payloadStore - Immutable payload store.
  * @param {{value: unknown, payloadSchema: string, label: string}} input - Payload persistence request.
- * @returns {Promise<Readonly<import('../../../runtime/execution-payload.js').ExecutionPayloadReference>>} - Durably verified immutable reference.
+ * @returns {Promise<Readonly<import('../contracts/execution-payload.js').ExecutionPayloadReference>>} - Durably verified immutable reference.
  */
 async function putVerifiedPayload(payloadStore, input) {
   const expectedValue = deepFreezeJson(
@@ -741,7 +741,7 @@ function normalizeTerminalSummary(value, label) {
  * @param {unknown} value - Candidate reconciliation event payload.
  * @param {string} label - Human-readable value path.
  * @param {Set<string>} terminalTypes - Outcomes implemented by the owning lifecycle.
- * @returns {{reconciliationId: string, invocationId: string, attemptId: string, generation: number, coordinatorEpoch: number, fencingToken: string, uncertaintyEventId: string, uncertaintySequence: number, verifier: {kind: 'wharfie.activity-protocol', protocol: string, protocolVersion: number}, evidenceRef: Readonly<import('../../../runtime/execution-payload.js').ExecutionPayloadReference>, terminal: {type: string, attemptId: string}, reason: any}} - Strict reconciliation proof reference.
+ * @returns {{reconciliationId: string, invocationId: string, attemptId: string, generation: number, coordinatorEpoch: number, fencingToken: string, uncertaintyEventId: string, uncertaintySequence: number, verifier: {kind: 'wharfie.activity-protocol', protocol: string, protocolVersion: number}, evidenceRef: Readonly<import('../contracts/execution-payload.js').ExecutionPayloadReference>, terminal: {type: string, attemptId: string}, reason: any}} - Strict reconciliation proof reference.
  */
 function normalizeUncertainAttemptReconciliation(value, label, terminalTypes) {
   const reconciliation = cloneBoundedJsonObject(
@@ -843,7 +843,7 @@ function normalizeUncertainAttemptReconciliation(value, label, terminalTypes) {
  * this record only adds a verifier-backed disposition.
  * @param {unknown} value - Candidate effect reconciliation payload.
  * @param {string} label - Human-readable value path.
- * @returns {{reconciliationId: string, invocationId: string, attemptId: string, effectId: string, generation: number, coordinatorEpoch: number, fencingToken: string, uncertaintyEventId: string, uncertaintySequence: number, verifier: {kind: string, version: number}, evidenceRef: Readonly<import('../../../runtime/execution-payload.js').ExecutionPayloadReference>, resolutionStatus: string, reason: any}} - Strict reconciliation proof reference.
+ * @returns {{reconciliationId: string, invocationId: string, attemptId: string, effectId: string, generation: number, coordinatorEpoch: number, fencingToken: string, uncertaintyEventId: string, uncertaintySequence: number, verifier: {kind: string, version: number}, evidenceRef: Readonly<import('../contracts/execution-payload.js').ExecutionPayloadReference>, resolutionStatus: string, reason: any}} - Strict reconciliation proof reference.
  */
 function normalizeUncertainEffectReconciliation(value, label) {
   const reconciliation = cloneBoundedJsonObject(
@@ -10628,8 +10628,8 @@ async function getTransitionReceipt(db, tableName, runId, transitionId) {
 
 /**
  * @param {Record<string, any>} record - Existing projection record.
- * @param {import('../base.js').KeyCondition[]} extraConditions - Additional preconditions.
- * @returns {import('../base.js').KeyCondition[]} - Full replacement conditions.
+ * @param {import('../storage/base.js').KeyCondition[]} extraConditions - Additional preconditions.
+ * @returns {import('../storage/base.js').KeyCondition[]} - Full replacement conditions.
  */
 function replacementConditions(record, extraConditions = []) {
   return [
@@ -10642,7 +10642,7 @@ function replacementConditions(record, extraConditions = []) {
 
 /**
  * @param {Record<string, any>} record - Existing workflow cursor projection.
- * @returns {import('../base.js').KeyCondition[]} - Cursor stale-write fence.
+ * @returns {import('../storage/base.js').KeyCondition[]} - Cursor stale-write fence.
  */
 function workflowCursorReplacementConditions(record) {
   return [
@@ -10657,7 +10657,7 @@ function workflowCursorReplacementConditions(record) {
 
 /**
  * @param {Record<string, any>} record - Existing typed run-directory row.
- * @returns {import('../base.js').KeyCondition[]} - Full stale-write fence.
+ * @returns {import('../storage/base.js').KeyCondition[]} - Full stale-write fence.
  */
 function runDirectoryReplacementConditions(record) {
   return [
@@ -11405,7 +11405,7 @@ function createAttemptId(runId, invocationId, generation) {
  * Create a provider-neutral append-only execution ledger over one transactional
  * DB table. It intentionally does not provide leases or a general workflow
  * interpreter; it atomically advances a finite activity/timer/signal plan.
- * @param {{db: DBClient, tableName: string, payloadStore: {putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot, transactionFences?: import('../base.js').TransactionConditionCheck[], effectEvidenceVerifiers?: {kind: string, version: number, verify: (input: Record<string, any>) => boolean}[], now?: () => number}} options - Store dependencies.
+ * @param {{db: DBClient, tableName: string, payloadStore: {putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot, transactionFences?: import('../storage/base.js').TransactionConditionCheck[], effectEvidenceVerifiers?: {kind: string, version: number, verify: (input: Record<string, any>) => boolean}[], now?: () => number}} options - Store dependencies.
  * @returns {ExecutionLedgerStore} - Durable ledger API.
  */
 export function createExecutionLedger({
@@ -11458,7 +11458,7 @@ export function createExecutionLedger({
     }
   }
   const additionalFences =
-    /** @type {import('../base.js').TransactionConditionCheck[]} */ (
+    /** @type {import('../storage/base.js').TransactionConditionCheck[]} */ (
       deepFreezeJson(
         (transactionFences ?? []).map((fence, index) =>
           cloneBoundedJsonObject(
@@ -11507,7 +11507,7 @@ export function createExecutionLedger({
    * Attempt `coordinatorEpoch` remains a separate assignment coordinate: a
    * successor may need to close an older attempt while holding newer current
    * authority.
-   * @param {import('../base.js').TransactionWriteParams} params - Ledger transaction.
+   * @param {import('../storage/base.js').TransactionWriteParams} params - Ledger transaction.
    * @param {string} appId - Application scope mutated by the transaction.
    * @returns {Promise<void>} - Resolves only after the guarded transaction commits.
    */
@@ -11554,7 +11554,7 @@ export function createExecutionLedger({
    * bound and unbound current writers both lose atomically to a first close.
    * @param {string} appId - Application scope being admitted.
    * @param {string} revisionId - Exact revision requesting fresh work.
-   * @returns {Promise<import('../base.js').TransactionConditionCheck>} - Exact OPEN/absent fence.
+   * @returns {Promise<import('../storage/base.js').TransactionConditionCheck>} - Exact OPEN/absent fence.
    */
   async function prepareCoordinatorAdmissionFence(appId, revisionId) {
     try {
@@ -12786,7 +12786,7 @@ export function createExecutionLedger({
    * deliberately cover both lifecycle coordinates and storage scope so a
    * forged or stale row makes the authoritative transition fail closed.
    * @param {Record<string, any>} record - Prior canonical ready-work row.
-   * @returns {import('../base.js').KeyCondition[]} - Replacement conditions.
+   * @returns {import('../storage/base.js').KeyCondition[]} - Replacement conditions.
    */
   function readyWorkReplacementConditions(record) {
     return Object.entries(record)
@@ -12799,7 +12799,7 @@ export function createExecutionLedger({
    * the affected projections, including the current ready-work locator. The
    * caller supplies already-folded snapshots so the event remains sufficient
    * to reconstruct every authoritative projection.
-   * @param {{state: Record<string, any> | null, runId: string, transitionId: string, requestDigest: string, event: Record<string, any>, nextRun: Record<string, any>, conditionChecks?: import('../base.js').TransactionConditionCheck[], scheduleMutation?: {conditionChecks: Array<import('../base.js').TransactionConditionCheck>, putRequests: Array<import('../base.js').TransactionPutRequest>}, nextInvocation?: Record<string, any>, nextAdditionalInvocation?: Record<string, any>, nextTimer?: Record<string, any>, currentTimer?: Record<string, any>, nextAdditionalTimer?: Record<string, any>, nextSignalWait?: Record<string, any>, currentSignalWait?: Record<string, any>, nextAdditionalSignalWait?: Record<string, any>, nextSignalDelivery?: Record<string, any>, signalDeliveryIdentityRecord?: Record<string, any>, nextWorkflowCursor?: Record<string, any>, nextAttempt?: Record<string, any>, currentAttempt?: Record<string, any>, nextEffect?: Record<string, any>, currentEffect?: Record<string, any>, effectTransitions?: Array<{currentEffect?: Record<string, any>, nextEffect: Record<string, any>}>}} input - Fully validated transition.
+   * @param {{state: Record<string, any> | null, runId: string, transitionId: string, requestDigest: string, event: Record<string, any>, nextRun: Record<string, any>, conditionChecks?: import('../storage/base.js').TransactionConditionCheck[], scheduleMutation?: {conditionChecks: Array<import('../storage/base.js').TransactionConditionCheck>, putRequests: Array<import('../storage/base.js').TransactionPutRequest>}, nextInvocation?: Record<string, any>, nextAdditionalInvocation?: Record<string, any>, nextTimer?: Record<string, any>, currentTimer?: Record<string, any>, nextAdditionalTimer?: Record<string, any>, nextSignalWait?: Record<string, any>, currentSignalWait?: Record<string, any>, nextAdditionalSignalWait?: Record<string, any>, nextSignalDelivery?: Record<string, any>, signalDeliveryIdentityRecord?: Record<string, any>, nextWorkflowCursor?: Record<string, any>, nextAttempt?: Record<string, any>, currentAttempt?: Record<string, any>, nextEffect?: Record<string, any>, currentEffect?: Record<string, any>, effectTransitions?: Array<{currentEffect?: Record<string, any>, nextEffect: Record<string, any>}>}} input - Fully validated transition.
    * @returns {Promise<void>} - Resolves only after the durable transaction commits.
    */
   async function appendTransition(input) {
@@ -12963,7 +12963,7 @@ export function createExecutionLedger({
           )
         : undefined;
 
-    /** @type {import('../base.js').TransactionPutRequest[]} */
+    /** @type {import('../storage/base.js').TransactionPutRequest[]} */
     const putRequests = [
       {
         keyName: KEY_NAME,
@@ -13139,7 +13139,7 @@ export function createExecutionLedger({
       });
     }
 
-    /** @type {import('../base.js').TransactionDeleteRequest[]} */
+    /** @type {import('../storage/base.js').TransactionDeleteRequest[]} */
     const deleteRequests = [];
     if (input.nextWorkflowCursor) {
       const cursorRecord = createWorkflowCursorProjectionRecord(
@@ -22957,7 +22957,7 @@ export function createExecutionLedger({
     }
     if (!expected && !observed) return { applied: false, runId };
 
-    /** @type {import('../base.js').TransactionConditionCheck[]} */
+    /** @type {import('../storage/base.js').TransactionConditionCheck[]} */
     const conditionChecks = [
       {
         keyName: KEY_NAME,
@@ -22971,9 +22971,9 @@ export function createExecutionLedger({
         ],
       },
     ];
-    /** @type {import('../base.js').TransactionPutRequest[]} */
+    /** @type {import('../storage/base.js').TransactionPutRequest[]} */
     const putRequests = [];
-    /** @type {import('../base.js').TransactionDeleteRequest[]} */
+    /** @type {import('../storage/base.js').TransactionDeleteRequest[]} */
     const deleteRequests = [];
     // The event-folded head is the only repair CAS. Projection bytes are
     // deliberately not conditions: they may be malformed, and every normal
@@ -23134,7 +23134,7 @@ export function createExecutionLedger({
   /**
    * Collect declared workload progress from one already-verified fold using
    * that fold's own payload reader so verified evidence costs no extra read.
-   * @param {import('../../ledger/workload-health.js').WorkloadScan | undefined} workloads - Optional workload collector.
+   * @param {import('./records/workload-health.js').WorkloadScan | undefined} workloads - Optional workload collector.
    * @param {{run: Record<string, any>, events: Record<string, any>[], invocations: Map<string, Record<string, any>>}} state - Verified run fold.
    * @param {ReturnType<typeof createLedgerPayloadReader>} payloadReader - Verified reader created for this fold alone.
    * @returns {Promise<void>}
@@ -23157,7 +23157,7 @@ export function createExecutionLedger({
    * row: verifying the rest of the page again takes longer than the next
    * transition of a busy run, so a page-wide retry need never succeed.
    * @param {Record<string, any>} listed - Normalized row from the page.
-   * @param {import('../../ledger/workload-health.js').WorkloadScan} [workloads] - Collects declared progress from this fold.
+   * @param {import('./records/workload-health.js').WorkloadScan} [workloads] - Collects declared progress from this fold.
    * @returns {Promise<Record<string, any>>} - Row that matches its verified run.
    */
   async function readVerifiedRunDirectoryRow(listed, workloads) {
@@ -23220,7 +23220,7 @@ export function createExecutionLedger({
    * run projection before it is returned. This is deliberately not a ready
    * queue and has no scheduling or cancellation authority.
    * @param {{appId: string, limit?: number, cursor?: string}} options - Scoped page request.
-   * @param {import('../../ledger/workload-health.js').WorkloadScan} [workloads] - Collects declared progress. The page itself never contains it.
+   * @param {import('./records/workload-health.js').WorkloadScan} [workloads] - Collects declared progress. The page itself never contains it.
    * @returns {Promise<{items: ReturnType<typeof createRunDirectoryPageItem>[], nextCursor?: string}>} - Verified history page.
    */
   async function listRuns(options, workloads) {
@@ -23961,7 +23961,7 @@ export function createExecutionLedger({
    * immutable; this condition makes its hash-chain predecessor and cumulative
    * budget advance atomically.
    * @param {Readonly<Record<string, any>>} head - Canonical retained head.
-   * @returns {import('../base.js').KeyCondition[]} - Exact replacement conditions.
+   * @returns {import('../storage/base.js').KeyCondition[]} - Exact replacement conditions.
    */
   function activityAttemptLogHeadReplacementConditions(head) {
     return Object.entries(head)
@@ -24311,7 +24311,7 @@ export function createExecutionLedger({
    * Verify and expose a fully rebuilt run view for recovery/inspection. A
    * projection mismatch rejects rather than authorizing any later mutation.
    * @param {string} runId - Run identity.
-   * @param {import('../../ledger/workload-health.js').WorkloadScan} [workloads] - Collects declared progress when this fold sees a terminal run. The returned view never contains it.
+   * @param {import('./records/workload-health.js').WorkloadScan} [workloads] - Collects declared progress when this fold sees a terminal run. The returned view never contains it.
    * @returns {Promise<{head: Record<string, any>, run: Record<string, any>, workflowCursor?: Record<string, any>, invocations: Record<string, any>[], timers: Record<string, any>[], signalWaits: Record<string, any>[], signalDeliveries: Record<string, any>[], attempts: Record<string, any>[], effects: Record<string, any>[], events: Record<string, any>[]}|null>} - Rebuilt run view.
    */
   async function rebuildRun(runId, workloads) {
@@ -24575,7 +24575,7 @@ export function createExecutionLedger({
  * store scope, preserving its clock, effect verifiers, bound authority, and
  * any previously attached transaction fences.
  * @param {unknown} ledger - Exact authority-bound execution-ledger object.
- * @param {{db: DBClient, tableName: string, payloadStore: LedgerOptions['payloadStore'], transactionFences: import('../base.js').TransactionConditionCheck[]}} options - Exact scope and additional fences.
+ * @param {{db: DBClient, tableName: string, payloadStore: LedgerOptions['payloadStore'], transactionFences: import('../storage/base.js').TransactionConditionCheck[]}} options - Exact scope and additional fences.
  * @returns {ExecutionLedgerStore} - More narrowly fenced view over the same stores.
  */
 export function extendExecutionLedgerTransactionFences(
@@ -24760,8 +24760,8 @@ export function prepareExecutionLedgerCoordinatorAuthorityBinding(
  * @property {(runId: string) => Promise<Record<string, any>[]>} getEvents - Reads a verified event stream.
  * @property {(options: {appId: string, revisionId: string, limit?: number, observedAt?: number, cursor?: string}) => Promise<{items: Record<string, any>[], nextCursor?: string}>} listReadyWork - Reads an exact-revision page of current-work locators; each must be rebuilt before use.
  * @property {(options: {appId: string, revisionId: string, runId: string, observed?: Record<string, any>}) => Promise<{applied: boolean, runId: string, expected?: Record<string, any>}>} repairReadyWork - Rebuilds one known run's replaceable ready-work locator under an exact head condition.
- * @property {(options: {appId: string, limit?: number, cursor?: string}, workloads?: import('../../ledger/workload-health.js').WorkloadScan) => Promise<{items: Record<string, any>[], nextCursor?: string}>} listRuns - Reads a verified bounded run-history page and optionally collects declared progress from it.
- * @property {(runId: string, workloads?: import('../../ledger/workload-health.js').WorkloadScan) => Promise<Record<string, any> | null>} rebuildRun - Rebuilds and verifies a whole run and optionally collects declared progress from it.
+ * @property {(options: {appId: string, limit?: number, cursor?: string}, workloads?: import('./records/workload-health.js').WorkloadScan) => Promise<{items: Record<string, any>[], nextCursor?: string}>} listRuns - Reads a verified bounded run-history page and optionally collects declared progress from it.
+ * @property {(runId: string, workloads?: import('./records/workload-health.js').WorkloadScan) => Promise<Record<string, any> | null>} rebuildRun - Rebuilds and verifies a whole run and optionally collects declared progress from it.
  */
 
 export default createExecutionLedger;

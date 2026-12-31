@@ -4,20 +4,23 @@ import {
   assertApplicationRevisionId,
   validateApplicationRevision,
   validateSha256Digest,
-} from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
-import { getBuildTargetId, validateBuildTarget } from './build-target.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+} from '../contracts/application-revision.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
+import {
+  getBuildTargetId,
+  validateBuildTarget,
+} from '../contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../contracts/content-id.js';
 import {
   DEPLOYMENT_PROFILE_ID_PREFIX,
   validateDeploymentProfile,
 } from './deployment-profile.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
+import { cloneJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 
 export const DEPLOYMENT_REVISION_SCHEMA_VERSION = 1;
 export const DEPLOYMENT_REVISION_KIND = 'deploymentRevision';
@@ -233,12 +236,11 @@ async function observeRunningDeploymentArtifact(dependencies) {
   let readPair = dependencies.readEmbeddedRevisionRuntimePair;
   let inspectArtifact = dependencies.inspectRunningArtifact;
   if (!readPair) {
-    const module =
-      await import('../resources/builds/lib/revision-runtime-assets.js');
+    const module = await import('../host/embedded/revision-runtime-assets.js');
     readPair = module.readEmbeddedRevisionRuntimePair;
   }
   if (!inspectArtifact) {
-    const module = await import('./packaged-artifact.js');
+    const module = await import('../host/packaged-artifact.js');
     inspectArtifact = async () =>
       await module.inspectArtifactBytes(module.getRunningExecutablePath());
   }

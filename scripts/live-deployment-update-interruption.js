@@ -5,19 +5,19 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { createBoundedProcessRunner } from '../src/core/runtime/bounded-process.js';
-import { createDeploymentOpenSshTransport } from '../src/core/runtime/deployment-openssh-transport.js';
-import { readDeploymentSshHostKey } from '../src/core/runtime/deployment-ssh-host-key.js';
-import { createDeploymentSshIdentityStore } from '../src/core/runtime/deployment-ssh-identity.js';
+import { createBoundedProcessRunner } from '../src/host/bounded-process.js';
+import { createDeploymentOpenSshTransport } from '../src/deployment/deployment-openssh-transport.js';
+import { readDeploymentSshHostKey } from '../src/deployment/deployment-ssh-host-key.js';
+import { createDeploymentSshIdentityStore } from '../src/deployment/deployment-ssh-identity.js';
 import {
   prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   validateSingleNodeDeploymentJournal,
-} from '../src/core/runtime/single-node-deployment-journal.js';
+} from '../src/deployment/single-node-deployment-journal.js';
 import {
   getSingleNodeRemoteArtifactPaths,
   validateSingleNodeRemoteServiceStatus,
-} from '../src/core/runtime/single-node-remote-activation.js';
+} from '../src/deployment/single-node-remote-activation.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
 
 const PS_ENV = { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' };

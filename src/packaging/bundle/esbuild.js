@@ -8,7 +8,7 @@ import {
   AWS_PROVIDER_PACKAGE_VERSION,
   AwsProviderUnavailableError,
   validateAwsProviderModule,
-} from '../runtime/aws-provider-module.js';
+} from '../../host/aws-provider-module.js';
 
 const require = createRequire(import.meta.url);
 const AWS_PROVIDER_BOUNDARY_MARKER_PREFIX =
@@ -17,8 +17,7 @@ const AWS_PROVIDER_BOUNDARY_MARKER_PATTERN =
   /^\/\* wharfie:fixed-aws-provider-boundary:v1:(provider-free|embed-if-available):(sealed|embedded) \*\/$/u;
 const AWS_PROVIDER_RUNTIME_MODULE_PATH = path.join(
   'src',
-  'core',
-  'runtime',
+  'host',
   'aws-provider-module.js',
 );
 const fixedAwsProviderBoundaryPlugins = new WeakSet();
@@ -213,7 +212,7 @@ async function withEmbeddedAwsProvider(args, dependencies = {}) {
       }
       const providerLoaderPath = (
         dependencies.resolveProviderLoader ??
-        (() => require.resolve('../runtime/aws-provider-module.js'))
+        (() => require.resolve('../../host/aws-provider-module.js'))
       )();
       return {
         ...args,
@@ -244,7 +243,7 @@ async function withEmbeddedAwsProvider(args, dependencies = {}) {
 
   const providerLoaderPath = (
     dependencies.resolveProviderLoader ??
-    (() => require.resolve('../runtime/aws-provider-module.js'))
+    (() => require.resolve('../../host/aws-provider-module.js'))
   )();
 
   const boundaryImports = [

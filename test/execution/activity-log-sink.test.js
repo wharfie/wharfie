@@ -6,8 +6,8 @@ import { describe, expect, jest, test } from '@jest/globals';
 import {
   ExecutionLedgerConflictError,
   ExecutionLedgerProjectionError,
-} from '../../src/core/lib/ledger/execution-ledger-contract.js';
-import { createDurableActivityLogSink } from '../../src/core/runtime/activity-log-sink.js';
+} from '../../src/ledger/records/execution-ledger-contract.js';
+import { createDurableActivityLogSink } from '../../src/execution/activity-log-sink.js';
 
 function attempt(overrides = {}) {
   return {

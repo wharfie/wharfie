@@ -1,13 +1,13 @@
 import path from 'node:path';
-import { sortCanonicalJsonValue } from '../../../../src/core/runtime/canonical-order.js';
-import { createCanonicalJsonSha256Id } from '../../../../src/core/runtime/content-id.js';
-import { SINGLE_NODE_DEPLOYMENT_ROOT } from '../../../../src/core/runtime/single-node-cloud-init.js';
+import { sortCanonicalJsonValue } from '../../../../src/contracts/canonical-order.js';
+import { createCanonicalJsonSha256Id } from '../../../../src/contracts/content-id.js';
+import { SINGLE_NODE_DEPLOYMENT_ROOT } from '../../../../src/deployment/single-node-cloud-init.js';
 import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_DOMAIN,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_KIND,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_SCHEMA_VERSION,
-} from '../../../../src/core/runtime/single-node-remote-activation.js';
+} from '../../../../src/deployment/single-node-remote-activation.js';
 
 export const PUBLIC_IPV4 = '203.0.113.40';
 export const HOST_FINGERPRINT = `SHA256:${Buffer.alloc(32, 29)

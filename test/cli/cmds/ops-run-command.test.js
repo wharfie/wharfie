@@ -16,34 +16,34 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { compileApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
-import { loadApp } from '../../../src/cli/app/load-app.js';
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
+import { compileApplicationRevision } from '../../../src/packaging/revision/compile-application-revision.js';
+import { loadApp } from '../../../src/packaging/revision/load-app.js';
+import createVanillaDB from '../../../src/storage/adapters/vanilla.js';
 import {
   APPLICATION_STATE_TABLE_NAME,
   createControlDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../../src/core/lib/config/db.js';
+} from '../../../src/storage/db.js';
 import {
   AttemptStatus,
   EffectStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../../src/core/lib/db/tables/execution-ledger.js';
-import createLMDB from '../../../src/core/lib/db/adapters/lmdb.js';
+} from '../../../src/ledger/execution-ledger.js';
+import createLMDB from '../../../src/storage/adapters/lmdb.js';
 import {
   createApplicationStateBusinessKey,
   createApplicationStateTable,
-} from '../../../src/core/lib/db/tables/application-state.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../../src/core/runtime/effects/application-state.js';
+} from '../../../src/ledger/destinations/application-state.js';
+import { createLocalExecutionPayloadStore } from '../../../src/storage/payloads/local.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../../src/ledger/destinations/application-state-effect.js';
 import { acquireResidentSessionOnly } from '../../helpers/hosted-control-store.js';
 import { runCliAsync, startCli } from '../../helpers/source-cli.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
-} from '../../../src/core/runtime/manual-ledger-run.js';
+} from '../../../src/execution/manual-ledger-run.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
@@ -380,7 +380,7 @@ describe('wharfie ops run', () => {
     const appId = 'hello-world-demo';
     const idempotencyKey = 'op-1';
     const runId = createManualLedgerRunId({ appId, idempotencyKey });
-    /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
+    /** @type {import('../../../src/storage/base.js').DBClient | undefined} */
     let inspectDb;
 
     try {
@@ -538,9 +538,9 @@ describe('wharfie ops run', () => {
       const appApiUrl = pathToFileURL(
         path.join(repoRoot, 'src', 'app.js'),
       ).href;
-      /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
+      /** @type {import('../../../src/storage/base.js').DBClient | undefined} */
       let controlDb;
-      /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
+      /** @type {import('../../../src/storage/base.js').DBClient | undefined} */
       let applicationStateDb;
 
       try {
@@ -1031,7 +1031,7 @@ describe('wharfie ops run', () => {
     const idempotencyKey = 'stable-provider-operation';
     const runId = createManualLedgerRunId({ appId, idempotencyKey });
     const appApiUrl = pathToFileURL(path.join(repoRoot, 'src', 'app.js')).href;
-    /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
+    /** @type {import('../../../src/storage/base.js').DBClient | undefined} */
     let inspectDb;
 
     /** @param {string} marker - Source behavior marker. */

@@ -4,7 +4,7 @@ import {
   createDeploymentHead,
   validateDeploymentHead,
 } from './deployment-head.js';
-import { compareCanonicalStrings } from './canonical-order.js';
+import { compareCanonicalStrings } from '../../../src/contracts/canonical-order.js';
 import { validateAwsSingleNodeProviderSpecContext } from './deployment-aws-provider-spec.js';
 import {
   validateDeploymentArtifactStageIntentContext,
@@ -20,7 +20,7 @@ import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId as createRandomDeploymentIncarnationId,
   assertDeploymentIncarnationId,
@@ -29,8 +29,8 @@ import {
   validateOwnershipNonce,
 } from './deployment-resource-binding.js';
 import { getAwsSingleNodeResourceDefinition } from './deployment-resource-graph.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
-import { validateDeploymentRevision } from './deployment-revision.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 
 const PLAN_REQUEST_KEYS = new Set([
   'operation',

@@ -3,7 +3,7 @@
 import { isIPv4 } from 'node:net';
 
 import { validateProviderScope } from '../../deployment-provider-scope.js';
-import { assertManifestIsSecretFree } from '../../manifest-security.js';
+import { assertManifestIsSecretFree } from '../../../contracts/manifest-security.js';
 import { validateSingleNodeDeploymentJournal } from '../../single-node-deployment-journal.js';
 import { createAwsSingleNodeReadAuthority } from './authority.js';
 import {

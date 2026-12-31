@@ -8,19 +8,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { importModuleNamespace } from '../../../src/core/lib/module-namespace.js';
-import { prepareInputs } from '../../../src/cli/app/package-inputs/prepare.js';
-import { createProject } from '../../helpers/package-inputs-project.js';
-import ActorSystem from '../../../src/core/resources/builds/actor-system.js';
-import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
-import { invokeManifestActivity } from '../../../src/core/runtime/app-runs.js';
-import { projectVerifiedDurableCliInput } from '../../../src/core/runtime/operator/durable-workflow-start-command.js';
+import { importModuleNamespace } from '../../src/host/module-namespace.js';
+import { prepareInputs } from '../../src/packaging/inputs/prepare.js';
+import { createProject } from '../helpers/package-inputs-project.js';
+import ActorSystem from '../../src/packaging/builds/actor-system.js';
+import SeaBuild from '../../src/packaging/builds/sea-build.js';
+import { invokeManifestActivity } from '../../src/execution/app-runs.js';
+import { projectVerifiedDurableCliInput } from '../../src/operator/durable-workflow-start-command.js';
 import {
   loadPreparedDurableCliModule,
   loadPreparedDurableExecution,
-} from '../../../src/cli/app/load-durable-execution.js';
+} from '../../src/packaging/revision/load-durable-execution.js';
 
-const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const binPath = path.join(repoRoot, 'bin', 'wharfie');
 
 /** @type {string[]} */
@@ -130,8 +130,8 @@ async function bundlePackagedEntry(options) {
     throw new Error('Expected loadDeveloperCliModule declaration in entryCode');
   }
   const harnessCode = `
-    import { runPackagedApp } from './builds/packaged-app-entry.js';
-    import { projectVerifiedDurableCliInput } from '../runtime/operator/durable-workflow-start-command.js';
+    import { runPackagedApp } from '../cli/packaged/packaged-app-entry.js';
+    import { projectVerifiedDurableCliInput } from '../operator/durable-workflow-start-command.js';
     ${loaderMatch[0]}
     runPackagedApp({
       loadDeveloperCliModule,

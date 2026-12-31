@@ -5,7 +5,7 @@ import {
   createCanonicalJsonSha256Id,
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_INSTANCE_PROFILE_INSTANCE_PAGE_SIZE,
   AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_INSTANCE_PAGES,
@@ -14,36 +14,36 @@ import {
   AwsSingleNodeInstanceProfileResourceConflictError,
   AwsSingleNodeInstanceProfileResourceUnknownError,
   createAwsSingleNodeInstanceProfileResource,
-} from '../../src/core/runtime/deployment-aws-instance-profile-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-instance-profile-resource.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
 import {
   AWS_SINGLE_NODE_RUNTIME_ROLE_PATH,
   createAwsSingleNodeRuntimeIdentityTags,
   getAwsSingleNodeRuntimeInstanceProfileName,
   getAwsSingleNodeRuntimeInstanceProfileStateDigest,
-} from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
-import { createDeploymentPlan } from '../../src/core/runtime/deployment-plan.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
+import { createDeploymentPlan } from '../../../quarantine/aws-controller/src/deployment-plan.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
   validateDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
   validateProviderScope,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
-import { validateDeploymentRevision } from '../../src/core/runtime/deployment-revision.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

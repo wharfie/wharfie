@@ -1,13 +1,13 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { serializeActivityAttemptError } from '../../runtime/activity-attempt.js';
+import { serializeActivityAttemptError } from '../../contracts/activity-attempt.js';
 import {
   ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES as MAX_FRAME_BYTES,
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
-} from '../../runtime/activity-protocol.js';
+} from '../../contracts/activity-protocol.js';
 import { parseNativeJson } from './native-json.js';
 
 // The same retention as the durable attempt log: 256 entries and 8 MiB, plus

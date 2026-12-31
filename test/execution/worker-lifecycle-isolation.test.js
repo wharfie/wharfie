@@ -18,18 +18,18 @@ import * as threads from 'node:worker_threads';
 import { brotliCompressSync } from 'node:zlib';
 import { c } from 'tar';
 
-import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../../src/core/runtime/application-revision.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
-import { FUNCTION_ASSET_SCHEMA_VERSION } from '../../../src/core/resources/builds/lib/function-asset.js';
-import { getActivityAttemptProtocolSymbol } from '../../../src/core/runtime/activity-attempt.js';
+import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
+import { FUNCTION_ASSET_SCHEMA_VERSION } from '../../src/contracts/assets/function-asset.js';
+import { getActivityAttemptProtocolSymbol } from '../../src/contracts/activity-attempt.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 
-const NODE_SEA_IMPORT = '../../../src/core/lib/node-sea.js';
-const FUNCTION_IMPORT = '../../../src/core/resources/builds/function.js';
-const WORKER_IMPORT = '../../../src/core/lib/code-execution/worker.js';
+const NODE_SEA_IMPORT = '../../src/host/node-sea.js';
+const FUNCTION_IMPORT = '../../src/execution/activities/function.js';
+const WORKER_IMPORT = '../../src/execution/activities/worker.js';
 const TEST_TIMEOUT_MS = 15_000;
 
 /** @type {Map<string, any>} */
@@ -264,7 +264,7 @@ describe('sandbox worker lifecycle isolation', () => {
       try {
         const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
         const { transportDiagnosticFields } =
-          await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+          await import('../../src/contracts/activity-transport-diagnostic.js');
         const error = await WharfieFunction.runActivityAttempt(
           activityName,
           startFrame(activityName),
@@ -386,7 +386,7 @@ describe('sandbox worker lifecycle isolation', () => {
         const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
         const { default: sandboxWorker } = await import(WORKER_IMPORT);
         const { transportDiagnosticFields } =
-          await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+          await import('../../src/contracts/activity-transport-diagnostic.js');
         const entered = deferred();
         const result = WharfieFunction.runActivityAttempt(
           activityName,
@@ -488,7 +488,7 @@ describe('sandbox worker lifecycle isolation', () => {
       seaAssets.set(name, asset);
       const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
       const { transportDiagnosticFields, ResidentWorkerDrainExpired } =
-        await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+        await import('../../src/contracts/activity-transport-diagnostic.js');
       const controller = new AbortController();
       const drain = () =>
         controller.abort(new ResidentWorkerDrainExpired('run-1', 30_000));
@@ -563,7 +563,7 @@ describe('sandbox worker lifecycle isolation', () => {
       const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
       const { default: sandboxWorker } = await import(WORKER_IMPORT);
       const { transportDiagnosticFields } =
-        await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+        await import('../../src/contracts/activity-transport-diagnostic.js');
       const terminate = threads.Worker.prototype.terminate;
       /** @type {threads.Worker[]} */
       const workers = [];

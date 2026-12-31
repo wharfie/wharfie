@@ -5,14 +5,14 @@ import {
   LocalApplicationActivationDestination,
   LocalApplicationActivationOutcome,
   LocalApplicationActivationPhase,
-} from '../../lib/db/tables/local-application-activation.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertArtifactId } from '../artifact-record.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../../ledger/local-application-activation.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
+import { assertArtifactId } from '../../contracts/artifact-record.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   assertLocalApplicationQuiescent,
   inspectLocalApplicationQuiescence,
-} from './local-application-quiescence.js';
+} from '../local-application-quiescence.js';
 
 export const LOCAL_APPLICATION_SYSTEMD_ACTIVATION_RESULT_SCHEMA_VERSION = 1;
 export const LOCAL_APPLICATION_SYSTEMD_ACTIVATION_RESULT_KIND =
@@ -453,7 +453,7 @@ export function createLocalApplicationSystemdActivation(options) {
   /**
    * @param {string} appId - Application.
    * @param {Readonly<Record<string, any>>} current - Current transition state.
-   * @param {Readonly<import('./local-application-quiescence.js').LocalApplicationQuiescenceReport>} report - Refusal evidence.
+   * @param {Readonly<import('../local-application-quiescence.js').LocalApplicationQuiescenceReport>} report - Refusal evidence.
    * @param {string} operation - Public operation.
    * @returns {Promise<Readonly<Record<string, any>>>}
    */

@@ -390,8 +390,8 @@ async function installAndVerifyPackedWharfie(packaged, version, workspace) {
       path.join(
         installedRoot,
         'src',
-        'cli',
-        'app',
+        'packaging',
+        'application',
         'installed-wharfie-self-package.js',
       ),
     ).href

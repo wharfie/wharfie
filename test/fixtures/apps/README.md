@@ -105,7 +105,7 @@ Run the ordinary fixture and command tests with the pinned checkout tools:
 ```bash
 npm run test:js -- --runInBand \
   test/helpers/isolated-authored-app.test.js \
-  test/cli/app/app-commands.test.js \
+  test/packaging/app-commands.test.js \
   test/cli/cmds/ops-list-command.test.js
 ```
 

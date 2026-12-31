@@ -17,15 +17,12 @@ import { PassThrough } from 'node:stream';
 
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 
-import { prepareApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
-import { withLocalAppStorageLayout } from '../../../src/core/lib/config/local-app-storage-context.js';
-import { WORKFLOW_START_PAYLOAD_MAX_BYTES } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
-import { withExecutionLedger } from '../../../src/core/runtime/operator/execution-ledger-store.js';
-import { resolvePackagedAppStorage } from '../../../src/core/runtime/packaged-app-storage.js';
-import {
-  createMcpServer,
-  serveMcp,
-} from '../../../src/core/runtime/services/mcp-server.js';
+import { prepareApplicationRevision } from '../../src/packaging/revision/compile-application-revision.js';
+import { withLocalAppStorageLayout } from '../../src/host/local-app-storage-context.js';
+import { WORKFLOW_START_PAYLOAD_MAX_BYTES } from '../../src/ledger/records/workflow-execution-contract.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
+import { resolvePackagedAppStorage } from '../../src/host/packaged-app-storage.js';
+import { createMcpServer, serveMcp } from '../../src/operator/mcp-server.js';
 
 // These SDK round trips include real revision checks and activity execution
 // or ledger writes. Allow for a busy CI worker without changing runtime limits.

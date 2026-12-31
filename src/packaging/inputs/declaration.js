@@ -1,11 +1,11 @@
 import semver from 'semver';
 
-import { WHARFIE_VERSION } from '../../../core/lib/version.js';
-import { manifestFeatures } from '../../../core/runtime/app-manifest.js';
-import { sortCanonicalJsonValue } from '../../../core/runtime/canonical-order.js';
-import { assertLogicalId } from '../../../core/runtime/logical-id.js';
+import { WHARFIE_VERSION } from '../../host/version.js';
+import { manifestFeatures } from '../../contracts/app-manifest.js';
+import { sortCanonicalJsonValue } from '../../contracts/canonical-order.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 
-/** @typedef {import('../../../core/runtime/package-input-helpers.js').HelperDeclaration} HelperDeclaration */
+/** @typedef {import('../../host/package-input-helpers.js').HelperDeclaration} HelperDeclaration */
 /** @typedef {{app: Record<string, any>, sources: string[], assets: Map<string, string>, dependencies: string[], helpers: HelperDeclaration[]}} PackageInputs */
 
 export const DECLARATION_FILE = 'wharfie.inputs.json';

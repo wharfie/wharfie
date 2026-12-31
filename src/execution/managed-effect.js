@@ -2,9 +2,9 @@ import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolComponentFrame,
-} from './activity-protocol.js';
-import { ActivityEffectCancelledBeforeStartError } from './activity-attempt.js';
-import { createCanonicalJsonSha256Id } from './content-id.js';
+} from '../contracts/activity-protocol.js';
+import { ActivityEffectCancelledBeforeStartError } from '../contracts/activity-attempt.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
 import {
   isRetryableVersionConflict,
   readSettledView,
@@ -13,7 +13,7 @@ import {
   cloneBoundedJsonObject,
   cloneJsonObject,
   cloneJsonValue,
-} from './json-value.js';
+} from '../contracts/json-value.js';
 import {
   AttemptStatus,
   EXECUTION_LEDGER_MAX_REFERENCED_PAYLOAD_BYTES,
@@ -23,8 +23,8 @@ import {
   ExecutionLedgerTransitionConflictError,
   InvocationStatus,
   RunStatus,
-} from '../lib/db/tables/execution-ledger.js';
-import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
+} from '../ledger/execution-ledger.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
 
 const DEFAULT_ACTOR = Object.freeze({
   kind: 'runtime',
@@ -402,7 +402,7 @@ function isLiveAttempt({ run, invocation, attempt }, fence) {
  * the retained blocked state rather than inventing another adapter delivery.
  * If the outcome write actually committed before losing its response, the
  * rehashed and reverified terminal frame is authoritative and is redelivered.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, fence: Readonly<AttemptFence>, effectId: string, startedVersion: number, readDelivery: () => Promise<Record<string, any> | null>, transitionId: string, actor: Record<string, any>, cause: unknown}} options - Ambiguous begun delivery.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, fence: Readonly<AttemptFence>, effectId: string, startedVersion: number, readDelivery: () => Promise<Record<string, any> | null>, transitionId: string, actor: Record<string, any>, cause: unknown}} options - Ambiguous begun delivery.
  * @returns {Promise<Readonly<Record<string, any>>>} - Authoritative terminal redelivery, or throws after blocking.
  */
 async function blockUncertainManagedEffect(options) {
@@ -745,7 +745,7 @@ function hasMatchingStoppedManagedEffectRecoveryEvent(events, expected) {
  * excluded the prior runner. PENDING work is cancelled from ledger authority
  * without destination access. Every STARTED effect is probed read-only before
  * one atomic attempt-level settlement. Adapter execution is never accepted.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, recoverOutcome?: (input: Readonly<{destinationEffectId: string, destination: Record<string, any>, identity: {runId: string, invocationId: string, effectId: string}, request: Record<string, any>}>) => Promise<unknown>|unknown, actor?: {kind: string, id: string}, expectedAttempt?: Record<string, any>, expectedEffects?: Record<string, any>[]}} options - Stopped-runner recovery inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, recoverOutcome?: (input: Readonly<{destinationEffectId: string, destination: Record<string, any>, identity: {runId: string, invocationId: string, effectId: string}, request: Record<string, any>}>) => Promise<unknown>|unknown, actor?: {kind: string, id: string}, expectedAttempt?: Record<string, any>, expectedEffects?: Record<string, any>[]}} options - Stopped-runner recovery inputs.
  * @returns {Promise<ReturnType<typeof stoppedManagedEffectRecoveryResult>>} - Redacted atomic result.
  */
 export async function recoverStoppedManagedEffects(options) {
@@ -1002,7 +1002,7 @@ export async function recoverStoppedManagedEffects(options) {
  * This remains an internal runtime primitive. Public source and SEA workers
  * reach it only through the finite host catalog and their complete framed
  * attempt transcript lifecycle.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, request: Record<string, any>, adapter: {descriptor: {id: string, version: number}, destination: {kind: string, version: number, bindingId: string, configuration: Record<string, any>}, verifier: {kind: string, version: number}, substantiatedReplayProperties: string[], execute: (input: {destinationEffectId: string, destination: Readonly<Record<string, any>>, identity: Readonly<Record<string, any>>, request: Readonly<Record<string, any>>, signal?: AbortSignal}) => Promise<unknown>|unknown}, actor?: {kind: string, id: string}, signal?: AbortSignal, acceptedRequest?: boolean}} options - Managed delivery inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, request: Record<string, any>, adapter: {descriptor: {id: string, version: number}, destination: {kind: string, version: number, bindingId: string, configuration: Record<string, any>}, verifier: {kind: string, version: number}, substantiatedReplayProperties: string[], execute: (input: {destinationEffectId: string, destination: Readonly<Record<string, any>>, identity: Readonly<Record<string, any>>, request: Readonly<Record<string, any>>, signal?: AbortSignal}) => Promise<unknown>|unknown}, actor?: {kind: string, id: string}, signal?: AbortSignal, acceptedRequest?: boolean}} options - Managed delivery inputs.
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable verifier-backed effect-result host frame.
  */
 export async function executeManagedEffect(options) {

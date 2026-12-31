@@ -8,7 +8,7 @@ const REQUEST = {
   stdin: Buffer.from('private request input'),
   environment: { TOKEN: 'private environment' },
 };
-/** @type {import('../../src/core/runtime/bounded-process.js').BoundedProcessOutcome} */
+/** @type {import('../../src/host/bounded-process.js').BoundedProcessOutcome} */
 const OUTCOME = {
   status: 'exited',
   exitCode: 1,

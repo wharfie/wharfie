@@ -1,15 +1,15 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
-import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/core/runtime/single-node-cloud-init.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
+import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/deployment/single-node-cloud-init.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
   prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   recordSingleNodeDeploymentActivation,
   settleSingleNodeDeploymentReleaseTransition,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
-import { createSingleNodeRemoteStatusInspector } from '../../src/core/runtime/single-node-remote-status.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
+import { createSingleNodeRemoteStatusInspector } from '../../src/deployment/single-node-remote-status.js';
 import {
   activationEvidence,
   createHealthySingleNodeServiceStatus,

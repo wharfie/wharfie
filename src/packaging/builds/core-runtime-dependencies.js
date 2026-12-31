@@ -5,12 +5,12 @@ import { fileURLToPath } from 'node:url';
 
 import { c } from 'tar';
 
-import paths from '../../lib/paths.js';
-import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../runtime/application-revision.js';
-import { sortCanonicalJsonValue } from '../../runtime/canonical-order.js';
-import { sha256Base64Url } from '../../runtime/content-id.js';
-import BuildResource from './build-resource.js';
-import { installForTarget } from './lib/install-deps.js';
+import paths from '../../storage/paths.js';
+import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../contracts/canonical-order.js';
+import { sha256Base64Url } from '../../contracts/content-id.js';
+import BuildResource from '../bundle/build-resource.js';
+import { installForTarget } from '../bundle/install-deps.js';
 import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_ACTIVITY,
@@ -21,7 +21,7 @@ import {
   CORE_RUNTIME_DEPENDENCY_ROOT,
   assertCoreRuntimeDependencyTargetSupported,
   stringifyCoreRuntimeDependencyManifest,
-} from './lib/core-runtime-dependency-asset.js';
+} from '../../contracts/assets/core-runtime-dependency-asset.js';
 
 const CORE_LMDB_ROOT = CORE_RUNTIME_DEPENDENCY_ROOT;
 
@@ -46,10 +46,10 @@ function getCoreLmdbLockPath() {
 
 /**
  * @typedef CoreRuntimeDependenciesProperties
- * @property {import('../../runtime/build-target.js').BuildTarget | (() => import('../../runtime/build-target.js').BuildTarget)} buildTarget - Exact SEA target.
+ * @property {import('../../contracts/build-target.js').BuildTarget | (() => import('../../contracts/build-target.js').BuildTarget)} buildTarget - Exact SEA target.
  * @property {Record<string, string>} [assets] - Reconciled reserved asset paths.
- * @property {Record<string, import('../../runtime/application-revision.js').Sha256Digest>} [assetDigests] - Reconciled exact asset digests.
- * @property {import('./lib/core-runtime-dependency-asset.js').CoreRuntimeDependencyManifest} [receipt] - Reconciled strict receipt.
+ * @property {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} [assetDigests] - Reconciled exact asset digests.
+ * @property {import('../../contracts/assets/core-runtime-dependency-asset.js').CoreRuntimeDependencyManifest} [receipt] - Reconciled strict receipt.
  * @property {string} [assetDirectory] - Private directory retained until resource destruction.
  */
 
@@ -57,15 +57,15 @@ function getCoreLmdbLockPath() {
  * @typedef CoreRuntimeDependenciesOptions
  * @property {string} name - Resource name.
  * @property {string} [parent] - Parent resource.
- * @property {import('../reconcilable.js').default.Status} [status] - Resource status.
- * @property {import('../reconcilable.js').default[]} [dependsOn] - Prerequisite resources.
- * @property {CoreRuntimeDependenciesProperties & import('../../actors/typedefs.js').SharedProperties} properties - Resource properties.
+ * @property {import('../bundle/resources/reconcilable.js').default.Status} [status] - Resource status.
+ * @property {import('../bundle/resources/reconcilable.js').default[]} [dependsOn] - Prerequisite resources.
+ * @property {CoreRuntimeDependenciesProperties & import('../bundle/resources/typedefs.js').SharedProperties} properties - Resource properties.
  */
 
 /**
  * Read the published core-lock snapshot and derive the same canonical lock
  * descriptor that frozen closures independently verify before resolving it.
- * @returns {Promise<{path: string, input: import('../../runtime/application-revision.js').LockedInputDescriptor}>} - Stable lock handle.
+ * @returns {Promise<{path: string, input: import('../../contracts/application-revision.js').LockedInputDescriptor}>} - Stable lock handle.
  */
 async function getCoreLmdbDependencyLock() {
   const lockPath = getCoreLmdbLockPath();

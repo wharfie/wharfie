@@ -3,14 +3,14 @@
 import {
   createCanonicalJsonSha256Id,
   assertDomainSeparatedSha256Id,
-} from '../../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   assertLedgerOpaqueId,
   encodeLedgerKeySegment,
-} from '../../ledger/record-key.js';
-import { CONDITION_TYPE } from '../base.js';
+} from './records/record-key.js';
+import { CONDITION_TYPE } from '../storage/base.js';
 
 const KEY_NAME = 'run_id';
 const SORT_KEY_NAME = 'sort_key';
@@ -513,7 +513,7 @@ function getRequestSortKey(requestId) {
  * coordinator-issued durable mutation. This is manual fencing, not a lease:
  * the row stays authoritative until graceful release or explicit takeover.
  * @param {unknown} authority - Stable authority token.
- * @returns {Readonly<import('../base.js').TransactionConditionCheck>} - Portable authority condition.
+ * @returns {Readonly<import('../storage/base.js').TransactionConditionCheck>} - Portable authority condition.
  */
 export function createCoordinatorAuthorityFence(authority) {
   const token = assertCoordinatorAuthorityToken(authority);
@@ -722,7 +722,7 @@ function createRequestDigest(action, request) {
 
 /**
  * @param {CoordinatorAuthoritySnapshot} snapshot - Current snapshot.
- * @returns {import('../base.js').KeyCondition[]} - Exact predecessor CAS.
+ * @returns {import('../storage/base.js').KeyCondition[]} - Exact predecessor CAS.
  */
 function exactRecordConditions(snapshot) {
   const record = createAuthorityRecord(snapshot);
@@ -774,7 +774,7 @@ function sameAuthority(snapshot, token) {
  * Strongly check whether a token still names the current active authority.
  * This read is diagnostic; mutation callers must place
  * `createCoordinatorAuthorityFence()` in the same transaction as their write.
- * @param {{db: import('../base.js').DBClient, tableName: string, authority: unknown}} options - Read dependencies and token.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, authority: unknown}} options - Read dependencies and token.
  * @returns {Promise<CoordinatorAuthoritySnapshot>} - Current full snapshot.
  */
 export async function assertCoordinatorAuthorityCurrent(options) {
@@ -812,7 +812,7 @@ export async function assertCoordinatorAuthorityCurrent(options) {
  * Create the explicit manual-failover coordinator authority store. Heartbeats
  * are diagnostic only. Nothing in this module infers authority from time,
  * heartbeat age, process liveness, or message delivery.
- * @param {{db: import('../base.js').DBClient, tableName: string, acquisitionFence?: import('../base.js').TransactionConditionCheck}} options - Durable table dependencies and optional local writer admission.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, acquisitionFence?: import('../storage/base.js').TransactionConditionCheck}} options - Durable table dependencies and optional local writer admission.
  * @returns {CoordinatorAuthorityStore} - Strict authority state-machine operations.
  */
 export function createCoordinatorAuthority(options) {

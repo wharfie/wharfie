@@ -4,8 +4,8 @@ import { jest } from '@jest/globals';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
-import * as bundler from '../../../src/core/lib/esbuild.js';
-import { createProject } from '../../helpers/package-inputs-project.js';
+import * as bundler from '../../src/packaging/bundle/esbuild.js';
+import { createProject } from '../helpers/package-inputs-project.js';
 
 test('refuse a changed resolution even when both files are declared', async () => {
   // Only redirect the actual import, after the confinement plugin has
@@ -19,7 +19,7 @@ test('refuse a changed resolution even when both files are declared', async () =
       );
     },
   };
-  jest.unstable_mockModule('../../../src/core/lib/esbuild.js', () => ({
+  jest.unstable_mockModule('../../src/packaging/bundle/esbuild.js', () => ({
     ...bundler,
     build: (/** @type {import('esbuild').BuildOptions} */ options) =>
       bundler.build({
@@ -30,7 +30,7 @@ test('refuse a changed resolution even when both files are declared', async () =
   const project = createProject();
   try {
     const { prepareInputs } =
-      await import('../../../src/cli/app/package-inputs/prepare.js');
+      await import('../../src/packaging/inputs/prepare.js');
     project.write('src/expected.js', 'export const value = 1;');
     project.write(
       'src/cli.ts',
@@ -46,7 +46,7 @@ test('refuse a changed resolution even when both files are declared', async () =
     );
     expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
   } finally {
-    jest.unstable_unmockModule('../../../src/core/lib/esbuild.js');
+    jest.unstable_unmockModule('../../src/packaging/bundle/esbuild.js');
     project.remove();
   }
 });

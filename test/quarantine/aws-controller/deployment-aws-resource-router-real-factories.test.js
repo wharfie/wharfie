@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createAwsSingleNodeResourceRouter } from '../../src/core/runtime/deployment-aws-resource-router.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+import { createAwsSingleNodeResourceRouter } from '../../../quarantine/aws-controller/src/deployment-aws-resource-router.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 const CLIENT_METHODS = Object.freeze({
   managedArtifact: Object.freeze([

@@ -17,7 +17,7 @@ import {
   createApplicationStateReadinessStore,
   getApplicationStateReadinessPartitionKey,
   validateApplicationStateReadinessRecord,
-} from '../../src/core/lib/db/tables/application-state-readiness.js';
+} from '../../src/ledger/destinations/application-state-readiness.js';
 import {
   COORDINATOR_AUTHORITY_SORT_KEY,
   CoordinatorAuthorityStaleError,
@@ -25,21 +25,21 @@ import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityFence,
   getCoordinatorAuthorityPartitionKey,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
-import { normalizeApplicationStateDestination } from '../../src/core/runtime/effects/application-state.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
+import { normalizeApplicationStateDestination } from '../../src/ledger/destinations/application-state-effect.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createMockedDynamoDB,
   createVanillaDB,
 } from '../helpers/db-adapters.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionWriteParams} Transaction */
-/** @typedef {import('../../src/core/lib/db/base.js').GetParams} GetParams */
-/** @typedef {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} Snapshot */
-/** @typedef {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken} Token */
-/** @typedef {import('../../src/core/lib/db/tables/application-state-readiness.js').ApplicationStateReadinessRecord} Readiness */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
+/** @typedef {import('../../src/storage/base.js').GetParams} GetParams */
+/** @typedef {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} Snapshot */
+/** @typedef {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthorityToken} Token */
+/** @typedef {import('../../src/ledger/destinations/application-state-readiness.js').ApplicationStateReadinessRecord} Readiness */
 /** @typedef {ReturnType<typeof normalizeApplicationStateDestination>} Destination */
 /** @typedef {'PREPARING' | 'ADOPTED'} Phase */
 

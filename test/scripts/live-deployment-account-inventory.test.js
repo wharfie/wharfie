@@ -6,7 +6,7 @@ import {
   readLiveDeploymentAccountInventory,
   readLiveDeploymentAccountInventoryInChild,
 } from '../../scripts/live-deployment-account-inventory.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+import { createAwsProviderScope } from '../../src/deployment/deployment-provider-scope.js';
 
 const INSTANCE_ID = `wsnd1_${'A'.repeat(43)}`;
 const SCOPE = createAwsProviderScope({

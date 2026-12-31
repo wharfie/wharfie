@@ -3,8 +3,8 @@
 import { performance } from 'node:perf_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 
-import { sortCanonicalJsonValue } from '../../canonical-order.js';
-import { assertManifestIsSecretFree } from '../../manifest-security.js';
+import { sortCanonicalJsonValue } from '../../../contracts/canonical-order.js';
+import { assertManifestIsSecretFree } from '../../../contracts/manifest-security.js';
 import {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,

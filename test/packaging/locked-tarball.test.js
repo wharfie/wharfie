@@ -4,7 +4,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { createHash } from 'node:crypto';
 
-import { downloadLockedTarball } from '../../../src/core/resources/builds/lib/locked-tarball.js';
+import { downloadLockedTarball } from '../../src/packaging/bundle/locked-tarball.js';
 
 const resolved = 'https://registry.example.test/alpha/-/alpha-1.0.0.tgz';
 const bytes = Buffer.from('exact locked archive bytes');

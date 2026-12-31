@@ -4,11 +4,11 @@ import path from 'node:path';
 
 import { beforeAll, describe, expect, it } from '@jest/globals';
 
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_OBSERVATION_ID_DOMAIN,
   AWS_SINGLE_NODE_HOST_ACTIVATION_OBSERVATION_ID_PREFIX,
@@ -19,23 +19,23 @@ import {
   getAwsSingleNodeHostActivationIntentId,
   validateAwsSingleNodeHostActivationFence,
   validateAwsSingleNodeHostActivationState,
-} from '../../src/core/runtime/deployment-aws-host-activation.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
 import {
   createAwsSingleNodeHostActivationRequest,
   validateAwsSingleNodeHostActivationReceiptContext,
   validateAwsSingleNodeHostActivationRequest,
-} from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
 import {
   createAwsSingleNodeHostArtifactProjectionAdapter,
   getAwsSingleNodeHostArtifactProjectionLayout,
-} from '../../src/core/runtime/deployment-aws-host-artifact-projection.js';
-import { createAwsSingleNodeHostServiceConvergenceAdapter } from '../../src/core/runtime/deployment-aws-host-service-convergence.js';
-import { getAwsSingleNodeManagedArtifactStateDigest } from '../../src/core/runtime/deployment-aws-managed-artifact-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-artifact-projection.js';
+import { createAwsSingleNodeHostServiceConvergenceAdapter } from '../../../quarantine/aws-controller/src/deployment-aws-host-service-convergence.js';
+import { getAwsSingleNodeManagedArtifactStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-managed-artifact-evidence.js';
 import {
   DEPLOYMENT_REVISION_ID_DOMAIN,
   DEPLOYMENT_REVISION_ID_PREFIX,
-} from '../../src/core/runtime/deployment-revision.js';
-import { getDeploymentServiceHealthObjectLocation } from '../../src/core/runtime/deployment-service-health.js';
+} from '../../../src/deployment/deployment-revision.js';
+import { getDeploymentServiceHealthObjectLocation } from '../../../quarantine/aws-controller/src/deployment-service-health.js';
 import {
   clone,
   expectDeepFrozen,

@@ -12,23 +12,21 @@ import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_ACTIVITY,
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
-} from '../../../src/core/resources/builds/lib/core-runtime-dependency-asset.js';
-import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../../src/core/runtime/application-revision.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
-import { sha256Base64Url } from '../../../src/core/runtime/content-id.js';
-import { digestFrozenDependencyClosurePlan } from '../../../src/core/resources/builds/lib/frozen-dependency-closure-plan.js';
+} from '../../src/contracts/assets/core-runtime-dependency-asset.js';
+import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
+import { digestFrozenDependencyClosurePlan } from '../../src/contracts/assets/frozen-dependency-closure-plan.js';
 
-const INSTALL_DEPS_IMPORT =
-  '../../../src/core/resources/builds/lib/install-deps.js';
+const INSTALL_DEPS_IMPORT = '../../src/packaging/bundle/install-deps.js';
 const CORE_RESOURCE_IMPORT =
-  '../../../src/core/resources/builds/core-runtime-dependencies.js';
+  '../../src/packaging/builds/core-runtime-dependencies.js';
 const FROZEN_CLOSURE_IMPORT =
-  '../../../src/core/resources/builds/lib/frozen-dependency-closure.js';
+  '../../src/packaging/bundle/frozen-dependency-closure.js';
 const CORE_LOCK_PATH = path.join(
   process.cwd(),
   'src',
-  'core',
-  'resources',
+  'packaging',
   'builds',
   'assets',
   'core-lmdb.package-lock.json',

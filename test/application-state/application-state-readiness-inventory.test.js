@@ -13,27 +13,27 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
 import {
   ApplicationStateReadinessRecordError,
   createApplicationStateReadinessStore,
-} from '../../src/core/lib/db/tables/application-state-readiness.js';
-import { ApplicationStateStoreIdentityError } from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state-readiness.js';
+import { ApplicationStateStoreIdentityError } from '../../src/ledger/destinations/application-state.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   collectApplicationStateReadinessDestination,
   resolveApplicationStateExpectedStoreId,
   resolveApplicationStateWriteBinding,
-} from '../../src/core/runtime/application-state-readiness.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/application-state/application-state-readiness.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import { createVanillaDB } from '../helpers/db-adapters.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
-/** @typedef {import('../../src/core/lib/db/tables/application-state-readiness.js').ApplicationStateReadinessRecord} Readiness */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/ledger/destinations/application-state-readiness.js').ApplicationStateReadinessRecord} Readiness */
 
 const APP_ID = 'readiness-inventory';
 const CONTROL_TABLE_NAME = 'readiness-inventory-control';

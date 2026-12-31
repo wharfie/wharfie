@@ -9,14 +9,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 
-import { kitchenSinkExternalDependencies } from '../../fixtures/apps/native-kitchen-sink/config.js';
+import { kitchenSinkExternalDependencies } from '../fixtures/apps/native-kitchen-sink/config.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
-} from '../../helpers/isolated-authored-app.js';
+} from '../helpers/isolated-authored-app.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(testDir, '../../..');
+const repoRoot = path.resolve(testDir, '../..');
 const binPath = path.join(repoRoot, 'bin', 'wharfie');
 const authoredHelloWorldDir = path.join(
   repoRoot,

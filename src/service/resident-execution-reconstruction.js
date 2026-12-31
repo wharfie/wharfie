@@ -6,14 +6,14 @@ import {
   InvocationStatus,
   RunStatus,
   deepFreezeJson,
-} from '../../lib/ledger/execution-ledger-contract.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { ExecutionLedgerReadyWorkKind } from '../../lib/ledger/ready-work.js';
-import { WorkflowCursorDisposition } from '../../lib/ledger/workflow-execution-contract.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertCoordinatorAuthorityToken } from '../../lib/db/tables/coordinator-authority.js';
-import { visitExecutionLedgerHistory } from '../execution-ledger-history-inventory.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../ledger/records/execution-ledger-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { ExecutionLedgerReadyWorkKind } from '../ledger/records/ready-work.js';
+import { WorkflowCursorDisposition } from '../ledger/records/workflow-execution-contract.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertCoordinatorAuthorityToken } from '../ledger/coordinator-authority.js';
+import { visitExecutionLedgerHistory } from '../ledger/execution-ledger-history-inventory.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 
 export const RESIDENT_EXECUTION_RECONSTRUCTION_SCHEMA_VERSION = 1;
 export const RESIDENT_EXECUTION_RECONSTRUCTION_SAMPLE_LIMIT = 50;
@@ -623,7 +623,7 @@ function zeroCounts(values) {
  * converged with its event fold. No activity source, timer, signal, effect, or
  * successor executor is reachable from this module; ordinary worker claims
  * remain the only later dispatch authority.
- * @param {{ledger: Pick<import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, 'listRuns'|'rebuildRun'|'repairReadyWork'|'getCoordinatorAuthority'|'assertCurrentCoordinatorAuthority'>, appId: string, currentRevisionId: string, coordinatorAuthority: unknown, signal?: AbortSignal, observedAt?: number}} options - Exact authority-bound reconstruction scope.
+ * @param {{ledger: Pick<import('../ledger/execution-ledger.js').ExecutionLedgerStore, 'listRuns'|'rebuildRun'|'repairReadyWork'|'getCoordinatorAuthority'|'assertCurrentCoordinatorAuthority'>, appId: string, currentRevisionId: string, coordinatorAuthority: unknown, signal?: AbortSignal, observedAt?: number}} options - Exact authority-bound reconstruction scope.
  * @returns {Promise<Readonly<Record<string, any>>>} - Frozen bounded redacted report.
  */
 export async function reconstructResidentExecutionHistory(options) {

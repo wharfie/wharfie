@@ -12,18 +12,18 @@ import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../../src/core/runtime/application-revision.js';
-import { ARTIFACT_ID_PREFIX } from '../../../src/core/runtime/artifact-record.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
-import { createSha256Id } from '../../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/application-revision.js';
+import { ARTIFACT_ID_PREFIX } from '../../../src/contracts/artifact-record.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import { createSha256Id } from '../../../src/contracts/content-id.js';
 import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../../src/host/embedded/revision-runtime-assets.js';
 import {
   createPackagedMetadataCommand,
   printEmbeddedMetadata,
-} from '../../../src/core/resources/builds/actor-system-cli/control_cmds/metadata.js';
+} from '../../../src/cli/packaged/control_cmds/metadata.js';
 
 /** @type {string[]} */
 const temporaryDirectories = [];
@@ -39,7 +39,7 @@ afterEach(async () => {
 
 /**
  * @param {string} character - Base64url fixture character.
- * @returns {import('../../../src/core/runtime/application-revision.js').Sha256Digest} - Digest fixture.
+ * @returns {import('../../../src/contracts/application-revision.js').Sha256Digest} - Digest fixture.
  */
 function digest(character) {
   return {
@@ -50,7 +50,7 @@ function digest(character) {
 
 /**
  * @param {string} [sourceDigest] - Source digest fixture character.
- * @returns {import('../../../src/core/runtime/application-revision.js').ApplicationRevision} - Revision fixture.
+ * @returns {import('../../../src/contracts/application-revision.js').ApplicationRevision} - Revision fixture.
  */
 function makeRevision(sourceDigest = 'A') {
   return createApplicationRevision({
@@ -88,8 +88,8 @@ function makeRevision(sourceDigest = 'A') {
 }
 
 /**
- * @param {import('../../../src/core/runtime/application-revision.js').ApplicationRevision} [revision] - Owning revision.
- * @returns {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').ArtifactRuntime} - Runtime fixture.
+ * @param {import('../../../src/contracts/application-revision.js').ApplicationRevision} [revision] - Owning revision.
+ * @returns {import('../../../src/host/embedded/revision-runtime-assets.js').ArtifactRuntime} - Runtime fixture.
  */
 function makeRuntime(revision = makeRevision()) {
   return {
@@ -107,9 +107,9 @@ function makeRuntime(revision = makeRevision()) {
 }
 
 /**
- * @param {import('../../../src/core/runtime/application-revision.js').ApplicationRevision} revision - Revision asset.
- * @param {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').ArtifactRuntime} runtime - Runtime asset.
- * @returns {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimeAssetProvider} - Asset provider.
+ * @param {import('../../../src/contracts/application-revision.js').ApplicationRevision} revision - Revision asset.
+ * @param {import('../../../src/host/embedded/revision-runtime-assets.js').ArtifactRuntime} runtime - Runtime asset.
+ * @returns {import('../../../src/host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimeAssetProvider} - Asset provider.
  */
 function makeAssetProvider(revision, runtime) {
   const assets = new Map([
@@ -152,7 +152,7 @@ function containsOwnKey(value, expectedKey) {
 }
 
 /**
- * @param {{ revision: import('../../../src/core/runtime/application-revision.js').ApplicationRevision, runtime: import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').ArtifactRuntime, artifactPath: string, pretty: boolean | undefined }} options - Helper inputs.
+ * @param {{ revision: import('../../../src/contracts/application-revision.js').ApplicationRevision, runtime: import('../../../src/host/embedded/revision-runtime-assets.js').ArtifactRuntime, artifactPath: string, pretty: boolean | undefined }} options - Helper inputs.
  * @returns {Promise<string>} - Captured command output.
  */
 async function captureMetadata({ revision, runtime, artifactPath, pretty }) {
@@ -296,7 +296,7 @@ describe('embedded operator metadata command', () => {
       return true;
     });
     const { default: entrypoint } =
-      await import('../../../src/core/resources/builds/actor-system-cli/index.js');
+      await import('../../../src/cli/packaged/index.js');
 
     await entrypoint(['node', 'wharfie-artifact']);
 

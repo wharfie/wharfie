@@ -3,8 +3,8 @@ import { promises as fsp } from 'node:fs';
 import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
-} from '../../../src/core/resources/builds/lib/core-runtime-dependency-asset.js';
-import { preparePackagedCoreRuntimeDependencies } from '../../../src/core/runtime/core-runtime-dependencies.js';
+} from '../../../src/contracts/assets/core-runtime-dependency-asset.js';
+import { preparePackagedCoreRuntimeDependencies } from '../../../src/host/core-runtime-dependencies.js';
 
 const configuration =
   /** @type {{manifestPath: string, archivePath: string, tempParent: string}} */ (

@@ -1,9 +1,9 @@
 /* eslint-disable jsdoc/valid-types -- TypeScript assertion signatures are not understood by the current JSDoc lint parser. */
 
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertLogicalId } from '../logical-id.js';
-import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { RunStatus } from '../ledger/records/execution-ledger-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
 
 export const LOCAL_APPLICATION_QUIESCENCE_PAGE_SIZE = 100;
 export const LOCAL_APPLICATION_QUIESCENCE_BLOCKER_SAMPLE_LIMIT = 20;

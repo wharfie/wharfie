@@ -1,8 +1,8 @@
 import { Command, Option } from 'commander';
 
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertArtifactId } from '../artifact-record.js';
-import { validateSystemdUserServiceReleasePruneReceipt } from '../services/systemd-user-service-release-prune.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
+import { validateSystemdUserServiceReleasePruneReceipt } from '../service/systemd/systemd-user-service-release-prune.js';
 
 const SERVICE_ACTIONS = Object.freeze([
   Object.freeze({
@@ -208,7 +208,7 @@ const AUTHORIZED_DESIRED_CONVERGENCE_BASES = new Set([
  */
 async function loadDefaultOperator() {
   const { createSystemdUserServiceOperator } =
-    await import('../services/systemd-user-service-manager.js');
+    await import('../service/systemd/systemd-user-service-manager.js');
   const { withLockedStatus: _withLockedStatus, ...commands } =
     createSystemdUserServiceOperator();
   return commands;

@@ -8,12 +8,12 @@ import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   createAwsSingleNodeHostActivationRequest,
   validateAwsSingleNodeHostActivationRequest,
-} from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { getAwsSingleNodeHostActivationIntentId } from '../../src/core/runtime/deployment-aws-host-activation.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { getAwsSingleNodeHostActivationIntentId } from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
 import {
   AWS_SINGLE_NODE_HOST_ARTIFACT_PROJECTION_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_ARTIFACT_PROJECTION_EVIDENCE_SCHEMA_VERSION,
@@ -23,12 +23,12 @@ import {
   AwsSingleNodeHostArtifactProjectionUnknownError,
   createAwsSingleNodeHostArtifactProjectionAdapter,
   getAwsSingleNodeHostArtifactProjectionLayout,
-} from '../../src/core/runtime/deployment-aws-host-artifact-projection.js';
-import { getAwsSingleNodeManagedArtifactStateDigest } from '../../src/core/runtime/deployment-aws-managed-artifact-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-artifact-projection.js';
+import { getAwsSingleNodeManagedArtifactStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-managed-artifact-evidence.js';
 import {
   DEPLOYMENT_REVISION_ID_DOMAIN,
   DEPLOYMENT_REVISION_ID_PREFIX,
-} from '../../src/core/runtime/deployment-revision.js';
+} from '../../../src/deployment/deployment-revision.js';
 import {
   clone,
   expectDeepFrozen,

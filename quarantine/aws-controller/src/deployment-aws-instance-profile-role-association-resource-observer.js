@@ -3,7 +3,7 @@
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   AwsIamEvidenceConflictError,
   AwsIamEvidenceTransientError,
@@ -57,7 +57,7 @@ import {
   getAwsSingleNodeRuntimePolicyStateDigest,
   getAwsSingleNodeRuntimeRoleName,
 } from './deployment-aws-runtime-identity-contract.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 export {
   AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_DEFAULT_MAX_ATTEMPTS,

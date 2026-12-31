@@ -2,9 +2,9 @@
 
 import { isIPv4 } from 'node:net';
 
-import { sortCanonicalJsonValue } from '../../canonical-order.js';
-import { sha256Base64Url } from '../../content-id.js';
-import { assertManifestIsSecretFree } from '../../manifest-security.js';
+import { sortCanonicalJsonValue } from '../../../contracts/canonical-order.js';
+import { sha256Base64Url } from '../../../contracts/content-id.js';
+import { assertManifestIsSecretFree } from '../../../contracts/manifest-security.js';
 import { SINGLE_NODE_CLOUD_INIT_MAX_BYTES } from '../../single-node-cloud-init.js';
 import { classifyAwsLaunchRejection } from './launch-rejection.js';
 import {

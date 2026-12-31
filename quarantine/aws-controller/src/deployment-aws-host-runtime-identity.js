@@ -1,11 +1,11 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- This narrow internal adapter keeps its complete port types inline. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import { validateAwsSingleNodeHostActivationRequest } from './deployment-aws-host-agent-contract.js';
 import { getAwsSingleNodeHostActivationIntentId } from './deployment-aws-host-activation.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_KIND =

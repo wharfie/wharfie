@@ -16,12 +16,12 @@ import {
 } from 'node:crypto';
 import path from 'node:path';
 
-import { sortCanonicalJsonValue } from '../../canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   assertSha256Base64Url,
   createCanonicalJsonSha256Id,
-} from '../../content-id.js';
+} from '../../../contracts/content-id.js';
 import { assertSingleNodeDeploymentInstanceId } from '../../single-node-deployment-identity.js';
 
 export const HETZNER_CREDENTIAL_BINDING_SCHEMA_VERSION = 1;

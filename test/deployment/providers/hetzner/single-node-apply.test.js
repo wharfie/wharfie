@@ -3,40 +3,40 @@ import path from 'node:path';
 
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
+import { createApplicationRevision } from '../../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../../src/contracts/artifact-record.js';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../../../src/core/runtime/content-id.js';
-import { sortCanonicalJsonValue } from '../../../../src/core/runtime/canonical-order.js';
-import { createHetznerSingleNodeApplyCoordinator } from '../../../../src/core/runtime/providers/hetzner/single-node-apply.js';
+} from '../../../../src/contracts/content-id.js';
+import { sortCanonicalJsonValue } from '../../../../src/contracts/canonical-order.js';
+import { createHetznerSingleNodeApplyCoordinator } from '../../../../src/deployment/providers/hetzner/single-node-apply.js';
 import {
   createHetznerProvisionedResourceRecord,
   createHetznerProvisioningMutationAttempt,
-} from '../../../../src/core/runtime/providers/hetzner/single-node-provisioning.js';
+} from '../../../../src/deployment/providers/hetzner/single-node-provisioning.js';
 import {
   HETZNER_SMALL_SERVER_TYPE_CANDIDATES,
   resolveHetznerSingleNodePlan,
-} from '../../../../src/core/runtime/providers/hetzner/single-node-plan.js';
+} from '../../../../src/deployment/providers/hetzner/single-node-plan.js';
 import {
   createSingleNodeDeploymentJournal,
   getSingleNodeDeploymentCurrentRelease,
   validateSingleNodeDeploymentJournalSuccessor,
-} from '../../../../src/core/runtime/single-node-deployment-journal.js';
-import { createSingleNodeDeploymentDesired } from '../../../../src/core/runtime/single-node-deployment-desired.js';
+} from '../../../../src/deployment/single-node-deployment-journal.js';
+import { createSingleNodeDeploymentDesired } from '../../../../src/deployment/single-node-deployment-desired.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../../../src/core/runtime/single-node-deployment-intent.js';
-import { SINGLE_NODE_DEPLOYMENT_ROOT } from '../../../../src/core/runtime/single-node-cloud-init.js';
+} from '../../../../src/deployment/single-node-deployment-intent.js';
+import { SINGLE_NODE_DEPLOYMENT_ROOT } from '../../../../src/deployment/single-node-cloud-init.js';
 import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_DOMAIN,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_KIND,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_SCHEMA_VERSION,
-} from '../../../../src/core/runtime/single-node-remote-activation.js';
+} from '../../../../src/deployment/single-node-remote-activation.js';
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',

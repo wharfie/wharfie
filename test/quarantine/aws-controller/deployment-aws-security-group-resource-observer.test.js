@@ -3,44 +3,44 @@ import { describe, expect, it, jest } from '@jest/globals';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
-} from '../../src/core/runtime/content-id.js';
-import { getAwsSingleNodeDefaultIpv4RouteProviderResourceId } from '../../src/core/runtime/deployment-aws-default-ipv4-route-resource.js';
-import { createAwsSingleNodeDesiredResourceTargetCatalog } from '../../src/core/runtime/deployment-aws-desired-resource-targets.js';
-import { getAwsSingleNodeInternetGatewayAttachmentProviderResourceId } from '../../src/core/runtime/deployment-aws-internet-gateway-attachment-resource.js';
+} from '../../../src/contracts/content-id.js';
+import { getAwsSingleNodeDefaultIpv4RouteProviderResourceId } from '../../../quarantine/aws-controller/src/deployment-aws-default-ipv4-route-resource.js';
+import { createAwsSingleNodeDesiredResourceTargetCatalog } from '../../../quarantine/aws-controller/src/deployment-aws-desired-resource-targets.js';
+import { getAwsSingleNodeInternetGatewayAttachmentProviderResourceId } from '../../../quarantine/aws-controller/src/deployment-aws-internet-gateway-attachment-resource.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
-import { createAwsSingleNodeResourceObservationAuthority } from '../../src/core/runtime/deployment-aws-resource-observation-authority.js';
-import { getAwsSingleNodeManagedArtifactObjectLocation } from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
+import { createAwsSingleNodeResourceObservationAuthority } from '../../../quarantine/aws-controller/src/deployment-aws-resource-observation-authority.js';
+import { getAwsSingleNodeManagedArtifactObjectLocation } from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,
   AWS_SINGLE_NODE_SECURITY_GROUP_NAME,
   createAwsSingleNodeSecurityGroupEvidenceKernel,
   createAwsSingleNodeSecurityGroupStateDigest,
   getAwsSingleNodeSecurityGroupStateDigest,
-} from '../../src/core/runtime/deployment-aws-security-group-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-security-group-evidence.js';
 import {
   AwsSingleNodeSecurityGroupResourceObserverAuthorityError,
   createAwsSingleNodeSecurityGroupResourceObserver,
-} from '../../src/core/runtime/deployment-aws-security-group-resource-observer.js';
-import { getAwsSingleNodeSubnetRouteTableAssociationProviderResourceId } from '../../src/core/runtime/deployment-aws-subnet-route-table-association-resource.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
-import { createDeploymentPlan } from '../../src/core/runtime/deployment-plan.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-security-group-resource-observer.js';
+import { getAwsSingleNodeSubnetRouteTableAssociationProviderResourceId } from '../../../quarantine/aws-controller/src/deployment-aws-subnet-route-table-association-resource.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
+import { createDeploymentPlan } from '../../../quarantine/aws-controller/src/deployment-plan.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
-import { validateDeploymentRevision } from '../../src/core/runtime/deployment-revision.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

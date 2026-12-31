@@ -1,25 +1,25 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-returns-description -- TypeScript assertion signatures are not understood by the current JSDoc lint parser. */
 
-import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../runtime/activity-protocol.js';
-import { assertApplicationRevisionId } from '../../runtime/application-revision.js';
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../contracts/activity-protocol.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../runtime/content-id.js';
+} from '../../contracts/content-id.js';
 import {
   encodeCanonicalJsonPayload,
   verifyExecutionPayloadReference,
-} from '../../runtime/execution-payload.js';
+} from '../../contracts/execution-payload.js';
 import {
   cloneBoundedJsonObject,
   cloneBoundedJsonValue,
-} from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+} from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   WORKFLOW_DEFINITIONS_MAX_BYTES,
   WORKFLOW_MAX_STEPS,
   validateWorkflowDefinition,
-} from '../../runtime/workflow-definition.js';
+} from '../../contracts/workflow-definition.js';
 import {
   EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
   EXECUTION_LEDGER_SCHEMA_VERSION,
@@ -182,7 +182,7 @@ function cloneWholeDocument(value, maxBytes, label) {
  * scope by changing only a ledger reference.
  * @param {unknown} value - Candidate workflow-plan payload.
  * @param {string} [label] - Human-readable boundary label.
- * @returns {{schemaVersion: 1, kind: 'workflowPlan', appId: string, revisionId: string, workflowId: string, definition: import('../../runtime/workflow-definition.js').WorkflowDefinition}} - Strict plan payload.
+ * @returns {{schemaVersion: 1, kind: 'workflowPlan', appId: string, revisionId: string, workflowId: string, definition: import('../../contracts/workflow-definition.js').WorkflowDefinition}} - Strict plan payload.
  */
 export function normalizeWorkflowPlanPayload(
   value,
@@ -211,7 +211,7 @@ export function normalizeWorkflowPlanPayload(
     payload.definition,
     `${label}.definition`,
   );
-  return /** @type {{schemaVersion: 1, kind: 'workflowPlan', appId: string, revisionId: string, workflowId: string, definition: import('../../runtime/workflow-definition.js').WorkflowDefinition}} */ (
+  return /** @type {{schemaVersion: 1, kind: 'workflowPlan', appId: string, revisionId: string, workflowId: string, definition: import('../../contracts/workflow-definition.js').WorkflowDefinition}} */ (
     cloneWholeDocument(
       {
         schemaVersion: WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
@@ -337,7 +337,7 @@ export function normalizeWorkflowOutputPayload(
  * the repeated ordinal and step ID make corruption fail closed.
  * @param {unknown} value - Candidate output binding.
  * @param {string} label - Human-readable boundary label.
- * @returns {{stepId: string, stepIndex: number, outputRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>}} - Strict output binding.
+ * @returns {{stepId: string, stepIndex: number, outputRef: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>}} - Strict output binding.
  */
 export function normalizeWorkflowOutputBinding(
   value,
@@ -948,7 +948,7 @@ export function normalizeWorkflowCursor(value, label = 'workflow cursor') {
  * been verified here.
  * @param {Record<string, any>} value - Candidate context fields.
  * @param {string} label - Human-readable boundary label.
- * @returns {{planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, planRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, startRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, planId: string}} - Verified immutable context.
+ * @returns {{planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, planRef: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, startRef: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, planId: string}} - Verified immutable context.
  */
 function normalizeWorkflowPayloadContext(value, label) {
   const planPayload = normalizeWorkflowPlanPayload(
@@ -992,7 +992,7 @@ function normalizeWorkflowPayloadContext(value, label) {
  * @param {Record<string, any>} cursor - Strict normalized cursor.
  * @param {ReturnType<typeof normalizeWorkflowPayloadContext>} context - Verified payload context.
  * @param {string} label - Human-readable boundary label.
- * @returns {import('../../runtime/workflow-definition.js').WorkflowStep} - Exact current plan step.
+ * @returns {import('../../contracts/workflow-definition.js').WorkflowStep} - Exact current plan step.
  */
 function assertWorkflowCursorContext(cursor, context, label) {
   if (
@@ -1037,7 +1037,7 @@ function assertWorkflowCursorContext(cursor, context, label) {
  * Select one activity's exact JSON input. A step-output selector requires the
  * caller to supply and rehash the named payload unless it is the output being
  * appended by the same pure success materialization.
- * @param {{step: import('../../runtime/workflow-definition.js').WorkflowStep, stepIndex: number, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, outputs: Array<ReturnType<typeof normalizeWorkflowOutputBinding>>, selectedOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, currentOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, label: string}} value - Selection context.
+ * @param {{step: import('../../contracts/workflow-definition.js').WorkflowStep, stepIndex: number, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, outputs: Array<ReturnType<typeof normalizeWorkflowOutputBinding>>, selectedOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, currentOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, label: string}} value - Selection context.
  * @returns {{input: any, callerMetadata: Record<string, any>}} - Selected validated values, before enforcing the combined request limit.
  */
 function selectWorkflowActivityRequest(value) {
@@ -1116,7 +1116,7 @@ function selectWorkflowActivityRequest(value) {
  * Materialize one activity from an already-normalized cursor and payload
  * context. This is shared by public cursor validation and initial creation.
  * @param {{context: ReturnType<typeof normalizeWorkflowPayloadContext>, cursor: Record<string, any>, selectedOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, label: string}} value - Verified current activity context.
- * @returns {{runId: string, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, planRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, startRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, planId: string, stepId: string, stepIndex: number, continuationId: string, invocationId: string, activityId: string, activityRequest: {input: any, callerMetadata: Record<string, any>}, cursor: Record<string, any>}} - Exact cursor activity.
+ * @returns {{runId: string, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, planRef: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, startRef: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, planId: string, stepId: string, stepIndex: number, continuationId: string, invocationId: string, activityId: string, activityRequest: {input: any, callerMetadata: Record<string, any>}, cursor: Record<string, any>}} - Exact cursor activity.
  */
 function materializeNormalizedWorkflowActivityAtCursor(value) {
   if (
@@ -1793,7 +1793,7 @@ export function materializeWorkflowSignalAcceptance(value) {
  * as separate authority boundaries.
  * @param {unknown} value - Candidate failed activity materialization.
  * @param {{label: string, currentDisposition: string}} options - Exact supported failure source.
- * @returns {{runId: string, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, planRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, startRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, planId: string, outcome: 'failed'|'protocol-failed'|'deadline-exceeded', cursor: Record<string, any>}} - Exact terminal failure materialization.
+ * @returns {{runId: string, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, planRef: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, startRef: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, planId: string, outcome: 'failed'|'protocol-failed'|'deadline-exceeded', cursor: Record<string, any>}} - Exact terminal failure materialization.
  */
 function materializeWorkflowActivityTerminalFailure(value, options) {
   const { label } = options;

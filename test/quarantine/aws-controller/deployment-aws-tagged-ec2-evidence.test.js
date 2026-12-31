@@ -5,12 +5,12 @@ import {
   AwsTaggedEc2EvidenceTransientError,
   AwsTaggedEc2EvidenceUnknownError,
   createAwsTaggedEc2EvidenceKernel,
-} from '../../src/core/runtime/deployment-aws-tagged-ec2-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-tagged-ec2-evidence.js';
 import {
   AwsTaggedEc2RecoveryConflictError,
   AwsTaggedEc2RecoveryTransientError,
   AwsTaggedEc2RecoveryUnknownError,
-} from '../../src/core/runtime/deployment-aws-tagged-ec2-recovery.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-tagged-ec2-recovery.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

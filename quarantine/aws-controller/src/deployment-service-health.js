@@ -1,15 +1,15 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- TypeScript assertion signatures and compact internal boundary helpers are not understood cleanly by the current JSDoc lint parser. */
 
-import { assertApplicationRevisionId } from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
+import { assertApplicationRevisionId } from '../../../src/contracts/application-revision.js';
+import { assertArtifactId } from '../../../src/contracts/artifact-record.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_PROVIDER_SPEC_ID_PREFIX,
   validateAwsSingleNodeProviderSpecContext,
@@ -27,14 +27,14 @@ import {
 import {
   DEPLOYMENT_CAPABILITY_IDS,
   validateDeploymentProfile,
-} from './deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import { getAwsSingleNodeResourceDefinition } from './deployment-resource-graph.js';
 import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   PROVIDER_SCOPE_ID_PREFIX,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_RESOURCE_BINDING_ID_PREFIX,
   assertDeploymentIncarnationId,
@@ -43,15 +43,15 @@ import {
 import {
   DEPLOYMENT_REVISION_ID_PREFIX,
   validateDeploymentRevision,
-} from './deployment-revision.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../../../src/deployment/deployment-revision.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 import {
   assertLedgerServiceId,
   assertLedgerServiceSessionId,
   createLedgerServiceId,
-} from '../lib/db/tables/ledger-service-lifecycle.js';
+} from '../../../src/ledger/ledger-service-lifecycle.js';
 import {
   DEPLOYMENT_SERVICE_HEALTH_DOCUMENT_MAX_BYTES,
   DEPLOYMENT_SERVICE_HEALTH_OBJECT_PREFIX,

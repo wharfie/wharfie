@@ -10,20 +10,20 @@ import {
   cloneBoundedJsonValue,
   cloneJsonObject,
   cloneJsonValue,
-} from '../../../src/core/runtime/json-value.js';
+} from '../../src/contracts/json-value.js';
 import {
   createApplicationRevision,
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 
-const APP_RUNS_IMPORT = '../../../src/core/runtime/app-runs.js';
-const FUNCTION_IMPORT = '../../../src/core/resources/builds/function.js';
+const APP_RUNS_IMPORT = '../../src/execution/app-runs.js';
+const FUNCTION_IMPORT = '../../src/execution/activities/function.js';
 
 /** @type {{ mode: string, input: any, runtime: any }[]} */
 const invocationCalls = [];

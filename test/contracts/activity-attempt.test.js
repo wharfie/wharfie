@@ -3,7 +3,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 import {
   ActivityAttemptDeliveryError,
   ActivityAttemptProtocolError,
@@ -11,7 +11,7 @@ import {
   ActivityEffectError,
   runNodeActivityAttempt,
   serializeActivityAttemptError,
-} from '../../src/core/runtime/activity-attempt.js';
+} from '../../src/contracts/activity-attempt.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const ATTEMPT_ID = 'attempt-1';

@@ -12,8 +12,8 @@ import {
   DeploymentControlBucketUnknownError,
   createDeploymentControlBucket,
   getDeploymentControlBucketName,
-} from '../../src/core/runtime/deployment-control-bucket.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../quarantine/aws-controller/src/deployment-control-bucket.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 const PROVIDER_SCOPE = createAwsProviderScope({
   partition: 'aws',

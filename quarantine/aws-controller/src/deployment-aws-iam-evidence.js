@@ -1,6 +1,6 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact immutable provider-evidence contracts are clearer than repeated parser-specific expansions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 
 export const AWS_IAM_EVIDENCE_MAX_DOCUMENT_BYTES = 128 * 1024;
 export const AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS = 3;

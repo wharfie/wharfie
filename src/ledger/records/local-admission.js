@@ -1,16 +1,16 @@
-import { assertApplicationRevisionId } from '../../runtime/application-revision.js';
-import { assertArtifactId } from '../../runtime/artifact-record.js';
-import { assertLocalApplicationActivationTransitionId } from '../db/tables/local-application-activation.js';
-import { compareCanonicalStrings } from '../../runtime/canonical-order.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
+import { assertArtifactId } from '../../contracts/artifact-record.js';
+import { assertLocalApplicationActivationTransitionId } from '../local-application-activation.js';
+import { compareCanonicalStrings } from '../../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../runtime/content-id.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
-import { SCHEDULE_MAX_DEFINITIONS } from '../../runtime/schedule-definition.js';
+} from '../../contracts/content-id.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
+import { SCHEDULE_MAX_DEFINITIONS } from '../../contracts/schedule-definition.js';
 
 /**
- * @typedef {import('../db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot} Barrier
+ * @typedef {import('../coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot} Barrier
  * @typedef {{transitionId: string, target: {artifactId: string, revisionId: string}}} ServiceDrain
  * @typedef {{appId: string, revisionId: string, expectedVersion: number, drain?: ServiceDrain} & ({action: 'pause'|'resume'} | {action: 'handoff', fromRevisionId: string, resetSchedules: string[]})} AdmissionChange
  */

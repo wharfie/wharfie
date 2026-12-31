@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from '@jest/globals';
 
-import { getHostBuildTarget } from '../../src/core/runtime/host-build-target.js';
+import { getHostBuildTarget } from '../../src/host/host-build-target.js';
 
 describe('host build target', () => {
   it('returns a canonical Linux target only after positive glibc detection', () => {

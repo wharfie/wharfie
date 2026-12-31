@@ -5,8 +5,8 @@ import { createHash } from 'node:crypto';
 import {
   assertDomainSeparatedSha256Id,
   assertSha256Base64Url,
-} from '../../content-id.js';
-import { cloneBoundedJsonObject } from '../../json-value.js';
+} from '../../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../../contracts/json-value.js';
 import {
   assertSingleNodeDeploymentIncarnationId,
   assertSingleNodeDeploymentInstanceId,

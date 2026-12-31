@@ -5,17 +5,17 @@ import process from 'node:process';
 import {
   getAsset as nodeGetAsset,
   isSea as nodeIsSea,
-} from '../src/core/lib/node-sea.js';
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+} from '../src/host/node-sea.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../src/core/runtime/content-id.js';
+} from '../src/contracts/content-id.js';
 import {
   cloneBoundedJsonObject,
   cloneBoundedJsonValue,
-} from '../src/core/runtime/json-value.js';
-import { assertManifestIsSecretFree } from '../src/core/runtime/manifest-security.js';
+} from '../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../src/contracts/manifest-security.js';
 import { main as runHostPreflightCollector } from './collect-aws-host-retained-storage-preflight-linux.js';
 
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_DELIVERY_SCHEMA_VERSION = 1;

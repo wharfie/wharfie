@@ -7,12 +7,12 @@ import {
   createWorkflowPlanId,
   createWorkflowRunId,
   createWorkflowTimerId,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   WORKFLOW_SIGNAL_OPERATOR_ACTOR_KIND,
   deliverWorkflowLedgerSignal,
   fireWorkflowLedgerTimer,
-} from '../../src/core/runtime/workflow-ledger-continuation.js';
+} from '../../src/execution/workflow-ledger-continuation.js';
 
 const APP_ID = 'workflow-continuation-demo';
 const RUN_ID = createWorkflowRunId({

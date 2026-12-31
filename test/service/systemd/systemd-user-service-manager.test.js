@@ -12,18 +12,18 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
-import { hasOpenLmdbEnvironment } from '../../../src/core/lib/db/adapters/lmdb.js';
-import { createControlDBClient } from '../../../src/core/lib/config/db.js';
+import createVanillaDB from '../../../src/storage/adapters/vanilla.js';
+import { hasOpenLmdbEnvironment } from '../../../src/storage/adapters/lmdb.js';
+import { createControlDBClient } from '../../../src/storage/db.js';
 import {
   activationEvidence,
   createProcessOutcome,
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
   createSingleNodeStatusUpdateTarget,
-} from '../fixtures/single-node-status-fixture.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { createCoordinatorQuiescenceBarrier } from '../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../deployment/fixtures/single-node-status-fixture.js';
+import { createExecutionLedger } from '../../../src/ledger/execution-ledger.js';
+import { createCoordinatorQuiescenceBarrier } from '../../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   LEDGER_SERVICE_OWNERSHIP_SORT_KEY,
   createLedgerServiceId,
@@ -31,78 +31,78 @@ import {
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
   getLedgerServiceLifecyclePartitionKey,
-} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../../src/ledger/ledger-service-lifecycle.js';
 import {
   LOCAL_APPLICATION_ACTIVATION_SORT_KEY,
   createLocalApplicationActivation,
   getLocalApplicationActivationPartitionKey,
   getLocalApplicationServiceStartFence,
-} from '../../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../../src/ledger/local-application-activation.js';
 import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
-import { admissionRequestId } from '../../../src/core/lib/ledger/local-admission.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+} from '../../../src/ledger/coordinator-authority.js';
+import { admissionRequestId } from '../../../src/ledger/records/local-admission.js';
+import { createLocalExecutionPayloadStore } from '../../../src/storage/payloads/local.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../../src/core/runtime/application-revision.js';
-import { inspectArtifactBytes } from '../../../src/core/runtime/packaged-artifact.js';
+} from '../../../src/contracts/application-revision.js';
+import { inspectArtifactBytes } from '../../../src/host/packaged-artifact.js';
 import {
   getLocalServiceSessionEndpoint,
   getLocalServiceSessionOwnerCommandEndpoint,
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
-} from '../../../src/core/runtime/local-service-session.js';
+} from '../../../src/storage/local-service-session.js';
 import {
   createCoordinatorAuthorityCommand,
   createCoordinatorAuthorityInspectionDocument,
   inspectCoordinatorAuthority,
   takeoverCoordinatorAuthority,
-} from '../../../src/core/runtime/operator/coordinator-authority-command.js';
-import { createLocalOwnerCommandServer } from '../../../src/core/runtime/operator/local-owner-command.js';
-import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
-import { createLedgerService } from '../../../src/core/runtime/services/ledger-service.js';
+} from '../../../src/operator/coordinator-authority-command.js';
+import { createLocalOwnerCommandServer } from '../../../src/service/local-owner-command.js';
+import { changeLocalAdmission } from '../../../src/service/local-admission.js';
+import { createLedgerService } from '../../../src/service/ledger-service.js';
 import {
   absentManualOwner,
   identifyDrain,
-} from '../../../src/core/runtime/services/systemd-drain-fence.js';
-import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../../src/core/runtime/single-node-cloud-init.js';
+} from '../../../src/service/systemd/systemd-drain-fence.js';
+import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../../src/deployment/single-node-cloud-init.js';
 import {
   prepareSingleNodeDeploymentReleaseUpdate,
   recordSingleNodeDeploymentActivation,
   settleSingleNodeDeploymentReleaseTransition,
   validateSingleNodeDeploymentJournalSuccessor,
-} from '../../../src/core/runtime/single-node-deployment-journal.js';
-import { rollbackSingleNodeDeployment } from '../../../src/core/runtime/single-node-deployment-rollback.js';
-import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../../src/core/runtime/single-node-runtime-account.js';
-import { createSingleNodeDeploymentUpdateCoordinator } from '../../../src/core/runtime/single-node-deployment-update.js';
+} from '../../../src/deployment/single-node-deployment-journal.js';
+import { rollbackSingleNodeDeployment } from '../../../src/deployment/single-node-deployment-rollback.js';
+import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../../src/deployment/single-node-runtime-account.js';
+import { createSingleNodeDeploymentUpdateCoordinator } from '../../../src/deployment/single-node-deployment-update.js';
 import {
   isSingleNodeRemoteResidentStopped,
   validateSingleNodeRemoteDrainSource,
   validateSingleNodeRemoteServiceIdentity,
   validateSingleNodeRemoteServiceStatus,
-} from '../../../src/core/runtime/single-node-remote-activation.js';
-import { createSingleNodeRemoteExecutor } from '../../../src/core/runtime/single-node-remote-exec.js';
+} from '../../../src/deployment/single-node-remote-activation.js';
+import { createSingleNodeRemoteExecutor } from '../../../src/deployment/single-node-remote-exec.js';
 import {
   acquireSystemdUserServiceOperationLock,
   createSystemdUserServiceOperator,
   parseSystemdUserManagerUnitPath,
   readSystemdUserServiceReleaseByReference,
   readSystemdUserServiceRuntimeState,
-} from '../../../src/core/runtime/services/systemd-user-service-manager.js';
+} from '../../../src/service/systemd/systemd-user-service-manager.js';
 import {
   SYSTEMD_USER_SERVICE_RELEASE_PRUNE_MAX_ARTIFACT_BYTES,
   createSystemdUserServiceReleasePruneTombstoneName,
-} from '../../../src/core/runtime/services/systemd-user-service-release-prune.js';
+} from '../../../src/service/systemd/systemd-user-service-release-prune.js';
 import {
   createSystemdUserServiceLayout,
   createSystemdUserServiceUnit,
-} from '../../../src/core/runtime/services/systemd-user-service.js';
+} from '../../../src/service/systemd/systemd-user-service.js';
 
 const REVISION_ID = `wrv1_${Buffer.alloc(32, 4).toString('base64url')}`;
 const APP_ID = 'service-demo';
@@ -134,7 +134,7 @@ afterEach(async () => {
  * host fixture.
  * @param {string} adapterName - Manager-selected adapter.
  * @param {{path?: string, readOnly?: boolean}} options - Store options.
- * @returns {Promise<import('../../../src/core/lib/db/base.js').DBClient>} - Test DB.
+ * @returns {Promise<import('../../../src/storage/base.js').DBClient>} - Test DB.
  */
 async function createTestControlDBClient(adapterName, options) {
   if (adapterName !== 'lmdb') {
@@ -646,7 +646,7 @@ async function drainedPair() {
       target: TARGET,
     },
   });
-  /** @type {typeof import('../../../src/core/runtime/operator/local-admission-command.js').sendResidentAdmissionChange} */
+  /** @type {typeof import('../../../src/operator/local-admission-command.js').sendResidentAdmissionChange} */
   const send = async (control, _session, request, artifactId) => {
     if (faults.beforeOpen && request.action !== 'pause')
       throw new Error('before reopen');
@@ -5225,7 +5225,7 @@ describe('systemd user service manager', () => {
    * @param {Awaited<ReturnType<typeof createHarness>>} harness
    * @param {Map<string, ReturnType<typeof createDrainPair>>} pairsByRevision
    * @param {{db: any, tableName: string}} control
-   * @param {import('../../../src/core/lib/ledger/local-admission.js').AdmissionChange} request
+   * @param {import('../../../src/ledger/records/local-admission.js').AdmissionChange} request
    * @param {string} artifactId
    */
   async function applyLocalAdmission(
@@ -5274,7 +5274,7 @@ describe('systemd user service manager', () => {
         kind: 'embedded',
         manifest: pair.revision.contract,
         embeddedRevision:
-          /** @type {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ (
+          /** @type {import('../../../src/host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ (
             /** @type {unknown} */ (pair)
           ),
       },
@@ -5568,7 +5568,7 @@ describe('systemd user service manager', () => {
         window === 'retained-closed' || window === 'restored-closed';
       let interruptRestoration = false;
       let residentAlive = false;
-      /** @type {import('../../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | null} */
+      /** @type {import('../../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot | null} */
       let liveAuthority = null;
       /** @type {Readonly<Record<string, any>> | null} */
       let liveOwner = null;
@@ -5622,7 +5622,7 @@ describe('systemd user service manager', () => {
               kind: 'embedded',
               manifest: selectedPair.revision.contract,
               embeddedRevision:
-                /** @type {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ (
+                /** @type {import('../../../src/host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ (
                   /** @type {unknown} */ (selectedPair)
                 ),
             },
@@ -8893,11 +8893,11 @@ describe('systemd user service manager', () => {
     async (fault) => {
       const paused = fault !== 'open';
       const { createCoordinatorAuthority } =
-        await import('../../../src/core/lib/db/tables/coordinator-authority.js');
+        await import('../../../src/ledger/coordinator-authority.js');
       const { createCoordinatorQuiescenceBarrier } =
-        await import('../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js');
+        await import('../../../src/ledger/coordinator-quiescence-barrier.js');
       const { admissionRequestId } =
-        await import('../../../src/core/lib/ledger/local-admission.js');
+        await import('../../../src/ledger/records/local-admission.js');
       const harness = await createHarness();
       const revisionId = `wrv1_${Buffer.alloc(32, 7).toString('base64url')}`;
       const selected = harness.createOperatorForTarget(TARGET, {

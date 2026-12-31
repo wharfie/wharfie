@@ -22,18 +22,15 @@ import path from 'node:path';
 
 import { x } from 'tar';
 
-import {
-  getAsset as nodeGetAsset,
-  isSea as nodeIsSea,
-} from '../lib/node-sea.js';
+import { getAsset as nodeGetAsset, isSea as nodeIsSea } from './node-sea.js';
 import {
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
   validateCoreRuntimeDependencyManifest,
-} from '../resources/builds/lib/core-runtime-dependency-asset.js';
-import { verifyExtractedPackageManifest } from '../resources/builds/lib/frozen-dependency-closure-plan.js';
-import { readEmbeddedRevisionRuntimePair } from '../resources/builds/lib/revision-runtime-assets.js';
-import { getBuildTargetId } from './build-target.js';
-import { compareCanonicalStrings } from './canonical-order.js';
+} from '../contracts/assets/core-runtime-dependency-asset.js';
+import { verifyExtractedPackageManifest } from '../contracts/assets/frozen-dependency-closure-plan.js';
+import { readEmbeddedRevisionRuntimePair } from './embedded/revision-runtime-assets.js';
+import { getBuildTargetId } from '../contracts/build-target.js';
+import { compareCanonicalStrings } from '../contracts/canonical-order.js';
 
 const CORE_RUNTIME_DEPENDENCY_TEMP_DIRECTORY =
   'wharfie-core-runtime-dependencies-v2';
@@ -58,7 +55,7 @@ let processExitCleanupInstalled = false;
  * @typedef PreparedCoreRuntimeDependencies
  * @property {string} root - Fresh private extraction root.
  * @property {ReturnType<typeof createRequire>} require - Require scoped to the verified extraction root.
- * @property {import('../resources/builds/lib/core-runtime-dependency-asset.js').CoreRuntimeDependencyManifest} manifest - Exact validated receipt.
+ * @property {import('../contracts/assets/core-runtime-dependency-asset.js').CoreRuntimeDependencyManifest} manifest - Exact validated receipt.
  * @property {Buffer} archiveBytes - Exact verified archive bytes.
  * @property {any | null} lmdbModule - Loaded trusted LMDB module when requested.
  * @property {Map<string, string>} packageDirectories - Planned package locations to verified canonical directories.
@@ -603,8 +600,8 @@ function assertSeaAccess(assetProvider, hasExplicitProvider) {
 }
 
 /**
- * @param {import('../resources/builds/lib/core-runtime-dependency-asset.js').CoreRuntimeDependencyManifest} manifest - Expected artifact target.
- * @param {{runtime: {target: import('./build-target.js').BuildTarget}}} embedded - Embedded artifact metadata.
+ * @param {import('../contracts/assets/core-runtime-dependency-asset.js').CoreRuntimeDependencyManifest} manifest - Expected artifact target.
+ * @param {{runtime: {target: import('../contracts/build-target.js').BuildTarget}}} embedded - Embedded artifact metadata.
  * @returns {void}
  */
 function assertRuntimeTarget(manifest, embedded) {

@@ -1,13 +1,13 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- This pure boundary keeps exact control-record and successor-authority types inline. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import { validateAwsSingleNodeHostActivationRequest } from './deployment-aws-host-agent-contract.js';
 import {
   getDeploymentControlHeadRecordKey,
   getDeploymentControlHostActivationAuthorityRecordKey,
 } from './deployment-control-table.js';
 import { validateDeploymentHead } from './deployment-head.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
 
 export const AWS_SINGLE_NODE_HOST_ACTIVATION_AUTHORITY_RECORD_KIND =
   'aws-single-node-host-activation-authority';

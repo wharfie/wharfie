@@ -8,13 +8,13 @@ import { runAwsSingleNodeDeploymentOperation } from './deployment-aws-operation-
 import { validateDeploymentHead } from './deployment-head.js';
 import { validateDeploymentInspection } from './deployment-inspection.js';
 import { validateDeploymentPlanContext } from './deployment-plan.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
 import {
   createRunningDeploymentRevision,
   validateDeploymentRevision,
-} from './deployment-revision.js';
-import { assertDeploymentInstanceId } from './deployment-provider-scope.js';
-import { assertLogicalId } from './logical-id.js';
+} from '../../../src/deployment/deployment-revision.js';
+import { assertDeploymentInstanceId } from '../../../src/deployment/deployment-provider-scope.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
 
 const RUNNING_REQUEST_KEYS = Object.freeze([
   'deployment',

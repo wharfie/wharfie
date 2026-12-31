@@ -5,7 +5,7 @@ import {
   AwsSingleNodeReadError,
   AwsSingleNodeScopeResolutionError,
   createAwsSingleNodeReadAuthorityFactory,
-} from '../../../../src/core/runtime/providers/aws/authority.js';
+} from '../../../../src/deployment/providers/aws/authority.js';
 
 const REGION = 'us-east-2';
 const ACCOUNT_ID = '123456789012';

@@ -1,28 +1,28 @@
-import { getAsset } from '../../lib/node-sea.js';
-import { importModuleNamespace } from '../../lib/module-namespace.js';
+import { getAsset } from '../../host/node-sea.js';
+import { importModuleNamespace } from '../../host/module-namespace.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { brotliDecompressSync } from 'node:zlib';
 
-import worker from '../../lib/code-execution/worker.js';
+import worker from './worker.js';
 import {
   ActivityAttemptProtocolError,
   getActivityAttemptProtocolSymbol,
   runNodeActivityAttempt,
-} from '../../runtime/activity-attempt.js';
-import { inheritTransportDiagnostic } from '../../runtime/activity-transport-diagnostic.js';
+} from '../../contracts/activity-attempt.js';
+import { inheritTransportDiagnostic } from '../../contracts/activity-transport-diagnostic.js';
 import {
   ActivityProtocolTranscriptValidator,
   validateActivityProtocolComponentFrame,
   validateActivityProtocolHostFrame,
-} from '../../runtime/activity-protocol.js';
-import { assertNoActivityEnvironmentVariables } from './lib/activity-environment.js';
-import { parseFunctionAssetDescription } from './lib/function-asset.js';
-import { validateSha256Digest } from '../../runtime/application-revision.js';
-import { cloneJsonObject } from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
-import { normalizeExternalDependencies } from './lib/resolve-externals.js';
+} from '../../contracts/activity-protocol.js';
+import { assertNoActivityEnvironmentVariables } from '../../contracts/assets/activity-environment.js';
+import { parseFunctionAssetDescription } from '../../contracts/assets/function-asset.js';
+import { validateSha256Digest } from '../../contracts/application-revision.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
+import { normalizeExternalDependencies } from '../../contracts/assets/resolve-externals.js';
 
 /**
  * @typedef ExternalDependencyDescription
@@ -58,7 +58,7 @@ import { normalizeExternalDependencies } from './lib/resolve-externals.js';
  * @typedef PreparedFunctionBundle
  * @property {string} codeString - Exact bundled activity source.
  * @property {Buffer | Uint8Array | null} [externalsTar] - Exact frozen external archive bytes.
- * @property {import('../../runtime/application-revision.js').Sha256Digest} [externalArchiveDigest] - Expected raw archive digest.
+ * @property {import('../../contracts/application-revision.js').Sha256Digest} [externalArchiveDigest] - Expected raw archive digest.
  */
 
 /**
@@ -66,14 +66,14 @@ import { normalizeExternalDependencies } from './lib/resolve-externals.js';
  * @property {AbortSignal} [signal] - Optional host cancellation signal.
  * @property {(frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>} [onComponentFrame] - Optional ordered host component-frame sink. Resolution acknowledges the frame.
  * @property {(request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>} [handleEffect] - Optional trusted host managed-effect handler. Once dispatched it must eventually settle after options.signal aborts; the attempt retains its lifetime until it does.
- * @property {import('../../lib/code-execution/worker.js').BootedActivityWorker} [booted] - Worker started before this attempt was recorded.
+ * @property {import('./worker.js').BootedActivityWorker} [booted] - Worker started before this attempt was recorded.
  * @property {number} [readyTimeoutMs] - Maximum time for the one-shot worker to load its private wrapper.
  * @property {number} [cancellationGraceMs] - Cooperative cancellation grace before the one-shot worker is terminated.
  */
 
 /**
  * @typedef BootedActivityAttempt
- * @property {(startFrame: unknown, options?: ActivityAttemptRunOptions) => Promise<Readonly<import('../../runtime/activity-attempt.js').ActivityAttemptEvidence>>} run - Run the single attempt this worker was started for.
+ * @property {(startFrame: unknown, options?: ActivityAttemptRunOptions) => Promise<Readonly<import('../../contracts/activity-attempt.js').ActivityAttemptEvidence>>} run - Run the single attempt this worker was started for.
  * @property {() => Promise<void>} release - Stop the worker if it was never used.
  */
 
@@ -225,7 +225,7 @@ function validateActivityAttemptStart(name, value) {
  * host-owned evidence.
  * @param {unknown} value - Candidate worker result.
  * @param {Readonly<Record<string, any>>} expectedStart - Host-accepted start.
- * @returns {Readonly<import('../../runtime/activity-attempt.js').ActivityAttemptEvidence>} - Fresh frozen evidence.
+ * @returns {Readonly<import('../../contracts/activity-attempt.js').ActivityAttemptEvidence>} - Fresh frozen evidence.
  */
 function revalidateWorkerActivityAttemptEvidence(value, expectedStart) {
   try {
@@ -319,7 +319,7 @@ function revalidateWorkerActivityAttemptEvidence(value, expectedStart) {
         'worker activity attempt evidence.transcript does not match its frames.',
       );
     }
-    return /** @type {Readonly<import('../../runtime/activity-attempt.js').ActivityAttemptEvidence>} */ (
+    return /** @type {Readonly<import('../../contracts/activity-attempt.js').ActivityAttemptEvidence>} */ (
       deepFreeze({
         status: terminal.type,
         start: frames[0],
@@ -437,7 +437,7 @@ class Function {
    * @param {PreparedFunctionBundle} bundle - Exact in-memory runtime bundle.
    * @param {unknown} startFrame - Host-owned Activity Protocol start frame.
    * @param {ActivityAttemptRunOptions} [options] - Optional host cancellation controls.
-   * @returns {Promise<Readonly<import('../../runtime/activity-attempt.js').ActivityAttemptEvidence>>} - Revalidated attempt evidence.
+   * @returns {Promise<Readonly<import('../../contracts/activity-attempt.js').ActivityAttemptEvidence>>} - Revalidated attempt evidence.
    */
   static async runPreparedActivityAttempt(
     name,
@@ -560,7 +560,7 @@ class Function {
    * @param {string} name - Declared activity ID.
    * @param {unknown} startFrame - Host-owned Activity Protocol start frame.
    * @param {ActivityAttemptRunOptions} [options] - Optional host cancellation controls.
-   * @returns {Promise<Readonly<import('../../runtime/activity-attempt.js').ActivityAttemptEvidence>>} - Revalidated attempt evidence.
+   * @returns {Promise<Readonly<import('../../contracts/activity-attempt.js').ActivityAttemptEvidence>>} - Revalidated attempt evidence.
    */
   static async runActivityAttempt(name, startFrame, options = {}) {
     const bundle = await Function.readPackagedBundle(name);
@@ -641,7 +641,7 @@ class Function {
    * path; this in-process path intentionally constructs no resource context.
    * @param {unknown} startFrame - Host-owned Activity Protocol start frame.
    * @param {ActivityAttemptRunOptions} [options] - Optional host cancellation controls.
-   * @returns {Promise<Readonly<import('../../runtime/activity-attempt.js').ActivityAttemptEvidence>>} - Physical attempt evidence.
+   * @returns {Promise<Readonly<import('../../contracts/activity-attempt.js').ActivityAttemptEvidence>>} - Physical attempt evidence.
    */
   async runActivityAttempt(startFrame, options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) {

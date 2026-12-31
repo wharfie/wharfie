@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
 
-import { createControlDBClient } from '../../src/core/lib/config/db.js';
-import * as adapterModule from '../../src/core/lib/db/adapters/lmdb.js';
+import { createControlDBClient } from '../../src/storage/db.js';
+import * as adapterModule from '../../src/storage/adapters/lmdb.js';
 import { openInstalledStore } from '../../scripts/installed-store-open.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));

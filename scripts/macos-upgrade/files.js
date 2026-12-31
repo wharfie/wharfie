@@ -9,7 +9,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { ARTIFACT_ID_PREFIX } from '../../src/core/runtime/artifact-record.js';
+import { ARTIFACT_ID_PREFIX } from '../../src/contracts/artifact-record.js';
 import { check } from './issues.js';
 
 const MAX_READ = 8 * 1024 * 1024;

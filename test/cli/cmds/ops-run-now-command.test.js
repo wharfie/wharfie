@@ -14,13 +14,13 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, test } from '@jest/globals';
 
-import { resolveExecutionPayloadStoreId } from '../../../src/core/lib/config/db.js';
-import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
+import { resolveExecutionPayloadStoreId } from '../../../src/storage/db.js';
+import { createCoordinatorAuthority } from '../../../src/ledger/coordinator-authority.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
-} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { withExecutionLedger } from '../../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../../src/ledger/ledger-service-lifecycle.js';
+import { withExecutionLedger } from '../../../src/service/execution-ledger-store.js';
 import { waitForHostedState } from '../../helpers/hosted-control-store.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,

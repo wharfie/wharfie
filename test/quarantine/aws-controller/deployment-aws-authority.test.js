@@ -2,9 +2,10 @@
 
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createAwsProviderModule } from '../helpers/aws-provider.js';
+import { createAwsProviderModule } from '../../helpers/aws-provider.js';
 
-const AUTHORITY_IMPORT = '../../src/core/runtime/deployment-aws-authority.js';
+const AUTHORITY_IMPORT =
+  '../../../quarantine/aws-controller/src/deployment-aws-authority.js';
 
 const CREDENTIALS = Object.freeze({
   accessKeyId: 'AKIAEXAMPLE00000001',
@@ -838,7 +839,7 @@ async function loadHarness({
     import('@aws-sdk/client-sts'),
     import('@aws-sdk/credential-providers'),
     import('@aws-sdk/lib-dynamodb'),
-    import('../../src/core/runtime/aws-provider-module.js'),
+    import('../../../src/host/aws-provider-module.js'),
   ]);
   registerAwsProviderModule(
     createAwsProviderModule({

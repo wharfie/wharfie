@@ -8,8 +8,8 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
-import createLMDB from '../../../src/core/lib/db/adapters/lmdb.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
 import {
   LEDGER_SERVICE_LIFECYCLE_SORT_KEY,
   LEDGER_SERVICE_OWNERSHIP_SORT_KEY,
@@ -19,7 +19,7 @@ import {
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   LocalServiceSessionActiveError,
   LocalServiceSessionEndpointError,
@@ -29,13 +29,13 @@ import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   probeLocalServiceSession,
-} from '../../../src/core/runtime/local-service-session.js';
-import { withLocalLedgerServiceMutationOwnership } from '../../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../src/storage/local-service-session.js';
+import { withLocalLedgerServiceMutationOwnership } from '../../src/service/execution-ledger-store.js';
 import {
   LedgerServiceRuntimeStatus,
   acquireLocalLedgerServiceSession,
   createLedgerService,
-} from '../../../src/core/runtime/services/ledger-service.js';
+} from '../../src/service/ledger-service.js';
 
 const APP_ID = 'resident-demo';
 const ARTIFACT_A = `waf1_${'A'.repeat(43)}`;
@@ -56,7 +56,7 @@ afterEach(async () => {
 
 /**
  * @param {{adapter?: 'lmdb'}} [options] - Optional durable adapter selection.
- * @returns {{db: import('../../../src/core/lib/db/base.js').DBClient, controlPath:string, tableName:string, lifecycle: ReturnType<typeof createLedgerServiceLifecycle>, ownership: ReturnType<typeof createLedgerServiceOwnership>, sessionRoot: string}} - Isolated durable lifecycle dependencies.
+ * @returns {{db: import('../../src/storage/base.js').DBClient, controlPath:string, tableName:string, lifecycle: ReturnType<typeof createLedgerServiceLifecycle>, ownership: ReturnType<typeof createLedgerServiceOwnership>, sessionRoot: string}} - Isolated durable lifecycle dependencies.
  */
 function createDependencies(options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'wharfie-resident-service-'));

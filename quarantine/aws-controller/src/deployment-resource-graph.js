@@ -1,13 +1,13 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact immutable graph contracts are clearer than repeated parser-specific expansions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { DEPLOYMENT_CAPABILITY_KINDS } from './deployment-profile.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
+} from '../../../src/contracts/content-id.js';
+import { DEPLOYMENT_CAPABILITY_KINDS } from '../../../src/deployment/deployment-profile.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
 
 export const AWS_SINGLE_NODE_RESOURCE_GRAPH_SCHEMA_VERSION = 2;
 export const AWS_SINGLE_NODE_RESOURCE_GRAPH_KIND = 'awsSingleNodeResourceGraph';

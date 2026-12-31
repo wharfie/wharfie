@@ -5,37 +5,37 @@ import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
-import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { createRunNowId } from '../../lib/ledger/run-now.js';
-import { assertWorkflowRunId } from '../../lib/ledger/workflow-execution-contract.js';
-import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
-import { LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE } from '../local-store-host.js';
+} from '../ledger/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../ledger/schedule-control.js';
+import { RunStatus } from '../ledger/records/execution-ledger-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { createRunNowId } from '../ledger/records/run-now.js';
+import { assertWorkflowRunId } from '../ledger/records/workflow-execution-contract.js';
+import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
+import { LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE } from '../storage/local-store-host.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
-} from '../local-service-session.js';
-import { assertLogicalId } from '../logical-id.js';
-import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
+} from '../storage/local-service-session.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { resolveManifestScheduleBindings } from '../execution/manifest-schedule-binding.js';
 import {
   RUN_NOW_COMMAND,
   createRunNowRequest,
   readRunNowDecision,
-} from '../services/resident-run-now.js';
+} from '../service/resident-run-now.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import {
   isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
-} from './execution-ledger-store.js';
+} from '../service/execution-ledger-store.js';
 import {
   LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
   LocalOwnerCommandError,
   sendLocalOwnerCommand,
-} from './local-owner-command.js';
-import { renderTerminalSafeJson } from './terminal-safe-json.js';
+} from '../service/local-owner-command.js';
+import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
 
 /**
  * @typedef {'created'|'joined'|'replayed'|'refused'|'unavailable'|'unconfirmed'} RunNowCommandOutcome
@@ -93,8 +93,8 @@ const HELD_STORE_CODES = Object.freeze([
  * Read-only and complete before anything is sent. A retained decision answers
  * a repeated key even when the worker is stopped or admission is paused.
  * @param {ReturnType<typeof resolveExecutionLedgerStoreConfiguration>} configuration - Local control store.
- * @param {import('../manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
- * @param {import('../services/resident-run-now.js').RunNowRequest} request - Exact request.
+ * @param {import('../execution/manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
+ * @param {import('../service/resident-run-now.js').RunNowRequest} request - Exact request.
  * @returns {Promise<RunNowEvidence>} - Durable evidence.
  */
 async function readEvidence(configuration, binding, request) {
@@ -163,7 +163,7 @@ function selectWorkerSession({ owner, lifecycle }, revisionId, sessionRoot) {
 
 /**
  * @param {Readonly<Record<string, any>>} reply - Authenticated worker reply.
- * @param {import('../services/resident-run-now.js').RunNowRequest} request - Sent request.
+ * @param {import('../service/resident-run-now.js').RunNowRequest} request - Sent request.
  * @returns {Readonly<Record<string, any>>} - Verified decision.
  */
 function verifyReply(reply, request) {
@@ -196,7 +196,7 @@ function verifyReply(reply, request) {
 /**
  * @param {string} sessionId - Exact owner session.
  * @param {string} sessionRoot - Local session root.
- * @param {import('../services/resident-run-now.js').RunNowRequest} request - Exact request.
+ * @param {import('../service/resident-run-now.js').RunNowRequest} request - Exact request.
  * @returns {Promise<Readonly<Record<string, any>>>} - Verified decision.
  */
 async function askWorker(sessionId, sessionRoot, request) {
@@ -232,7 +232,7 @@ async function askWorker(sessionId, sessionRoot, request) {
 }
 
 /**
- * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Exact source or packaged application.
+ * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Exact source or packaged application.
  * @param {{schedule: string, idempotencyKey: string}} flags - Operator selection.
  * @returns {Promise<RunNowReport>} - Public fields only.
  */

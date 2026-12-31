@@ -11,7 +11,7 @@
 class BaseAWS {
   /**
    * @param {BaseAWSConfig} options - Retry configuration.
-   * @param {import('../../runtime/aws-provider-module.js').AwsSdkBindings} bindings - Fixed provider bindings.
+   * @param {import('./aws-provider-module.js').AwsSdkBindings} bindings - Fixed provider bindings.
    * @returns {{ retryStrategy: any }} - AWS SDK client configuration.
    */
   static config(options = {}, bindings) {

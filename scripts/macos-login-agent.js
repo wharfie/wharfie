@@ -7,12 +7,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { helperVariable } from '../src/cli/app/package-inputs/declaration.js';
-import { readLocalStoreVolume } from '../src/core/lib/db/lmdb-volume.js';
-import { assertArtifactId } from '../src/core/runtime/artifact-record.js';
-import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
-import { createLocalAppStorageLayout } from '../src/core/runtime/local-app-storage.js';
-import { assertLogicalId } from '../src/core/runtime/logical-id.js';
+import { helperVariable } from '../src/packaging/inputs/declaration.js';
+import { readLocalStoreVolume } from '../src/storage/lmdb-volume.js';
+import { assertArtifactId } from '../src/contracts/artifact-record.js';
+import { createCanonicalJsonSha256Id } from '../src/contracts/content-id.js';
+import { createLocalAppStorageLayout } from '../src/host/local-app-storage.js';
+import { assertLogicalId } from '../src/contracts/logical-id.js';
 
 /**
  * Keep every value literal, including spaces, quotes and shell metacharacters.

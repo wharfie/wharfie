@@ -3,7 +3,7 @@
 import {
   assertDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 
 export const DEPLOYMENT_CONTROL_TABLE_NAME = 'wharfie-deployment-control-v1';
 export const DEPLOYMENT_CONTROL_TABLE_RECORD_KEY = 'record_key';

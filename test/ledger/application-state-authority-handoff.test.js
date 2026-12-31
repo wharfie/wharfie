@@ -10,18 +10,18 @@ import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
   createControlDBClient,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   ApplicationStateCoordinatorAuthorityStaleError,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   CoordinatorAuthorityStaleError,
   assertCoordinatorAuthorityCurrent,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 
 const APP_ID = 'application-state-handoff';
 const CONTROL_TABLE_NAME = 'application-state-handoff-control';
@@ -80,9 +80,9 @@ async function createHarness() {
   const root = mkdtempSync(join(tmpdir(), 'wharfie-app-state-handoff-'));
   const applicationPath = join(root, 'application');
   const controlPath = join(root, 'control');
-  /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
+  /** @type {import('../../src/storage/base.js').DBClient | undefined} */
   let applicationDb;
-  /** @type {import('../../src/core/lib/db/base.js').DBClient | null} */
+  /** @type {import('../../src/storage/base.js').DBClient | null} */
   let controlDb = null;
   cleanups.push(async () => {
     try {
@@ -175,7 +175,7 @@ describe('application-state destination handoff over separate LMDB stores', () =
     const resume = deferred();
     const transactionWrite = jest.fn(
       async (
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */
         params,
       ) => {
         if (
@@ -346,7 +346,7 @@ describe('application-state destination handoff over separate LMDB stores', () =
       let replaced = false;
       const transactionWrite = jest.fn(
         async (
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */
           params,
         ) => {
           const result = await harness.applicationDb.transactionWrite(params);

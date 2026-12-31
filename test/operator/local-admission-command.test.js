@@ -5,20 +5,20 @@ import { join } from 'node:path';
 
 import { expect, it } from '@jest/globals';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   acquireLocalServiceSession,
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
-} from '../../src/core/runtime/local-service-session.js';
-import { sendResidentAdmissionChange } from '../../src/core/runtime/operator/local-admission-command.js';
-import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
+} from '../../src/storage/local-service-session.js';
+import { sendResidentAdmissionChange } from '../../src/operator/local-admission-command.js';
+import { createLocalOwnerCommandServer } from '../../src/service/local-owner-command.js';
 
 const appId = 'admission-command';
 const artifactId = `waf1_${'A'.repeat(43)}`;

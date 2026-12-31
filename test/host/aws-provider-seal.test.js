@@ -3,7 +3,7 @@
 import * as providerNamespace from '@wharfie/aws';
 import { describe, expect, it, jest } from '@jest/globals';
 
-const BOUNDARY_IMPORT = '../../src/core/runtime/aws-provider-module.js';
+const BOUNDARY_IMPORT = '../../src/host/aws-provider-module.js';
 const NOT_EMBEDDED_MESSAGE =
   "AWS deployment support was not embedded. Install matching '@wharfie/aws@0.0.21' beside '@wharfie/wharfie@0.0.21' in the builder, rebuild the application, and retry.";
 

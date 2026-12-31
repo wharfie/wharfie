@@ -3,7 +3,7 @@ import { constants, lstatSync, promises as fsp } from 'node:fs';
 import {
   matchesPrivateBuildFile,
   ownsPrivateBuildFile,
-} from './private-build-file.js';
+} from '../../bundle/private-build-file.js';
 
 /**
  * @param {string} filePath - Original SEA or private codesign output.

@@ -1,10 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
-import { createFrozenDependencyClosurePlan } from '../../../core/resources/builds/lib/frozen-dependency-closure.js';
-import { installForTarget } from '../../../core/resources/builds/lib/install-deps.js';
-import { getHostBuildTarget } from '../../../core/runtime/host-build-target.js';
-import { createDependencyLockInput } from '../compile-application-revision.js';
+import { createFrozenDependencyClosurePlan } from '../bundle/frozen-dependency-closure.js';
+import { installForTarget } from '../bundle/install-deps.js';
+import { getHostBuildTarget } from '../../host/host-build-target.js';
+import { createDependencyLockInput } from '../revision/compile-application-revision.js';
 
 const LOCK_FILE = 'package-lock.json';
 

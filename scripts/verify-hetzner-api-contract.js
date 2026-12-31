@@ -3,13 +3,13 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-import { createHetznerPreviewApiClient } from '../src/core/runtime/providers/hetzner/api-client.js';
-import { HetznerDocumentError } from '../src/core/runtime/providers/hetzner/api-documents.js';
+import { createHetznerPreviewApiClient } from '../src/deployment/providers/hetzner/api-client.js';
+import { HetznerDocumentError } from '../src/deployment/providers/hetzner/api-documents.js';
 import {
   selectImage,
   selectLocation,
   selectServerType,
-} from '../src/core/runtime/providers/hetzner/single-node-plan.js';
+} from '../src/deployment/providers/hetzner/single-node-plan.js';
 
 // Read-only check that the catalog reads behind Hetzner `deployment preview`
 // and a first `deployment apply` still decode against the live API and still

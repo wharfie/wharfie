@@ -6,12 +6,12 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import sandboxWorker from '../../../src/core/lib/code-execution/worker.js';
-import { getActivityAttemptProtocolSymbol } from '../../../src/core/runtime/activity-attempt.js';
+import sandboxWorker from '../../src/execution/activities/worker.js';
+import { getActivityAttemptProtocolSymbol } from '../../src/contracts/activity-attempt.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 
 function makeName(/** @type {string} */ prefix) {
   return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;

@@ -7,19 +7,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { encodeCanonicalJsonPayload } from '../../src/core/runtime/execution-payload.js';
+import { encodeCanonicalJsonPayload } from '../../src/contracts/execution-payload.js';
 import {
   getLocalServiceSessionOwnerCommandEndpoint,
   acquireLocalServiceSession,
   probeLocalServiceSession,
-} from '../../src/core/runtime/local-service-session.js';
+} from '../../src/storage/local-service-session.js';
 import {
   LOCAL_OWNER_COMMAND_DEFAULT_MAX_REQUEST_BYTES,
   LOCAL_OWNER_COMMAND_MAX_REQUEST_BYTES,
   LocalOwnerCommandError,
   createLocalOwnerCommandServer,
   sendLocalOwnerCommand,
-} from '../../src/core/runtime/operator/local-owner-command.js';
+} from '../../src/service/local-owner-command.js';
 
 /**
  * @param {(root: string) => Promise<void>} body - Test body.

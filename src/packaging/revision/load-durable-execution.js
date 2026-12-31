@@ -3,19 +3,19 @@ import { pathToFileURL } from 'node:url';
 
 import { prepareApplicationRevision } from './compile-application-revision.js';
 import { loadApp } from './load-app.js';
-import { importModuleNamespace } from '../../core/lib/module-namespace.js';
+import { importModuleNamespace } from '../../host/module-namespace.js';
 import {
   assertSourceRuntimeResolution,
   getManifestActivityNames,
   getManifestWorkflowNames,
-} from '../../core/runtime/app-runs.js';
+} from '../../execution/app-runs.js';
 
 /**
  * Load and seal one source application for a durable source command. When an
  * activity or workflow option is present, fail before compilation unless the
  * exact name belongs to the manifest.
  * @param {{dir?: string, activity?: string, workflow?: string}} [options] - Source command options.
- * @returns {Promise<import('../../core/runtime/operator/durable-run-command.js').DurableRunExecutionHandle>} - Prepared immutable source execution.
+ * @returns {Promise<import('../../operator/durable-run-command.js').DurableRunExecutionHandle>} - Prepared immutable source execution.
  */
 export async function loadPreparedDurableExecution(options = {}) {
   const appDir = options.dir || process.cwd();
@@ -67,7 +67,7 @@ export async function loadPreparedDurableExecution(options = {}) {
  * Import the developer CLI module from the sealed prepared-source snapshot.
  * The runtime lock is checked around the import so the adapter and eventual
  * durable work are both bound to the same immutable revision.
- * @param {import('../../core/runtime/durable-activity-host.js').ManifestActivityExecution} execution - Prepared source execution.
+ * @param {import('../../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared source execution.
  * @returns {Promise<Readonly<{namespace: Record<string, any>}>>} - Boxed developer CLI module namespace.
  */
 export async function loadPreparedDurableCliModule(execution) {

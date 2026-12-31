@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_RETAINED_STORAGE_PROVIDER_EXPERIMENT_MAX_BYTES,
   AWS_SINGLE_NODE_RETAINED_STORAGE_PROVIDER_EXPERIMENT_MAX_DURATION_MS,
@@ -9,7 +9,7 @@ import {
   getAwsSingleNodeRetainedStorageProviderExperimentTags,
   validateAwsSingleNodeRetainedStorageProviderExperiment,
   validateAwsSingleNodeRetainedStorageProviderExperimentWindow,
-} from '../../src/core/runtime/deployment-aws-host-retained-storage-provider-experiment.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage-provider-experiment.js';
 
 const SOURCE_COMMIT = 'a'.repeat(40);
 const NOT_BEFORE = '2026-07-25T12:00:00.000Z';

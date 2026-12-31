@@ -12,9 +12,9 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
-import { cloneBoundedJsonObject } from '../src/core/runtime/json-value.js';
-import { assertManifestIsSecretFree } from '../src/core/runtime/manifest-security.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
+import { cloneBoundedJsonObject } from '../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../src/contracts/manifest-security.js';
 import {
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_LINUX_PROOF_DRIVER_PATH,
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_LINUX_PROOF_MAX_BYTES,

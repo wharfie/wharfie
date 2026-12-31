@@ -4,21 +4,21 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { prepareApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
-import { loadApp } from '../../../src/cli/app/load-app.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
-import { getHostBuildTarget } from '../../../src/core/runtime/host-build-target.js';
-import { invokeManifestActivity } from '../../../src/core/runtime/app-runs.js';
+import { prepareApplicationRevision } from '../../src/packaging/revision/compile-application-revision.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
+import { getHostBuildTarget } from '../../src/host/host-build-target.js';
+import { invokeManifestActivity } from '../../src/execution/app-runs.js';
 import {
   compileNativeProgram,
   createHostImage,
   hasCompiler,
-} from '../../helpers/native-program.js';
+} from '../helpers/native-program.js';
 
 jest.setTimeout(60_000);
 
 const describeCompiled = hasCompiler() ? describe : describe.skip;
-const REPO_ROOT = path.resolve(import.meta.dirname, '../../..');
+const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
 
 describe('native activity adapter', () => {
   /** @type {string} */

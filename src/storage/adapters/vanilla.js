@@ -1,7 +1,7 @@
 import { promises as fsp, existsSync, readFileSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
-import { createId } from '../../id.js';
-import paths from '../../paths.js';
+import { createId } from '../id.js';
+import paths from '../paths.js';
 import {
   CONDITION_TYPE,
   DB_ADAPTER_NAMES,

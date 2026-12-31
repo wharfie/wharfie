@@ -2,24 +2,24 @@
 
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
 
-import { createScheduleControl } from '../../../src/core/lib/db/tables/schedule-control.js';
+import { createScheduleControl } from '../../src/ledger/schedule-control.js';
 import {
   joinRunNowRequest,
   readRunNowRequest,
-} from '../../../src/core/lib/db/tables/schedule-run-now.js';
+} from '../../src/ledger/schedule-run-now.js';
 import {
   createRunNowId,
   createRunNowRunId,
-} from '../../../src/core/lib/ledger/run-now.js';
-import { createScheduleRunCause } from '../../../src/core/lib/ledger/schedule-occurrence.js';
-import { createWorkflowRunId } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
-import { inspectScheduleWindow } from '../../../src/core/runtime/operator/local-admission-command.js';
+} from '../../src/ledger/records/run-now.js';
+import { createScheduleRunCause } from '../../src/ledger/records/schedule-occurrence.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { inspectScheduleWindow } from '../../src/operator/local-admission-command.js';
 import {
   createRunNowRequest,
   readRunNowDecision,
-} from '../../../src/core/runtime/services/resident-run-now.js';
-import { createResidentScheduleObserver } from '../../../src/core/runtime/services/resident-schedule-observer.js';
-import { requestWorkflowLedgerRunCancellation } from '../../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/service/resident-run-now.js';
+import { createResidentScheduleObserver } from '../../src/service/resident-schedule-observer.js';
+import { requestWorkflowLedgerRunCancellation } from '../../src/execution/workflow-ledger-run.js';
 import {
   APP_ID,
   MINUTE,
@@ -30,7 +30,7 @@ import {
   isCalendarWrite,
   isRunNowWrite,
   runNow,
-} from '../../helpers/run-now-harness.js';
+} from '../helpers/run-now-harness.js';
 
 // Every case runs real LMDB transactions and verifies full run history. Each
 // commit is flushed, so a busy disk alone can stretch a case past a minute.

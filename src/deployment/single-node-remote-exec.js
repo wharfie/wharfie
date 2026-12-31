@@ -2,9 +2,9 @@
 
 import path from 'node:path';
 
-import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
-import { createBoundedProcessRunner } from './bounded-process.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { createBoundedProcessRunner } from '../host/bounded-process.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   DEPLOYMENT_OPENSSH_MAX_OUTPUT_BYTES,
   DEPLOYMENT_OPENSSH_MAX_REMOTE_ARGUMENTS,
@@ -13,7 +13,7 @@ import {
 } from './deployment-openssh-transport.js';
 import { readDeploymentSshHostKey } from './deployment-ssh-host-key.js';
 import { createDeploymentSshIdentityStore } from './deployment-ssh-identity.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 import {
   SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH,
   createSingleNodeCloudInit,
@@ -35,14 +35,14 @@ import {
   drainRelease,
   identifyDrain,
   validateTakeoverGuard,
-} from './services/systemd-drain-fence.js';
+} from '../service/systemd/systemd-drain-fence.js';
 import {
   COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
   COORDINATOR_AUTHORITY_TAKEOVER_RECEIPT_MAX_BYTES,
   validateCoordinatorAuthorityInspectionDocument,
   validateCoordinatorAuthorityTakeoverReceipt,
-} from './operator/coordinator-authority-command.js';
-import { renderTerminalSafeJson } from './operator/terminal-safe-json.js';
+} from '../operator/coordinator-authority-command.js';
+import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
 
 export const SINGLE_NODE_REMOTE_EXEC_TIMEOUT_MILLISECONDS = 10 * 60 * 1000;
 export const SINGLE_NODE_REMOTE_EXEC_MAX_STDOUT_BYTES =
@@ -277,7 +277,7 @@ function validateHostKey(value, address) {
  * @param {number} maximumStdoutBytes - Applied stdout bound.
  * @param {number} maximumStderrBytes - Applied stderr bound.
  * @param {string} valuePath - Safe boundary label.
- * @returns {import('./bounded-process.js').BoundedProcessOutcome} - Same exact outcome.
+ * @returns {import('../host/bounded-process.js').BoundedProcessOutcome} - Same exact outcome.
  */
 function validateProcessOutcome(
   value,
@@ -303,13 +303,13 @@ function validateProcessOutcome(
   ) {
     throw new Error(`${valuePath} returned an invalid bounded outcome.`);
   }
-  return /** @type {import('./bounded-process.js').BoundedProcessOutcome} */ (
+  return /** @type {import('../host/bounded-process.js').BoundedProcessOutcome} */ (
     value
   );
 }
 
 /**
- * @param {import('./bounded-process.js').BoundedProcessOutcome} outcome - Validated outcome.
+ * @param {import('../host/bounded-process.js').BoundedProcessOutcome} outcome - Validated outcome.
  * @returns {boolean} - Whether the command exited successfully.
  */
 function succeeded(outcome) {
@@ -385,7 +385,7 @@ function transportRunner(value) {
 /**
  * Create a provider-free, journal-bound remote application executor.
  * @param {unknown} dependencies - Exact local identity and SSH ports.
- * @returns {Readonly<{execute(value: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>, inspectCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, takeoverCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, prepareDrain(value:unknown):Promise<import('./services/systemd-drain-fence.js').DrainFence>, prepareRollback(value: unknown): ReturnType<typeof inspectRetainedRollback>}>} - Strict application and coordinator operations.
+ * @returns {Readonly<{execute(value: unknown): Promise<import('../host/bounded-process.js').BoundedProcessOutcome>, inspectCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, takeoverCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, prepareDrain(value:unknown):Promise<import('../service/systemd/systemd-drain-fence.js').DrainFence>, prepareRollback(value: unknown): ReturnType<typeof inspectRetainedRollback>}>} - Strict application and coordinator operations.
  */
 export function createSingleNodeRemoteExecutor(dependencies) {
   const ports = snapshotExactObject(
@@ -663,7 +663,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
    * @param {Buffer|null} [stdin] - Bounded coordinator inspection, never arbitrary application input.
    * @param {number} [maximumStdoutBytes] - Exact operation output bound.
    * @param {Readonly<Record<string, any>> | null} [predecessor] - Inspected authority a takeover would replace.
-   * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact bounded application outcome.
+   * @returns {Promise<import('../host/bounded-process.js').BoundedProcessOutcome>} - Exact bounded application outcome.
    */
   async function run(
     value,
@@ -706,7 +706,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
       remoteArtifactPath,
       drainTarget !== null,
     );
-    /** @type {import('./services/systemd-drain-fence.js').TakeoverGuard | undefined} */
+    /** @type {import('../service/systemd/systemd-drain-fence.js').TakeoverGuard | undefined} */
     let guard = transition?.drainFence
       ? {
           ...transition.drainFence,
@@ -796,7 +796,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
   }
 
   /**
-   * @param {import('./bounded-process.js').BoundedProcessOutcome} outcome - Remote outcome.
+   * @param {import('../host/bounded-process.js').BoundedProcessOutcome} outcome - Remote outcome.
    * @param {number} maximumBytes - Document size bound.
    * @returns {Record<string, any>} - Complete successful JSON response.
    */
@@ -832,7 +832,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
      * Pin the imminent pause, before journalling and before uploading B.
      * Never rebase a pending intent on an unrelated OPEN observation.
      * @param {unknown} value - Pinned deployment and desired artifact.
-     * @returns {Promise<import('./services/systemd-drain-fence.js').DrainFence>} - Next or still-current exact intent.
+     * @returns {Promise<import('../service/systemd/systemd-drain-fence.js').DrainFence>} - Next or still-current exact intent.
      */
     async prepareDrain(value) {
       const input = snapshotExactObject(
@@ -870,7 +870,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
     },
     /**
      * @param {unknown} value - Existing journal, data root, and application argv.
-     * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact application outcome.
+     * @returns {Promise<import('../host/bounded-process.js').BoundedProcessOutcome>} - Exact application outcome.
      */
     async execute(value) {
       const outcome = await run(value);
@@ -1071,7 +1071,7 @@ export const prepareSingleNodeRemoteRollback =
 /**
  * Execute one application command against an existing active deployment.
  * @param {unknown} value - Existing journal, data root, and app argv.
- * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact bounded application outcome.
+ * @returns {Promise<import('../host/bounded-process.js').BoundedProcessOutcome>} - Exact bounded application outcome.
  */
 export async function executeSingleNodeRemoteApplication(value) {
   return await Reflect.apply(productionExecutor.execute, undefined, [value]);

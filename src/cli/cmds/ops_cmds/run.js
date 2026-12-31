@@ -1,4 +1,4 @@
-import { loadPreparedDurableExecution } from '../../app/load-durable-execution.js';
+import { loadPreparedDurableExecution } from '../../../packaging/revision/load-durable-execution.js';
 import {
   displayFailure,
   displayInfo,
@@ -7,7 +7,7 @@ import {
 import {
   createDurableRunCommand,
   createForegroundCancellation,
-} from '../../../core/runtime/operator/durable-run-command.js';
+} from '../../../operator/durable-run-command.js';
 
 export { createForegroundCancellation };
 

@@ -1,20 +1,20 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact assertion helpers and broad JSON documents are clearer than repeated typedefs here. */
 
-import { validateSha256Digest } from './application-revision.js';
-import { getBuildTargetId } from './build-target.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { validateSha256Digest } from '../../../src/contracts/application-revision.js';
+import { getBuildTargetId } from '../../../src/contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   DEPLOYMENT_PROFILE_ID_PREFIX,
   validateDeploymentProfile,
-} from './deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   PROVIDER_SCOPE_ID_PREFIX,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from './deployment-resource-graph.js';
 import {
   AWS_SINGLE_NODE_NODE_BOOTSTRAP_CONTRACT_VERSION,
@@ -22,8 +22,8 @@ import {
 } from './deployment-aws-node-bootstrap-contract.js';
 import { AWS_SINGLE_NODE_RUNTIME_POLICY_TEMPLATE_DIGEST } from './deployment-aws-runtime-identity-contract.js';
 import { DEPLOYMENT_SERVICE_HEALTH_NONCURRENT_EXPIRATION_DAYS } from './deployment-service-health-contract.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_PROVIDER_SPEC_SCHEMA_VERSION = 6;
 export const AWS_SINGLE_NODE_PROVIDER_SPEC_KIND = 'awsSingleNodeProviderSpec';

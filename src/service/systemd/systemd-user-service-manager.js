@@ -5,31 +5,31 @@ import { userInfo } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
-import { getLocalAppStorageLayout } from '../../lib/config/local-app-storage-context.js';
-import { localPayloadStoreId } from '../../lib/config/local-payload-identity.js';
-import { createControlDBClient } from '../../lib/config/db.js';
+import { getLocalAppStorageLayout } from '../../host/local-app-storage-context.js';
+import { localPayloadStoreId } from '../../storage/local-payload-identity.js';
+import { createControlDBClient } from '../../storage/db.js';
 import {
   brandDBClient,
   readDBClientAdapterIdentity,
-} from '../../lib/db/base.js';
-import { createExecutionLedger } from '../../lib/db/tables/execution-ledger.js';
-import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../storage/base.js';
+import { createExecutionLedger } from '../../ledger/execution-ledger.js';
+import { createCoordinatorQuiescenceBarrier } from '../../ledger/coordinator-quiescence-barrier.js';
 import {
   isLocalAdmission,
   localPause,
   selectedLocalRevision,
-} from '../../lib/ledger/local-admission.js';
+} from '../../ledger/records/local-admission.js';
 import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
-} from '../../lib/db/tables/coordinator-authority.js';
+} from '../../ledger/coordinator-authority.js';
 import {
   LedgerServiceLifecycleStatus,
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
+} from '../../ledger/ledger-service-lifecycle.js';
 import {
   LocalApplicationActivationAction,
   LocalApplicationActivationPhase,
@@ -37,31 +37,31 @@ import {
   createLocalApplicationActivation,
   createLocalApplicationActivationTransitionId,
   getLocalApplicationServiceStartFence,
-} from '../../lib/db/tables/local-application-activation.js';
-import { createLocalExecutionPayloadStore } from '../../lib/payload-store/local.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../effects/application-state.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertArtifactId } from '../artifact-record.js';
-import { LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE } from '../local-app-storage.js';
+} from '../../ledger/local-application-activation.js';
+import { createLocalExecutionPayloadStore } from '../../storage/payloads/local.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../ledger/destinations/application-state-effect.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
+import { assertArtifactId } from '../../contracts/artifact-record.js';
+import { LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE } from '../../host/local-app-storage.js';
 import {
   getRunningExecutablePath,
   inspectArtifactBytes,
-} from '../packaged-artifact.js';
-import { LEGACY_PACKAGED_STORAGE_ENVIRONMENT_VARIABLES } from '../packaged-app-storage.js';
-import { isMissingReadOnlyStore } from '../operator/execution-ledger-store.js';
+} from '../../host/packaged-artifact.js';
+import { LEGACY_PACKAGED_STORAGE_ENVIRONMENT_VARIABLES } from '../../host/packaged-app-storage.js';
+import { isMissingReadOnlyStore } from '../execution-ledger-store.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   localSessionEndpointsAbsent,
   probeLocalServiceSession,
   probeLocalServiceSessionEndpoints,
-} from '../local-service-session.js';
+} from '../../storage/local-service-session.js';
 import {
   LinuxAbstractOperationLockBusyError,
   acquireLinuxAbstractOperationLock,
-} from '../linux-abstract-operation-lock.js';
-import { readEmbeddedRevisionRuntimePair } from '../../resources/builds/lib/revision-runtime-assets.js';
-import { getBuildTargetId } from '../build-target.js';
+} from '../../host/linux-abstract-operation-lock.js';
+import { readEmbeddedRevisionRuntimePair } from '../../host/embedded/revision-runtime-assets.js';
+import { getBuildTargetId } from '../../contracts/build-target.js';
 import {
   canResumeRollbackActivation,
   canStopReadyRollbackSource,
@@ -97,7 +97,7 @@ import {
 import {
   assertLocalApplicationQuiescent,
   inspectLocalApplicationQuiescence,
-} from './local-application-quiescence.js';
+} from '../local-application-quiescence.js';
 
 const SERVICE_RESULT_SCHEMA_VERSION = 1;
 const SERVICE_STATUS_SCHEMA_VERSION = 3;
@@ -880,7 +880,7 @@ async function inspectServicePurgeRoots(fsOps, layout, uid) {
 
 /**
  * Create the exact marker that authenticates an interrupted app-root purge.
- * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number}} context - Fixed application context.
+ * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number}} context - Fixed application context.
  * @returns {Readonly<Record<string, any>>} - Persistable purge marker.
  */
 function createServicePurgeMarker(context) {
@@ -899,7 +899,7 @@ function createServicePurgeMarker(context) {
  * Require one exact derived purge marker before an interrupted tombstone may
  * be removed.
  * @param {unknown} value - Candidate marker.
- * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number}} context - Fixed application context.
+ * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number}} context - Fixed application context.
  * @returns {Readonly<Record<string, any>>} - Validated marker.
  */
 function validateServicePurgeMarker(value, context) {
@@ -925,7 +925,7 @@ function validateServicePurgeMarker(value, context) {
 }
 
 /**
- * @param {{fsOps: typeof fsp, root: string, context: {pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number}, filesystemUid: number}} options - Marker location and authority.
+ * @param {{fsOps: typeof fsp, root: string, context: {pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number}, filesystemUid: number}} options - Marker location and authority.
  * @returns {Promise<Readonly<Record<string, any>> | null>} - Exact marker or absence.
  */
 async function readServicePurgeMarker(options) {
@@ -1077,7 +1077,7 @@ async function removeOwnedPurgeTreeEntry(options) {
  * Finish removal of one authenticated isolated app root. The marker remains
  * until every other known top-level entry is absent, making retry authority
  * independent of partially deleted application state.
- * @param {{fsOps: typeof fsp, tombstonePath: string, context: {pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number}, filesystemUid: number, rootDevice: number}} options - Authenticated tombstone.
+ * @param {{fsOps: typeof fsp, tombstonePath: string, context: {pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number}, filesystemUid: number, rootDevice: number}} options - Authenticated tombstone.
  * @returns {Promise<void>} - Resolves after the exact app tombstone is absent.
  */
 async function removeServicePurgeTombstone(options) {
@@ -1985,7 +1985,7 @@ function validateUninstallMarker(value, expected) {
 /**
  * Stage exact current executable bytes in an immutable content-addressed
  * release. Existing releases are rehashed before reuse.
- * @param {{fsOps: typeof fsp, layout: Readonly<Record<string, string>>, uid: number, artifactPath: string, artifact: Readonly<Record<string, any>>, pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, installedAt: number, token: string, inspectBytes: typeof inspectArtifactBytes}} options - Release inputs.
+ * @param {{fsOps: typeof fsp, layout: Readonly<Record<string, string>>, uid: number, artifactPath: string, artifact: Readonly<Record<string, any>>, pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, installedAt: number, token: string, inspectBytes: typeof inspectArtifactBytes}} options - Release inputs.
  * @returns {Promise<Readonly<Record<string, any>>>} - Verified release record.
  */
 async function stageRelease(options) {
@@ -2705,7 +2705,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     }
   }
 
-  /** @returns {Promise<{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}>} - Embedded app context. */
+  /** @returns {Promise<{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}>} - Embedded app context. */
   async function resolveContext() {
     assertLinuxUserManager();
     const pair = await readPair();
@@ -3063,7 +3063,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {Readonly<Record<string, any>> | null} installation - Optional exact receipt.
    * @returns {Promise<Readonly<Record<string, any>> | null>} - Retry marker.
    */
@@ -3367,7 +3367,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Read the selector as an explicit four-way observation. A malformed or
    * unauthorized selector is stable conflict; transient resource failures are
    * retained as unknown.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
    * @returns {Promise<Readonly<Record<string, any>>>} - Selector observation.
    */
   async function inspectStatusSelection(context) {
@@ -3438,12 +3438,12 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Capture every raw input used by status and desired-convergence
    * classification while the existing operation lock is held. The snapshot
    * performs no staging, publication, reload, enablement, or activation write.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {Readonly<Record<string, any>> | null} activation - Durable activation.
    * @param {Readonly<Record<string, any>> | null} installation - Physical receipt.
    * @param {Readonly<Record<string, any>> | null} marker - Uninstall marker.
    * @param {Readonly<{artifactId: string, revisionId: string}>} desired - Invoking SEA identity.
-   * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} [admission] - Durable admission barrier.
+   * @param {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} [admission] - Durable admission barrier.
    * @param {boolean} [checkManualOwner] - Include local owner proof for a retained managed drain.
    * @param {boolean} [checkResidentOwner] - Check a killed resident on retained rollback preflight.
    * @returns {Promise<Readonly<Record<string, any>>>} - Coherent read-only snapshot.
@@ -3589,7 +3589,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Derive the legacy public status fields solely from the captured raw
    * snapshot so the attached convergence proof cannot disagree with a second
    * host observation.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
    * @param {Readonly<Record<string, any>>} snapshot - Coherent status snapshot.
    * @returns {Record<string, any>} - Public status without activation/proof.
    */
@@ -4020,7 +4020,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
    * @param {Readonly<Record<string, any>>} snapshot - Coherent raw snapshot.
    * @param {StatusBlocker} blocker - Shared physical and ownership decision.
    * @returns {Readonly<Record<string, any>>} - Exact V1 convergence proof.
@@ -4330,7 +4330,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
    * @param {'uninstalled'|'orphan-reconciled'|'already-uninstalled'} outcome - Converged result.
    * @returns {Record<string, any>} - Data-preserving uninstall receipt.
    */
@@ -4356,7 +4356,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
    * @param {'purged'|'already-purged'} outcome - Converged result.
    * @returns {Record<string, any>} - Destructive app-data purge receipt.
    */
@@ -4406,7 +4406,7 @@ export function createSystemdUserServiceOperator(options = {}) {
 
   /**
    * @template T
-   * @param {import('../../lib/db/base.js').DBClient | undefined} db - Open DB.
+   * @param {import('../../storage/base.js').DBClient | undefined} db - Open DB.
    * @param {() => Promise<T>} handler - DB-scoped work.
    * @returns {Promise<T>} Result after close.
    */
@@ -4458,7 +4458,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * `suspend` drops the current access; the driver calls it before every
    * systemctl stop or start, and the next call resolves the store again.
    * @param {{layout: Readonly<Record<string, string>>}} context - App context.
-   * @returns {Promise<{db: import('../../lib/db/base.js').DBClient, suspend: () => Promise<void>}>} - Activation DB and its suspend point.
+   * @returns {Promise<{db: import('../../storage/base.js').DBClient, suspend: () => Promise<void>}>} - Activation DB and its suspend point.
    */
   async function openActivationControlAccess(context) {
     const open = async () =>
@@ -4468,7 +4468,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         routeWrites: true,
       });
     const first = await open();
-    /** @type {Promise<import('../../lib/db/base.js').DBClient> | undefined} */
+    /** @type {Promise<import('../../storage/base.js').DBClient> | undefined} */
     let current = Promise.resolve(first);
     const resolveCurrent = () => {
       current ??= open().catch((error) => {
@@ -4525,7 +4525,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} admission - Barrier snapshot.
+   * @param {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} admission - Barrier snapshot.
    * @returns {boolean} - Whether a managed service drain still holds admission closed.
    */
   function hasPendingServiceDrain(admission) {
@@ -4535,7 +4535,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * Expose only the revision fence and managed request, never the pause
    * watermark or coordinator credentials. No barrier means unpinned OPEN.
-   * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} barrier - Exact admission observation.
+   * @param {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} barrier - Exact admission observation.
    * @returns {Readonly<Record<string, any>>} - Admission proof.
    */
   function projectAdmission(barrier) {
@@ -4675,9 +4675,9 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * Read both durable activation state and the app-scoped admission barrier
    * from one read-only control-store handle.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
    * @param {boolean} [includeDrain] - Prove the prior managed watermark.
-   * @returns {Promise<Readonly<{activation: Readonly<Record<string, any>> | null, admission: import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null, close?:Readonly<Record<string,any>>|null}>>} Control snapshot.
+   * @returns {Promise<Readonly<{activation: Readonly<Record<string, any>> | null, admission: import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null, close?:Readonly<Record<string,any>>|null}>>} Control snapshot.
    */
   async function readControlStateSnapshot(context, includeDrain = false) {
     try {
@@ -4694,7 +4694,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       }
       throw error;
     }
-    /** @type {import('../../lib/db/base.js').DBClient} */
+    /** @type {import('../../storage/base.js').DBClient} */
     let db;
     try {
       db = await createControlDB('lmdb', {
@@ -4726,7 +4726,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
    * @param {Readonly<{artifactId: string, revisionId: string}>} reference - Activation release reference.
    * @returns {Promise<Readonly<Record<string, any>>>} - Exact immutable release.
    */
@@ -4742,7 +4742,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
    * @param {Readonly<Record<string, any>>} projection - Current/previous activation projection.
    * @returns {Promise<{current: Readonly<Record<string, any>>, previous: Readonly<Record<string, any>> | null}>} - Verified release records.
    */
@@ -4762,7 +4762,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * Verify the exact receipt, selector, immutable releases, fixed unit and
    * persistent manager wiring represented by one activation projection.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {Readonly<Record<string, any>>} projection - Exact projection.
    * @returns {Promise<{installation: Readonly<Record<string, any>>, integrity: Readonly<Record<string, any>>, systemd: Readonly<Record<string, any>>}>} - Verified physical projection.
    */
@@ -4864,7 +4864,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Publish or repair a selector/receipt/unit projection only from references
    * already authorized by the durable activation transition. Either selector
    * or receipt may have reached disk first before a crash.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {ReturnType<typeof createLocalApplicationActivation>} activation - Activation store.
    * @param {Readonly<Record<string, any>>} projection - Desired projection.
    * @param {(source:Readonly<Record<string,any>>, target:Readonly<Record<string,any>>) => Promise<void>} assertRollbackIdle - Locked work, admission and authority proof.
@@ -5080,7 +5080,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Prove there is no physical service projection before creating the first
    * activation record. Immutable staged releases and the fixed control/state
    * directories are deliberately not wiring.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @returns {Promise<void>} - Resolves only for exact absence.
    */
   async function verifyPhysicalAbsence(context) {
@@ -5209,8 +5209,8 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * Construct a narrow no-lock physical driver. The caller holds the single
    * kernel operation lock for the complete DB and host convergence.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
-   * @param {import('../../lib/db/base.js').DBClient} db - Open fixed control DB.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {import('../../storage/base.js').DBClient} db - Open fixed control DB.
    * @param {ReturnType<typeof createLocalApplicationActivation>} activation - Activation store.
    * @param {() => Promise<void>} suspendControl - Drop this activation's store access before a resident stops or starts.
    * @param {LockedActivationRuntime['ledger']} ledger - Work directory for selection checks.
@@ -5823,7 +5823,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @property {Readonly<Record<string, Function>>} coordinator - Activation operations.
    * @property {Readonly<Record<string, Function>>} driver - Physical host operations.
    * @property {{listRuns: Function, getRun: Function}} ledger - Verified run directory.
-   * @property {{db: import('../../lib/db/base.js').DBClient, tableName: string}} control - Routed activation access.
+   * @property {{db: import('../../storage/base.js').DBClient, tableName: string}} control - Routed activation access.
    * @property {boolean} draining - A managed admission handoff remains closed.
    * @property {string | undefined} pausedRestore - Exact interrupted cold installation, if any.
    * @property {string | null} pinnedRevision - Local admission pinned revision, if any.
@@ -5835,7 +5835,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * physical host effects. The converger receives a no-op nested lock adapter
    * so it cannot recursively acquire the same kernel address.
    * @template T
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {(runtime: LockedActivationRuntime) => Promise<T>} handler - Locked operation.
    * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string, allowDrain?: boolean, install?: boolean, manualHandoff?: 'update' | 'recover', reportPausedDrain?: boolean}} [runtimeOptions] - First-install host preflight and safe replay guidance.
    * @returns {Promise<T>} - Converged result.
@@ -6106,7 +6106,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * Convert an internal activation result into the stable service receipt used
    * by both JSON and human operator surfaces.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {Readonly<Record<string, any>>} result - Activation result.
    * @param {string} [action] - Optional public action override.
    * @returns {Promise<Record<string, any>>} - Stable receipt.
@@ -6168,7 +6168,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * Create the target-enforcing convergence receipt. A fulfilled result is
    * accepted only while the invoking artifact remains independently healthy.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {Readonly<Record<string, any>>} result - Activation result.
    * @param {Readonly<{artifactId: string, revisionId: string}>} target - Exact invoking release.
    * @returns {Promise<Record<string, any>>} - Proven convergence receipt.
@@ -6201,7 +6201,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * absent or an authorized projection of the durable ACTIVE selection. This
    * check is deliberately read-only and must complete before reinstall stops
    * a running service.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {Readonly<Record<string, any>>} projection - Exact durable projection.
    * @returns {Promise<Readonly<{needsRepair: boolean}>>} Repair classification after authority proof.
    */
@@ -6303,7 +6303,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * carries no releases, receipt or wiring. The invoking artifact may supply
    * its own exact bytes there. Retained evidence is never replaced: an
    * installation receipt or any existing release leaves repair to fail closed.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<{artifactId: string, revisionId: string}>} release - Invoking release already named by the ACTIVE selection.
    * @returns {Promise<boolean>} - Whether the absent release was staged.
@@ -6336,7 +6336,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Reproject an intentionally uninstalled ACTIVE selection without changing
    * activation record version or selection generation. The retained release
    * is the only target accepted; switching artifacts is `update`.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE state.
    * @param {{requireInvokingRelease?: boolean, recoveryRemediation?: string, guardedRollback?: boolean}} [options] - Reprojection authority and safe replay guidance.
@@ -6473,7 +6473,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @returns {Promise<{installation: Readonly<Record<string, any>>, release: () => Promise<void>}>} - Locked installation.
    */
   async function lockInstalled(context) {
@@ -6531,7 +6531,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
    * @param {Readonly<Record<string, any>>} installation - Installed receipt.
    * @param {boolean} requireActive - Whether only settled ACTIVE state is accepted.
    * @returns {Promise<Readonly<Record<string, any>>>} - Exact activation state.
@@ -6578,7 +6578,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * Re-prove and, when necessary, repair an ACTIVE source projection before
    * beginning an update to a different invoking release.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE activation.
    * @param {{repairAuthorizedSource?: boolean, repairRecoveryRemediation?: string}} [options] - Whether target convergence may resume a receipt-backed source repair and its safe replay guidance.
@@ -6627,7 +6627,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * no coordinator authority. Its successor could not start past a retained
    * coordinator, and this source could not be restored either. Every refusal
    * leaves the ACTIVE selection and the request unused.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE activation matched to the request.
    * @param {unknown} cause - Why the source could not be made healthy.
@@ -7075,7 +7075,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - Packaged app.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - Packaged app.
    * @param {LockedActivationRuntime} runtime - Operation lock and routed store.
    * @param {{artifactId: string, revisionId: string}} target - Verified invoking release.
    * @param {{recovering?: boolean, fromArtifactId?: string, retainedTransition?: string, drainGuard?:import('./systemd-drain-fence.js').DrainGuard}} request - Exact operation fences.
@@ -7108,7 +7108,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - Packaged app.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - Packaged app.
    * @param {LockedActivationRuntime} runtime - Operation lock and routed store.
    * @param {boolean} recovering - Recover an interrupted managed pause.
    * @param {string} [fromArtifactId] - Journal-pinned remote source.
@@ -7720,7 +7720,7 @@ export function createSystemdUserServiceOperator(options = {}) {
 
   /**
    * Require no live manual/resident owner before removing its durable store.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - Fixed application context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - Fixed application context.
    * @returns {Promise<void>} - Resolves only for absent or stopped ownership.
    */
   async function assertPurgeRuntimeInactive(context) {
@@ -7762,7 +7762,7 @@ export function createSystemdUserServiceOperator(options = {}) {
 
   /**
    * Fully scan the durable run directory and reject every nonterminal run.
-   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - Fixed application context.
+   * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - Fixed application context.
    * @returns {Promise<void>} - Resolves only for a quiescent app ledger.
    */
   async function assertPurgeDurableWorkQuiescent(context) {

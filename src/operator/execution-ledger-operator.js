@@ -2,13 +2,13 @@ import { Command } from 'commander';
 import { open } from 'node:fs/promises';
 import { TextDecoder } from 'node:util';
 
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { readOperatorJsonObjectFile } from './json-document-file.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { readOperatorJsonObjectFile } from '../host/json/json-document-file.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolComponentFrame,
-} from '../activity-protocol.js';
+} from '../contracts/activity-protocol.js';
 import {
   AttemptStatus,
   EXECUTION_LEDGER_MAX_REFERENCED_PAYLOAD_BYTES,
@@ -20,79 +20,79 @@ import {
   WorkflowTimerStatus,
   normalizeWorkflowRetirement,
   projectWorkflowActivityUncertainty,
-} from '../../lib/db/tables/execution-ledger.js';
+} from '../ledger/execution-ledger.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
+} from '../ledger/ledger-service-lifecycle.js';
 import {
   MAX_EXECUTION_LEDGER_OPAQUE_ID_BYTES,
   assertLedgerOpaqueId,
-} from '../../lib/ledger/record-key.js';
-import { hasSameCanonicalJson } from '../../lib/ledger/execution-ledger-contract.js';
-import { WorkflowCursorDisposition } from '../../lib/ledger/workflow-execution-contract.js';
+} from '../ledger/records/record-key.js';
+import { hasSameCanonicalJson } from '../ledger/records/execution-ledger-contract.js';
+import { WorkflowCursorDisposition } from '../ledger/records/workflow-execution-contract.js';
 import {
   assertInitialManagedEffectSuccessorRetryEligible,
   normalizeManagedEffectSuccessorAuthorization,
-} from '../../lib/ledger/managed-effect-successor-contract.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../ledger/records/managed-effect-successor-contract.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   ManualLedgerRecoveryAction,
   reconcileManualLedgerActivity,
   recoverManualLedgerActivity,
-} from '../manual-ledger-run.js';
+} from '../execution/manual-ledger-run.js';
 import {
   WorkflowLedgerRecoveryAction,
   recoverWorkflowLedgerActivity,
   requestWorkflowLedgerRunCancellation,
-} from '../workflow-ledger-run.js';
+} from '../execution/workflow-ledger-run.js';
 import {
   assertApplicationStateStoreIsolation,
   openApplicationStateDB,
   resolveApplicationStateStoreConfiguration,
   withApplicationStateDB,
-} from '../application-state-store.js';
-import { resolveApplicationStateCoordinatorAuthority } from '../application-state-authority.js';
+} from '../application-state/application-state-store.js';
+import { resolveApplicationStateCoordinatorAuthority } from '../application-state/application-state-authority.js';
 import {
   preflightApplicationStateStoreIdentity,
   resolveApplicationStateWriteBinding,
-} from '../application-state-readiness.js';
-import { createCanonicalJsonSha256Id } from '../content-id.js';
-import { cloneBoundedJsonObject } from '../json-value.js';
+} from '../application-state/application-state-readiness.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 import {
   APPLICATION_STATE_ADAPTER_DESCRIPTOR,
   APPLICATION_STATE_RECONCILIATION_VERIFIER_DESCRIPTOR,
   APPLICATION_STATE_SUBSTANTIATED_REPLAY_PROPERTIES,
   APPLICATION_STATE_VERIFIER_DESCRIPTOR,
   normalizeApplicationStateDestination,
-} from '../effects/application-state.js';
+} from '../ledger/destinations/application-state-effect.js';
 import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectReconciliationCatalog,
   createBuiltinManagedEffectRecoveryCatalog,
-} from '../effects/builtin-catalog.js';
-import { recoverStoppedManagedEffects } from '../managed-effect.js';
+} from '../execution/builtin-catalog.js';
+import { recoverStoppedManagedEffects } from '../execution/managed-effect.js';
 import {
   executeManagedEffectSuccessorRun,
   recoverManagedEffectSuccessorRun,
-} from '../managed-effect-successor.js';
+} from '../execution/managed-effect-successor.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
-} from '../local-service-session.js';
+} from '../storage/local-service-session.js';
 import {
   isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
-} from './execution-ledger-store.js';
+} from '../service/execution-ledger-store.js';
 import {
   LocalOwnerCommandError,
   sendLocalOwnerCommand,
-} from './local-owner-command.js';
+} from '../service/local-owner-command.js';
 import {
   createExecutionLedgerEffectReconciliationOperatorView,
   createExecutionLedgerEffectSuccessorOperatorView,
@@ -489,7 +489,7 @@ export async function inspectExecutionLedgerRun(options) {
  * commands never enter this scope: their active owner already holds authority.
  * The authority is released before local ownership and the control DB close.
  * @template T
- * @param {{appId: string, ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string, sessionPath: string, readOnly: boolean}, handler: (ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, localOwner?: Record<string, any>) => Promise<T>}} options - Direct mutation scope.
+ * @param {{appId: string, ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, context: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string, sessionPath: string, readOnly: boolean}, handler: (ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, localOwner?: Record<string, any>) => Promise<T>}} options - Direct mutation scope.
  * @returns {Promise<T>} - Handler result after authority and local-owner cleanup.
  */
 async function withDirectOperatorMutationAuthority(options) {
@@ -1357,7 +1357,7 @@ function getManagedEffectSuccessorRetryTarget(view, effectId) {
  * catalog is the exact adapter/destination contract retained by the source.
  * This runs before the atomic authorization so catalog drift cannot create an
  * inert successor run.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, view: Record<string, any>, effectId: string, catalog: Record<string, any>}} options - Pinned catalog preflight.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, view: Record<string, any>, effectId: string, catalog: Record<string, any>}} options - Pinned catalog preflight.
  * @returns {Promise<void>} - Resolves only for the supported exact contract.
  */
 async function assertManagedEffectSuccessorCatalogPreflight(options) {
@@ -1411,7 +1411,7 @@ async function assertManagedEffectSuccessorCatalogPreflight(options) {
  * Finalize one retained destination effect and append its matching ledger
  * disposition. The caller must hold the local mutation owner before entering
  * this boundary. It never resolves or dispatches application code.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, effectId: string, reconciliationId: string, reconcileEffect: (input: {destinationEffectId: string, destination: Record<string, any>, identity: {runId: string, invocationId: string, effectId: string}, request: Record<string, any>}) => Promise<{kind: 'outcome', outcome: Record<string, any>}|{kind: 'not-applied', evidence: Record<string, any>}>, actor: {kind: string, id: string}, reason: Record<string, any>}} options - Exact operator reconciliation inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, effectId: string, reconciliationId: string, reconcileEffect: (input: {destinationEffectId: string, destination: Record<string, any>, identity: {runId: string, invocationId: string, effectId: string}, request: Record<string, any>}) => Promise<{kind: 'outcome', outcome: Record<string, any>}|{kind: 'not-applied', evidence: Record<string, any>}>, actor: {kind: string, id: string}, reason: Record<string, any>}} options - Exact operator reconciliation inputs.
  * @returns {Promise<{reconciliationId: string, effectId: string, status: string, changed: boolean, view: Record<string, any>} | null>} - Redacted metadata plus verified readback.
  */
 export async function reconcileUncertainManagedEffectAtOperatorBoundary(
@@ -1597,7 +1597,7 @@ function hasCompetingManagedEffectRecoveryAuthority(view, target) {
  * This internal operator seam isolates the authority decision from store and
  * catalog plumbing; packaged command construction calls it only under held
  * local mutation ownership.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, target: {invocationId: string, attemptId: string, attempt: Record<string, any>, effects: Record<string, any>[]}, recoverOutcome?: (input: {destinationEffectId: string, destination: Record<string, any>, identity: {runId: string, invocationId: string, effectId: string}, request: Record<string, any>}) => Promise<unknown>|unknown, actor: {kind: string, id: string}}} options - Exact operator recovery inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, target: {invocationId: string, attemptId: string, attempt: Record<string, any>, effects: Record<string, any>[]}, recoverOutcome?: (input: {destinationEffectId: string, destination: Record<string, any>, identity: {runId: string, invocationId: string, effectId: string}, request: Record<string, any>}) => Promise<unknown>|unknown, actor: {kind: string, id: string}}} options - Exact operator recovery inputs.
  * @returns {Promise<Record<string, any>>} - Plural recovery or retained generic authority.
  */
 export async function recoverStoppedManagedEffectsAtOperatorBoundary(options) {

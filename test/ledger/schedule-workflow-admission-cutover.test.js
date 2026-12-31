@@ -6,45 +6,45 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   COORDINATOR_QUIESCENCE_BARRIER_SORT_KEY,
   createCoordinatorQuiescenceBarrier,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   ExecutionLedgerProjectionError,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   LocalApplicationActivationAction,
   LocalApplicationActivationDestination,
   LocalApplicationAdmissionClosedError,
   createLocalApplicationActivation,
-} from '../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../src/ledger/local-application-activation.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createScheduleRunCause } from '../../src/core/lib/ledger/schedule-occurrence.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../../src/ledger/schedule-control.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createScheduleRunCause } from '../../src/ledger/records/schedule-occurrence.js';
 import {
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_PLAN_PAYLOAD_KIND,
   createWorkflowPlanId,
   createWorkflowRunId,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { inspectLocalApplicationQuiescence } from '../../src/core/runtime/services/local-application-quiescence.js';
-import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
+import { inspectLocalApplicationQuiescence } from '../../src/service/local-application-quiescence.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
 
 const TABLE_NAME = 'schedule-workflow-cutover';
 const APP_ID = 'schedule-cutover-app';
@@ -237,7 +237,7 @@ function interceptScheduleAdmission(db, beforeScheduleAdmission) {
     new Proxy(db, {
       get(target, property, receiver) {
         if (property === 'transactionWrite') {
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
           return async (params) => {
             if (
               !intercepted &&

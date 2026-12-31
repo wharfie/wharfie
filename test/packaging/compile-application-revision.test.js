@@ -15,7 +15,7 @@ import {
   createSourceTreeInput,
   getTargetIndependentAppContract,
   prepareApplicationRevision,
-} from '../../../src/cli/app/compile-application-revision.js';
+} from '../../src/packaging/revision/compile-application-revision.js';
 
 /** @type {string[]} */
 const temporaryDirectories = [];
@@ -969,12 +969,8 @@ export function greet(input) {
     const runtimeReadmes = [
       path.join(runtimeRoot, 'src', 'README.md'),
       path.join(runtimeRoot, 'src', 'cli', 'README.md'),
-      path.join(runtimeRoot, 'src', 'core', 'README.md'),
     ];
-    await Promise.all([
-      fsp.mkdir(path.join(runtimeRoot, 'src', 'cli')),
-      fsp.mkdir(path.join(runtimeRoot, 'src', 'core')),
-    ]);
+    await fsp.mkdir(path.join(runtimeRoot, 'src', 'cli'));
     await Promise.all(
       runtimeReadmes.map((runtimeReadme) =>
         fsp.writeFile(runtimeReadme, 'runtime guide one\n'),
@@ -1265,7 +1261,7 @@ export function greet(input) {
   it('terminates the alias audit when var declarations share a binding', () => {
     // Bound the regression even if the synchronous analysis stops converging.
     const compiler = new URL(
-      '../../../src/cli/app/compile-application-revision.js',
+      '../../src/packaging/revision/compile-application-revision.js',
       import.meta.url,
     );
     const script = `

@@ -11,17 +11,17 @@ import { brotliCompressSync } from 'node:zlib';
 import {
   createArtifactProvenance,
   createArtifactToolchainDigest,
-} from '../../../src/cli/app/artifact-provenance.js';
-import CoreRuntimeDependenciesResource from '../../../src/core/resources/builds/core-runtime-dependencies.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
-import MacOSBinarySignature from '../../../src/core/resources/builds/macos-binary-signature.js';
-import NodeBinary from '../../../src/core/resources/builds/node-binary.js';
-import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
+} from '../../src/packaging/application/artifact-provenance.js';
+import CoreRuntimeDependenciesResource from '../../src/packaging/builds/core-runtime-dependencies.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
+import MacOSBinarySignature from '../../src/packaging/builds/macos-binary-signature.js';
+import NodeBinary from '../../src/packaging/builds/node-binary.js';
+import SeaBuild from '../../src/packaging/builds/sea-build.js';
 import {
   FUNCTION_ASSET_SCHEMA_VERSION,
   parseFunctionAssetDescription,
   serializeFunctionAssetDescription,
-} from '../../../src/core/resources/builds/lib/function-asset.js';
+} from '../../src/contracts/assets/function-asset.js';
 import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_ACTIVITY,
@@ -30,12 +30,12 @@ import {
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_PURPOSE,
   CORE_RUNTIME_DEPENDENCY_ROOT,
-} from '../../../src/core/resources/builds/lib/core-runtime-dependency-asset.js';
-import { digestFrozenDependencyClosurePlan } from '../../../src/core/resources/builds/lib/frozen-dependency-closure-plan.js';
+} from '../../src/contracts/assets/core-runtime-dependency-asset.js';
+import { digestFrozenDependencyClosurePlan } from '../../src/contracts/assets/frozen-dependency-closure-plan.js';
 import {
   APP_MANIFEST_ASSET_NAME,
   stringifyEmbeddedAppManifest,
-} from '../../../src/core/resources/builds/lib/app-manifest-asset.js';
+} from '../../src/host/embedded/app-manifest-asset.js';
 import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
@@ -43,24 +43,24 @@ import {
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
   stringifyEmbeddedApplicationRevision,
   stringifyEmbeddedArtifactRuntime,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { createApplicationRevision } from '../../../src/core/runtime/application-revision.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
-import { sha256Base64Url } from '../../../src/core/runtime/content-id.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 import {
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_MANIFEST_ASSET_NAME,
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_SEA_ASSET_NAME,
-} from '../../../src/core/runtime/single-node-deployment-payload.js';
+} from '../../src/deployment/single-node-deployment-payload.js';
 
 const BUILDER_VERSION = '0.0.15';
-/** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */
+/** @type {import('../../src/contracts/build-target.js').BuildTarget} */
 const LINUX_TARGET = {
   nodeVersion: '24.13.1',
   platform: 'linux',
   architecture: 'x64',
   libc: 'glibc',
 };
-/** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */
+/** @type {import('../../src/contracts/build-target.js').BuildTarget} */
 const DARWIN_TARGET = {
   nodeVersion: '24.13.1',
   platform: 'darwin',
@@ -93,7 +93,7 @@ async function makeTemporaryDirectory(label) {
 
 /**
  * @param {string | Buffer | Uint8Array | ArrayBuffer} value
- * @returns {import('../../../src/core/runtime/application-revision.js').Sha256Digest}
+ * @returns {import('../../src/contracts/application-revision.js').Sha256Digest}
  */
 function digest(value) {
   return {
@@ -104,7 +104,7 @@ function digest(value) {
 
 /**
  * @param {FunctionResource[]} [functionResources]
- * @param {import('../../../src/core/runtime/application-revision.js').RevisionAssetInput[]} [assets]
+ * @param {import('../../src/contracts/application-revision.js').RevisionAssetInput[]} [assets]
  */
 function makeRevision(functionResources = [], assets = []) {
   const activities = Object.fromEntries(
@@ -156,7 +156,7 @@ function makeRevision(functionResources = [], assets = []) {
 }
 
 /**
- * @param {import('../../../src/core/runtime/build-target.js').BuildTarget} target
+ * @param {import('../../src/contracts/build-target.js').BuildTarget} target
  * @param {string} binaryPath
  */
 function makeNodeBinary(target, binaryPath) {
@@ -176,11 +176,11 @@ function makeNodeBinary(target, binaryPath) {
 /**
  * @param {{
  *   name: string,
- *   target: import('../../../src/core/runtime/build-target.js').BuildTarget,
+ *   target: import('../../src/contracts/build-target.js').BuildTarget,
  *   externals?: {name: string, version: string}[],
  *   archiveBytes?: Buffer | Uint8Array | string,
- *   closureDigest?: import('../../../src/core/runtime/application-revision.js').Sha256Digest,
- *   dependencyLockInput?: import('../../../src/core/runtime/application-revision.js').LockedInputDescriptor
+ *   closureDigest?: import('../../src/contracts/application-revision.js').Sha256Digest,
+ *   dependencyLockInput?: import('../../src/contracts/application-revision.js').LockedInputDescriptor
  * }} options
  */
 function makeFunctionResource({
@@ -221,7 +221,7 @@ function makeFunctionResource({
 }
 
 /**
- * @param {import('../../../src/core/runtime/build-target.js').BuildTarget} target
+ * @param {import('../../src/contracts/build-target.js').BuildTarget} target
  * @param {string} marker
  */
 function makeCoreRuntimeDependenciesResource(target, marker) {
@@ -290,17 +290,17 @@ function makeCoreRuntimeDependenciesResource(target, marker) {
 }
 
 /**
- * @param {import('../../../src/core/runtime/build-target.js').BuildTarget} target
+ * @param {import('../../src/contracts/build-target.js').BuildTarget} target
  * @param {string} binaryPath
  * @param {any[]} dependencies
- * @param {import('../../../src/core/runtime/application-revision.js').ApplicationRevision} revision
+ * @param {import('../../src/contracts/application-revision.js').ApplicationRevision} revision
  * @returns {Promise<SeaBuild>}
  */
 async function makeBuild(target, binaryPath, dependencies, revision) {
   const directory = await makeTemporaryDirectory('wharfie-sealed-assets-');
   /** @type {Record<string, string>} */
   const assets = {};
-  /** @type {Record<string, import('../../../src/core/runtime/application-revision.js').Sha256Digest>} */
+  /** @type {Record<string, import('../../src/contracts/application-revision.js').Sha256Digest>} */
   const functionAssetDigests = {};
   /** @type {Record<string, any>} */
   const functionAssetEvidence = {};
@@ -377,7 +377,7 @@ async function makeBuild(target, binaryPath, dependencies, revision) {
   build._setUNSAFE('binaryPath', binaryPath);
 
   const binaryBytes = await fsp.readFile(binaryPath);
-  /** @type {null | {fileName: string, digest: import('../../../src/core/runtime/application-revision.js').Sha256Digest}} */
+  /** @type {null | {fileName: string, digest: import('../../src/contracts/application-revision.js').Sha256Digest}} */
   let nodeArchive = null;
   const nodeDependencies = dependencies.filter(
     (dependency) => dependency instanceof NodeBinary,
@@ -418,7 +418,7 @@ async function makeBuild(target, binaryPath, dependencies, revision) {
     revisionId: revision.revisionId,
     target,
   };
-  /** @type {import('../../../src/core/resources/builds/sea-build.js').SuccessfulBuildEvidence} */
+  /** @type {import('../../src/packaging/builds/sea-build.js').SuccessfulBuildEvidence} */
   const generation = {
     binaryPath,
     binaryDigest: digest(binaryBytes),
@@ -493,7 +493,7 @@ async function makeBuild(target, binaryPath, dependencies, revision) {
   return build;
 }
 
-/** @type {WeakMap<SeaBuild, import('../../../src/core/resources/builds/sea-build.js').SuccessfulBuildEvidence>} */
+/** @type {WeakMap<SeaBuild, import('../../src/packaging/builds/sea-build.js').SuccessfulBuildEvidence>} */
 const successfulGenerations = new WeakMap();
 
 /** @param {SeaBuild} build */

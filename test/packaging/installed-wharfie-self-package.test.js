@@ -11,7 +11,7 @@ import { create as createTar } from 'tar';
 import {
   packageInstalledWharfieCli,
   validateInstalledWharfieSelfHost,
-} from '../../../src/cli/app/installed-wharfie-self-package.js';
+} from '../../src/packaging/application/installed-wharfie-self-package.js';
 
 const EXPECTED_VERSION = '0.0.15';
 const OTHER_INTEGRITY = `sha512-${createHash('sha512')

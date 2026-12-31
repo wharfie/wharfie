@@ -2,11 +2,11 @@
 
 import { isIPv4 } from 'node:net';
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   sha256Base64Url,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import { getAwsSingleNodeBootstrapBase64 } from './deployment-aws-node-bootstrap-contract.js';
 import { validateAwsSingleNodeProviderSpec } from './deployment-aws-provider-spec.js';
 import {

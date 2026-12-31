@@ -185,7 +185,7 @@ export async function readDeploymentSshHostKey(value) {
  * Enroll or reverify one first-use Ed25519 SSH host key. The caller must first
  * cross-check `address` against the exact provider-owned server; this boundary
  * records TOFU evidence and makes no provider-attestation claim.
- * @param {{address: string, knownHostsPath: string, runProcess: {run(options: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>}}} value - Exact address, private store path, and subprocess port.
+ * @param {{address: string, knownHostsPath: string, runProcess: {run(options: unknown): Promise<import('../host/bounded-process.js').BoundedProcessOutcome>}}} value - Exact address, private store path, and subprocess port.
  * @returns {Promise<Readonly<{address: string, algorithm: 'ssh-ed25519', fingerprint: string}>>} - Durable public host-key evidence.
  */
 export async function ensureDeploymentSshHostKey(value) {

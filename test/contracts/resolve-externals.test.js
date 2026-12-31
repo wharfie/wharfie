@@ -1,6 +1,6 @@
 /* eslint-env jest */
 
-import { normalizeExternalDependencies } from '../../../src/core/resources/builds/lib/resolve-externals.js';
+import { normalizeExternalDependencies } from '../../src/contracts/assets/resolve-externals.js';
 
 describe('external dependency normalization', () => {
   it('accepts only exact descriptors and returns one canonical order', () => {

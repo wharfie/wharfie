@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { extract as extractTar } from 'tar';
 
-import { AWS_PROVIDER_EMBEDDING_POLICY } from '../../core/lib/esbuild.js';
+import { AWS_PROVIDER_EMBEDDING_POLICY } from '../bundle/esbuild.js';
 
 import { packageFrameworkOwnedApp } from './local-app.js';
 

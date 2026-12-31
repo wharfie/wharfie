@@ -6,7 +6,7 @@ import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
   createDomainSeparatedSha256Id,
-} from './content-id.js';
+} from '../contracts/content-id.js';
 import { validateSingleNodeDeploymentIntent } from './single-node-deployment-intent.js';
 
 export const SINGLE_NODE_DEPLOYMENT_INSTANCE_ID_DOMAIN =

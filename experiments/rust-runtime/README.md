@@ -699,7 +699,7 @@ using the inspected authority (SEA takeover-and-release; Rust epoch takeover).
   `[true,false]`, `[false,false]` and exactly two handler entries. The **crash** boundaries
   around destination commit are separate proofs, not a paired typed SEA test:
   run the bundled `typed-app` daemon suite above and, from the checkout root,
-  `npm test -- --runInBand test/runtime/managed-effect-crash-subprocess.test.js`.
+  `npm test -- --runInBand test/recovery/managed-effect-crash-subprocess.test.js`.
   The Node suite uses its own fixture. See also `npm run verify:package:sea`.
 
 `compare.py --cgroup --full` rotates which runtime goes first across five

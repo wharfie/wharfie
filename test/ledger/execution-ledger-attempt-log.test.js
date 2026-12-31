@@ -6,19 +6,19 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   AttemptStatus,
   ExecutionLedgerConflictError,
   ExecutionLedgerProjectionError,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   createExecutionLedgerAttemptLogScope,
   getExecutionLedgerAttemptLogEntrySortKey,
-} from '../../src/core/lib/ledger/attempt-log.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/ledger/records/attempt-log.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
 
 const APP_ID = 'demo';
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
@@ -116,14 +116,14 @@ function completedEvidence(start, logs, result = { greeting: 'hello' }) {
 function createHarness() {
   const root = mkdtempSync(join(tmpdir(), 'wharfie-attempt-log-'));
   const baseDb = createVanillaDB({ path: root });
-  /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams[]} */
+  /** @type {import('../../src/storage/base.js').TransactionWriteParams[]} */
   const transactions = [];
-  /** @type {((params: import('../../src/core/lib/db/base.js').TransactionWriteParams) => Promise<void>) | null} */
+  /** @type {((params: import('../../src/storage/base.js').TransactionWriteParams) => Promise<void>) | null} */
   let nextTransactionInjection = null;
   let loseNextTransactionResponse = false;
   const db = {
     ...baseDb,
-    /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+    /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
     async transactionWrite(params) {
       transactions.push(params);
       if (nextTransactionInjection) {
@@ -168,7 +168,7 @@ function createHarness() {
       loseNextTransactionResponse = true;
     },
     /**
-     * @param {(params: import('../../src/core/lib/db/base.js').TransactionWriteParams) => Promise<void>} inject
+     * @param {(params: import('../../src/storage/base.js').TransactionWriteParams) => Promise<void>} inject
      */
     beforeNextTransaction(inject) {
       nextTransactionInjection = inject;
@@ -197,7 +197,7 @@ async function withHarness(run) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
  * @returns {Promise<Record<string, any>>}
  */
 async function createClaimedAttempt(ledger) {
@@ -213,7 +213,7 @@ async function createClaimedAttempt(ledger) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
  * @returns {Promise<Record<string, any>>}
  */
 async function createStartedAttempt(ledger) {
@@ -271,7 +271,7 @@ function attemptLogScope(attemptResult) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
  * @param {AttemptLogAppendInput} input
  * @returns {Promise<{applied: boolean, attemptId: string, acknowledgedComponentSequence: number, entryId: string}>}
  */
@@ -280,7 +280,7 @@ async function appendActivityAttemptLog(ledger, input) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/base.js').TransactionWriteParams[]} transactions
+ * @param {import('../../src/storage/base.js').TransactionWriteParams[]} transactions
  * @returns {any[]}
  */
 function mutationPartitionKeys(transactions) {

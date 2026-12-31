@@ -17,7 +17,7 @@ import { inspect } from 'node:util';
 import JSZip from 'jszip';
 import { c } from 'tar';
 
-import NodeBinary from '../../../src/core/resources/builds/node-binary.js';
+import NodeBinary from '../../src/packaging/builds/node-binary.js';
 
 const ORIGINAL_BINARIES_DIR = NodeBinary.BINARIES_DIR;
 const ORIGINAL_TEMP_DIR = NodeBinary.TEMP_DIR;

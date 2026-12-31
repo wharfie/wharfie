@@ -3,16 +3,16 @@
 import { isIPv4 } from 'node:net';
 import { TextDecoder } from 'node:util';
 
-import { validateSha256Digest } from '../../application-revision.js';
-import { sortCanonicalJsonValue } from '../../canonical-order.js';
+import { validateSha256Digest } from '../../../contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   assertSha256Base64Url,
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../content-id.js';
-import { cloneBoundedJsonObject } from '../../json-value.js';
-import { assertManifestIsSecretFree } from '../../manifest-security.js';
+} from '../../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../../contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../contracts/manifest-security.js';
 import {
   assertSingleNodeDeploymentIncarnationId,
   assertSingleNodeDeploymentInstanceId,

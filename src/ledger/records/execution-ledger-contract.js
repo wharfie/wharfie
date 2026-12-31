@@ -1,20 +1,20 @@
-import { EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES } from '../../runtime/activity-constraints.js';
+import { EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES } from '../../contracts/activity-constraints.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolHostFrame,
-} from '../../runtime/activity-protocol.js';
-import { createCanonicalJsonSha256Id } from '../../runtime/content-id.js';
+} from '../../contracts/activity-protocol.js';
+import { createCanonicalJsonSha256Id } from '../../contracts/content-id.js';
 import {
   EXECUTION_PAYLOAD_MAX_BYTES,
   validateExecutionPayloadReference,
   verifyExecutionPayloadReference,
-} from '../../runtime/execution-payload.js';
+} from '../../contracts/execution-payload.js';
 import {
   cloneBoundedJsonObject,
   cloneBoundedJsonValue,
-} from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+} from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   MAX_EXECUTION_LEDGER_OPAQUE_ID_BYTES,
   assertLedgerOpaqueId,
@@ -301,7 +301,7 @@ export function cloneReferencedPayloadObject(value, label) {
  * @param {unknown} value - Candidate immutable payload reference.
  * @param {string} expectedPayloadSchema - Required semantic payload schema.
  * @param {string} label - Human-readable boundary label.
- * @returns {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} - Validated immutable reference.
+ * @returns {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} - Validated immutable reference.
  */
 export function normalizePayloadReference(value, expectedPayloadSchema, label) {
   const reference = validateExecutionPayloadReference(value, label);
@@ -547,10 +547,10 @@ export function normalizeManagedEffectOutcome(value, label) {
  * payload. A provider only supplies one read result; the ledger itself binds
  * that result to the immutable reference, avoiding a verify/read TOCTOU gap.
  * @param {unknown} value - Exact bytes returned by the payload provider.
- * @param {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} expectedReference - Reference requested by the ledger.
+ * @param {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} expectedReference - Reference requested by the ledger.
  * @param {string} expectedPayloadSchema - Required semantic payload schema.
  * @param {string} label - Human-readable boundary label.
- * @returns {{reference: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, value: any}} - Exact verified reference and decoded value.
+ * @returns {{reference: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, value: any}} - Exact verified reference and decoded value.
  */
 export function verifyPayloadBytes(
   value,

@@ -8,15 +8,15 @@ import {
   DB_ADAPTER_NAMES,
   assertDBClientAdapterIdentity,
   readDBClientAdapterIdentity,
-} from '../../../src/core/lib/db/base.js';
-import { getAdapterMatrix } from '../../helpers/db-adapters.js';
+} from '../../src/storage/base.js';
+import { getAdapterMatrix } from '../helpers/db-adapters.js';
 
 describe('DB client adapter identity', () => {
   for (const adapter of getAdapterMatrix()) {
     test(`${adapter.name} reports an enumerable identity that survives a spread wrapper`, async () => {
       const { db, cleanup } = await adapter.create();
       const expected =
-        /** @type {import('../../../src/core/lib/db/base.js').DBAdapterIdentity} */ (
+        /** @type {import('../../src/storage/base.js').DBAdapterIdentity} */ (
           adapter.name
         );
 

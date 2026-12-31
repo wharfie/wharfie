@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import {
   inspectCoordinatorAuthority,
   takeoverCoordinatorAuthority,
-} from '../../src/core/runtime/operator/coordinator-authority-command.js';
+} from '../../src/operator/coordinator-authority-command.js';
 
 const [controlPath, tableName, appId] = process.argv.slice(2);
 const configuration = {

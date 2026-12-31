@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_RESOURCE_GRAPH,
   AWS_SINGLE_NODE_RESOURCE_GRAPH_ID_DOMAIN,
@@ -14,7 +14,7 @@ import {
   getAwsSingleNodeResourceDestroyOrder,
   getAwsSingleNodeResourceGraphId,
   validateAwsSingleNodeResourceGraph,
-} from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 
 /** @template T @param {T} value @returns {T} */
 function clone(value) {

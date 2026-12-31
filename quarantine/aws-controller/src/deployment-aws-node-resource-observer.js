@@ -3,7 +3,7 @@
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   AWS_SINGLE_NODE_DEFAULT_IPV4_ROUTE_PROVIDER_RESOURCE_ID_DOMAIN,
   AWS_SINGLE_NODE_DEFAULT_IPV4_ROUTE_PROVIDER_RESOURCE_ID_PREFIX,
@@ -68,10 +68,10 @@ import {
   AwsTaggedEc2EvidenceUnknownError,
   createAwsTaggedEc2EvidenceKernel,
 } from './deployment-aws-tagged-ec2-evidence.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import { assertDeploymentActionId } from './deployment-resource-binding.js';
 import { getAwsSingleNodeResourceDefinition } from './deployment-resource-graph.js';
-import { createCanonicalJsonSha256Id } from './content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 
 export {
   AWS_SINGLE_NODE_NODE_DEFAULT_MAX_ATTEMPTS,

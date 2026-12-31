@@ -3,7 +3,7 @@
 import path from 'node:path';
 import process from 'node:process';
 
-import { assertLogicalId } from '../../logical-id.js';
+import { assertLogicalId } from '../../../contracts/logical-id.js';
 import {
   advanceSingleNodeDeploymentJournal,
   authorizeSingleNodeDeploymentDestroy,

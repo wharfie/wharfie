@@ -1,18 +1,20 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 
 const RUNNER_IMPORT =
-  '../../src/core/runtime/deployment-aws-operation-runner.js';
-const REVISION_IMPORT = '../../src/core/runtime/deployment-revision.js';
-const PROFILE_IMPORT = '../../src/core/runtime/deployment-profile.js';
-const PLAN_IMPORT = '../../src/core/runtime/deployment-plan.js';
-const HEAD_IMPORT = '../../src/core/runtime/deployment-head.js';
-const INSPECTION_IMPORT = '../../src/core/runtime/deployment-inspection.js';
+  '../../../quarantine/aws-controller/src/deployment-aws-operation-runner.js';
+const REVISION_IMPORT = '../../../src/deployment/deployment-revision.js';
+const PROFILE_IMPORT = '../../../src/deployment/deployment-profile.js';
+const PLAN_IMPORT = '../../../quarantine/aws-controller/src/deployment-plan.js';
+const HEAD_IMPORT = '../../../quarantine/aws-controller/src/deployment-head.js';
+const INSPECTION_IMPORT =
+  '../../../quarantine/aws-controller/src/deployment-inspection.js';
 const ARTIFACT_STAGE_IMPORT =
-  '../../src/core/runtime/deployment-artifact-stage.js';
+  '../../../quarantine/aws-controller/src/deployment-artifact-stage.js';
 const PROVIDER_SCOPE_IMPORT =
-  '../../src/core/runtime/deployment-provider-scope.js';
-const LOGICAL_ID_IMPORT = '../../src/core/runtime/logical-id.js';
-const LIFECYCLE_IMPORT = '../../src/core/runtime/deployment-aws-lifecycle.js';
+  '../../../src/deployment/deployment-provider-scope.js';
+const LOGICAL_ID_IMPORT = '../../../src/contracts/logical-id.js';
+const LIFECYCLE_IMPORT =
+  '../../../quarantine/aws-controller/src/deployment-aws-lifecycle.js';
 
 /** @type {jest.Mock<(request: any) => Promise<any>>} */
 const runOperation = jest.fn();

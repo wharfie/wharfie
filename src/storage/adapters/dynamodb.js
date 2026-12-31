@@ -1,4 +1,4 @@
-import BaseAWS from '../../aws/base.js';
+import BaseAWS from '../../host/aws-base.js';
 import {
   CONDITION_TYPE,
   DB_ADAPTER_NAMES,
@@ -277,7 +277,7 @@ export function assertDynamoDBTablePinnedForClient(db, input) {
  * - SDK retry behavior is also enabled via `maxAttempts`, but this wrapper adds targeted retries
  *   for bursty throughput / eventual-consistency table creation races on a couple operations.
  * @param {CreateDynamoDBOptions} options - options.
- * @param {import('../../../runtime/aws-provider-module.js').AwsSdkBindings} bindings - Fixed provider bindings.
+ * @param {import('../../host/aws-provider-module.js').AwsSdkBindings} bindings - Fixed provider bindings.
  * @returns {import('../base.js').DBClient} - Result.
  */
 export default function createDynamoDB(

@@ -1,9 +1,9 @@
 /* eslint-disable jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact internal boundary helpers keep their complete types inline. */
 
-import BaseAWS from '../lib/aws/base.js';
-import createDynamoDBAdapter from '../lib/db/adapters/dynamodb.js';
-import { createAwsProviderScope } from './deployment-provider-scope.js';
-import { loadAwsProviderBindings } from './aws-provider-module.js';
+import BaseAWS from '../../../src/host/aws-base.js';
+import createDynamoDBAdapter from '../../../src/storage/adapters/dynamodb.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { loadAwsProviderBindings } from '../../../src/host/aws-provider-module.js';
 
 /** @typedef {import('@aws-sdk/client-dynamodb').DynamoDB} DynamoDB */
 /** @typedef {import('@aws-sdk/client-ec2').EC2Client} EC2Client */
@@ -661,7 +661,7 @@ function createCredentialSnapshot(value) {
 /**
  * @param {unknown} value - GetCallerIdentity response.
  * @param {string} region - Explicit invocation region.
- * @returns {Readonly<import('./deployment-provider-scope.js').AwsProviderScope>} - Redacted scope.
+ * @returns {Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope>} - Redacted scope.
  */
 function scopeFromCallerIdentity(value, region) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -693,9 +693,9 @@ function scopeFromCallerIdentity(value, region) {
  * the capability uses the same static credential object and explicit region.
  * @param {{region: string}} options - Exact explicit invocation region.
  * @returns {Promise<Readonly<{
- *   providerScope: Readonly<import('./deployment-provider-scope.js').AwsProviderScope>,
- *   resolveScope: () => Promise<Readonly<import('./deployment-provider-scope.js').AwsProviderScope>>,
- *   createDynamoDB: (options?: {readOnly?: boolean}) => import('../lib/db/base.js').DBClient,
+ *   providerScope: Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope>,
+ *   resolveScope: () => Promise<Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope>>,
+ *   createDynamoDB: (options?: {readOnly?: boolean}) => import('../../../src/storage/base.js').DBClient,
  *   createDynamoDBControlClient: () => Readonly<DynamoDBControlClient>,
  *   createS3ControlClient: () => Readonly<S3ControlClient>,
  *   createManagedArtifactResourceClient: () => Readonly<ManagedArtifactResourceClient>,
@@ -802,7 +802,7 @@ export async function createAwsDeploymentAuthority(options) {
     throw new Error(INITIALIZATION_ERROR);
   }
   let closed = false;
-  /** @type {Readonly<import('./deployment-provider-scope.js').AwsProviderScope> | undefined} */
+  /** @type {Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope> | undefined} */
   let providerScope;
 
   /** @returns {void} */
@@ -810,7 +810,7 @@ export async function createAwsDeploymentAuthority(options) {
     if (closed) throw new Error(CLOSED_ERROR);
   }
 
-  /** @returns {Promise<Readonly<import('./deployment-provider-scope.js').AwsProviderScope>>} */
+  /** @returns {Promise<Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope>>} */
   async function resolveScope() {
     assertOpen();
     let identity;
@@ -840,7 +840,7 @@ export async function createAwsDeploymentAuthority(options) {
     throw error;
   }
 
-  /** @param {{readOnly?: boolean}} [dbOptions] @returns {import('../lib/db/base.js').DBClient} */
+  /** @param {{readOnly?: boolean}} [dbOptions] @returns {import('../../../src/storage/base.js').DBClient} */
   function createDynamoDB(dbOptions = {}) {
     assertOpen();
     if (

@@ -8,7 +8,7 @@ import {
   createSystemdUserServiceReleasePruneTombstoneName,
   parseSystemdUserServiceReleasePruneTombstoneName,
   validateSystemdUserServiceReleasePruneReceipt,
-} from '../../../src/core/runtime/services/systemd-user-service-release-prune.js';
+} from '../../../src/service/systemd/systemd-user-service-release-prune.js';
 
 const SELECTED = Object.freeze({
   artifactId: `waf1_${Buffer.alloc(32, 1).toString('base64url')}`,

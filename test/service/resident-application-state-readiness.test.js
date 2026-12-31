@@ -12,47 +12,45 @@ import {
   APPLICATION_STATE_TABLE_NAME,
   createControlDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../../src/core/lib/config/db.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../../src/core/lib/db/tables/application-state-authority.js';
+} from '../../src/storage/db.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
 import {
   applicationStateReadinessAuthority,
   applicationStateReadinessDestination,
   createApplicationStateReadinessStore,
-} from '../../../src/core/lib/db/tables/application-state-readiness.js';
-import { createApplicationStateTable } from '../../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state-readiness.js';
+import { createApplicationStateTable } from '../../src/ledger/destinations/application-state.js';
 import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../../src/core/runtime/application-revision.js';
-import { createCanonicalJsonSha256Id } from '../../../src/core/runtime/content-id.js';
+} from '../../src/contracts/application-revision.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   getLocalServiceSessionEndpoint,
   getLocalServiceSessionOwnerCommandEndpoint,
-} from '../../../src/core/runtime/local-service-session.js';
+} from '../../src/storage/local-service-session.js';
 
-/** @typedef {import('../../../src/core/lib/db/base.js').TransactionWriteParams} Transaction */
+/** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
 /** @typedef {{value: Readonly<{processed: number}>, error?: undefined} | {value?: undefined, error: unknown}} ServiceOutcome */
 /** @typedef {{shutdown: AbortController, done: Promise<ServiceOutcome>}} RunningService */
 
 const APPLICATION_STATE_STORE_IMPORT =
-  '../../../src/core/runtime/application-state-store.js';
-const LIFECYCLE_IMPORT =
-  '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+  '../../src/application-state/application-state-store.js';
+const LIFECYCLE_IMPORT = '../../src/ledger/ledger-service-lifecycle.js';
 const SCHEDULE_OBSERVER_IMPORT =
-  '../../../src/core/runtime/services/resident-schedule-observer.js';
-const OWNER_COMMAND_IMPORT =
-  '../../../src/core/runtime/operator/local-owner-command.js';
+  '../../src/service/resident-schedule-observer.js';
+const OWNER_COMMAND_IMPORT = '../../src/service/local-owner-command.js';
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',
   platform: 'linux',
@@ -146,8 +144,7 @@ jest.unstable_mockModule(OWNER_COMMAND_IMPORT, () => ({
   ...realOwnerCommand,
   createLocalOwnerCommandServer,
 }));
-const supervisionModule =
-  '../../../src/core/runtime/services/local-resident-supervision.js';
+const supervisionModule = '../../src/service/local-resident-supervision.js';
 const supervision = await import(supervisionModule);
 const arm = jest.fn();
 jest.unstable_mockModule(supervisionModule, () => ({
@@ -157,8 +154,7 @@ jest.unstable_mockModule(supervisionModule, () => ({
     arm,
   }),
 }));
-const historyModule =
-  '../../../src/core/runtime/services/resident-execution-reconstruction.js';
+const historyModule = '../../src/service/resident-execution-reconstruction.js';
 const history = await import(historyModule);
 const reconstructResidentExecutionHistory = jest.fn(
   history.reconstructResidentExecutionHistory,
@@ -168,7 +164,7 @@ jest.unstable_mockModule(historyModule, () => ({
   reconstructResidentExecutionHistory,
 }));
 const { runLocalResidentActivityService } =
-  await import('../../../src/core/runtime/services/resident-activity-worker.js');
+  await import('../../src/service/resident-activity-worker.js');
 const { LedgerServiceLifecycleStatus, createLedgerServiceId } = realLifecycle;
 
 afterEach(async () => {
@@ -211,7 +207,7 @@ function digest(value) {
   };
 }
 
-/** @param {string} appId @returns {import('../../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} */
+/** @param {string} appId @returns {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} */
 function makeEmbeddedExecution(appId) {
   const contract = {
     schemaVersion: 4,

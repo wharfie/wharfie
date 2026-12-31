@@ -5,20 +5,20 @@ import { randomBytes } from 'node:crypto';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
   createDomainSeparatedSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   assertDeploymentInstanceId,
   PROVIDER_SCOPE_ID_PREFIX,
-} from './deployment-provider-scope.js';
-import { DEPLOYMENT_CAPABILITY_KINDS } from './deployment-profile.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
+import { DEPLOYMENT_CAPABILITY_KINDS } from '../../../src/deployment/deployment-profile.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const DEPLOYMENT_INCARNATION_ID_DOMAIN =
   'wharfie:deployment-incarnation:v1';

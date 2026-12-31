@@ -6,9 +6,9 @@ import { describe, expect, it } from '@jest/globals';
 import {
   APPLICATION_STATE_TABLE_NAME,
   DYNAMODB_RVN_COORDINATOR_AUTHORITY_PROFILE,
-} from '../../src/core/lib/config/db.js';
-import { EXECUTION_PAYLOAD_STORAGE_KIND } from '../../src/core/runtime/execution-payload.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/storage/db.js';
+import { EXECUTION_PAYLOAD_STORAGE_KIND } from '../../src/contracts/execution-payload.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   EXECUTION_PAYLOAD_DISTRIBUTION_KIND,
   RESIDENT_REPLACEMENT_INPUT_KIND,
@@ -18,7 +18,7 @@ import {
   decodeResidentReplacementInputReceipt,
   encodeResidentReplacementInputReceipt,
   validateResidentReplacementInputReceipt,
-} from '../../src/core/runtime/resident-replacement-input.js';
+} from '../../src/service/resident-replacement-input.js';
 import {
   createTestApplicationStateHistory,
   createTestApplicationStateTransport,

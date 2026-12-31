@@ -26,19 +26,19 @@ import {
   runBootReadOnlyCommand,
   validateBootConfig,
 } from '../systemd/boot-check.js';
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
-import { createApplicationStateTable } from '../../src/core/lib/db/tables/application-state.js';
-import { createApplicationStateReadinessStore } from '../../src/core/lib/db/tables/application-state-readiness.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
+import { createApplicationStateTable } from '../../src/ledger/destinations/application-state.js';
+import { createApplicationStateReadinessStore } from '../../src/ledger/destinations/application-state-readiness.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { LOCAL_APP_EXECUTION_LEDGER_TABLE } from '../../src/core/runtime/local-app-storage.js';
-import { createCoordinatorAuthorityInspectionDocument } from '../../src/core/runtime/operator/coordinator-authority-command.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { LOCAL_APP_EXECUTION_LEDGER_TABLE } from '../../src/host/local-app-storage.js';
+import { createCoordinatorAuthorityInspectionDocument } from '../../src/operator/coordinator-authority-command.js';
 
 const APP_ID = 'boot-proof';
 const ARTIFACT_ID = `waf1_${'A'.repeat(43)}`;
@@ -993,24 +993,24 @@ describe('fail-closed pre-login boot observer', () => {
     // read-only file-backed stand-in, so this tests the exact serialized
     // function/argv/JSON boundary without claiming a native LMDB boot proof.
     for (const relative of [
-      'src/core/lib/db/tables/ledger-service-lifecycle.js',
-      'src/core/lib/db/tables/application-state-readiness.js',
-      'src/core/lib/db/tables/coordinator-authority.js',
-      'src/core/lib/db/tables/application-state.js',
-      'src/core/lib/db/tables/application-state-authority.js',
-      'src/core/runtime/local-app-storage.js',
-      'src/core/lib/config/db.js',
+      'src/ledger/ledger-service-lifecycle.js',
+      'src/ledger/destinations/application-state-readiness.js',
+      'src/ledger/coordinator-authority.js',
+      'src/ledger/destinations/application-state.js',
+      'src/ledger/destinations/application-state-authority.js',
+      'src/host/local-app-storage.js',
+      'src/storage/db.js',
     ]) {
       const target = join(installedRoot, relative);
       mkdirSync(dirname(target), { recursive: true });
       symlinkSync(join(INSTALLED_ROOT, relative), target);
     }
-    const adapterPath = join(installedRoot, 'src/core/lib/db/adapters/lmdb.js');
+    const adapterPath = join(installedRoot, 'src/storage/adapters/lmdb.js');
     mkdirSync(dirname(adapterPath), { recursive: true });
     writeFileSync(
       adapterPath,
       `import assert from 'node:assert/strict';
-import createDB from ${JSON.stringify(pathToFileURL(join(INSTALLED_ROOT, 'src/core/lib/db/adapters/vanilla.js')).href)};
+import createDB from ${JSON.stringify(pathToFileURL(join(INSTALLED_ROOT, 'src/storage/adapters/vanilla.js')).href)};
 export default function open(options) {
   assert.equal(options.readOnly, true);
   return createDB(options);

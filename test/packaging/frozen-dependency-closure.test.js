@@ -8,11 +8,11 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createFrozenDependencyClosurePlan } from '../../../src/core/resources/builds/lib/frozen-dependency-closure.js';
-import { validateFrozenDependencyClosurePlan } from '../../../src/core/resources/builds/lib/frozen-dependency-closure-plan.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
-import { sha256Base64Url } from '../../../src/core/runtime/content-id.js';
-import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../../src/core/runtime/application-revision.js';
+import { createFrozenDependencyClosurePlan } from '../../src/packaging/bundle/frozen-dependency-closure.js';
+import { validateFrozenDependencyClosurePlan } from '../../src/contracts/assets/frozen-dependency-closure-plan.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
+import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../src/contracts/application-revision.js';
 
 const require = createRequire(import.meta.url);
 const npmInstallChecksModule = 'npm-install-checks';

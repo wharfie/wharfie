@@ -1,11 +1,11 @@
 import { Command, InvalidArgumentError } from 'commander';
 
-import { assertLogicalId } from '../logical-id.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import {
   isMissingReadOnlyStore,
   withExecutionLedger,
-} from './execution-ledger-store.js';
+} from '../service/execution-ledger-store.js';
 
 export const EXECUTION_LEDGER_HISTORY_PAGE_SCHEMA_VERSION = 1;
 export const EXECUTION_LEDGER_HISTORY_PAGE_KIND =

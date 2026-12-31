@@ -4,9 +4,9 @@ import { constants as fsConstants, promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import NodeBinary from '../src/core/resources/builds/node-binary.js';
-import SeaBuild from '../src/core/resources/builds/sea-build.js';
-import { sha256Base64Url } from '../src/core/runtime/content-id.js';
+import NodeBinary from '../src/packaging/builds/node-binary.js';
+import SeaBuild from '../src/packaging/builds/sea-build.js';
+import { sha256Base64Url } from '../src/contracts/content-id.js';
 import {
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_DELIVERY_ASSET_NAME,
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_DELIVERY_MAX_BYTES,

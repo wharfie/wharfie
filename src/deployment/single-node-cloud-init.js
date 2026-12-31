@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { sha256Base64Url } from './content-id.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
+import { sha256Base64Url } from '../contracts/content-id.js';
+import { cloneJsonObject } from '../contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 import {
   assertSingleNodeDeploymentIncarnationId,
   assertSingleNodeDeploymentInstanceId,

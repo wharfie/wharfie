@@ -3,7 +3,7 @@
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   AWS_SINGLE_NODE_INTERNET_GATEWAY_ATTACHMENT_DEFAULT_MAX_ATTEMPTS,
   AWS_SINGLE_NODE_INTERNET_GATEWAY_ATTACHMENT_DISCOVERY_MAX_RESULTS,
@@ -24,7 +24,7 @@ import {
 } from './deployment-aws-internet-gateway-attachment-evidence.js';
 import { createAwsSingleNodeResourceObservationAuthority } from './deployment-aws-resource-observation-authority.js';
 import { validateAwsSingleNodeResourceObservation } from './deployment-aws-resource-observation.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 export {
   AWS_SINGLE_NODE_INTERNET_GATEWAY_ATTACHMENT_DEFAULT_MAX_ATTEMPTS,

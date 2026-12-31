@@ -137,7 +137,7 @@ shows [the failure's category](cli-reference.md), such as
 
 Packaging a [`wharfie.app.json`](native-applications.md) generates the adapter,
 so applications don't write one. It is built on
-`src/core/lib/code-execution/native-activity.js`, which is internal and bundles
+`src/execution/activities/native-activity.js`, which is internal and bundles
 without other Wharfie modules:
 
 ```js

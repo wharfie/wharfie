@@ -3,7 +3,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AwsSingleNodeManagedArtifactEvidenceConflictError,
   AwsSingleNodeManagedArtifactEvidenceTransientError,
@@ -13,25 +13,25 @@ import {
   decodeAwsSingleNodeManagedArtifactMetadata,
   getAwsSingleNodeManagedArtifactStateDigest,
   validateAwsSingleNodeManagedArtifactHeadEvidence,
-} from '../../src/core/runtime/deployment-aws-managed-artifact-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-managed-artifact-evidence.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
-import { getAwsSingleNodeManagedArtifactObjectLocation } from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
+import { getAwsSingleNodeManagedArtifactObjectLocation } from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
-import { validateDeploymentRevision } from '../../src/core/runtime/deployment-revision.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

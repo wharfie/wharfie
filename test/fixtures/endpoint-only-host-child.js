@@ -3,7 +3,7 @@
 // argv: <storePath>. stdin "release\n" unbinds it.
 import { createInterface } from 'node:readline';
 
-import { acquireLocalStoreHost } from '../../src/core/runtime/local-store-host.js';
+import { acquireLocalStoreHost } from '../../src/storage/local-store-host.js';
 
 const [storePath] = process.argv.slice(2);
 const host = await acquireLocalStoreHost({ storePath });

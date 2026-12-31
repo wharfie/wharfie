@@ -5,15 +5,15 @@ import { validateAwsSingleNodeProviderSpec } from './deployment-aws-provider-spe
 import { validateDeploymentHead } from './deployment-head.js';
 import { validateDeploymentInspection } from './deployment-inspection.js';
 import { createDeploymentPlan } from './deployment-plan.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
 import {
   assertDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import { getAwsSingleNodeResourceDestroyOrder } from './deployment-resource-graph.js';
 import { assertDeploymentIncarnationId } from './deployment-resource-binding.js';
-import { validateDeploymentRevision } from './deployment-revision.js';
-import { cloneJsonObject } from './json-value.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 export const AWS_SINGLE_NODE_DEPLOYMENT_PLAN_UNSUPPORTED =
   'AWS_SINGLE_NODE_DEPLOYMENT_PLAN_UNSUPPORTED';

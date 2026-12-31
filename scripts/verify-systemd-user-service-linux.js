@@ -34,9 +34,9 @@ import {
   attachSeaInspector,
   spawnInspectorPausedProcess,
 } from './sea-inspector.js';
-import { parseApplicationPackageReceiptOutput } from '../src/cli/app/package-command-receipt.js';
-import { LocalApplicationActivationPhase } from '../src/core/lib/db/tables/local-application-activation.js';
-import { LOCAL_APP_EXECUTION_LEDGER_TABLE } from '../src/core/runtime/local-app-storage.js';
+import { parseApplicationPackageReceiptOutput } from '../src/packaging/application/package-command-receipt.js';
+import { LocalApplicationActivationPhase } from '../src/ledger/local-application-activation.js';
+import { LOCAL_APP_EXECUTION_LEDGER_TABLE } from '../src/host/local-app-storage.js';
 
 /** @typedef {ReturnType<typeof spawnInspectorPausedProcess>} InspectedCommand */
 /** @typedef {ReturnType<typeof parseApplicationPackageReceiptOutput>['artifacts'][number]} PackageArtifactReceipt */
@@ -71,7 +71,7 @@ const POLL_INTERVAL_MS = 250;
 const EXPECTED_TIMER_DELAY_MS = 180_000;
 const CHILD_EXIT_TIMEOUT_MS = 30_000;
 const ACTIVATION_STORE_WRITE_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/lib/db/tables/local-application-activation.js',
+  sourceSuffix: 'src/ledger/local-application-activation.js',
   anchor: 'return { applied: true, activation: toSnapshot(record) };',
   occurrence: 1,
 });
@@ -94,7 +94,7 @@ const ACTIVATION_RESTORE_CRASH_BOUNDARIES = Object.freeze(
   ].map((phase, index) => Object.freeze({ writeNumber: index + 5, phase })),
 );
 const FAILING_RESIDENT_SOURCE_SUFFIX =
-  'src/core/runtime/services/ledger-service-command.js';
+  'src/cli/packaged/ledger-service-command.js';
 const FAILING_RESIDENT_CODE =
   "if (process.env.WHARFIE_RUNTIME_COMMAND === 'ledger-service') process.exit(0);";
 const FAILING_RESIDENT_INJECTION = [
@@ -456,14 +456,14 @@ async function initializeApplicationStateProof(installedPackageRoot) {
     coordinator,
     activation,
   ] = await Promise.all([
-    installedModule('src/core/lib/db/adapters/lmdb.js'),
-    installedModule('src/core/lib/db/tables/ledger-service-lifecycle.js'),
-    installedModule('src/core/lib/db/tables/application-state-readiness.js'),
-    installedModule('src/core/lib/db/tables/application-state.js'),
-    installedModule('src/core/lib/db/tables/application-state-authority.js'),
-    installedModule('src/core/lib/config/db.js'),
-    installedModule('src/core/runtime/local-store-host.js'),
-    installedModule('src/core/lib/db/tables/coordinator-authority.js'),
+    installedModule('src/storage/adapters/lmdb.js'),
+    installedModule('src/ledger/ledger-service-lifecycle.js'),
+    installedModule('src/ledger/destinations/application-state-readiness.js'),
+    installedModule('src/ledger/destinations/application-state.js'),
+    installedModule('src/ledger/destinations/application-state-authority.js'),
+    installedModule('src/storage/db.js'),
+    installedModule('src/storage/local-store-host.js'),
+    installedModule('src/ledger/coordinator-authority.js'),
     installedModule(ACTIVATION_STORE_WRITE_BREAKPOINT.sourceSuffix),
   ]);
   readinessModules = {
@@ -1943,7 +1943,7 @@ async function proveReadinessCrashHandoffs(options) {
       WHARFIE_RUNTIME_ARGS: '[]',
     },
   };
-  const sourceSuffix = 'src/core/runtime/application-state-readiness.js';
+  const sourceSuffix = 'src/application-state/application-state-readiness.js';
   const expectedSourceContent = readFileSync(
     path.join(options.installedPackageRoot, sourceSuffix),
     'utf8',

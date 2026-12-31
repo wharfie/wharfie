@@ -16,8 +16,8 @@ import { validateAwsSingleNodeProviderSpecContext } from './deployment-aws-provi
 import { getAwsSingleNodeManagedArtifactObjectLocation } from './deployment-aws-runtime-identity-contract.js';
 import { validateDeploymentHead } from './deployment-head.js';
 import { validateDeploymentPlanContext } from './deployment-plan.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
 
 const FACTORY_KEYS = new Set(['client', 'store']);
 const PUBLISH_KEYS = new Set(['plan', 'settledPlan', 'profile', 'head']);

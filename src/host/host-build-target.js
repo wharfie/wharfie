@@ -1,4 +1,4 @@
-import { validateBuildTarget } from './build-target.js';
+import { validateBuildTarget } from '../contracts/build-target.js';
 
 /**
  * Derive the exact build target of the current Node host. Linux must

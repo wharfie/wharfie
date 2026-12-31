@@ -1,8 +1,8 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact internal provider-evidence contracts are clearer than repeated parser-specific expansions. */
 
-import { validateSha256Digest } from './application-revision.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { sha256Base64Url } from './content-id.js';
+import { validateSha256Digest } from '../../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../../src/contracts/content-id.js';
 
 export const AWS_SINGLE_NODE_VOLUME_DEFAULT_MAX_ATTEMPTS = 3;
 export const AWS_SINGLE_NODE_VOLUME_MAX_ATTEMPTS = 10;

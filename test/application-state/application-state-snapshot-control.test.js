@@ -6,15 +6,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   createCoordinatorQuiescenceBarrier,
   createCoordinatorQuiescenceBarrierFence,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   APPLICATION_STATE_SNAPSHOT_ACTIVATION_SORT_KEY,
   APPLICATION_STATE_SNAPSHOT_PUBLICATION_SORT_KEY,
@@ -24,13 +24,13 @@ import {
   ApplicationStateSnapshotPublicationMissingError,
   createApplicationStateSnapshotControlStore,
   getApplicationStateSnapshotControlPartitionKey,
-} from '../../src/core/runtime/application-state-snapshot-control.js';
+} from '../../src/application-state/application-state-snapshot-control.js';
 import {
   APPLICATION_STATE_SNAPSHOT_TRANSPORT_KIND,
   createApplicationStateSnapshotReference,
   normalizeApplicationStateSnapshotTransport,
-} from '../../src/core/runtime/application-state-snapshot.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/application-state/application-state-snapshot.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import { createTestApplicationStateTransport } from '../helpers/application-state-snapshot.js';
 import {
   createMockedDynamoDB,
@@ -56,7 +56,7 @@ afterEach(async () => {
   }
 });
 
-/** @typedef {{name: string, create: () => Promise<{db: import('../../src/core/lib/db/base.js').DBClient, cleanup: () => Promise<void>}>}} AdapterCase */
+/** @typedef {{name: string, create: () => Promise<{db: import('../../src/storage/base.js').DBClient, cleanup: () => Promise<void>}>}} AdapterCase */
 
 /** @type {AdapterCase[]} */
 const adapterCases = [
@@ -130,7 +130,7 @@ function expectDeepFrozen(value) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/base.js').DBClient} db
+ * @param {import('../../src/storage/base.js').DBClient} db
  * @param {string} appId
  * @param {string} label
  */
@@ -204,7 +204,7 @@ describe.each(adapterCases)(
       const instrumented = {
         ...db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           await db.transactionWrite(params);
           if (loseResponse) {

@@ -1,22 +1,22 @@
 import { once } from 'node:events';
 import { join } from 'node:path';
-import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
-import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createDynamoDBCoordinatorAuthorityProtocol } from '../../src/core/lib/db/tables/dynamodb-coordinator-authority.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
+import { loadPreparedDurableExecution } from '../../src/packaging/revision/load-durable-execution.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { createDynamoDBCoordinatorAuthorityProtocol } from '../../src/ledger/dynamodb-coordinator-authority.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/execution/app-runs.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   publishApplicationStateSnapshot,
   transportApplicationStateSnapshot,
-} from '../../src/core/runtime/application-state-snapshot-lmdb.js';
-import { startDurableManifestWorkflow } from '../../src/core/runtime/durable-workflow-host.js';
+} from '../../src/application-state/application-state-snapshot-lmdb.js';
+import { startDurableManifestWorkflow } from '../../src/execution/durable-workflow-host.js';
 import {
   withExecutionLedgerResidentCoordinatorAuthority,
   withReconstructedExecutionLedgerResidentAuthority,
-} from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { createResidentReplacementInputReceipt } from '../../src/core/runtime/resident-replacement-input.js';
-import { createTrustedNodeRegistry } from '../../src/core/runtime/trusted-nodes/registry.js';
-import { openTrustedNode } from '../../src/core/runtime/trusted-nodes/transport.js';
+} from '../../src/service/execution-ledger-store.js';
+import { createResidentReplacementInputReceipt } from '../../src/service/resident-replacement-input.js';
+import { createTrustedNodeRegistry } from '../../src/service/trusted-nodes/registry.js';
+import { openTrustedNode } from '../../src/service/trusted-nodes/transport.js';
 import { createFilesystemApplicationStateSnapshotDistribution } from '../helpers/application-state-snapshot-filesystem-distribution.js';
 import {
   appId,
@@ -35,7 +35,7 @@ const { mode, grant, external, port, replacementInput, partition } = JSON.parse(
 );
 const send = (/** @type {object} */ message) => process.send?.(message);
 
-/** @param {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} execution */
+/** @param {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} execution */
 async function worker(execution) {
   process.env.TRUSTED_NODE_TEST_ROOT = root;
   const server = await openTrustedNode({
@@ -67,7 +67,7 @@ async function worker(execution) {
   await server.close();
 }
 
-/** @param {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} execution */
+/** @param {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} execution */
 async function coordinator(execution) {
   const currentRevisionId =
     resolveManifestActivityExecutionIdentity(execution).revisionId;

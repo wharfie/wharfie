@@ -3,7 +3,7 @@
 
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 
-import * as coordinatorAuthorityModule from '../../src/core/lib/db/tables/coordinator-authority.js';
+import * as coordinatorAuthorityModule from '../../src/ledger/coordinator-authority.js';
 
 const {
   CoordinatorAuthorityConflictError,
@@ -11,30 +11,27 @@ const {
   createCoordinatorAuthorityToken,
 } = coordinatorAuthorityModule;
 
-const APP_RUNS_IMPORT = '../../src/core/runtime/app-runs.js';
+const APP_RUNS_IMPORT = '../../src/execution/app-runs.js';
 const COORDINATOR_AUTHORITY_IMPORT =
-  '../../src/core/lib/db/tables/coordinator-authority.js';
+  '../../src/ledger/coordinator-authority.js';
 const APPLICATION_STATE_STORE_IMPORT =
-  '../../src/core/runtime/application-state-store.js';
+  '../../src/application-state/application-state-store.js';
 const APPLICATION_STATE_READINESS_IMPORT =
-  '../../src/core/runtime/application-state-readiness.js';
-const BUILTIN_EFFECT_CATALOG_IMPORT =
-  '../../src/core/runtime/effects/builtin-catalog.js';
-const MANUAL_LEDGER_RUN_IMPORT = '../../src/core/runtime/manual-ledger-run.js';
-const WORKFLOW_LEDGER_RUN_IMPORT =
-  '../../src/core/runtime/workflow-ledger-run.js';
+  '../../src/application-state/application-state-readiness.js';
+const BUILTIN_EFFECT_CATALOG_IMPORT = '../../src/execution/builtin-catalog.js';
+const MANUAL_LEDGER_RUN_IMPORT = '../../src/execution/manual-ledger-run.js';
+const WORKFLOW_LEDGER_RUN_IMPORT = '../../src/execution/workflow-ledger-run.js';
 const EXECUTION_LEDGER_STORE_IMPORT =
-  '../../src/core/runtime/operator/execution-ledger-store.js';
-const LOCAL_OWNER_COMMAND_IMPORT =
-  '../../src/core/runtime/operator/local-owner-command.js';
+  '../../src/service/execution-ledger-store.js';
+const LOCAL_OWNER_COMMAND_IMPORT = '../../src/service/local-owner-command.js';
 const LEDGER_SERVICE_LIFECYCLE_IMPORT =
-  '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+  '../../src/ledger/ledger-service-lifecycle.js';
 const EXECUTION_LEDGER_OPERATOR_IMPORT =
-  '../../src/core/runtime/operator/execution-ledger-operator.js';
+  '../../src/operator/execution-ledger-operator.js';
 const DURABLE_ACTIVITY_HOST_IMPORT =
-  '../../src/core/runtime/durable-activity-host.js';
+  '../../src/service/durable-activity-host.js';
 const DURABLE_WORKFLOW_HOST_IMPORT =
-  '../../src/core/runtime/durable-workflow-host.js';
+  '../../src/execution/durable-workflow-host.js';
 
 const APP_ID = 'durable-host-bridge';
 const COORDINATOR_AUTHORITY = createCoordinatorAuthorityToken({

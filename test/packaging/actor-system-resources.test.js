@@ -4,12 +4,12 @@
 import { describe, expect, it } from '@jest/globals';
 import { fileURLToPath } from 'node:url';
 
-import Function from '../../../src/core/resources/builds/function.js';
-import ActorSystem from '../../../src/core/resources/builds/actor-system.js';
-import CoreRuntimeDependenciesResource from '../../../src/core/resources/builds/core-runtime-dependencies.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
-import MacOSBinarySignature from '../../../src/core/resources/builds/macos-binary-signature.js';
-import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
+import Function from '../../src/execution/activities/function.js';
+import ActorSystem from '../../src/packaging/builds/actor-system.js';
+import CoreRuntimeDependenciesResource from '../../src/packaging/builds/core-runtime-dependencies.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
+import MacOSBinarySignature from '../../src/packaging/builds/macos-binary-signature.js';
+import SeaBuild from '../../src/packaging/builds/sea-build.js';
 
 describe('ActorSystem build graph', () => {
   it('rejects the removed runtime resources property', () => {
@@ -24,7 +24,7 @@ describe('ActorSystem build graph', () => {
 
   it('accepts runtime.stateStore and telemetry callbacks while preserving emitter-compatible events', async () => {
     const actorPath = fileURLToPath(
-      new URL('../../fixtures/actors/hello-activity.js', import.meta.url),
+      new URL('../fixtures/actors/hello-activity.js', import.meta.url),
     );
     const store = {
       putResource: async () => {},
@@ -294,7 +294,7 @@ describe('ActorSystem build graph', () => {
 
   it('keeps activity IDs distinct from internal resources in each target', () => {
     const activityPath = fileURLToPath(
-      new URL('../../fixtures/actors/hello-activity.js', import.meta.url),
+      new URL('../fixtures/actors/hello-activity.js', import.meta.url),
     );
     const names = [
       'shop-build',
@@ -348,7 +348,7 @@ describe('ActorSystem build graph', () => {
 
   it('omits libc from Darwin function build targets', () => {
     const activityPath = fileURLToPath(
-      new URL('../../fixtures/actors/hello-activity.js', import.meta.url),
+      new URL('../fixtures/actors/hello-activity.js', import.meta.url),
     );
     const activity = new Function({
       name: 'darwin-activity',

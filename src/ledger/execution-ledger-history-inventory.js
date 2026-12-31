@@ -1,5 +1,5 @@
-import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
-import { assertLogicalId } from './logical-id.js';
+import { assertLedgerOpaqueId } from './records/record-key.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 
 export const EXECUTION_LEDGER_HISTORY_INVENTORY_PAGE_SIZE = 100;
 
@@ -16,7 +16,7 @@ function throwIfAborted(signal) {
  * history inventory, not a scheduling query: terminal, blocked, old-revision,
  * and framework-owned runs are all included. The directory remains only a
  * locator, so every item is rebuilt before it reaches the visitor.
- * @param {{ledger: Pick<import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, 'listRuns'|'rebuildRun'>, appId: string, signal?: AbortSignal, visit: (entry: Readonly<{directory: Record<string, any>, view: Record<string, any>}>) => Promise<void> | void}} options - Exact inventory scope and visitor.
+ * @param {{ledger: Pick<import('./execution-ledger.js').ExecutionLedgerStore, 'listRuns'|'rebuildRun'>, appId: string, signal?: AbortSignal, visit: (entry: Readonly<{directory: Record<string, any>, view: Record<string, any>}>) => Promise<void> | void}} options - Exact inventory scope and visitor.
  * @returns {Promise<Readonly<{visitedRuns: number}>>} - Bounded inventory summary.
  */
 export async function visitExecutionLedgerHistory(options) {

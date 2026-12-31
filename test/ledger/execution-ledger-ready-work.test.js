@@ -3,8 +3,8 @@
 
 import { createHash } from 'node:crypto';
 
-import { createLedgerServiceId } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { EXECUTION_LEDGER_SCHEMA_VERSION } from '../../src/core/lib/ledger/execution-ledger-contract.js';
+import { createLedgerServiceId } from '../../src/ledger/ledger-service-lifecycle.js';
+import { EXECUTION_LEDGER_SCHEMA_VERSION } from '../../src/ledger/records/execution-ledger-contract.js';
 import {
   EXECUTION_LEDGER_READY_WORK_PARTITION_DOMAIN,
   EXECUTION_LEDGER_READY_WORK_RECORD_TYPE,
@@ -16,8 +16,8 @@ import {
   getExecutionLedgerReadyWorkSortKey,
   normalizeExecutionLedgerReadyWorkRecord,
   parseExecutionLedgerReadyWorkSortKey,
-} from '../../src/core/lib/ledger/ready-work.js';
-import { MAX_EXECUTION_LEDGER_OPAQUE_ID_BYTES } from '../../src/core/lib/ledger/record-key.js';
+} from '../../src/ledger/records/ready-work.js';
+import { MAX_EXECUTION_LEDGER_OPAQUE_ID_BYTES } from '../../src/ledger/records/record-key.js';
 
 const APP_ID = 'ready-work-app';
 const OTHER_APP_ID = 'other-ready-work-app';

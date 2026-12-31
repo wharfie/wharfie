@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 
-import paths from '../core/lib/paths.js';
-import { WHARFIE_VERSION } from '../core/lib/version.js';
+import paths from '../storage/paths.js';
+import { WHARFIE_VERSION } from '../host/version.js';
 
 import { createSourceOpsCommand } from './cmds/ops.js';
 import { createSourceAppCommand } from './cmds/app.js';

@@ -1,7 +1,7 @@
 import {
   EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS,
   ExecutionLedgerConflictError,
-} from '../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/records/execution-ledger-contract.js';
 
 // One burst of siblings appends three transitions each, plus cancellation.
 const EFFECT_CONFLICT_LIMIT =

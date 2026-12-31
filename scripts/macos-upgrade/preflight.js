@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
-} from '../../src/core/runtime/content-id.js';
+} from '../../src/contracts/content-id.js';
 import { renderMacOSLoginAgent } from '../macos-login-agent.js';
 import {
   compareCalendars,

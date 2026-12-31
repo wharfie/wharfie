@@ -3,47 +3,47 @@ import {
   openApplicationStateDB,
   resolveApplicationStateStoreConfiguration,
   validateApplicationStateStoreConfiguration,
-} from './application-state-store.js';
-import { resolveApplicationStateCoordinatorAuthority } from './application-state-authority.js';
+} from '../application-state/application-state-store.js';
+import { resolveApplicationStateCoordinatorAuthority } from '../application-state/application-state-authority.js';
 import {
   preflightApplicationStateStoreIdentity,
   resolveApplicationStateWriteBinding,
-} from './application-state-readiness.js';
+} from '../application-state/application-state-readiness.js';
 import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectHandler,
-} from './effects/builtin-catalog.js';
+} from '../execution/builtin-catalog.js';
 import {
   getManifestActivityNames,
   invokeManifestActivityAttemptWithStart,
   resolveManifestActivityExecutionBinding,
-} from './app-runs.js';
+} from '../execution/app-runs.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
   runManualLedgerActivity,
   submitManualLedgerActivity,
-} from './manual-ledger-run.js';
+} from '../execution/manual-ledger-run.js';
 import {
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../lib/db/tables/ledger-service-lifecycle.js';
-import { hasSameCanonicalJson } from '../lib/ledger/execution-ledger-contract.js';
-import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
-import { cloneJsonObject, cloneJsonValue } from './json-value.js';
-import { createLocalWriterFence } from './local-writer-fence.js';
-import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from './operator/execution-ledger-operator.js';
+} from '../ledger/ledger-service-lifecycle.js';
+import { hasSameCanonicalJson } from '../ledger/records/execution-ledger-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { cloneJsonObject, cloneJsonValue } from '../contracts/json-value.js';
+import { createLocalWriterFence } from '../execution/local-writer-fence.js';
+import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../operator/execution-ledger-operator.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
-} from './operator/execution-ledger-store.js';
-import { createLocalOwnerCommandServer } from './operator/local-owner-command.js';
-import { assertLocalStoreNotHosted } from './local-store-host.js';
+} from './execution-ledger-store.js';
+import { createLocalOwnerCommandServer } from './local-owner-command.js';
+import { assertLocalStoreNotHosted } from '../storage/local-store-host.js';
 
 /**
- * @typedef {{kind: 'prepared-source', prepared: import('../../cli/app/compile-application-revision.js').PreparedApplicationRevision} | {kind: 'embedded', manifest: any, embeddedRevision: import('../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}} ManifestActivityExecution
+ * @typedef {{kind: 'prepared-source', prepared: import('../packaging/revision/compile-application-revision.js').PreparedApplicationRevision} | {kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}} ManifestActivityExecution
  */
 
 /**
@@ -253,7 +253,7 @@ async function resolveDurableManifestActivityRequest(options) {
  * Ownership is deliberately outside this kernel so a future resident worker
  * can call it while holding its long-lived app-scoped owner generation.
  * @param {ResolvedDurableManifestActivityRequest | ResolvedPersistedDurableManifestActivityRequest} request - Exact submitted or persisted durable request.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, controlContext: {db: import('../lib/db/base.js').DBClient, adapterName: import('../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, applicationStateConfiguration: ReturnType<typeof resolveApplicationStateStoreConfiguration>, admissionSignal?: AbortSignal, ownerCancellation?: import('./manual-ledger-run.js').ManualLedgerOwnerCancellation, registerActiveAttemptCancellationPort?: import('./manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPortRegistrar}} options - Owned host capabilities.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, controlContext: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string}, applicationStateConfiguration: ReturnType<typeof resolveApplicationStateStoreConfiguration>, admissionSignal?: AbortSignal, ownerCancellation?: import('../execution/manual-ledger-run.js').ManualLedgerOwnerCancellation, registerActiveAttemptCancellationPort?: import('../execution/manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPortRegistrar}} options - Owned host capabilities.
  * @returns {Promise<{appId: string, revisionId: string, activityName: string, idempotencyKey?: string, runId: string, outcome: Record<string, any>}>} - Durable run result.
  */
 async function runResolvedDurableManifestActivity(request, options) {
@@ -427,7 +427,7 @@ async function runResolvedDurableManifestActivity(request, options) {
  * Persist one immutable manual activity request without claiming or executing
  * it. This is the authority-neutral ingress seam used both by a future CLI
  * router and by the authenticated command endpoint of a resident worker.
- * @param {DurableManifestActivityRequest & {ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore}} options - Bound submission and already-open ledger.
+ * @param {DurableManifestActivityRequest & {ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore}} options - Bound submission and already-open ledger.
  * @returns {Promise<Readonly<Record<string, any>>>} - Compact durable acceptance receipt.
  */
 export async function submitDurableManifestActivity(options) {
@@ -460,7 +460,7 @@ export async function submitDurableManifestActivity(options) {
  * descriptor. The creation actor is retained exactly so the ordinary manual
  * runner can replay its `create` transition before claiming work without
  * changing durable authorship.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: ManifestActivityExecution, runId: string, signal?: AbortSignal}} options - Persisted execution inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: ManifestActivityExecution, runId: string, signal?: AbortSignal}} options - Persisted execution inputs.
  * @returns {Promise<Readonly<ResolvedPersistedDurableManifestActivityRequest>>} - Exact stored request bound to executable revision bytes.
  */
 async function resolvePersistedDurableManifestActivityRequest(options) {
@@ -553,7 +553,7 @@ async function resolvePersistedDurableManifestActivityRequest(options) {
  * Execute one already-persisted request through an already-open control
  * ledger. Callers must hold the application mutation owner for the complete
  * call; this function never acquires or releases local ownership.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, controlContext: {db: import('../lib/db/base.js').DBClient, adapterName: import('../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, execution: ManifestActivityExecution, runId: string, admissionSignal?: AbortSignal, signal?: AbortSignal, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, ownerCancellation?: import('./manual-ledger-run.js').ManualLedgerOwnerCancellation, registerActiveAttemptCancellationPort?: import('./manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPortRegistrar}} options - Owned persisted execution request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, controlContext: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string}, execution: ManifestActivityExecution, runId: string, admissionSignal?: AbortSignal, signal?: AbortSignal, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, ownerCancellation?: import('../execution/manual-ledger-run.js').ManualLedgerOwnerCancellation, registerActiveAttemptCancellationPort?: import('../execution/manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPortRegistrar}} options - Owned persisted execution request.
  * @returns {ReturnType<typeof runResolvedDurableManifestActivity>} - Durable activity result.
  */
 export async function runPersistedDurableManifestActivity(options) {
@@ -611,7 +611,7 @@ export async function runPersistedDurableManifestActivity(options) {
  * Run one durable manifest activity through an already-open control ledger.
  * This is the authority-neutral resident integration seam; callers remain
  * responsible for holding the app's mutation ownership capability.
- * @param {DurableManifestActivityRequest & {ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, controlContext: {db: import('../lib/db/base.js').DBClient, adapterName: import('../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, ownerCancellation?: import('./manual-ledger-run.js').ManualLedgerOwnerCancellation, registerActiveAttemptCancellationPort?: import('./manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPortRegistrar}} options - Owned durable host request.
+ * @param {DurableManifestActivityRequest & {ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, controlContext: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, ownerCancellation?: import('../execution/manual-ledger-run.js').ManualLedgerOwnerCancellation, registerActiveAttemptCancellationPort?: import('../execution/manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPortRegistrar}} options - Owned durable host request.
  * @returns {Promise<{appId: string, revisionId: string, activityName: string, idempotencyKey: string, runId: string, outcome: Record<string, any>}>} - Durable run result.
  */
 export async function runDurableManifestActivity(options) {

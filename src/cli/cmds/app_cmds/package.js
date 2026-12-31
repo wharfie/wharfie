@@ -1,10 +1,13 @@
 import { Command } from 'commander';
 
-import { packageLocalApp, stringifyJson } from '../../app/local-app.js';
-import { createApplicationPackageReceipt } from '../../app/package-command-receipt.js';
-import { packageSingleNodeSelfDeployableApp } from '../../app/single-node-self-deployable-package.js';
-import { getHostBuildTarget } from '../../../core/runtime/host-build-target.js';
-import { renderTerminalSafeJson } from '../../../core/runtime/operator/terminal-safe-json.js';
+import {
+  packageLocalApp,
+  stringifyJson,
+} from '../../../packaging/application/local-app.js';
+import { createApplicationPackageReceipt } from '../../../packaging/application/package-command-receipt.js';
+import { packageSingleNodeSelfDeployableApp } from '../../../packaging/application/single-node-self-deployable-package.js';
+import { getHostBuildTarget } from '../../../host/host-build-target.js';
+import { renderTerminalSafeJson } from '../../../host/json/terminal-safe-json.js';
 import { displayFailure } from '../../output/basic.js';
 
 /**

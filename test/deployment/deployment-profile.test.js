@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_CONFIGURATION,
   DEPLOYMENT_CAPABILITY_KINDS,
@@ -11,7 +11,7 @@ import {
   createDeploymentProfile,
   getDeploymentProfileRevisionId,
   validateDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../src/deployment/deployment-profile.js';
 
 const target = {
   nodeVersion: '24.13.1',

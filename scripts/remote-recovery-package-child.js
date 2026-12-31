@@ -45,8 +45,8 @@ export async function packageRemoteRecoveryPass(args) {
   };
   const modulePath =
     pass === 'guest'
-      ? 'src/cli/app/local-app.js'
-      : 'src/cli/app/single-node-self-deployable-package.js';
+      ? 'src/packaging/application/local-app.js'
+      : 'src/packaging/application/single-node-self-deployable-package.js';
   const api = await import(
     pathToFileURL(path.join(installed, modulePath)).href
   );

@@ -1,12 +1,12 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- These compact provider evidence envelopes intentionally keep exact schemas and content identities together. */
 
-import { sortCanonicalJsonValue } from '../../canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../content-id.js';
-import { cloneBoundedJsonObject } from '../../json-value.js';
-import { assertManifestIsSecretFree } from '../../manifest-security.js';
+} from '../../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../../contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../contracts/manifest-security.js';
 import { validateAwsSingleNodeProvisioningIntent } from './single-node-provisioning-intent.js';
 
 export const AWS_JOURNAL_EVIDENCE_SCHEMA_VERSION = 1;

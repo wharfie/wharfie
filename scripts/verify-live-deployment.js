@@ -25,13 +25,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../src/core/runtime/deployment-provider-scope.js';
-import { assertSingleNodeDeploymentInstanceId } from '../src/core/runtime/single-node-deployment-identity.js';
-import { acquireSingleNodeDeploymentOperationLock } from '../src/core/runtime/single-node-deployment-operation-lock.js';
-import { createSingleNodeDeploymentJournalStore } from '../src/core/runtime/single-node-deployment-journal.js';
-import { validateSingleNodeDeploymentPreview } from '../src/core/runtime/single-node-deployment-preview.js';
-import { validateSingleNodeDeploymentStatus } from '../src/core/runtime/single-node-deployment-status.js';
+import { createCanonicalJsonSha256Id } from '../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../src/deployment/deployment-provider-scope.js';
+import { assertSingleNodeDeploymentInstanceId } from '../src/deployment/single-node-deployment-identity.js';
+import { acquireSingleNodeDeploymentOperationLock } from '../src/deployment/single-node-deployment-operation-lock.js';
+import { createSingleNodeDeploymentJournalStore } from '../src/deployment/single-node-deployment-journal.js';
+import { validateSingleNodeDeploymentPreview } from '../src/deployment/single-node-deployment-preview.js';
+import { validateSingleNodeDeploymentStatus } from '../src/deployment/single-node-deployment-status.js';
 import { auditLiveDeploymentCleanupInChild } from './live-deployment-audit-child.js';
 import {
   compareLiveDeploymentAccountInventory,

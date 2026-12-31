@@ -6,16 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { kitchenSinkExternalDependencies } from '../../fixtures/apps/native-kitchen-sink/config.js';
-import { runLocalApp } from '../../../src/cli/app/local-app.js';
+import { kitchenSinkExternalDependencies } from '../fixtures/apps/native-kitchen-sink/config.js';
+import { runLocalApp } from '../../src/packaging/application/local-app.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
-} from '../../helpers/isolated-authored-app.js';
+} from '../helpers/isolated-authored-app.js';
 
 const maybeIt = process.env.WHARFIE_RUN_NATIVE_EXTERNALS === '1' ? it : it.skip;
 const testDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(testDir, '../../..');
+const repoRoot = path.resolve(testDir, '../..');
 const authoredKitchenSinkDir = path.join(
   repoRoot,
   'test',

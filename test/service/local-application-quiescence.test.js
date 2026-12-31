@@ -3,14 +3,14 @@
 
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { RunStatus } from '../../../src/core/lib/ledger/execution-ledger-contract.js';
+import { RunStatus } from '../../src/ledger/records/execution-ledger-contract.js';
 import {
   LOCAL_APPLICATION_QUIESCENCE_BLOCKER_SAMPLE_LIMIT,
   LOCAL_APPLICATION_QUIESCENCE_PAGE_SIZE,
   LocalApplicationQuiescenceRefusalError,
   assertLocalApplicationQuiescent,
   inspectLocalApplicationQuiescence,
-} from '../../../src/core/runtime/services/local-application-quiescence.js';
+} from '../../src/service/local-application-quiescence.js';
 
 const APP_ID = 'quiescence-app';
 const OTHER_APP_ID = 'other-quiescence-app';

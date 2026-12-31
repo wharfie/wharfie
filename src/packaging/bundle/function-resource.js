@@ -1,23 +1,23 @@
 import { c } from 'tar';
 
 import BuildResource from './build-resource.js';
-import paths from '../../lib/paths.js';
-import { build, isSourceError } from '../../lib/esbuild.js';
-import { installForTarget } from './lib/install-deps.js';
-import { writePrivateBuildFile } from './lib/private-build-file.js';
-import { assertNoActivityEnvironmentVariables } from './lib/activity-environment.js';
+import paths from '../../storage/paths.js';
+import { build, isSourceError } from './esbuild.js';
+import { installForTarget } from './install-deps.js';
+import { writePrivateBuildFile } from './private-build-file.js';
+import { assertNoActivityEnvironmentVariables } from '../../contracts/assets/activity-environment.js';
 import {
   FUNCTION_ASSET_SCHEMA_VERSION,
   serializeFunctionAssetDescription,
-} from './lib/function-asset.js';
-import { normalizeExternalDependencies } from './lib/resolve-externals.js';
+} from '../../contracts/assets/function-asset.js';
+import { normalizeExternalDependencies } from '../../contracts/assets/resolve-externals.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../../runtime/build-target.js';
-import { getActivityAttemptProtocolSymbol } from '../../runtime/activity-attempt.js';
-import { cloneJsonObject } from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+} from '../../contracts/build-target.js';
+import { getActivityAttemptProtocolSymbol } from '../../contracts/activity-attempt.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 
 import { dirname, join } from 'node:path';
 import { promises, existsSync } from 'node:fs';
@@ -40,7 +40,7 @@ function getWharfiePublicAppEntrypoint() {
       'This packaged Wharfie runtime cannot resolve source build modules.',
     );
   }
-  return fileURLToPath(new URL('../../../app.js', moduleUrl));
+  return fileURLToPath(new URL('../../app.js', moduleUrl));
 }
 
 /**
@@ -57,7 +57,9 @@ function getWharfieActivityAttemptEntrypoint() {
       'This packaged Wharfie runtime cannot resolve source activity-attempt modules.',
     );
   }
-  return fileURLToPath(new URL('../../runtime/activity-attempt.js', moduleUrl));
+  return fileURLToPath(
+    new URL('../../contracts/activity-attempt.js', moduleUrl),
+  );
 }
 
 /**
@@ -105,10 +107,10 @@ function getWharfieActivityAttemptEntrypoint() {
  * @typedef FunctionOptions
  * @property {string} name - name.
  * @property {string} [parent] - parent.
- * @property {import('../reconcilable.js').default.Status} [status] - status.
- * @property {FunctionProperties & import('../../actors/typedefs.js').SharedProperties} properties - properties.
- * @property {import('../reconcilable.js').default[]} [dependsOn] - dependsOn.
- * @property {{ path: string, input: import('../../runtime/application-revision.js').LockedInputDescriptor }} [dependencyLock] - Transient sealed dependency lock.
+ * @property {import('./resources/reconcilable.js').default.Status} [status] - status.
+ * @property {FunctionProperties & import('./resources/typedefs.js').SharedProperties} properties - properties.
+ * @property {import('./resources/reconcilable.js').default[]} [dependsOn] - dependsOn.
+ * @property {{ path: string, input: import('../../contracts/application-revision.js').LockedInputDescriptor }} [dependencyLock] - Transient sealed dependency lock.
  */
 
 class FunctionResource extends BuildResource {
@@ -156,7 +158,7 @@ class FunctionResource extends BuildResource {
 
   /**
    * Resolve every behavior-bearing build property once for a reconciliation.
-   * @returns {{functionName: string, entrypoint: {path: string, export?: string}, buildTarget: import('../../runtime/build-target.js').BuildTarget, external: ExternalDependencyDescription[]}} - Coherent build inputs.
+   * @returns {{functionName: string, entrypoint: {path: string, export?: string}, buildTarget: import('../../contracts/build-target.js').BuildTarget, external: ExternalDependencyDescription[]}} - Coherent build inputs.
    */
   captureBuildInputs() {
     const functionName = String(this.get('functionName'));
@@ -345,7 +347,7 @@ class FunctionResource extends BuildResource {
 
   /**
    * @param {ReturnType<FunctionResource['captureBuildInputs']>} inputs - One coherent reconciliation input snapshot.
-   * @returns {Promise<{ externalsTar: string, receipt: { dependencyLockInput: import('../../runtime/application-revision.js').LockedInputDescriptor, closureDigest: import('../../runtime/application-revision.js').Sha256Digest, plan: Readonly<Record<string, any>> } | null }>} - Exact archived closure and semantic receipt.
+   * @returns {Promise<{ externalsTar: string, receipt: { dependencyLockInput: import('../../contracts/application-revision.js').LockedInputDescriptor, closureDigest: import('../../contracts/application-revision.js').Sha256Digest, plan: Readonly<Record<string, any>> } | null }>} - Exact archived closure and semantic receipt.
    */
   async bundleExternals(inputs = this.captureBuildInputs()) {
     const externals = inputs.external;

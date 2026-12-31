@@ -14,24 +14,24 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createBoundedProcessRunner } from '../src/core/runtime/bounded-process.js';
-import { sha256Base64Url } from '../src/core/runtime/content-id.js';
-import { createDeploymentOpenSshTransport } from '../src/core/runtime/deployment-openssh-transport.js';
-import { createDeploymentSshIdentityStore } from '../src/core/runtime/deployment-ssh-identity.js';
+import { createBoundedProcessRunner } from '../src/host/bounded-process.js';
+import { sha256Base64Url } from '../src/contracts/content-id.js';
+import { createDeploymentOpenSshTransport } from '../src/deployment/deployment-openssh-transport.js';
+import { createDeploymentSshIdentityStore } from '../src/deployment/deployment-ssh-identity.js';
 import {
   createHetznerProvisionedResourceRecord,
   createHetznerProvisioningMutationAttempt,
   createHetznerSingleNodeProvisioningIntent,
-} from '../src/core/runtime/providers/hetzner/single-node-provisioning.js';
-import { resolveHetznerSingleNodePlan } from '../src/core/runtime/providers/hetzner/single-node-plan.js';
-import { createSingleNodeCloudInit } from '../src/core/runtime/single-node-cloud-init.js';
-import { createSingleNodeDeploymentDesired } from '../src/core/runtime/single-node-deployment-desired.js';
-import { createSingleNodeDeploymentIncarnationId } from '../src/core/runtime/single-node-deployment-identity.js';
+} from '../src/deployment/providers/hetzner/single-node-provisioning.js';
+import { resolveHetznerSingleNodePlan } from '../src/deployment/providers/hetzner/single-node-plan.js';
+import { createSingleNodeCloudInit } from '../src/deployment/single-node-cloud-init.js';
+import { createSingleNodeDeploymentDesired } from '../src/deployment/single-node-deployment-desired.js';
+import { createSingleNodeDeploymentIncarnationId } from '../src/deployment/single-node-deployment-identity.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../src/core/runtime/single-node-deployment-intent.js';
+} from '../src/deployment/single-node-deployment-intent.js';
 import {
   advanceSingleNodeDeploymentJournal,
   completeSingleNodeDeploymentMutation,
@@ -42,13 +42,13 @@ import {
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
   settleSingleNodeDeploymentReleaseTransition,
-} from '../src/core/runtime/single-node-deployment-journal.js';
+} from '../src/deployment/single-node-deployment-journal.js';
 import {
   createSingleNodeRemoteActivator,
   getSingleNodeRemoteArtifactPaths,
   prepareRemoteDrainFence,
-} from '../src/core/runtime/single-node-remote-activation.js';
-import { drainRelease } from '../src/core/runtime/services/systemd-drain-fence.js';
+} from '../src/deployment/single-node-remote-activation.js';
+import { drainRelease } from '../src/service/systemd/systemd-drain-fence.js';
 import { createPackageTarball } from './package-verification.js';
 import { remoteRecoveryServiceFailureContext } from './remote-recovery-diagnostics.js';
 // Keep the independent builder in the proof's checked import graph. Importing

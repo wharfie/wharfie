@@ -1,10 +1,13 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact immutable provider-evidence contracts are clearer than repeated parser-specific expansions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { createCanonicalJsonSha256Id, sha256Base64Url } from './content-id.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import {
+  createCanonicalJsonSha256Id,
+  sha256Base64Url,
+} from '../../../src/contracts/content-id.js';
 import { validateAwsSingleNodeProviderSpec } from './deployment-aws-provider-spec.js';
 import { AWS_EC2_INSTANCE_ID_PATTERN } from './deployment-aws-runtime-identity-contract.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 export const AWS_SINGLE_NODE_VOLUME_ATTACHMENT_DEFAULT_MAX_ATTEMPTS = 3;
 export const AWS_SINGLE_NODE_VOLUME_ATTACHMENT_MAX_ATTEMPTS = 10;

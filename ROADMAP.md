@@ -201,7 +201,7 @@ prerelease and check anonymous downloads. Update the public entry points
   can accept only a finite number of updates. Delete or quarantine legacy AWS
   abstractions that don't serve this lifecycle before adding another provider
   or topology.
-- **Report a rejected AWS launch.** [Provisioning](src/core/runtime/providers/aws/single-node-provisioning.js)
+- **Report a rejected AWS launch.** [Provisioning](src/deployment/providers/aws/single-node-provisioning.js)
   treats every EC2 launch error as a possible lost reply. A definite refusal,
   such as a quota or permission error, therefore ends as a timeout, and
   `destroy` can request the launch again. Surface the refusal without

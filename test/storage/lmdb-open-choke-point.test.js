@@ -9,7 +9,7 @@ import { describe, expect, test } from '@jest/globals';
 
 // A native LMDB open from a process other than the store's resident, followed
 // by its close, can lose the resident's writes (lmdb-js #370). Every native
-// open therefore goes through src/core/lib/config/db.js, whose control-store
+// open therefore goes through src/storage/db.js, whose control-store
 // branch reads through a live resident host instead. This guard fails when a
 // new open site appears, so it is reviewed against that rule before it lands.
 
@@ -30,7 +30,8 @@ function sourceFiles(directory) {
 function countBySourceFile(pattern, root = SRC) {
   /** @type {Record<string, number>} */
   const counts = {};
-  for (const file of sourceFiles(root)) {
+  const roots = root === SRC ? [SRC, join(REPO_ROOT, 'quarantine')] : [root];
+  for (const file of roots.flatMap(sourceFiles)) {
     const matches = readFileSync(file, 'utf8').match(pattern);
     if (matches) counts[relative(REPO_ROOT, file)] = matches.length;
   }
@@ -201,31 +202,31 @@ describe('LMDB open choke point', () => {
     // Only lazily, from the DB config module: a static import elsewhere would
     // load the native module resolver in every process, including SEAs.
     expect(countBySourceFile(/['"][./a-z]*\/adapters\/lmdb\.js['"]/g)).toEqual({
-      'src/core/lib/config/db.js': 4,
+      'src/storage/db.js': 4,
     });
     expect(countBySourceFile(/\bcreateLMDB\(/g)).toEqual({
       // General DB, state DB, and openHeldLmdb (control and app-state).
-      'src/core/lib/config/db.js': 3,
+      'src/storage/db.js': 3,
       // Definition, control read, read after probing a first writer, and
       // writable control open. All three control paths inherit the lock.
-      'src/core/lib/db/adapters/lmdb.js': 4,
+      'src/storage/adapters/lmdb.js': 4,
     });
     expect(countBySourceFile(/\bopenControlLmdb\(/g)).toEqual({
-      'src/core/lib/config/db.js': 1,
-      'src/core/lib/db/adapters/lmdb.js': 1,
+      'src/storage/db.js': 1,
+      'src/storage/adapters/lmdb.js': 1,
     });
     expect(countBySourceFile(/\blmdb\.open\s*\(/g)).toEqual({
-      'src/core/lib/db/adapters/lmdb.js': 1,
+      'src/storage/adapters/lmdb.js': 1,
     });
     // Only the published facade and a private, unpublished first ledger
     // can acquire a native root. A new caller needs a holder-lock review.
     expect(countBySourceFile(/\bacquireSharedLmdbEnvironment\(/g)).toEqual({
-      'src/core/lib/db/adapters/lmdb.js': 3,
+      'src/storage/adapters/lmdb.js': 3,
     });
   });
 
   test('the control-store LMDB branch consults the resident host before opening', () => {
-    const source = readFileSync(join(SRC, 'core/lib/config/db.js'), 'utf8');
+    const source = readFileSync(join(SRC, 'storage/db.js'), 'utf8');
     const branch = source.slice(
       source.indexOf('export async function createControlDBClient('),
       source.indexOf('export async function createApplicationStateDBClient('),
@@ -234,7 +235,7 @@ describe('LMDB open choke point', () => {
       'const writable = !readOnly && options.routeWrites === true;',
     );
     expect(branch).toMatch(
-      /const route =\s+\(readOnly \|\| writable\) &&\s+!hasOpenLmdbEnvironment\(controlPath\)\s+\? async \(\) => \{\s+const \{ connectLocalStoreHost \} =\s+await import\('\.\.\/\.\.\/runtime\/local-store-host\.js'\);\s+return await connectLocalStoreHost\(\{\s+storePath: controlPath,\s+writable,/,
+      /const route =\s+\(readOnly \|\| writable\) &&\s+!hasOpenLmdbEnvironment\(controlPath\)\s+\? async \(\) => \{\s+const \{ connectLocalStoreHost \} =\s+await import\('\.\/local-store-host\.js'\);\s+return await connectLocalStoreHost\(\{\s+storePath: controlPath,\s+writable,/,
     );
     expect(branch).toMatch(
       /const hosted = await route\?\.\(\);\s+if \(hosted\) return hosted;\s+return await openHeldLmdb\(/,
@@ -250,7 +251,7 @@ describe('LMDB open choke point', () => {
   test('resident stores open natively only under the holder lock', () => {
     // lmdb-holder-lock.js: shared for a read-only native environment,
     // exclusive for a writable one, held from before open until after close.
-    const source = readFileSync(join(SRC, 'core/lib/config/db.js'), 'utf8');
+    const source = readFileSync(join(SRC, 'storage/db.js'), 'utf8');
     const section = (/** @type {string} */ from, /** @type {string} */ to) =>
       source.slice(source.indexOf(from), source.indexOf(to));
     expect(
@@ -274,10 +275,7 @@ describe('LMDB open choke point', () => {
       /return await openHeldLmdb\(\s+\(native\) => openControlLmdb\(native, options\.ledgerTable\),/,
     );
     expect(application).toMatch(/return await openHeldLmdb\(\s+createLMDB,/);
-    const adapter = readFileSync(
-      join(SRC, 'core/lib/db/adapters/lmdb.js'),
-      'utf8',
-    );
+    const adapter = readFileSync(join(SRC, 'storage/adapters/lmdb.js'), 'utf8');
     const native = codeOnly(
       adapter.slice(
         adapter.indexOf('export async function openControlLmdb('),
@@ -293,16 +291,16 @@ describe('LMDB open choke point', () => {
       /acquireSharedLmdbEnvironment\(\s+dbRoot,\s+readOnly,\s+options\.holderLock === true,/,
     );
     expect(countBySourceFile(/\bholderLock: true\b/g)).toEqual({
-      'src/core/lib/config/db.js': 1,
+      'src/storage/db.js': 1,
     });
     // Writing through another process's host is for commands that must change
     // a store while it is held; everything else that writes is refused beside
     // a holder.
     expect(countBySourceFile(/\brouteWrites: true\b/g)).toEqual({
-      'src/core/runtime/operator/coordinator-authority-command.js': 1,
+      'src/operator/coordinator-authority-command.js': 1,
       // Service activation, while a resident runs before its stop or after
       // its successor's start.
-      'src/core/runtime/services/systemd-user-service-manager.js': 1,
+      'src/service/systemd/systemd-user-service-manager.js': 1,
     });
   });
 
@@ -318,7 +316,7 @@ describe('LMDB open choke point', () => {
     // node:sqlite. It cannot see a chown done by another module this one
     // calls, or a name assembled through some route not listed here.
     const source = readFileSync(
-      join(SRC, 'core/lib/db/lmdb-holder-lock.js'),
+      join(SRC, 'storage/lmdb-holder-lock.js'),
       'utf8',
     );
     expect(ownershipChangeViolations(source)).toEqual([]);
@@ -352,10 +350,7 @@ describe('LMDB open choke point', () => {
   });
 
   test('a store is created only after the creation owner check', () => {
-    const adapter = readFileSync(
-      join(SRC, 'core/lib/db/adapters/lmdb.js'),
-      'utf8',
-    );
+    const adapter = readFileSync(join(SRC, 'storage/adapters/lmdb.js'), 'utf8');
     expect(adapter).toMatch(
       /if \(options\.holderLock === true\) assertMayCreateLocalStore\(dbRoot\);\s+mkdirSync\(dbRoot, /,
     );
@@ -367,10 +362,7 @@ describe('LMDB open choke point', () => {
     expect(adapter).toMatch(
       /const stage = mkdtempSync\(join\(gate, 'new-'\)\);[\s\S]*?acquireSharedLmdbEnvironment\(stage, false, false\);[\s\S]*?await releaseSharedLmdbEnvironment\(stage, shared\);[\s\S]*?renameSync\(stage, dbRoot\);/,
     );
-    const host = readFileSync(
-      join(SRC, 'core/runtime/local-store-host.js'),
-      'utf8',
-    );
+    const host = readFileSync(join(SRC, 'storage/local-store-host.js'), 'utf8');
     expect(host).toMatch(
       /assertMayCreateLocalStore\(join\(options\.storePath, 'lmdb'\)\);\s+await fsp\.mkdir\(options\.storePath, /,
     );
@@ -385,7 +377,7 @@ describe('LMDB open choke point', () => {
       ...countBySourceFile(pattern),
       ...countBySourceFile(pattern, SCRIPTS),
     }).toEqual({
-      'src/core/lib/db/lmdb-holder-lock.js': expect.any(Number),
+      'src/storage/lmdb-holder-lock.js': expect.any(Number),
     });
   });
 
@@ -415,16 +407,16 @@ describe('LMDB open choke point', () => {
       ),
     ).toEqual({
       // Definition only. Rerouting must not recurse through the factory.
-      'src/core/lib/config/db.js': 1,
-      'src/core/runtime/cold-checkpoint-history.js': 1,
-      'src/core/runtime/operator/coordinator-authority-command.js': 1,
-      'src/core/runtime/operator/execution-ledger-store.js': 3,
-      'src/core/runtime/services/systemd-user-service-manager.js': 5,
+      'src/storage/db.js': 1,
+      'src/application-state/cold-checkpoint-history.js': 1,
+      'src/operator/coordinator-authority-command.js': 1,
+      'src/service/execution-ledger-store.js': 3,
+      'src/service/systemd/systemd-user-service-manager.js': 5,
     });
     // Only activation may write. Pin all four observation handles, including
     // the rollback proof, to read-only control-store opens.
     const manager = readFileSync(
-      join(SRC, 'core/runtime/services/systemd-user-service-manager.js'),
+      join(SRC, 'service/systemd/systemd-user-service-manager.js'),
       'utf8',
     );
     expect(
@@ -439,21 +431,21 @@ describe('LMDB open choke point', () => {
         /\bledgerTable: (?:configuration\.tableName|context\.layout\.executionLedgerTable)\b/g,
       ),
     ).toEqual({
-      'src/core/runtime/operator/coordinator-authority-command.js': 1,
-      'src/core/runtime/operator/execution-ledger-store.js': 2,
-      'src/core/runtime/services/systemd-user-service-manager.js': 1,
+      'src/operator/coordinator-authority-command.js': 1,
+      'src/service/execution-ledger-store.js': 2,
+      'src/service/systemd/systemd-user-service-manager.js': 1,
     });
   });
 
   test('only long-lived resident writers host their store', () => {
     expect(countBySourceFile(/\bhostReads: true\b/g)).toEqual({
-      'src/core/runtime/durable-activity-host.js': 1,
-      'src/core/runtime/services/resident-activity-worker.js': 1,
+      'src/service/durable-activity-host.js': 1,
+      'src/service/resident-activity-worker.js': 1,
     });
     // Only the service manager's resident waits for another holder to leave;
     // every other would-be holder is refused at once.
     expect(countBySourceFile(/\bonStoreHeld: 'wait'/g)).toEqual({
-      'src/core/runtime/services/ledger-service-command.js': 1,
+      'src/cli/packaged/ledger-service-command.js': 1,
     });
   });
 

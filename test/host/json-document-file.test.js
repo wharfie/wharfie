@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import {
   OPERATOR_JSON_DOCUMENT_MAX_BYTES,
   readOperatorJsonObjectFile,
-} from '../../../src/core/runtime/operator/json-document-file.js';
+} from '../../src/host/json/json-document-file.js';
 
 /** @type {string[]} */
 const temporaryDirectories = [];

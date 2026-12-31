@@ -1,14 +1,11 @@
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import {
-  getAsset as nodeGetAsset,
-  isSea as nodeIsSea,
-} from '../../../lib/node-sea.js';
+import { getAsset as nodeGetAsset, isSea as nodeIsSea } from '../node-sea.js';
 import {
   stringifyAppManifest,
   validateAppManifest,
-} from '../../../runtime/app-manifest.js';
+} from '../../contracts/app-manifest.js';
 
 export const APP_MANIFEST_ASSET_PREFIX = '<WHARFIE_APP>/';
 export const APP_MANIFEST_ASSET_NAME = `${APP_MANIFEST_ASSET_PREFIX}manifest.json`;

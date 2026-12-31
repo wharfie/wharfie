@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { readOperatorJsonObjectStdin } from '../src/core/runtime/operator/json-document-stdin.js';
-import { AWS_UNTRACKED_ID_LIMIT } from '../src/core/runtime/providers/aws/single-node-inventory.js';
-import { validateSingleNodeDeploymentJournal } from '../src/core/runtime/single-node-deployment-journal.js';
+import { readOperatorJsonObjectStdin } from '../src/host/json/json-document-stdin.js';
+import { AWS_UNTRACKED_ID_LIMIT } from '../src/deployment/providers/aws/single-node-inventory.js';
+import { validateSingleNodeDeploymentJournal } from '../src/deployment/single-node-deployment-journal.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
 import {
   auditLiveDeploymentCleanup,

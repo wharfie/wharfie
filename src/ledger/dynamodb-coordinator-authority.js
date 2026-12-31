@@ -1,8 +1,11 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { assertLogicalId } from '../../../runtime/logical-id.js';
-import { assertLedgerOpaqueId } from '../../ledger/record-key.js';
-import { DB_ADAPTER_NAMES, assertDBClientAdapterIdentity } from '../base.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { assertLedgerOpaqueId } from './records/record-key.js';
+import {
+  DB_ADAPTER_NAMES,
+  assertDBClientAdapterIdentity,
+} from '../storage/base.js';
 import {
   CoordinatorAuthorityRequestConflictError,
   CoordinatorAuthorityStatus,
@@ -187,7 +190,7 @@ function isCoordinatorAuthorityDomainError(error) {
  * intentionally not a resident renewal loop or automatic recovery policy. Its
  * safety depends on every authoritative DynamoDB mutation sharing the stable
  * epoch fence; the local observation timer controls replacement policy only.
- * @param {{db: import('../base.js').DBClient, tableName: string, observationWindowMs: number, monotonicNow?: () => bigint, waitForObservation?: (milliseconds: number, signal?: AbortSignal) => Promise<void>}} options - Exact provider and timing dependencies.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, observationWindowMs: number, monotonicNow?: () => bigint, waitForObservation?: (milliseconds: number, signal?: AbortSignal) => Promise<void>}} options - Exact provider and timing dependencies.
  * @returns {Readonly<{
  *   get: (input: {appId: string}) => Promise<import('./coordinator-authority.js').CoordinatorAuthoritySnapshot | null>,
  *   acquire: (input: {appId: string, coordinatorId: string, requestId: string, observedAt?: number}) => Promise<import('./coordinator-authority.js').CoordinatorAuthorityTransitionResult>,

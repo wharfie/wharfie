@@ -5,11 +5,11 @@ import {
   createAwsSingleNodeDefaultIpv4RouteStateDigest,
   decodeAwsSingleNodeDefaultIpv4RouteEvidence,
   decodeAwsSingleNodeDefaultIpv4RouteGatewayEvidence,
-} from '../../src/core/runtime/deployment-aws-default-ipv4-route-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-default-ipv4-route-evidence.js';
 import {
   AwsTaggedEc2EvidenceConflictError,
   AwsTaggedEc2EvidenceUnknownError,
-} from '../../src/core/runtime/deployment-aws-tagged-ec2-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-tagged-ec2-evidence.js';
 
 const IDS = Object.freeze({
   routeTable: 'rtb-00000000000000001',

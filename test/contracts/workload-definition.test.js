@@ -1,7 +1,7 @@
 import { describe, expect, test } from '@jest/globals';
 
 import { defineApp } from '../../src/app.js';
-import { validateAppManifest } from '../../src/core/runtime/app-manifest.js';
+import { validateAppManifest } from '../../src/contracts/app-manifest.js';
 
 const step = {
   id: 'refresh',

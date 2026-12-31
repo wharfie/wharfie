@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
-const INVOCATION_IMPORT = '../../src/core/runtime/deployment-aws-invocation.js';
+const INVOCATION_IMPORT =
+  '../../../quarantine/aws-controller/src/deployment-aws-invocation.js';
 const PROVIDER_SCOPE = createAwsProviderScope({
   partition: 'aws',
   accountId: '123456789012',
@@ -74,51 +75,51 @@ const createProvider = jest.fn((_options) => provider);
 const createController = jest.fn((_options) => controller);
 
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-aws-client-family.js',
+  '../../../quarantine/aws-controller/src/deployment-aws-client-family.js',
   () => ({
     openAwsDeploymentClientFamily: openClientFamily,
   }),
 );
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-aws-provider-assembly.js',
+  '../../../quarantine/aws-controller/src/deployment-aws-provider-assembly.js',
   () => ({
     createAwsSingleNodeDeploymentProviderFromClientFamily: createProvider,
   }),
 );
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-artifact-stager.js',
+  '../../../quarantine/aws-controller/src/deployment-artifact-stager.js',
   () => ({
     createDeploymentArtifactStager: createArtifactStager,
   }),
 );
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-aws-host-activation-authority-publisher.js',
+  '../../../quarantine/aws-controller/src/deployment-aws-host-activation-authority-publisher.js',
   () => ({
     createAwsSingleNodeHostActivationAuthorityPublisher:
       createHostActivationAuthorityPublisher,
   }),
 );
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-control-bucket.js',
+  '../../../quarantine/aws-controller/src/deployment-control-bucket.js',
   () => ({
     createDeploymentControlBucket: createBucketLifecycle,
   }),
 );
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-control-store.js',
+  '../../../quarantine/aws-controller/src/deployment-control-store.js',
   () => ({
     createDeploymentControlStore: createStore,
   }),
 );
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-control-table.js',
+  '../../../quarantine/aws-controller/src/deployment-control-table.js',
   () => ({
     createDeploymentControlTableLifecycle: createTableLifecycle,
     DEPLOYMENT_CONTROL_TABLE_NAME: CONTROL_TABLE_NAME,
   }),
 );
 jest.unstable_mockModule(
-  '../../src/core/runtime/deployment-controller.js',
+  '../../../quarantine/aws-controller/src/deployment-controller.js',
   () => ({
     createDeploymentController: createController,
   }),

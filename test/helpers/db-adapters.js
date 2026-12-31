@@ -8,12 +8,12 @@ import { join } from 'node:path';
 import { createAwsProviderModule } from './aws-provider.js';
 
 /**
- * @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient
+ * @typedef {import('../../src/storage/base.js').DBClient} DBClient
  */
 
-const VANILLA_ADAPTER_IMPORT = '../../src/core/lib/db/adapters/vanilla.js';
-const LMDB_ADAPTER_IMPORT = '../../src/core/lib/db/adapters/lmdb.js';
-const DYNAMO_ADAPTER_IMPORT = '../../src/core/lib/db/adapters/dynamodb.js';
+const VANILLA_ADAPTER_IMPORT = '../../src/storage/adapters/vanilla.js';
+const LMDB_ADAPTER_IMPORT = '../../src/storage/adapters/lmdb.js';
+const DYNAMO_ADAPTER_IMPORT = '../../src/storage/adapters/dynamodb.js';
 
 const makeTmpDir = () => mkdtempSync(join(tmpdir(), 'wharfie-db-contract-'));
 const rmTmpDir = (dir) => rmSync(dir, { recursive: true, force: true });
@@ -523,7 +523,7 @@ export async function createMockedDynamoDB(options = {}) {
     { loadAwsProviderBindings, registerAwsProviderModule },
   ] = await Promise.all([
     import(DYNAMO_ADAPTER_IMPORT),
-    import('../../src/core/runtime/aws-provider-module.js'),
+    import('../../src/host/aws-provider-module.js'),
   ]);
   registerAwsProviderModule(
     createAwsProviderModule({ libDynamoDB: { DynamoDBDocument } }),

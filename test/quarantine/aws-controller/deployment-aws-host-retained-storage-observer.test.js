@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { getAwsSingleNodeHostActivationIntentId } from '../../src/core/runtime/deployment-aws-host-activation.js';
-import { createAwsSingleNodeHostRetainedStorageBlankFormatProof } from '../../src/core/runtime/deployment-aws-host-retained-storage-format-journal.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { getAwsSingleNodeHostActivationIntentId } from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
+import { createAwsSingleNodeHostRetainedStorageBlankFormatProof } from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage-format-journal.js';
 import {
   AWS_SINGLE_NODE_HOST_APPLICATION_STORAGE_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_EVIDENCE_SCHEMA_VERSION,
@@ -11,7 +11,7 @@ import {
   createAwsSingleNodeHostApplicationStorageAdapter,
   createAwsSingleNodeHostControlStorageAdapter,
   getAwsSingleNodeHostRetainedStorageBootProjection,
-} from '../../src/core/runtime/deployment-aws-host-retained-storage.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage.js';
 import {
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_BLKID_PATH,
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_LSBLK_PATH,
@@ -22,13 +22,13 @@ import {
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_WIPEFS_PATH,
   createAwsSingleNodeHostRetainedStorageObserver,
   createAwsSingleNodeHostRetainedStorageObserverForTest,
-} from '../../src/core/runtime/deployment-aws-host-retained-storage-observer.js';
-import { getAwsSingleNodeHostRetainedStorageByIdPath } from '../../src/core/runtime/deployment-aws-host-retained-storage-projection.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage-observer.js';
+import { getAwsSingleNodeHostRetainedStorageByIdPath } from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage-projection.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_SCHEMA_VERSION,
-} from '../../src/core/runtime/deployment-aws-host-runtime-identity.js';
-import { AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID } from '../../src/core/runtime/deployment-aws-host-runtime-account.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-identity.js';
+import { AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID } from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-account.js';
 import {
   clone,
   expectDeepFrozen,

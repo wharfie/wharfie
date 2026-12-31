@@ -7,52 +7,52 @@ import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
-import { createApplicationStateReadinessStore } from '../../src/core/lib/db/tables/application-state-readiness.js';
-import { createApplicationStateTable } from '../../src/core/lib/db/tables/application-state.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
+import { createApplicationStateReadinessStore } from '../../src/ledger/destinations/application-state-readiness.js';
+import { createApplicationStateTable } from '../../src/ledger/destinations/application-state.js';
 import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
-} from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
+} from '../../src/contracts/application-revision.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   resolveApplicationStateStoreConfiguration,
   withApplicationStateDB,
-} from '../../src/core/runtime/application-state-store.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/application-state/application-state-store.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
-} from '../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/execution/manual-ledger-run.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
-} from '../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../src/service/execution-ledger-store.js';
 
 const APP_ID = 'durable-host-readiness';
 const ACTIVITY_ID = 'greet';
@@ -95,12 +95,12 @@ class MockWharfieFunction {
   }
 }
 
-jest.unstable_mockModule('../../src/core/resources/builds/function.js', () => ({
+jest.unstable_mockModule('../../src/execution/activities/function.js', () => ({
   default: MockWharfieFunction,
 }));
 
 const { runLocalDurableManifestActivity } =
-  await import('../../src/core/runtime/durable-activity-host.js');
+  await import('../../src/service/durable-activity-host.js');
 
 afterEach(() => {
   process.env = { ...ORIGINAL_ENVIRONMENT };

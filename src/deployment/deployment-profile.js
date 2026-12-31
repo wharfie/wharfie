@@ -1,14 +1,14 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-returns-description -- TypeScript assertion signatures are not understood by the current JSDoc lint parser. */
 
-import { validateBuildTarget } from './build-target.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { validateBuildTarget } from '../contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../contracts/content-id.js';
+import { cloneJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 
 export const DEPLOYMENT_PROFILE_SCHEMA_VERSION = 2;
 export const DEPLOYMENT_PROFILE_KIND = 'deploymentProfile';
@@ -97,7 +97,7 @@ export const AWS_SINGLE_NODE_CONFIGURATION = deepFreeze({
  * @property {string} profileRevisionId - Immutable profile identity.
  * @property {{id: string}} profile - Human-addressable profile identity.
  * @property {string} appId - Application allowed to use this profile.
- * @property {import('./build-target.js').BuildTarget} target - Exact artifact target.
+ * @property {import('../contracts/build-target.js').BuildTarget} target - Exact artifact target.
  * @property {{kind: 'single-node-systemd-user', version: 1}} mode - Fixed first deployment mode.
  * @property {{kind: 'aws', contractVersion: 3, scope: {region: string}, configuration: typeof AWS_SINGLE_NODE_CONFIGURATION}} provider - Fixed finite AWS fulfillment choice.
  */

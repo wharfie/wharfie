@@ -12,18 +12,18 @@ import {
   resolveExecutionLedgerTableName,
   resolveExecutionPayloadPath,
   resolveLedgerServiceSessionPath,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   getLocalAppStorageLayout,
   withLocalAppStorageLayout,
-} from '../../src/core/lib/config/local-app-storage-context.js';
-import { resolveExecutionLedgerStoreConfiguration } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { resolveApplicationStateStoreConfiguration } from '../../src/core/runtime/application-state-store.js';
+} from '../../src/host/local-app-storage-context.js';
+import { resolveExecutionLedgerStoreConfiguration } from '../../src/service/execution-ledger-store.js';
+import { resolveApplicationStateStoreConfiguration } from '../../src/application-state/application-state-store.js';
 import {
   createLocalAppStorageLayout,
   resolveStableLocalAppDataRoot,
-} from '../../src/core/runtime/local-app-storage.js';
-import { resolvePackagedAppStorage } from '../../src/core/runtime/packaged-app-storage.js';
+} from '../../src/host/local-app-storage.js';
+import { resolvePackagedAppStorage } from '../../src/host/packaged-app-storage.js';
 
 const DATA_ROOT = '/var/lib/wharfie-nodejs';
 

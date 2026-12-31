@@ -1,11 +1,11 @@
-import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+import { assertLocalApplicationActivationTransitionId } from '../ledger/local-application-activation.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 import {
   canResumeRollbackActivation,
   canStopReadyRollbackSource,
   canStopRestartedRollbackUnit,
   isStoppedRollbackSource,
-} from './services/systemd-user-service.js';
+} from '../service/systemd/systemd-user-service.js';
 import {
   assertConvergeResult,
   assertRemoteDigest,
@@ -18,7 +18,7 @@ import {
 import { SINGLE_NODE_RUNTIME_ACCOUNT } from './single-node-runtime-account.js';
 
 /** @typedef {Readonly<Record<string, any>>} Document */
-/** @typedef {(argv: string[], timeoutMs: number, maxBytes: number) => Promise<import('./bounded-process.js').BoundedProcessOutcome>} Run */
+/** @typedef {(argv: string[], timeoutMs: number, maxBytes: number) => Promise<import('../host/bounded-process.js').BoundedProcessOutcome>} Run */
 const MAX_DOCUMENT_BYTES = 256 * 1024;
 
 /**

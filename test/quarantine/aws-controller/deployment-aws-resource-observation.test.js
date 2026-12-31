@@ -10,11 +10,11 @@ import {
   AwsSingleNodeResourceObservationRouteUnsupportedError,
   createAwsSingleNodeResourceObservationRouter,
   validateAwsSingleNodeResourceObservation,
-} from '../../src/core/runtime/deployment-aws-resource-observation.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-resource-observation.js';
 import {
   AWS_SINGLE_NODE_RESOURCE_GRAPH,
   getAwsSingleNodeResourceDefinition,
-} from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 
 /** @typedef {{observe: jest.Mock<(context: Record<string, any>) => Promise<any>>}} ObserverDouble */
 

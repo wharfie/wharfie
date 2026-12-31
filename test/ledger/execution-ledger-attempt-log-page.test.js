@@ -6,25 +6,25 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   AttemptStatus,
   ExecutionLedgerProjectionError,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   EXECUTION_LEDGER_ATTEMPT_LOG_PAYLOAD_SCHEMA,
   createExecutionLedgerAttemptLogEntryRecord,
   createExecutionLedgerAttemptLogScope,
   createInitialExecutionLedgerAttemptLogHeadRecord,
   getExecutionLedgerAttemptLogEntrySortKey,
-} from '../../src/core/lib/ledger/attempt-log.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/records/attempt-log.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
   ActivityProtocolTranscriptValidator,
-} from '../../src/core/runtime/activity-protocol.js';
-import { encodeCanonicalJsonPayload } from '../../src/core/runtime/execution-payload.js';
+} from '../../src/contracts/activity-protocol.js';
+import { encodeCanonicalJsonPayload } from '../../src/contracts/execution-payload.js';
 
 const APP_ID = 'demo';
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
@@ -109,14 +109,14 @@ function completedEvidence(start, logs) {
   };
 }
 
-/** @returns {{baseDb: import('../../src/core/lib/db/base.js').DBClient, ledger: import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore, payloadStore: ReturnType<typeof createLocalExecutionPayloadStore>, root: string, getTransactionWriteCount: () => number, cleanup: () => Promise<void>}} */
+/** @returns {{baseDb: import('../../src/storage/base.js').DBClient, ledger: import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore, payloadStore: ReturnType<typeof createLocalExecutionPayloadStore>, root: string, getTransactionWriteCount: () => number, cleanup: () => Promise<void>}} */
 function createHarness() {
   const root = mkdtempSync(join(tmpdir(), 'wharfie-attempt-log-page-'));
   const baseDb = createVanillaDB({ path: root });
   let transactionWriteCount = 0;
   const db = {
     ...baseDb,
-    /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+    /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
     async transactionWrite(params) {
       transactionWriteCount += 1;
       return await baseDb.transactionWrite(params);
@@ -162,7 +162,7 @@ async function withHarness(run) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
  * @returns {Promise<Record<string, any>>}
  */
 async function createClaimedAttempt(ledger) {
@@ -178,7 +178,7 @@ async function createClaimedAttempt(ledger) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
  * @returns {Promise<Record<string, any>>}
  */
 async function createStartedAttempt(ledger) {
@@ -240,7 +240,7 @@ function readInput(attemptResult, overrides = {}) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/base.js').DBClient} baseDb
+ * @param {import('../../src/storage/base.js').DBClient} baseDb
  * @returns {Promise<Record<string, any>[]>}
  */
 async function readRunPartition(baseDb) {
@@ -262,7 +262,7 @@ async function readRunPartition(baseDb) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/base.js').DBClient} baseDb
+ * @param {import('../../src/storage/base.js').DBClient} baseDb
  * @param {Record<string, any>} attemptResult
  * @returns {Promise<Record<string, any>[]>}
  */

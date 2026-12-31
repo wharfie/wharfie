@@ -1,15 +1,15 @@
 /* eslint-disable jsdoc/require-param, jsdoc/require-returns -- Exact-schema helpers retain compact inline parameter and return types. */
 
-import { CONDITION_TYPE } from '../base.js';
-import { createCanonicalJsonSha256Id } from '../../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
-import { normalizeApplicationStateDestination } from '../../../runtime/effects/application-state.js';
+import { CONDITION_TYPE } from '../../storage/base.js';
+import { createCanonicalJsonSha256Id } from '../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
+import { normalizeApplicationStateDestination } from './application-state-effect.js';
 import {
   assertCoordinatorAuthorityCurrent,
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthorityFence,
-} from './coordinator-authority.js';
+} from '../coordinator-authority.js';
 import {
   createApplicationStateCoordinatorAuthorityRecord,
   validateApplicationStateCoordinatorAuthorityRecord,
@@ -50,7 +50,7 @@ export const ApplicationStateReadinessStatus = Object.freeze({
  *   record_digest: string,
  * }>} ApplicationStateReadinessRecord
  */
-/** @typedef {import('./coordinator-authority.js').CoordinatorAuthorityToken} AuthorityToken */
+/** @typedef {import('../coordinator-authority.js').CoordinatorAuthorityToken} AuthorityToken */
 /** @typedef {ReturnType<typeof normalizeApplicationStateDestination>} Destination */
 
 /** @type {Readonly<Array<keyof ApplicationStateReadinessRecord>>} */
@@ -231,7 +231,7 @@ export function applicationStateReadinessAuthority(value) {
   return authorityFromFields(validateApplicationStateReadinessRecord(value));
 }
 
-/** @param {ApplicationStateReadinessRecord} record - Verified predecessor. @returns {import('../base.js').KeyCondition[]} - Exact primitive CAS predicates. */
+/** @param {ApplicationStateReadinessRecord} record - Verified predecessor. @returns {import('../../storage/base.js').KeyCondition[]} - Exact primitive CAS predicates. */
 function recordConditions(record) {
   return RECORD_KEYS.map((key) =>
     Object.freeze({
@@ -247,7 +247,7 @@ function recordConditions(record) {
  * ADOPTED guard and the captured coordinator authority fence. This does not
  * create a transaction across the control and destination stores.
  * @param {unknown} value - Exact ADOPTED readiness record.
- * @returns {Readonly<import('../base.js').TransactionConditionCheck>} - Same-control-table readiness condition.
+ * @returns {Readonly<import('../../storage/base.js').TransactionConditionCheck>} - Same-control-table readiness condition.
  */
 export function createApplicationStateReadinessFence(value) {
   const record = validateApplicationStateReadinessRecord(value);
@@ -294,7 +294,7 @@ function sameDestination(left, right) {
  * ADOPTED retains an exact destination-local barrier readback. The caller
  * still owns opening and verifying that independent physical destination.
  * No operation adopts a replacement token, rebases a CAS, or resets a pin.
- * @param {{db: import('../base.js').DBClient, tableName: string, coordinatorAuthority?: unknown}} options - Control-table dependencies and optional captured token.
+ * @param {{db: import('../../storage/base.js').DBClient, tableName: string, coordinatorAuthority?: unknown}} options - Control-table dependencies and optional captured token.
  * @returns {Readonly<{get: (input: {appId: string}) => Promise<ApplicationStateReadinessRecord | null>, prepare: (input: {destination: unknown}) => Promise<ApplicationStateReadinessRecord>, markAdopted: (input: {preparation: unknown, destinationAuthority: unknown}) => Promise<ApplicationStateReadinessRecord>, advanceAdopted: (input: {predecessor: unknown, destinationAuthority: unknown}) => Promise<ApplicationStateReadinessRecord>}>} - Readiness operations.
  */
 export function createApplicationStateReadinessStore(options) {

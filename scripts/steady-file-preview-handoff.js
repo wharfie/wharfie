@@ -21,20 +21,20 @@ import { TextDecoder } from 'node:util';
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from '../src/core/runtime/application-revision.js';
+} from '../src/contracts/application-revision.js';
 import {
   ARTIFACT_ID_PREFIX,
   assertArtifactId,
-} from '../src/core/runtime/artifact-record.js';
+} from '../src/contracts/artifact-record.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../src/core/runtime/build-target.js';
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+} from '../src/contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 import {
   cloneBoundedJsonObject,
   cloneBoundedJsonValue,
-} from '../src/core/runtime/json-value.js';
+} from '../src/contracts/json-value.js';
 
 export const STEADY_FILE_PREVIEW_HANDOFF_SCHEMA_VERSION = 1;
 export const STEADY_FILE_PREVIEW_HANDOFF_KIND =

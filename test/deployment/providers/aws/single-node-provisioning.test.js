@@ -3,18 +3,18 @@
 import { createHash } from 'node:crypto';
 import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../../../../src/core/runtime/deployment-provider-scope.js';
-import { createAwsSingleNodeOperationAuthorityFactory } from '../../../../src/core/runtime/providers/aws/operation-authority.js';
-import { createAwsSingleNodeApplyCoordinator } from '../../../../src/core/runtime/providers/aws/single-node-apply.js';
+import { createApplicationRevision } from '../../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../../../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../../../../src/deployment/deployment-provider-scope.js';
+import { createAwsSingleNodeOperationAuthorityFactory } from '../../../../src/deployment/providers/aws/operation-authority.js';
+import { createAwsSingleNodeApplyCoordinator } from '../../../../src/deployment/providers/aws/single-node-apply.js';
 import {
   createAwsProvisionedResourceRecord,
   createAwsProvisioningMutationAttempt,
-} from '../../../../src/core/runtime/providers/aws/single-node-journal-evidence.js';
-import { createAwsSingleNodeDestroyCoordinator } from '../../../../src/core/runtime/providers/aws/single-node-destroy.js';
-import { createAwsSingleNodeDestructionConverger } from '../../../../src/core/runtime/providers/aws/single-node-destruction.js';
+} from '../../../../src/deployment/providers/aws/single-node-journal-evidence.js';
+import { createAwsSingleNodeDestroyCoordinator } from '../../../../src/deployment/providers/aws/single-node-destroy.js';
+import { createAwsSingleNodeDestructionConverger } from '../../../../src/deployment/providers/aws/single-node-destruction.js';
 import {
   advanceSingleNodeDeploymentJournal,
   completeSingleNodeDeploymentMutation,
@@ -27,7 +27,7 @@ import {
   recordSingleNodeDeploymentAwsVerifiedInstance,
   rejectSingleNodeDeploymentMutation,
   validateSingleNodeDeploymentJournalSuccessor,
-} from '../../../../src/core/runtime/single-node-deployment-journal.js';
+} from '../../../../src/deployment/single-node-deployment-journal.js';
 import {
   AWS_SINGLE_NODE_PROVISIONING_DEADLINE_MS,
   AWS_SINGLE_NODE_PROVISIONING_MAX_ATTEMPTS,
@@ -37,33 +37,33 @@ import {
   AwsSingleNodeProvisioningConflictError,
   AwsSingleNodeProvisioningTimeoutError,
   createAwsSingleNodeProvisioningConverger,
-} from '../../../../src/core/runtime/providers/aws/single-node-provisioning.js';
+} from '../../../../src/deployment/providers/aws/single-node-provisioning.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,
   createAwsSingleNodeResourceIdentity,
   createAwsSingleNodeRunInstancesClientToken,
-} from '../../../../src/core/runtime/providers/aws/resource-identity.js';
+} from '../../../../src/deployment/providers/aws/resource-identity.js';
 import {
   AWS_SINGLE_NODE_PRIMARY_NETWORK_INTERFACE_DESCRIPTION,
   AWS_SINGLE_NODE_ROOT_VOLUME_IOPS,
   AWS_SINGLE_NODE_ROOT_VOLUME_THROUGHPUT,
-} from '../../../../src/core/runtime/providers/aws/single-node-requests.js';
+} from '../../../../src/deployment/providers/aws/single-node-requests.js';
 import {
   AWS_SINGLE_NODE_INSTANCE_TYPE,
   resolveAwsSingleNodePlan,
-} from '../../../../src/core/runtime/providers/aws/single-node-plan.js';
-import { createAwsSingleNodeProvisioningIntent } from '../../../../src/core/runtime/providers/aws/single-node-provisioning-intent.js';
+} from '../../../../src/deployment/providers/aws/single-node-plan.js';
+import { createAwsSingleNodeProvisioningIntent } from '../../../../src/deployment/providers/aws/single-node-provisioning-intent.js';
 import {
   createSingleNodeCloudInit,
   SINGLE_NODE_CLOUD_INIT_MAX_BYTES,
-} from '../../../../src/core/runtime/single-node-cloud-init.js';
-import { createSingleNodeDeploymentDesired } from '../../../../src/core/runtime/single-node-deployment-desired.js';
-import { createSingleNodeDeploymentIncarnationId } from '../../../../src/core/runtime/single-node-deployment-identity.js';
+} from '../../../../src/deployment/single-node-cloud-init.js';
+import { createSingleNodeDeploymentDesired } from '../../../../src/deployment/single-node-deployment-desired.js';
+import { createSingleNodeDeploymentIncarnationId } from '../../../../src/deployment/single-node-deployment-identity.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../../../src/deployment/single-node-deployment-intent.js';
 import {
   activationEvidence,
   HOST_FINGERPRINT,

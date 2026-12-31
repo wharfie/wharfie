@@ -9,8 +9,8 @@ import { promisify } from 'node:util';
 
 import { afterEach, beforeAll, describe, expect, it } from '@jest/globals';
 
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_FENCE_ID_DOMAIN,
   AWS_SINGLE_NODE_HOST_ACTIVATION_FENCE_ID_PREFIX,
@@ -25,13 +25,13 @@ import {
   getAwsSingleNodeHostActivationIntentId,
   validateAwsSingleNodeHostActivationFence,
   validateAwsSingleNodeHostActivationState,
-} from '../../src/core/runtime/deployment-aws-host-activation.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_DOMAIN,
   AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_PREFIX,
   createAwsSingleNodeHostActivationRequest,
   validateAwsSingleNodeHostActivationRequest,
-} from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_MAX_STATE_DIRECTORY_ENTRIES,
   AwsSingleNodeHostActivationPersistenceCloseError,
@@ -41,7 +41,7 @@ import {
   AwsSingleNodeHostActivationPersistenceLockBusyError,
   AwsSingleNodeHostActivationPersistenceOperationError,
   createAwsSingleNodeHostActivationPersistence,
-} from '../../src/core/runtime/deployment-aws-host-activation-persistence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-activation-persistence.js';
 import {
   advanceAwsSingleNodeHostRetainedStorageFormatJournal,
   createAwsSingleNodeHostRetainedStorageAdoptedFormatJournal,
@@ -52,27 +52,27 @@ import {
   getAwsSingleNodeHostRetainedStorageProfileMarkerId,
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_PROFILE_FEATURES,
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_PROFILE_LABEL,
-} from '../../src/core/runtime/deployment-aws-host-retained-storage-format-journal.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage-format-journal.js';
 import {
   AWS_SINGLE_NODE_HOST_APPLICATION_STORAGE_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_EVIDENCE_SCHEMA_VERSION,
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_NVME_MODEL,
   createAwsSingleNodeHostApplicationStorageAdapter,
   createAwsSingleNodeHostControlStorageAdapter,
-} from '../../src/core/runtime/deployment-aws-host-retained-storage.js';
-import { getAwsSingleNodeHostRetainedStorageByIdPath } from '../../src/core/runtime/deployment-aws-host-retained-storage-projection.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage.js';
+import { getAwsSingleNodeHostRetainedStorageByIdPath } from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage-projection.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_SCHEMA_VERSION,
-} from '../../src/core/runtime/deployment-aws-host-runtime-identity.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-identity.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_GID,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID,
-} from '../../src/core/runtime/deployment-aws-host-runtime-account.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-account.js';
 import {
   LinuxAbstractOperationLockBusyError,
   acquireLinuxAbstractOperationLock,
-} from '../../src/core/runtime/linux-abstract-operation-lock.js';
+} from '../../../src/host/linux-abstract-operation-lock.js';
 import {
   clone,
   expectDeepFrozen,

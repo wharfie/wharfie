@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import {
   runLedgerServiceRuntime,
   waitForLedgerServiceShutdown,
-} from '../../../src/core/runtime/services/ledger-service-command.js';
+} from '../../../src/cli/packaged/ledger-service-command.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const ARTIFACT_ID = `waf1_${'A'.repeat(43)}`;
@@ -30,7 +30,7 @@ function createArtifactRuntime() {
   };
 }
 
-/** @returns {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */
+/** @returns {import('../../../src/host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */
 function embeddedPair() {
   return /** @type {any} */ ({
     revision: { revisionId: REVISION_ID },
@@ -50,7 +50,7 @@ describe('hidden ledger-service runtime command', () => {
     let residentSignal;
     const runResidentActivityService = jest.fn(
       (
-        /** @type {Parameters<typeof import('../../../src/core/runtime/services/resident-activity-worker.js').runLocalResidentActivityService>[0]} */ {
+        /** @type {Parameters<typeof import('../../../src/service/resident-activity-worker.js').runLocalResidentActivityService>[0]} */ {
           execution,
           artifactId,
           signal,

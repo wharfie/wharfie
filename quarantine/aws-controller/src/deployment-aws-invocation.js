@@ -11,8 +11,8 @@ import {
   DEPLOYMENT_CONTROL_TABLE_NAME,
 } from './deployment-control-table.js';
 import { createDeploymentController } from './deployment-controller.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
-import { cloneJsonObject } from './json-value.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 const FACTORY_KEYS = new Set([
   'clientFamily',

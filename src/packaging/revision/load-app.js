@@ -2,14 +2,14 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { importModuleNamespace } from '../../core/lib/module-namespace.js';
+import { importModuleNamespace } from '../../host/module-namespace.js';
 import {
   APP_MANIFEST_SCHEMA_VERSION,
   validateAppManifest,
-} from '../../core/runtime/app-manifest.js';
-import { compareCanonicalStrings } from '../../core/runtime/canonical-order.js';
-import { cloneJsonObject } from '../../core/runtime/json-value.js';
-import { assertLogicalId } from '../../core/runtime/logical-id.js';
+} from '../../contracts/app-manifest.js';
+import { compareCanonicalStrings } from '../../contracts/canonical-order.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import { loadNativeAppIfPresent } from './native-app.js';
 
 const SOURCE_TOP_LEVEL_KEYS = new Set([

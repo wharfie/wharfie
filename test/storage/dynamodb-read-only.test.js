@@ -28,12 +28,11 @@ describe('dynamodb read-only observer mode', () => {
     }));
 
     const { registerAwsProviderModule } =
-      await import('../../src/core/runtime/aws-provider-module.js');
+      await import('../../src/host/aws-provider-module.js');
     registerAwsProviderModule(
       createAwsProviderModule({ libDynamoDB: { DynamoDBDocument } }),
     );
-    const { createControlDBClient } =
-      await import('../../src/core/lib/config/db.js');
+    const { createControlDBClient } = await import('../../src/storage/db.js');
     const db = await createControlDBClient('dynamodb', { readOnly: true });
 
     try {

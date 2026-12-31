@@ -10,16 +10,16 @@ import {
   getAwsSingleNodeVolumeAttachmentProviderResourceId,
   getAwsSingleNodeVolumeAttachmentStateDigest,
   reconcileAwsSingleNodeVolumeAttachmentViews,
-} from '../../src/core/runtime/deployment-aws-volume-attachment-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-volume-attachment-evidence.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-profile.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 const INSTANCE_ID = 'i-00000000000000001';
 const VOLUME_ID = 'vol-00000000000000001';

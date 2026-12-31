@@ -1,27 +1,27 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { compareCanonicalStrings } from '../../src/core/runtime/canonical-order.js';
+import { compareCanonicalStrings } from '../../../src/contracts/canonical-order.js';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   getAwsSingleNodeDefaultIpv4RouteProviderResourceId,
   getAwsSingleNodeDefaultIpv4RouteStateDigest,
-} from '../../src/core/runtime/deployment-aws-default-ipv4-route-resource.js';
-import { createAwsSingleNodeDesiredResourceTargetCatalog } from '../../src/core/runtime/deployment-aws-desired-resource-targets.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-default-ipv4-route-resource.js';
+import { createAwsSingleNodeDesiredResourceTargetCatalog } from '../../../quarantine/aws-controller/src/deployment-aws-desired-resource-targets.js';
 import {
   getAwsSingleNodeInternetGatewayAttachmentProviderResourceId,
   getAwsSingleNodeInternetGatewayAttachmentStateDigest,
-} from '../../src/core/runtime/deployment-aws-internet-gateway-attachment-resource.js';
-import { getAwsSingleNodeInternetGatewayStateDigest } from '../../src/core/runtime/deployment-aws-internet-gateway-resource.js';
-import { getAwsSingleNodeManagedArtifactStateDigest } from '../../src/core/runtime/deployment-aws-managed-artifact-resource.js';
-import { getAwsSingleNodeNodeStateDigest } from '../../src/core/runtime/deployment-aws-node-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-internet-gateway-attachment-resource.js';
+import { getAwsSingleNodeInternetGatewayStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-internet-gateway-resource.js';
+import { getAwsSingleNodeManagedArtifactStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-managed-artifact-resource.js';
+import { getAwsSingleNodeNodeStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-node-resource.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
-import { getAwsSingleNodeRouteTableStateDigest } from '../../src/core/runtime/deployment-aws-route-table-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
+import { getAwsSingleNodeRouteTableStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-route-table-resource.js';
 import {
   getAwsSingleNodeManagedArtifactObjectLocation,
   getAwsSingleNodeRuntimeAssociationProviderResourceId,
@@ -30,35 +30,35 @@ import {
   getAwsSingleNodeRuntimePolicyProviderResourceId,
   getAwsSingleNodeRuntimePolicyStateDigest,
   getAwsSingleNodeRuntimeRoleStateDigest,
-} from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
-import { getAwsSingleNodeSecurityGroupStateDigest } from '../../src/core/runtime/deployment-aws-security-group-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
+import { getAwsSingleNodeSecurityGroupStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-security-group-resource.js';
 import {
   getAwsSingleNodeSubnetRouteTableAssociationProviderResourceId,
   getAwsSingleNodeSubnetRouteTableAssociationStateDigest,
-} from '../../src/core/runtime/deployment-aws-subnet-route-table-association-resource.js';
-import { getAwsSingleNodeSubnetStateDigest } from '../../src/core/runtime/deployment-aws-subnet-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-subnet-route-table-association-resource.js';
+import { getAwsSingleNodeSubnetStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-subnet-resource.js';
 import {
   getAwsSingleNodeVolumeAttachmentProviderResourceId,
   getAwsSingleNodeVolumeAttachmentStateDigest,
-} from '../../src/core/runtime/deployment-aws-volume-attachment-resource.js';
-import { getAwsSingleNodeVolumeStateDigest } from '../../src/core/runtime/deployment-aws-volume-resource.js';
-import { getAwsSingleNodeVpcStateDigest } from '../../src/core/runtime/deployment-aws-vpc-resource.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-volume-attachment-resource.js';
+import { getAwsSingleNodeVolumeStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-volume-resource.js';
+import { getAwsSingleNodeVpcStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-vpc-resource.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../src/core/runtime/deployment-resource-graph.js';
-import { validateDeploymentRevision } from '../../src/core/runtime/deployment-revision.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

@@ -1,35 +1,35 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
 import {
   nextDrainId,
   drainRelease,
-} from '../../src/core/runtime/services/systemd-drain-fence.js';
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
+} from '../../src/service/systemd/systemd-drain-fence.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../src/contracts/content-id.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
   prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   validateSingleNodeDeploymentJournalSuccessor,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
-import { createSingleNodeDeploymentDesired } from '../../src/core/runtime/single-node-deployment-desired.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
+import { createSingleNodeDeploymentDesired } from '../../src/deployment/single-node-deployment-desired.js';
 import {
   SINGLE_NODE_DEPLOYMENT_UPDATE_RESULT_KIND,
   createSingleNodeDeploymentUpdateCoordinator,
-} from '../../src/core/runtime/single-node-deployment-update.js';
-import { SINGLE_NODE_DEPLOYMENT_ROOT } from '../../src/core/runtime/single-node-cloud-init.js';
+} from '../../src/deployment/single-node-deployment-update.js';
+import { SINGLE_NODE_DEPLOYMENT_ROOT } from '../../src/deployment/single-node-cloud-init.js';
 import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_DOMAIN,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_KIND,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_SCHEMA_VERSION,
   SingleNodeRemoteDrainRefusedError,
-} from '../../src/core/runtime/single-node-remote-activation.js';
+} from '../../src/deployment/single-node-remote-activation.js';
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,

@@ -3,14 +3,17 @@
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
-import { getBuildTargetId, validateBuildTarget } from './build-target.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+} from '../../../src/contracts/application-revision.js';
+import { assertArtifactId } from '../../../src/contracts/artifact-record.js';
+import {
+  getBuildTargetId,
+  validateBuildTarget,
+} from '../../../src/contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   DEPLOYMENT_ARTIFACT_STAGE_INTENT_ID_PREFIX,
   DEPLOYMENT_ARTIFACT_STAGE_MAX_BYTES,
@@ -45,24 +48,24 @@ import {
 import {
   DEPLOYMENT_PROFILE_ID_PREFIX,
   validateDeploymentProfile,
-} from './deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   assertDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_RESOURCE_BINDING_ID_PREFIX,
   assertDeploymentIncarnationId,
   assertDistinctDeploymentBindingIds,
 } from './deployment-resource-binding.js';
-import { DEPLOYMENT_REVISION_ID_PREFIX } from './deployment-revision.js';
+import { DEPLOYMENT_REVISION_ID_PREFIX } from '../../../src/deployment/deployment-revision.js';
 import {
   validateDeploymentServiceHealthReceipt,
   validateDeploymentServiceHealthReceiptContext,
 } from './deployment-service-health.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_SCHEMA_VERSION = 2;
 export const AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_KIND =

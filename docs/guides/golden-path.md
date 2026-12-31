@@ -268,7 +268,7 @@ or execute a generated SEA.
 
 ## What the hermetic proof covers
 
-`test/cli/app/steady-file-golden-path.test.js` uses one owned temporary root
+`test/packaging/steady-file-golden-path.test.js` uses one owned temporary root
 and the portable vanilla test store. It:
 
 1. runs the ordinary CLI and observes two matching file fingerprints;

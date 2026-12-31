@@ -1,16 +1,16 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- The internal evidence store keeps its complete immutable contracts inline. */
 
-import { CONDITION_TYPE } from '../lib/db/base.js';
+import { CONDITION_TYPE } from '../storage/base.js';
 import {
   CoordinatorQuiescenceBarrierState,
   assertCoordinatorQuiescenceBarrierSnapshot,
   createCoordinatorQuiescenceBarrierFence,
-} from '../lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../ledger/coordinator-quiescence-barrier.js';
 import {
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthorityFence,
-} from '../lib/db/tables/coordinator-authority.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+} from '../ledger/coordinator-authority.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   APPLICATION_STATE_TRANSPORT_HYDRATED_STATUS,
   APPLICATION_STATE_TRANSPORT_RETAINED_STATUS,
@@ -20,8 +20,8 @@ import {
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 
 const KEY_NAME = 'run_id';
 const SORT_KEY_NAME = 'sort_key';
@@ -637,7 +637,7 @@ function createActivationFence(claim) {
 /**
  * Create the internal immutable evidence store in the execution-ledger
  * control table.
- * @param {{db: import('../lib/db/base.js').DBClient, tableName: string}} options
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string}} options
  */
 export function createApplicationStateSnapshotControlStore(options) {
   if (

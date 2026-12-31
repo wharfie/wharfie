@@ -3,7 +3,7 @@ import {
   deepFreezeJson,
   InvocationStatus,
   RunStatus,
-} from '../../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/records/execution-ledger-contract.js';
 
 export const DURABLE_OPERATION_RECEIPT_SCHEMA_VERSION = 1;
 export const DURABLE_ACTIVITY_RUN_RECEIPT_KIND =

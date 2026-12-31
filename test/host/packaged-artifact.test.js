@@ -11,7 +11,7 @@ import {
   getRunningExecutablePath,
   inspectArtifactBytes,
   openHeldArtifactSource,
-} from '../../src/core/runtime/packaged-artifact.js';
+} from '../../src/host/packaged-artifact.js';
 
 /** @type {string[]} */
 const roots = [];

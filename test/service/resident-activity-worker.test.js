@@ -7,12 +7,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   localActivityWorkerGuard,
   WorkerTerminationUnconfirmed,
-} from '../../../src/core/runtime/activity-worker-guard.js';
+} from '../../src/execution/activity-worker-guard.js';
 import {
   AttemptStatus,
   EffectStatus,
@@ -20,7 +20,7 @@ import {
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES,
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
@@ -28,34 +28,34 @@ import {
   WorkflowCursorDisposition,
   createWorkflowPlanId,
   createWorkflowRunId,
-} from '../../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   LEDGER_SERVICE_OWNERSHIP_SCHEMA_VERSION,
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceSessionId,
-} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
-} from '../../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/execution/manual-ledger-run.js';
 import {
   LOCAL_OWNER_COMMAND_MAX_REQUEST_BYTES,
   LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
-} from '../../../src/core/runtime/operator/local-owner-command.js';
-import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../../src/core/runtime/operator/execution-ledger-operator.js';
-import { projectExecutionLedgerRunOutput } from '../../../src/core/runtime/operator/execution-ledger-run-output-command.js';
-import { createExecutionLedgerOperatorView } from '../../../src/core/runtime/operator/execution-ledger-view.js';
+} from '../../src/service/local-owner-command.js';
+import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/operator/execution-ledger-operator.js';
+import { projectExecutionLedgerRunOutput } from '../../src/operator/execution-ledger-run-output-command.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
 import {
   RESIDENT_ACTIVITY_READY_WORK_LIMIT,
   RESIDENT_ACTIVITY_SUBMIT_COMMAND,
@@ -63,21 +63,21 @@ import {
   RESIDENT_WORKFLOW_SIGNAL_COMMAND,
   RESIDENT_WORKFLOW_START_COMMAND,
   runResidentActivityWorker as runResidentActivityWorkerProduction,
-} from '../../../src/core/runtime/services/resident-activity-worker.js';
-import { RUN_NOW_COMMAND } from '../../../src/core/runtime/services/resident-run-now.js';
+} from '../../src/service/resident-activity-worker.js';
+import { RUN_NOW_COMMAND } from '../../src/service/resident-run-now.js';
 
-/** @typedef {import('../../../src/core/lib/db/base.js').DBClient} DBClient */
-/** @typedef {import('../../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore */
-/** @typedef {import('../../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore */
+/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
-/** @typedef {typeof import('../../../src/core/runtime/durable-activity-host.js').runPersistedDurableManifestActivity} RunActivity */
-/** @typedef {typeof import('../../../src/core/runtime/durable-workflow-host.js').runPersistedDurableManifestWorkflowActivity} RunWorkflowActivity */
-/** @typedef {typeof import('../../../src/core/runtime/durable-activity-host.js').submitDurableManifestActivity} SubmitActivity */
-/** @typedef {typeof import('../../../src/core/runtime/durable-workflow-host.js').startDurableManifestWorkflow} StartWorkflow */
-/** @typedef {typeof import('../../../src/core/runtime/manual-ledger-run.js').recoverManualLedgerActivity} RecoverActivity */
-/** @typedef {typeof import('../../../src/core/runtime/workflow-ledger-run.js').recoverWorkflowLedgerActivity} RecoverWorkflowActivity */
-/** @typedef {typeof import('../../../src/core/runtime/operator/local-owner-command.js').createLocalOwnerCommandServer} CommandServerFactory */
-/** @typedef {typeof import('../../../src/core/runtime/services/resident-schedule-observer.js').runResidentScheduleObserver} RunScheduleObserver */
+/** @typedef {typeof import('../../src/service/durable-activity-host.js').runPersistedDurableManifestActivity} RunActivity */
+/** @typedef {typeof import('../../src/execution/durable-workflow-host.js').runPersistedDurableManifestWorkflowActivity} RunWorkflowActivity */
+/** @typedef {typeof import('../../src/service/durable-activity-host.js').submitDurableManifestActivity} SubmitActivity */
+/** @typedef {typeof import('../../src/execution/durable-workflow-host.js').startDurableManifestWorkflow} StartWorkflow */
+/** @typedef {typeof import('../../src/execution/manual-ledger-run.js').recoverManualLedgerActivity} RecoverActivity */
+/** @typedef {typeof import('../../src/execution/workflow-ledger-run.js').recoverWorkflowLedgerActivity} RecoverWorkflowActivity */
+/** @typedef {typeof import('../../src/service/local-owner-command.js').createLocalOwnerCommandServer} CommandServerFactory */
+/** @typedef {typeof import('../../src/service/resident-schedule-observer.js').runResidentScheduleObserver} RunScheduleObserver */
 /** @typedef {Parameters<RunActivity>[0]} RunActivityOptions */
 /** @typedef {Parameters<RunWorkflowActivity>[0]} RunWorkflowActivityOptions */
 /** @typedef {Parameters<CommandServerFactory>[0]} CommandServerOptions */

@@ -12,7 +12,7 @@
  * }>} AwsSdkBindings
  */
 
-import { WHARFIE_VERSION } from '../lib/version.js';
+import { WHARFIE_VERSION } from './version.js';
 
 export const AWS_PROVIDER_PACKAGE_NAME = '@wharfie/aws';
 export const AWS_PROVIDER_CONTRACT_VERSION = 1;

@@ -1,7 +1,7 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- This live authority boundary keeps the exact injected read port and V66 envelope types inline. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import { assertDomainSeparatedSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_PREFIX,
   createAwsSingleNodeHostActivationReceipt,
@@ -22,7 +22,7 @@ import {
 import {
   assertDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 
 export const AWS_SINGLE_NODE_HOST_ACTIVATION_AUTHORITY_DEFAULT_ATTEMPT_TIMEOUT_MILLISECONDS = 10_000;
 export const AWS_SINGLE_NODE_HOST_ACTIVATION_AUTHORITY_MAX_ATTEMPT_TIMEOUT_MILLISECONDS = 60_000;

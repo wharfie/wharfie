@@ -3,15 +3,15 @@
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
-import { isLocalAdmission } from '../../ledger/local-admission.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { isLocalAdmission } from './records/local-admission.js';
 import {
   assertLedgerOpaqueId,
   encodeLedgerKeySegment,
-} from '../../ledger/record-key.js';
-import { CONDITION_TYPE } from '../base.js';
+} from './records/record-key.js';
+import { CONDITION_TYPE } from '../storage/base.js';
 import {
   CoordinatorAuthorityRecordError,
   CoordinatorAuthorityStaleError,
@@ -772,7 +772,7 @@ function normalizeRequestRecord(raw, appId, stableRequestId) {
 
 /**
  * @param {CoordinatorQuiescenceBarrierSnapshot} snapshot - Exact predecessor.
- * @returns {import('../base.js').KeyCondition[]} - Primitive exact CAS conditions.
+ * @returns {import('../storage/base.js').KeyCondition[]} - Primitive exact CAS conditions.
  */
 function exactBarrierConditions(snapshot) {
   return Object.entries(createBarrierRecord(snapshot)).map(
@@ -791,7 +791,7 @@ function exactBarrierConditions(snapshot) {
  * callers use it when a durable mutation must linearize against the complete
  * barrier record they already observed.
  * @param {unknown} value - Exact committed barrier snapshot.
- * @returns {Readonly<import('../base.js').TransactionConditionCheck>} - Exact same-table fence.
+ * @returns {Readonly<import('../storage/base.js').TransactionConditionCheck>} - Exact same-table fence.
  */
 export function createCoordinatorQuiescenceBarrierFence(value) {
   const barrier = assertCoordinatorQuiescenceBarrierSnapshot(
@@ -814,7 +814,7 @@ export function createCoordinatorQuiescenceBarrierFence(value) {
  * be resolved before asking for this fresh-write fence; they remain read-only
  * and do not require the current barrier to be open.
  * @param {{appId: string, barrier: CoordinatorQuiescenceBarrierSnapshot | null}} input - Strongly observed barrier.
- * @returns {Readonly<import('../base.js').TransactionConditionCheck>} - Exact same-table fence.
+ * @returns {Readonly<import('../storage/base.js').TransactionConditionCheck>} - Exact same-table fence.
  */
 export function createCoordinatorQuiescenceAdmissionFence(input) {
   const value = exactObject(
@@ -894,11 +894,11 @@ function createSuccessor(
  * barrier and coordinator authority must live in the same execution-ledger
  * table as every protected mutation. This store never deletes or resets a
  * barrier row; OPEN/CLOSED changes and CLOSED adoption always advance version.
- * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number, localAdmission?: {requestId: string, conditionChecks: import('../base.js').TransactionConditionCheck[], putRequests: import('../base.js').TransactionPutRequest[]}}} options - Exact table dependencies and optional trusted local schedule transaction.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, now?: () => number, localAdmission?: {requestId: string, conditionChecks: import('../storage/base.js').TransactionConditionCheck[], putRequests: import('../storage/base.js').TransactionPutRequest[]}}} options - Exact table dependencies and optional trusted local schedule transaction.
  * @returns {Readonly<{
  *   get: (input: {appId: string}) => Promise<CoordinatorQuiescenceBarrierSnapshot | null>,
  *   predecessorOf: (barrier:CoordinatorQuiescenceBarrierSnapshot) => Promise<CoordinatorQuiescenceBarrierSnapshot|null>,
- *   prepareFreshAdmission: (input: {appId: string}) => Promise<Readonly<{barrier: CoordinatorQuiescenceBarrierSnapshot | null, conditionCheck: import('../base.js').TransactionConditionCheck}>>,
+ *   prepareFreshAdmission: (input: {appId: string}) => Promise<Readonly<{barrier: CoordinatorQuiescenceBarrierSnapshot | null, conditionCheck: import('../storage/base.js').TransactionConditionCheck}>>,
  *   close: (input: {authority: unknown, requestId: string, predecessor: CoordinatorQuiescenceBarrierSnapshot | null, observedAt?: number}) => Promise<CoordinatorQuiescenceBarrierTransitionResult>,
  *   adopt: (input: {authority: unknown, requestId: string, predecessor: CoordinatorQuiescenceBarrierSnapshot, observedAt?: number}) => Promise<CoordinatorQuiescenceBarrierTransitionResult>,
  *   reopen: (input: {authority: unknown, requestId: string, predecessor: CoordinatorQuiescenceBarrierSnapshot, observedAt?: number}) => Promise<CoordinatorQuiescenceBarrierTransitionResult>,
@@ -1270,7 +1270,7 @@ export function createCoordinatorQuiescenceBarrier(options) {
    * mutation. Callers must resolve an exact committed replay first; a replay
    * is read-only and intentionally bypasses the current barrier.
    * @param {{appId: string}} input - Application scope.
-   * @returns {Promise<Readonly<{barrier: CoordinatorQuiescenceBarrierSnapshot | null, conditionCheck: import('../base.js').TransactionConditionCheck}>>} - Strong observation and exact fence.
+   * @returns {Promise<Readonly<{barrier: CoordinatorQuiescenceBarrierSnapshot | null, conditionCheck: import('../storage/base.js').TransactionConditionCheck}>>} - Strong observation and exact fence.
    */
   async function prepareFreshAdmission(input) {
     const value = exactObject(

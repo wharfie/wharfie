@@ -8,14 +8,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { c } from 'tar';
 
-import paths from '../../../src/core/lib/paths.js';
-import sandboxWorker from '../../../src/core/lib/code-execution/worker.js';
-import { getActivityAttemptProtocolSymbol } from '../../../src/core/runtime/activity-attempt.js';
-import { transportDiagnosticFields } from '../../../src/core/runtime/activity-transport-diagnostic.js';
+import paths from '../../src/storage/paths.js';
+import sandboxWorker from '../../src/execution/activities/worker.js';
+import { getActivityAttemptProtocolSymbol } from '../../src/contracts/activity-attempt.js';
+import { transportDiagnosticFields } from '../../src/contracts/activity-transport-diagnostic.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 
 const VM_PATH = path.join(paths.temp, 'vms');
 const TEST_PACKAGE = 'wharfie-worker-cache-boundary';

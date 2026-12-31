@@ -1,4 +1,4 @@
-import { getAwsSingleNodeHostActivationIntentId } from '../../../src/core/runtime/deployment-aws-host-activation.js';
+import { getAwsSingleNodeHostActivationIntentId } from '../../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
 import {
   AWS_SINGLE_NODE_HOST_APPLICATION_STORAGE_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_CONTROL_STORAGE_EVIDENCE_KIND,
@@ -6,8 +6,8 @@ import {
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_NVME_MODEL,
   createAwsSingleNodeHostApplicationStorageAdapter,
   createAwsSingleNodeHostControlStorageAdapter,
-} from '../../../src/core/runtime/deployment-aws-host-retained-storage.js';
-import { createAwsSingleNodeHostRuntimeIdentityAdapter } from '../../../src/core/runtime/deployment-aws-host-runtime-identity.js';
+} from '../../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage.js';
+import { createAwsSingleNodeHostRuntimeIdentityAdapter } from '../../../../quarantine/aws-controller/src/deployment-aws-host-runtime-identity.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

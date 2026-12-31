@@ -16,7 +16,7 @@ import {
   getExecutionPayloadStorageKey,
   validateExecutionPayloadReference,
   verifyExecutionPayloadReference,
-} from '../../src/core/runtime/execution-payload.js';
+} from '../../src/contracts/execution-payload.js';
 
 const PAYLOAD_SCHEMA = 'wharfie.execution.manual-request.v1';
 const STORE_ID = 'local-control';

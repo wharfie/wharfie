@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 
-import { BUILDER } from '../../app/package-inputs/declaration.js';
-import { prepareInputs } from '../../app/package-inputs/prepare.js';
+import { BUILDER } from '../../../packaging/inputs/declaration.js';
+import { prepareInputs } from '../../../packaging/inputs/prepare.js';
 import { displayFailure } from '../../output/basic.js';
 
 /**

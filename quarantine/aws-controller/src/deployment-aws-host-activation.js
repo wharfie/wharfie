@@ -1,10 +1,10 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description, jsdoc/tag-lines, no-labels -- The pure host kernel deliberately exposes narrow injected ports and one finite labeled convergence loop whose compact form is clearer than parser-specific repetitions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_PREFIX,
   createAwsSingleNodeHostActivationReceipt,
@@ -12,11 +12,11 @@ import {
   validateAwsSingleNodeHostActivationRequest,
 } from './deployment-aws-host-agent-contract.js';
 import { assertAwsEc2InstanceId } from './deployment-aws-runtime-identity-contract.js';
-import { assertDeploymentInstanceId } from './deployment-provider-scope.js';
+import { assertDeploymentInstanceId } from '../../../src/deployment/deployment-provider-scope.js';
 import { assertDeploymentIncarnationId } from './deployment-resource-binding.js';
 import { validateDeploymentServiceHealthObservation } from './deployment-service-health-s3.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_HOST_ACTIVATION_FENCE_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_HOST_ACTIVATION_FENCE_KIND =

@@ -4,56 +4,56 @@ import {
   ExecutionLedgerConflictError,
   InvocationStatus,
   RunStatus,
-} from '../../lib/db/tables/execution-ledger.js';
+} from '../ledger/execution-ledger.js';
 import {
   WorkflowCursorDisposition,
   assertWorkflowRunId,
   createWorkflowRunId,
-} from '../../lib/ledger/workflow-execution-contract.js';
+} from '../ledger/records/workflow-execution-contract.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { resolveManifestActivityExecutionBinding } from '../app-runs.js';
-import { ResidentWorkerDrainExpired } from '../activity-transport-diagnostic.js';
-import { localActivityWorkerGuard } from '../activity-worker-guard.js';
-import { createLocalWriterFence } from '../local-writer-fence.js';
-import { assertArtifactId } from '../artifact-record.js';
+} from '../ledger/ledger-service-lifecycle.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { resolveManifestActivityExecutionBinding } from '../execution/app-runs.js';
+import { ResidentWorkerDrainExpired } from '../contracts/activity-transport-diagnostic.js';
+import { localActivityWorkerGuard } from '../execution/activity-worker-guard.js';
+import { createLocalWriterFence } from '../execution/local-writer-fence.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
 import {
   assertApplicationStateStoreIsolation,
   resolveApplicationStateStoreConfiguration,
   validateApplicationStateStoreConfiguration,
   withApplicationStateDB,
-} from '../application-state-store.js';
-import { prepareApplicationStateReadiness } from '../application-state-readiness.js';
+} from '../application-state/application-state-store.js';
+import { prepareApplicationStateReadiness } from '../application-state/application-state-readiness.js';
 import {
   runPersistedDurableManifestActivity,
   submitDurableManifestActivity,
-} from '../durable-activity-host.js';
+} from './durable-activity-host.js';
 import {
   resolveManifestWorkflowActivityBinding,
   resolveManifestWorkflowStartBinding,
   runPersistedDurableManifestWorkflowActivity,
   startDurableManifestWorkflow,
-} from '../durable-workflow-host.js';
-import { createBuiltinManagedEffectRecoveryCatalog } from '../effects/builtin-catalog.js';
+} from '../execution/durable-workflow-host.js';
+import { createBuiltinManagedEffectRecoveryCatalog } from '../execution/builtin-catalog.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
   recoverManualLedgerActivity,
-} from '../manual-ledger-run.js';
+} from '../execution/manual-ledger-run.js';
 import {
   recoverWorkflowLedgerActivity,
   requestWorkflowLedgerRunCancellation,
-} from '../workflow-ledger-run.js';
+} from '../execution/workflow-ledger-run.js';
 import {
   deliverWorkflowLedgerSignal,
   fireWorkflowLedgerTimer,
-} from '../workflow-ledger-continuation.js';
+} from '../execution/workflow-ledger-continuation.js';
 import {
   EXECUTION_LEDGER_CANCEL_OWNER_COMMAND,
   recoverStoppedManagedEffectsAtOperatorBoundary,
@@ -64,19 +64,19 @@ import {
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
-} from '../operator/execution-ledger-store.js';
+} from './execution-ledger-store.js';
 import {
   LOCAL_OWNER_COMMAND_MAX_REQUEST_BYTES,
   LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
   createLocalOwnerCommandServer,
   sendLocalOwnerCommand,
-} from '../operator/local-owner-command.js';
-import { cloneJsonObject } from '../json-value.js';
+} from './local-owner-command.js';
+import { cloneJsonObject } from '../contracts/json-value.js';
 import {
   LocalStoreHostedError,
   isLocalStoreHostClient,
-} from '../local-store-host.js';
-import { LocalStoreWaitAbortedError } from '../../lib/db/lmdb-holder-lock.js';
+} from '../storage/local-store-host.js';
+import { LocalStoreWaitAbortedError } from '../storage/lmdb-holder-lock.js';
 import { createLedgerService } from './ledger-service.js';
 import {
   LOCAL_ADMISSION_COMMAND,
@@ -105,7 +105,7 @@ export const RESIDENT_ACTIVITY_READY_WORK_LIMIT = 50;
  * A placement port may report that its worker could not be reached. No attempt
  * is live, so the resident serves other ready work and offers this activity's
  * workflow steps again after `retryAfterMs`.
- * @typedef {import('../durable-workflow-host.js').WorkflowActivityResult & Readonly<{retryAfterMs?: number}>} ResidentWorkflowActivityResult
+ * @typedef {import('../execution/durable-workflow-host.js').WorkflowActivityResult & Readonly<{retryAfterMs?: number}>} ResidentWorkflowActivityResult
  * @typedef {(options: Parameters<typeof runPersistedDurableManifestWorkflowActivity>[0]) => Promise<ResidentWorkflowActivityResult>} ResidentWorkflowActivityPort
  */
 
@@ -445,7 +445,7 @@ function getUnresolvedAttemptEffects(view, invocation, attempt) {
  * A concurrent lifecycle transition wins through the run-head CAS and has
  * already maintained its own locator, so that specific repair conflict is a
  * successful liveness race rather than a worker failure.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, row: Record<string, any>}} options - Exact stale locator.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, row: Record<string, any>}} options - Exact stale locator.
  * @returns {Promise<void>} - Resolves after repair or a winning transition.
  */
 async function repairStaleReadyWorkLocator(options) {
@@ -468,7 +468,7 @@ async function repairStaleReadyWorkLocator(options) {
  * a destination. STARTED built-in application-state effects are probed through
  * the recovery-only catalog before the whole sibling set is settled in one
  * ledger event; normal adapter execution is never available on this path.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, runId: string, invocationId: string, attemptId: string, attempt: Record<string, any>, effects: Record<string, any>[], actor: {kind: string, id: string}, controlContext: {adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>}} options - Exact stopped-attempt recovery inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, appId: string, runId: string, invocationId: string, attemptId: string, attempt: Record<string, any>, effects: Record<string, any>[], actor: {kind: string, id: string}, controlContext: {adapterName: import('../storage/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>}} options - Exact stopped-attempt recovery inputs.
  * @returns {Promise<Readonly<Record<string, any>>>} - Redacted atomic recovery result.
  */
 export async function recoverResidentManagedEffects(options) {
@@ -664,7 +664,7 @@ function canFireManifestWorkflowTimer(options) {
  * Rebuild a ready-work locator and return only exact manual or workflow work.
  * A retained attempt is first recovered under the successor resident owner;
  * STARTED becomes blocked uncertainty and is never returned for redispatch.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, manifestIdentity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, row: Record<string, any>, recoverActivity: typeof recoverManualLedgerActivity, recoverWorkflowActivity: typeof recoverWorkflowLedgerActivity, recoverManagedEffects: typeof recoverResidentManagedEffects, controlContext: {adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Candidate and recovery authority.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, manifestIdentity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, row: Record<string, any>, recoverActivity: typeof recoverManualLedgerActivity, recoverWorkflowActivity: typeof recoverWorkflowLedgerActivity, recoverManagedEffects: typeof recoverResidentManagedEffects, controlContext: {adapterName: import('../storage/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Candidate and recovery authority.
  * @returns {Promise<ResidentRunnableWork | null>} - Exact runnable work.
  */
 async function resolveRunnableLocator(options) {
@@ -988,8 +988,8 @@ async function resolveRunnableLocator(options) {
  * Find the first exact runnable request. Ready work is only a bounded locator;
  * every candidate is rebuilt and all execution authority comes from the
  * ordinary cursor-guarded claim inside its dedicated runner.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, manifestIdentity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, recoverActivity: typeof recoverManualLedgerActivity, recoverWorkflowActivity: typeof recoverWorkflowLedgerActivity, recoverManagedEffects: typeof recoverResidentManagedEffects, controlContext: {adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Ready-work inputs.
- * @param {import('../local-writer-fence.js').LocalWriterFence | undefined} writerFence - Optional uncertainty policy.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, manifestIdentity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, recoverActivity: typeof recoverManualLedgerActivity, recoverWorkflowActivity: typeof recoverWorkflowLedgerActivity, recoverManagedEffects: typeof recoverResidentManagedEffects, controlContext: {adapterName: import('../storage/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Ready-work inputs.
+ * @param {import('../execution/local-writer-fence.js').LocalWriterFence | undefined} writerFence - Optional uncertainty policy.
  * @param {string | undefined} foregroundRunId - Restrict even recovery and stale locator repair to this workflow.
  * @param {Set<string>} deferredActivities - Workflow activities whose placement is waiting for its next retry.
  * @returns {Promise<ResidentRunnableWork | null>} - Next runnable activation.
@@ -1054,7 +1054,7 @@ async function findRunnableWork(
  * resident owner. It hosts the authenticated submission/cancellation endpoint,
  * consumes exact ready work serially, and drains an active attempt during
  * graceful shutdown.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, owner: Record<string, any>, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, runActivity?: typeof runPersistedDurableManifestActivity, runWorkflowActivity?: ResidentWorkflowActivityPort, fireTimer?: typeof fireWorkflowLedgerTimer, submitActivity?: typeof submitDurableManifestActivity, startWorkflow?: typeof startDurableManifestWorkflow, deliverSignal?: typeof deliverWorkflowLedgerSignal, recoverActivity?: typeof recoverManualLedgerActivity, recoverWorkflowActivity?: typeof recoverWorkflowLedgerActivity, requestWorkflowCancellation?: typeof requestWorkflowLedgerRunCancellation, recoverManagedEffects?: typeof recoverResidentManagedEffects, createCommandServer?: typeof createLocalOwnerCommandServer, runScheduleObserver?: typeof runResidentScheduleObserver, onReady?: () => void | Promise<void>, onStopping?: () => void | Promise<void>}} options - Held service dependencies.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('./durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, controlContext: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string}, owner: Record<string, any>, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, runActivity?: typeof runPersistedDurableManifestActivity, runWorkflowActivity?: ResidentWorkflowActivityPort, fireTimer?: typeof fireWorkflowLedgerTimer, submitActivity?: typeof submitDurableManifestActivity, startWorkflow?: typeof startDurableManifestWorkflow, deliverSignal?: typeof deliverWorkflowLedgerSignal, recoverActivity?: typeof recoverManualLedgerActivity, recoverWorkflowActivity?: typeof recoverWorkflowLedgerActivity, requestWorkflowCancellation?: typeof requestWorkflowLedgerRunCancellation, recoverManagedEffects?: typeof recoverResidentManagedEffects, createCommandServer?: typeof createLocalOwnerCommandServer, runScheduleObserver?: typeof runResidentScheduleObserver, onReady?: () => void | Promise<void>, onStopping?: () => void | Promise<void>}} options - Held service dependencies.
  * @param {NodeJS.ProcessEnv} [webhookEnv] - Host listener configuration.
  * @returns {Promise<Readonly<{processed: number}>>} - Graceful drain summary.
  */
@@ -1156,9 +1156,9 @@ export async function runResidentActivityWorker(
     tableName: options.controlContext.tableName,
   });
 
-  /** @type {import('../manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPort | undefined} */
+  /** @type {import('../execution/manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPort | undefined} */
   let activeManualCancellationPort;
-  /** @type {import('../workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+  /** @type {import('../execution/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
   let activeWorkflowCancellationPort;
   /** @type {string | undefined} */
   let activeRunId;
@@ -1852,7 +1852,7 @@ export async function runResidentActivityWorker(
  * attempt drain. After the bounded grace period, manual work uses its durable
  * cancellation path while workflow work is physically interrupted and then
  * settles conservatively without inventing cancellation authority.
- * @param {{execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, onStoreHeld?: 'refuse'|'wait', supervision?: import('./local-resident-supervision.js').LocalSupervisorRequest}} options - Local resident service request. While another process holds the store, a resident refuses at once (LocalServiceSessionActiveError), or, when onStoreHeld is 'wait', waits a bounded time first.
+ * @param {{execution: import('./durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, onStoreHeld?: 'refuse'|'wait', supervision?: import('./local-resident-supervision.js').LocalSupervisorRequest}} options - Local resident service request. While another process holds the store, a resident refuses at once (LocalServiceSessionActiveError), or, when onStoreHeld is 'wait', waits a bounded time first.
  * @param {NodeJS.ProcessEnv} [webhookEnv] - Host listener configuration; foreground drivers pass an empty environment.
  * @returns {Promise<Readonly<{processed: number}>>} - Worker drain summary.
  */
@@ -1931,7 +1931,7 @@ export async function runLocalResidentActivityService(
         db: controlContext.db,
         tableName: controlContext.tableName,
       });
-      /** @type {import('../../lib/db/tables/application-state-readiness.js').ApplicationStateReadinessRecord | undefined} */
+      /** @type {import('../ledger/destinations/application-state-readiness.js').ApplicationStateReadinessRecord | undefined} */
       let applicationStateReadiness;
       const service = createLedgerService({
         appId: binding.identity.appId,
@@ -2111,7 +2111,7 @@ export async function runLocalResidentActivityService(
  * the ownership fence permits it. Ownership is read without a writable open:
  * while another process hosts the store, this never opens it for writing, so
  * a resident's writes are never raced by this process's native open/close.
- * @param {{appId: string, requestId: string, command: string, request: Record<string, any>, configuration: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, mutateDirect: (ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore) => Promise<Readonly<Record<string, any>>>, failureMessage: string}} options - Exact local mutation request.
+ * @param {{appId: string, requestId: string, command: string, request: Record<string, any>, configuration: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, mutateDirect: (ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore) => Promise<Readonly<Record<string, any>>>, failureMessage: string}} options - Exact local mutation request.
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable mutation response.
  */
 export async function routeLocalResidentMutation(options) {
@@ -2266,7 +2266,7 @@ export async function routeLocalResidentMutation(options) {
  * followed by one fenced direct attempt, which can take over only after the
  * resident endpoint is proven absent. Stable run identity makes response-loss
  * retries idempotent.
- * @param {import('../durable-activity-host.js').DurableManifestActivityRequest & {configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} options - Local durable submission.
+ * @param {import('./durable-activity-host.js').DurableManifestActivityRequest & {configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} options - Local durable submission.
  * @returns {Promise<Readonly<Record<string, any>>>} - Compact durable acceptance receipt.
  */
 export async function submitLocalDurableManifestActivity(options) {
@@ -2323,7 +2323,7 @@ export async function submitLocalDurableManifestActivity(options) {
 /**
  * Persist one exact manifest workflow locally using the same authenticated
  * resident-or-short-lived-owner fence as manual activity submission.
- * @param {{execution: import('../durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} options - Local durable workflow start.
+ * @param {{execution: import('./durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} options - Local durable workflow start.
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable workflow start result.
  */
 export async function startLocalDurableManifestWorkflow(options) {

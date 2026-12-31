@@ -5,8 +5,8 @@ import { isIPv4, isIPv6 } from 'node:net';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
-import { sha256Base64Url } from './content-id.js';
+} from '../../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../../src/contracts/content-id.js';
 import {
   AwsTaggedEc2EvidenceConflictError,
   AwsTaggedEc2EvidenceTransientError,

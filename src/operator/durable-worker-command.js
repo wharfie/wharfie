@@ -6,25 +6,25 @@ import {
   CoordinatorAuthorityRenewalUnknownError,
   CoordinatorAuthorityRequestConflictError,
   CoordinatorAuthorityStaleError,
-} from '../../lib/db/tables/coordinator-authority.js';
+} from '../ledger/coordinator-authority.js';
 import {
   LedgerServiceOwnershipConflictError,
   LedgerServiceOwnershipRecordError,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
+} from '../ledger/ledger-service-lifecycle.js';
 import {
   LocalStoreBusyError,
   LocalStoreLockError,
-} from '../../lib/db/lmdb-holder-lock.js';
-import { WorkerTerminationUnconfirmed } from '../activity-worker-guard.js';
-import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
+} from '../storage/lmdb-holder-lock.js';
+import { WorkerTerminationUnconfirmed } from '../execution/activity-worker-guard.js';
+import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
 import {
   LocalServiceSessionActiveError,
   LocalServiceSessionEndpointError,
-} from '../local-service-session.js';
-import { LocalStoreHeldError } from '../local-store-host.js';
-import { runLocalResidentActivityService } from '../services/resident-activity-worker.js';
-import { ResidentScheduleOwnershipLostError } from '../services/resident-schedule-observer.js';
-import { LocalOwnerCommandError } from './local-owner-command.js';
+} from '../storage/local-service-session.js';
+import { LocalStoreHeldError } from '../storage/local-store-host.js';
+import { runLocalResidentActivityService } from '../service/resident-activity-worker.js';
+import { ResidentScheduleOwnershipLostError } from '../service/resident-schedule-observer.js';
+import { LocalOwnerCommandError } from '../service/local-owner-command.js';
 
 export const WORKER_RECOVERY_REQUIRED_EXIT = 78;
 
@@ -97,7 +97,7 @@ function recoveryRequired(error) {
 
 /**
  * @typedef DurableWorkerExecutionHandle
- * @property {import('../durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
+ * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution-scoped resources.
  */
 
@@ -110,7 +110,7 @@ function recoveryRequired(error) {
  */
 
 /**
- * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, signal: AbortSignal, supervision?: import('../services/local-resident-supervision.js').LocalSupervisorRequest}) => Promise<unknown> | unknown} ResidentActivityWorkerRunner
+ * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, signal: AbortSignal, supervision?: import('../service/local-resident-supervision.js').LocalSupervisorRequest}) => Promise<unknown> | unknown} ResidentActivityWorkerRunner
  */
 
 /**

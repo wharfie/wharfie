@@ -8,10 +8,10 @@ import { fileURLToPath } from 'node:url';
 import {
   compileApplicationRevision,
   prepareApplicationRevision,
-} from '../../../src/cli/app/compile-application-revision.js';
-import { loadApp } from '../../../src/cli/app/load-app.js';
-import { packageLocalApp } from '../../../src/cli/app/local-app.js';
-import { createHostImage } from '../../helpers/native-program.js';
+} from '../../src/packaging/revision/compile-application-revision.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
+import { packageLocalApp } from '../../src/packaging/application/local-app.js';
+import { createHostImage } from '../helpers/native-program.js';
 
 const TARGET = {
   platform: process.platform,
@@ -401,7 +401,7 @@ describe('wharfie.app.json', () => {
   it('loads the documented manifest', async () => {
     const guide = await fs.readFile(
       fileURLToPath(
-        new URL('../../../docs/guides/native-applications.md', import.meta.url),
+        new URL('../../docs/guides/native-applications.md', import.meta.url),
       ),
       'utf8',
     );

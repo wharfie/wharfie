@@ -20,24 +20,24 @@ import {
   createApplicationStateBusinessKey,
   createApplicationStateRetirementAbsenceFence,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   APPLICATION_STATE_COORDINATOR_AUTHORITY_RECORD_KIND,
   applicationStateCoordinatorRecordConditions,
   createApplicationStateCoordinatorAuthorityKey,
   createApplicationStateCoordinatorAuthorityRecord,
   validateApplicationStateCoordinatorAuthorityRecord,
-} from '../../src/core/lib/db/tables/application-state-authority.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/destinations/application-state-authority.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createMockedDynamoDB,
   createVanillaDB,
 } from '../helpers/db-adapters.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionWriteParams} Transaction */
-/** @typedef {import('../../src/core/lib/db/base.js').GetParams} GetParams */
-/** @typedef {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken} Token */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
+/** @typedef {import('../../src/storage/base.js').GetParams} GetParams */
+/** @typedef {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthorityToken} Token */
 /** @typedef {ReturnType<typeof createApplicationStateTable>} Table */
 /** @typedef {Parameters<Table['putIfAbsent']>[0]} Mutation */
 /** @typedef {'insert' | 'already-present' | 'not-applied' | 'not-applied-existing'} MutationKind */

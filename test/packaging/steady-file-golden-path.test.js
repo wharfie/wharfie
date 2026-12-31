@@ -7,28 +7,26 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
-import { createExecutionLedgerRunOutputCommand } from '../../../src/core/runtime/operator/execution-ledger-run-output-command.js';
-import { createDurableWorkflowStartCommand } from '../../../src/core/runtime/operator/durable-workflow-start-command.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createExecutionLedgerRunOutputCommand } from '../../src/operator/execution-ledger-run-output-command.js';
+import { createDurableWorkflowStartCommand } from '../../src/operator/durable-workflow-start-command.js';
 import {
   runPersistedDurableManifestWorkflowActivity,
   startDurableManifestWorkflow,
-} from '../../../src/core/runtime/durable-workflow-host.js';
-import { fireWorkflowLedgerTimer } from '../../../src/core/runtime/workflow-ledger-continuation.js';
+} from '../../src/execution/durable-workflow-host.js';
+import { fireWorkflowLedgerTimer } from '../../src/execution/workflow-ledger-continuation.js';
 import {
   loadPreparedDurableCliModule,
   loadPreparedDurableExecution,
-} from '../../../src/cli/app/load-durable-execution.js';
+} from '../../src/packaging/revision/load-durable-execution.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
-} from '../../helpers/isolated-authored-app.js';
+} from '../helpers/isolated-authored-app.js';
 
-const repoRoot = path.resolve(
-  fileURLToPath(new URL('../../..', import.meta.url)),
-);
+const repoRoot = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const authoredAppDir = path.join(repoRoot, 'examples', 'steady-file');
 const APP_ID = 'steady-file-demo';
 const WORKFLOW_ID = 'verify-stable';

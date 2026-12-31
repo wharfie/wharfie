@@ -9,19 +9,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { packageLocalApp } from '../../../src/cli/app/local-app.js';
-import { packageSingleNodeSelfDeployableApp } from '../../../src/cli/app/single-node-self-deployable-package.js';
-import { createApplicationPackageReceipt } from '../../../src/cli/app/package-command-receipt.js';
-import { createPackageCommand } from '../../../src/cli/cmds/app_cmds/package.js';
+import { packageLocalApp } from '../../src/packaging/application/local-app.js';
+import { packageSingleNodeSelfDeployableApp } from '../../src/packaging/application/single-node-self-deployable-package.js';
+import { createApplicationPackageReceipt } from '../../src/packaging/application/package-command-receipt.js';
+import { createPackageCommand } from '../../src/cli/cmds/app_cmds/package.js';
 import {
   APP_MANIFEST_ASSET_NAME,
   APP_MANIFEST_ASSET_PREFIX,
-} from '../../../src/core/resources/builds/lib/app-manifest-asset.js';
+} from '../../src/host/embedded/app-manifest-asset.js';
 import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
   validateEmbeddedRevisionRuntimePair,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_ACTIVITY,
@@ -31,24 +31,24 @@ import {
   CORE_RUNTIME_DEPENDENCY_PURPOSE,
   CORE_RUNTIME_DEPENDENCY_ROOT,
   stringifyCoreRuntimeDependencyManifest,
-} from '../../../src/core/resources/builds/lib/core-runtime-dependency-asset.js';
-import { digestFrozenDependencyClosurePlan } from '../../../src/core/resources/builds/lib/frozen-dependency-closure-plan.js';
+} from '../../src/contracts/assets/core-runtime-dependency-asset.js';
+import { digestFrozenDependencyClosurePlan } from '../../src/contracts/assets/frozen-dependency-closure-plan.js';
 import {
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_MANIFEST_ASSET_NAME,
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_SEA_ASSET_NAME,
-} from '../../../src/core/runtime/single-node-deployment-payload.js';
-import ActorSystem from '../../../src/core/resources/builds/actor-system.js';
-import CoreRuntimeDependenciesResource from '../../../src/core/resources/builds/core-runtime-dependencies.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
-import MacOSBinarySignature from '../../../src/core/resources/builds/macos-binary-signature.js';
-import NodeBinary from '../../../src/core/resources/builds/node-binary.js';
-import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
-import ambientActorStateStore from '../../../src/core/lib/db/state/store.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
+} from '../../src/deployment/single-node-deployment-payload.js';
+import ActorSystem from '../../src/packaging/builds/actor-system.js';
+import CoreRuntimeDependenciesResource from '../../src/packaging/builds/core-runtime-dependencies.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
+import MacOSBinarySignature from '../../src/packaging/builds/macos-binary-signature.js';
+import NodeBinary from '../../src/packaging/builds/node-binary.js';
+import SeaBuild from '../../src/packaging/builds/sea-build.js';
+import ambientActorStateStore from '../../src/packaging/bundle/resources/state-store.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
-} from '../../helpers/isolated-authored-app.js';
+} from '../helpers/isolated-authored-app.js';
 
 // These integration cases perform real revision bundling, filesystem publication,
 // and subprocess execution. Give instrumented builds time to settle before
@@ -56,7 +56,7 @@ import {
 jest.setTimeout(30_000);
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(testDir, '../../..');
+const repoRoot = path.resolve(testDir, '../..');
 const authoredHelloWorldDir = path.join(
   repoRoot,
   'test',
@@ -71,11 +71,11 @@ const currentTarget = {
   ...(process.platform === 'linux' ? { libc: 'glibc' } : {}),
 };
 const actorSystemUrl = new URL(
-  '../../../src/core/resources/builds/actor-system.js',
+  '../../src/packaging/builds/actor-system.js',
   import.meta.url,
 ).href;
 const localAppUrl = new URL(
-  '../../../src/cli/app/local-app.js',
+  '../../src/packaging/application/local-app.js',
   import.meta.url,
 ).href;
 const mismatchedNodeVersion =

@@ -1,7 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { getAwsSingleNodeHostActivationIntentId } from '../../src/core/runtime/deployment-aws-host-activation.js';
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
+import { getAwsSingleNodeHostActivationIntentId } from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_DEFAULT_ATTEMPT_TIMEOUT_MILLISECONDS,
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_DEFAULT_MAX_ATTEMPTS,
@@ -11,8 +11,8 @@ import {
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_MAX_ATTEMPTS,
   createAwsSingleNodeHostRuntimeIdentityAdapter,
   validateAwsSingleNodeHostRuntimeIdentityEvidence,
-} from '../../src/core/runtime/deployment-aws-host-runtime-identity.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-identity.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   clone,
   expectDeepFrozen,

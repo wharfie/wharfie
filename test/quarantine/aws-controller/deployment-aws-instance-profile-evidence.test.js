@@ -1,11 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AwsIamEvidenceConflictError,
   AwsIamEvidenceTransientError,
   AwsIamEvidenceUnknownError,
-} from '../../src/core/runtime/deployment-aws-iam-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-iam-evidence.js';
 import {
   AWS_SINGLE_NODE_INSTANCE_PROFILE_TAG_PAGE_SIZE,
   createAwsSingleNodeInstanceProfileOwnershipTags,
@@ -17,17 +17,17 @@ import {
   validateAwsSingleNodeInstanceProfileFencedInstance,
   validateAwsSingleNodeInstanceProfileId,
   validateAwsSingleNodeInstanceProfileTags,
-} from '../../src/core/runtime/deployment-aws-instance-profile-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-instance-profile-evidence.js';
 import {
   AWS_SINGLE_NODE_RUNTIME_ROLE_PATH,
   getAwsSingleNodeRuntimeInstanceProfileName,
   getAwsSingleNodeRuntimeInstanceProfileStateDigest,
-} from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 const INSTANCE_PROFILE_ID = 'AIPA1234567890EXAMPLE';
 const OTHER_INSTANCE_PROFILE_ID = 'AIPA0987654321EXAMPLE';

@@ -4,8 +4,8 @@ import { PassThrough } from 'node:stream';
 import {
   OPERATOR_JSON_STDIN_TIMEOUT_MILLISECONDS,
   readOperatorJsonObjectStdin,
-} from '../../../src/core/runtime/operator/json-document-stdin.js';
-import { COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES } from '../../../src/core/runtime/operator/coordinator-authority-command.js';
+} from '../../src/host/json/json-document-stdin.js';
+import { COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES } from '../../src/operator/coordinator-authority-command.js';
 
 const LABEL = 'coordinator authority inspection';
 

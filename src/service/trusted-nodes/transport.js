@@ -6,22 +6,25 @@ import { connect, createServer } from 'node:tls';
 import {
   assertExactKeys,
   hasSameCanonicalJson,
-} from '../../lib/ledger/execution-ledger-contract.js';
-import { serializeActivityAttemptError } from '../activity-attempt.js';
+} from '../../ledger/records/execution-ledger-contract.js';
+import { serializeActivityAttemptError } from '../../contracts/activity-attempt.js';
 import {
   ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolHostFrame,
   validateActivityProtocolComponentFrame,
-} from '../activity-protocol.js';
-import { ResidentWorkerDrainExpired } from '../activity-transport-diagnostic.js';
+} from '../../contracts/activity-protocol.js';
+import { ResidentWorkerDrainExpired } from '../../contracts/activity-transport-diagnostic.js';
 import {
   getManifestActivityNames,
   invokeManifestActivityAttemptWithStart,
   resolveManifestActivityExecutionBinding,
-} from '../app-runs.js';
-import { assertSha256Base64Url, sha256Base64Url } from '../content-id.js';
+} from '../../execution/app-runs.js';
+import {
+  assertSha256Base64Url,
+  sha256Base64Url,
+} from '../../contracts/content-id.js';
 import {
   assignmentLease,
   grantId,

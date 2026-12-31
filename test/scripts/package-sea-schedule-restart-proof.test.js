@@ -3,8 +3,8 @@
 
 import { describe, expect, it } from '@jest/globals';
 
-import { createScheduleRunCause } from '../../src/core/lib/ledger/schedule-occurrence.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { createScheduleRunCause } from '../../src/ledger/records/schedule-occurrence.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
 import { createPackageSeaScheduleRestartProof } from '../../scripts/package-sea-schedule-restart-proof.js';
 
 const APP_ID = 'portable-schedule-proof';

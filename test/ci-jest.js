@@ -396,7 +396,10 @@ if (import.meta.main) {
     assert(parity === 'true' || parity === 'false');
     const { collectCoverageFrom, coverageThreshold } =
       readJson('package.json').jest;
-    assert.deepEqual(collectCoverageFrom, ['src/**/*.js']);
+    assert.deepEqual(collectCoverageFrom, [
+      'src/**/*.js',
+      'quarantine/**/*.js',
+    ]);
     assert.deepEqual(Object.keys(coverageThreshold), ['global']);
     const expected = {
       1: discover(temp, '1'),

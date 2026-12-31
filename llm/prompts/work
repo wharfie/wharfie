@@ -38,7 +38,7 @@ Repository conventions
 - JavaScript is checked with strict TypeScript allowJs/checkJs. Use JSDoc
   declarations and typed test doubles; do not silence whole files to get green.
 - Follow existing formatting and keep unrelated refactors out of the patch.
-- CLI wiring lives in src/cli; runtime and packaging live in src/core.
+- Start at AGENTS.md and docs/agents/<domain>.md; tests mirror src/ domains.
 - User-facing examples live in examples; maintained test applications live in
   test/fixtures/apps. Temporary output does not belong in either.
 - Preserve application-owned argv/stdio/exit behavior and the packaged

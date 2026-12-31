@@ -6,33 +6,33 @@ import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { CONDITION_TYPE } from '../lib/db/base.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { CONDITION_TYPE } from '../storage/base.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   ApplicationStateStoreIdentityError,
   createApplicationStateActivationRecord,
   createApplicationStateRetirementAbsenceFence,
   createApplicationStateTable,
   validateApplicationStateActivationRecord,
-} from '../lib/db/tables/application-state.js';
+} from '../ledger/destinations/application-state.js';
 import {
   createApplicationStateCoordinatorAuthorityRecord,
   createApplicationStateCoordinatorAuthorityFence,
-} from '../lib/db/tables/application-state-authority.js';
+} from '../ledger/destinations/application-state-authority.js';
 import {
   CoordinatorQuiescenceBarrierState,
   assertCoordinatorQuiescenceBarrierSnapshot,
   createCoordinatorQuiescenceBarrier,
-} from '../lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../ledger/coordinator-quiescence-barrier.js';
 import {
   assertCoordinatorAuthorityCurrent,
   assertCoordinatorAuthorityToken,
-} from '../lib/db/tables/coordinator-authority.js';
+} from '../ledger/coordinator-authority.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 import { assertApplicationStateSnapshotDistribution } from './application-state-snapshot-distribution.js';
 import {
   APPLICATION_STATE_SNAPSHOT_PUBLICATION_PREFIX,
@@ -64,7 +64,7 @@ import {
   openApplicationStateDB,
   validateApplicationStateStoreConfiguration,
 } from './application-state-store.js';
-import { normalizeApplicationStateDestination } from './effects/application-state.js';
+import { normalizeApplicationStateDestination } from '../ledger/destinations/application-state-effect.js';
 
 const PHASES = new Set([
   'source-adopted',
@@ -549,7 +549,7 @@ async function readSealedLmdbData(dbRoot, pinnedTargetSize) {
   }
 }
 
-/** @param {{db: import('../lib/db/base.js').DBClient, tableName: string}} controlContext @param {Readonly<Record<string, any>>} expected */
+/** @param {{db: import('../storage/base.js').DBClient, tableName: string}} controlContext @param {Readonly<Record<string, any>>} expected */
 async function assertDurableBarrierExact(controlContext, expected) {
   const retained = await createCoordinatorQuiescenceBarrier({
     db: controlContext.db,
@@ -4215,7 +4215,7 @@ function scopedDestination(destinationValue, configuration, appId) {
   return destination;
 }
 
-/** @param {import('../lib/db/base.js').DBClient} db @param {string} tableName @param {string} resourceId @param {string} sortKey */
+/** @param {import('../storage/base.js').DBClient} db @param {string} tableName @param {string} resourceId @param {string} sortKey */
 async function readMarker(db, tableName, resourceId, sortKey) {
   return (
     (await db.get({
@@ -4229,7 +4229,7 @@ async function readMarker(db, tableName, resourceId, sortKey) {
   );
 }
 
-/** @param {import('../lib/db/base.js').DBClient} db @param {string} tableName @param {Readonly<Record<string, any>>} marker @param {import('../lib/db/base.js').TransactionConditionCheck} authorityFence @param {import('../lib/db/base.js').TransactionConditionCheck} retirementFence */
+/** @param {import('../storage/base.js').DBClient} db @param {string} tableName @param {Readonly<Record<string, any>>} marker @param {import('../storage/base.js').TransactionConditionCheck} authorityFence @param {import('../storage/base.js').TransactionConditionCheck} retirementFence */
 async function persistMarker(
   db,
   tableName,

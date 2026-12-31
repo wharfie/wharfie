@@ -1,4 +1,4 @@
-import { createExecutionLedgerActivityLogCommand } from '../../../core/runtime/operator/execution-ledger-activity-log-command.js';
+import { createExecutionLedgerActivityLogCommand } from '../../../operator/execution-ledger-activity-log-command.js';
 
 /**
  * Build the source sensitive-log command. Historical inspection accepts an

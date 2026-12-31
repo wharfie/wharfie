@@ -4,4 +4,4 @@ export {
   createAwsSingleNodeDeploymentProvider,
   createHetznerSingleNodeDeploymentProvider,
   createSingleNodeDeploymentIntent,
-} from './core/runtime/single-node-deployment-intent.js';
+} from './deployment/single-node-deployment-intent.js';

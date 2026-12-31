@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 
-const INVOCATION_IMPORT = '../../src/core/runtime/deployment-aws-invocation.js';
+const INVOCATION_IMPORT =
+  '../../../quarantine/aws-controller/src/deployment-aws-invocation.js';
 const RUNNER_IMPORT =
-  '../../src/core/runtime/deployment-aws-operation-runner.js';
+  '../../../quarantine/aws-controller/src/deployment-aws-operation-runner.js';
 /** @type {jest.Mock<(options: any) => Promise<any>>} */
 const openInvocation = jest.fn();
 

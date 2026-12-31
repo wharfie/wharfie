@@ -3,7 +3,7 @@
 
 import { describe, expect, jest, test } from '@jest/globals';
 
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
 import {
   EffectStatus,
   EXECUTION_LEDGER_SCHEMA_VERSION,
@@ -11,8 +11,8 @@ import {
   MANAGED_EFFECT_RECONCILIATION_EVIDENCE_PAYLOAD_SCHEMA,
   MANAGED_EFFECT_REQUEST_PAYLOAD_SCHEMA,
   createManagedEffectDestinationId,
-} from '../../src/core/lib/ledger/execution-ledger-contract.js';
-import { createManagedEffectSuccessorAuthorization } from '../../src/core/lib/ledger/managed-effect-successor-contract.js';
+} from '../../src/ledger/records/execution-ledger-contract.js';
+import { createManagedEffectSuccessorAuthorization } from '../../src/ledger/records/managed-effect-successor-contract.js';
 import {
   APPLICATION_STATE_HISTORY_CHECKPOINT_KIND,
   APPLICATION_STATE_HISTORY_CHECKPOINT_SCHEMA_VERSION,
@@ -21,18 +21,18 @@ import {
   assertSettledApplicationStateHistory,
   inventoryApplicationStateHistory,
   validateApplicationStateHistoryCheckpoint,
-} from '../../src/core/runtime/application-state-history-checkpoint.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/application-state/application-state-history-checkpoint.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createExecutionPayloadReference,
   encodeCanonicalJsonPayload,
-} from '../../src/core/runtime/execution-payload.js';
+} from '../../src/contracts/execution-payload.js';
 import {
   APPLICATION_STATE_ADAPTER_DESCRIPTOR,
   APPLICATION_STATE_RECONCILIATION_VERIFIER_DESCRIPTOR,
   APPLICATION_STATE_SUBSTANTIATED_REPLAY_PROPERTIES,
   APPLICATION_STATE_VERIFIER_DESCRIPTOR,
-} from '../../src/core/runtime/effects/application-state.js';
+} from '../../src/ledger/destinations/application-state-effect.js';
 
 const APP_ID = 'application-state-history';
 const REVISION_ID = fixtureId('wrv1', 'revision');

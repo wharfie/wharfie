@@ -2,8 +2,8 @@ import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
   validateEmbeddedRevisionRuntimePair,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { VOLUME_SUPERVISION_BANNER } from '../../src/core/resources/builds/lib/sea-supervision.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
+import { VOLUME_SUPERVISION_BANNER } from '../../src/packaging/builds/lib/sea-supervision.js';
 import { readAt } from './files.js';
 import { check } from './issues.js';
 
@@ -90,7 +90,7 @@ function findBlob(fd, size) {
  * snapshot, code cache or exec arguments. Any other layout is unverified.
  * @param {number} fd - Held executable.
  * @param {number} size - File size.
- * @returns {import('../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair & {architecture: string, volumeBoundSupervision: boolean}} - Recomputed embedded identity and declared worker protocol.
+ * @returns {import('../../src/host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair & {architecture: string, volumeBoundSupervision: boolean}} - Recomputed embedded identity and declared worker protocol.
  */
 export function readEmbeddedIdentity(fd, size) {
   const { architecture, start, end } = findBlob(fd, size);

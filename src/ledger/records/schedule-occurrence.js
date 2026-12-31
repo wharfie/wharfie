@@ -1,18 +1,18 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-returns-description -- TypeScript assertion signatures are not understood by the current JSDoc lint parser. */
 
-import { assertApplicationRevisionId } from '../../runtime/application-revision.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+} from '../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   SCHEDULE_DEFINITIONS_MAX_BYTES,
   SCHEDULE_MAX_UTC_TIMESTAMP_MS,
   SCHEDULE_MINUTE_MS,
   validateScheduleDefinition,
-} from '../../runtime/schedule-definition.js';
+} from '../../contracts/schedule-definition.js';
 import { assertWorkflowPlanId } from './workflow-execution-contract.js';
 
 export const SCHEDULE_OCCURRENCE_CAUSE_SCHEMA_VERSION = 1;

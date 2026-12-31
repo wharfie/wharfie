@@ -1,8 +1,8 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-returns-description -- Readonly nested signatures are not understood by the current JSDoc lint parser. */
 
-import { createScheduleDefinitionId } from '../lib/ledger/schedule-occurrence.js';
+import { createScheduleDefinitionId } from '../ledger/records/schedule-occurrence.js';
 import { resolveManifestActivityExecutionBinding } from './app-runs.js';
-import { compareCanonicalStrings } from './canonical-order.js';
+import { compareCanonicalStrings } from '../contracts/canonical-order.js';
 import { resolveManifestWorkflowStartBinding } from './durable-workflow-host.js';
 
 /**
@@ -13,7 +13,7 @@ import { resolveManifestWorkflowStartBinding } from './durable-workflow-host.js'
  * @property {string} definitionId - Revision- and workflow-plan-bound schedule identity.
  * @property {string} workflowId - Target workflow logical ID.
  * @property {string} planId - Exact normalized workflow plan identity.
- * @property {Readonly<import('./schedule-definition.js').ScheduleDefinition>} scheduleDefinition - Frozen static schedule definition and policies.
+ * @property {Readonly<import('../contracts/schedule-definition.js').ScheduleDefinition>} scheduleDefinition - Frozen static schedule definition and policies.
  * @property {Readonly<Record<string, any>>} workflowPlanPayload - Frozen normalized workflow plan sealed into the revision.
  */
 

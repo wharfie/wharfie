@@ -9,16 +9,16 @@ import {
   ApplicationStateSnapshotNotFoundError,
   assertApplicationStateSnapshotDistribution,
   createApplicationStateSnapshotDistribution,
-} from '../../src/core/runtime/application-state-snapshot-distribution.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
+} from '../../src/application-state/application-state-snapshot-distribution.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
 import {
   APPLICATION_STATE_SNAPSHOT_DISTRIBUTION_KIND,
   createApplicationStateSnapshotReference,
-} from '../../src/core/runtime/application-state-snapshot.js';
+} from '../../src/application-state/application-state-snapshot.js';
 import {
   APPLICATION_STATE_HISTORY_CHECKPOINT_KIND,
   APPLICATION_STATE_HISTORY_CHECKPOINT_SCHEMA_VERSION,
-} from '../../src/core/runtime/application-state-history-checkpoint.js';
+} from '../../src/application-state/application-state-history-checkpoint.js';
 
 /** @param {string} prefix @param {string} seed */
 function id(prefix, seed) {

@@ -10,12 +10,12 @@ import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 
-const APP_RUNS_IMPORT = '../../../src/core/runtime/app-runs.js';
-const FUNCTION_IMPORT = '../../../src/core/resources/builds/function.js';
+const APP_RUNS_IMPORT = '../../src/execution/app-runs.js';
+const FUNCTION_IMPORT = '../../src/execution/activities/function.js';
 const FUNCTION_RESOURCE_IMPORT =
-  '../../../src/core/resources/builds/function-resource.js';
+  '../../src/packaging/bundle/function-resource.js';
 
 const externalArchive = Buffer.from('locked external archive');
 /** @type {any[]} */

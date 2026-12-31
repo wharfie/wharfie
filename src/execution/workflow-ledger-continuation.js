@@ -1,10 +1,10 @@
 import {
   assertWorkflowRunId,
   assertWorkflowTimerId,
-} from '../lib/ledger/workflow-execution-contract.js';
-import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
-import { cloneJsonObject, cloneJsonValue } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
+} from '../ledger/records/workflow-execution-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { cloneJsonObject, cloneJsonValue } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 
 export const WORKFLOW_SIGNAL_OPERATOR_ACTOR_KIND = 'workflow-signal-operator';
 
@@ -12,7 +12,7 @@ export const WORKFLOW_SIGNAL_OPERATOR_ACTOR_KIND = 'workflow-signal-operator';
  * Fire one exact due framework timer. The ledger remains the only clock and
  * continuation authority; this wrapper deliberately never dispatches authored
  * activity code.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, timerId: string, actor?: {kind: string, id: string}, observedAt?: number}} options - Exact timer activation.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, timerId: string, actor?: {kind: string, id: string}, observedAt?: number}} options - Exact timer activation.
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable timer decision.
  */
 export async function fireWorkflowLedgerTimer(options) {
@@ -63,7 +63,7 @@ export async function fireWorkflowLedgerTimer(options) {
  * Submit one stable signal delivery. The app-scoped actor is fixed here so an
  * exact retry through source, packaged, resident, or short-lived-owner paths
  * always describes the same durable request.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, runId: string, signalId: string, deliveryId: string, payload: any, observedAt?: number}} options - Signal delivery request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, appId: string, runId: string, signalId: string, deliveryId: string, payload: any, observedAt?: number}} options - Signal delivery request.
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable accept/reject decision.
  */
 export async function deliverWorkflowLedgerSignal(options) {

@@ -8,20 +8,20 @@ import {
   validateDeploymentArtifactStageIntentContext,
   validateDeploymentArtifactStageReceiptContext,
 } from './deployment-artifact-stage.js';
-import { validateArtifactRecordObservation } from './artifact-record.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateArtifactRecordObservation } from '../../../src/contracts/artifact-record.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentRevisionFromArtifactObservation,
   validateDeploymentRevision,
   validateRunningDeploymentRevisionContext,
-} from './deployment-revision.js';
+} from '../../../src/deployment/deployment-revision.js';
 import { createOwnershipNonce as createDefaultOwnershipNonce } from './deployment-resource-binding.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
 import {
   getRunningExecutablePath,
   openHeldArtifactSource,
-} from './packaged-artifact.js';
+} from '../../../src/host/packaged-artifact.js';
 
 export const DEPLOYMENT_ARTIFACT_STAGE_CONTENT_TYPE =
   'application/octet-stream';

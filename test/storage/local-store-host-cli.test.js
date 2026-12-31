@@ -19,15 +19,15 @@ import { fileURLToPath } from 'node:url';
 
 import { afterAll, describe, expect, test } from '@jest/globals';
 
-import { resolveExecutionPayloadStoreId } from '../../src/core/lib/config/db.js';
+import { resolveExecutionPayloadStoreId } from '../../src/storage/db.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   LedgerServiceLifecycleStatus,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { findLocalStoreHost } from '../../src/core/runtime/local-store-host.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createManualLedgerRunId } from '../../src/execution/manual-ledger-run.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
+import { findLocalStoreHost } from '../../src/storage/local-store-host.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,

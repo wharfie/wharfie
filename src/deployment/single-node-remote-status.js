@@ -2,15 +2,15 @@
 
 import path from 'node:path';
 
-import { assertApplicationRevisionId } from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
-import { createBoundedProcessRunner } from './bounded-process.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
+import { createBoundedProcessRunner } from '../host/bounded-process.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import { createDeploymentOpenSshTransport } from './deployment-openssh-transport.js';
 import { readDeploymentSshHostKey } from './deployment-ssh-host-key.js';
 import { createDeploymentSshIdentityStore } from './deployment-ssh-identity.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 import {
   SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH,
   createSingleNodeCloudInit,

@@ -1,16 +1,16 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- TypeScript assertion signatures and compact internal helpers are not understood cleanly by the current JSDoc lint parser. */
 
-import { validateSha256Digest } from './application-revision.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { validateSha256Digest } from '../../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_ACTION_ID_PREFIX,
   DEPLOYMENT_CAPABILITIES,
@@ -28,18 +28,18 @@ import {
 import {
   DEPLOYMENT_CAPABILITY_IDS,
   validateDeploymentProfile,
-} from './deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   DEPLOYMENT_REVISION_ID_PREFIX,
   validateDeploymentRevision,
-} from './deployment-revision.js';
+} from '../../../src/deployment/deployment-revision.js';
 import {
   validateAwsSingleNodeProviderSpec,
   validateAwsSingleNodeProviderSpecContext,
 } from './deployment-aws-provider-spec.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const DEPLOYMENT_PLAN_SCHEMA_VERSION = 3;
 export const DEPLOYMENT_PLAN_KIND = 'deploymentPlan';

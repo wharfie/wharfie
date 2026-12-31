@@ -2,7 +2,7 @@
 // argv: <activity ID> <bundle file> <start frame JSON>.
 import { readFileSync } from 'node:fs';
 
-import WharfieFunction from '../../src/core/resources/builds/function.js';
+import WharfieFunction from '../../src/execution/activities/function.js';
 
 const [name, bundle, start] = process.argv.slice(2);
 await WharfieFunction.runPreparedActivityAttempt(

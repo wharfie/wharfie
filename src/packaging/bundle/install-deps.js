@@ -11,9 +11,9 @@ import path from 'node:path';
 
 import { extract as extractTar, list as listTar } from 'tar';
 
-import { compareCanonicalStrings } from '../../../runtime/canonical-order.js';
+import { compareCanonicalStrings } from '../../contracts/canonical-order.js';
 import { createFrozenDependencyClosurePlan } from './frozen-dependency-closure.js';
-import { verifyExtractedPackageManifest } from './frozen-dependency-closure-plan.js';
+import { verifyExtractedPackageManifest } from '../../contracts/assets/frozen-dependency-closure-plan.js';
 import { downloadLockedTarball } from './locked-tarball.js';
 
 /**
@@ -418,7 +418,7 @@ async function verifyMaterializedClosure(buildRoot, plan) {
  *   signal?: AbortSignal,
  *   rejectCollisions?: boolean
  * }} params - Exact closure inputs.
- * @returns {Promise<{ dependencyLockInput: import('../../../runtime/application-revision.js').LockedInputDescriptor, closureDigest: import('../../../runtime/application-revision.js').Sha256Digest, plan: Readonly<Record<string, any>> } | null>} - Materialized closure receipt.
+ * @returns {Promise<{ dependencyLockInput: import('../../contracts/application-revision.js').LockedInputDescriptor, closureDigest: import('../../contracts/application-revision.js').Sha256Digest, plan: Readonly<Record<string, any>> } | null>} - Materialized closure receipt.
  */
 async function installForTarget({
   activity,

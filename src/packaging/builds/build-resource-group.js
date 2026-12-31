@@ -1,16 +1,16 @@
-import BaseResourceGroup from '../base-resource-group.js';
+import BaseResourceGroup from '../bundle/resources/base-resource-group.js';
 
 /**
  * @typedef BuildResourceOptions
  * @property {string} name - Resource name.
  * @property {string} [parent] - parent.
- * @property {import('../reconcilable.js').default.Status} [status] - status.
- * @property {import('../reconcilable.js').default[]} [dependsOn] - dependsOn.
- * @property {import('../../actors/typedefs.js').SharedProperties} properties - properties.
- * @property {Object<string, import('../base-resource.js').default | BaseResourceGroup>} [resources] - resources.
+ * @property {import('../bundle/resources/reconcilable.js').default.Status} [status] - status.
+ * @property {import('../bundle/resources/reconcilable.js').default[]} [dependsOn] - dependsOn.
+ * @property {import('../bundle/resources/typedefs.js').SharedProperties} properties - properties.
+ * @property {Object<string, import('../bundle/resources/base-resource.js').default | BaseResourceGroup>} [resources] - resources.
  * @property {any} [stateDB] - Scoped state store.
  * @property {import('node:events').EventEmitter} [emitter] - Scoped telemetry emitter.
- * @property {import('../runtime-config.js').WharfieRuntimeConfig} [runtime] - Structured runtime configuration.
+ * @property {import('../bundle/resources/runtime-config.js').WharfieRuntimeConfig} [runtime] - Structured runtime configuration.
  */
 
 class BuildResource extends BaseResourceGroup {

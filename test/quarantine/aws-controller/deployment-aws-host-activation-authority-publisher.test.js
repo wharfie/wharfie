@@ -4,10 +4,10 @@ import {
   AwsSingleNodeHostActivationAuthorityPublisherConflictError,
   AwsSingleNodeHostActivationAuthorityPublisherUnknownError,
   createAwsSingleNodeHostActivationAuthorityPublisher,
-} from '../../src/core/runtime/deployment-aws-host-activation-authority-publisher.js';
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { AwsSingleNodeManagedArtifactEvidenceUnknownError } from '../../src/core/runtime/deployment-aws-managed-artifact-evidence.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-activation-authority-publisher.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { AwsSingleNodeManagedArtifactEvidenceUnknownError } from '../../../quarantine/aws-controller/src/deployment-aws-managed-artifact-evidence.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
 import {
   clone,
   makeFixture,

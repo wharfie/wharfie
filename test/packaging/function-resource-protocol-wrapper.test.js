@@ -10,8 +10,8 @@ import path from 'node:path';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../../src/core/runtime/activity-protocol.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
+} from '../../src/contracts/activity-protocol.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
 
 const ACTIVITY_ATTEMPT_PROTOCOL_SYMBOL_PREFIX = 'wharfie.activity-attempt.v1/';
 

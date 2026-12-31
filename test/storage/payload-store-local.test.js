@@ -10,7 +10,7 @@ import {
   ExecutionPayloadStoreIntegrityError,
   ExecutionPayloadStoreNotFoundError,
   createLocalExecutionPayloadStore,
-} from '../../src/core/lib/payload-store/local.js';
+} from '../../src/storage/payloads/local.js';
 
 const PAYLOAD_SCHEMA = 'wharfie.execution.activity-evidence.v1';
 

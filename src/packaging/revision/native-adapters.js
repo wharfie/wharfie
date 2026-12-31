@@ -2,12 +2,12 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 
-import { build } from '../../core/lib/esbuild.js';
-import { NATIVE_PROGRAM_SOURCE_MAP } from '../../core/resources/builds/lib/native-program-source-map.js';
+import { build } from '../bundle/esbuild.js';
+import { NATIVE_PROGRAM_SOURCE_MAP } from '../builds/lib/native-program-source-map.js';
 import {
   createNativeEntrypoint,
   NATIVE_SOURCE_DIRECTORY,
-} from '../../core/runtime/native-entrypoint.js';
+} from '../../contracts/native-entrypoint.js';
 
 const RUNTIMES = Object.freeze({
   cli: `export { mapNativeInput, runNativeCli } from './native-cli.js';`,
@@ -31,7 +31,7 @@ export const activity = (input, runtime) =>
 async function bundleRuntime(role) {
   const directory = path.resolve(
     import.meta.dirname,
-    '../../core/lib/code-execution',
+    '../../execution/activities',
   );
   const { outputFiles } = await build({
     absWorkingDir: directory,

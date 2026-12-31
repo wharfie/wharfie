@@ -21,7 +21,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+import { createAwsProviderScope } from '../../src/deployment/deployment-provider-scope.js';
 import {
   liveDeploymentControllerEnvironment,
   liveDeploymentFailureDiagnostic,

@@ -5,7 +5,7 @@ import {
   AwsIamEvidenceTransientError,
   AwsIamEvidenceUnknownError,
 } from './deployment-aws-iam-evidence.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   AWS_SINGLE_NODE_RUNTIME_ROLE_PATH,
   assertAwsIamInstanceProfileId,

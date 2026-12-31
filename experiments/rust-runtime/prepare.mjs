@@ -5,12 +5,12 @@ import { registerHooks } from 'node:module';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { build } from 'esbuild';
-import { loadApp } from '../../src/cli/app/load-app.js';
-import { prepareApplicationRevision } from '../../src/cli/app/compile-application-revision.js';
-import { createWorkflowPlanId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { getApplicationRevisionId } from '../../src/core/runtime/application-revision.js';
-import { compareCanonicalStrings } from '../../src/core/runtime/canonical-order.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
+import { prepareApplicationRevision } from '../../src/packaging/revision/compile-application-revision.js';
+import { createWorkflowPlanId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { getApplicationRevisionId } from '../../src/contracts/application-revision.js';
+import { compareCanonicalStrings } from '../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 
 const out = process.env.OUT_DIR;
 const version = (await readFile('../../.nvmrc', 'utf8')).trim();

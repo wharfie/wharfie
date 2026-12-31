@@ -13,13 +13,13 @@ import { Server } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   AttemptStatus,
   EffectStatus,
@@ -27,48 +27,48 @@ import {
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   CoordinatorAuthorityConflictError,
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   APPLICATION_STATE_KEY_NAME,
   APPLICATION_STATE_SORT_KEY_NAME,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   createApplicationStateCoordinatorAuthorityKey,
   createApplicationStateCoordinatorAuthorityRecord,
-} from '../../src/core/lib/db/tables/application-state-authority.js';
-import { createApplicationStateReadinessStore } from '../../src/core/lib/db/tables/application-state-readiness.js';
+} from '../../src/ledger/destinations/application-state-authority.js';
+import { createApplicationStateReadinessStore } from '../../src/ledger/destinations/application-state-readiness.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   WorkflowCursorDisposition,
   createWorkflowRunId,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   APPLICATION_STATE_ADAPTER_DESCRIPTOR,
   APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS,
-} from '../../src/core/runtime/effects/application-state.js';
+} from '../../src/ledger/destinations/application-state-effect.js';
 import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectReconciliationCatalog,
-} from '../../src/core/runtime/effects/builtin-catalog.js';
-import { executeManagedEffectSuccessorRun } from '../../src/core/runtime/managed-effect-successor.js';
+} from '../../src/execution/builtin-catalog.js';
+import { executeManagedEffectSuccessorRun } from '../../src/execution/managed-effect-successor.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
   reconcileManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   ExecutionLedgerOperatorScopeError,
   EXECUTION_LEDGER_RECONCILIATION_EVIDENCE_FILE_MAX_BYTES,
@@ -81,14 +81,14 @@ import {
   recoverExecutionLedgerRun,
   recoverStoppedManagedEffectsAtOperatorBoundary,
   retryExecutionLedgerEffect,
-} from '../../src/core/runtime/operator/execution-ledger-operator.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../src/operator/execution-ledger-operator.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
 import {
   createExecutionLedgerEffectReconciliationOperatorView,
   createExecutionLedgerEffectSuccessorOperatorView,
   createExecutionLedgerOperatorView,
   createExecutionLedgerRecoveryOperatorView,
-} from '../../src/core/runtime/operator/execution-ledger-view.js';
+} from '../../src/operator/execution-ledger-view.js';
 
 const RUN_REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const OPERATOR_REVISION_ID = `wrv1_${'B'.repeat(43)}`;

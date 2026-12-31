@@ -16,7 +16,7 @@ import { createAwsSingleNodeSubnetRouteTableAssociationResource } from './deploy
 import { createAwsSingleNodeVolumeResource } from './deployment-aws-volume-resource.js';
 import { createAwsSingleNodeVolumeAttachmentResource } from './deployment-aws-volume-attachment-resource.js';
 import { createAwsSingleNodeVpcResource } from './deployment-aws-vpc-resource.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import { getAwsSingleNodeResourceApplyOrder } from './deployment-resource-graph.js';
 
 export const AWS_SINGLE_NODE_RESOURCE_ROUTE_UNSUPPORTED =

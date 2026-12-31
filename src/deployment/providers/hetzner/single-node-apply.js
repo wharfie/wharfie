@@ -5,7 +5,7 @@ import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 
-import { createBoundedProcessRunner } from '../../bounded-process.js';
+import { createBoundedProcessRunner } from '../../../host/bounded-process.js';
 import { ensureDeploymentSshHostKey } from '../../deployment-ssh-host-key.js';
 import { createDeploymentSshIdentityStore } from '../../deployment-ssh-identity.js';
 import {

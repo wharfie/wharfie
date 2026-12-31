@@ -1,13 +1,13 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- This small durable contract keeps its exact runtime schema adjacent to its content-addressing rules. */
 
-import { validateSha256Digest } from '../../application-revision.js';
-import { sortCanonicalJsonValue } from '../../canonical-order.js';
+import { validateSha256Digest } from '../../../contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../content-id.js';
-import { cloneBoundedJsonObject } from '../../json-value.js';
-import { assertManifestIsSecretFree } from '../../manifest-security.js';
+} from '../../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../../contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../contracts/manifest-security.js';
 import { assertSingleNodeDeploymentIncarnationId } from '../../single-node-deployment-identity.js';
 import { validateAwsSingleNodePlan } from './single-node-plan.js';
 

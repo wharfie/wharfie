@@ -3,8 +3,8 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import { assertDomainSeparatedSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_PREFIX,
   validateAwsSingleNodeHostActivationRequest,
@@ -26,15 +26,15 @@ import { assertAwsEc2InstanceId } from './deployment-aws-runtime-identity-contra
 import {
   assertDeploymentInstanceId,
   PROVIDER_SCOPE_ID_PREFIX,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   assertDeploymentIncarnationId,
   DEPLOYMENT_RESOURCE_BINDING_ID_PREFIX,
 } from './deployment-resource-binding.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { createLocalAppStorageLayout } from './local-app-storage.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { createLocalAppStorageLayout } from '../../../src/host/local-app-storage.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_DATA_ROOT =
   '/var/lib/wharfie-runtime/.local/share/wharfie-nodejs';

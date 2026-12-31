@@ -3,13 +3,13 @@
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+} from '../../../src/contracts/application-revision.js';
+import { assertArtifactId } from '../../../src/contracts/artifact-record.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   sha256Base64Url,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   DEPLOYMENT_ARTIFACT_STAGE_INTENT_ID_PREFIX,
   DEPLOYMENT_ARTIFACT_STAGE_MAX_BYTES,
@@ -25,23 +25,23 @@ import { getAwsSingleNodeManagedArtifactObjectLocation } from './deployment-aws-
 import {
   DEPLOYMENT_REVISION_ID_PREFIX,
   validateDeploymentRevision,
-} from './deployment-revision.js';
+} from '../../../src/deployment/deployment-revision.js';
 import {
   DEPLOYMENT_PROFILE_ID_PREFIX,
   validateDeploymentProfile,
-} from './deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_ACTION_ID_PREFIX,
   assertDeploymentIncarnationId,
   validateOwnershipNonce,
 } from './deployment-resource-binding.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
 
 export const AWS_SINGLE_NODE_MANAGED_ARTIFACT_DEFAULT_MAX_ATTEMPTS = 3;
 export const AWS_SINGLE_NODE_MANAGED_ARTIFACT_MAX_ATTEMPTS = 10;

@@ -10,17 +10,17 @@ import {
   SINGLE_NODE_DEPLOYMENT_ROOT,
   createSingleNodeCloudInit,
   validateSshEd25519PublicKey,
-} from '../../src/core/runtime/single-node-cloud-init.js';
+} from '../../src/deployment/single-node-cloud-init.js';
 import {
   createSingleNodeDeploymentIncarnationId,
   getSingleNodeDeploymentInstanceId,
-} from '../../src/core/runtime/single-node-deployment-identity.js';
+} from '../../src/deployment/single-node-deployment-identity.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../src/core/runtime/single-node-deployment-intent.js';
-import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../src/core/runtime/single-node-runtime-account.js';
+} from '../../src/deployment/single-node-deployment-intent.js';
+import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../src/deployment/single-node-runtime-account.js';
 
 /** @param {string|Buffer} value */
 function sshWireString(value) {

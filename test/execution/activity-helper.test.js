@@ -14,18 +14,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect, promisify } from 'node:util';
 
-import { startActivityHelper } from '../../src/core/lib/code-execution/activity-helper.js';
-import worker from '../../src/core/lib/code-execution/worker.js';
+import { startActivityHelper } from '../../src/execution/activities/activity-helper.js';
+import worker from '../../src/execution/activities/worker.js';
 import WharfieFunction, {
   ActivityAttemptTransportError,
-} from '../../src/core/resources/builds/function.js';
-import { getActivityAttemptProtocolSymbol } from '../../src/core/runtime/activity-attempt.js';
+} from '../../src/execution/activities/function.js';
+import { getActivityAttemptProtocolSymbol } from '../../src/contracts/activity-attempt.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../src/core/runtime/activity-protocol.js';
-import { transportDiagnosticFields } from '../../src/core/runtime/activity-transport-diagnostic.js';
-import { localActivityWorkerGuard } from '../../src/core/runtime/activity-worker-guard.js';
+} from '../../src/contracts/activity-protocol.js';
+import { transportDiagnosticFields } from '../../src/contracts/activity-transport-diagnostic.js';
+import { localActivityWorkerGuard } from '../../src/execution/activity-worker-guard.js';
 
 // A lost status used to surface only when this budget expired, as 'timeout'.
 // Tests distinguish the reported reason and status, never the elapsed time.
@@ -114,7 +114,7 @@ describe('activity helper launch failure', () => {
     'survives descriptor exhaustion and can launch again afterwards',
     async () => {
       const module = new URL(
-        '../../src/core/lib/code-execution/activity-helper.js',
+        '../../src/execution/activities/activity-helper.js',
         import.meta.url,
       );
       const script = `

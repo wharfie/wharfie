@@ -3,7 +3,7 @@ import {
   createHetznerActionWaiter,
   HetznerActionFailedError,
   HetznerActionTimeoutError,
-} from '../../../../src/core/runtime/providers/hetzner/action-waiter.js';
+} from '../../../../src/deployment/providers/hetzner/action-waiter.js';
 
 function action(overrides = {}) {
   return Object.freeze({

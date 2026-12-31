@@ -12,17 +12,17 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createControlDBClient } from '../../../src/core/lib/config/db.js';
-import { withLocalAppStorageLayout } from '../../../src/core/lib/config/local-app-storage-context.js';
-import { getLmdbModule } from '../../../src/core/lib/lmdb-module.js';
-import { createLocalAppStorageLayout } from '../../../src/core/runtime/local-app-storage.js';
-import { inspectCoordinatorAuthority } from '../../../src/core/runtime/operator/coordinator-authority-command.js';
-import { readExecutionLedgerActivityLogPage } from '../../../src/core/runtime/operator/execution-ledger-activity-log-command.js';
-import { listExecutionLedgerRuns } from '../../../src/core/runtime/operator/execution-ledger-history-command.js';
-import { inspectExecutionLedgerRun } from '../../../src/core/runtime/operator/execution-ledger-operator.js';
-import { readExecutionLedgerRunOutput } from '../../../src/core/runtime/operator/execution-ledger-run-output-command.js';
-import { resolveExecutionLedgerStoreConfiguration } from '../../../src/core/runtime/operator/execution-ledger-store.js';
-import { routeLocalResidentMutation } from '../../../src/core/runtime/services/resident-activity-worker.js';
+import { createControlDBClient } from '../../src/storage/db.js';
+import { withLocalAppStorageLayout } from '../../src/host/local-app-storage-context.js';
+import { getLmdbModule } from '../../src/host/lmdb-module.js';
+import { createLocalAppStorageLayout } from '../../src/host/local-app-storage.js';
+import { inspectCoordinatorAuthority } from '../../src/operator/coordinator-authority-command.js';
+import { readExecutionLedgerActivityLogPage } from '../../src/operator/execution-ledger-activity-log-command.js';
+import { listExecutionLedgerRuns } from '../../src/operator/execution-ledger-history-command.js';
+import { inspectExecutionLedgerRun } from '../../src/operator/execution-ledger-operator.js';
+import { readExecutionLedgerRunOutput } from '../../src/operator/execution-ledger-run-output-command.js';
+import { resolveExecutionLedgerStoreConfiguration } from '../../src/service/execution-ledger-store.js';
+import { routeLocalResidentMutation } from '../../src/service/resident-activity-worker.js';
 
 const appId = 'missing-store';
 const runId = 'run-one';

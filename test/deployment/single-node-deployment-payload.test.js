@@ -4,9 +4,9 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from '@jest/globals';
 
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 import {
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_MANIFEST_ASSET_NAME,
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_SEA_ASSET_NAME,
@@ -15,7 +15,7 @@ import {
   readEmbeddedSingleNodeDeploymentPayload,
   stringifySingleNodeDeploymentPayloadManifest,
   validateSingleNodeDeploymentPayloadManifest,
-} from '../../src/core/runtime/single-node-deployment-payload.js';
+} from '../../src/deployment/single-node-deployment-payload.js';
 
 /** @type {string[]} */
 const temporaryRoots = [];

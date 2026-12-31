@@ -7,18 +7,18 @@ import { rebootLiveDeploymentProvider } from '../../scripts/live-deployment-rebo
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { AWS_SINGLE_NODE_OWNERSHIP_TAG_KEYS } from '../../src/core/runtime/providers/aws/ownership.js';
-import { createAwsSingleNodeResourceIdentity } from '../../src/core/runtime/providers/aws/resource-identity.js';
+} from '../../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../../src/deployment/deployment-provider-scope.js';
+import { AWS_SINGLE_NODE_OWNERSHIP_TAG_KEYS } from '../../src/deployment/providers/aws/ownership.js';
+import { createAwsSingleNodeResourceIdentity } from '../../src/deployment/providers/aws/resource-identity.js';
 import {
   createAwsProvisionedResourceRecord,
   createAwsProvisioningMutationAttempt,
-} from '../../src/core/runtime/providers/aws/single-node-journal-evidence.js';
-import { resolveAwsSingleNodePlan } from '../../src/core/runtime/providers/aws/single-node-plan.js';
-import { createAwsSingleNodeProvisioningIntent } from '../../src/core/runtime/providers/aws/single-node-provisioning-intent.js';
-import { createSingleNodeDeploymentDesired } from '../../src/core/runtime/single-node-deployment-desired.js';
-import { createSingleNodeDeploymentIntent } from '../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../src/deployment/providers/aws/single-node-journal-evidence.js';
+import { resolveAwsSingleNodePlan } from '../../src/deployment/providers/aws/single-node-plan.js';
+import { createAwsSingleNodeProvisioningIntent } from '../../src/deployment/providers/aws/single-node-provisioning-intent.js';
+import { createSingleNodeDeploymentDesired } from '../../src/deployment/single-node-deployment-desired.js';
+import { createSingleNodeDeploymentIntent } from '../../src/deployment/single-node-deployment-intent.js';
 import {
   advanceSingleNodeDeploymentJournal,
   completeSingleNodeDeploymentMutation,
@@ -29,15 +29,15 @@ import {
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
   settleSingleNodeDeploymentReleaseTransition,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
 import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_DOMAIN,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
-} from '../../src/core/runtime/single-node-remote-activation.js';
+} from '../../src/deployment/single-node-remote-activation.js';
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
-} from '../runtime/fixtures/single-node-status-fixture.js';
+} from '../deployment/fixtures/single-node-status-fixture.js';
 
 const DATA_ROOT = '/private/live-acceptance/controller';
 const AWS_SCOPE = createAwsProviderScope({

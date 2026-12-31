@@ -17,37 +17,37 @@ import net, { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { withLocalAppStorageLayout } from '../../../src/core/lib/config/local-app-storage-context.js';
-import { readLocalStoreVolume } from '../../../src/core/lib/db/lmdb-volume.js';
-import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
-import { createLedgerServiceOwnership } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { validateArtifactRuntime } from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { localActivityWorkerGuard } from '../../../src/core/runtime/activity-worker-guard.js';
-import { createApplicationRevision } from '../../../src/core/runtime/application-revision.js';
-import { prepareApplicationStateReadiness } from '../../../src/core/runtime/application-state-readiness.js';
+import { withLocalAppStorageLayout } from '../../src/host/local-app-storage-context.js';
+import { readLocalStoreVolume } from '../../src/storage/lmdb-volume.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
+import { createLedgerServiceOwnership } from '../../src/ledger/ledger-service-lifecycle.js';
+import { validateArtifactRuntime } from '../../src/host/embedded/revision-runtime-assets.js';
+import { localActivityWorkerGuard } from '../../src/execution/activity-worker-guard.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   openApplicationStateDB,
   resolveApplicationStateStoreConfiguration,
-} from '../../../src/core/runtime/application-state-store.js';
-import { createLocalAppStorageLayout } from '../../../src/core/runtime/local-app-storage.js';
+} from '../../src/application-state/application-state-store.js';
+import { createLocalAppStorageLayout } from '../../src/host/local-app-storage.js';
 import {
   acquireLocalServiceSession,
   getLocalServiceSessionOwnerCommandEndpoint,
   localSessionEndpointsAbsent,
-} from '../../../src/core/runtime/local-service-session.js';
+} from '../../src/storage/local-service-session.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
-} from '../../../src/core/runtime/operator/execution-ledger-store.js';
-import { acquireLocalLedgerServiceSession } from '../../../src/core/runtime/services/ledger-service.js';
-import { runLocalResidentActivityService } from '../../../src/core/runtime/services/resident-activity-worker.js';
+} from '../../src/service/execution-ledger-store.js';
+import { acquireLocalLedgerServiceSession } from '../../src/service/ledger-service.js';
+import { runLocalResidentActivityService } from '../../src/service/resident-activity-worker.js';
 import {
   consumeSupervisedPredecessor,
   openLocalResidentSupervision,
   stoppedSupervisedOwner,
-} from '../../../src/core/runtime/services/local-resident-supervision.js';
-import { createRevision, TARGET } from '../../helpers/macos-upgrade.js';
+} from '../../src/service/local-resident-supervision.js';
+import { createRevision, TARGET } from '../helpers/macos-upgrade.js';
 
 const scope = { machine: 'machine', boot: 'boot', parent: 'supervisor' };
 const prior = { ...scope, pid: 1234, group: 5678 };

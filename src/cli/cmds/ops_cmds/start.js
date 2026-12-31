@@ -1,9 +1,9 @@
 import {
   loadPreparedDurableCliModule,
   loadPreparedDurableExecution,
-} from '../../app/load-durable-execution.js';
+} from '../../../packaging/revision/load-durable-execution.js';
 import { displayFailure, displaySuccess } from '../../output/basic.js';
-import { createDurableWorkflowStartCommand } from '../../../core/runtime/operator/durable-workflow-start-command.js';
+import { createDurableWorkflowStartCommand } from '../../../operator/durable-workflow-start-command.js';
 
 /**
  * Build one source durable workflow-start command.

@@ -28,9 +28,9 @@ import { validateAwsSingleNodeHostRetainedStorageDesired } from './deployment-aw
 import {
   LinuxAbstractOperationLockBusyError,
   acquireLinuxAbstractOperationLock,
-} from './linux-abstract-operation-lock.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
-import { assertDeploymentInstanceId } from './deployment-provider-scope.js';
+} from '../../../src/host/linux-abstract-operation-lock.js';
+import { assertDomainSeparatedSha256Id } from '../../../src/contracts/content-id.js';
+import { assertDeploymentInstanceId } from '../../../src/deployment/deployment-provider-scope.js';
 
 export const AWS_SINGLE_NODE_HOST_ACTIVATION_STATE_ROOT =
   '/var/lib/wharfie/host-activation/v1';

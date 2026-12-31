@@ -6,7 +6,7 @@ import {
   settleSingleNodeDeploymentReleaseTransition,
   validateSingleNodeDeploymentJournal,
 } from './single-node-deployment-journal.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 
 /** @typedef {Readonly<Record<string, any>>} Document */
 

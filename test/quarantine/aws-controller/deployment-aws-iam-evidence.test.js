@@ -16,7 +16,7 @@ import {
   readAwsIamListPages,
   validateAwsIamTagSubset,
   validateAwsIamTags,
-} from '../../src/core/runtime/deployment-aws-iam-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-iam-evidence.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

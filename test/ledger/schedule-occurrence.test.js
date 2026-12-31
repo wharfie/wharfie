@@ -10,8 +10,8 @@ import {
   createScheduleOccurrenceId,
   createScheduleRunCause,
   normalizeScheduleRunCause,
-} from '../../src/core/lib/ledger/schedule-occurrence.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/records/schedule-occurrence.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 
 const APP_ID = 'scheduled-app';
 const SCHEDULE_ID = 'nightly';

@@ -18,20 +18,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { compileApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
-import { loadApp } from '../../../src/cli/app/load-app.js';
-import { prepareInputs } from '../../../src/cli/app/package-inputs/prepare.js';
+import { compileApplicationRevision } from '../../src/packaging/revision/compile-application-revision.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
+import { prepareInputs } from '../../src/packaging/inputs/prepare.js';
 import {
   createProject,
   digest,
   publishPackages,
   SENTINEL,
-} from '../../helpers/package-inputs-project.js';
+} from '../helpers/package-inputs-project.js';
 
-const repo = fileURLToPath(new URL('../../..', import.meta.url));
+const repo = fileURLToPath(new URL('../..', import.meta.url));
 jest.setTimeout(60_000);
 
-/** @type {import('../../helpers/package-inputs-project.js').Project} */
+/** @type {import('../helpers/package-inputs-project.js').Project} */
 let project;
 
 beforeEach(() => {

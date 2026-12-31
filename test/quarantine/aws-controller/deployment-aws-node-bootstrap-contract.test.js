@@ -8,8 +8,8 @@ import {
   AWS_SINGLE_NODE_BOOTSTRAP_MAX_RAW_BYTES,
   getAwsSingleNodeBootstrapBase64,
   getAwsSingleNodeBootstrapBytes,
-} from '../../src/core/runtime/deployment-aws-node-bootstrap-contract.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-node-bootstrap-contract.js';
+import { sha256Base64Url } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_GECOS,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_GID,
@@ -18,7 +18,7 @@ import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_SHELL,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_USER,
-} from '../../src/core/runtime/deployment-aws-host-runtime-account.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-account.js';
 
 describe('AWS single-node bootstrap contract', () => {
   it('returns deterministic bytes without exposing its private buffer', () => {

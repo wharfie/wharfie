@@ -12,7 +12,7 @@
 
 /**
  * @typedef DeploymentEnvironmentProperties
- * @property {import('../lib/env-paths.js').EnvPaths} envPaths - envPaths.
+ * @property {import('../env-paths.js').EnvPaths} envPaths - envPaths.
  * @property {string} version - version.
  * @property {string} stateTable - stateTable.
  * @property {string} name - name.
@@ -33,7 +33,7 @@
  * @typedef SerializedBaseResource
  * @property {string} name - name.
  * @property {string} parent - parent.
- * @property {import('../resources/reconcilable.js').StatusEnum} [status] - status.
+ * @property {import('./reconcilable.js').StatusEnum} [status] - status.
  * @property {string[]} dependsOn - dependsOn.
  * @property {Object<string,any>} properties - properties.
  * @property {string} resourceType - resourceType.
@@ -43,7 +43,7 @@
  * @typedef SerializedBaseResourceGroup
  * @property {string} name - name.
  * @property {string} parent - parent.
- * @property {import('../resources/reconcilable.js').StatusEnum} [status] - status.
+ * @property {import('./reconcilable.js').StatusEnum} [status] - status.
  * @property {string[]} dependsOn - dependsOn.
  * @property {Object<string,any>} properties - properties.
  * @property {string} resourceType - resourceType.

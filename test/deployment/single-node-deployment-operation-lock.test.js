@@ -10,13 +10,13 @@ import { describe, expect, it, jest } from '@jest/globals';
 import {
   SingleNodeDeploymentOperationBusyError,
   acquireSingleNodeDeploymentOperationLock,
-} from '../../src/core/runtime/single-node-deployment-operation-lock.js';
-import { getSingleNodeDeploymentInstanceId } from '../../src/core/runtime/single-node-deployment-identity.js';
+} from '../../src/deployment/single-node-deployment-operation-lock.js';
+import { getSingleNodeDeploymentInstanceId } from '../../src/deployment/single-node-deployment-identity.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../src/deployment/single-node-deployment-intent.js';
 
 /** @param {net.ListenOptions[]} [attempts] */
 function makeServerFactory(attempts = []) {
@@ -298,7 +298,7 @@ describe('single-node deployment operation lock', () => {
 
   it('excludes a controller with a different data root until the owner dies', async () => {
     const lockModule = new URL(
-      '../../src/core/runtime/single-node-deployment-operation-lock.js',
+      '../../src/deployment/single-node-deployment-operation-lock.js',
       import.meta.url,
     );
     const child = spawn(

@@ -1,8 +1,8 @@
 import {
   describeDynamoDBTableForClient as describeDefaultDynamoDBTableForClient,
   pinDescribedDynamoDBTableForClient as pinDefaultDescribedDynamoDBTableForClient,
-} from '../lib/db/adapters/dynamodb.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
+} from '../storage/adapters/dynamodb.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
 import {
   DYNAMODB_TABLE_RESOURCE_ID_PREFIX,
   DynamoDBCoordinatorAuthorityTopologyError,
@@ -28,7 +28,7 @@ function isPlainObject(value) {
  * client cannot substitute a different Region or endpoint. After pure
  * validation succeeds, the exact response privately pins its full table ARN;
  * credential refresh can then access only that resource or fail closed.
- * @param {{db: import('../lib/db/base.js').DBClient, tableName: string, region: string, expectedTableResourceId?: string}} options - Exact open data client, resolved table scope, and optional shared physical-resource expectation.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, region: string, expectedTableResourceId?: string}} options - Exact open data client, resolved table scope, and optional shared physical-resource expectation.
  * @param {{describeTableForClient?: typeof describeDefaultDynamoDBTableForClient, pinDescribedTableForClient?: typeof pinDefaultDescribedDynamoDBTableForClient}} [dependencies] - Focused adapter-capability test seams.
  * @returns {Promise<Readonly<Record<string, any>>>} - Frozen topology evidence.
  */

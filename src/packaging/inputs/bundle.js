@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { parse as parseJavaScript } from '@babel/parser';
 
-import { build } from '../../../core/lib/esbuild.js';
+import { build } from '../bundle/esbuild.js';
 import { portableSource } from './source-files.js';
 
 /** @typedef {{file: string, lines: string[], app: {file: string, exports: Record<string, string>, receiver?: string}}} Wrapper */
@@ -410,7 +410,7 @@ export async function bundleInputs(work, inputs, wrappers) {
   const esm = await writeInputs(work, inputs);
   await fs.mkdir(path.join(work, 'entry'), { mode: 0o700 });
   await fs.copyFile(
-    new URL('../../../core/runtime/package-input-helpers.js', import.meta.url),
+    new URL('../../host/package-input-helpers.js', import.meta.url),
     path.join(work, 'entry/runtime.mjs'),
   );
   // `app package` selects exports from a module with no declared type, so

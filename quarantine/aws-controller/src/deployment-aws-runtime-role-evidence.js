@@ -1,7 +1,7 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact immutable provider-evidence contracts are clearer than repeated parser-specific expansions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { sha256Base64Url } from './content-id.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../../src/contracts/content-id.js';
 import {
   AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS,
   AWS_IAM_EVIDENCE_MAX_ATTEMPTS,
@@ -9,7 +9,7 @@ import {
   AwsIamEvidenceUnknownError,
   decodeAwsIamJsonDocument,
 } from './deployment-aws-iam-evidence.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   AWS_SINGLE_NODE_RUNTIME_ROLE_STATE_DIGEST_DOMAIN,
   AWS_SINGLE_NODE_RUNTIME_ROLE_PATH,

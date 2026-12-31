@@ -1,24 +1,24 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AwsIamEvidenceConflictError,
   AwsIamEvidenceTransientError,
   AwsIamEvidenceUnknownError,
-} from '../../src/core/runtime/deployment-aws-iam-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-iam-evidence.js';
 import {
   corroborateAwsSingleNodeRuntimeRolePolicyEvidence,
   createAwsSingleNodeRuntimeRolePolicyObservedStateDigest,
   decodeAwsSingleNodeRuntimeRolePolicyInventory,
   decodeAwsSingleNodeRuntimeRolePolicyResponse,
-} from '../../src/core/runtime/deployment-aws-runtime-role-policy-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-runtime-role-policy-evidence.js';
 import {
   AWS_SINGLE_NODE_RUNTIME_POLICY_NAME,
   createAwsSingleNodeRuntimePolicy,
   getAwsSingleNodeRuntimePolicyStateDigest,
-} from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { createDeploymentIncarnationId } from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { createDeploymentIncarnationId } from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 const ROLE_NAME = 'wharfie-runtime-role-v1-aaaaaaaaaaaaaaaaaaaaaaaaaa';
 

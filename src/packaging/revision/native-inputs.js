@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
-import { build } from '../../core/lib/esbuild.js';
-import { NATIVE_SOURCE_DIRECTORY } from '../../core/runtime/native-entrypoint.js';
+import { build } from '../bundle/esbuild.js';
+import { NATIVE_SOURCE_DIRECTORY } from '../../contracts/native-entrypoint.js';
 import {
   isSourcePathExcluded,
   readStableRegularFile,

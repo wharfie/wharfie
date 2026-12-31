@@ -1,6 +1,6 @@
 /* eslint-env jest */
 
-import { assertManifestIsSecretFree } from '../../../src/core/runtime/manifest-security.js';
+import { assertManifestIsSecretFree } from '../../src/contracts/manifest-security.js';
 
 describe('manifest security boundary', () => {
   it.each([

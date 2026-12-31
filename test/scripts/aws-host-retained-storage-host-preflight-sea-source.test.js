@@ -22,11 +22,11 @@ const REQUIRED_FILES = Object.freeze([
   'scripts/aws-host-retained-storage-host-preflight-sea-delivery.js',
   'scripts/collect-aws-host-retained-storage-preflight-linux.js',
   'scripts/aws-host-retained-storage-host-preflight.js',
-  'src/core/lib/node-sea.js',
-  'src/core/runtime/canonical-order.js',
-  'src/core/runtime/content-id.js',
-  'src/core/runtime/json-value.js',
-  'src/core/runtime/manifest-security.js',
+  'src/host/node-sea.js',
+  'src/contracts/canonical-order.js',
+  'src/contracts/content-id.js',
+  'src/contracts/json-value.js',
+  'src/contracts/manifest-security.js',
 ]);
 const testDirectories = new Set();
 

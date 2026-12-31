@@ -15,7 +15,7 @@ import {
   validateActivityProtocolComponentFrame,
   validateActivityProtocolFrame,
   validateActivityProtocolHostFrame,
-} from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const ATTEMPT_ID = 'attempt-1';

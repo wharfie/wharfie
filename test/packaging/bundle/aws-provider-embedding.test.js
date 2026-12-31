@@ -13,7 +13,7 @@ import {
   AWS_PROVIDER_EMBEDDING_POLICY,
   resolveAwsProviderEmbedding,
   withEmbeddedAwsProvider,
-} from '../../src/core/lib/esbuild.js';
+} from '../../../src/packaging/bundle/esbuild.js';
 
 const INCOMPATIBLE_MESSAGE =
   "AWS deployment support is incompatible. Install matching '@wharfie/aws@0.0.21' and '@wharfie/wharfie@0.0.21' packages and retry.";
@@ -238,16 +238,14 @@ describe('AWS provider SEA embedding boundary', () => {
       root,
       'snapshot',
       'src',
-      'core',
-      'runtime',
+      'host',
       'aws-provider-module.js',
     );
     const snapshotVersionPath = path.join(
       root,
       'snapshot',
       'src',
-      'core',
-      'lib',
+      'host',
       'version.js',
     );
     const fakeProviderRoot = path.join(root, 'node_modules', '@wharfie', 'aws');
@@ -257,8 +255,7 @@ describe('AWS provider SEA embedding boundary', () => {
       root,
       'authored',
       'src',
-      'core',
-      'runtime',
+      'host',
       'aws-provider-module.js',
     );
     try {
@@ -270,13 +267,10 @@ describe('AWS provider SEA embedding boundary', () => {
       ]);
       await Promise.all([
         fsp.copyFile(
-          path.resolve('src/core/runtime/aws-provider-module.js'),
+          path.resolve('src/host/aws-provider-module.js'),
           snapshotProviderPath,
         ),
-        fsp.copyFile(
-          path.resolve('src/core/lib/version.js'),
-          snapshotVersionPath,
-        ),
+        fsp.copyFile(path.resolve('src/host/version.js'), snapshotVersionPath),
         fsp.writeFile(
           path.join(root, 'snapshot', 'package.json'),
           `${JSON.stringify({ version: '0.0.21' })}\n`,

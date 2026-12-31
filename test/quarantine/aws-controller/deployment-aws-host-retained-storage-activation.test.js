@@ -1,14 +1,14 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   createAwsSingleNodeHostActivationRequest,
   validateAwsSingleNodeHostActivationRequest,
-} from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
 import {
   createAwsSingleNodeHostActivationKernel,
   getAwsSingleNodeHostActivationIntentId,
-} from '../../src/core/runtime/deployment-aws-host-activation.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
 import {
   AWS_SINGLE_NODE_HOST_APPLICATION_STORAGE_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_CONTROL_STORAGE_EVIDENCE_KIND,
@@ -18,14 +18,14 @@ import {
   createAwsSingleNodeHostControlStorageAdapter,
   validateAwsSingleNodeHostApplicationStorageEvidence,
   validateAwsSingleNodeHostControlStorageEvidence,
-} from '../../src/core/runtime/deployment-aws-host-retained-storage.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_SCHEMA_VERSION,
   validateAwsSingleNodeHostRuntimeIdentityEvidence,
-} from '../../src/core/runtime/deployment-aws-host-runtime-identity.js';
-import { getDeploymentServiceHealthObjectLocation } from '../../src/core/runtime/deployment-service-health.js';
-import { validateDeploymentServiceHealthObservation } from '../../src/core/runtime/deployment-service-health-s3.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-identity.js';
+import { getDeploymentServiceHealthObjectLocation } from '../../../quarantine/aws-controller/src/deployment-service-health.js';
+import { validateDeploymentServiceHealthObservation } from '../../../quarantine/aws-controller/src/deployment-service-health-s3.js';
 import {
   clone,
   expectDeepFrozen,

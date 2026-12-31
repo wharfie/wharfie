@@ -2,18 +2,18 @@
 
 import { createHash } from 'node:crypto';
 
-import { validateSha256Digest } from '../src/core/runtime/application-revision.js';
+import { validateSha256Digest } from '../src/contracts/application-revision.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../src/core/runtime/build-target.js';
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+} from '../src/contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../src/core/runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../src/core/runtime/json-value.js';
-import { assertManifestIsSecretFree } from '../src/core/runtime/manifest-security.js';
+} from '../src/contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../src/contracts/manifest-security.js';
 import {
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_DELIVERY_ASSET_NAME,
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_DELIVERY_MAX_BYTES,

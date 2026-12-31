@@ -8,7 +8,7 @@ import {
   decodeAwsSingleNodeSubnetRouteTableAssociationRouteTableResponse,
   decodeAwsSingleNodeSubnetRouteTableAssociationSubnetResponse,
   reconcileAwsSingleNodeSubnetRouteTableAssociationViews,
-} from '../../src/core/runtime/deployment-aws-subnet-route-table-association-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-subnet-route-table-association-evidence.js';
 
 const IDS = Object.freeze({
   association: 'rtbassoc-00000000000000001',

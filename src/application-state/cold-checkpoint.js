@@ -19,11 +19,11 @@ import { dirname, join, resolve, sep } from 'node:path';
 import {
   encodeRestoredPayloadId,
   RESTORED_PAYLOAD_ID_FILE,
-} from '../lib/config/local-payload-identity.js';
+} from '../storage/local-payload-identity.js';
 import {
   LocalStoreBusyError,
   acquireColdLmdbHolderLock,
-} from '../lib/db/lmdb-holder-lock.js';
+} from '../storage/lmdb-holder-lock.js';
 import { APPLICATION_STATE_SNAPSHOT_MAX_BYTES } from './application-state-snapshot.js';
 import {
   CheckpointRefusal,
@@ -31,8 +31,8 @@ import {
   checkPayloadFile,
   verifyColdHistory,
 } from './cold-checkpoint-history.js';
-import { EXECUTION_PAYLOAD_MAX_BYTES } from './execution-payload.js';
-import { createLocalAppStorageLayout } from './local-app-storage.js';
+import { EXECUTION_PAYLOAD_MAX_BYTES } from '../contracts/execution-payload.js';
+import { createLocalAppStorageLayout } from '../host/local-app-storage.js';
 
 // One uncompressed stream: control, optional state, sorted payloads, canonical
 // JSON manifest, uint32 BE manifest length. No archive-provided path or mode.

@@ -10,9 +10,9 @@ import {
   createMutableDBTestFacade,
   getAdapterMatrix,
 } from '../helpers/db-adapters.js';
-import { ActivityEffectCancelledBeforeStartError } from '../../src/core/runtime/activity-attempt.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { ActivityEffectCancelledBeforeStartError } from '../../src/contracts/activity-attempt.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   AttemptStatus,
   EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS,
@@ -24,8 +24,8 @@ import {
   RunStatus,
   createExecutionLedger,
   createManagedEffectDestinationId,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   getAttemptProjectionSortKey,
   getEffectProjectionSortKey,
@@ -33,14 +33,14 @@ import {
   getInvocationProjectionSortKey,
   getRunProjectionSortKey,
   getTransitionSortKey,
-} from '../../src/core/lib/ledger/record-key.js';
+} from '../../src/ledger/records/record-key.js';
 import {
   ManagedEffectDispatchNotAuthorizedError,
   ManagedEffectRecoveryAction,
   ManagedEffectUncertainError,
   executeManagedEffect,
   recoverStoppedManagedEffects,
-} from '../../src/core/runtime/managed-effect.js';
+} from '../../src/execution/managed-effect.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const RUN_ID = 'managed-effect-run';

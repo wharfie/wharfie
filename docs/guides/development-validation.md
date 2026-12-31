@@ -44,7 +44,7 @@ Local and release `npm run test:ci` still run one full coverage pass.
 Only superseded runs of this workflow for the same PR are cancelled.
 
 `coverage` rediscovers the complete test list and both partitions, checks the
-actual suite results and assertion counts, and requires every `src/**/*.js`
+actual suite results and assertion counts, and requires every `src/**/*.js` and `quarantine/**/*.js`
 file in **each** raw map, including untouched files. After normalizing paths,
 it merges Istanbul hits and checks the global thresholds in `package.json`
 (70% branches, 80% functions, 75% lines and statements). Missing, extra,
@@ -297,7 +297,7 @@ verifier's live READY proof and some crash-matrix reads still open it beside
 a running resident, and `verify:package:sea` prints how often
 (`applicationStateBesideHolder`). A test that keeps a read-only environment
 open blocks a resident from starting.
-`test/db/lmdb-open-choke-point.test.js` fails when a new open site appears in
+`test/storage/lmdb-open-choke-point.test.js` fails when a new open site appears in
 `src/` or `scripts/`.
 
 ## Disposable Linux service proof
@@ -406,9 +406,9 @@ seam that requires them.
 | SEA verifier typing | The program rooted at the exact files in `tsconfig.sea-verifier.json` uses `noImplicitAny: false` and `strictNullChecks: false`. Those roots and their verifier-only imports are procedural host/proof harnesses, not shipped runtime modules; library declaration checking remains enabled. | Remove each override when that exact program passes with its inherited value. New runtime code must live in a strict source program rather than expanding this exception. |
 | Native fixture declaration | Only the test TypeScript program maps the `lmdb` module to `test/types/lmdb-esm.d.ts`. The declaration checks the fixture's `open`, `get`, `put`, and `close` usage with unknown read values and explicit missing-value guards. LMDB 3.5.11's upstream declaration uses a CommonJS export assignment in an ESM package, which fails NodeNext checking. Runtime imports and the fixture's exact dependency lock are unchanged; `skipLibCheck` stays false. | Remove the test-only mapping when the pinned dependency supplies a valid NodeNext declaration, then check the fixture against that declaration. |
 | Extensionless CLI launcher | TypeScript cannot admit the extensionless npm bin file `bin/wharfie`. ESLint, CLI tests, and packed-install verification cover its import-and-error-forwarding wrapper. | Move any additional launcher logic into checked `src/` code. If the wrapper becomes more than delegation, rename it to JavaScript and update the package `bin` mapping so it enters typecheck and coverage. |
-| Native external test | `test/cli/app/kitchen-sink-native-externals.test.js` is opt-in during the ordinary Jest run and is authoritative through `npm run test:native`. | Fold it into the ordinary suite when every supported hosted runner can rebuild, load, close, and reopen the target-native dependency without host-specific process failure. |
-| Platform-conditioned tests | The conditional cases in `test/run-jest.test.js`, `test/cli/cmds/ops-resident-worker-command.test.js`, `test/cli/cmds/ops-workflow-sigkill.test.js`, `test/runtime/application-state-readiness-crash-subprocess.test.js`, `test/runtime/core-runtime-dependencies.test.js`, `test/runtime/deployment-aws-host-activation-persistence.test.js`, `test/runtime/local-service-session.test.js`, `test/runtime/managed-effect-crash-subprocess.test.js`, `test/runtime/managed-effect-settlement-crash.test.js`, `test/runtime/managed-effect-successor-crash-subprocess.test.js`, and `test/runtime/services/systemd-user-service-manager.test.js` run only on the POSIX or Linux hosts whose kernel behavior they assert. GitHub's Linux gate is authoritative for Linux cases. | Remove a condition when the behavior becomes platform-independent; add that platform to hosted CI before claiming its conditioned behavior. |
-| Coverage boundary | Jest collects coverage from `src/**/*.js`. Declarations, tests, examples, the extensionless `bin/wharfie` wrapper, and repository-only verification scripts do not count toward runtime coverage thresholds; their behavior is covered by their direct gates. | Expand the pattern or move code under `src/` before any additional JavaScript becomes part of the shipped runtime. |
+| Native external test | `test/packaging/kitchen-sink-native-externals.test.js` is opt-in during the ordinary Jest run and is authoritative through `npm run test:native`. | Fold it into the ordinary suite when every supported hosted runner can rebuild, load, close, and reopen the target-native dependency without host-specific process failure. |
+| Platform-conditioned tests | The conditional cases in `test/run-jest.test.js`, `test/cli/cmds/ops-resident-worker-command.test.js`, `test/recovery/ops-workflow-sigkill.test.js`, `test/recovery/application-state-readiness-crash-subprocess.test.js`, `test/host/core-runtime-dependencies.test.js`, `test/quarantine/aws-controller/deployment-aws-host-activation-persistence.test.js`, `test/storage/local-service-session.test.js`, `test/recovery/managed-effect-crash-subprocess.test.js`, `test/recovery/managed-effect-settlement-crash.test.js`, `test/recovery/managed-effect-successor-crash-subprocess.test.js`, and `test/service/systemd/systemd-user-service-manager.test.js` run only on the POSIX or Linux hosts whose kernel behavior they assert. GitHub's Linux gate is authoritative for Linux cases. | Remove a condition when the behavior becomes platform-independent; add that platform to hosted CI before claiming its conditioned behavior. |
+| Coverage boundary | Jest collects coverage from `src/**/*.js` and `quarantine/**/*.js`. Declarations, tests, examples, the extensionless `bin/wharfie` wrapper, and repository-only verification scripts do not count toward runtime coverage thresholds; their behavior is covered by their direct gates. | Expand the pattern or move code under `src/` before any additional JavaScript becomes part of the shipped runtime. |
 | Separate SEA proof | `verify:package:sea` is outside `test:ci` because it installs a packed tarball, constructs native executables, and runs long crash matrices. Its result counts toward the aggregate `build` check. | It may be folded into `test:ci` only if the separate timeout, failure visibility, clean packed install, and real Linux execution remain intact. |
 
 The repository-wide lint exceptions are `jsdoc/check-types`, `camelcase`, and
@@ -425,18 +425,18 @@ does not weaken an intentional fixture or subprocess boundary.
 
 Fourteen line-level `@ts-ignore` directives remain in nine files:
 
-- `test/db/contract/db-adapters-contract.test.js` contains a table-driven
+- `test/storage/db-adapters-contract.test.js` contains a table-driven
   assertion seam;
-- `src/core/lib/code-execution/worker.js` contains the text-loader import and
+- `src/execution/activities/worker.js` contains the text-loader import and
   worker-option seams;
-- `src/core/lib/db/adapters/dynamodb.js`,
-  `src/core/resources/base-resource.js`, and
-  `src/core/resources/reconcilable.js` contain legacy collection/object typing
+- `src/storage/adapters/dynamodb.js`,
+  `src/packaging/bundle/resources/base-resource.js`, and
+  `src/packaging/bundle/resources/reconcilable.js` contain legacy collection/object typing
   seams; and
-- `src/core/resources/builds/build-resource.js`,
-  `src/core/resources/builds/build-resource-group.js`,
-  `src/core/resources/builds/actor-system.js`, and
-  `src/core/resources/builds/lib/macos-signing-credentials.js` contain injected
+- `src/packaging/bundle/build-resource.js`,
+  `src/packaging/builds/build-resource-group.js`,
+  `src/packaging/builds/actor-system.js`, and
+  `src/packaging/builds/lib/macos-signing-credentials.js` contain injected
   build globals or symbol-indexed private channels.
 
 Their exit condition is a narrow declaration, guard, or typed test double that
@@ -450,9 +450,9 @@ are typed. These remaining exclusions are explicit test-harness debt:
 | File | Unchecked seam | Exit condition |
 | --- | --- | --- |
 | `test/helpers/db-adapters.js` | Recursive document maps, key schemas, and the in-memory transaction-expression emulator. | Type recursive stored values and expression evaluation, including empty/missing items. |
-| `test/runtime/reconstructed-resident-work-crossing.test.js` | Partial payload, supervisor, application-state, and resident-process doubles. | Give the scenario builders explicit state and narrow contracts for the ports each scenario exercises. |
-| `test/runtime/services/resident-coordinator-authority.test.js` | Deferred promises, timing controls, and a mutable authority protocol harness. | Type the deferred values, event states, and protocol transitions. |
-| `test/runtime/services/resident-execution-reconstruction.test.js` | Heterogeneous history builders and intentionally partial ledger/distribution doubles. | Type history variants and the exact reconstruction ports supplied by each double. |
+| `test/recovery/reconstructed-resident-work-crossing.test.js` | Partial payload, supervisor, application-state, and resident-process doubles. | Give the scenario builders explicit state and narrow contracts for the ports each scenario exercises. |
+| `test/service/resident-coordinator-authority.test.js` | Deferred promises, timing controls, and a mutable authority protocol harness. | Type the deferred values, event states, and protocol transitions. |
+| `test/service/resident-execution-reconstruction.test.js` | Heterogeneous history builders and intentionally partial ledger/distribution doubles. | Type history variants and the exact reconstruction ports supplied by each double. |
 | `test/scripts/publish-preview-release.test.js` | Malformed package fixtures and a mutable npm/GitHub command emulator. | Separate invalid external input from validated records and type the emulator's state/results. |
 | `test/scripts/run-dynamodb-coordinator-authority-live-proof.test.js` | Provider/protocol state machines and injected SDK/filesystem doubles. | Type the modeled states and the explicit provider/filesystem ports. |
 
@@ -466,7 +466,7 @@ TypeScript program does not prove that a suppressed test body was checked.
 
 The four checked programs have distinct jobs:
 
-- `tsconfig.json` checks shipped source, supported examples, and ordinary
+- `tsconfig.json` checks shipped source, quarantined modules, supported examples, and ordinary
   repository scripts.
 - `tsconfig.app-implementation.json` explicitly checks `src/app.js`; its
   same-basename declaration file would otherwise shadow the implementation.

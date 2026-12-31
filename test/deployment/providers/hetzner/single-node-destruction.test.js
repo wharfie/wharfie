@@ -1,12 +1,12 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
+import { createApplicationRevision } from '../../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../../../src/contracts/content-id.js';
 import {
   decodeHetznerPrimaryIp,
   decodeHetznerServer,
-} from '../../../../src/core/runtime/providers/hetzner/api-documents.js';
+} from '../../../../src/deployment/providers/hetzner/api-documents.js';
 import {
   HETZNER_DESTRUCTION_MAX_SETTLE_ATTEMPTS,
   HETZNER_DESTRUCTION_SETTLE_RETRY_DELAY_MILLISECONDS,
@@ -15,19 +15,19 @@ import {
   createHetznerDestructionAttempt,
   validateHetznerDeletionRecord,
   validateHetznerDestructionAttempt,
-} from '../../../../src/core/runtime/providers/hetzner/single-node-destruction.js';
-import { createHetznerSingleNodeProvisioningIntent } from '../../../../src/core/runtime/providers/hetzner/single-node-provisioning.js';
+} from '../../../../src/deployment/providers/hetzner/single-node-destruction.js';
+import { createHetznerSingleNodeProvisioningIntent } from '../../../../src/deployment/providers/hetzner/single-node-provisioning.js';
 import {
   HETZNER_SMALL_SERVER_TYPE_CANDIDATES,
   resolveHetznerSingleNodePlan,
-} from '../../../../src/core/runtime/providers/hetzner/single-node-plan.js';
-import { createSingleNodeDeploymentDesired } from '../../../../src/core/runtime/single-node-deployment-desired.js';
-import { createSingleNodeDeploymentIncarnationId } from '../../../../src/core/runtime/single-node-deployment-identity.js';
+} from '../../../../src/deployment/providers/hetzner/single-node-plan.js';
+import { createSingleNodeDeploymentDesired } from '../../../../src/deployment/single-node-deployment-desired.js';
+import { createSingleNodeDeploymentIncarnationId } from '../../../../src/deployment/single-node-deployment-identity.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../../../src/deployment/single-node-deployment-intent.js';
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',

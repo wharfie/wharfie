@@ -1,6 +1,6 @@
 import { jest } from '@jest/globals';
 
-import { createAwsSingleNodeDeploymentProvider } from '../../src/core/runtime/deployment-aws-provider.js';
+import { createAwsSingleNodeDeploymentProvider } from '../../../quarantine/aws-controller/src/deployment-aws-provider.js';
 
 /** @typedef {'resolveScope'|'resolveProviderSpec'|'validateProviderSpec'|'inspect'|'createPlan'|'executeAction'|'verifySettlement'} ProviderMethod */
 

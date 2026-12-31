@@ -3,12 +3,12 @@
 
 import { describe, expect, test } from '@jest/globals';
 
-import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../src/core/runtime/activity-protocol.js';
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../src/contracts/activity-protocol.js';
 import {
   createExecutionPayloadReference,
   encodeCanonicalJsonPayload,
   verifyExecutionPayloadReference,
-} from '../../src/core/runtime/execution-payload.js';
+} from '../../src/contracts/execution-payload.js';
 import {
   EXECUTION_LEDGER_ATTEMPT_LOG_DISCLOSURE,
   EXECUTION_LEDGER_ATTEMPT_LOG_ENTRY_ID_PREFIX,
@@ -30,8 +30,8 @@ import {
   normalizeExecutionLedgerAttemptLogEntryRecord,
   normalizeExecutionLedgerAttemptLogHeadRecord,
   parseExecutionLedgerAttemptLogEntrySortKey,
-} from '../../src/core/lib/ledger/attempt-log.js';
-import { EXECUTION_LEDGER_SCHEMA_VERSION } from '../../src/core/lib/ledger/execution-ledger-contract.js';
+} from '../../src/ledger/records/attempt-log.js';
+import { EXECUTION_LEDGER_SCHEMA_VERSION } from '../../src/ledger/records/execution-ledger-contract.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const OTHER_REVISION_ID = `wrv1_${'Q'.repeat(43)}`;

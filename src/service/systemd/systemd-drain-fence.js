@@ -1,21 +1,21 @@
 import {
   assertLocalApplicationActivationTransitionId,
   createLocalApplicationActivationTransitionId,
-} from '../../lib/db/tables/local-application-activation.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertArtifactId } from '../artifact-record.js';
-import { createCanonicalJsonSha256Id } from '../content-id.js';
-import { cloneBoundedJsonObject } from '../json-value.js';
+} from '../../ledger/local-application-activation.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
+import { assertArtifactId } from '../../contracts/artifact-record.js';
+import { createCanonicalJsonSha256Id } from '../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../contracts/json-value.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   localSessionEndpointsAbsent,
-} from '../local-service-session.js';
+} from '../../storage/local-service-session.js';
 import {
   isLocalAdmission,
   localPause,
-} from '../../lib/ledger/local-admission.js';
-import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../ledger/records/local-admission.js';
+import { createCoordinatorQuiescenceBarrier } from '../../ledger/coordinator-quiescence-barrier.js';
 
 /** @typedef {{artifactId: string, revisionId: string}} Release */
 /** @typedef {{transitionId:string, admissionVersion:number}} DrainFence */
@@ -166,7 +166,7 @@ export function nextDrainId(appId, generation, source, target) {
  * Follow only the retained receipts for this managed watermark. A later
  * manual pause/resume on the same release must invalidate the proof.
  * @param {Parameters<typeof createCoordinatorQuiescenceBarrier>[0]} control - Service store.
- * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot|null} barrier - Observed generation.
+ * @param {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot|null} barrier - Observed generation.
  * @returns {Promise<Document|null>} - Exact managed close, if any.
  */
 export async function managedClose(control, barrier) {

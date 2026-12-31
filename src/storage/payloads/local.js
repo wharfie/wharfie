@@ -11,7 +11,7 @@ import {
   encodeCanonicalJsonPayload,
   validateExecutionPayloadReference,
   verifyExecutionPayloadReference,
-} from '../../runtime/execution-payload.js';
+} from '../../contracts/execution-payload.js';
 
 /** Error raised when a referenced immutable payload cannot be read. */
 export class ExecutionPayloadStoreNotFoundError extends Error {
@@ -179,7 +179,7 @@ function getSafePayloadPath(root, key) {
  * This API intentionally has no deletion or garbage-collection operation.
  * A later retained-ledger-root reachability design must own that decision.
  * @param {{path: string, storeId: string}} options - Local durable-store inputs.
- * @returns {{storage: Readonly<{kind: 'wharfie.local-content-addressed.v1', storeId: string}>, putJson: (input: {value: unknown, payloadSchema: string}) => Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>, importBytes: (input: {reference: unknown, bytes: unknown}) => Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>, readBytes: (reference: unknown) => Promise<Buffer>, readVerified: (reference: unknown) => Promise<{reference: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, value: any}>, readJson: (reference: unknown) => Promise<any>, verify: (reference: unknown) => Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>, getPath: (reference: unknown) => string}} - Immutable payload-store API.
+ * @returns {{storage: Readonly<{kind: 'wharfie.local-content-addressed.v1', storeId: string}>, putJson: (input: {value: unknown, payloadSchema: string}) => Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>, importBytes: (input: {reference: unknown, bytes: unknown}) => Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>, readBytes: (reference: unknown) => Promise<Buffer>, readVerified: (reference: unknown) => Promise<{reference: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, value: any}>, readJson: (reference: unknown) => Promise<any>, verify: (reference: unknown) => Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>, getPath: (reference: unknown) => string}} - Immutable payload-store API.
  */
 export function createLocalExecutionPayloadStore(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -219,7 +219,7 @@ export function createLocalExecutionPayloadStore(options) {
 
   /**
    * @param {unknown} reference - Candidate reference stored in the ledger.
-   * @returns {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} - Validated reference for this exact store.
+   * @returns {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} - Validated reference for this exact store.
    */
   function normalizeLocalReference(reference) {
     const normalized = validateExecutionPayloadReference(
@@ -314,7 +314,7 @@ export function createLocalExecutionPayloadStore(options) {
    * decoded JSON to their rehashed immutable reference. Callers must use this
    * instead of separately reading and verifying mutable filesystem content.
    * @param {unknown} reference - Candidate immutable payload reference.
-   * @returns {Promise<{reference: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, value: any}>} - Rehashed and decoded payload.
+   * @returns {Promise<{reference: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, value: any}>} - Rehashed and decoded payload.
    */
   async function readVerified(reference) {
     const normalized = normalizeLocalReference(reference);
@@ -337,7 +337,7 @@ export function createLocalExecutionPayloadStore(options) {
   }
 
   /**
-   * @param {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} reference - Immutable payload reference.
+   * @param {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} reference - Immutable payload reference.
    * @param {Buffer} bytes - Exact canonical bytes to publish.
    * @returns {Promise<void>} - Resolves only after publish and read-back verification.
    */
@@ -379,7 +379,7 @@ export function createLocalExecutionPayloadStore(options) {
    * accepted only when its retained bytes verify exactly. A conflicting local
    * object is never overwritten or repaired in place.
    * @param {{reference: unknown, bytes: unknown}} input - Exact reference and bytes to import.
-   * @returns {Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>} - The independently normalized imported reference.
+   * @returns {Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>} - The independently normalized imported reference.
    */
   async function importBytes(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -447,7 +447,7 @@ export function createLocalExecutionPayloadStore(options) {
 
   /**
    * @param {{value: unknown, payloadSchema: string}} input - JSON payload and semantic schema.
-   * @returns {Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>} - Durable immutable payload reference.
+   * @returns {Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>} - Durable immutable payload reference.
    */
   async function putJson(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -493,7 +493,7 @@ export function createLocalExecutionPayloadStore(options) {
 
   /**
    * @param {unknown} reference - Candidate immutable payload reference.
-   * @returns {Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>} - Verified immutable reference.
+   * @returns {Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>} - Verified immutable reference.
    */
   async function verify(reference) {
     return (await readVerified(reference)).reference;

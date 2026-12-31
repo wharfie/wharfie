@@ -1,56 +1,56 @@
 import { Command } from 'commander';
-import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+import { createCoordinatorQuiescenceBarrier } from '../ledger/coordinator-quiescence-barrier.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
-import { inspectScheduleHandoff } from '../../lib/db/tables/local-schedule-handoff.js';
-import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../ledger/schedule-control.js';
+import { inspectScheduleHandoff } from '../ledger/local-schedule-handoff.js';
+import { RunStatus } from '../ledger/records/execution-ledger-contract.js';
 import {
   admissionRequestId,
   localPause,
   selectedLocalRevision,
-} from '../../lib/ledger/local-admission.js';
-import { createScheduleOccurrenceId } from '../../lib/ledger/schedule-occurrence.js';
-import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
-import { compareCanonicalStrings } from '../canonical-order.js';
+} from '../ledger/records/local-admission.js';
+import { createScheduleOccurrenceId } from '../ledger/records/schedule-occurrence.js';
+import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
+import { compareCanonicalStrings } from '../contracts/canonical-order.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
-} from '../local-service-session.js';
-import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
+} from '../storage/local-service-session.js';
+import { resolveManifestScheduleBindings } from '../execution/manifest-schedule-binding.js';
 import {
   SCHEDULE_MINUTE_MS,
   SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
   findDueScheduleOccurrences,
   nearbyScheduleMinute,
-} from '../schedule-definition.js';
-import { LOCAL_ADMISSION_COMMAND } from '../services/local-admission.js';
-import { inspectLocalApplicationQuiescence } from '../services/local-application-quiescence.js';
-import { readRunNowRun } from '../services/resident-run-now.js';
-import { verifyCoalescedRunStatus } from '../services/resident-schedule-observer.js';
+} from '../contracts/schedule-definition.js';
+import { LOCAL_ADMISSION_COMMAND } from '../service/local-admission.js';
+import { inspectLocalApplicationQuiescence } from '../service/local-application-quiescence.js';
+import { readRunNowRun } from '../service/resident-run-now.js';
+import { verifyCoalescedRunStatus } from '../service/resident-schedule-observer.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import { describeWorkerStartup } from './execution-timing.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
-} from './execution-ledger-store.js';
+} from '../service/execution-ledger-store.js';
 import {
   LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
   LocalOwnerCommandError,
   sendLocalOwnerCommand,
-} from './local-owner-command.js';
+} from '../service/local-owner-command.js';
 
 /**
  * Never expose a sealed input or infer an admission from the cron expression.
  * The last matching slot is shown only with its retained occurrence record.
  * @param {ReturnType<typeof createScheduleControl> | null} store - Read-only schedule store, or confirmed absent.
- * @param {import('../manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
+ * @param {import('../execution/manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
  * @param {number} minute - Observed UTC minute.
  * @param {boolean} [carry] - The reviewed handoff preserves this calendar.
- * @param {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore | null} [ledger] - For operator status, verify the run holding this cursor.
+ * @param {import('../ledger/execution-ledger.js').ExecutionLedgerStore | null} [ledger] - For operator status, verify the run holding this cursor.
  * @returns {Promise<Record<string, any>>} - Redacted scheduling evidence.
  */
 export async function inspectScheduleWindow(
@@ -206,7 +206,7 @@ export async function inspectScheduleWindow(
  * Inspect a retained pause even with the worker stopped. Mutations always
  * require the live, exact resident. A lost reply never authorizes fallback to
  * a direct store write or an unreviewed generation.
- * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Selected sealed app.
+ * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Selected sealed app.
  * @param {'pause'|'resume'|'status'|'handoff'} action - Operation.
  * @param {{ifVersion?: string, fromRevision?: string, resetSchedule?: string[], timing?: boolean}} flags - Reviewed generation and handoff policy.
  * @returns {Promise<Record<string, any>>} - Redacted report or receipt.
@@ -316,9 +316,9 @@ async function operate(execution, action, flags) {
 }
 
 /**
- * @param {{db: import('../../lib/db/base.js').DBClient, tableName: string}} context - Exact control store.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string}} context - Exact control store.
  * @param {string} sessionRoot - Packaged or source session root.
- * @param {import('../../lib/ledger/local-admission.js').AdmissionChange} request - Reviewed intent.
+ * @param {import('../ledger/records/local-admission.js').AdmissionChange} request - Reviewed intent.
  * @param {string} [artifactId] - Required installed artifact for service changes.
  * @returns {Promise<Record<string, any>>} - Authenticated generation receipt.
  */

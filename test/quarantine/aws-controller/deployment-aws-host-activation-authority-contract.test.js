@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_AUTHORITY_RECORD_KIND,
   AWS_SINGLE_NODE_HOST_ACTIVATION_AUTHORITY_STORAGE_SCHEMA_VERSION,
@@ -9,14 +9,14 @@ import {
   isAwsSingleNodeHostActivationRequestAuthorizedByHead,
   validateAwsSingleNodeHostActivationAuthorityRecord,
   validateAwsSingleNodeHostActivationHeadRecord,
-} from '../../src/core/runtime/deployment-aws-host-activation-authority-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-activation-authority-contract.js';
 import {
   getDeploymentControlHeadRecordKey,
   getDeploymentControlHostActivationAuthorityRecordKey,
-} from '../../src/core/runtime/deployment-control-table.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { createDeploymentResourceBinding } from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-control-table.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { createDeploymentResourceBinding } from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 import {
   clone,
   expectDeepFrozen,

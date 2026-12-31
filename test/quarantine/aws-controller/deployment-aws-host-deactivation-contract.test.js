@@ -1,6 +1,6 @@
 import { describe, expect, test } from '@jest/globals';
 
-import { createAwsSingleNodeDesiredResourceTargetCatalog } from '../../src/core/runtime/deployment-aws-desired-resource-targets.js';
+import { createAwsSingleNodeDesiredResourceTargetCatalog } from '../../../quarantine/aws-controller/src/deployment-aws-desired-resource-targets.js';
 import {
   AWS_SINGLE_NODE_HOST_DEACTIVATION_RECEIPT_ID_DOMAIN,
   AWS_SINGLE_NODE_HOST_DEACTIVATION_RECEIPT_ID_PREFIX,
@@ -18,16 +18,16 @@ import {
   validateAwsSingleNodeHostDeactivationReceiptContext,
   validateAwsSingleNodeHostDeactivationRequest,
   validateAwsSingleNodeHostDeactivationRequestContext,
-} from '../../src/core/runtime/deployment-aws-host-deactivation-contract.js';
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-deactivation-contract.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_GID,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID,
-} from '../../src/core/runtime/deployment-aws-host-runtime-account.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
-import { createDeploymentPlan } from '../../src/core/runtime/deployment-plan.js';
-import { getAwsSingleNodeResourceDestroyOrder } from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-account.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
+import { createDeploymentPlan } from '../../../quarantine/aws-controller/src/deployment-plan.js';
+import { getAwsSingleNodeResourceDestroyOrder } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 import {
   IDS,
   clone,

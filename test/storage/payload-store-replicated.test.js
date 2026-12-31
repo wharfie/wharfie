@@ -11,7 +11,7 @@ import {
   ExecutionPayloadStoreIntegrityError,
   ExecutionPayloadStoreNotFoundError,
   createLocalExecutionPayloadStore,
-} from '../../src/core/lib/payload-store/local.js';
+} from '../../src/storage/payloads/local.js';
 import {
   EXECUTION_PAYLOAD_DISTRIBUTION_ID_PREFIX,
   EXECUTION_PAYLOAD_DISTRIBUTION_KIND,
@@ -19,7 +19,7 @@ import {
   assertReplicatedExecutionPayloadStore,
   createReplicatedExecutionPayloadStore,
   normalizeExecutionPayloadDistributionIdentity,
-} from '../../src/core/lib/payload-store/replicated.js';
+} from '../../src/storage/payloads/replicated.js';
 
 const PAYLOAD_SCHEMA = 'wharfie.execution.activity-evidence.v1';
 const STORE_ID = 'shared-execution-payloads';

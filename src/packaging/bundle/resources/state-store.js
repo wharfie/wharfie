@@ -1,8 +1,8 @@
-import { createStateTable } from '../tables/state.js';
+import { createStateTable } from './state-table.js';
 import {
   createStateDBClient,
   resolveStateAdapterName,
-} from '../../config/db.js';
+} from '../../../storage/db.js';
 
 /**
  * Singleton state store used by the actor runtime.
@@ -19,7 +19,7 @@ import {
  * so they behave as in-memory stores by default.
  */
 
-/** @type {import('../base.js').DBClient | undefined} */
+/** @type {import('../../../storage/base.js').DBClient | undefined} */
 let _db;
 /** @type {ReturnType<typeof createStateTable> | undefined} */
 let _store;

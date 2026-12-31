@@ -11,11 +11,11 @@ import {
   verifierChildStatuses,
   verifyPackageSeaArtifactHandoff,
 } from '../../scripts/package-sea-verification.js';
-import { getPackageArtifactFileName } from '../../src/cli/app/package-artifact-file-name.js';
-import { createApplicationPackageReceipt } from '../../src/cli/app/package-command-receipt.js';
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import { getPackageArtifactFileName } from '../../src/packaging/application/package-artifact-file-name.js';
+import { createApplicationPackageReceipt } from '../../src/packaging/application/package-command-receipt.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 
 const APP_ID = 'package-sea-verifier';
 const TARGET = Object.freeze({

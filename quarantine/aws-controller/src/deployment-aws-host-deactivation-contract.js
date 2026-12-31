@@ -2,16 +2,16 @@
 
 import nodePath from 'node:path';
 
-import { assertApplicationRevisionId } from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
+import { assertApplicationRevisionId } from '../../../src/contracts/application-revision.js';
+import { assertArtifactId } from '../../../src/contracts/artifact-record.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_PREFIX,
   validateAwsSingleNodeHostActivationRequest,
@@ -63,21 +63,21 @@ import {
   DEPLOYMENT_PLAN_ID_PREFIX,
   validateDeploymentPlan,
 } from './deployment-plan.js';
-import { DEPLOYMENT_PROFILE_ID_PREFIX } from './deployment-profile.js';
+import { DEPLOYMENT_PROFILE_ID_PREFIX } from '../../../src/deployment/deployment-profile.js';
 import {
   PROVIDER_SCOPE_ID_PREFIX,
   assertDeploymentInstanceId,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_RESOURCE_BINDING_ID_PREFIX,
   assertDeploymentIncarnationId,
 } from './deployment-resource-binding.js';
-import { DEPLOYMENT_REVISION_ID_PREFIX } from './deployment-revision.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { createLocalAppStorageLayout } from './local-app-storage.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
-import { createSystemdUserServiceLayout } from './services/systemd-user-service.js';
+import { DEPLOYMENT_REVISION_ID_PREFIX } from '../../../src/deployment/deployment-revision.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { createLocalAppStorageLayout } from '../../../src/host/local-app-storage.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
+import { createSystemdUserServiceLayout } from '../../../src/service/systemd/systemd-user-service.js';
 
 export const AWS_SINGLE_NODE_HOST_DEACTIVATION_REQUEST_SCHEMA_VERSION = 2;
 export const AWS_SINGLE_NODE_HOST_DEACTIVATION_REQUEST_KIND =

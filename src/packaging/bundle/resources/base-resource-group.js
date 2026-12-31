@@ -9,7 +9,7 @@ import { createResourceScope } from './runtime-config.js';
  * @property {string} [parent] - parent.
  * @property {Reconcilable.Status} [status] - status.
  * @property {Reconcilable[]} [dependsOn] - dependsOn.
- * @property {Object<string, any> & import('../actors/typedefs.js').SharedProperties} properties - properties.
+ * @property {Object<string, any> & import('./typedefs.js').SharedProperties} properties - properties.
  * @property {Object<string, BaseResource | BaseResourceGroup>} [resources] - resources.
  * @property {any} [stateDB] - Scoped state store.
  * @property {import('node:events').EventEmitter} [emitter] - Scoped telemetry emitter.
@@ -195,7 +195,7 @@ class BaseResourceGroup extends BaseResource {
   }
 
   /**
-   * @returns {import('../actors/typedefs.js').SerializedBaseResourceGroup} - Result.
+   * @returns {import('./typedefs.js').SerializedBaseResourceGroup} - Result.
    */
   serialize() {
     return {

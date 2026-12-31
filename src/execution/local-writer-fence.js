@@ -2,7 +2,7 @@ import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
-} from '../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/records/execution-ledger-contract.js';
 
 /** @typedef {{allows: (activityId: string) => boolean, refresh: (runId: string) => Promise<void>}} LocalWriterFence */
 
@@ -11,7 +11,7 @@ import {
  * admission, then refresh each touched run before selecting another. A
  * STARTED locator may sort *after* an already queued conflicting writer.
  * Never depend on ready order, or infer safety from an empty ready queue.
- * @param {import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger - Exclusively owned ledger.
+ * @param {import('../ledger/execution-ledger.js').ExecutionLedgerStore} ledger - Exclusively owned ledger.
  * @param {Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>} identity - Sealed application.
  * @returns {Promise<LocalWriterFence | undefined>} - Session-local dispatch gate for opted-in manifests.
  */

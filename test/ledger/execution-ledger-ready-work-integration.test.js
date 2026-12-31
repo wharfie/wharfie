@@ -8,15 +8,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createLMDBDB, getAdapterMatrix } from '../helpers/db-adapters.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
-import { createExecutionLedger as createProductionExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
+import { createExecutionLedger as createProductionExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   ExecutionLedgerReadyWorkKind,
   createExecutionLedgerReadyWorkRecord,
   createExecutionLedgerReadyWorkScope,
   getExecutionLedgerReadyWorkSortKey,
-} from '../../src/core/lib/ledger/ready-work.js';
+} from '../../src/ledger/records/ready-work.js';
 
 const APP_ID = 'ready-work-app';
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
@@ -958,7 +958,7 @@ for (const adapter of getAdapterMatrix()) {
         let failNextTransaction = true;
         const failingDb = {
           ...db,
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params - Rejected transaction. */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params - Rejected transaction. */
           async transactionWrite(params) {
             if (failNextTransaction) {
               failNextTransaction = false;

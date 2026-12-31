@@ -15,7 +15,7 @@ import {
   normalizeManagedEffectSuccessorPolicy,
   normalizeManagedEffectSuccessorSource,
   normalizeManagedEffectSuccessorTarget,
-} from '../../src/core/lib/ledger/managed-effect-successor-contract.js';
+} from '../../src/ledger/records/managed-effect-successor-contract.js';
 
 const APP_ID = 'successor-app';
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;

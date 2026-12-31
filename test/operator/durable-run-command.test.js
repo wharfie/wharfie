@@ -12,20 +12,20 @@ import {
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { createProgram as createPackagedOperatorProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
-import { createPackagedDurableRunCommand } from '../../src/core/resources/builds/actor-system-cli/control_cmds/run.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
+import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
+import { createPackagedDurableRunCommand } from '../../src/cli/packaged/control_cmds/run.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 import {
   createDurableRunCommand,
   createForegroundCancellation,
-} from '../../src/core/runtime/operator/durable-run-command.js';
-import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/operator/durable-run-command.js';
+import { createManualLedgerRunId } from '../../src/execution/manual-ledger-run.js';
 
 const sourceRunCommand = createSourceDurableRunCommand();
 
@@ -44,7 +44,7 @@ function digest(value) {
   };
 }
 
-/** @returns {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} - Valid embedded execution fixture. */
+/** @returns {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} - Valid embedded execution fixture. */
 function makeEmbeddedExecution() {
   const contract = {
     schemaVersion: 4,
@@ -135,7 +135,7 @@ describe('shared durable run command', () => {
     const loadExecution = jest.fn(async () => ({ execution, cleanup }));
     const runActivity = jest.fn(
       async (
-        /** @type {Parameters<typeof import('../../src/core/runtime/durable-activity-host.js').runLocalDurableManifestActivity>[0]} */ _request,
+        /** @type {Parameters<typeof import('../../src/service/durable-activity-host.js').runLocalDurableManifestActivity>[0]} */ _request,
       ) => ({
         appId,
         revisionId,
@@ -627,7 +627,7 @@ describe('shared durable run command', () => {
     const cleanup = jest.fn(async () => undefined);
     const runActivity = jest.fn(
       async (
-        /** @type {Parameters<typeof import('../../src/core/runtime/durable-activity-host.js').runLocalDurableManifestActivity>[0]} */ _request,
+        /** @type {Parameters<typeof import('../../src/service/durable-activity-host.js').runLocalDurableManifestActivity>[0]} */ _request,
       ) => {
         throw new Error('host failed');
       },

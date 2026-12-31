@@ -4,7 +4,7 @@ import {
   NATIVE_JSON_MAX_BYTES,
   parseLosslessJson,
   parseNativeJson,
-} from '../../src/core/lib/code-execution/native-json.js';
+} from '../../src/execution/activities/native-json.js';
 
 const encode = (/** @type {string} */ text) => new TextEncoder().encode(text);
 

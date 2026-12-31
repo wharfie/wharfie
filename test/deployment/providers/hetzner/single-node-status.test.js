@@ -1,11 +1,11 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
+import { sha256Base64Url } from '../../../../src/contracts/content-id.js';
 
 const JOURNAL_IMPORT =
-  '../../../../src/core/runtime/single-node-deployment-journal.js';
+  '../../../../src/deployment/single-node-deployment-journal.js';
 const STATUS_IMPORT =
-  '../../../../src/core/runtime/providers/hetzner/single-node-status.js';
+  '../../../../src/deployment/providers/hetzner/single-node-status.js';
 
 /** @type {jest.Mock<(value: unknown) => Readonly<Record<string, any>>>} */
 const validateSingleNodeDeploymentJournal = jest.fn(

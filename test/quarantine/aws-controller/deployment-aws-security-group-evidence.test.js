@@ -1,7 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_BASE_TAGS,
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,
@@ -16,13 +16,13 @@ import {
   decodeAwsSingleNodeSecurityGroupDiscoveryPage,
   decodeAwsSingleNodeSecurityGroupIdentity,
   getAwsSingleNodeSecurityGroupStateDigest,
-} from '../../src/core/runtime/deployment-aws-security-group-evidence.js';
-import { getAwsSingleNodeSecurityGroupStateDigest as getResourceSecurityGroupStateDigest } from '../../src/core/runtime/deployment-aws-security-group-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-security-group-evidence.js';
+import { getAwsSingleNodeSecurityGroupStateDigest as getResourceSecurityGroupStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-security-group-resource.js';
 import {
   AwsTaggedEc2EvidenceConflictError,
   AwsTaggedEc2EvidenceTransientError,
   AwsTaggedEc2EvidenceUnknownError,
-} from '../../src/core/runtime/deployment-aws-tagged-ec2-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-tagged-ec2-evidence.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

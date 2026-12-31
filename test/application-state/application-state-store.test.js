@@ -17,14 +17,14 @@ import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
   resolveApplicationStateAdapterName,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   assertApplicationStateStoreIsolation,
   openApplicationStateDB,
   resolveApplicationStateStoreConfiguration,
   validateApplicationStateStoreConfiguration,
   withApplicationStateDB,
-} from '../../src/core/runtime/application-state-store.js';
+} from '../../src/application-state/application-state-store.js';
 
 /** @type {string[]} */
 const temporaryDirectories = [];

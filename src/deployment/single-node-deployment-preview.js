@@ -3,14 +3,17 @@
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from './application-revision.js';
-import { ARTIFACT_ID_PREFIX, assertArtifactId } from './artifact-record.js';
-import { validateBuildTarget } from './build-target.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../contracts/application-revision.js';
+import {
+  ARTIFACT_ID_PREFIX,
+  assertArtifactId,
+} from '../contracts/artifact-record.js';
+import { validateBuildTarget } from '../contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 import { validateAwsSingleNodePlan } from './providers/aws/single-node-plan.js';
 import { validateHetznerSingleNodePlan } from './providers/hetzner/single-node-plan.js';
 import {

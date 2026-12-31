@@ -6,26 +6,26 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
-import { createProgram as createPackagedOperatorProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
-import { createPackagedDurableSubmitCommand } from '../../src/core/resources/builds/actor-system-cli/control_cmds/submit.js';
-import { createPackagedDurableWorkerCommand } from '../../src/core/resources/builds/actor-system-cli/control_cmds/worker.js';
+import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
+import { createPackagedDurableSubmitCommand } from '../../src/cli/packaged/control_cmds/submit.js';
+import { createPackagedDurableWorkerCommand } from '../../src/cli/packaged/control_cmds/worker.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { createDurableSubmitCommand } from '../../src/core/runtime/operator/durable-submit-command.js';
-import { createDurableWorkerCommand } from '../../src/core/runtime/operator/durable-worker-command.js';
-import { LocalOwnerCommandError } from '../../src/core/runtime/operator/local-owner-command.js';
-import { WorkerTerminationUnconfirmed } from '../../src/core/runtime/activity-worker-guard.js';
-import { LocalServiceSessionEndpointError } from '../../src/core/runtime/local-service-session.js';
-import { ResidentScheduleOwnershipLostError } from '../../src/core/runtime/services/resident-schedule-observer.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
+import { createDurableSubmitCommand } from '../../src/operator/durable-submit-command.js';
+import { createDurableWorkerCommand } from '../../src/operator/durable-worker-command.js';
+import { LocalOwnerCommandError } from '../../src/service/local-owner-command.js';
+import { WorkerTerminationUnconfirmed } from '../../src/execution/activity-worker-guard.js';
+import { LocalServiceSessionEndpointError } from '../../src/storage/local-service-session.js';
+import { ResidentScheduleOwnershipLostError } from '../../src/service/resident-schedule-observer.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
-import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/contracts/application-revision.js';
+import { createManualLedgerRunId } from '../../src/execution/manual-ledger-run.js';
 
 const sourceOps = createSourceOpsCommand();
 
@@ -38,7 +38,7 @@ const TARGET = Object.freeze({
 
 /**
  * @param {string} value - Digest source bytes.
- * @returns {import('../../src/core/runtime/application-revision.js').Sha256Digest} - Test SHA-256 digest.
+ * @returns {import('../../src/contracts/application-revision.js').Sha256Digest} - Test SHA-256 digest.
  */
 function digest(value) {
   return {
@@ -48,7 +48,7 @@ function digest(value) {
 }
 
 /**
- * @returns {Extract<import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution, {kind: 'embedded'}>} - Valid embedded test execution.
+ * @returns {Extract<import('../../src/service/durable-activity-host.js').ManifestActivityExecution, {kind: 'embedded'}>} - Valid embedded test execution.
  */
 function makeEmbeddedExecution() {
   const contract = {
@@ -167,7 +167,7 @@ describe('resident activity operator commands', () => {
     const runId = createManualLedgerRunId({ appId, idempotencyKey });
     const cleanup = jest.fn(async () => undefined);
     const submit = jest.fn(
-      /** @type {import('../../src/core/runtime/operator/durable-submit-command.js').ResidentActivitySubmit} */
+      /** @type {import('../../src/operator/durable-submit-command.js').ResidentActivitySubmit} */
       (
         async () => ({
           accepted: true,
@@ -189,7 +189,7 @@ describe('resident activity operator commands', () => {
       success: jest.fn(),
       failure: jest.fn(),
     };
-    /** @type {import('../../src/core/runtime/operator/durable-submit-command.js').DurableSubmitProcess} */
+    /** @type {import('../../src/operator/durable-submit-command.js').DurableSubmitProcess} */
     const processRef = { exitCode: undefined };
     const command = createDurableSubmitCommand({
       loadExecution: async () => ({ execution, cleanup }),
@@ -309,7 +309,7 @@ describe('resident activity operator commands', () => {
     const runId = createManualLedgerRunId({ appId, idempotencyKey });
     const json = jest.fn();
     const failure = jest.fn();
-    /** @type {import('../../src/core/runtime/operator/durable-submit-command.js').DurableSubmitProcess} */
+    /** @type {import('../../src/operator/durable-submit-command.js').DurableSubmitProcess} */
     const processRef = { exitCode: undefined };
     const command = createDurableSubmitCommand({
       loadExecution: async () => ({ execution }),
@@ -484,7 +484,7 @@ describe('resident activity operator commands', () => {
     const runId = createManualLedgerRunId({ appId, idempotencyKey });
     const json = jest.fn();
     const failure = jest.fn();
-    /** @type {import('../../src/core/runtime/operator/durable-submit-command.js').DurableSubmitProcess} */
+    /** @type {import('../../src/operator/durable-submit-command.js').DurableSubmitProcess} */
     const processRef = { exitCode: undefined };
     const command = createDurableSubmitCommand({
       loadExecution: async () => ({ execution }),
@@ -543,7 +543,7 @@ describe('resident activity operator commands', () => {
     const json = jest.fn();
     const failure = jest.fn();
     const loadExecution = jest.fn(async () => ({ execution }));
-    /** @type {import('../../src/core/runtime/operator/durable-submit-command.js').DurableSubmitProcess} */
+    /** @type {import('../../src/operator/durable-submit-command.js').DurableSubmitProcess} */
     const processRef = { exitCode: undefined };
     const command = createDurableSubmitCommand({
       loadExecution,
@@ -580,12 +580,12 @@ describe('resident activity operator commands', () => {
     const cleanup = jest.fn(async () => {
       order.push('cleanup');
     });
-    /** @type {EventEmitter & import('../../src/core/runtime/operator/durable-worker-command.js').DurableWorkerProcess} */
+    /** @type {EventEmitter & import('../../src/operator/durable-worker-command.js').DurableWorkerProcess} */
     const processRef = Object.assign(new EventEmitter(), {
       exitCode: undefined,
     });
     const runWorker = jest.fn(
-      /** @type {import('../../src/core/runtime/operator/durable-worker-command.js').ResidentActivityWorkerRunner} */
+      /** @type {import('../../src/operator/durable-worker-command.js').ResidentActivityWorkerRunner} */
       (
         async ({ signal }) => {
           order.push('worker-started');

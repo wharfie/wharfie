@@ -10,7 +10,7 @@ import {
   EXECUTION_LEDGER_HISTORY_PAGE_SCHEMA_VERSION,
   createExecutionLedgerHistoryCommand,
   listExecutionLedgerRuns,
-} from '../../src/core/runtime/operator/execution-ledger-history-command.js';
+} from '../../src/operator/execution-ledger-history-command.js';
 
 const APP_ID = 'history-command-demo';
 const OTHER_APP_ID = 'other-history-command-demo';

@@ -1,53 +1,53 @@
 import { expect } from '@jest/globals';
 
-import { createLedgerServiceId } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { compareCanonicalStrings } from '../../../src/core/runtime/canonical-order.js';
+import { createLedgerServiceId } from '../../../../src/ledger/ledger-service-lifecycle.js';
+import { compareCanonicalStrings } from '../../../../src/contracts/canonical-order.js';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
-} from '../../../src/core/runtime/content-id.js';
-import { getAwsSingleNodeDefaultIpv4RouteProviderResourceId } from '../../../src/core/runtime/deployment-aws-default-ipv4-route-resource.js';
-import { createAwsSingleNodeDesiredResourceTargetCatalog } from '../../../src/core/runtime/deployment-aws-desired-resource-targets.js';
+} from '../../../../src/contracts/content-id.js';
+import { getAwsSingleNodeDefaultIpv4RouteProviderResourceId } from '../../../../quarantine/aws-controller/src/deployment-aws-default-ipv4-route-resource.js';
+import { createAwsSingleNodeDesiredResourceTargetCatalog } from '../../../../quarantine/aws-controller/src/deployment-aws-desired-resource-targets.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_RECEIPT_ID_DOMAIN,
   AWS_SINGLE_NODE_HOST_ACTIVATION_RECEIPT_ID_PREFIX,
   AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_DOMAIN,
   AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_PREFIX,
-} from '../../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { getAwsSingleNodeInternetGatewayAttachmentProviderResourceId } from '../../../src/core/runtime/deployment-aws-internet-gateway-attachment-resource.js';
+} from '../../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { getAwsSingleNodeInternetGatewayAttachmentProviderResourceId } from '../../../../quarantine/aws-controller/src/deployment-aws-internet-gateway-attachment-resource.js';
 import {
   decodeAwsSingleNodeManagedArtifactHead,
   getAwsSingleNodeManagedArtifactStateDigest,
-} from '../../../src/core/runtime/deployment-aws-managed-artifact-evidence.js';
+} from '../../../../quarantine/aws-controller/src/deployment-aws-managed-artifact-evidence.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../../src/core/runtime/deployment-aws-provider-spec.js';
+} from '../../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
 import {
   getAwsSingleNodeManagedArtifactObjectLocation,
   getAwsSingleNodeRuntimeAssociationProviderResourceId,
   getAwsSingleNodeRuntimePolicyProviderResourceId,
-} from '../../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
-import { getAwsSingleNodeSubnetRouteTableAssociationProviderResourceId } from '../../../src/core/runtime/deployment-aws-subnet-route-table-association-resource.js';
-import { getAwsSingleNodeVolumeAttachmentProviderResourceId } from '../../../src/core/runtime/deployment-aws-volume-attachment-resource.js';
-import { createDeploymentHead } from '../../../src/core/runtime/deployment-head.js';
-import { createDeploymentPlan } from '../../../src/core/runtime/deployment-plan.js';
+} from '../../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
+import { getAwsSingleNodeSubnetRouteTableAssociationProviderResourceId } from '../../../../quarantine/aws-controller/src/deployment-aws-subnet-route-table-association-resource.js';
+import { getAwsSingleNodeVolumeAttachmentProviderResourceId } from '../../../../quarantine/aws-controller/src/deployment-aws-volume-attachment-resource.js';
+import { createDeploymentHead } from '../../../../quarantine/aws-controller/src/deployment-head.js';
+import { createDeploymentPlan } from '../../../../quarantine/aws-controller/src/deployment-plan.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../../src/core/runtime/deployment-profile.js';
+} from '../../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
-} from '../../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../../src/core/runtime/deployment-resource-binding.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../src/core/runtime/deployment-resource-graph.js';
-import { validateDeploymentRevision } from '../../../src/core/runtime/deployment-revision.js';
-import { createDeploymentServiceHealthReceipt } from '../../../src/core/runtime/deployment-service-health.js';
+} from '../../../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../../quarantine/aws-controller/src/deployment-resource-graph.js';
+import { validateDeploymentRevision } from '../../../../src/deployment/deployment-revision.js';
+import { createDeploymentServiceHealthReceipt } from '../../../../quarantine/aws-controller/src/deployment-service-health.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

@@ -6,17 +6,17 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
 import {
   ResidentReplacementInputStoreIntegrityError,
   ResidentReplacementInputStoreNotFoundError,
   createLocalResidentReplacementInputStore,
-} from '../../src/core/lib/replacement-input-store/local.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/service/replacement-input-store-local.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createResidentReplacementInputReceipt,
   encodeResidentReplacementInputReceipt,
-} from '../../src/core/runtime/resident-replacement-input.js';
+} from '../../src/service/resident-replacement-input.js';
 import { createTestApplicationStateTransport } from '../helpers/application-state-snapshot.js';
 
 const APP_ID = 'replacement-store-app';

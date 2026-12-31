@@ -2,15 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 
-import { assertDomainSeparatedSha256Id } from '../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../runtime/json-value.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 import {
   RESIDENT_REPLACEMENT_INPUT_MAX_BYTES,
   RESIDENT_REPLACEMENT_INPUT_RECEIPT_ID_PREFIX,
   decodeResidentReplacementInputReceipt,
   encodeResidentReplacementInputReceipt,
   validateResidentReplacementInputReceipt,
-} from '../../runtime/resident-replacement-input.js';
+} from './resident-replacement-input.js';
 
 const RECEIPT_DIRECTORY = 'receipts';
 const STORE_OPTIONS_MAX_BYTES = 8 * 1024;

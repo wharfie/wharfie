@@ -6,18 +6,18 @@ import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../../src/storage/adapters/vanilla.js';
 import {
   LocalApplicationActivationOutcome,
   LocalApplicationActivationPhase,
   createLocalApplicationActivation,
-} from '../../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../../src/ledger/local-application-activation.js';
 import {
   LOCAL_APPLICATION_SYSTEMD_ACTIVATION_RESULT_KIND,
   LocalApplicationSystemdActivationRequestStatus,
   LocalApplicationSystemdActivationSettledOutcome,
   createLocalApplicationSystemdActivation,
-} from '../../../src/core/runtime/services/local-application-systemd-activation.js';
+} from '../../../src/service/systemd/local-application-systemd-activation.js';
 
 const APP_ID = 'systemd-activation-app';
 const TABLE_NAME = 'systemd-activation-test';

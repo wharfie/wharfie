@@ -3,15 +3,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
-import { CONDITION_TYPE } from '../../src/core/lib/db/base.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import { CONDITION_TYPE } from '../../src/storage/base.js';
 import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityFence,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceAdmissionFence } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceAdmissionFence } from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   ExecutionLedgerConflictError,
   ExecutionLedgerTransitionConflictError,
@@ -19,30 +19,30 @@ import {
   createExecutionLedger,
   extendExecutionLedgerTransactionFences,
   prepareExecutionLedgerCoordinatorAuthorityBinding,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { getLocalApplicationRunCreationFence } from '../../src/core/lib/db/tables/local-application-activation.js';
-import { createExecutionLedgerReadyWorkRecord } from '../../src/core/lib/ledger/ready-work.js';
+} from '../../src/ledger/execution-ledger.js';
+import { getLocalApplicationRunCreationFence } from '../../src/ledger/local-application-activation.js';
+import { createExecutionLedgerReadyWorkRecord } from '../../src/ledger/records/ready-work.js';
 import {
   getAttemptProjectionSortKey,
   getRunHeadSortKey,
-} from '../../src/core/lib/ledger/record-key.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/records/record-key.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS,
   APPLICATION_STATE_RECONCILIATION_VERIFIER_DESCRIPTOR,
-} from '../../src/core/runtime/effects/application-state.js';
+} from '../../src/ledger/destinations/application-state-effect.js';
 import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectReconciliationCatalog,
-} from '../../src/core/runtime/effects/builtin-catalog.js';
+} from '../../src/execution/builtin-catalog.js';
 import {
   createMutableDBTestFacade,
   getAdapterMatrix,
 } from '../helpers/db-adapters.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DB */
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionWriteParams} Transaction */
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionConditionCheck} Check */
+/** @typedef {import('../../src/storage/base.js').DBClient} DB */
+/** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
+/** @typedef {import('../../src/storage/base.js').TransactionConditionCheck} Check */
 /** @typedef {ReturnType<typeof createExecutionLedger>} Ledger */
 
 // Each case runs serially on all three stores, including the real native adapter.

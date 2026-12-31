@@ -1,13 +1,13 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
 const INTENT_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-provisioning-intent.js';
+  '../../../../src/deployment/providers/aws/single-node-provisioning-intent.js';
 const EVIDENCE_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-evidence.js';
+  '../../../../src/deployment/providers/aws/single-node-evidence.js';
 const DESTRUCTION_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-destruction.js';
+  '../../../../src/deployment/providers/aws/single-node-destruction.js';
 const JOURNAL_EVIDENCE_IMPORT =
-  '../../../../src/core/runtime/providers/aws/single-node-journal-evidence.js';
+  '../../../../src/deployment/providers/aws/single-node-journal-evidence.js';
 
 /** @type {jest.Mock<(value: unknown) => Readonly<Record<string, any>>>} */
 const validateAwsSingleNodeProvisioningIntent = jest.fn((value) => {
@@ -42,9 +42,9 @@ const {
   createAwsSingleNodeResourceIdentity,
   createAwsSingleNodeRunInstancesClientToken,
 } =
-  await import('../../../../src/core/runtime/providers/aws/resource-identity.js');
+  await import('../../../../src/deployment/providers/aws/resource-identity.js');
 const { AWS_SINGLE_NODE_PRIMARY_NETWORK_INTERFACE_DESCRIPTION } =
-  await import('../../../../src/core/runtime/providers/aws/single-node-requests.js');
+  await import('../../../../src/deployment/providers/aws/single-node-requests.js');
 jest.unstable_mockModule(EVIDENCE_IMPORT, () => ({
   ...evidence,
   inspectAwsSingleNodeEmptyCompute,

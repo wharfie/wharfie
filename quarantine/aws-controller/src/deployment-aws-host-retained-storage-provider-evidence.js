@@ -1,11 +1,11 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- This boundary deliberately keeps one compact immutable evidence schema beside its strict decoders. */
 
-import { validateSha256Digest } from './application-revision.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { validateSha256Digest } from '../../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   getAwsSingleNodeRetainedStorageProviderExperimentTags,
   validateAwsSingleNodeRetainedStorageProviderExperiment,
@@ -49,9 +49,9 @@ import {
   decodeAwsSingleNodeExactVolumeResponse,
   decodeAwsSingleNodeVolumeActualState,
 } from './deployment-aws-volume-evidence.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_RETAINED_STORAGE_PROVIDER_EVIDENCE_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_RETAINED_STORAGE_PROVIDER_EVIDENCE_KIND =

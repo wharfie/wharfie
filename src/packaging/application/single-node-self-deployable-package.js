@@ -2,13 +2,13 @@ import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { AWS_PROVIDER_EMBEDDING_POLICY } from '../../core/lib/esbuild.js';
-import { validateApplicationRevision } from '../../core/runtime/application-revision.js';
+import { AWS_PROVIDER_EMBEDDING_POLICY } from '../bundle/esbuild.js';
+import { validateApplicationRevision } from '../../contracts/application-revision.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../../core/runtime/build-target.js';
-import { createSingleNodeDeploymentPayloadAssets } from '../../core/runtime/single-node-deployment-payload.js';
+} from '../../contracts/build-target.js';
+import { createSingleNodeDeploymentPayloadAssets } from '../../deployment/single-node-deployment-payload.js';
 
 import { packageLocalApp } from './local-app.js';
 
@@ -91,7 +91,7 @@ function createSharedPackageOptions(options) {
 
 /**
  * @param {unknown} value - First-pass package result.
- * @returns {{artifact: Record<string, any>, revision: import('../../core/runtime/application-revision.js').ApplicationRevision}} - Exact deployable artifact.
+ * @returns {{artifact: Record<string, any>, revision: import('../../contracts/application-revision.js').ApplicationRevision}} - Exact deployable artifact.
  */
 function validateDeploymentPackageResult(value) {
   if (

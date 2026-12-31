@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { AwsInstanceNotFoundError } from '../../../../src/core/runtime/providers/aws/instance-not-found.js';
+import { AwsInstanceNotFoundError } from '../../../../src/deployment/providers/aws/instance-not-found.js';
 
 import {
   AWS_SINGLE_NODE_OPERATION_MAX_ATTEMPTS,
@@ -11,7 +11,7 @@ import {
   AwsSingleNodeOperationScopeChangedError,
   AwsSingleNodeOperationScopeResolutionError,
   createAwsSingleNodeOperationAuthorityFactory,
-} from '../../../../src/core/runtime/providers/aws/operation-authority.js';
+} from '../../../../src/deployment/providers/aws/operation-authority.js';
 
 const REGION = 'us-east-2';
 const ACCOUNT_ID = '123456789012';

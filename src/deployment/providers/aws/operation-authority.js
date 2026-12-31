@@ -1,7 +1,7 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- The narrow injected AWS SDK boundary keeps its complete port protocol beside the implementation. */
 
-import BaseAWS from '../../../lib/aws/base.js';
-import { loadAwsProviderBindings } from '../../aws-provider-module.js';
+import BaseAWS from '../../../host/aws-base.js';
+import { loadAwsProviderBindings } from '../../../host/aws-provider-module.js';
 import {
   createAwsProviderScope,
   validateProviderScope,
@@ -483,7 +483,7 @@ function sdkPort(sdk, commands) {
 /**
  * Bind the production authority only after the version-matched companion has
  * supplied and validated its SDK namespaces.
- * @param {import('../../aws-provider-module.js').AwsSdkBindings} bindings - Fixed provider bindings.
+ * @param {import('../../../host/aws-provider-module.js').AwsSdkBindings} bindings - Fixed provider bindings.
  * @returns {(options: unknown) => Promise<Readonly<Record<string, any>>>} - Production authority opener.
  */
 function createProductionOpen(bindings) {

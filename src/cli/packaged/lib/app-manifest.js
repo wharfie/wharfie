@@ -1,7 +1,7 @@
 import { promises as fsp } from 'node:fs';
 
-import { validateAppManifest } from '../../../../runtime/app-manifest.js';
-import { readEmbeddedAppManifest } from '../../lib/app-manifest-asset.js';
+import { validateAppManifest } from '../../../contracts/app-manifest.js';
+import { readEmbeddedAppManifest } from '../../../host/embedded/app-manifest-asset.js';
 
 /**
  * @param {string} raw - raw.
@@ -60,7 +60,7 @@ function isMissingEmbeddedManifestError(error) {
 
 /**
  * @param {{ manifestFile?: string, manifest?: string }} [opts] - opts.
- * @param {{ assetProvider?: import('../../lib/app-manifest-asset.js').EmbeddedManifestAssetProvider }} [options] - options.
+ * @param {{ assetProvider?: import('../../../host/embedded/app-manifest-asset.js').EmbeddedManifestAssetProvider }} [options] - options.
  * @returns {Promise<Record<string, any> | undefined>} - Result.
  */
 export async function resolveAppManifest(opts = {}, options = {}) {

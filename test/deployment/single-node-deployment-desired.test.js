@@ -1,17 +1,17 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 import {
   createSingleNodeDeploymentDesired,
   validateSingleNodeDeploymentDesired,
-} from '../../src/core/runtime/single-node-deployment-desired.js';
+} from '../../src/deployment/single-node-deployment-desired.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../src/deployment/single-node-deployment-intent.js';
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',

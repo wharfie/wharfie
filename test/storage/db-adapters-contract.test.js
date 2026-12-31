@@ -6,10 +6,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createMockedDynamoDB } from '../../helpers/db-adapters.js';
+import { createMockedDynamoDB } from '../helpers/db-adapters.js';
 
-const VANILLA_DB_IMPORT = '../../../src/core/lib/db/adapters/vanilla.js';
-const LMDB_DB_IMPORT = '../../../src/core/lib/db/adapters/lmdb.js';
+const VANILLA_DB_IMPORT = '../../src/storage/adapters/vanilla.js';
+const LMDB_DB_IMPORT = '../../src/storage/adapters/lmdb.js';
 
 /**
  * @returns {string} - Result.
@@ -22,7 +22,7 @@ function makeTmpDir() {
  * @param {'PRIMARY'|'SORT'} keyType - keyType.
  * @param {string} propertyName - propertyName.
  * @param {string} propertyValue - propertyValue.
- * @returns {import('../../../src/core/lib/db/base.js').KeyCondition} - Result.
+ * @returns {import('../../src/storage/base.js').KeyCondition} - Result.
  */
 function keyEquals(keyType, propertyName, propertyValue) {
   return {
@@ -37,7 +37,7 @@ function keyEquals(keyType, propertyName, propertyValue) {
  * @param {'PRIMARY'|'SORT'} keyType - keyType.
  * @param {string} propertyName - propertyName.
  * @param {string} propertyValue - propertyValue.
- * @returns {import('../../../src/core/lib/db/base.js').KeyCondition} - Result.
+ * @returns {import('../../src/storage/base.js').KeyCondition} - Result.
  */
 function beginsWith(keyType, propertyName, propertyValue) {
   return {
@@ -51,7 +51,7 @@ function beginsWith(keyType, propertyName, propertyValue) {
 /**
  * @param {string} propertyName - propertyName.
  * @param {string} propertyValue - propertyValue.
- * @returns {import('../../../src/core/lib/db/base.js').KeyCondition} - Result.
+ * @returns {import('../../src/storage/base.js').KeyCondition} - Result.
  */
 function fieldEquals(propertyName, propertyValue) {
   return {
@@ -62,10 +62,10 @@ function fieldEquals(propertyName, propertyValue) {
 }
 
 /**
- * @param {import('../../../src/core/lib/db/base.js').ConditionTypeEnum} conditionType - conditionType.
+ * @param {import('../../src/storage/base.js').ConditionTypeEnum} conditionType - conditionType.
  * @param {string} propertyName - propertyName.
  * @param {any} [propertyValue] - propertyValue.
- * @returns {import('../../../src/core/lib/db/base.js').KeyCondition} - Result.
+ * @returns {import('../../src/storage/base.js').KeyCondition} - Result.
  */
 function fieldCondition(conditionType, propertyName, propertyValue) {
   return {
@@ -76,7 +76,7 @@ function fieldCondition(conditionType, propertyName, propertyValue) {
 }
 
 /**
- * @param {import('../../../src/core/lib/db/base.js').DBClient} db - DB adapter.
+ * @param {import('../../src/storage/base.js').DBClient} db - DB adapter.
  * @returns {Promise<void>} - Result.
  */
 async function expectTransactionWriteContract(db) {
@@ -423,7 +423,7 @@ async function expectTransactionWriteContract(db) {
 }
 
 /**
- * @param {import('../../../src/core/lib/db/base.js').DBClient} db - Adapter under test.
+ * @param {import('../../src/storage/base.js').DBClient} db - Adapter under test.
  * @param {{tableName?: string, primaryKeyName?: string, sortKeyName?: string}} [options] - Optional physical key schema.
  * @returns {Promise<void>} - Resolves after validating the bounded page contract.
  */
@@ -550,7 +550,7 @@ async function expectQueryPageContract(
 
 /**
  * @param {string} tmpDir - tmpDir.
- * @returns {Promise<import('../../../src/core/lib/db/base.js').DBClient>} - Result.
+ * @returns {Promise<import('../../src/storage/base.js').DBClient>} - Result.
  */
 async function createVanillaDB(tmpDir) {
   jest.resetModules();
@@ -560,7 +560,7 @@ async function createVanillaDB(tmpDir) {
 
 /**
  * @param {string} tmpDir - tmpDir.
- * @returns {Promise<import('../../../src/core/lib/db/base.js').DBClient>} - Result.
+ * @returns {Promise<import('../../src/storage/base.js').DBClient>} - Result.
  */
 async function createLMDBDB(tmpDir) {
   jest.resetModules();
@@ -571,14 +571,14 @@ async function createLMDBDB(tmpDir) {
 /**
  * @param {{
  *   name: string,
- *   create: (tmpDir: string) => Promise<import('../../../src/core/lib/db/base.js').DBClient>
+ *   create: (tmpDir: string) => Promise<import('../../src/storage/base.js').DBClient>
  * }} adapter - adapter.
  */
 function runLocalDBContract(adapter) {
   describe(`${adapter.name} db adapter contract`, () => {
     /** @type {string} */
     let tmpDir = '';
-    /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
+    /** @type {import('../../src/storage/base.js').DBClient | undefined} */
     let db;
 
     afterEach(async () => {

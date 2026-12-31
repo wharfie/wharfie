@@ -3,17 +3,17 @@
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { assertApplicationRevisionId } from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { assertApplicationRevisionId } from '../../../src/contracts/application-revision.js';
+import { assertArtifactId } from '../../../src/contracts/artifact-record.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import { validateAwsSingleNodeHostActivationRequest } from './deployment-aws-host-agent-contract.js';
 import { getAwsSingleNodeHostActivationIntentId } from './deployment-aws-host-activation.js';
 import {
   AWS_SINGLE_NODE_HOST_ARTIFACT_PROJECTION_ROOT,
   validateAwsSingleNodeHostArtifactProjectionEvidence,
 } from './deployment-aws-host-artifact-projection.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_HOST_SERVICE_CONVERGENCE_EVIDENCE_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_HOST_SERVICE_CONVERGENCE_EVIDENCE_KIND =

@@ -7,29 +7,29 @@ import {
   AWS_SINGLE_NODE_PROVIDER_SPEC_RESOLVER_DEFAULT_MAX_ATTEMPTS,
   AWS_SINGLE_NODE_PROVIDER_SPEC_RESOLVER_MAX_ATTEMPTS,
   createAwsSingleNodeProviderSpecResolver,
-} from '../../src/core/runtime/deployment-aws-provider-spec-resolver.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec-resolver.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
+} from '../../../src/contracts/content-id.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
-} from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 const NOW = Date.parse('2026-01-01T00:00:00.000Z');
 const X64_AMI = 'ami-0123456789abcdef0';

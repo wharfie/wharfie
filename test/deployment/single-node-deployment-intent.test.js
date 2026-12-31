@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   SINGLE_NODE_DEPLOYMENT_INTENT_ID_DOMAIN,
   SINGLE_NODE_DEPLOYMENT_INTENT_ID_PREFIX,
@@ -12,7 +12,7 @@ import {
   createSingleNodeDeploymentIntent,
   getSingleNodeDeploymentIntentRevisionId,
   validateSingleNodeDeploymentIntent,
-} from '../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../src/deployment/single-node-deployment-intent.js';
 
 /** @returns {Record<string, any>} - Mutable valid intent input. */
 function makeIntentInput() {

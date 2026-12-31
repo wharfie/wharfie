@@ -1,9 +1,9 @@
 import { Command } from 'commander';
 
-import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
-import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
-import { createManualLedgerRunId } from '../manual-ledger-run.js';
-import { submitLocalDurableManifestActivity } from '../services/resident-activity-worker.js';
+import { parseLosslessJson } from '../execution/activities/native-json.js';
+import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
+import { createManualLedgerRunId } from '../execution/manual-ledger-run.js';
+import { submitLocalDurableManifestActivity } from '../service/resident-activity-worker.js';
 import {
   createDurableActivitySubmitReceipt,
   formatDurableActivitySubmitHumanRow,
@@ -20,7 +20,7 @@ import { withOperatorStdoutReserved } from './durable-workflow-start-command.js'
 
 /**
  * @typedef DurableSubmitExecutionHandle
- * @property {import('../durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
+ * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution-scoped resources.
  */
 
@@ -31,7 +31,7 @@ import { withOperatorStdoutReserved } from './durable-workflow-start-command.js'
  */
 
 /**
- * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, activityName: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Record<string, any>> | Record<string, any>} ResidentActivitySubmit
+ * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, activityName: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Record<string, any>> | Record<string, any>} ResidentActivitySubmit
  */
 
 /**

@@ -4,14 +4,14 @@ import semver from 'semver';
 import {
   validateDependencyLockInput,
   validateSha256Digest,
-} from '../../../runtime/application-revision.js';
-import { validateBuildTarget } from '../../../runtime/build-target.js';
+} from '../application-revision.js';
+import { validateBuildTarget } from '../build-target.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from '../../../runtime/canonical-order.js';
-import { cloneJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
+} from '../canonical-order.js';
+import { cloneJsonObject } from '../json-value.js';
+import { assertLogicalId } from '../logical-id.js';
 
 export const FUNCTION_ASSET_SCHEMA_VERSION = 4;
 
@@ -35,16 +35,16 @@ const NPM_PACKAGE_NAME_PATTERN =
 
 /**
  * @typedef FunctionExternalDependencyReceipt
- * @property {import('../../../runtime/application-revision.js').LockedInputDescriptor} dependencyLockInput - Exact owning dependency lock.
- * @property {import('../../../runtime/application-revision.js').Sha256Digest} closureDigest - Semantic target closure digest.
- * @property {import('../../../runtime/application-revision.js').Sha256Digest} archiveDigest - Digest of the exact embedded archive bytes.
+ * @property {import('../application-revision.js').LockedInputDescriptor} dependencyLockInput - Exact owning dependency lock.
+ * @property {import('../application-revision.js').Sha256Digest} closureDigest - Semantic target closure digest.
+ * @property {import('../application-revision.js').Sha256Digest} archiveDigest - Digest of the exact embedded archive bytes.
  */
 
 /**
  * @typedef FunctionAssetDescription
  * @property {4} schemaVersion - Strict function asset schema.
  * @property {string} activity - Canonical activity registered by the code bundle.
- * @property {import('../../../runtime/build-target.js').BuildTarget} target - Exact target for this function realization.
+ * @property {import('../build-target.js').BuildTarget} target - Exact target for this function realization.
  * @property {{name: string, version: string}[]} externals - Exact direct external roots, including an exact empty list.
  * @property {string} codeBundle - Canonical base64 Brotli-compressed activity bundle.
  * @property {string} externalsTar - Canonical base64 target dependency archive, or empty.

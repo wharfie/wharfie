@@ -2,27 +2,27 @@
 
 import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
 
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import { createLedgerServiceOwnership } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import { createLedgerServiceOwnership } from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   MANAGED_EFFECT_OUTCOME_PAYLOAD_SCHEMA,
   MANAGED_EFFECT_REQUEST_PAYLOAD_SCHEMA,
-} from '../../src/core/lib/ledger/execution-ledger-contract.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
-import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
+} from '../../src/ledger/records/execution-ledger-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
+import { openApplicationStateDB } from '../../src/application-state/application-state-store.js';
 import {
   APPLICATION_STATE_CAPABILITY,
   APPLICATION_STATE_PUT_IF_ABSENT_OPERATION,
-} from '../../src/core/runtime/effects/application-state.js';
-import { createBuiltinManagedEffectCatalog } from '../../src/core/runtime/effects/builtin-catalog.js';
+} from '../../src/ledger/destinations/application-state-effect.js';
+import { createBuiltinManagedEffectCatalog } from '../../src/execution/builtin-catalog.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   runManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { executeManagedEffect } from '../../src/core/runtime/managed-effect.js';
-import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { executeManagedEffect } from '../../src/execution/managed-effect.js';
+import { acquireLocalLedgerServiceSession } from '../../src/service/ledger-service.js';
 
 const BOUNDARY = Object.freeze({
   REQUEST_PAYLOAD: 'request-payload-published',

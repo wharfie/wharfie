@@ -1,20 +1,20 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
 import {
   createLedgerServiceId,
   createLedgerServiceSessionId,
   createLedgerServiceOwnership,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createReplicatedExecutionPayloadStore } from '../../src/core/lib/payload-store/replicated.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { runResidentActivityWorker } from '../../src/core/runtime/services/resident-activity-worker.js';
-import { runResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
-import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-nodes/dispatch.js';
-import { certificatePin } from '../../src/core/runtime/trusted-nodes/transport.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createReplicatedExecutionPayloadStore } from '../../src/storage/payloads/replicated.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
+import { runResidentActivityWorker } from '../../src/service/resident-activity-worker.js';
+import { runResidentScheduleObserver } from '../../src/service/resident-schedule-observer.js';
+import { createTrustedWorkflowDispatch } from '../../src/service/trusted-nodes/dispatch.js';
+import { certificatePin } from '../../src/service/trusted-nodes/transport.js';
 import { createFilesystemExecutionPayloadDistribution } from './execution-payload-filesystem-distribution.js';
 import { createPersistentDynamoDBAuthorityTestClient } from './persistent-dynamodb-authority-test-client.js';
 
@@ -22,9 +22,9 @@ export const appId = 'trusted-counter';
 export const tableName = 'trusted-node-proof';
 export const host = '127.0.0.1';
 export const minute = 1_680_000_000_000;
-/** @typedef {import('../../src/core/runtime/trusted-nodes/registry.js').Grant} Grant */
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionWriteParams} Transaction */
-/** @typedef {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} Ledger */
+/** @typedef {import('../../src/service/trusted-nodes/registry.js').Grant} Grant */
+/** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
+/** @typedef {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} Ledger */
 
 /** @param {string} prefix */
 export function fixtureId(prefix) {
@@ -153,7 +153,7 @@ export function openControl(root, external, intercept) {
  * A held session can also expose the resident's real owner command handler.
  * Local dispatch is refused unless a test supplies its own manual runner.
  * @typedef {(command: string, requestId: string, request: Record<string, any>) => Promise<Record<string, any>>} OwnerCommand
- * @param {{context: ReturnType<typeof openControl>['context'], ledger: Ledger, execution: import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution, grant: Grant, port: number, root: string, observedAt: number, signal?: AbortSignal, stopAfter: number, sessionId?: string, onCommands?: (send: OwnerCommand) => void, onDispatch?: (runId: string) => void, runActivity?: typeof import('../../src/core/runtime/durable-activity-host.js').runPersistedDurableManifestActivity}} options
+ * @param {{context: ReturnType<typeof openControl>['context'], ledger: Ledger, execution: import('../../src/service/durable-activity-host.js').ManifestActivityExecution, grant: Grant, port: number, root: string, observedAt: number, signal?: AbortSignal, stopAfter: number, sessionId?: string, onCommands?: (send: OwnerCommand) => void, onDispatch?: (runId: string) => void, runActivity?: typeof import('../../src/service/durable-activity-host.js').runPersistedDurableManifestActivity}} options
  */
 export async function driveResident({
   context,

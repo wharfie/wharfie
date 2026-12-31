@@ -8,11 +8,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import createLMDB from '../../../src/core/lib/db/adapters/lmdb.js';
-import { resolveExecutionPayloadStoreId } from '../../../src/core/lib/config/db.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { createWorkflowRunId } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+import createLMDB from '../../../src/storage/adapters/lmdb.js';
+import { resolveExecutionPayloadStoreId } from '../../../src/storage/db.js';
+import { createExecutionLedger } from '../../../src/ledger/execution-ledger.js';
+import { createWorkflowRunId } from '../../../src/ledger/records/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../../src/storage/payloads/local.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,

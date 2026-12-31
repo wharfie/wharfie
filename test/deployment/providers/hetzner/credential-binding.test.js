@@ -32,11 +32,11 @@ import {
   HetznerCredentialBindingMismatchError,
   createHetznerCredentialBindingStore,
   validateHetznerCredentialBindingEvidence,
-} from '../../../../src/core/runtime/providers/hetzner/credential-binding.js';
+} from '../../../../src/deployment/providers/hetzner/credential-binding.js';
 import {
   createDomainSeparatedSha256Id,
   sha256Base64Url,
-} from '../../../../src/core/runtime/content-id.js';
+} from '../../../../src/contracts/content-id.js';
 
 const TOKEN = 'hcloud-preview-token-abcdefghijklmnopqrstuvwxyz012345';
 /** @type {string[]} */

@@ -13,7 +13,7 @@ import {
   formatDurableActivityRunHumanRow,
   formatDurableActivitySubmitHumanRow,
   formatDurableWorkflowStartHumanRow,
-} from '../../src/core/runtime/operator/durable-operation-receipt.js';
+} from '../../src/operator/durable-operation-receipt.js';
 
 const APP_ID = 'receipt-demo';
 const RUN_ID = 'run-receipt-1';

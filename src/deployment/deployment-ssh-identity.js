@@ -111,7 +111,7 @@ function normalizeGeneratedPublicKey(value, valuePath) {
 
 /**
  * Validate an atomically published identity and prove its private/public pair.
- * @param {{directory: string, privateKeyPath: string, publicKeyPath: string, knownHostsPath: string, runProcess: {run(options: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>}}} value - Identity paths and process authority.
+ * @param {{directory: string, privateKeyPath: string, publicKeyPath: string, knownHostsPath: string, runProcess: {run(options: unknown): Promise<import('../host/bounded-process.js').BoundedProcessOutcome>}}} value - Identity paths and process authority.
  * @returns {Promise<{privateKeyPath: string, publicKey: string, publicKeyFingerprint: string, knownHostsPath: string}>} - Private paths and public evidence.
  */
 async function inspectIdentity(value) {
@@ -194,7 +194,7 @@ async function inspectIdentity(value) {
 
 /**
  * Create a private deployment SSH identity store.
- * @param {{root: string, runProcess: {run(options: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>}}} options - Local private root and shell-free process authority.
+ * @param {{root: string, runProcess: {run(options: unknown): Promise<import('../host/bounded-process.js').BoundedProcessOutcome>}}} options - Local private root and shell-free process authority.
  * @returns {{readIdentity(value: unknown): Promise<Readonly<Record<string, string>>>, ensureIdentity(value: unknown): Promise<Readonly<Record<string, string>>>, removeIdentity(value: unknown): Promise<void>}} - Identity lifecycle.
  */
 export function createDeploymentSshIdentityStore(options) {

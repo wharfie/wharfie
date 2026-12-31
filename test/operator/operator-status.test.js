@@ -15,54 +15,54 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-import { withLocalAppStorageLayout } from '../../src/core/lib/config/local-app-storage-context.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+import { withLocalAppStorageLayout } from '../../src/host/local-app-storage-context.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalApplicationActivation } from '../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createLocalApplicationActivation } from '../../src/ledger/local-application-activation.js';
 import {
   createScheduleControl,
   scheduleCursorFence,
-} from '../../src/core/lib/db/tables/schedule-control.js';
-import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
-import { getEventSortKey } from '../../src/core/lib/ledger/record-key.js';
-import { createScheduleOccurrenceId } from '../../src/core/lib/ledger/schedule-occurrence.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
+} from '../../src/ledger/schedule-control.js';
+import { admissionRequestId } from '../../src/ledger/records/local-admission.js';
+import { getEventSortKey } from '../../src/ledger/records/record-key.js';
+import { createScheduleOccurrenceId } from '../../src/ledger/records/schedule-occurrence.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { createProgram } from '../../src/cli/packaged/index.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   createApplicationRevision,
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../src/core/runtime/application-revision.js';
-import { createSha256Id } from '../../src/core/runtime/content-id.js';
-import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
+} from '../../src/contracts/application-revision.js';
+import { createSha256Id } from '../../src/contracts/content-id.js';
+import { createLocalAppStorageLayout } from '../../src/host/local-app-storage.js';
 import {
   acquireLocalServiceSession,
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
-} from '../../src/core/runtime/local-service-session.js';
-import { findLocalStoreHost } from '../../src/core/runtime/local-store-host.js';
-import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest-schedule-binding.js';
-import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
-import { createOperatorStatusCommand } from '../../src/core/runtime/operator/operator-status-command.js';
-import { summarizeOperatorWork } from '../../src/core/runtime/operator/operator-status-work.js';
-import { changeLocalAdmission } from '../../src/core/runtime/services/local-admission.js';
-import { RESIDENT_STATUS_COMMAND } from '../../src/core/runtime/services/resident-activity-worker.js';
-import { createResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
-import { deliverWorkflowLedgerSignal } from '../../src/core/runtime/workflow-ledger-continuation.js';
-import { runWorkflowLedgerActivity } from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/storage/local-service-session.js';
+import { findLocalStoreHost } from '../../src/storage/local-store-host.js';
+import { resolveManifestScheduleBindings } from '../../src/execution/manifest-schedule-binding.js';
+import { createManualLedgerRunId } from '../../src/execution/manual-ledger-run.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
+import { createLocalOwnerCommandServer } from '../../src/service/local-owner-command.js';
+import { createOperatorStatusCommand } from '../../src/operator/operator-status-command.js';
+import { summarizeOperatorWork } from '../../src/operator/operator-status-work.js';
+import { changeLocalAdmission } from '../../src/service/local-admission.js';
+import { RESIDENT_STATUS_COMMAND } from '../../src/service/resident-activity-worker.js';
+import { createResidentScheduleObserver } from '../../src/service/resident-schedule-observer.js';
+import { deliverWorkflowLedgerSignal } from '../../src/execution/workflow-ledger-continuation.js';
+import { runWorkflowLedgerActivity } from '../../src/execution/workflow-ledger-run.js';
 
 const appId = 'status-test';
 const target = Object.freeze({
@@ -98,7 +98,7 @@ const digest = {
 };
 /**
  * @param {Record<string, any>} appContract
- * @returns {{execution: import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution, revisionId: string}}
+ * @returns {{execution: import('../../src/service/durable-activity-host.js').ManifestActivityExecution, revisionId: string}}
  */
 function makeExecution(appContract) {
   const built = createApplicationRevision({
@@ -176,7 +176,7 @@ function fixture(selectedExecution = execution) {
   return { dataRoot, layout, status, log, error, processRef };
 }
 
-/** @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger */
+/** @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger */
 async function seedRuns(ledger) {
   const runId = createManualLedgerRunId({
     appId,
@@ -1550,8 +1550,8 @@ describe('resident calendar health', () => {
 
   /**
    * @param {ReturnType<typeof fixture>} client
-   * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
-   * @param {{db: import('../../src/core/lib/db/base.js').DBClient, tableName: string}} context
+   * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
+   * @param {{db: import('../../src/storage/base.js').DBClient, tableName: string}} context
    */
   async function startResident(client, ledger, context) {
     const { layout, status, log, error, processRef } = client;

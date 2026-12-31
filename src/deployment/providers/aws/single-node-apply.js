@@ -4,7 +4,7 @@ import { randomBytes as nodeRandomBytes } from 'node:crypto';
 import { isIPv4 } from 'node:net';
 import path from 'node:path';
 
-import { createBoundedProcessRunner } from '../../bounded-process.js';
+import { createBoundedProcessRunner } from '../../../host/bounded-process.js';
 import { ensureDeploymentSshHostKey } from '../../deployment-ssh-host-key.js';
 import { createDeploymentSshIdentityStore } from '../../deployment-ssh-identity.js';
 import {

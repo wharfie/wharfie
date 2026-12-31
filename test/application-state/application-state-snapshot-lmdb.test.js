@@ -11,38 +11,38 @@ import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import {
   APPLICATION_STATE_TABLE_NAME,
   createControlDBClient,
-} from '../../src/core/lib/config/db.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/storage/db.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
 import {
   ExecutionPayloadStoreNotFoundError,
   createLocalExecutionPayloadStore,
-} from '../../src/core/lib/payload-store/local.js';
-import { createReplicatedExecutionPayloadStore } from '../../src/core/lib/payload-store/replicated.js';
+} from '../../src/storage/payloads/local.js';
+import { createReplicatedExecutionPayloadStore } from '../../src/storage/payloads/replicated.js';
 import {
   ApplicationStateStoreRetiredError,
   createApplicationStateActivationRecord,
   createApplicationStateBusinessKey,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { getLmdbModule } from '../../src/core/lib/lmdb-module.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { getLmdbModule } from '../../src/host/lmdb-module.js';
 import {
   ApplicationStateSnapshotIntegrityError,
   ApplicationStateSnapshotNotFoundError,
   createApplicationStateSnapshotDistribution,
-} from '../../src/core/runtime/application-state-snapshot-distribution.js';
+} from '../../src/application-state/application-state-snapshot-distribution.js';
 import {
   APPLICATION_STATE_SNAPSHOT_ACTIVATION_SORT_KEY,
   APPLICATION_STATE_SNAPSHOT_PUBLICATION_SORT_KEY,
   ApplicationStateSnapshotActivationConflictError,
   createApplicationStateSnapshotControlStore,
   getApplicationStateSnapshotControlPartitionKey,
-} from '../../src/core/runtime/application-state-snapshot-control.js';
+} from '../../src/application-state/application-state-snapshot-control.js';
 import applicationStateSnapshotLmdb, {
   ApplicationStateSnapshotTargetCorruptionError,
   inspectApplicationStateSnapshotHydrationRecovery,
@@ -52,16 +52,16 @@ import applicationStateSnapshotLmdb, {
   recoverRetiredApplicationStateSnapshot,
   repairApplicationStateSnapshotHydrationRecovery,
   transportApplicationStateSnapshot,
-} from '../../src/core/runtime/application-state-snapshot-lmdb.js';
-import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/application-state/application-state-snapshot-lmdb.js';
+import { openApplicationStateDB } from '../../src/application-state/application-state-store.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createApplicationStateSnapshotMarkerKey,
   createApplicationStateSnapshotReference,
-} from '../../src/core/runtime/application-state-snapshot.js';
-import { withReconstructedExecutionLedgerResidentAuthority } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { createResidentReplacementInputReceipt } from '../../src/core/runtime/resident-replacement-input.js';
+} from '../../src/application-state/application-state-snapshot.js';
+import { withReconstructedExecutionLedgerResidentAuthority } from '../../src/service/execution-ledger-store.js';
+import { createResidentReplacementInputReceipt } from '../../src/service/resident-replacement-input.js';
 
 const APP_ID = 'application-state-snapshot-lmdb';
 const SIBLING_APP_ID = 'application-state-snapshot-lmdb-sibling';
@@ -723,7 +723,7 @@ async function createHarness(pageSize) {
   };
 }
 
-/** @param {ReturnType<import('../../src/core/runtime/application-state-store.js').validateApplicationStateStoreConfiguration>} configuration @param {ReturnType<typeof createCoordinatorAuthorityToken>} authority */
+/** @param {ReturnType<import('../../src/application-state/application-state-store.js').validateApplicationStateStoreConfiguration>} configuration @param {ReturnType<typeof createCoordinatorAuthorityToken>} authority */
 async function expectSeed(configuration, authority) {
   const access = await openApplicationStateDB({ configuration });
   try {

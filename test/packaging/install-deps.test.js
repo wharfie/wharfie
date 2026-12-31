@@ -9,12 +9,11 @@ import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { create as createTar } from 'tar';
 
-import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../../src/core/runtime/application-revision.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
-import { sha256Base64Url } from '../../../src/core/runtime/content-id.js';
+import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 
-const INSTALL_DEPS_IMPORT =
-  '../../../src/core/resources/builds/lib/install-deps.js';
+const INSTALL_DEPS_IMPORT = '../../src/packaging/bundle/install-deps.js';
 const tempDirectories = new Set();
 const target = Object.freeze({
   nodeVersion: '24.13.1',
@@ -163,7 +162,7 @@ async function loadInstaller(lock, onTarball) {
   }
   const tarball = jest.fn(tarballImpl);
   await jest.unstable_mockModule(
-    '../../../src/core/resources/builds/lib/locked-tarball.js',
+    '../../src/packaging/bundle/locked-tarball.js',
     () => ({ downloadLockedTarball: tarball }),
   );
   const { installForTarget } = await import(INSTALL_DEPS_IMPORT);
@@ -304,9 +303,7 @@ describe('installForTarget', () => {
   });
 
   it('rejects a real download digest mismatch before archive parsing or extraction', async () => {
-    jest.unstable_unmockModule(
-      '../../../src/core/resources/builds/lib/locked-tarball.js',
-    );
+    jest.unstable_unmockModule('../../src/packaging/bundle/locked-tarball.js');
     const { installForTarget } = await import(INSTALL_DEPS_IMPORT);
     const fetchRequest = jest
       .spyOn(globalThis, 'fetch')
@@ -756,7 +753,7 @@ describe('installForTarget', () => {
       );
       jest.resetModules();
       await jest.unstable_mockModule(
-        '../../../src/core/resources/builds/lib/locked-tarball.js',
+        '../../src/packaging/bundle/locked-tarball.js',
         () => ({ downloadLockedTarball: jest.fn(async () => archive) }),
       );
       const { installForTarget } = await import(INSTALL_DEPS_IMPORT);

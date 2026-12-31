@@ -22,9 +22,9 @@ import {
 import {
   COORDINATOR_AUTHORITY_ID_DOMAIN,
   COORDINATOR_AUTHORITY_ID_PREFIX,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { validateDynamoDBCoordinatorAuthorityTableTopology } from '../../src/core/runtime/dynamodb-coordinator-authority-topology.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
+import { validateDynamoDBCoordinatorAuthorityTableTopology } from '../../src/ledger/dynamodb-coordinator-authority-topology.js';
 
 const REGION = 'us-east-1';
 const SUFFIX = 'abcd1234efgh5678';

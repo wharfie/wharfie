@@ -7,34 +7,34 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
 import {
   ApplicationStateStoreRetiredError,
   createApplicationStateBusinessKey,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   CoordinatorQuiescenceBarrierState,
   createCoordinatorQuiescenceBarrier,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createApplicationStateSnapshotControlStore } from '../../src/core/runtime/application-state-snapshot-control.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { createApplicationStateSnapshotControlStore } from '../../src/application-state/application-state-snapshot-control.js';
 import {
   ApplicationStateSnapshotTargetCorruptionError,
   publishApplicationStateSnapshot,
   recoverRetiredApplicationStateSnapshot,
-} from '../../src/core/runtime/application-state-snapshot-lmdb.js';
+} from '../../src/application-state/application-state-snapshot-lmdb.js';
 import {
   createApplicationStateSnapshotMarkerKey,
   validateApplicationStateSnapshotMarkerRecord,
-} from '../../src/core/runtime/application-state-snapshot.js';
-import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/application-state/application-state-snapshot.js';
+import { openApplicationStateDB } from '../../src/application-state/application-state-store.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import { createFilesystemApplicationStateSnapshotDistribution } from '../helpers/application-state-snapshot-filesystem-distribution.js';
 import {
   cleanupCrashChild,

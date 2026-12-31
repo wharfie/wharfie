@@ -10,7 +10,7 @@ import {
   getRegisteredAwsProviderBindings,
   registerAwsProviderModule,
   validateAwsProviderModule,
-} from '../../src/core/runtime/aws-provider-module.js';
+} from '../../src/host/aws-provider-module.js';
 
 const INCOMPATIBLE_MESSAGE =
   "AWS deployment support is incompatible. Install matching '@wharfie/aws@0.0.21' and '@wharfie/wharfie@0.0.21' packages and retry.";

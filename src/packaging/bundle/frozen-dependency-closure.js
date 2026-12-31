@@ -7,15 +7,15 @@ import semver from 'semver';
 import {
   validateDependencyLockInput,
   validateSha256Digest,
-} from '../../../runtime/application-revision.js';
-import { validateBuildTarget } from '../../../runtime/build-target.js';
+} from '../../contracts/application-revision.js';
+import { validateBuildTarget } from '../../contracts/build-target.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from '../../../runtime/canonical-order.js';
-import { sha256Base64Url } from '../../../runtime/content-id.js';
-import { cloneJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
+} from '../../contracts/canonical-order.js';
+import { sha256Base64Url } from '../../contracts/content-id.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   FROZEN_DEPENDENCY_CLOSURE_DIGEST_DOMAIN,
   FROZEN_DEPENDENCY_CLOSURE_KIND,
@@ -23,7 +23,7 @@ import {
   digestFrozenDependencyClosurePlan,
   frozenTargetConstraintsMatch,
   validateFrozenDependencyClosurePlan,
-} from './frozen-dependency-closure-plan.js';
+} from '../../contracts/assets/frozen-dependency-closure-plan.js';
 
 export {
   FROZEN_DEPENDENCY_CLOSURE_DIGEST_DOMAIN,
@@ -44,7 +44,7 @@ const SHA512_INTEGRITY_PATTERN = /^sha512-([A-Za-z0-9+/]+={0,2})$/;
 /**
  * @typedef DependencyLockHandle
  * @property {string} path - Sealed package-lock path.
- * @property {import('../../../runtime/application-revision.js').LockedInputDescriptor} input - Owning revision descriptor.
+ * @property {import('../../contracts/application-revision.js').LockedInputDescriptor} input - Owning revision descriptor.
  */
 
 /**
@@ -56,7 +56,7 @@ const SHA512_INTEGRITY_PATTERN = /^sha512-([A-Za-z0-9+/]+={0,2})$/;
 /**
  * @typedef FrozenDependencyClosureResult
  * @property {Readonly<Record<string, any>>} plan - Canonical target/activity closure plan.
- * @property {import('../../../runtime/application-revision.js').Sha256Digest} digest - Domain-separated plan digest.
+ * @property {import('../../contracts/application-revision.js').Sha256Digest} digest - Domain-separated plan digest.
  */
 
 /**
@@ -250,7 +250,7 @@ function normalizeConstraintList(value, valuePath) {
 
 /**
  * @param {any} node - Exact locked physical node.
- * @param {import('../../../runtime/build-target.js').BuildTarget} target - Canonical target.
+ * @param {import('../../contracts/build-target.js').BuildTarget} target - Canonical target.
  * @returns {boolean} - Whether one locked package applies to the target.
  */
 function packageMatchesTarget(node, target) {

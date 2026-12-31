@@ -3,13 +3,13 @@
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 
-import { createExecutionLedgerAttemptLogPageCursor } from '../../src/core/lib/ledger/attempt-log-page.js';
+import { createExecutionLedgerAttemptLogPageCursor } from '../../src/ledger/records/attempt-log-page.js';
 import {
   EXECUTION_LEDGER_ACTIVITY_LOG_DEFAULT_LIMIT,
   EXECUTION_LEDGER_ACTIVITY_LOG_PAGE_KIND,
   EXECUTION_LEDGER_ACTIVITY_LOG_PAGE_SCHEMA_VERSION,
   createExecutionLedgerActivityLogCommand,
-} from '../../src/core/runtime/operator/execution-ledger-activity-log-command.js';
+} from '../../src/operator/execution-ledger-activity-log-command.js';
 
 const APP_ID = 'activity-log-command-demo';
 const OTHER_APP_ID = 'other-activity-log-command-demo';

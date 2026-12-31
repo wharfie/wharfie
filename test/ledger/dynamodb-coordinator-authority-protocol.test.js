@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { CONDITION_TYPE } from '../../src/core/lib/db/base.js';
+import { CONDITION_TYPE } from '../../src/storage/base.js';
 import {
   COORDINATOR_AUTHORITY_SORT_KEY,
   CoordinatorAuthorityConflictError,
@@ -15,12 +15,12 @@ import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityFence,
   getCoordinatorAuthorityPartitionKey,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   DynamoDBCoordinatorAuthorityObservationError,
   DynamoDBCoordinatorAuthorityTakeoverUnknownError,
   createDynamoDBCoordinatorAuthorityProtocol,
-} from '../../src/core/lib/db/tables/dynamodb-coordinator-authority.js';
+} from '../../src/ledger/dynamodb-coordinator-authority.js';
 import {
   createMockedDynamoDB,
   createVanillaDB,
@@ -543,7 +543,7 @@ describe('DynamoDB coordinator authority RVN protocol', () => {
     const faulted = {
       ...harness.db,
       async transactionWrite(
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) {
         await harness.db.transactionWrite(params);
         if (armed) {
@@ -585,7 +585,7 @@ describe('DynamoDB coordinator authority RVN protocol', () => {
     const faulted = {
       ...harness.db,
       async transactionWrite(
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) {
         if (failBeforeCommit) {
           failBeforeCommit = false;

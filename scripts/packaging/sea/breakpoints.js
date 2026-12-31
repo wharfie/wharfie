@@ -1,15 +1,15 @@
 export const SEA_CRASH_EFFECT_ID = 'persist-portable-state';
 export const SEA_CRASH_ADAPTER_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/effects/builtin-catalog.js',
+  sourceSuffix: 'src/execution/builtin-catalog.js',
   anchor: 'assertOptionalAbortSignal(input.signal);',
 });
 export const SEA_CRASH_DESTINATION_WRITE_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/lib/db/tables/application-state.js',
+  sourceSuffix: 'src/ledger/destinations/application-state.js',
   anchor: 'const identity = await assertStoreIdentity(input.storeId);',
   occurrence: 1,
 });
 export const SEA_CRASH_DESTINATION_TRANSACTION_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/lib/db/tables/application-state.js',
+  sourceSuffix: 'src/ledger/destinations/application-state.js',
   // This condition occurs only in the fresh put-if-absent transaction. It
   // excludes store initialization, authority adoption, and reconciliation's
   // negative closure, so one successor delivery exposes one business write.
@@ -17,64 +17,64 @@ export const SEA_CRASH_DESTINATION_TRANSACTION_BREAKPOINT = Object.freeze({
   occurrence: 1,
 });
 export const SEA_ACTIVITY_DISPATCH_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/durable-activity-host.js',
+  sourceSuffix: 'src/service/durable-activity-host.js',
   anchor: 'return await invokeManifestActivityAttemptWithStart({',
 });
 export const SEA_WORKFLOW_CLAIMED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/workflow-ledger-run.js',
+  sourceSuffix: 'src/execution/workflow-ledger-run.js',
   // The exact claim result is authoritative; no STARTED request exists yet.
   anchor: 'let startRequest = {',
 });
 export const SEA_WORKFLOW_DISPATCH_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/durable-workflow-host.js',
+  sourceSuffix: 'src/execution/durable-workflow-host.js',
   // STARTED is durably readable before this authored-activity handoff.
   anchor: 'await invokeManifestActivityAttemptWithStart({',
 });
 export const SEA_WORKFLOW_EVIDENCE_RETURNED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/workflow-ledger-run.js',
+  sourceSuffix: 'src/execution/workflow-ledger-run.js',
   // A complete component transcript is in host memory, but the workflow
   // terminal transition has not published or referenced it yet.
   anchor: 'let terminalCursor = cursorGuard(started.workflowCursor);',
 });
 export const SEA_WORKFLOW_TERMINAL_COMMITTED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/workflow-ledger-run.js',
+  sourceSuffix: 'src/execution/workflow-ledger-run.js',
   // The compound terminal and its verified readback are complete; the
   // resident loop cannot observe or claim the successor until this returns.
   anchor: 'return outcomeFromCurrent(current, { dispatched: true });',
 });
 export const SEA_WORKFLOW_RECOVERY_RETURNED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/operator/execution-ledger-operator.js',
+  sourceSuffix: 'src/operator/execution-ledger-operator.js',
   // The mutating service has closed and relinquished ownership; the public
   // command has not yet constructed or emitted its redacted response.
   anchor: 'createExecutionLedgerRecoveryOperatorView(',
 });
 export const SEA_WORKFLOW_RECONCILIATION_RETURNED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/operator/execution-ledger-operator.js',
+  sourceSuffix: 'src/operator/execution-ledger-operator.js',
   // The mutating service has closed and relinquished ownership; the public
   // command has not yet constructed or emitted its redacted response.
   anchor: 'createExecutionLedgerReconciliationOperatorView(',
 });
 export const SEA_APP_CLI_DISPATCH_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/resources/builds/packaged-app-entry.js',
+  sourceSuffix: 'src/cli/packaged/packaged-app-entry.js',
   anchor: 'await runDeveloperCli(developerCliModule, {',
 });
 export const SEA_EFFECT_RESOLUTION_WRITE_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/lib/db/tables/application-state.js',
+  sourceSuffix: 'src/ledger/destinations/application-state.js',
   anchor: 'receiptAbsentCondition(input.destinationEffectId),',
 });
 export const SEA_EFFECT_DESTINATION_RESOLVED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/operator/execution-ledger-operator.js',
+  sourceSuffix: 'src/operator/execution-ledger-operator.js',
   anchor: 'let resolution;',
 });
 export const SEA_EFFECT_EVIDENCE_PUBLISHED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
+  sourceSuffix: 'src/ledger/execution-ledger.js',
   anchor: 'const reconciliation = {',
   // The first reconciliation object belongs to the dedicated successor
   // lifecycle. This matrix verifies ordinary effect reconciliation.
   occurrence: 2,
 });
 export const SEA_EFFECT_LEDGER_RECONCILED_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/runtime/operator/execution-ledger-operator.js',
+  sourceSuffix: 'src/operator/execution-ledger-operator.js',
   anchor: 'const current = await options.ledger.rebuildRun(options.runId);',
 });
 export const SEA_CRASH_CASES = Object.freeze([
@@ -82,7 +82,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'request-payload-published',
     label: 'managed-effect request payload publication',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution-ledger.js',
       anchor:
         "const requestDigest = createTransitionRequestDigest('effect-requested', {",
       occurrence: 2,
@@ -104,7 +104,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'request-transaction-committed',
     label: 'managed-effect request transaction',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/managed-effect.js',
+      sourceSuffix: 'src/execution/managed-effect.js',
       anchor: 'if (!delivery) {',
     },
     runVersion: 4,
@@ -124,7 +124,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'start-transaction-committed',
     label: 'managed-effect start transaction',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/managed-effect.js',
+      sourceSuffix: 'src/execution/managed-effect.js',
       anchor: 'const result = await adapter.execute({',
     },
     runVersion: 5,
@@ -144,7 +144,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'destination-transaction-committed',
     label: 'application-state destination transaction',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/effects/builtin-catalog.js',
+      sourceSuffix: 'src/execution/builtin-catalog.js',
       anchor: 'return createApplicationStateOutcomeFromReceipt(receipt);',
     },
     runVersion: 5,
@@ -164,7 +164,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'outcome-payload-published',
     label: 'managed-effect outcome payload publication',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution-ledger.js',
       anchor: 'const eventType = candidateOutcome.ok',
     },
     runVersion: 5,
@@ -184,7 +184,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'outcome-ledger-committed',
     label: 'managed-effect outcome transaction',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/managed-effect.js',
+      sourceSuffix: 'src/execution/managed-effect.js',
       anchor: 'const terminal = await readDelivery();',
     },
     runVersion: 6,
@@ -204,7 +204,7 @@ export const SEA_CRASH_CASES = Object.freeze([
     boundary: 'host-effect-response-accepted',
     label: 'host effect response before worker delivery',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/code-execution/worker.js',
+      sourceSuffix: 'src/execution/activities/worker.js',
       anchor: 'attempt.effectRequests.delete(effectId);',
       occurrence: 1,
     },
@@ -244,7 +244,7 @@ export const SEA_MIXED_SETTLEMENT_CRASH_CASES = Object.freeze([
     boundary: 'recovered-outcome-published',
     label: 'mixed-effect recovered outcome payload publication',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution-ledger.js',
       anchor: 'const digestDecisions = prepared.map((item) => ({',
     },
     settledAtBoundary: false,
@@ -253,7 +253,7 @@ export const SEA_MIXED_SETTLEMENT_CRASH_CASES = Object.freeze([
     boundary: 'compound-transaction-committed',
     label: 'mixed-effect compound settlement transaction',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution-ledger.js',
       // appendOrReplay's post-commit read, after the two creation paths.
       anchor: 'const next = await readVerifiedRun(',
       occurrence: 3,
@@ -264,7 +264,7 @@ export const SEA_MIXED_SETTLEMENT_CRASH_CASES = Object.freeze([
     boundary: 'recovery-helper-returned',
     label: 'mixed-effect recovery helper return before operator readback',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/operator/execution-ledger-operator.js',
+      sourceSuffix: 'src/operator/execution-ledger-operator.js',
       // This unique guard runs after ordinary mixed-effect recovery and
       // application-state cleanup, but before the operator readback.
       anchor: 'if (!recovery) {',
@@ -301,7 +301,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-target-request-published',
     label: 'successor target-request payload publication',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution-ledger.js',
       // This is the first statement after the immutable target request is
       // published and before the atomic source/target transaction is built.
       anchor: 'const sourceSequence = state.head.sequence + 1;',
@@ -317,7 +317,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-authorization-committed',
     label: 'atomic successor authorization and target creation',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution-ledger.js',
       // The cross-partition transaction has returned; the following readback
       // has not yet influenced control flow or authorized adapter entry.
       anchor: 'const [acceptedSource, acceptedTarget] = await Promise.all([',
@@ -339,7 +339,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-atomic-start-committed',
     label: 'atomic successor start before adapter entry',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/managed-effect-successor.js',
+      sourceSuffix: 'src/execution/managed-effect-successor.js',
       anchor: 'if (!started.dispatchAuthorized) {',
     },
     adapterEntries: 0,
@@ -359,7 +359,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-destination-committed',
     label: 'successor destination transaction before terminal publication',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/effects/builtin-catalog.js',
+      sourceSuffix: 'src/execution/builtin-catalog.js',
       anchor: 'return createApplicationStateOutcomeFromReceipt(receipt);',
     },
     adapterEntries: 1,
@@ -379,7 +379,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-terminal-payloads-published',
     label: 'successor terminal payload publication before ledger append',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
+      sourceSuffix: 'src/ledger/execution-ledger.js',
       // This dedicated digest declaration runs after both outcome and terminal
       // evidence payloads have been published, but before any receipt read or
       // ledger append. Its transition-specific name keeps the source-map
@@ -404,7 +404,7 @@ export const SEA_SUCCESSOR_CRASH_CASES = Object.freeze([
     boundary: 'successor-atomic-terminal-committed',
     label: 'atomic successor terminal before operator response',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/operator/execution-ledger-operator.js',
+      sourceSuffix: 'src/operator/execution-ledger-operator.js',
       // The first occurrence is retained-target replay. Fresh execution reaches
       // this second read only after executeManagedEffectSuccessorRun returns.
       anchor: 'const sourceView = await ledger.rebuildRun(current.run.runId);',
@@ -910,7 +910,7 @@ export const HARNESS_BREAKPOINT_INVENTORY = Object.freeze([
     id: 'systemd/activation-write-committed',
     harness: 'scripts/verify-systemd-user-service-linux.js',
     breakpoint: {
-      sourceSuffix: 'src/core/lib/db/tables/local-application-activation.js',
+      sourceSuffix: 'src/ledger/local-application-activation.js',
       anchor: 'return { applied: true, activation: toSnapshot(record) };',
       occurrence: 1,
     },
@@ -923,7 +923,7 @@ export const HARNESS_BREAKPOINT_INVENTORY = Object.freeze([
     id: 'systemd/failing-resident-injection',
     harness: 'scripts/verify-systemd-user-service-linux.js',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/services/ledger-service-command.js',
+      sourceSuffix: 'src/cli/packaged/ledger-service-command.js',
       anchor:
         "if (process.env.WHARFIE_RUNTIME_COMMAND === 'ledger-service') process.exit(0);",
       occurrence: 1,
@@ -936,7 +936,7 @@ export const HARNESS_BREAKPOINT_INVENTORY = Object.freeze([
     id: 'systemd/retained-adopted-before-destination-advance',
     harness: 'scripts/verify-systemd-user-service-linux.js',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/application-state-readiness.js',
+      sourceSuffix: 'src/application-state/application-state-readiness.js',
       anchor:
         'const destinationAuthority = await table.adoptCoordinatorAuthority(',
       occurrence: 1,
@@ -954,7 +954,7 @@ export const HARNESS_BREAKPOINT_INVENTORY = Object.freeze([
     id: 'systemd/destination-advanced-before-adopted-control-cas',
     harness: 'scripts/verify-systemd-user-service-linux.js',
     breakpoint: {
-      sourceSuffix: 'src/core/runtime/application-state-readiness.js',
+      sourceSuffix: 'src/application-state/application-state-readiness.js',
       anchor: 'return await readiness.advanceAdopted({',
       occurrence: 1,
     },
@@ -971,7 +971,7 @@ export const HARNESS_BREAKPOINT_INVENTORY = Object.freeze([
   {
     // Resolved against a real bundle; this test never pauses a process.
     id: 'sea-build-test/developer-cli-dispatch',
-    harness: 'test/runtime/resources/sea-build.test.js',
+    harness: 'test/packaging/sea-build.test.js',
     breakpoint: SEA_APP_CLI_DISPATCH_BREAKPOINT,
     enclosingFunction: 'runPackagedApp',
     total: 1,

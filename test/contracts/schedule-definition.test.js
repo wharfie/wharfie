@@ -1,7 +1,7 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   SCHEDULE_DEFINITIONS_MAX_BYTES,
   SCHEDULE_INPUT_MAX_BYTES,
@@ -12,7 +12,7 @@ import {
   validateScheduleDefinition,
   validateScheduleDefinitions,
   validateUtcCronExpression,
-} from '../../src/core/runtime/schedule-definition.js';
+} from '../../src/contracts/schedule-definition.js';
 
 const MINUTE_MS = 60 * 1000;
 

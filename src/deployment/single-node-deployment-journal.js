@@ -7,25 +7,25 @@ import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 
-import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
-import { validateSha256Digest } from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
-import { validateDrainFence } from './services/systemd-drain-fence.js';
+import { assertLocalApplicationActivationTransitionId } from '../ledger/local-application-activation.js';
+import { validateSha256Digest } from '../contracts/application-revision.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
+import { validateDrainFence } from '../service/systemd/systemd-drain-fence.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 import {
   createLocalAppStorageLayout,
   resolveStableLocalAppDataRoot,
-} from './local-app-storage.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../host/local-app-storage.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 import { AWS_UNTRACKED_ID_LIMIT } from './providers/aws/single-node-inventory.js';
 import {
   createAwsProvisionedResourceRecord,

@@ -5,13 +5,13 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
-import { validateProviderScope } from '../src/core/runtime/deployment-provider-scope.js';
-import { readOperatorJsonObjectStdin } from '../src/core/runtime/operator/json-document-stdin.js';
-import { createAwsSingleNodeReadAuthority } from '../src/core/runtime/providers/aws/authority.js';
-import { createHetznerStatusApiClient } from '../src/core/runtime/providers/hetzner/api-client.js';
-import { createHetznerCredentialBindingStore } from '../src/core/runtime/providers/hetzner/credential-binding.js';
-import { assertSingleNodeDeploymentInstanceId } from '../src/core/runtime/single-node-deployment-identity.js';
+import { createCanonicalJsonSha256Id } from '../src/contracts/content-id.js';
+import { validateProviderScope } from '../src/deployment/deployment-provider-scope.js';
+import { readOperatorJsonObjectStdin } from '../src/host/json/json-document-stdin.js';
+import { createAwsSingleNodeReadAuthority } from '../src/deployment/providers/aws/authority.js';
+import { createHetznerStatusApiClient } from '../src/deployment/providers/hetzner/api-client.js';
+import { createHetznerCredentialBindingStore } from '../src/deployment/providers/hetzner/credential-binding.js';
+import { assertSingleNodeDeploymentInstanceId } from '../src/deployment/single-node-deployment-identity.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
 import {
   AWS_ROLES,

@@ -3,9 +3,9 @@
 
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
+import { createProgram } from '../../src/cli/packaged/index.js';
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
-import { createSystemdUserServiceCommand } from '../../src/core/runtime/operator/systemd-user-service-command.js';
+import { createSystemdUserServiceCommand } from '../../src/operator/systemd-user-service-command.js';
 
 const sourceOpsCommand = createSourceOpsCommand();
 

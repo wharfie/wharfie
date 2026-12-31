@@ -21,58 +21,58 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { withLocalAppStorageLayout } from '../../src/core/lib/config/local-app-storage-context.js';
-import { RESTORED_PAYLOAD_ID_FILE } from '../../src/core/lib/config/local-payload-identity.js';
+import { withLocalAppStorageLayout } from '../../src/host/local-app-storage-context.js';
+import { RESTORED_PAYLOAD_ID_FILE } from '../../src/storage/local-payload-identity.js';
 import {
   LMDB_HOLDER_LOCK_FILE,
   tryAcquireLmdbHolderLock,
-} from '../../src/core/lib/db/lmdb-holder-lock.js';
+} from '../../src/storage/lmdb-holder-lock.js';
 import {
   createApplicationStateBusinessKey,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/destinations/application-state.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   createLocalApplicationActivation,
   getLocalApplicationServiceStartFence,
-} from '../../src/core/lib/db/tables/local-application-activation.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
-import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
+} from '../../src/ledger/local-application-activation.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { createProgram } from '../../src/cli/packaged/index.js';
+import { runNodeActivityAttempt } from '../../src/contracts/activity-attempt.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   resolveApplicationStateStoreConfiguration,
   withApplicationStateDB,
-} from '../../src/core/runtime/application-state-store.js';
+} from '../../src/application-state/application-state-store.js';
 import {
   backupColdCheckpoint,
   restoreColdCheckpoint,
-} from '../../src/core/runtime/cold-checkpoint.js';
-import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
+} from '../../src/application-state/cold-checkpoint.js';
+import { createLocalAppStorageLayout } from '../../src/host/local-app-storage.js';
 import {
   createScheduleControl,
   scheduleCursorFence,
-} from '../../src/core/lib/db/tables/schedule-control.js';
-import { createRunNowId } from '../../src/core/lib/ledger/run-now.js';
-import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
-import { changeLocalAdmission } from '../../src/core/runtime/services/local-admission.js';
-import { createRunNowRequest } from '../../src/core/runtime/services/resident-run-now.js';
-import { createResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
+} from '../../src/ledger/schedule-control.js';
+import { createRunNowId } from '../../src/ledger/records/run-now.js';
+import { admissionRequestId } from '../../src/ledger/records/local-admission.js';
+import { changeLocalAdmission } from '../../src/service/local-admission.js';
+import { createRunNowRequest } from '../../src/service/resident-run-now.js';
+import { createResidentScheduleObserver } from '../../src/service/resident-schedule-observer.js';
 import { createRunNowApp, MINUTE } from '../helpers/run-now-harness.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
-} from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { runWorkflowLedgerActivity } from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/service/execution-ledger-store.js';
+import { runWorkflowLedgerActivity } from '../../src/execution/workflow-ledger-run.js';
 
 const appId = 'cold-recovery';
 const revisionId = `wrv1_${'A'.repeat(43)}`;
@@ -850,7 +850,7 @@ it.each(['before', 'after'])(
       process.kill(process.pid, 'SIGKILL');
     };
     syncBuiltinESMExports();
-    const {restoreColdCheckpoint} = await import('./src/core/runtime/cold-checkpoint.js');
+    const {restoreColdCheckpoint} = await import('./src/application-state/cold-checkpoint.js');
     await restoreColdCheckpoint(request);
   `,
         JSON.stringify({ layout: target, identity, file, manifestSha256 }),

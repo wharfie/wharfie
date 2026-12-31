@@ -1,27 +1,27 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_DEFAULT_IPV4_ROUTE_PROVIDER_RESOURCE_ID_DOMAIN,
   AWS_SINGLE_NODE_DEFAULT_IPV4_ROUTE_PROVIDER_RESOURCE_ID_PREFIX,
   getAwsSingleNodeDefaultIpv4RouteStateDigest,
-} from '../../src/core/runtime/deployment-aws-default-ipv4-route-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-default-ipv4-route-resource.js';
 import {
   AWS_SINGLE_NODE_INTERNET_GATEWAY_ATTACHMENT_PROVIDER_RESOURCE_ID_DOMAIN,
   AWS_SINGLE_NODE_INTERNET_GATEWAY_ATTACHMENT_PROVIDER_RESOURCE_ID_PREFIX,
   getAwsSingleNodeInternetGatewayAttachmentStateDigest,
-} from '../../src/core/runtime/deployment-aws-internet-gateway-attachment-resource.js';
-import { getAwsSingleNodeInternetGatewayStateDigest } from '../../src/core/runtime/deployment-aws-internet-gateway-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-internet-gateway-attachment-resource.js';
+import { getAwsSingleNodeInternetGatewayStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-internet-gateway-resource.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
-import { getAwsSingleNodeRouteTableStateDigest } from '../../src/core/runtime/deployment-aws-route-table-resource.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
+import { getAwsSingleNodeRouteTableStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-route-table-resource.js';
 import {
   AWS_SINGLE_NODE_SUBNET_ROUTE_TABLE_ASSOCIATION_DEFAULT_MAX_ATTEMPTS,
   AWS_SINGLE_NODE_SUBNET_ROUTE_TABLE_ASSOCIATION_DISCOVERY_MAX_RESULTS,
@@ -34,28 +34,28 @@ import {
   AwsSingleNodeSubnetRouteTableAssociationResourceUnknownError,
   createAwsSingleNodeSubnetRouteTableAssociationResource,
   getAwsSingleNodeSubnetRouteTableAssociationStateDigest,
-} from '../../src/core/runtime/deployment-aws-subnet-route-table-association-resource.js';
-import { getAwsSingleNodeSubnetStateDigest } from '../../src/core/runtime/deployment-aws-subnet-resource.js';
-import { getAwsSingleNodeVpcStateDigest } from '../../src/core/runtime/deployment-aws-vpc-resource.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
-import { createDeploymentPlan } from '../../src/core/runtime/deployment-plan.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-subnet-route-table-association-resource.js';
+import { getAwsSingleNodeSubnetStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-subnet-resource.js';
+import { getAwsSingleNodeVpcStateDigest } from '../../../quarantine/aws-controller/src/deployment-aws-vpc-resource.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
+import { createDeploymentPlan } from '../../../quarantine/aws-controller/src/deployment-plan.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
   validateDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
   validateProviderScope,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
-import { validateDeploymentRevision } from '../../src/core/runtime/deployment-revision.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

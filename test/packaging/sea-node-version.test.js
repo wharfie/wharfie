@@ -6,7 +6,7 @@ import { describe, expect, it } from '@jest/globals';
 import {
   assertSeaNodeVersionCompatible,
   normalizeExactNodeVersion,
-} from '../../../src/core/resources/builds/lib/sea-node-version.js';
+} from '../../src/packaging/builds/lib/sea-node-version.js';
 
 const MISMATCHED_NODE_VERSION =
   process.versions.node === '0.0.0' ? '0.0.1' : '0.0.0';

@@ -1,12 +1,12 @@
 import { Command } from 'commander';
 
-import { readEmbeddedAppManifest } from '../../resources/builds/lib/app-manifest-asset.js';
-import { readEmbeddedRevisionRuntimePair } from '../../resources/builds/lib/revision-runtime-assets.js';
+import { readEmbeddedAppManifest } from '../../host/embedded/app-manifest-asset.js';
+import { readEmbeddedRevisionRuntimePair } from '../../host/embedded/revision-runtime-assets.js';
 import {
   getRunningExecutablePath,
   inspectArtifactBytes,
-} from '../packaged-artifact.js';
-import { runLocalResidentActivityService } from './resident-activity-worker.js';
+} from '../../host/packaged-artifact.js';
+import { runLocalResidentActivityService } from '../../service/resident-activity-worker.js';
 
 /**
  * Wait for the ordinary process-manager signals that request a graceful
@@ -56,7 +56,7 @@ export function waitForLedgerServiceShutdown(options = {}) {
  * authenticated command endpoint, restart recovery, serial activity dispatch,
  * and graceful drain. This wrapper only translates process-manager signals
  * into that service's abort contract.
- * @param {{readEmbeddedAppManifest?: () => Promise<Record<string, any>>, readEmbeddedRevisionRuntimePair?: () => Promise<import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair>, getRunningExecutablePath?: typeof getRunningExecutablePath, inspectArtifactBytes?: typeof inspectArtifactBytes, runResidentActivityService?: typeof runLocalResidentActivityService, waitForShutdown?: (options?: {signal?: AbortSignal}) => Promise<unknown>}} [options] - Injected runtime dependencies for tests.
+ * @param {{readEmbeddedAppManifest?: () => Promise<Record<string, any>>, readEmbeddedRevisionRuntimePair?: () => Promise<import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair>, getRunningExecutablePath?: typeof getRunningExecutablePath, inspectArtifactBytes?: typeof inspectArtifactBytes, runResidentActivityService?: typeof runLocalResidentActivityService, waitForShutdown?: (options?: {signal?: AbortSignal}) => Promise<unknown>}} [options] - Injected runtime dependencies for tests.
  * @returns {Promise<Readonly<{processed: number}>>} - Graceful resident drain summary.
  */
 export async function runLedgerServiceRuntime(options = {}) {

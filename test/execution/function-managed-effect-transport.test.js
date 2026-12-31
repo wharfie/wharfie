@@ -9,16 +9,16 @@ import path from 'node:path';
 import {
   ActivityEffectCancelledBeforeStartError,
   getActivityAttemptProtocolSymbol,
-} from '../../../src/core/runtime/activity-attempt.js';
+} from '../../src/contracts/activity-attempt.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../../src/core/runtime/activity-protocol.js';
-import worker from '../../../src/core/lib/code-execution/worker.js';
+} from '../../src/contracts/activity-protocol.js';
+import worker from '../../src/execution/activities/worker.js';
 import WharfieFunction, {
   ActivityAttemptEvidenceError,
-} from '../../../src/core/resources/builds/function.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
+} from '../../src/execution/activities/function.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
 
 /** @type {string[]} */
 const temporaryRoots = [];

@@ -10,10 +10,10 @@ import {
   CoordinatorAuthorityStaleError,
   CoordinatorAuthorityStatus,
   assertCoordinatorAuthorityToken,
-} from '../../lib/db/tables/coordinator-authority.js';
-import { DynamoDBCoordinatorAuthorityTakeoverUnknownError } from '../../lib/db/tables/dynamodb-coordinator-authority.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../ledger/coordinator-authority.js';
+import { DynamoDBCoordinatorAuthorityTakeoverUnknownError } from '../ledger/dynamodb-coordinator-authority.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 
 export const RESIDENT_COORDINATOR_AUTHORITY_DEFAULT_RENEWAL_INTERVAL_MS = 5_000;
 export const RESIDENT_COORDINATOR_AUTHORITY_DEFAULT_RETRY_DELAY_MS = 100;
@@ -32,13 +32,13 @@ const RENEWAL_STOP_REASON = Object.freeze(
 );
 
 /**
- * @typedef {ReturnType<import('../../lib/db/tables/dynamodb-coordinator-authority.js').createDynamoDBCoordinatorAuthorityProtocol>} ResidentCoordinatorAuthorityProtocol
+ * @typedef {ReturnType<import('../ledger/dynamodb-coordinator-authority.js').createDynamoDBCoordinatorAuthorityProtocol>} ResidentCoordinatorAuthorityProtocol
  */
 
 /**
  * @typedef {Readonly<{
- *   authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot,
- *   coordinatorAuthority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken,
+ *   authority: import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot,
+ *   coordinatorAuthority: import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken,
  *   signal: AbortSignal,
  * }>} ResidentCoordinatorAuthorityHandlerContext
  */
@@ -181,8 +181,8 @@ function isOpaqueTransitionError(error) {
 }
 
 /**
- * @param {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} left
- * @param {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} right
+ * @param {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} left
+ * @param {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} right
  */
 function sameAuthoritySnapshot(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
@@ -462,7 +462,7 @@ export function createResidentCoordinatorAuthoritySupervisor(options) {
   /**
    * @param {unknown} value - Returned full snapshot.
    * @param {string} label - Boundary label.
-   * @returns {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot}
+   * @returns {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot}
    */
   function normalizeFullAuthority(value, label) {
     assertCoordinatorAuthorityToken(value, label);
@@ -473,7 +473,7 @@ export function createResidentCoordinatorAuthoritySupervisor(options) {
       throw new TypeError(`${label} must be a full authority snapshot.`);
     }
     return Object.freeze({
-      .../** @type {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} */ (
+      .../** @type {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} */ (
         value
       ),
     });
@@ -482,7 +482,7 @@ export function createResidentCoordinatorAuthoritySupervisor(options) {
   /**
    * @param {unknown} value - Returned full snapshot.
    * @param {string} label - Boundary label.
-   * @returns {Readonly<{authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, coordinatorAuthority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken}>}
+   * @returns {Readonly<{authority: import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot, coordinatorAuthority: import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken}>}
    */
   function normalizeOwnedAuthority(value, label) {
     const authority = normalizeFullAuthority(value, label);
@@ -505,7 +505,7 @@ export function createResidentCoordinatorAuthoritySupervisor(options) {
     });
   }
 
-  /** @returns {Promise<import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | null>} */
+  /** @returns {Promise<import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot | null>} */
   async function readCurrentAuthority() {
     const current = await protocol.get({ appId });
     return current === null
@@ -516,7 +516,7 @@ export function createResidentCoordinatorAuthoritySupervisor(options) {
         );
   }
 
-  /** @param {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | null} current @param {Readonly<{requestId: string}>} intent */
+  /** @param {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot | null} current @param {Readonly<{requestId: string}>} intent */
   function isRetainedIntentAuthority(current, intent) {
     return Boolean(
       current?.status === CoordinatorAuthorityStatus.ACTIVE &&
@@ -540,7 +540,7 @@ export function createResidentCoordinatorAuthoritySupervisor(options) {
    */
   async function settleCancelledTransition(intent, transition, signal, label) {
     while (true) {
-      /** @type {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | null | undefined} */
+      /** @type {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot | null | undefined} */
       let before;
       try {
         before = await readCurrentAuthority();
@@ -790,7 +790,7 @@ export function createResidentCoordinatorAuthoritySupervisor(options) {
    * a late same-owner renewal may have advanced the release CAS predecessor.
    * Request-identity and other known domain failures remain terminal, while
    * stale means a successor or another release already fenced this owner.
-   * @param {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} authority - Latest full owner snapshot.
+   * @param {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} authority - Latest full owner snapshot.
    */
   async function releaseOwnedAuthority(authority) {
     const intent = Object.freeze({
@@ -873,7 +873,7 @@ export function createResidentCoordinatorAuthoritySupervisor(options) {
 
     /** @type {ReturnType<typeof normalizeOwnedAuthority> | undefined} */
     let owned;
-    /** @type {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
+    /** @type {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
     let latestAuthority;
     /** @type {unknown} */
     let handlerResult;

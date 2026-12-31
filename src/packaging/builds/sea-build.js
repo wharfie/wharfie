@@ -23,11 +23,11 @@ import {
   build as _build,
   isSourceError,
   withEmbeddedAwsProvider,
-} from '../../lib/esbuild.js';
-import paths from '../../lib/paths.js';
-import { runCmd, execFile } from '../../lib/cmd.js';
+} from '../bundle/esbuild.js';
+import paths from '../../storage/paths.js';
+import { runCmd, execFile } from './cmd.js';
 import { inject } from 'postject';
-import BaseResource from '../base-resource.js';
+import BaseResource from '../bundle/resources/base-resource.js';
 import NodeBinary from './node-binary.js';
 import { assertSeaNodeVersionCompatible } from './lib/sea-node-version.js';
 import { VOLUME_SUPERVISION_BANNER } from './lib/sea-supervision.js';
@@ -40,14 +40,14 @@ import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
   validateCoreRuntimeDependencyManifest,
-} from './lib/core-runtime-dependency-asset.js';
-import { parseFunctionAssetDescription } from './lib/function-asset.js';
-import { validateSha256Digest } from '../../runtime/application-revision.js';
+} from '../../contracts/assets/core-runtime-dependency-asset.js';
+import { parseFunctionAssetDescription } from '../../contracts/assets/function-asset.js';
+import { validateSha256Digest } from '../../contracts/application-revision.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../../runtime/build-target.js';
-import { compareCanonicalStrings } from '../../runtime/canonical-order.js';
+} from '../../contracts/build-target.js';
+import { compareCanonicalStrings } from '../../contracts/canonical-order.js';
 
 const LIEF_SECTION_NAME_WARNING =
   "Can't find string offset for section name '.note";
@@ -331,7 +331,7 @@ function getWharfiePublicAppEntrypoint() {
       'This packaged Wharfie runtime cannot resolve source build modules.',
     );
   }
-  return fileURLToPath(new URL('../../../app.js', moduleUrl));
+  return fileURLToPath(new URL('../../app.js', moduleUrl));
 }
 
 let _postjectWarningSuppressionDepth = 0;
@@ -343,14 +343,14 @@ let _originalStderrWrite = null;
 /**
  * @typedef SuccessfulBuildEvidence
  * @property {string} binaryPath - Final SEA path for this generation.
- * @property {import('../../runtime/application-revision.js').Sha256Digest} binaryDigest - Exact current final-byte digest.
- * @property {{digest: import('../../runtime/application-revision.js').Sha256Digest, size: number}} entryCode - Exact UTF-8 entry code handed to esbuild for this generation.
- * @property {{digest: import('../../runtime/application-revision.js').Sha256Digest, size: number}} codeBundle - Exact JavaScript bundle handed to Node's SEA blob generator.
- * @property {{digest: import('../../runtime/application-revision.js').Sha256Digest, size: number}} seaBlob - Exact generated SEA blob handed to postject.
- * @property {{path: string, digest: import('../../runtime/application-revision.js').Sha256Digest, size: number, archive: null | {fileName: string, digest: import('../../runtime/application-revision.js').Sha256Digest}}} nodeSource - Exact pre-injection Node source and same-generation archive evidence.
- * @property {Record<string, import('../../runtime/application-revision.js').Sha256Digest>} assets - Exact generic asset bytes consumed by SEA.
+ * @property {import('../../contracts/application-revision.js').Sha256Digest} binaryDigest - Exact current final-byte digest.
+ * @property {{digest: import('../../contracts/application-revision.js').Sha256Digest, size: number}} entryCode - Exact UTF-8 entry code handed to esbuild for this generation.
+ * @property {{digest: import('../../contracts/application-revision.js').Sha256Digest, size: number}} codeBundle - Exact JavaScript bundle handed to Node's SEA blob generator.
+ * @property {{digest: import('../../contracts/application-revision.js').Sha256Digest, size: number}} seaBlob - Exact generated SEA blob handed to postject.
+ * @property {{path: string, digest: import('../../contracts/application-revision.js').Sha256Digest, size: number, archive: null | {fileName: string, digest: import('../../contracts/application-revision.js').Sha256Digest}}} nodeSource - Exact pre-injection Node source and same-generation archive evidence.
+ * @property {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} assets - Exact generic asset bytes consumed by SEA.
  * @property {Record<string, any>} functionAssets - Strict parsed function-asset evidence.
- * @property {null | {manifestDigest: import('../../runtime/application-revision.js').Sha256Digest, target: import('../../runtime/build-target.js').BuildTarget, roots: {name: string, version: string}[], dependencyLockInput: import('../../runtime/application-revision.js').LockedInputDescriptor, closureDigest: import('../../runtime/application-revision.js').Sha256Digest, plan: Readonly<Record<string, any>>, archive: {assetName: string, digest: import('../../runtime/application-revision.js').Sha256Digest}}} [coreRuntimeDependencies] - Strict core-native closure receipt when embedded.
+ * @property {null | {manifestDigest: import('../../contracts/application-revision.js').Sha256Digest, target: import('../../contracts/build-target.js').BuildTarget, roots: {name: string, version: string}[], dependencyLockInput: import('../../contracts/application-revision.js').LockedInputDescriptor, closureDigest: import('../../contracts/application-revision.js').Sha256Digest, plan: Readonly<Record<string, any>>, archive: {assetName: string, digest: import('../../contracts/application-revision.js').Sha256Digest}}} [coreRuntimeDependencies] - Strict core-native closure receipt when embedded.
  * @property {{mode: 'unsigned'} | {mode: 'ad-hoc'} | {mode: 'identity', signer: string}} signing - Generation signing state.
  */
 
@@ -378,7 +378,7 @@ function freezeJsonSnapshot(value) {
  * Observe one immutable byte snapshot without retaining the potentially large
  * bytes in successful-build evidence.
  * @param {Buffer | Uint8Array} bytes - Exact same-generation bytes.
- * @returns {{digest: import('../../runtime/application-revision.js').Sha256Digest, size: number}} - Digest and length.
+ * @returns {{digest: import('../../contracts/application-revision.js').Sha256Digest, size: number}} - Digest and length.
  */
 function observeBytes(bytes) {
   const snapshot = Buffer.from(bytes);
@@ -948,7 +948,7 @@ function validateAssetMapping(value, valuePath) {
  * @param {unknown} value - Candidate digest mapping.
  * @param {Record<string, string>} assets - Validated asset mapping.
  * @param {string} valuePath - Human-readable label.
- * @returns {Record<string, import('../../runtime/application-revision.js').Sha256Digest>} - Validated mapping.
+ * @returns {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} - Validated mapping.
  */
 function validateAssetDigestMapping(value, assets, valuePath) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -957,7 +957,7 @@ function validateAssetDigestMapping(value, assets, valuePath) {
     );
   }
 
-  /** @type {Record<string, import('../../runtime/application-revision.js').Sha256Digest>} */
+  /** @type {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} */
   const result = Object.create(null);
   for (const name of Object.keys(value)) {
     if (!Object.prototype.hasOwnProperty.call(assets, name)) {
@@ -975,7 +975,7 @@ function validateAssetDigestMapping(value, assets, valuePath) {
 
 /**
  * Return the official distribution filename for one supported target.
- * @param {import('../../runtime/build-target.js').BuildTarget} target - Exact build target.
+ * @param {import('../../contracts/build-target.js').BuildTarget} target - Exact build target.
  * @returns {string} - Official Node archive filename.
  */
 function getOfficialNodeArchiveName(target) {
@@ -992,8 +992,8 @@ function getOfficialNodeArchiveName(target) {
  * @param {SeaBuild} build - Owning SEA build.
  * @param {string} nodeSourcePath - Exact source Node path.
  * @param {Buffer} nodeSourceBytes - Stable source Node bytes.
- * @param {import('../../runtime/application-revision.js').Sha256Digest} nodeSourceDigest - Exact source Node digest.
- * @returns {Promise<null | {fileName: string, digest: import('../../runtime/application-revision.js').Sha256Digest}>} - Same-generation archive evidence.
+ * @param {import('../../contracts/application-revision.js').Sha256Digest} nodeSourceDigest - Exact source Node digest.
+ * @returns {Promise<null | {fileName: string, digest: import('../../contracts/application-revision.js').Sha256Digest}>} - Same-generation archive evidence.
  */
 async function captureNodeArchiveEvidence(
   build,
@@ -1105,17 +1105,17 @@ async function captureNodeArchiveEvidence(
  * @property {TargetLibc | function(): TargetLibc} [libc] - libc.
  * @property {Object<string,string> | function(): Object<string,string>} [environmentVariables] - environmentVariables.
  * @property {Object<string,string> | function(): Object<string,string>} [assets] - assets.
- * @property {Object<string,import('../../runtime/application-revision.js').Sha256Digest> | function(): Object<string,import('../../runtime/application-revision.js').Sha256Digest>} [assetDigests] - Optional expected SHA-256 digest for each named asset.
- * @property {Object<string,import('../../runtime/application-revision.js').Sha256Digest> | function(): Object<string,import('../../runtime/application-revision.js').Sha256Digest>} [functionAssetDigests] - Expected SHA-256 digest for each strict Wharfie function asset.
+ * @property {Object<string,import('../../contracts/application-revision.js').Sha256Digest> | function(): Object<string,import('../../contracts/application-revision.js').Sha256Digest>} [assetDigests] - Optional expected SHA-256 digest for each named asset.
+ * @property {Object<string,import('../../contracts/application-revision.js').Sha256Digest> | function(): Object<string,import('../../contracts/application-revision.js').Sha256Digest>} [functionAssetDigests] - Expected SHA-256 digest for each strict Wharfie function asset.
  */
 
 /**
  * @typedef SeaBuildOptions
  * @property {string} name - name.
  * @property {string} [parent] - parent.
- * @property {import('../reconcilable.js').default.Status} [status] - status.
- * @property {import('../reconcilable.js').default[]} [dependsOn] - dependsOn.
- * @property {SeaBuildProperties & import('../../actors/typedefs.js').SharedProperties} properties - properties.
+ * @property {import('../bundle/resources/reconcilable.js').default.Status} [status] - status.
+ * @property {import('../bundle/resources/reconcilable.js').default[]} [dependsOn] - dependsOn.
+ * @property {SeaBuildProperties & import('../bundle/resources/typedefs.js').SharedProperties} properties - properties.
  */
 
 class SeaBuild extends BaseResource {
@@ -1136,7 +1136,7 @@ class SeaBuild extends BaseResource {
    * Return immutable evidence parsed from the exact function asset bytes SEA
    * consumed, not from mutable FunctionResource output properties.
    * @param {string} name - Logical activity asset name.
-   * @returns {Readonly<{assetDigest: import('../../runtime/application-revision.js').Sha256Digest, externalDependencyReceipt: import('./lib/function-asset.js').FunctionExternalDependencyReceipt | null}>} - Sealed evidence.
+   * @returns {Readonly<{assetDigest: import('../../contracts/application-revision.js').Sha256Digest, externalDependencyReceipt: import('../../contracts/assets/function-asset.js').FunctionExternalDependencyReceipt | null}>} - Sealed evidence.
    */
   getEmbeddedFunctionAssetEvidence(name) {
     const generation = successfulBuildEvidence.get(this);
@@ -1575,7 +1575,7 @@ class SeaBuild extends BaseResource {
   /**
    * Seal configured SEA assets into the private build tree.
    * @param {string} buildDir - Private mode-0700 build directory.
-   * @returns {Promise<{assets: Record<string, string>, assetEvidence: Record<string, import('../../runtime/application-revision.js').Sha256Digest>, functionAssetEvidence: Record<string, any>, coreRuntimeDependencyEvidence?: SuccessfulBuildEvidence['coreRuntimeDependencies']}>} - Sealed paths and exact evidence.
+   * @returns {Promise<{assets: Record<string, string>, assetEvidence: Record<string, import('../../contracts/application-revision.js').Sha256Digest>, functionAssetEvidence: Record<string, any>, coreRuntimeDependencyEvidence?: SuccessfulBuildEvidence['coreRuntimeDependencies']}>} - Sealed paths and exact evidence.
    */
   async _prepareSeaAssetsWithEvidence(buildDir) {
     delete this.properties.embeddedAssetDigests;
@@ -1607,13 +1607,13 @@ class SeaBuild extends BaseResource {
 
     /** @type {Record<string, string>} */
     const sealedAssets = Object.create(null);
-    /** @type {Record<string, import('../../runtime/application-revision.js').Sha256Digest>} */
+    /** @type {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} */
     const embeddedAssetDigests = Object.create(null);
     /** @type {Record<string, any>} */
     const functionEvidence = Object.create(null);
     /** @type {Buffer | null} */
     let coreManifestBytes = null;
-    /** @type {import('../../runtime/application-revision.js').Sha256Digest | null} */
+    /** @type {import('../../contracts/application-revision.js').Sha256Digest | null} */
     let coreManifestDigest = null;
     const buildTarget = validateBuildTarget(
       {
@@ -1760,7 +1760,7 @@ class SeaBuild extends BaseResource {
   /**
    * @param {string} buildDir - buildDir.
    * @param {string} nodeBinaryPath - nodeBinaryPath.
-   * @returns {Promise<{assetEvidence: Record<string, import('../../runtime/application-revision.js').Sha256Digest>, functionAssetEvidence: Record<string, any>, coreRuntimeDependencyEvidence?: SuccessfulBuildEvidence['coreRuntimeDependencies'], codeBundleEvidence: SuccessfulBuildEvidence['codeBundle'], seaBlobEvidence: SuccessfulBuildEvidence['seaBlob']}>} - Exact code, blob, and asset evidence consumed by SEA generation.
+   * @returns {Promise<{assetEvidence: Record<string, import('../../contracts/application-revision.js').Sha256Digest>, functionAssetEvidence: Record<string, any>, coreRuntimeDependencyEvidence?: SuccessfulBuildEvidence['coreRuntimeDependencies'], codeBundleEvidence: SuccessfulBuildEvidence['codeBundle'], seaBlobEvidence: SuccessfulBuildEvidence['seaBlob']}>} - Exact code, blob, and asset evidence consumed by SEA generation.
    */
   async seaBuild(buildDir, nodeBinaryPath) {
     this.assertNodeVersionCompatible();

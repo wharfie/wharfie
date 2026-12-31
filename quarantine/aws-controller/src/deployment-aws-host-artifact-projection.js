@@ -5,7 +5,7 @@ import { constants as fsConstants, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import { validateAwsSingleNodeHostActivationRequest } from './deployment-aws-host-agent-contract.js';
 import { getAwsSingleNodeHostActivationIntentId } from './deployment-aws-host-activation.js';
 import { validateAwsSingleNodeHostControlStorageEvidence } from './deployment-aws-host-retained-storage.js';
@@ -14,8 +14,8 @@ import {
   AWS_SINGLE_NODE_MANAGED_ARTIFACT_CONTENT_TYPE,
   decodeAwsSingleNodeManagedArtifactHead,
 } from './deployment-aws-managed-artifact-evidence.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_HOST_ARTIFACT_PROJECTION_ROOT =
   '/opt/wharfie/app/v1';

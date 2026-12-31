@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   getDeploymentServiceHealthObjectKey,
   getDeploymentServiceHealthObjectLocation,
@@ -13,7 +13,7 @@ import {
   validateDeploymentServiceHealthReceiptSuccessor,
 } from './deployment-service-health.js';
 import { DEPLOYMENT_SERVICE_HEALTH_DOCUMENT_MAX_BYTES } from './deployment-service-health-contract.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
 
 export const DEPLOYMENT_SERVICE_HEALTH_CONTENT_TYPE =
   'application/vnd.wharfie.deployment-service-health+json';

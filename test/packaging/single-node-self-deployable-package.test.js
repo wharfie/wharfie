@@ -7,18 +7,21 @@ import { existsSync, promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createApplicationRevision } from '../../../src/core/runtime/application-revision.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
 
 /** @type {jest.Mock<(...args: any[]) => any>} */
 const packageLocalApp = jest.fn();
 /** @type {jest.Mock<(...args: any[]) => any>} */
 const createSingleNodeDeploymentPayloadAssets = jest.fn();
 
-jest.unstable_mockModule('../../../src/cli/app/local-app.js', () => ({
-  packageLocalApp,
-}));
 jest.unstable_mockModule(
-  '../../../src/core/runtime/single-node-deployment-payload.js',
+  '../../src/packaging/application/local-app.js',
+  () => ({
+    packageLocalApp,
+  }),
+);
+jest.unstable_mockModule(
+  '../../src/deployment/single-node-deployment-payload.js',
   () => ({
     createSingleNodeDeploymentPayloadAssets,
   }),
@@ -27,7 +30,8 @@ jest.unstable_mockModule(
 const {
   SINGLE_NODE_DEPLOYMENT_PACKAGE_TARGET,
   packageSingleNodeSelfDeployableApp,
-} = await import('../../../src/cli/app/single-node-self-deployable-package.js');
+} =
+  await import('../../src/packaging/application/single-node-self-deployable-package.js');
 
 /** @type {string[]} */
 const temporaryDirectories = [];
@@ -80,8 +84,8 @@ function makeRevision(marker = 'same') {
 }
 
 /**
- * @param {import('../../../src/core/runtime/application-revision.js').ApplicationRevision} revision
- * @param {import('../../../src/core/runtime/build-target.js').BuildTarget} target
+ * @param {import('../../src/contracts/application-revision.js').ApplicationRevision} revision
+ * @param {import('../../src/contracts/build-target.js').BuildTarget} target
  * @param {string} artifactPath
  */
 function makePackageResult(revision, target, artifactPath) {

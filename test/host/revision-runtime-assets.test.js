@@ -11,7 +11,7 @@ import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
@@ -23,7 +23,7 @@ import {
   stringifyEmbeddedArtifactRuntime,
   validateArtifactRuntime,
   validateEmbeddedRevisionRuntimePair,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',
@@ -34,7 +34,7 @@ const TARGET = Object.freeze({
 
 /**
  * @param {string} character - Base64url fixture character.
- * @returns {import('../../../src/core/runtime/application-revision.js').Sha256Digest} - Digest fixture.
+ * @returns {import('../../src/contracts/application-revision.js').Sha256Digest} - Digest fixture.
  */
 function digest(character) {
   return {
@@ -46,7 +46,7 @@ function digest(character) {
 /**
  * @param {string} [appId] - Application ID.
  * @param {string} [sourceDigest] - Source digest fixture character.
- * @returns {import('../../../src/core/runtime/application-revision.js').ApplicationRevision} - Revision fixture.
+ * @returns {import('../../src/contracts/application-revision.js').ApplicationRevision} - Revision fixture.
  */
 function makeRevision(appId = 'embedded-demo', sourceDigest = 'A') {
   return createApplicationRevision({
@@ -84,8 +84,8 @@ function makeRevision(appId = 'embedded-demo', sourceDigest = 'A') {
 }
 
 /**
- * @param {import('../../../src/core/runtime/application-revision.js').ApplicationRevision} [revision] - Owning revision.
- * @returns {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').ArtifactRuntime} - Runtime fixture.
+ * @param {import('../../src/contracts/application-revision.js').ApplicationRevision} [revision] - Owning revision.
+ * @returns {import('../../src/host/embedded/revision-runtime-assets.js').ArtifactRuntime} - Runtime fixture.
  */
 function makeRuntime(revision = makeRevision()) {
   return {
@@ -98,9 +98,9 @@ function makeRuntime(revision = makeRevision()) {
 }
 
 /**
- * @param {import('../../../src/core/runtime/application-revision.js').ApplicationRevision} revision - Revision asset.
- * @param {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').ArtifactRuntime} runtime - Runtime asset.
- * @returns {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimeAssetProvider} - Asset provider.
+ * @param {import('../../src/contracts/application-revision.js').ApplicationRevision} revision - Revision asset.
+ * @param {import('../../src/host/embedded/revision-runtime-assets.js').ArtifactRuntime} runtime - Runtime asset.
+ * @returns {import('../../src/host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimeAssetProvider} - Asset provider.
  */
 function makeProvider(revision, runtime) {
   const assets = new Map([

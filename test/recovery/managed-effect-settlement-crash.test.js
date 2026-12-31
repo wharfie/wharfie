@@ -14,36 +14,36 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
 import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   AttemptStatus,
   EffectStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   createApplicationStateBusinessKey,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { getLocalServiceSessionEndpoint } from '../../src/core/runtime/local-service-session.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
-import { createBuiltinManagedEffectCatalog } from '../../src/core/runtime/effects/builtin-catalog.js';
+} from '../../src/ledger/destinations/application-state.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { getLocalServiceSessionEndpoint } from '../../src/storage/local-service-session.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/ledger/destinations/application-state-effect.js';
+import { createBuiltinManagedEffectCatalog } from '../../src/execution/builtin-catalog.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { recoverExecutionLedgerRun } from '../../src/core/runtime/operator/execution-ledger-operator.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { recoverExecutionLedgerRun } from '../../src/operator/execution-ledger-operator.js';
 
 const CHILD_PATH = fileURLToPath(
   new URL('./managed-effect-settlement-crash-child.js', import.meta.url),

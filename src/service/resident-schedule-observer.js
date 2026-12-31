@@ -7,23 +7,23 @@ import {
   assertLedgerServiceSessionId,
   createLedgerServiceId,
   createLedgerServiceOwnership,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
-import { assertCoordinatorAuthorityCurrent } from '../../lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../ledger/ledger-service-lifecycle.js';
+import { assertCoordinatorAuthorityCurrent } from '../ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../ledger/coordinator-quiescence-barrier.js';
 import {
   LocalApplicationAdmissionClosedError,
   getLocalApplicationRunCreationFence,
   getLocalApplicationServiceStartFence,
-} from '../../lib/db/tables/local-application-activation.js';
-import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
+} from '../ledger/local-application-activation.js';
+import { createScheduleControl } from '../ledger/schedule-control.js';
 import {
   RUN_NOW_ACTOR_KIND,
   joinRunNowRequest,
-} from '../../lib/db/tables/schedule-run-now.js';
+} from '../ledger/schedule-run-now.js';
 import {
   RunStatus,
   hasSameCanonicalJson,
-} from '../../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/records/execution-ledger-contract.js';
 import { readMacOSLoginSession } from './macos-login-session.js';
 import {
   RunNowRefusedError,
@@ -31,23 +31,23 @@ import {
   readRunNowRun,
   resolveRunNow,
 } from './resident-run-now.js';
-import { assertDomainSeparatedSha256Id } from '../content-id.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
 import {
   createScheduleDefinitionId,
   createScheduleRunCause,
-} from '../../lib/ledger/schedule-occurrence.js';
-import { createRunNowRunId } from '../../lib/ledger/run-now.js';
+} from '../ledger/records/schedule-occurrence.js';
+import { createRunNowRunId } from '../ledger/records/run-now.js';
 import {
   createWorkflowPlanId,
   createWorkflowRunId,
   normalizeWorkflowPlanPayload,
-} from '../../lib/ledger/workflow-execution-contract.js';
-import { resolveManifestActivityExecutionBinding } from '../app-runs.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertArtifactId } from '../artifact-record.js';
-import { compareCanonicalStrings } from '../canonical-order.js';
-import { assertLogicalId } from '../logical-id.js';
-import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
+} from '../ledger/records/workflow-execution-contract.js';
+import { resolveManifestActivityExecutionBinding } from '../execution/app-runs.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
+import { compareCanonicalStrings } from '../contracts/canonical-order.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { resolveManifestScheduleBindings } from '../execution/manifest-schedule-binding.js';
 import {
   SCHEDULE_MAX_DEFINITIONS,
   SCHEDULE_MAX_UTC_TIMESTAMP_MS,
@@ -56,11 +56,11 @@ import {
   findDueScheduleOccurrences,
   nearbyScheduleMinute,
   validateScheduleDefinition,
-} from '../schedule-definition.js';
+} from '../contracts/schedule-definition.js';
 import {
   assertLocalAdmissionRevision,
   localPause,
-} from '../../lib/ledger/local-admission.js';
+} from '../ledger/records/local-admission.js';
 
 export const RESIDENT_SCHEDULE_DEFAULT_POLL_INTERVAL_MS = 1_000;
 export const RESIDENT_SCHEDULE_MAX_POLL_INTERVAL_MS = 60_000;
@@ -335,7 +335,7 @@ function normalizeScheduleBindings(value) {
  * cursor. Verify the receipt read for this exact horizon, including login
  * occurrences. A different run with the same workflow is not evidence.
  * @param {object} options
- * @param {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} options.ledger
+ * @param {import('../ledger/execution-ledger.js').ExecutionLedgerStore} options.ledger
  * @param {Readonly<Record<string, any>>} options.binding
  * @param {Readonly<Record<string, any>>} options.cursor
  * @param {string} options.occurrenceId
@@ -392,7 +392,7 @@ export async function verifyCoalescedRunStatus(options) {
 /**
  * Build one stateful observer over schedules derived from an exact sealed
  * source or packaged execution.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, tableName: string}, ownership: Readonly<Record<string, any>>, ownershipOnly?: boolean, signal?: AbortSignal, onWorkflowReady?: () => void | Promise<void>, readLoginSession?: () => string}} options
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('./durable-activity-host.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../storage/base.js').DBClient, tableName: string}, ownership: Readonly<Record<string, any>>, ownershipOnly?: boolean, signal?: AbortSignal, onWorkflowReady?: () => void | Promise<void>, readLoginSession?: () => string}} options
  */
 export function createResidentScheduleObserver(options) {
   if (

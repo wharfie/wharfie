@@ -8,8 +8,8 @@ import {
   DeploymentControlTableMissingError,
   DeploymentControlTableUnknownError,
   createDeploymentControlTableLifecycle,
-} from '../../src/core/runtime/deployment-control-table.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../quarantine/aws-controller/src/deployment-control-table.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 const PROVIDER_SCOPE = createAwsProviderScope({
   partition: 'aws',

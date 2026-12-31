@@ -2,19 +2,19 @@
 
 import path from 'node:path';
 
-import { assertArtifactId } from '../artifact-record.js';
+import { assertArtifactId } from '../../contracts/artifact-record.js';
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from '../application-revision.js';
-import { validateBuildTarget } from '../build-target.js';
-import { cloneJsonObject } from '../json-value.js';
+} from '../../contracts/application-revision.js';
+import { validateBuildTarget } from '../../contracts/build-target.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
 import {
   LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE,
   LOCAL_APP_EXECUTION_LEDGER_TABLE,
   createLocalAppStorageLayout,
-} from '../local-app-storage.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../../host/local-app-storage.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 
 export const SYSTEMD_USER_SERVICE_SCHEMA_VERSION = 1;
 export const SYSTEMD_USER_SERVICE_RELEASE_KIND =

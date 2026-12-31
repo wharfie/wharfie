@@ -1,9 +1,9 @@
 import Reconcilable from './reconcilable.js';
 
-import stateStore from '../lib/db/state/store.js';
-import Secret from '../actors/lib/secret.js';
+import stateStore from './state-store.js';
+import Secret from './secret.js';
 import { isEqual } from 'es-toolkit';
-import { diff } from '../lib/json-diff.js';
+import { diff } from '../json-diff.js';
 import { getCurrentResourceScope } from './resource-scope.js';
 import { normalizeRuntimeConfig } from './runtime-config.js';
 
@@ -13,7 +13,7 @@ import { normalizeRuntimeConfig } from './runtime-config.js';
  * @property {string} [parent] - parent.
  * @property {Reconcilable.Status} [status] - status.
  * @property {Reconcilable[]} [dependsOn] - dependsOn.
- * @property {Object<string, any> & import('../actors/typedefs.js').SharedProperties} properties - properties.
+ * @property {Object<string, any> & import('./typedefs.js').SharedProperties} properties - properties.
  * @property {StateStore} [stateDB] - Compatibility alias for the scoped state store.
  * @property {import('node:events').EventEmitter} [emitter] - Compatibility alias for the scoped telemetry emitter.
  * @property {import('./runtime-config.js').WharfieRuntimeConfig} [runtime] - Structured runtime configuration.
@@ -205,7 +205,7 @@ class BaseResource extends Reconcilable {
    * @typedef PropertyDiff
    * @property {any} old - old.
    * @property {any} new - new.
-   * @property {import('../lib/json-diff.js').JsonDelta | undefined} delta - delta.
+   * @property {import('../json-diff.js').JsonDelta | undefined} delta - delta.
    */
 
   /**
@@ -238,7 +238,7 @@ class BaseResource extends Reconcilable {
   }
 
   /**
-   * @returns {import('../actors/typedefs.js').SerializedBaseResource} - Result.
+   * @returns {import('./typedefs.js').SerializedBaseResource} - Result.
    */
   serialize() {
     return {
@@ -289,14 +289,14 @@ class BaseResource extends Reconcilable {
   }
 
   /**
-   * @returns {Promise<import('../actors/typedefs.js').SerializedBaseResource?>} - Result.
+   * @returns {Promise<import('./typedefs.js').SerializedBaseResource?>} - Result.
    */
   async fetchStoredData() {
     return await this.getStateDB().getResource(this);
   }
 
   /**
-   * @param {import('../actors/typedefs.js').SerializedBaseResource} [storedResource] - storedResource.
+   * @param {import('./typedefs.js').SerializedBaseResource} [storedResource] - storedResource.
    * @returns {Promise<boolean>} - Result.
    */
   async needsUpdate(storedResource) {
@@ -312,9 +312,9 @@ class BaseResource extends Reconcilable {
  * @typedef StateStore
  * @property {function(BaseResource): Promise<void>} putResource - putResource.
  * @property {function(BaseResource): Promise<void>} putResourceStatus - putResourceStatus.
- * @property {function(BaseResource): Promise<import("../actors/typedefs.js").SerializedBaseResource?>} getResource - getResource.
+ * @property {function(BaseResource): Promise<import("./typedefs.js").SerializedBaseResource?>} getResource - getResource.
  * @property {function(BaseResource): Promise<Reconcilable.Status?>} getResourceStatus - getResourceStatus.
- * @property {function(string, string): Promise<import("../actors/typedefs.js").SerializedBaseResource[]>} getResources - getResources.
+ * @property {function(string, string): Promise<import("./typedefs.js").SerializedBaseResource[]>} getResources - getResources.
  * @property {function(BaseResource): Promise<void>} deleteResource - deleteResource.
  */
 

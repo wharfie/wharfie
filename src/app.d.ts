@@ -2,7 +2,7 @@ import type {
   BatchProgress,
   BatchStore,
   ResumableBatchOptions,
-} from './core/lib/batch/types.js';
+} from './execution/batch/types.js';
 
 export type {
   BatchCheckpoint,
@@ -17,7 +17,7 @@ export type {
   BatchVerification,
   BatchVerificationContext,
   ResumableBatchOptions,
-} from './core/lib/batch/types.js';
+} from './execution/batch/types.js';
 
 export type JsonPrimitive = null | boolean | number | string;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | JsonObject;

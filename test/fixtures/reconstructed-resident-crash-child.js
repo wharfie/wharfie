@@ -3,36 +3,36 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
+import { loadPreparedDurableExecution } from '../../src/packaging/revision/load-durable-execution.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
 import {
   LEDGER_SERVICE_OWNERSHIP_SCHEMA_VERSION,
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createDynamoDBCoordinatorAuthorityProtocol } from '../../src/core/lib/db/tables/dynamodb-coordinator-authority.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createReplicatedExecutionPayloadStore } from '../../src/core/lib/payload-store/replicated.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createDynamoDBCoordinatorAuthorityProtocol } from '../../src/ledger/dynamodb-coordinator-authority.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createReplicatedExecutionPayloadStore } from '../../src/storage/payloads/replicated.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/execution/app-runs.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   publishApplicationStateSnapshot,
   transportApplicationStateSnapshot,
-} from '../../src/core/runtime/application-state-snapshot-lmdb.js';
+} from '../../src/application-state/application-state-snapshot-lmdb.js';
 import {
   recoverManualLedgerActivity,
   runManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
+} from '../../src/execution/manual-ledger-run.js';
 import {
   withExecutionLedgerResidentCoordinatorAuthority,
   withReconstructedExecutionLedgerResidentAuthority,
-} from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { createResidentReplacementInputReceipt } from '../../src/core/runtime/resident-replacement-input.js';
-import { reconstructResidentExecutionHistory } from '../../src/core/runtime/services/resident-execution-reconstruction.js';
-import { runResidentActivityWorker } from '../../src/core/runtime/services/resident-activity-worker.js';
+} from '../../src/service/execution-ledger-store.js';
+import { createResidentReplacementInputReceipt } from '../../src/service/resident-replacement-input.js';
+import { reconstructResidentExecutionHistory } from '../../src/service/resident-execution-reconstruction.js';
+import { runResidentActivityWorker } from '../../src/service/resident-activity-worker.js';
 import { createFilesystemApplicationStateSnapshotDistribution } from '../helpers/application-state-snapshot-filesystem-distribution.js';
 import { createFilesystemExecutionPayloadDistribution } from '../helpers/execution-payload-filesystem-distribution.js';
 import { createPersistentDynamoDBAuthorityTestClient } from '../helpers/persistent-dynamodb-authority-test-client.js';

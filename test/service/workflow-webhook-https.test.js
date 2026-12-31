@@ -8,7 +8,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TLSSocket } from 'node:tls';
-import { openWorkflowWebhookServer } from '../../../src/core/runtime/services/workflow-webhook-server.js';
+import { openWorkflowWebhookServer } from '../../src/service/workflow-webhook-server.js';
 
 it('arms the TLS deadline and flushes an admitted HTTPS receipt while closing the listener', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wharfie-hook-https-'));

@@ -3,8 +3,8 @@
 
 import { describe, expect, jest, test } from '@jest/globals';
 
-import { assertDynamoDBCoordinatorAuthorityTableTopology } from '../../src/core/runtime/dynamodb-coordinator-authority-topology.js';
-import { validateAwsDynamoDBCoordinatorAuthorityTableTopology } from '../../src/core/runtime/dynamodb-coordinator-authority-topology-provider.js';
+import { assertDynamoDBCoordinatorAuthorityTableTopology } from '../../src/ledger/dynamodb-coordinator-authority-topology.js';
+import { validateAwsDynamoDBCoordinatorAuthorityTableTopology } from '../../src/ledger/dynamodb-coordinator-authority-topology-provider.js';
 
 const REGION = 'us-east-2';
 const TABLE_NAME = 'execution-ledger';

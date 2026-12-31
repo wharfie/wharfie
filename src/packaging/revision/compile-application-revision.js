@@ -9,21 +9,21 @@ import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../core/runtime/application-revision.js';
-import { validateAppManifest } from '../../core/runtime/app-manifest.js';
+} from '../../contracts/application-revision.js';
+import { validateAppManifest } from '../../contracts/app-manifest.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from '../../core/runtime/canonical-order.js';
-import { sha256Base64Url } from '../../core/runtime/content-id.js';
-import { cloneJsonObject } from '../../core/runtime/json-value.js';
-import { assertLogicalId } from '../../core/runtime/logical-id.js';
+} from '../../contracts/canonical-order.js';
+import { sha256Base64Url } from '../../contracts/content-id.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   PACKAGE_INPUT_ASSET,
   PACKAGE_INPUT_FILE,
   PACKAGE_INPUT_HEADER,
-} from '../../core/runtime/package-input-receipt.js';
-import { build as esbuild } from '../../core/lib/esbuild.js';
+} from '../../contracts/package-input-receipt.js';
+import { build as esbuild } from '../bundle/esbuild.js';
 import { writeNativeSources } from './native-adapters.js';
 
 const compileApplicationRevisionMetaUrl =
@@ -78,7 +78,6 @@ const MODULE_RECEIVER_PROPERTIES = new Set([
 const RUNTIME_DOCUMENTATION_PATHS = new Set([
   'src/README.md',
   'src/cli/README.md',
-  'src/core/README.md',
 ]);
 
 /**
@@ -2142,11 +2141,11 @@ export async function createBehaviorAssetInputs(assets) {
 
 /**
  * @typedef PreparedApplicationRevision
- * @property {import('../../core/runtime/application-revision.js').ApplicationRevision} revision - Immutable logical revision.
+ * @property {import('../../contracts/application-revision.js').ApplicationRevision} revision - Immutable logical revision.
  * @property {string} appDir - Sealed source snapshot root consumed by execution/build.
  * @property {Record<string, any>} manifest - Canonical app manifest for the snapshot.
  * @property {Record<string, string>} assets - Sealed named behavior assets.
- * @property {{ path: string, input: import('../../core/runtime/application-revision.js').LockedInputDescriptor }} dependencyLock - Sealed dependency lock consumed by target packaging.
+ * @property {{ path: string, input: import('../../contracts/application-revision.js').LockedInputDescriptor }} dependencyLock - Sealed dependency lock consumed by target packaging.
  * @property {() => Promise<void>} verifyRuntime - Recheck the live Wharfie runtime lock after consumption.
  * @property {() => Promise<void>} cleanup - Idempotently remove the snapshot.
  */
@@ -2355,7 +2354,7 @@ export async function prepareApplicationRevision(options) {
  * snapshot. Callers that execute or package behavior must use
  * prepareApplicationRevision instead.
  * @param {{ appDir: string, manifest: unknown, native?: import('./native-inputs.js').NativeInputs, outputDir?: string, operatorOutputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string }} options - Revision compilation inputs.
- * @returns {Promise<import('../../core/runtime/application-revision.js').ApplicationRevision>} - Immutable logical revision.
+ * @returns {Promise<import('../../contracts/application-revision.js').ApplicationRevision>} - Immutable logical revision.
  */
 export async function compileApplicationRevision(options) {
   const prepared = await prepareApplicationRevision(options);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { assertNativeExecutable } from '../../../src/cli/app/native-executable.js';
-import { createElf, createMachO } from '../../helpers/native-program.js';
+import { assertNativeExecutable } from '../../src/packaging/revision/native-executable.js';
+import { createElf, createMachO } from '../helpers/native-program.js';
 
 const MAC = { platform: 'darwin', architecture: 'arm64' };
 const LINUX_X64 = { platform: 'linux', architecture: 'x64' };

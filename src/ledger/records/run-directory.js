@@ -1,9 +1,9 @@
-import { createCanonicalJsonSha256Id } from '../../runtime/content-id.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+import { createCanonicalJsonSha256Id } from '../../contracts/content-id.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   assertLedgerServiceId,
   createLedgerServiceId,
-} from '../db/tables/ledger-service-lifecycle.js';
+} from '../ledger-service-lifecycle.js';
 import { assertLedgerOpaqueId, encodeLedgerKeySegment } from './record-key.js';
 
 /**

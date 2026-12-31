@@ -3,8 +3,8 @@ import {
   AwsIamEvidenceConflictError,
   AwsIamEvidenceTransientError,
   AwsIamEvidenceUnknownError,
-} from '../../src/core/runtime/deployment-aws-iam-evidence.js';
-import { createAwsIamReadPolicy } from '../../src/core/runtime/deployment-aws-iam-retry.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-iam-evidence.js';
+import { createAwsIamReadPolicy } from '../../../quarantine/aws-controller/src/deployment-aws-iam-retry.js';
 import { captureIamRetries } from './fixtures/iam-retries.js';
 
 describe('AWS identity propagation windows', () => {

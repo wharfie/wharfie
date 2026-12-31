@@ -1,7 +1,7 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact internal boundary helpers are clearer than expanded parser-specific annotations. */
 
 import { getDeploymentControlBucketName } from './deployment-artifact-stage.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_SERVICE_HEALTH_NONCURRENT_EXPIRATION_DAYS,
   DEPLOYMENT_SERVICE_HEALTH_OBJECT_PREFIX,

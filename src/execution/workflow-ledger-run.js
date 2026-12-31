@@ -1,29 +1,29 @@
 import { randomUUID } from 'node:crypto';
 
-import { CoordinatorAuthorityStaleError } from '../lib/db/tables/coordinator-authority.js';
+import { CoordinatorAuthorityStaleError } from '../ledger/coordinator-authority.js';
 import {
   AttemptStatus,
   ExecutionLedgerConflictError,
   ExecutionLedgerTransitionConflictError,
   InvocationStatus,
   RunStatus,
-} from '../lib/db/tables/execution-ledger.js';
-import { hasSameCanonicalJson } from '../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/execution-ledger.js';
+import { hasSameCanonicalJson } from '../ledger/records/execution-ledger-contract.js';
 import {
   WorkflowCursorDisposition,
   assertWorkflowPlanId,
   assertWorkflowRunId,
-} from '../lib/ledger/workflow-execution-contract.js';
-import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
-import { serializeActivityAttemptError } from './activity-attempt.js';
+} from '../ledger/records/workflow-execution-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { serializeActivityAttemptError } from '../contracts/activity-attempt.js';
 import {
   ResidentWorkerDrainExpired,
   transportDiagnosticFields,
-} from './activity-transport-diagnostic.js';
+} from '../contracts/activity-transport-diagnostic.js';
 import { createDurableActivityLogSink } from './activity-log-sink.js';
-import { assertApplicationRevisionId } from './application-revision.js';
-import { createCanonicalJsonSha256Id } from './content-id.js';
-import { assertLogicalId } from './logical-id.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 
 const DEFAULT_ACTOR_KIND = 'resident-workflow';
 const DEFAULT_CANCELLATION_ACTOR_KIND = 'local-owner-command';
@@ -416,7 +416,7 @@ function getCurrentAttempt(view, invocation) {
 }
 
 /**
- * @param {import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger - Ledger store.
+ * @param {import('../ledger/execution-ledger.js').ExecutionLedgerStore} ledger - Ledger store.
  * @param {string} runId - Workflow run identity.
  * @returns {Promise<{view: Record<string, any>, run: Record<string, any>, cursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>} | null>} - Verified current workflow activation.
  */
@@ -611,7 +611,7 @@ function isTerminalWorkflowWithoutCancellationRequest(current) {
  * Persist one stable run-level workflow cancellation request, rebasing it
  * across cursor races. A fresh STARTED attempt is writable only when the
  * caller presents the exact process-local port identity which owns it.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, requestId: string, transitionId: string, actor: {kind: string, id: string}, reason: Record<string, any>, authorizedPort?: WorkflowLedgerActiveCancellationPort}} options - Durable cancellation request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, requestId: string, transitionId: string, actor: {kind: string, id: string}, reason: Record<string, any>, authorizedPort?: WorkflowLedgerActiveCancellationPort}} options - Durable cancellation request.
  * @returns {Promise<WorkflowLedgerCancellationResult>} - Durable or authoritative result.
  */
 async function persistWorkflowLedgerRunCancellation(options) {
@@ -749,7 +749,7 @@ async function persistWorkflowLedgerRunCancellation(options) {
  * RUNNABLE, CLAIMED, and uncertain work need no live physical owner. A fresh
  * STARTED attempt requires its exact active port, which persists the request
  * before delivering the retained reason to the one-shot worker.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, requestId: string, activeCancellationPort?: WorkflowLedgerActiveCancellationPort, actor?: {kind: string, id: string}, reason?: {code: string, name: string, message: string, details: Record<string, any>}}} options - Run-level cancellation command.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, requestId: string, activeCancellationPort?: WorkflowLedgerActiveCancellationPort, actor?: {kind: string, id: string}, reason?: {code: string, name: string, message: string, details: Record<string, any>}}} options - Run-level cancellation command.
  * @returns {Promise<WorkflowLedgerCancellationResult>} - Durable request, terminal state, or unavailable-owner result.
  */
 export async function requestWorkflowLedgerRunCancellation(options) {
@@ -909,7 +909,7 @@ function releaseReason(attemptId, phase) {
  * Settle an exact retained CLAIMED or STARTED attempt after this runner loses
  * the right to dispatch it. CLAIMED can be released; STARTED is conservatively
  * made uncertain. Every failed response is followed by a verified reread.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, attempt: Record<string, any>, actor: {kind: string, id: string}, phase: string, error: unknown, dispatched?: boolean, drained?: boolean}} options - Exact settlement request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, attempt: Record<string, any>, actor: {kind: string, id: string}, phase: string, error: unknown, dispatched?: boolean, drained?: boolean}} options - Exact settlement request.
  * @returns {Promise<{action: string, changed: boolean, outcome: Record<string, any>} | null>} - Authoritative settlement, or null when the run disappeared.
  */
 async function settleRetainedAttempt(options) {
@@ -1054,7 +1054,7 @@ async function settleRetainedAttempt(options) {
 /**
  * Recover one workflow ready row after its prior trusted resident reporter is
  * known to have stopped. This function never dispatches user code.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, actor?: {kind: string, id: string}}} options - Exact stopped-runner recovery request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, actor?: {kind: string, id: string}}} options - Exact stopped-runner recovery request.
  * @returns {Promise<{found: boolean, mayExecute: boolean, action: string, changed: boolean, outcome?: Record<string, any>}>} - Recovery decision.
  */
 export async function recoverWorkflowLedgerActivity(options) {
@@ -1144,7 +1144,7 @@ export async function recoverWorkflowLedgerActivity(options) {
  * Execute one exact persisted workflow activity activation. The caller must
  * already hold the application mutation owner and must have cross-checked the
  * persisted plan against the exact executing revision.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, appId: string, revisionId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: WorkflowLedgerOwnerCancellation, registerActiveWorkflowCancellationPort?: WorkflowLedgerActiveCancellationPortRegistrar, createFencingToken?: () => string, executeAttempt: (startFrame: Readonly<Record<string, any>>, options: {signal: AbortSignal, onComponentFrame: (frame: Readonly<Record<string, any>>) => Promise<void>}) => Promise<Readonly<Record<string, any>>>}} options - Exact resident workflow activation.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, appId: string, revisionId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: WorkflowLedgerOwnerCancellation, registerActiveWorkflowCancellationPort?: WorkflowLedgerActiveCancellationPortRegistrar, createFencingToken?: () => string, executeAttempt: (startFrame: Readonly<Record<string, any>>, options: {signal: AbortSignal, onComponentFrame: (frame: Readonly<Record<string, any>>) => Promise<void>}) => Promise<Readonly<Record<string, any>>>}} options - Exact resident workflow activation.
  * @returns {Promise<Record<string, any>>} - Durable current workflow outcome.
  */
 export async function runWorkflowLedgerActivity(options) {

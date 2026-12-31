@@ -1,4 +1,4 @@
-import { EXECUTION_PAYLOAD_MAX_BYTES } from '../../runtime/execution-payload.js';
+import { EXECUTION_PAYLOAD_MAX_BYTES } from '../../contracts/execution-payload.js';
 
 export const EXECUTION_LEDGER_RUN_OUTPUT_SCHEMA_VERSION = 1;
 export const EXECUTION_LEDGER_RUN_OUTPUT_KIND =

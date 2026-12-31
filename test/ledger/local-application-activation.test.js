@@ -17,11 +17,11 @@ import {
   getLocalApplicationActivationPartitionKey,
   getLocalApplicationRunCreationFence,
   getLocalApplicationServiceStartFence,
-} from '../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../src/ledger/local-application-activation.js';
 import { getAdapterMatrix } from '../helpers/db-adapters.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionConditionCheck} TransactionConditionCheck */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/storage/base.js').TransactionConditionCheck} TransactionConditionCheck */
 /** @typedef {Readonly<{artifactId: string, revisionId: string}>} Release */
 
 const TABLE_NAME = 'local-application-activation-test';
@@ -898,7 +898,7 @@ for (const adapter of getAdapterMatrix()) {
         const racingDb = /** @type {DBClient} */ (
           /** @type {any} */ ({
             get: db.get.bind(db),
-            /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+            /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
             async transactionWrite(params) {
               if (injectWinner) {
                 injectWinner = false;

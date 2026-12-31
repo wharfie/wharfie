@@ -16,11 +16,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { compileApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
-import { initApp } from '../../../src/cli/app/init-app.js';
-import { loadApp } from '../../../src/cli/app/load-app.js';
+import { compileApplicationRevision } from '../../src/packaging/revision/compile-application-revision.js';
+import { initApp } from '../../src/packaging/application/init-app.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
 
-const repo = fileURLToPath(new URL('../../..', import.meta.url));
+const repo = fileURLToPath(new URL('../..', import.meta.url));
 /** @type {string} */
 let root;
 /** @type {string} */

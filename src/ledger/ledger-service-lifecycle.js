@@ -2,22 +2,22 @@
 
 import { randomBytes } from 'node:crypto';
 
-import { assertApplicationRevisionId } from '../../../runtime/application-revision.js';
-import { assertArtifactId } from '../../../runtime/artifact-record.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
-import { hasSameCanonicalJson } from '../../ledger/execution-ledger-contract.js';
-import { CONDITION_TYPE } from '../base.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { hasSameCanonicalJson } from './records/execution-ledger-contract.js';
+import { CONDITION_TYPE } from '../storage/base.js';
 import {
   applicationStateReadinessAuthority,
   createApplicationStateReadinessFence,
   createApplicationStateReadinessStore,
   validateApplicationStateReadinessRecord,
-} from './application-state-readiness.js';
+} from './destinations/application-state-readiness.js';
 import {
   assertCoordinatorAuthorityCurrent,
   createCoordinatorAuthorityFence,
@@ -195,7 +195,7 @@ export class LedgerServiceOwnershipRecordError extends Error {
 /**
  * @param {string} propertyName - Record field to compare.
  * @param {string | number} propertyValue - Exact expected value.
- * @returns {import('../base.js').KeyCondition} - Equality condition.
+ * @returns {import('../storage/base.js').KeyCondition} - Equality condition.
  */
 function eq(propertyName, propertyValue) {
   return {
@@ -207,7 +207,7 @@ function eq(propertyName, propertyValue) {
 
 /**
  * @param {string} propertyName - Record field that must not exist.
- * @returns {import('../base.js').KeyCondition} - Nonexistence condition.
+ * @returns {import('../storage/base.js').KeyCondition} - Nonexistence condition.
  */
 function notExists(propertyName) {
   return {
@@ -357,7 +357,7 @@ export function getLedgerServiceLifecycleSortKey() {
 
 /**
  * @param {Record<string, any>} record - Storage record.
- * @returns {import('../base.js').KeyCondition[]} - Conditions for exact replacement.
+ * @returns {import('../storage/base.js').KeyCondition[]} - Conditions for exact replacement.
  */
 function replacementConditions(record) {
   return [
@@ -418,7 +418,7 @@ function assertObservedLifecycle(serviceId, current, guard) {
 }
 
 /**
- * @param {import('../base.js').DBClient} db - Control store.
+ * @param {import('../storage/base.js').DBClient} db - Control store.
  * @param {string} tableName - Shared table.
  * @param {string} serviceId - Valid typed service identity.
  * @returns {Promise<Record<string, any> | null>} - Validated lifecycle record.
@@ -645,7 +645,7 @@ function normalizeGetOptions(value) {
  * publication requires its exact control record and active coordinator in the
  * same transaction. STARTING and shutdown retain their local lifecycle fences
  * so a superseded coordinator can still clean up its owned service session.
- * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number, applicationStateReadiness?: unknown}} options - Store dependencies.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, now?: () => number, applicationStateReadiness?: unknown}} options - Store dependencies.
  * @returns {{get: (input: {serviceId: string}) => Promise<Readonly<Record<string, any>> | null>, start: (input: {serviceId: string, appId: string, revisionId: string, artifactId?: string, sessionId: string, observedAt?: number}, guard?: LocalStartGuard) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markReady: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markStopping: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markStopped: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>}} - Durable lifecycle API.
  */
 export function createLedgerServiceLifecycle({
@@ -1023,7 +1023,7 @@ export function createLedgerServiceLifecycle({
 
 /**
  * @param {Record<string, any>} record - Ownership storage record.
- * @returns {import('../base.js').KeyCondition[]} - Conditions for exact ownership replacement or release.
+ * @returns {import('../storage/base.js').KeyCondition[]} - Conditions for exact ownership replacement or release.
  */
 function ownershipReplacementConditions(record) {
   return [
@@ -1156,7 +1156,7 @@ function createOwnershipStorageRecord(input) {
 }
 
 /**
- * @param {import('../base.js').DBClient} db - Control store.
+ * @param {import('../storage/base.js').DBClient} db - Control store.
  * @param {string} tableName - Shared table.
  * @param {string} serviceId - Valid typed service identity.
  * @returns {Promise<Record<string, any> | null>} - Validated ownership record.
@@ -1361,7 +1361,7 @@ function normalizeOwnershipGetOptions(value) {
  * read an owner, probe its session endpoint, and pass that exact observed
  * snapshot as `expected` when attempting a takeover. This makes a candidate
  * owner unable to overwrite an owner that changed after its probe.
- * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number}} options - Store dependencies.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, now?: () => number}} options - Store dependencies.
  * @returns {{getLifecycle: (input: {serviceId: string}) => Promise<Readonly<Record<string, any>> | null>, getOwnership: (input: {serviceId: string}) => Promise<Readonly<Record<string, any>> | null>, claimOwnership: (input: {serviceId: string, appId: string, scopeId: string, principalId: string, sessionId: string, ownerKind: 'resident' | 'manual', expected: Readonly<Record<string, any>> | null, claimedAt?: number}, guard?: LocalClaimGuard) => Promise<{applied: boolean, ownership: Readonly<Record<string, any>>}>, releaseOwnership: (input: {serviceId: string, scopeId: string, principalId: string, sessionId: string, generation: number}) => Promise<{applied: boolean, ownership: Readonly<Record<string, any>>}>}} - Durable ownership API.
  */
 export function createLedgerServiceOwnership({

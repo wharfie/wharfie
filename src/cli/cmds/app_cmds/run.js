@@ -1,7 +1,10 @@
 import { buffer as streamToBuffer } from 'node:stream/consumers';
 import { Command } from 'commander';
 
-import { runLocalApp, stringifyJson } from '../../app/local-app.js';
+import {
+  runLocalApp,
+  stringifyJson,
+} from '../../../packaging/application/local-app.js';
 import { displayFailure } from '../../output/basic.js';
 
 /**

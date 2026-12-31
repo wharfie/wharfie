@@ -1,7 +1,7 @@
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertArtifactId } from '../artifact-record.js';
-import { assertLogicalId } from '../logical-id.js';
-import { hasSameCanonicalJson } from '../../lib/ledger/execution-ledger-contract.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { hasSameCanonicalJson } from '../ledger/records/execution-ledger-contract.js';
 import {
   LedgerServiceLifecycleStatus,
   LedgerServiceOwnerKind,
@@ -10,7 +10,7 @@ import {
   assertLedgerServiceSessionId,
   createLedgerServiceId,
   createLedgerServiceSessionId,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
+} from '../ledger/ledger-service-lifecycle.js';
 import {
   LocalServiceSessionActiveError,
   LocalServiceSessionEndpointError,
@@ -19,7 +19,7 @@ import {
   getLocalServiceSessionScopeId,
   probeLocalServiceSession,
   probeLocalServiceSessionEndpoints,
-} from '../local-service-session.js';
+} from '../storage/local-service-session.js';
 
 /**
  * Local process state around the durable lifecycle record. These values are
@@ -40,8 +40,8 @@ export const LedgerServiceRuntimeStatus = Object.freeze({
 /** @typedef {Readonly<Record<string, any>>} LedgerServiceLifecycleSnapshot */
 /** @typedef {{serviceId: string, sessionId: string, sessionRoot: string, endpoint: string, ownerCommandEndpoint: string, release: () => Promise<void>}} LocalServiceSession */
 /** @typedef {LocalServiceSession & {commandSession: LocalServiceSession, ownership: Readonly<Record<string, any>>, scopeId: string, principalId: string}} LocalLedgerServiceOwner */
-/** @typedef {Pick<ReturnType<typeof import('../../lib/db/tables/ledger-service-lifecycle.js').createLedgerServiceLifecycle>, 'start' | 'markReady' | 'markStopping' | 'markStopped'>} LedgerServiceLifecycleStore */
-/** @typedef {ReturnType<typeof import('../../lib/db/tables/ledger-service-lifecycle.js').createLedgerServiceOwnership>} LedgerServiceOwnershipStore */
+/** @typedef {Pick<ReturnType<typeof import('../ledger/ledger-service-lifecycle.js').createLedgerServiceLifecycle>, 'start' | 'markReady' | 'markStopping' | 'markStopped'>} LedgerServiceLifecycleStore */
+/** @typedef {ReturnType<typeof import('../ledger/ledger-service-lifecycle.js').createLedgerServiceOwnership>} LedgerServiceOwnershipStore */
 
 /** Raised when one in-memory service object is used out of lifecycle order. */
 export class LedgerServiceRuntimeStateError extends Error {

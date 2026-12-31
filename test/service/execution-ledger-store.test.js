@@ -18,27 +18,25 @@ import {
   COORDINATOR_AUTHORITY_SORT_KEY,
   CoordinatorAuthorityStaleError,
   getCoordinatorAuthorityPartitionKey,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
 import {
   APPLICATION_STATE_READINESS_RECORD_KIND,
   APPLICATION_STATE_READINESS_SORT_KEY,
   getApplicationStateReadinessPartitionKey,
-} from '../../src/core/lib/db/tables/application-state-readiness.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { createApplicationStateTransportReadiness } from '../../src/core/runtime/application-state-snapshot.js';
+} from '../../src/ledger/destinations/application-state-readiness.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
+import { createApplicationStateTransportReadiness } from '../../src/application-state/application-state-snapshot.js';
 import {
   createTestApplicationStateTransport,
   createTestApplicationStateHistory,
 } from '../helpers/application-state-snapshot.js';
 
-const LEDGER_SERVICE_IMPORT =
-  '../../src/core/runtime/services/ledger-service.js';
-const DB_CONFIG_IMPORT = '../../src/core/lib/config/db.js';
+const LEDGER_SERVICE_IMPORT = '../../src/service/ledger-service.js';
+const DB_CONFIG_IMPORT = '../../src/storage/db.js';
 const EXECUTION_LEDGER_STORE_IMPORT =
-  '../../src/core/runtime/operator/execution-ledger-store.js';
-const EXECUTION_LEDGER_IMPORT =
-  '../../src/core/lib/db/tables/execution-ledger.js';
+  '../../src/service/execution-ledger-store.js';
+const EXECUTION_LEDGER_IMPORT = '../../src/ledger/execution-ledger.js';
 const TABLE_RESOURCE_ID = `wdtr1_${'A'.repeat(43)}`;
 const OTHER_TABLE_RESOURCE_ID = `wdtr1_${'E'.repeat(43)}`;
 const CURRENT_REVISION_ID = createCanonicalJsonSha256Id({
@@ -148,9 +146,9 @@ beforeEach(async () => {
     prepareExecutionLedgerCoordinatorAuthorityBinding,
   } = await import(EXECUTION_LEDGER_IMPORT));
   ({ createResidentReplacementInputReceipt } =
-    await import('../../src/core/runtime/resident-replacement-input.js'));
+    await import('../../src/service/resident-replacement-input.js'));
   ({ createReplicatedExecutionPayloadStore } =
-    await import('../../src/core/lib/payload-store/replicated.js'));
+    await import('../../src/storage/payloads/replicated.js'));
 });
 
 afterEach(() => {
@@ -363,7 +361,7 @@ function authorityRecord(snapshot) {
  * @param {Record<string, any>} db
  * @param {string} [tableName]
  * @param {Record<string, any>} [payloadStore]
- * @returns {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore}
+ * @returns {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore}
  */
 function scopedExecutionLedger(
   db,
@@ -455,7 +453,7 @@ describe('execution-ledger control-store cleanup', () => {
 
     const result = withExecutionLedger(
       async (
-        /** @type {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} */ ledger,
+        /** @type {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} */ ledger,
         /** @type {Record<string, any>} */ context,
       ) => {
         order.push('handler');
@@ -889,7 +887,7 @@ describe('resident DynamoDB coordinator authority integration', () => {
     const fixture = harness();
     const handler = jest.fn(
       async (
-        /** @type {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} */ ledger,
+        /** @type {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} */ ledger,
         /** @type {Record<string, any>} */ session,
       ) => {
         fixture.calls.push('handler');
@@ -1347,7 +1345,7 @@ describe('resident DynamoDB coordinator authority integration', () => {
     });
     const prepareApplicationState = jest.fn(
       async (
-        /** @type {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} */ ledger,
+        /** @type {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} */ ledger,
         /** @type {Record<string, any>} */ session,
       ) => {
         fixture.calls.push('prepare-application-state');
@@ -1366,7 +1364,7 @@ describe('resident DynamoDB coordinator authority integration', () => {
     );
     const handler = jest.fn(
       async (
-        /** @type {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} */ ledger,
+        /** @type {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} */ ledger,
         /** @type {Record<string, any>} */ session,
       ) => {
         fixture.calls.push('resident-body');

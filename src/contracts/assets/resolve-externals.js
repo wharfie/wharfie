@@ -1,6 +1,6 @@
 import semver from 'semver';
 
-import { compareCanonicalStrings } from '../../../runtime/canonical-order.js';
+import { compareCanonicalStrings } from '../canonical-order.js';
 
 const EXTERNAL_KEYS = new Set(['name', 'version']);
 const NPM_PACKAGE_NAME_PATTERN =

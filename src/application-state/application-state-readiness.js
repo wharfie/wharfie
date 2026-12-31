@@ -1,31 +1,31 @@
 import {
   ApplicationStateStoreIdentityError,
   createApplicationStateTable,
-} from '../lib/db/tables/application-state.js';
+} from '../ledger/destinations/application-state.js';
 import {
   ApplicationStateReadinessConflictError,
   applicationStateReadinessAuthority,
   applicationStateReadinessDestination,
   createApplicationStateReadinessStore,
-} from '../lib/db/tables/application-state-readiness.js';
+} from '../ledger/destinations/application-state-readiness.js';
 import {
   createApplicationStateCoordinatorAuthorityRecord,
   validateApplicationStateCoordinatorAuthorityRecord,
-} from '../lib/db/tables/application-state-authority.js';
+} from '../ledger/destinations/application-state-authority.js';
 import {
   assertCoordinatorAuthorityCurrent,
   assertCoordinatorAuthorityToken,
-} from '../lib/db/tables/coordinator-authority.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
-import { visitExecutionLedgerHistory } from './execution-ledger-history-inventory.js';
-import { assertLogicalId } from './logical-id.js';
+} from '../ledger/coordinator-authority.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
+import { visitExecutionLedgerHistory } from '../ledger/execution-ledger-history-inventory.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import { resolveApplicationStateCoordinatorAuthority } from './application-state-authority.js';
 import {
   assertApplicationStateStoreIsolation,
   openApplicationStateDB,
   validateApplicationStateStoreConfiguration,
 } from './application-state-store.js';
-import { normalizeApplicationStateDestination } from './effects/application-state.js';
+import { normalizeApplicationStateDestination } from '../ledger/destinations/application-state-effect.js';
 
 /**
  * @param {unknown} value - Retained destination.
@@ -51,7 +51,7 @@ function scopedDestination(value, scope) {
  * authorization-only successor targets can still name required destinations.
  * The caller holds fresh control authority and has not started any scheduling
  * or dispatch. Legacy/unbound writers must already be stopped at cutover.
- * @param {{ledger: Pick<import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, 'listRuns'|'rebuildRun'>, appId: string, configuration: ReturnType<typeof validateApplicationStateStoreConfiguration>, retainedDestination?: unknown, signal?: AbortSignal}} options - Captured startup scope.
+ * @param {{ledger: Pick<import('../ledger/execution-ledger.js').ExecutionLedgerStore, 'listRuns'|'rebuildRun'>, appId: string, configuration: ReturnType<typeof validateApplicationStateStoreConfiguration>, retainedDestination?: unknown, signal?: AbortSignal}} options - Captured startup scope.
  * @returns {Promise<ReturnType<typeof normalizeApplicationStateDestination> | null>} - The sole supported retained destination, or genuine first use.
  */
 export async function collectApplicationStateReadinessDestination(options) {
@@ -111,7 +111,7 @@ export async function collectApplicationStateReadinessDestination(options) {
  * Honor a resident's durable primary-store pin at every later writable catalog
  * opening, including foreground and operator execution. This lookup does not
  * confer authority or adopt a destination; the caller retains both guards.
- * @param {{appId: string, controlContext: {db: import('../lib/db/base.js').DBClient, tableName: string}, applicationStateContext: {adapterName: string, tableName: string}, expectedStoreId?: string}} options - Captured write routing.
+ * @param {{appId: string, controlContext: {db: import('../storage/base.js').DBClient, tableName: string}, applicationStateContext: {adapterName: string, tableName: string}, expectedStoreId?: string}} options - Captured write routing.
  * @param {boolean} rejectPreparing - Whether an incomplete resident handoff is unsafe for this caller.
  * @returns {Promise<Readonly<{expectedStoreId: string, destinationAuthorityFloor?: Readonly<Record<string, any>>}> | undefined>} - Exact retained write binding, when known.
  */
@@ -190,7 +190,7 @@ async function resolveApplicationStateRetainedBinding(
  * Resolve the complete retained binding required for non-resident writable
  * access. PREPARING belongs exclusively to resident handoff recovery because
  * it does not prove that any destination barrier was committed.
- * @param {{appId: string, controlContext: {db: import('../lib/db/base.js').DBClient, tableName: string}, applicationStateContext: {adapterName: string, tableName: string}, expectedStoreId?: string}} options - Captured write routing.
+ * @param {{appId: string, controlContext: {db: import('../storage/base.js').DBClient, tableName: string}, applicationStateContext: {adapterName: string, tableName: string}, expectedStoreId?: string}} options - Captured write routing.
  * @returns {Promise<Readonly<{expectedStoreId: string, destinationAuthorityFloor?: Readonly<Record<string, any>>}> | undefined>} - Exact retained write binding, when known.
  */
 export async function resolveApplicationStateWriteBinding(options) {
@@ -200,7 +200,7 @@ export async function resolveApplicationStateWriteBinding(options) {
 /**
  * Compatibility projection for read-only callers that need only the retained
  * physical identity. Writable callers must retain the full write binding.
- * @param {{appId: string, controlContext: {db: import('../lib/db/base.js').DBClient, tableName: string}, applicationStateContext: {adapterName: string, tableName: string}, expectedStoreId?: string}} options - Captured write routing.
+ * @param {{appId: string, controlContext: {db: import('../storage/base.js').DBClient, tableName: string}, applicationStateContext: {adapterName: string, tableName: string}, expectedStoreId?: string}} options - Captured write routing.
  * @returns {Promise<string | undefined>} - Exact retained store identity, when known.
  */
 export async function resolveApplicationStateExpectedStoreId(options) {
@@ -213,7 +213,7 @@ export async function resolveApplicationStateExpectedStoreId(options) {
  * preparation uses this before durable STARTED; startup uses it before any
  * writable destination access. The later writable catalog must still compare
  * the same identity and adopt its own captured coordinator token.
- * @param {{configuration: ReturnType<typeof validateApplicationStateStoreConfiguration>, controlContext: {adapterName: import('../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, expectedStoreId: string, appId?: string, coordinatorAuthority?: unknown, destinationAuthorityFloor?: unknown}} options - Captured physical route and retained identity.
+ * @param {{configuration: ReturnType<typeof validateApplicationStateStoreConfiguration>, controlContext: {adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string}, expectedStoreId: string, appId?: string, coordinatorAuthority?: unknown, destinationAuthorityFloor?: unknown}} options - Captured physical route and retained identity.
  * @returns {Promise<void>} - Exact existing identity, with the read handle closed.
  */
 export async function preflightApplicationStateStoreIdentity(options) {
@@ -297,8 +297,8 @@ export async function preflightApplicationStateStoreIdentity(options) {
  * in application data. These are separate commits, not an atomic takeover.
  * Interrupted startup retains its pin and barrier for a fresh, explicitly
  * acquired coordinator to resume. A pinned missing store is never recreated.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, controlContext: {db: import('../lib/db/base.js').DBClient, tableName: string, adapterName: import('../lib/config/db.js').DBAdapterName, controlPath: string}, configuration: ReturnType<typeof validateApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Already-owned startup capabilities.
- * @returns {Promise<import('../lib/db/tables/application-state-readiness.js').ApplicationStateReadinessRecord>} - Exact ADOPTED control record, not a perpetual readiness capability.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, appId: string, controlContext: {db: import('../storage/base.js').DBClient, tableName: string, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string}, configuration: ReturnType<typeof validateApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Already-owned startup capabilities.
+ * @returns {Promise<import('../ledger/destinations/application-state-readiness.js').ApplicationStateReadinessRecord>} - Exact ADOPTED control record, not a perpetual readiness capability.
  */
 export async function prepareApplicationStateReadiness(options) {
   const ledger = options.ledger;

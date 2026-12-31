@@ -10,22 +10,22 @@ import {
   createAwsSingleNodeProviderSpec,
   validateAwsSingleNodeProviderSpec,
   validateAwsSingleNodeProviderSpecContext,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../src/deployment/deployment-profile.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 import {
   AWS_SINGLE_NODE_NODE_BOOTSTRAP_CONTRACT_VERSION,
   AWS_SINGLE_NODE_NODE_BOOTSTRAP_DIGEST,
-} from '../../src/core/runtime/deployment-aws-node-bootstrap-contract.js';
-import { AWS_SINGLE_NODE_RUNTIME_POLICY_TEMPLATE_DIGEST } from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-node-bootstrap-contract.js';
+import { AWS_SINGLE_NODE_RUNTIME_POLICY_TEMPLATE_DIGEST } from '../../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
 
 /** @param {string} value @returns {{algorithm: 'sha256', value: string}} */
 function digest(value) {

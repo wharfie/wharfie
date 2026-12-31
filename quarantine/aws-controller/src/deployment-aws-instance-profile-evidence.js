@@ -16,7 +16,7 @@ import {
   createAwsSingleNodeRuntimeIdentityTags,
   getAwsSingleNodeRuntimeInstanceProfileStateDigest,
 } from './deployment-aws-runtime-identity-contract.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 
 export const AWS_SINGLE_NODE_INSTANCE_PROFILE_DEFAULT_MAX_ATTEMPTS =
   AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS;

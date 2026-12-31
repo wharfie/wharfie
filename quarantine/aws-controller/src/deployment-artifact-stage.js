@@ -5,21 +5,21 @@ import { createHash } from 'node:crypto';
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
-import { validateBuildTarget } from './build-target.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+} from '../../../src/contracts/application-revision.js';
+import { assertArtifactId } from '../../../src/contracts/artifact-record.js';
+import { validateBuildTarget } from '../../../src/contracts/build-target.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
-import { validateDeploymentRevision } from './deployment-revision.js';
+} from '../../../src/contracts/content-id.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 import { validateOwnershipNonce } from './deployment-resource-binding.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const DEPLOYMENT_ARTIFACT_STAGE_INTENT_SCHEMA_VERSION = 1;
 export const DEPLOYMENT_ARTIFACT_STAGE_INTENT_KIND =
@@ -97,8 +97,8 @@ const CONTROL_BUCKET_PATTERN = /^wharfie-dc-v1-[0-9]{12}-[a-f0-9]{20}$/;
  * @property {1} schemaVersion - Schema version.
  * @property {'deploymentArtifactStageIntent'} kind - Document kind.
  * @property {string} stageIntentId - Immutable content identity.
- * @property {import('./deployment-provider-scope.js').AwsProviderScope} providerScope - Exact credential scope without credentials.
- * @property {{artifactId: string, byteDigest: import('./application-revision.js').Sha256Digest, size: number, appId: string, revisionId: string, target: import('./build-target.js').BuildTarget}} artifact - Exact staged artifact identity.
+ * @property {import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope} providerScope - Exact credential scope without credentials.
+ * @property {{artifactId: string, byteDigest: import('../../../src/contracts/application-revision.js').Sha256Digest, size: number, appId: string, revisionId: string, target: import('../../../src/contracts/build-target.js').BuildTarget}} artifact - Exact staged artifact identity.
  * @property {{bucketName: string, key: string}} object - Deterministic staging location.
  * @property {string} ownershipNonce - Unpredictable ownership envelope.
  */
@@ -110,7 +110,7 @@ const CONTROL_BUCKET_PATTERN = /^wharfie-dc-v1-[0-9]{12}-[a-f0-9]{20}$/;
  * @property {string} stageReceiptId - Immutable content identity.
  * @property {string} stageIntentId - Exact intent satisfied.
  * @property {string} artifactId - Exact artifact stored.
- * @property {{bucketName: string, key: string, versionId: string, contentLength: number, checksum: import('./application-revision.js').Sha256Digest, serverSideEncryption: 'AES256', storageClass: 'STANDARD'}} object - Exact provider object-version evidence.
+ * @property {{bucketName: string, key: string, versionId: string, contentLength: number, checksum: import('../../../src/contracts/application-revision.js').Sha256Digest, serverSideEncryption: 'AES256', storageClass: 'STANDARD'}} object - Exact provider object-version evidence.
  */
 
 /** @param {Record<string, any>} value @param {Set<string>} keys @param {string} path @returns {void} */

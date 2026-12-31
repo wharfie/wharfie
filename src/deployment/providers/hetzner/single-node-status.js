@@ -4,7 +4,7 @@ import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 
-import { assertManifestIsSecretFree } from '../../manifest-security.js';
+import { assertManifestIsSecretFree } from '../../../contracts/manifest-security.js';
 import { validateSingleNodeDeploymentJournal } from '../../single-node-deployment-journal.js';
 import { createHetznerStatusApiClient } from './api-client.js';
 import {

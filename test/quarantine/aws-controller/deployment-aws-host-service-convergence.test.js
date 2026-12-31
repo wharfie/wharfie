@@ -3,21 +3,21 @@ import path from 'node:path';
 
 import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 
-import { createSha256Id } from '../../src/core/runtime/content-id.js';
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { getAwsSingleNodeHostActivationIntentId } from '../../src/core/runtime/deployment-aws-host-activation.js';
+import { createSha256Id } from '../../../src/contracts/content-id.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { getAwsSingleNodeHostActivationIntentId } from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
 import {
   AWS_SINGLE_NODE_HOST_ARTIFACT_PROJECTION_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_ARTIFACT_PROJECTION_EVIDENCE_SCHEMA_VERSION,
   getAwsSingleNodeHostArtifactProjectionLayout,
   validateAwsSingleNodeHostArtifactProjectionEvidence,
-} from '../../src/core/runtime/deployment-aws-host-artifact-projection.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-artifact-projection.js';
 import {
   AWS_SINGLE_NODE_HOST_SERVICE_CONVERGENCE_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_SERVICE_CONVERGENCE_EVIDENCE_SCHEMA_VERSION,
   createAwsSingleNodeHostServiceConvergenceAdapter,
   validateAwsSingleNodeHostServiceConvergenceEvidence,
-} from '../../src/core/runtime/deployment-aws-host-service-convergence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-service-convergence.js';
 import {
   clone,
   expectDeepFrozen,

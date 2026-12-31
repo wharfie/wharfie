@@ -21,22 +21,22 @@ import {
   DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS,
   RETAINS_CANCELLED_EFFECT_REQUESTS,
   serializeActivityAttemptError,
-} from '../../runtime/activity-attempt.js';
+} from '../../contracts/activity-attempt.js';
 import {
   recordTransportFailure,
   recordUnconfirmedTermination,
-} from '../../runtime/activity-transport-diagnostic.js';
+} from '../../contracts/activity-transport-diagnostic.js';
 import {
   ActivityWorkerStartError,
   localActivityWorkerGuard,
   WorkerTerminationUnconfirmed,
-} from '../../runtime/activity-worker-guard.js';
+} from '../activity-worker-guard.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
   validateActivityProtocolComponentFrame,
-} from '../../runtime/activity-protocol.js';
+} from '../../contracts/activity-protocol.js';
 
 // esbuild inlines this file as text (configure: loader { '.worker.js': 'text' })
 // In normal Node/Jest execution, this import resolves to the module default export (a function),
@@ -47,7 +47,7 @@ import workerSource from './runner.worker.js';
 import { startActivityHelper } from './activity-helper.js';
 import { NativeActivityWire } from './native-activity-wire.js';
 
-import paths from '../paths.js';
+import paths from '../../storage/paths.js';
 const VM_PATH = join(paths.temp, 'vms');
 const require = createRequire(import.meta.url);
 
@@ -73,7 +73,7 @@ const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
  * @property {string} name - Activity name.
  * @property {Sandbox} sandbox - Private filesystem root owned by this worker.
  * @property {Worker} worker - Worker instance.
- * @property {import('../../runtime/activity-worker-guard.js').LocalActivityWorkerGuard | undefined} guard - Exact local coordinator session that started this worker.
+ * @property {import('../activity-worker-guard.js').LocalActivityWorkerGuard | undefined} guard - Exact local coordinator session that started this worker.
  * @property {import('./activity-helper.js').ActivityHelper | null} helper - One private process group, held until confirmed gone.
  * @property {Map<number, PendingActivityAttempt>} activityAttempts - Framed Activity Protocol attempts awaiting completion.
  * @property {Map<number, PendingActivityAttempt>} closingActivityAttempts - Terminal attempts kept until their dedicated worker exits.
@@ -88,7 +88,7 @@ const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
  */
 
 /**
- * @typedef {import('../../runtime/activity-transport-diagnostic.js').TransportFailureCategory} TransportFailureCategory
+ * @typedef {import('../../contracts/activity-transport-diagnostic.js').TransportFailureCategory} TransportFailureCategory
  * @typedef PendingActivityAttempt
  * @property {number} openedAt - Monotonic host time before sandbox setup.
  * @property {(value: any) => void} resolve - Resolve verified host-collected evidence.

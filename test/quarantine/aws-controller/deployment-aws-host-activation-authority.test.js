@@ -3,17 +3,17 @@ import { describe, expect, it, jest } from '@jest/globals';
 import {
   createAwsSingleNodeHostActivationReceipt,
   createAwsSingleNodeHostActivationRequest,
-} from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { createAwsSingleNodeHostActivationAuthorityRecord } from '../../src/core/runtime/deployment-aws-host-activation-authority-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { createAwsSingleNodeHostActivationAuthorityRecord } from '../../../quarantine/aws-controller/src/deployment-aws-host-activation-authority-contract.js';
 import {
   AwsSingleNodeHostActivationAuthorityIntegrityError,
   AwsSingleNodeHostActivationAuthorityUnavailableError,
   createAwsSingleNodeHostActivationAuthorityAdapter,
-} from '../../src/core/runtime/deployment-aws-host-activation-authority.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-activation-authority.js';
 import {
   getDeploymentControlHeadRecordKey,
   getDeploymentControlHostActivationAuthorityRecordKey,
-} from '../../src/core/runtime/deployment-control-table.js';
+} from '../../../quarantine/aws-controller/src/deployment-control-table.js';
 import {
   expectDeepFrozen,
   makeFixture,

@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from '@jest/globals';
 
-import { EXECUTION_LEDGER_SCHEMA_VERSION } from '../../src/core/lib/ledger/execution-ledger-contract.js';
+import { EXECUTION_LEDGER_SCHEMA_VERSION } from '../../src/ledger/records/execution-ledger-contract.js';
 import {
   WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES,
   WORKFLOW_ACTIVITY_REQUEST_PAYLOAD_SCHEMA,
@@ -52,13 +52,13 @@ import {
   normalizeWorkflowOutputPayload,
   normalizeWorkflowPlanPayload,
   normalizeWorkflowStartPayload,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../src/contracts/activity-protocol.js';
 import {
   createExecutionPayloadReference,
   encodeCanonicalJsonPayload,
-} from '../../src/core/runtime/execution-payload.js';
-import { WORKFLOW_DEFINITIONS_MAX_BYTES } from '../../src/core/runtime/workflow-definition.js';
+} from '../../src/contracts/execution-payload.js';
+import { WORKFLOW_DEFINITIONS_MAX_BYTES } from '../../src/contracts/workflow-definition.js';
 
 const APP_ID = 'workflow-app';
 const REVISION_ID = `wrv1_${createHash('sha256')
@@ -122,7 +122,7 @@ function startPayload(input = { name: 'Ada' }) {
 /**
  * @param {unknown} value
  * @param {string} payloadSchema
- * @returns {Readonly<import('../../src/core/runtime/execution-payload.js').ExecutionPayloadReference>}
+ * @returns {Readonly<import('../../src/contracts/execution-payload.js').ExecutionPayloadReference>}
  */
 function payloadReference(value, payloadSchema) {
   return createExecutionPayloadReference({
@@ -134,7 +134,7 @@ function payloadReference(value, payloadSchema) {
 
 /**
  * @param {Record<string, any>} [overrides]
- * @returns {{runId: string, planPayload: any, planRef: Readonly<import('../../src/core/runtime/execution-payload.js').ExecutionPayloadReference>, startPayload: any, startRef: Readonly<import('../../src/core/runtime/execution-payload.js').ExecutionPayloadReference>, observedAt: number}}
+ * @returns {{runId: string, planPayload: any, planRef: Readonly<import('../../src/contracts/execution-payload.js').ExecutionPayloadReference>, startPayload: any, startRef: Readonly<import('../../src/contracts/execution-payload.js').ExecutionPayloadReference>, observedAt: number}}
  */
 function materializationInput(overrides = {}) {
   const plan = normalizeWorkflowPlanPayload(
@@ -147,7 +147,7 @@ function materializationInput(overrides = {}) {
       ? overrides.startPayload
       : startPayload(),
   );
-  return /** @type {{runId: string, planPayload: any, planRef: Readonly<import('../../src/core/runtime/execution-payload.js').ExecutionPayloadReference>, startPayload: any, startRef: Readonly<import('../../src/core/runtime/execution-payload.js').ExecutionPayloadReference>, observedAt: number}} */ ({
+  return /** @type {{runId: string, planPayload: any, planRef: Readonly<import('../../src/contracts/execution-payload.js').ExecutionPayloadReference>, startPayload: any, startRef: Readonly<import('../../src/contracts/execution-payload.js').ExecutionPayloadReference>, observedAt: number}} */ ({
     runId: createWorkflowRunId({
       appId: APP_ID,
       idempotencyKey: 'workflow-request-1',
@@ -215,7 +215,7 @@ function runningCursor(
 
 /**
  * @param {any} value
- * @returns {{payload: ReturnType<typeof normalizeWorkflowOutputPayload>, ref: Readonly<import('../../src/core/runtime/execution-payload.js').ExecutionPayloadReference>}}
+ * @returns {{payload: ReturnType<typeof normalizeWorkflowOutputPayload>, ref: Readonly<import('../../src/contracts/execution-payload.js').ExecutionPayloadReference>}}
  */
 function output(value) {
   const payload = normalizeWorkflowOutputPayload({

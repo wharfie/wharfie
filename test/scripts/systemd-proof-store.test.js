@@ -12,9 +12,9 @@ import { expect, test } from '@jest/globals';
 import { attachSeaInspector } from '../../scripts/sea-inspector.js';
 import { openInstalledStore } from '../../scripts/installed-store-open.js';
 import { withSystemdProofControl } from '../../scripts/service/systemd-proof-store.js';
-import * as dbConfig from '../../src/core/lib/config/db.js';
-import * as adapter from '../../src/core/lib/db/adapters/lmdb.js';
-import * as host from '../../src/core/runtime/local-store-host.js';
+import * as dbConfig from '../../src/storage/db.js';
+import * as adapter from '../../src/storage/adapters/lmdb.js';
+import * as host from '../../src/storage/local-store-host.js';
 
 const modules = { adapter, dbConfig, host };
 const key = { tableName: 'records', keyName: 'pk', keyValue: 'boundary' };
@@ -107,9 +107,8 @@ testOnUnix(
         '--inspect-brk=127.0.0.1:0',
         main,
         path,
-        new URL('../../src/core/lib/config/db.js', import.meta.url).href,
-        new URL('../../src/core/runtime/local-store-host.js', import.meta.url)
-          .href,
+        new URL('../../src/storage/db.js', import.meta.url).href,
+        new URL('../../src/storage/local-store-host.js', import.meta.url).href,
       ],
       { cwd: fileURLToPath(new URL('../..', import.meta.url)) },
     );

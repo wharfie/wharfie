@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 
 import { Command } from 'commander';
 
-import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
-import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
-import { runLocalDurableManifestActivity } from '../durable-activity-host.js';
-import { createManualLedgerRunId } from '../manual-ledger-run.js';
+import { parseLosslessJson } from '../execution/activities/native-json.js';
+import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
+import { runLocalDurableManifestActivity } from '../service/durable-activity-host.js';
+import { createManualLedgerRunId } from '../execution/manual-ledger-run.js';
 import {
   createDurableActivityRunReceipt,
   formatDurableActivityRunHumanRow,
@@ -23,7 +23,7 @@ import { withOperatorStdoutReserved } from './durable-workflow-start-command.js'
 
 /**
  * @typedef DurableRunExecutionHandle
- * @property {import('../durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
+ * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution-scoped resources.
  */
 

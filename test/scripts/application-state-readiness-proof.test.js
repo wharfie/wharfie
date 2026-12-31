@@ -16,30 +16,30 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createPackageSeaApplicationStateReadinessProof } from '../../scripts/application-state-readiness-proof.js';
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
 import {
   APPLICATION_STATE_STORE_RESOURCE_ID,
   APPLICATION_STATE_STORE_SORT_KEY,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   createApplicationStateCoordinatorAuthorityKey,
   createApplicationStateCoordinatorAuthorityRecord,
-} from '../../src/core/lib/db/tables/application-state-authority.js';
-import { createApplicationStateReadinessStore } from '../../src/core/lib/db/tables/application-state-readiness.js';
+} from '../../src/ledger/destinations/application-state-authority.js';
+import { createApplicationStateReadinessStore } from '../../src/ledger/destinations/application-state-readiness.js';
 import {
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthority,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').GetParams} GetParams */
+/** @typedef {import('../../src/storage/base.js').GetParams} GetParams */
 /** @typedef {Awaited<ReturnType<typeof fixture>>} Fixture */
 
 const TABLE_NAME = 'readiness-proof-control';

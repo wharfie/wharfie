@@ -4,16 +4,16 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { loadAwsProviderBindings } from '../src/core/runtime/aws-provider-module.js';
-import { createAwsProviderScope } from '../src/core/runtime/deployment-provider-scope.js';
-import { readOperatorJsonObjectStdin } from '../src/core/runtime/operator/json-document-stdin.js';
-import { createAwsSingleNodeResourceIdentity } from '../src/core/runtime/providers/aws/resource-identity.js';
-import { createHetznerStatusApiClient } from '../src/core/runtime/providers/hetzner/api-client.js';
-import { createHetznerCredentialBindingStore } from '../src/core/runtime/providers/hetzner/credential-binding.js';
+import { loadAwsProviderBindings } from '../src/host/aws-provider-module.js';
+import { createAwsProviderScope } from '../src/deployment/deployment-provider-scope.js';
+import { readOperatorJsonObjectStdin } from '../src/host/json/json-document-stdin.js';
+import { createAwsSingleNodeResourceIdentity } from '../src/deployment/providers/aws/resource-identity.js';
+import { createHetznerStatusApiClient } from '../src/deployment/providers/hetzner/api-client.js';
+import { createHetznerCredentialBindingStore } from '../src/deployment/providers/hetzner/credential-binding.js';
 import {
   getSingleNodeDeploymentEffectiveDesired,
   validateSingleNodeDeploymentJournal,
-} from '../src/core/runtime/single-node-deployment-journal.js';
+} from '../src/deployment/single-node-deployment-journal.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
 
 const CHILD = fileURLToPath(import.meta.url);

@@ -8,12 +8,12 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 
-import { build } from '../../../src/core/lib/esbuild.js';
+import { build } from '../../src/packaging/bundle/esbuild.js';
 
-const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
+const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const CLI_BUNDLE_TEST_TIMEOUT_MS = 20_000;
 
-describe('src/core/lib/node-sea.js', () => {
+describe('src/host/node-sea.js', () => {
   it('exposes Node-owned raw SEA asset bytes without copying', async () => {
     const originalGetBuiltinModule = process.getBuiltinModule;
     const bytes = new Uint8Array([1, 2, 3, 4]).buffer;
@@ -25,7 +25,7 @@ describe('src/core/lib/node-sea.js', () => {
           getRawAsset,
         });
       const module = await import(
-        `../../../src/core/lib/node-sea.js?raw-asset=${String(Date.now())}`
+        `../../src/host/node-sea.js?raw-asset=${String(Date.now())}`
       );
 
       expect(module.getRawAsset('payload')).toBe(bytes);
@@ -41,7 +41,7 @@ describe('src/core/lib/node-sea.js', () => {
     try {
       process.getBuiltinModule = () => /** @type {any} */ ({});
       const module = await import(
-        `../../../src/core/lib/node-sea.js?missing-raw-asset=${String(Date.now())}`
+        `../../src/host/node-sea.js?missing-raw-asset=${String(Date.now())}`
       );
 
       expect(() => module.getRawAsset('payload')).toThrow(
@@ -56,7 +56,7 @@ describe('src/core/lib/node-sea.js', () => {
     const result = await build({
       stdin: {
         contents: [
-          "import { getAsset, getRawAsset, isSea } from './src/core/lib/node-sea.js';",
+          "import { getAsset, getRawAsset, isSea } from './src/host/node-sea.js';",
           'void getAsset;',
           'void getRawAsset;',
           'console.log(typeof isSea);',
@@ -90,7 +90,7 @@ describe('src/core/lib/node-sea.js', () => {
         await build({
           stdin: {
             contents: [
-              "import { getCoreLmdbDependencyLock } from './src/core/resources/builds/core-runtime-dependencies.js';",
+              "import { getCoreLmdbDependencyLock } from './src/packaging/builds/core-runtime-dependencies.js';",
               'getCoreLmdbDependencyLock()\n',
               '  .then(() => { process.exitCode = 1; })',
               '  .catch((error) => { console.log(error.message); });',

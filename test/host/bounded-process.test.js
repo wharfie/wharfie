@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 
 import { describe, expect, it } from '@jest/globals';
 
-import { createBoundedProcessRunner } from '../../src/core/runtime/bounded-process.js';
+import { createBoundedProcessRunner } from '../../src/host/bounded-process.js';
 
 const environment = Object.freeze({
   LANG: 'C',

@@ -3,17 +3,17 @@ import assert from 'node:assert/strict';
 import {
   parseApplicationPackageReceiptOutput,
   validateApplicationPackageReceipt,
-} from '../src/cli/app/package-command-receipt.js';
-import { validateAppManifest } from '../src/core/runtime/app-manifest.js';
-import { validateSha256Digest } from '../src/core/runtime/application-revision.js';
+} from '../src/packaging/application/package-command-receipt.js';
+import { validateAppManifest } from '../src/contracts/app-manifest.js';
+import { validateSha256Digest } from '../src/contracts/application-revision.js';
 import {
   ARTIFACT_ID_PREFIX,
   assertArtifactId,
   validateArtifactRecord,
-} from '../src/core/runtime/artifact-record.js';
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
-import { cloneJsonObject } from '../src/core/runtime/json-value.js';
-import { validateEmbeddedRevisionRuntimePair } from '../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../src/contracts/artifact-record.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
+import { cloneJsonObject } from '../src/contracts/json-value.js';
+import { validateEmbeddedRevisionRuntimePair } from '../src/host/embedded/revision-runtime-assets.js';
 
 const EMBEDDED_METADATA_KEYS = ['artifact', 'revision', 'runtime'];
 const ARTIFACT_OBSERVATION_KEYS = ['artifactId', 'byteDigest', 'size'];
@@ -109,7 +109,7 @@ function assertSameCanonicalJson(actual, expected, message) {
  * command. The sidecar join below independently recomputes the same identity.
  * @param {unknown} raw - Candidate metadata artifact observation.
  * @param {string} valuePath - Human-readable schema path.
- * @returns {Readonly<{artifactId: string, byteDigest: import('../src/core/runtime/application-revision.js').Sha256Digest, size: number}>} - Validated observation.
+ * @returns {Readonly<{artifactId: string, byteDigest: import('../src/contracts/application-revision.js').Sha256Digest, size: number}>} - Validated observation.
  */
 function validateArtifactObservation(raw, valuePath) {
   const observation = cloneJsonObject(raw, valuePath);
@@ -163,11 +163,11 @@ export function parsePackageSeaReceipt(stdout) {
  * @returns {Readonly<{
  *   receipt: ReturnType<typeof validateApplicationPackageReceipt>,
  *   artifact: Record<string, any>,
- *   record: import('../src/core/runtime/artifact-record.js').ArtifactRecord,
+ *   record: import('../src/contracts/artifact-record.js').ArtifactRecord,
  *   manifest: Record<string, any>,
- *   revision: import('../src/core/runtime/application-revision.js').ApplicationRevision,
- *   runtime: import('../src/core/resources/builds/lib/revision-runtime-assets.js').ArtifactRuntime,
- *   observation: {artifactId: string, byteDigest: import('../src/core/runtime/application-revision.js').Sha256Digest, size: number}
+ *   revision: import('../src/contracts/application-revision.js').ApplicationRevision,
+ *   runtime: import('../src/host/embedded/revision-runtime-assets.js').ArtifactRuntime,
+ *   observation: {artifactId: string, byteDigest: import('../src/contracts/application-revision.js').Sha256Digest, size: number}
  * }>} - Cross-checked independent authority snapshot.
  */
 export function verifyPackageSeaArtifactHandoff(input) {

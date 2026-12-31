@@ -3,16 +3,16 @@
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import { assertDeploymentPlanId } from './deployment-plan.js';
 import {
   assertDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_RESOURCE_BINDING_LIMIT,
   assertDeploymentActionId,
@@ -22,8 +22,8 @@ import {
   validateDeploymentResourceBinding,
   validateOwnershipNonce,
 } from './deployment-resource-binding.js';
-import { DEPLOYMENT_REVISION_ID_PREFIX } from './deployment-revision.js';
-import { cloneJsonObject } from './json-value.js';
+import { DEPLOYMENT_REVISION_ID_PREFIX } from '../../../src/deployment/deployment-revision.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 export const DEPLOYMENT_HEAD_SCHEMA_VERSION = 2;
 export const DEPLOYMENT_HEAD_KIND = 'deploymentHead';

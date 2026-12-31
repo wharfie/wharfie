@@ -13,15 +13,15 @@ import {
   validateAwsSingleNodeProviderSpecContext,
 } from './deployment-aws-provider-spec.js';
 import { validateDeploymentHead } from './deployment-head.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
 import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
-import { validateDeploymentRevision } from './deployment-revision.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 import { assertDeploymentIncarnationId } from './deployment-resource-binding.js';
-import { cloneJsonObject } from './json-value.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 export const AWS_SINGLE_NODE_PROVIDER_SPEC_RESOLVER_DEFAULT_MAX_ATTEMPTS = 3;
 export const AWS_SINGLE_NODE_PROVIDER_SPEC_RESOLVER_MAX_ATTEMPTS = 10;

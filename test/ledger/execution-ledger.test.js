@@ -14,8 +14,8 @@ import {
 import {
   ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
   ActivityProtocolTranscriptValidator,
-} from '../../src/core/runtime/activity-protocol.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/contracts/activity-protocol.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   AttemptStatus,
   EffectStatus,
@@ -30,8 +30,8 @@ import {
   InvocationStatus,
   RunStatus,
   createExecutionLedger as createProductionExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   getAttemptProjectionSortKey,
   getEventSortKey,
@@ -39,13 +39,13 @@ import {
   getRunHeadSortKey,
   getRunProjectionSortKey,
   getTransitionSortKey,
-} from '../../src/core/lib/ledger/record-key.js';
+} from '../../src/ledger/records/record-key.js';
 import {
   createExecutionLedgerRunDirectoryScope,
   getExecutionLedgerRunDirectorySortKey,
-} from '../../src/core/lib/ledger/run-directory.js';
-import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../src/core/lib/ledger/managed-effect-successor-contract.js';
-import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/run-directory.js';
+import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../src/ledger/records/managed-effect-successor-contract.js';
+import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/ledger/records/workflow-execution-contract.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const RUN_ID = 'run-1';

@@ -10,17 +10,17 @@ import {
   createApplicationRevision,
   getApplicationRevisionId,
   validateApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 import {
   ARTIFACT_ID_PREFIX,
   createArtifactRecord,
   validateArtifactRecord,
   validateArtifactRecordObservation,
-} from '../../src/core/runtime/artifact-record.js';
+} from '../../src/contracts/artifact-record.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../../src/core/runtime/build-target.js';
+} from '../../src/contracts/build-target.js';
 import {
   assertDomainSeparatedSha256Id,
   assertSha256Base64Url,
@@ -28,7 +28,7 @@ import {
   createDomainSeparatedSha256Id,
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../src/contracts/content-id.js';
 
 const linuxTarget = {
   nodeVersion: '24.13.1',

@@ -1,21 +1,21 @@
-import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+import { createCoordinatorQuiescenceBarrier } from '../../ledger/coordinator-quiescence-barrier.js';
 import {
   ExecutionLedgerConflictError,
   assertExecutionLedgerPayloadStoreScope,
   extendExecutionLedgerTransactionFences,
-} from '../../lib/db/tables/execution-ledger.js';
+} from '../../ledger/execution-ledger.js';
 import {
   assertExactKeys,
   assertNonnegativeSafeInteger,
-} from '../../lib/ledger/execution-ledger-contract.js';
+} from '../../ledger/records/execution-ledger-contract.js';
 import {
   assertWorkflowInvocationId,
   assertWorkflowRunId,
-} from '../../lib/ledger/workflow-execution-contract.js';
-import { resolveManifestActivityExecutionBinding } from '../app-runs.js';
-import { resolveManifestWorkflowActivityBinding } from '../durable-workflow-host.js';
-import { cloneJsonObject } from '../json-value.js';
-import { runWorkflowLedgerActivity } from '../workflow-ledger-run.js';
+} from '../../ledger/records/workflow-execution-contract.js';
+import { resolveManifestActivityExecutionBinding } from '../../execution/app-runs.js';
+import { resolveManifestWorkflowActivityBinding } from '../../execution/durable-workflow-host.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { runWorkflowLedgerActivity } from '../../execution/workflow-ledger-run.js';
 import {
   activeGrantCheck,
   advanceNodeLease,
@@ -36,7 +36,7 @@ import {
 
 const RECONNECT_MS = 1000;
 
-/** @typedef {import('./registry.js').Control & {payloadStore: Parameters<typeof import('../../lib/db/tables/execution-ledger.js').createExecutionLedger>[0]['payloadStore']}} Context */
+/** @typedef {import('./registry.js').Control & {payloadStore: Parameters<typeof import('../../ledger/execution-ledger.js').createExecutionLedger>[0]['payloadStore']}} Context */
 
 const ALLOWED_ACTIVATION_KEYS = new Set([
   'ledger',
@@ -82,7 +82,7 @@ function isLostBeforeClaim(error) {
  * runner owns cursor checks, generation assignment, cancellation, uncertainty
  * and terminal retries. Only the physical Protocol v1 executor is remote.
  * @param {{control: Context, deploymentId: string, grant: import('./registry.js').Grant, credentials: import('./transport.js').Credentials, endpoint: import('./transport.js').Endpoint}} options - One explicitly selected placement.
- * @returns {import('../services/resident-activity-worker.js').ResidentWorkflowActivityPort} - Resident dispatch port.
+ * @returns {import('../resident-activity-worker.js').ResidentWorkflowActivityPort} - Resident dispatch port.
  */
 export function createTrustedWorkflowDispatch(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -222,7 +222,7 @@ export function createTrustedWorkflowDispatch(options) {
     });
     /**
      * @param {Record<string, any>} outcome - Current durable workflow outcome.
-     * @returns {import('../durable-workflow-host.js').WorkflowActivityResult} - Resident dispatch result.
+     * @returns {import('../../execution/durable-workflow-host.js').WorkflowActivityResult} - Resident dispatch result.
      */
     const result = (outcome) =>
       Object.freeze({
@@ -238,7 +238,7 @@ export function createTrustedWorkflowDispatch(options) {
      * A worker outage must not stop the coordinator, its schedules or its
      * command endpoint. Ask the resident to serve other work before retrying.
      * @param {Record<string, any>} outcome - Current durable workflow outcome.
-     * @returns {import('../services/resident-activity-worker.js').ResidentWorkflowActivityResult} - Deferred dispatch result.
+     * @returns {import('../resident-activity-worker.js').ResidentWorkflowActivityResult} - Deferred dispatch result.
      */
     const deferred = (outcome) =>
       Object.freeze({ ...result(outcome), retryAfterMs: RECONNECT_MS });
@@ -278,7 +278,7 @@ export function createTrustedWorkflowDispatch(options) {
         runId,
         invocationId,
       });
-      /** @type {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore | undefined} */
+      /** @type {import('../../ledger/execution-ledger.js').ExecutionLedgerStore | undefined} */
       let delivery;
       let lostBeforeStart = false;
       const outcome = await runWorkflowLedgerActivity({

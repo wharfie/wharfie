@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import Function from '../../../src/core/resources/builds/function.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
+import Function from '../../src/execution/activities/function.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
 
 describe('Function configuration hard edges', () => {
   it('rejects activity environment declarations at authoring and build boundaries', () => {

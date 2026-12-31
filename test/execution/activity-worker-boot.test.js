@@ -8,14 +8,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as threads from 'node:worker_threads';
 
-import { getActivityAttemptProtocolSymbol } from '../../../src/core/runtime/activity-attempt.js';
+import { getActivityAttemptProtocolSymbol } from '../../src/contracts/activity-attempt.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 
-const WORKER_IMPORT = '../../../src/core/lib/code-execution/worker.js';
-const GUARD_IMPORT = '../../../src/core/runtime/activity-worker-guard.js';
+const WORKER_IMPORT = '../../src/execution/activities/worker.js';
+const GUARD_IMPORT = '../../src/execution/activity-worker-guard.js';
 const ACTIVITY_ID = 'boot-order';
 /** @type {string[]} */
 const roots = [];

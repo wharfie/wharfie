@@ -14,13 +14,13 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../../src/core/runtime/application-revision.js';
+import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../src/contracts/application-revision.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 
-const NODE_SEA_IMPORT = '../../../src/core/lib/node-sea.js';
+const NODE_SEA_IMPORT = '../../src/host/node-sea.js';
 
 const seaAssets = new Map();
 
@@ -35,12 +35,11 @@ jest.unstable_mockModule(NODE_SEA_IMPORT, () => ({
   isSea: () => false,
 }));
 
-const INSTALL_DEPS_IMPORT =
-  '../../../src/core/resources/builds/lib/install-deps.js';
+const INSTALL_DEPS_IMPORT = '../../src/packaging/bundle/install-deps.js';
 const FUNCTION_RESOURCE_IMPORT =
-  '../../../src/core/resources/builds/function-resource.js';
-const FUNCTION_IMPORT = '../../../src/core/resources/builds/function.js';
-const WORKER_IMPORT = '../../../src/core/lib/code-execution/worker.js';
+  '../../src/packaging/bundle/function-resource.js';
+const FUNCTION_IMPORT = '../../src/execution/activities/function.js';
+const WORKER_IMPORT = '../../src/execution/activities/worker.js';
 
 describe('FunctionResource bundled externals', () => {
   beforeEach(() => {

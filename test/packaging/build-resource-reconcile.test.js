@@ -7,12 +7,12 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import BuildResource from '../../../src/core/resources/builds/build-resource.js';
-import BuildResourceGroup from '../../../src/core/resources/builds/build-resource-group.js';
-import CoreRuntimeDependenciesResource from '../../../src/core/resources/builds/core-runtime-dependencies.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
-import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
-import Reconcilable from '../../../src/core/resources/reconcilable.js';
+import BuildResource from '../../src/packaging/bundle/build-resource.js';
+import BuildResourceGroup from '../../src/packaging/builds/build-resource-group.js';
+import CoreRuntimeDependenciesResource from '../../src/packaging/builds/core-runtime-dependencies.js';
+import FunctionResource from '../../src/packaging/bundle/function-resource.js';
+import SeaBuild from '../../src/packaging/builds/sea-build.js';
+import Reconcilable from '../../src/packaging/bundle/resources/reconcilable.js';
 
 class DelayedBuildResource extends BuildResource {
   constructor() {
@@ -246,7 +246,7 @@ describe('build steps that fail for good', () => {
 });
 
 describe('private build output ownership', () => {
-  /** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */
+  /** @type {import('../../src/contracts/build-target.js').BuildTarget} */
   const buildTarget = {
     nodeVersion: process.versions.node,
     platform: 'darwin',
@@ -405,7 +405,7 @@ describe('which build errors are retried', () => {
   });
 
   // Fixed, so these tests do the same on every machine. Nothing here runs it.
-  /** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */
+  /** @type {import('../../src/contracts/build-target.js').BuildTarget} */
   const target = {
     nodeVersion: process.versions.node,
     platform: 'linux',

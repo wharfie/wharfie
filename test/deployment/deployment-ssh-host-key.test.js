@@ -8,7 +8,7 @@ import {
   DEPLOYMENT_SSH_KEYSCAN_PATH,
   ensureDeploymentSshHostKey,
   readDeploymentSshHostKey,
-} from '../../src/core/runtime/deployment-ssh-host-key.js';
+} from '../../src/deployment/deployment-ssh-host-key.js';
 
 /** @type {string[]} */
 const roots = [];

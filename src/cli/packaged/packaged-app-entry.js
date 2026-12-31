@@ -1,4 +1,4 @@
-import { unwrapModuleNamespace } from '../../lib/module-namespace.js';
+import { unwrapModuleNamespace } from '../../host/module-namespace.js';
 
 /**
  * The one top-level word reserved by packaged applications for Wharfie-owned

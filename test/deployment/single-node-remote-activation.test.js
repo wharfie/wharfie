@@ -6,29 +6,29 @@ import { Readable } from 'node:stream';
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 import {
   drainRelease,
   nextDrainId,
-} from '../../src/core/runtime/services/systemd-drain-fence.js';
+} from '../../src/service/systemd/systemd-drain-fence.js';
 import {
   createSingleNodeCloudInit,
   SINGLE_NODE_BOOTSTRAP_COMPLETE_PATH,
   SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH,
   SINGLE_NODE_DEPLOYMENT_ROOT,
-} from '../../src/core/runtime/single-node-cloud-init.js';
+} from '../../src/deployment/single-node-cloud-init.js';
 import {
   createSingleNodeDeploymentIncarnationId,
   getSingleNodeDeploymentInstanceId,
-} from '../../src/core/runtime/single-node-deployment-identity.js';
-import { createSingleNodeDeploymentDesired } from '../../src/core/runtime/single-node-deployment-desired.js';
+} from '../../src/deployment/single-node-deployment-identity.js';
+import { createSingleNodeDeploymentDesired } from '../../src/deployment/single-node-deployment-desired.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../src/deployment/single-node-deployment-intent.js';
 import {
   SINGLE_NODE_REMOTE_ACTIVATION_MAX_READINESS_ATTEMPTS,
   SINGLE_NODE_REMOTE_ACTIVATION_RETRY_DELAY_MILLISECONDS,
@@ -36,8 +36,8 @@ import {
   SingleNodeRemoteDrainRefusedError,
   createSingleNodeRemoteActivator,
   validateSingleNodeRemoteActivationEvidence,
-} from '../../src/core/runtime/single-node-remote-activation.js';
-import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../src/core/runtime/single-node-runtime-account.js';
+} from '../../src/deployment/single-node-remote-activation.js';
+import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../src/deployment/single-node-runtime-account.js';
 
 /** @type {string[]} */
 const roots = [];

@@ -1,4 +1,4 @@
-import { readEmbeddedRevisionRuntimePair } from '../resources/builds/lib/revision-runtime-assets.js';
+import { readEmbeddedRevisionRuntimePair } from './embedded/revision-runtime-assets.js';
 import {
   LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE,
   createLocalAppStorageLayout,

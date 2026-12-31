@@ -17,11 +17,11 @@ import {
   WorkflowSignalWaitStatus,
   WorkflowTimerStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { runNodeActivityAttempt } from '../../src/contracts/activity-attempt.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
 
 const APP_ID = 'workflow-cancellation-app';
 const REVISION_ID = `wrv1_${createHash('sha256')

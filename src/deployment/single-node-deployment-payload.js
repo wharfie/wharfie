@@ -8,22 +8,22 @@ import { pipeline } from 'node:stream/promises';
 import {
   validateApplicationRevision,
   validateSha256Digest,
-} from './application-revision.js';
-import { validateArtifactRecordObservation } from './artifact-record.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+} from '../contracts/application-revision.js';
+import { validateArtifactRecordObservation } from '../contracts/artifact-record.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from './content-id.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 import {
   getAsset as nodeGetAsset,
   getRawAsset as nodeGetRawAsset,
   isSea as nodeIsSea,
-} from '../lib/node-sea.js';
-import { openHeldArtifactSource } from './packaged-artifact.js';
+} from '../host/node-sea.js';
+import { openHeldArtifactSource } from '../host/packaged-artifact.js';
 
 export const SINGLE_NODE_DEPLOYMENT_PAYLOAD_SCHEMA_VERSION = 1;
 export const SINGLE_NODE_DEPLOYMENT_PAYLOAD_KIND =

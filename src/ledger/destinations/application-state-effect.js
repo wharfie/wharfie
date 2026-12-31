@@ -6,21 +6,21 @@ import {
   createApplicationStateNotAppliedResolutionRecord,
   createApplicationStateReceiptRecord,
   validateApplicationStateNotAppliedResolutionRecord,
-} from '../../lib/db/tables/application-state.js';
-import { APPLICATION_STATE_TABLE_NAME } from '../../lib/config/db.js';
-import { createManagedEffectDestinationId } from '../../lib/ledger/execution-ledger-contract.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { validateActivityProtocolComponentFrame } from '../activity-protocol.js';
+} from './application-state.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../storage/db.js';
+import { createManagedEffectDestinationId } from '../records/execution-ledger-contract.js';
+import { assertLedgerOpaqueId } from '../records/record-key.js';
+import { validateActivityProtocolComponentFrame } from '../../contracts/activity-protocol.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../content-id.js';
+} from '../../contracts/content-id.js';
 import {
   assertWellFormedJsonText,
   cloneBoundedJsonObject,
   cloneJsonObject,
-} from '../json-value.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 
 export const APPLICATION_STATE_CAPABILITY = 'application-state';
 export const APPLICATION_STATE_PUT_IF_ABSENT_OPERATION = 'put-if-absent';

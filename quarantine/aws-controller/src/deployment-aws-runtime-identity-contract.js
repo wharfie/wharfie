@@ -2,19 +2,19 @@
 
 import { createHash } from 'node:crypto';
 
-import { validateSha256Digest } from './application-revision.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { validateSha256Digest } from '../../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import { getDeploymentControlBucketName } from './deployment-artifact-stage.js';
 import {
   assertDeploymentInstanceId,
   PROVIDER_SCOPE_ID_PREFIX,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_CONTROL_HEAD_RECORD_KEY_PREFIX,
   DEPLOYMENT_CONTROL_HOST_ACTIVATION_AUTHORITY_RECORD_KEY_PREFIX,
@@ -26,7 +26,7 @@ import {
   validateOwnershipNonce,
 } from './deployment-resource-binding.js';
 import { DEPLOYMENT_SERVICE_HEALTH_OBJECT_PREFIX } from './deployment-service-health-contract.js';
-import { assertLogicalId } from './logical-id.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
 
 export const AWS_IAM_ROLE_ID_PATTERN = /^AROA[A-Z0-9]{12,124}$/;
 export const AWS_IAM_INSTANCE_PROFILE_ID_PATTERN = /^AIPA[A-Z0-9]{12,124}$/;

@@ -1,19 +1,19 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import net from 'node:net';
 
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
 import {
   EXECUTION_PAYLOAD_MAX_BYTES,
   decodeCanonicalJsonPayload,
   encodeCanonicalJsonPayload,
-} from '../execution-payload.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../contracts/execution-payload.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   getLocalServiceSessionEndpoint,
   getLocalServiceSessionOwnerCommandEndpoint,
   isAcquiredLocalServiceSession,
   probeLocalServiceSession,
-} from '../local-service-session.js';
+} from '../storage/local-service-session.js';
 
 /** The only supported local owner-command protocol version. */
 export const LOCAL_OWNER_COMMAND_PROTOCOL_VERSION = 1;

@@ -7,14 +7,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_PLAN_PAYLOAD_KIND,
@@ -22,16 +22,16 @@ import {
   createWorkflowPlanId,
   createWorkflowRunId,
   normalizeWorkflowPlanPayload,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
-} from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/contracts/activity-protocol.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
@@ -39,11 +39,11 @@ import {
   createApplicationRevision,
   getApplicationRevisionId,
   validateApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
+} from '../../src/contracts/application-revision.js';
 
 const DURABLE_WORKFLOW_HOST_IMPORT =
-  '../../src/core/runtime/durable-workflow-host.js';
-const FUNCTION_IMPORT = '../../src/core/resources/builds/function.js';
+  '../../src/execution/durable-workflow-host.js';
+const FUNCTION_IMPORT = '../../src/execution/activities/function.js';
 const APP_ID = 'durable-workflow-host';
 const WORKFLOW_ID = 'main';
 const ACTIVITY_ID = 'greet';
@@ -271,11 +271,11 @@ function bindingFixture(execution = makeEmbeddedExecution()) {
  * @param {BindingFixture} fixture - Exact manifest binding.
  * @param {unknown} ledger - Ledger stub that preflight must not access.
  * @param {Record<string, any>} [overrides] - Invalid binding mutation.
- * @returns {Parameters<typeof import('../../src/core/runtime/durable-workflow-host.js').runPersistedDurableManifestWorkflowActivity>[0]} Host options.
+ * @returns {Parameters<typeof import('../../src/execution/durable-workflow-host.js').runPersistedDurableManifestWorkflowActivity>[0]} Host options.
  */
 function hostOptions(fixture, ledger, overrides = {}) {
   const ledgerStore =
-    /** @type {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} */ (
+    /** @type {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} */ (
       ledger
     );
   return {
@@ -881,7 +881,7 @@ describe('durable workflow host', () => {
   it('leaves the run unclaimed while its worker cannot start, then completes it once', async () => {
     const { runPersistedDurableManifestWorkflowActivity } = await loadHost();
     const { ActivityWorkerStartError } =
-      await import('../../src/core/runtime/activity-worker-guard.js');
+      await import('../../src/execution/activity-worker-guard.js');
     const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
     const root = mkdtempSync(join(tmpdir(), 'wharfie-workflow-boot-'));
     const fixture = bindingFixture();
@@ -1026,7 +1026,7 @@ describe('durable workflow host', () => {
   it('skips retry logging and delay when admissionSignal aborts during boot, and releases unused workers on cancelled runs', async () => {
     const { runPersistedDurableManifestWorkflowActivity } = await loadHost();
     const { ActivityWorkerStartError } =
-      await import('../../src/core/runtime/activity-worker-guard.js');
+      await import('../../src/execution/activity-worker-guard.js');
     const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
     const root = mkdtempSync(join(tmpdir(), 'wharfie-workflow-abort-'));
     const fixture = bindingFixture();

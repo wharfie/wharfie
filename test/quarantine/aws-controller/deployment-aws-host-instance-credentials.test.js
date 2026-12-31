@@ -10,7 +10,7 @@ import {
 } from '@jest/globals';
 
 const INSTANCE_CREDENTIALS_IMPORT =
-  '../../src/core/runtime/deployment-aws-host-instance-credentials.js';
+  '../../../quarantine/aws-controller/src/deployment-aws-host-instance-credentials.js';
 const START_TIME = new Date('2026-07-25T12:00:00.000Z');
 const ROLE_NAME = 'wharfie-runtime-role';
 const IMDS_TOKEN = 'imds-v2-token';

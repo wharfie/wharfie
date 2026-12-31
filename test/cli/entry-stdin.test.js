@@ -4,10 +4,13 @@ import { Readable } from 'node:stream';
 import { jest } from '@jest/globals';
 
 const runLocalApp = jest.fn(async () => ({ result: {} }));
-jest.unstable_mockModule('../../src/cli/app/local-app.js', () => ({
-  runLocalApp,
-  stringifyJson: JSON.stringify,
-}));
+jest.unstable_mockModule(
+  '../../src/packaging/application/local-app.js',
+  () => ({
+    runLocalApp,
+    stringifyJson: JSON.stringify,
+  }),
+);
 const { createSourceAppRunCommand } =
   await import('../../src/cli/cmds/app_cmds/run.js');
 

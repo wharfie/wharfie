@@ -1,6 +1,6 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description, jsdoc/tag-lines -- This narrow orchestration boundary keeps its exact injected-port contract inline. */
 
-import { createCanonicalJsonSha256Id } from './content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_INTENT_ID_DOMAIN,
   AWS_SINGLE_NODE_HOST_ACTIVATION_INTENT_ID_PREFIX,

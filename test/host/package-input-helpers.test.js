@@ -18,25 +18,25 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 
-import { prepareInputs } from '../../src/cli/app/package-inputs/prepare.js';
+import { prepareInputs } from '../../src/packaging/inputs/prepare.js';
 import {
   inspectHelpers,
   withHelpers,
-} from '../../src/core/runtime/package-input-helpers.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+} from '../../src/host/package-input-helpers.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 import {
   PACKAGE_INPUT_ASSET,
   readPackageInputReceipt,
-} from '../../src/core/runtime/package-input-receipt.js';
-import { createPackagedInputsCommand } from '../../src/core/resources/builds/actor-system-cli/control_cmds/inputs.js';
-import worker from '../../src/core/lib/code-execution/worker.js';
-import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
-import WharfieFunction from '../../src/core/resources/builds/function.js';
+} from '../../src/contracts/package-input-receipt.js';
+import { createPackagedInputsCommand } from '../../src/cli/packaged/control_cmds/inputs.js';
+import worker from '../../src/execution/activities/worker.js';
+import { createProgram } from '../../src/cli/packaged/index.js';
+import WharfieFunction from '../../src/execution/activities/function.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../src/core/runtime/activity-protocol.js';
-import { getHostBuildTarget } from '../../src/core/runtime/host-build-target.js';
+} from '../../src/contracts/activity-protocol.js';
+import { getHostBuildTarget } from '../../src/host/host-build-target.js';
 import {
   createProject,
   digest,
@@ -46,7 +46,7 @@ import {
 jest.setTimeout(60_000);
 
 const FUNCTION_RESOURCE = new URL(
-  '../../src/core/resources/builds/function-resource.js',
+  '../../src/packaging/bundle/function-resource.js',
   import.meta.url,
 );
 const PROGRAM = '#!/bin/sh\nprintf "verified:%s" "$1"\n';

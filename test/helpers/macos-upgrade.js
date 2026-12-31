@@ -17,20 +17,20 @@ import { join } from 'node:path';
 import { renderMacOSLoginAgent } from '../../scripts/macos-login-agent.js';
 import { runPreflight } from '../../scripts/macos-upgrade/preflight.js';
 import { validatePlan } from '../../scripts/macos-upgrade/plan.js';
-import { LMDB_HOLDER_LOCK_FILE } from '../../src/core/lib/db/lmdb-holder-lock.js';
+import { LMDB_HOLDER_LOCK_FILE } from '../../src/storage/lmdb-holder-lock.js';
 import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
   ARTIFACT_RUNTIME_KIND,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   createApplicationRevision,
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
-import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
+} from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
+import { createLocalAppStorageLayout } from '../../src/host/local-app-storage.js';
 
 /** @typedef {Record<string, any>} Json */
 

@@ -4,32 +4,32 @@ import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolComponentFrame,
-} from '../activity-protocol.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { cloneBoundedJsonObject } from '../json-value.js';
-import { assertLogicalId } from '../logical-id.js';
-import { WORKFLOW_MAX_STEPS } from '../workflow-definition.js';
+} from '../contracts/activity-protocol.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { WORKFLOW_MAX_STEPS } from '../contracts/workflow-definition.js';
 import {
   RunStatus,
   assertPositiveSafeInteger,
   deepFreezeJson,
   hasSameCanonicalJson,
-} from '../../lib/ledger/execution-ledger-contract.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
+} from '../ledger/records/execution-ledger-contract.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
 import {
   EXECUTION_LEDGER_RUN_OUTPUT_DISCLOSURE,
   EXECUTION_LEDGER_RUN_OUTPUT_KIND,
   EXECUTION_LEDGER_RUN_OUTPUT_MAX_BYTES,
   EXECUTION_LEDGER_RUN_OUTPUT_SCHEMA_VERSION,
-} from '../../lib/ledger/run-output.js';
+} from '../ledger/records/run-output.js';
 import {
   isMissingReadOnlyStore,
   withExecutionLedger,
-} from './execution-ledger-store.js';
+} from '../service/execution-ledger-store.js';
 import {
   renderBoundedTerminalSafeJson,
   renderTerminalSafeJson,
-} from './terminal-safe-json.js';
+} from '../host/json/terminal-safe-json.js';
 
 const INVALID_OUTPUT =
   'Execution-ledger run output returned an invalid verified snapshot.';

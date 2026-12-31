@@ -1,19 +1,19 @@
-import { assertApplicationRevisionId } from '../../../runtime/application-revision.js';
-import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   assertNonnegativeSafeInteger,
   hasSameCanonicalJson,
-} from '../../ledger/execution-ledger-contract.js';
-import { assertLocalAdmissionRevision } from '../../ledger/local-admission.js';
-import { assertRunNowId, isRunNowId } from '../../ledger/run-now.js';
+} from './records/execution-ledger-contract.js';
+import { assertLocalAdmissionRevision } from './records/local-admission.js';
+import { assertRunNowId, isRunNowId } from './records/run-now.js';
 import {
   assertScheduleDefinitionId,
   assertScheduleOccurrenceId,
   createScheduleDefinitionId,
-} from '../../ledger/schedule-occurrence.js';
-import { createWorkflowRunId } from '../../ledger/workflow-execution-contract.js';
-import { CONDITION_TYPE } from '../base.js';
+} from './records/schedule-occurrence.js';
+import { createWorkflowRunId } from './records/workflow-execution-contract.js';
+import { CONDITION_TYPE } from '../storage/base.js';
 import {
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthorityFence,
@@ -38,7 +38,7 @@ import {
  * @typedef {Readonly<Record<string, any>>} Snapshot
  * @typedef {'created'|'joined'} RunNowDecision
  * @typedef {Readonly<{requestId: string, appId: string, scheduleId: string, revisionId: string, definitionId: string, workflowId: string, originId: string, runId: string, decision: RunNowDecision, createdAt: number}>} RunNowRecord
- * @typedef {{conditionChecks: import('../base.js').TransactionConditionCheck[], putRequests: import('../base.js').TransactionPutRequest[]}} Changes
+ * @typedef {{conditionChecks: import('../storage/base.js').TransactionConditionCheck[], putRequests: import('../storage/base.js').TransactionPutRequest[]}} Changes
  */
 
 const KEY_NAME = 'run_id';
@@ -98,7 +98,7 @@ function requestRow(value) {
 
 /**
  * @param {Omit<RunNowRecord, 'runId'>} value - Decision fields.
- * @returns {import('../base.js').TransactionPutRequest[]} - First writer wins.
+ * @returns {import('../storage/base.js').TransactionPutRequest[]} - First writer wins.
  */
 function requestPuts(value) {
   const row = requestRow(value);
@@ -116,7 +116,7 @@ function requestPuts(value) {
 }
 
 /**
- * @param {{db: import('../base.js').DBClient, tableName: string}} context - Control store.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string}} context - Control store.
  * @param {string} appId - Expected application.
  * @param {string} requestId - Request identity.
  * @returns {Promise<RunNowRecord | null>} - Retained decision for any schedule of this application.
@@ -210,7 +210,7 @@ export function prepareRunNowStart(request, start) {
 /**
  * Bind one request to work that is already active. Nothing but the request is
  * written: the cursor, its due window and the run stay exactly as they were.
- * @param {{db: import('../base.js').DBClient, tableName: string, coordinatorAuthority: import('./coordinator-authority.js').CoordinatorAuthorityToken}} context - Authority-bound control store.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, coordinatorAuthority: import('./coordinator-authority.js').CoordinatorAuthorityToken}} context - Authority-bound control store.
  * @param {{requestId: string, binding: Snapshot, cursor: Snapshot, owner: Snapshot, run: Snapshot, originId: string, joined?: boolean, observedAt: number}} join - Verified evidence for the active run.
  * @returns {Promise<void>} - Resolves after the decision is durable.
  */

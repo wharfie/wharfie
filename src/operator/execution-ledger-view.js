@@ -1,4 +1,4 @@
-import { inspectTransportDiagnostic } from '../activity-transport-diagnostic.js';
+import { inspectTransportDiagnostic } from '../contracts/activity-transport-diagnostic.js';
 
 /**
  * The operator view deliberately exposes lifecycle identity and integrity

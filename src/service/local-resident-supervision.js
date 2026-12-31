@@ -15,38 +15,38 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 
-import { confirmGroupExit } from '../../lib/code-execution/activity-helper.js';
-import { getLocalAppStorageLayout } from '../../lib/config/local-app-storage-context.js';
+import { confirmGroupExit } from '../execution/activities/activity-helper.js';
+import { getLocalAppStorageLayout } from '../host/local-app-storage-context.js';
 import {
   LmdbVolumeReview,
   privatePathIdentity,
   readLocalStoreVolume,
-} from '../../lib/db/lmdb-volume.js';
+} from '../storage/lmdb-volume.js';
 import {
   applicationStateReadinessAuthority,
   createApplicationStateReadinessStore,
-} from '../../lib/db/tables/application-state-readiness.js';
-import { createCoordinatorAuthority } from '../../lib/db/tables/coordinator-authority.js';
+} from '../ledger/destinations/application-state-readiness.js';
+import { createCoordinatorAuthority } from '../ledger/coordinator-authority.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
-} from '../../lib/db/tables/ledger-service-lifecycle.js';
+} from '../ledger/ledger-service-lifecycle.js';
 import {
   preflightApplicationStateStoreIdentity,
   resolveApplicationStateWriteBinding,
-} from '../application-state-readiness.js';
-import { localActivityWorkerGuard } from '../activity-worker-guard.js';
-import { localSessionEndpointsAbsent } from '../local-service-session.js';
-import { readOperatorJsonObjectFile } from '../operator/json-document-file.js';
+} from '../application-state/application-state-readiness.js';
+import { localActivityWorkerGuard } from '../execution/activity-worker-guard.js';
+import { localSessionEndpointsAbsent } from '../storage/local-service-session.js';
+import { readOperatorJsonObjectFile } from '../host/json/json-document-file.js';
 
 /**
  * @typedef {{file: string, enroll: boolean}} LocalSupervisorRequest
  * @typedef {{machine: string, boot: string, parent: string}} Host
- * @typedef {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} Authority
- * @typedef {import('../../lib/db/tables/application-state-readiness.js').ApplicationStateReadinessRecord} Readiness
- * @typedef {ReturnType<typeof import('../operator/execution-ledger-store.js').resolveExecutionLedgerStoreConfiguration>} Configuration
- * @typedef {ReturnType<typeof import('../application-state-store.js').resolveApplicationStateStoreConfiguration>} Destination
- * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, sessionPath: string, readOnly: boolean}} Control
+ * @typedef {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} Authority
+ * @typedef {import('../ledger/destinations/application-state-readiness.js').ApplicationStateReadinessRecord} Readiness
+ * @typedef {ReturnType<typeof import('./execution-ledger-store.js').resolveExecutionLedgerStoreConfiguration>} Configuration
+ * @typedef {ReturnType<typeof import('../application-state/application-state-store.js').resolveApplicationStateStoreConfiguration>} Destination
+ * @typedef {{db: import('../storage/base.js').DBClient, tableName: string, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, sessionPath: string, readOnly: boolean}} Control
  */
 
 // A caller-provided snapshot must never turn an ordinary acquisition into

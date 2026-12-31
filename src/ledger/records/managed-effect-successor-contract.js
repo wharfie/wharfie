@@ -1,8 +1,8 @@
-import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../runtime/activity-constraints.js';
-import { createCanonicalJsonSha256Id } from '../../runtime/content-id.js';
-import { cloneJsonObject } from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
-import { assertApplicationRevisionId } from '../../runtime/application-revision.js';
+import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../contracts/activity-constraints.js';
+import { createCanonicalJsonSha256Id } from '../../contracts/content-id.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
 import {
   createManagedEffectDestinationId,
   normalizeEffectAdapterDescriptor,

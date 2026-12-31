@@ -1,4 +1,4 @@
-import { createCanonicalJsonSha256Id } from '../../runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../contracts/content-id.js';
 
 /**
  * The append-only execution ledger keeps one run in one database partition.

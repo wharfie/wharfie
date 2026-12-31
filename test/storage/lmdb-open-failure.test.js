@@ -17,10 +17,8 @@ const temporaryDirectories = [];
  * @param {string} directory @param {boolean} readOnly
  */
 function runInvalidVolumeOpenProbe(directory, readOnly) {
-  const adapter = new URL(
-    '../../src/core/lib/db/adapters/lmdb.js',
-    import.meta.url,
-  ).href;
+  const adapter = new URL('../../src/storage/adapters/lmdb.js', import.meta.url)
+    .href;
   const script = `
     import { mkdtempSync } from 'node:fs';
     import { tmpdir } from 'node:os';

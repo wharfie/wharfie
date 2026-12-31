@@ -5,12 +5,12 @@ import {
   assertSingleNodeDeploymentInstanceId,
   createSingleNodeDeploymentIncarnationId,
   getSingleNodeDeploymentInstanceId,
-} from '../../src/core/runtime/single-node-deployment-identity.js';
+} from '../../src/deployment/single-node-deployment-identity.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../src/deployment/single-node-deployment-intent.js';
 
 /** @param {Record<string, any>} [overrides] */
 function makeIntent(overrides = {}) {

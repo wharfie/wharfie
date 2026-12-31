@@ -3,9 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
-import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
-import { ExecutionLedgerRunConflictError } from '../../lib/ledger/execution-ledger-contract.js';
-import { createCanonicalJsonSha256Id } from '../content-id.js';
+import { parseLosslessJson } from '../execution/activities/native-json.js';
+import { ExecutionLedgerRunConflictError } from '../ledger/records/execution-ledger-contract.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
 
 const BODY_LIMIT = 64 * 1024;
 const DEPTH_LIMIT = 64;

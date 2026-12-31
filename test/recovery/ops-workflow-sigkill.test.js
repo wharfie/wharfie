@@ -18,38 +18,38 @@ import { fileURLToPath } from 'node:url';
 import {
   createControlDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
-} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
-import { ExecutionLedgerReadyWorkKind } from '../../../src/core/lib/ledger/ready-work.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ExecutionLedgerReadyWorkKind } from '../../src/ledger/records/ready-work.js';
 import {
   WorkflowCursorDisposition,
   createWorkflowRunId,
-} from '../../../src/core/lib/ledger/workflow-execution-contract.js';
-import { waitForHostedState } from '../../helpers/hosted-control-store.js';
-import { startCli } from '../../helpers/source-cli.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
+import { waitForHostedState } from '../helpers/hosted-control-store.js';
+import { startCli } from '../helpers/source-cli.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
-} from '../../helpers/isolated-authored-app.js';
+} from '../helpers/isolated-authored-app.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(testDir, '../../..');
+const repoRoot = path.resolve(testDir, '../..');
 const binPath = path.join(repoRoot, 'bin', 'wharfie');
 const childPath = fileURLToPath(
-  new URL('../../fixtures/workflow-crash-child.js', import.meta.url),
+  new URL('../fixtures/workflow-crash-child.js', import.meta.url),
 );
 const authoredAppDir = fileURLToPath(
-  new URL('../../fixtures/apps/workflow-crash/', import.meta.url),
+  new URL('../fixtures/apps/workflow-crash/', import.meta.url),
 );
 const APP_ID = 'workflow-crash-source';
 const WORKFLOW_ID = 'crash-chain';
@@ -318,7 +318,7 @@ function markerEntries(fixture) {
 /**
  * @param {WorkflowFixture} fixture
  * @param {string} revisionId
- * @param {import('../../../src/core/lib/db/base.js').DBClient} db
+ * @param {import('../../src/storage/base.js').DBClient} db
  */
 async function readStateWithDb(fixture, revisionId, db) {
   const payloadStore = createLocalExecutionPayloadStore({

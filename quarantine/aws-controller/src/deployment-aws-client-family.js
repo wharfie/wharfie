@@ -1,8 +1,8 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- This boundary owns a heterogeneous family of already-narrow AWS capabilities. */
 
 import { createAwsDeploymentAuthority } from './deployment-aws-authority.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
-import { brandDBClient, DB_ADAPTER_NAMES } from '../lib/db/base.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { brandDBClient, DB_ADAPTER_NAMES } from '../../../src/storage/base.js';
 
 const AUTHORITY_KEYS = new Set([
   'providerScope',
@@ -247,7 +247,7 @@ function isPlainObject(value) {
  * Reject inherited, accessor-backed, hidden, or extra authority capabilities.
  * The real authority is a frozen plain object with exactly this data surface.
  * @param {unknown} value - Candidate credential-bound authority.
- * @returns {{authority: Record<string, any>, providerScope: Readonly<import('./deployment-provider-scope.js').AwsProviderScope>}} - Exact authority and canonical scope.
+ * @returns {{authority: Record<string, any>, providerScope: Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope>}} - Exact authority and canonical scope.
  */
 function validateAuthority(value) {
   if (!isPlainObject(value)) throw new TypeError(INVALID_AUTHORITY_ERROR);
@@ -404,7 +404,7 @@ async function closeOwnedCapabilities(children, authority) {
  * invocation-owned client family.
  * @param {unknown} authorityValue - Exact real authority surface.
  * @returns {Promise<Readonly<{
- *   providerScope: Readonly<import('./deployment-provider-scope.js').AwsProviderScope>,
+ *   providerScope: Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope>,
  *   scopeResolver: Readonly<{resolveScope: (...args: any[]) => any}>,
  *   clients: Readonly<{
  *     deploymentStore: object,

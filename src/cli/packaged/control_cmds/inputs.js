@@ -1,8 +1,8 @@
 import { Command } from 'commander';
-import { getAsset, isSea } from '../../../../lib/node-sea.js';
-import { inspectHelpers } from '../../../../runtime/package-input-helpers.js';
-import { readPackageInputReceipt } from '../../../../runtime/package-input-receipt.js';
-import { readEmbeddedRevisionRuntimePair } from '../../lib/revision-runtime-assets.js';
+import { getAsset, isSea } from '../../../host/node-sea.js';
+import { inspectHelpers } from '../../../host/package-input-helpers.js';
+import { readPackageInputReceipt } from '../../../contracts/package-input-receipt.js';
+import { readEmbeddedRevisionRuntimePair } from '../../../host/embedded/revision-runtime-assets.js';
 
 /** @returns {Promise<Record<string, any> | null>} - Verified inventory, if prepared. */
 async function readReceipt() {

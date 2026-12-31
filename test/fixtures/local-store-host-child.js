@@ -9,14 +9,14 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-import { createControlDBClient } from '../../src/core/lib/config/db.js';
-import { acquireLocalStoreHost } from '../../src/core/runtime/local-store-host.js';
+import { createControlDBClient } from '../../src/storage/db.js';
+import { acquireLocalStoreHost } from '../../src/storage/local-store-host.js';
 
 const [storePath, serveDelayArg, bulkArg, onHeldArg, heldWaitArg] =
   process.argv.slice(2);
-/** @type {import('../../src/core/runtime/local-store-host.js').LocalStoreHost | undefined} */
+/** @type {import('../../src/storage/local-store-host.js').LocalStoreHost | undefined} */
 let host;
-/** @type {import('../../src/core/lib/db/base.js').DBClient} */
+/** @type {import('../../src/storage/base.js').DBClient} */
 let db;
 try {
   host = await acquireLocalStoreHost({
@@ -92,10 +92,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         '--input-type=module',
         '-e',
         `const { createControlDBClient } = await import(${JSON.stringify(
-          new URL('../../src/core/lib/config/db.js', import.meta.url).href,
+          new URL('../../src/storage/db.js', import.meta.url).href,
         )});
         const { isLocalStoreHostClient } = await import(${JSON.stringify(
-          new URL('../../src/core/runtime/local-store-host.js', import.meta.url)
+          new URL('../../src/storage/local-store-host.js', import.meta.url)
             .href,
         )});
         const db = await createControlDBClient('lmdb', { path: ${JSON.stringify(storePath)}, readOnly: true });

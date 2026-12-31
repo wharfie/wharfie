@@ -1,7 +1,7 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import { publishApplicationStateSnapshot } from '../../src/core/runtime/application-state-snapshot-lmdb.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import { publishApplicationStateSnapshot } from '../../src/application-state/application-state-snapshot-lmdb.js';
 import { createFilesystemApplicationStateSnapshotDistribution } from '../helpers/application-state-snapshot-filesystem-distribution.js';
 
 /** @typedef {'source-adopted'|'marker-persisted'|'source-sealed'|'backup-complete'|'snapshot-published'|'source-retired'} PublicationCrashPhase */

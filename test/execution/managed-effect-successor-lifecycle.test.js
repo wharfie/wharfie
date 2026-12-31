@@ -6,46 +6,46 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   CoordinatorQuiescenceBarrierClosedError,
   createCoordinatorQuiescenceBarrier,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   ExecutionLedgerProjectionError,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   LocalApplicationActivationAction,
   LocalApplicationActivationDestination,
   LocalApplicationAdmissionClosedError,
   createLocalApplicationActivation,
-} from '../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../src/ledger/local-application-activation.js';
 import {
   getEventSortKey,
   getInvocationProjectionSortKey,
   getTransitionSortKey,
-} from '../../src/core/lib/ledger/record-key.js';
-import { createManagedEffectDestinationId } from '../../src/core/lib/ledger/execution-ledger-contract.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/records/record-key.js';
+import { createManagedEffectDestinationId } from '../../src/ledger/records/execution-ledger-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS,
   APPLICATION_STATE_RECONCILIATION_VERIFIER_DESCRIPTOR,
-} from '../../src/core/runtime/effects/application-state.js';
+} from '../../src/ledger/destinations/application-state-effect.js';
 import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectReconciliationCatalog,
-} from '../../src/core/runtime/effects/builtin-catalog.js';
-import { createLocalWriterFence } from '../../src/core/runtime/local-writer-fence.js';
-import { executeManagedEffectSuccessorRun } from '../../src/core/runtime/managed-effect-successor.js';
-import { MANUAL_LEDGER_INVOCATION_ID } from '../../src/core/runtime/manual-ledger-run.js';
-import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
-import { summarizeOperatorWork } from '../../src/core/runtime/operator/operator-status-work.js';
+} from '../../src/execution/builtin-catalog.js';
+import { createLocalWriterFence } from '../../src/execution/local-writer-fence.js';
+import { executeManagedEffectSuccessorRun } from '../../src/execution/managed-effect-successor.js';
+import { MANUAL_LEDGER_INVOCATION_ID } from '../../src/execution/manual-ledger-run.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
+import { summarizeOperatorWork } from '../../src/operator/operator-status-work.js';
 
 const APP_ID = 'successor-lifecycle';
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
@@ -314,14 +314,14 @@ async function closeApplicationAdmission(activation) {
   });
 }
 
-/** @param {import('../../src/core/lib/db/base.js').DBClient} db @param {() => Promise<void>} beforeConditionedWrite */
+/** @param {import('../../src/storage/base.js').DBClient} db @param {() => Promise<void>} beforeConditionedWrite */
 function interceptFirstConditionedWrite(db, beforeConditionedWrite) {
   let intercepted = false;
-  return /** @type {import('../../src/core/lib/db/base.js').DBClient} */ (
+  return /** @type {import('../../src/storage/base.js').DBClient} */ (
     new Proxy(db, {
       get(target, property, receiver) {
         if (property === 'transactionWrite') {
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
           return async (params) => {
             if (!intercepted && params.conditionChecks?.length) {
               intercepted = true;

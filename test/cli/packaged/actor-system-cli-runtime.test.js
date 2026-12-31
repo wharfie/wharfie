@@ -6,11 +6,10 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const ACTOR_SYSTEM_CLI_IMPORT =
-  '../../../src/core/resources/builds/actor-system-cli/index.js';
+const ACTOR_SYSTEM_CLI_IMPORT = '../../../src/cli/packaged/index.js';
 const SOURCE_OPS_CLI_IMPORT = '../../../src/cli/cmds/ops.js';
 const PACKAGED_APP_ENTRY_IMPORT =
-  '../../../src/core/resources/builds/packaged-app-entry.js';
+  '../../../src/cli/packaged/packaged-app-entry.js';
 
 const originalArgv = process.argv;
 const originalEnvironment = { ...process.env };

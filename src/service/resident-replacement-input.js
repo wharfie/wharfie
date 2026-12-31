@@ -2,32 +2,35 @@
 
 import { TextDecoder } from 'node:util';
 
-import { DYNAMODB_RVN_COORDINATOR_AUTHORITY_PROFILE } from '../lib/config/db.js';
+import { DYNAMODB_RVN_COORDINATOR_AUTHORITY_PROFILE } from '../storage/db.js';
 import {
   EXECUTION_PAYLOAD_DISTRIBUTION_ID_PREFIX,
   EXECUTION_PAYLOAD_DISTRIBUTION_KIND,
   normalizeExecutionPayloadDistributionIdentity,
-} from '../lib/payload-store/replicated.js';
+} from '../storage/payloads/replicated.js';
 import {
   EXECUTION_PAYLOAD_STORAGE_KIND,
   createExecutionPayloadStorageIdentity,
-} from './execution-payload.js';
+} from '../contracts/execution-payload.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { cloneBoundedJsonObject, cloneJsonObject } from './json-value.js';
-import { assertApplicationRevisionId } from './application-revision.js';
-import { assertLogicalId } from './logical-id.js';
-import { normalizeApplicationStateDestination } from './effects/application-state.js';
-import { normalizeApplicationStateSnapshotTransport } from './application-state-snapshot.js';
-import { DYNAMODB_TABLE_RESOURCE_ID_PREFIX } from './dynamodb-coordinator-authority-topology.js';
+} from '../contracts/content-id.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
+import {
+  cloneBoundedJsonObject,
+  cloneJsonObject,
+} from '../contracts/json-value.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { normalizeApplicationStateDestination } from '../ledger/destinations/application-state-effect.js';
+import { normalizeApplicationStateSnapshotTransport } from '../application-state/application-state-snapshot.js';
+import { DYNAMODB_TABLE_RESOURCE_ID_PREFIX } from '../ledger/dynamodb-coordinator-authority-topology.js';
 
 export {
   EXECUTION_PAYLOAD_DISTRIBUTION_ID_PREFIX,
   EXECUTION_PAYLOAD_DISTRIBUTION_KIND,
-} from '../lib/payload-store/replicated.js';
+} from '../storage/payloads/replicated.js';
 
 export const RESIDENT_REPLACEMENT_INPUT_SCHEMA_VERSION = 2;
 export const RESIDENT_REPLACEMENT_INPUT_KIND =

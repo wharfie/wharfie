@@ -1,10 +1,10 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact controller/provider port contracts are clearer than parser-specific expansions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   sha256Base64Url,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_ROUTE_TABLE_BASE_TAGS,
   AWS_SINGLE_NODE_ROUTE_TABLE_DEFAULT_MAX_ATTEMPTS,
@@ -24,8 +24,8 @@ import {
 import { validateAwsSingleNodeProviderSpecContext } from './deployment-aws-provider-spec.js';
 import { validateDeploymentHead } from './deployment-head.js';
 import { validateDeploymentPlanContext } from './deployment-plan.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_ACTION_ID_PREFIX,
   createDeploymentResourceBinding,

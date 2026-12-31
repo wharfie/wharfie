@@ -1,14 +1,14 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- One compact immutable experiment contract is clearer than repeated parser-specific expansions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import { AWS_SINGLE_NODE_PROVIDER_SPEC_ID_PREFIX } from './deployment-aws-provider-spec.js';
-import { PROVIDER_SCOPE_ID_PREFIX } from './deployment-provider-scope.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { PROVIDER_SCOPE_ID_PREFIX } from '../../../src/deployment/deployment-provider-scope.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_RETAINED_STORAGE_PROVIDER_EXPERIMENT_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_RETAINED_STORAGE_PROVIDER_EXPERIMENT_KIND =

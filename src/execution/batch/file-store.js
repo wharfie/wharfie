@@ -10,7 +10,7 @@ import {
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { loadSqlite } from '../db/lmdb-holder-lock.js';
+import { loadSqlite } from '../../storage/lmdb-holder-lock.js';
 import { BatchError } from './errors.js';
 
 /**

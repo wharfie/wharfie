@@ -30,13 +30,13 @@ const wrappedLmdb = {
     return environment;
   },
 };
-jest.unstable_mockModule('../../src/core/lib/lmdb-module.js', () => ({
+jest.unstable_mockModule('../../src/host/lmdb-module.js', () => ({
   getLmdbModule: () => wrappedLmdb,
   default: () => wrappedLmdb,
 }));
 
 const { default: createLMDB, LMDB_MAP_SIZE_BYTES } =
-  await import('../../src/core/lib/db/adapters/lmdb.js');
+  await import('../../src/storage/adapters/lmdb.js');
 
 const TABLE = 'map-size';
 const PAD = 'x'.repeat(2000);

@@ -1,9 +1,9 @@
-import { compareCanonicalStrings } from '../../runtime/canonical-order.js';
+import { compareCanonicalStrings } from '../../contracts/canonical-order.js';
 import {
   isFull,
   readWorkloadProgress,
   WORKLOAD_PROGRESS_MEMBER,
-} from '../../runtime/workload-progress.js';
+} from '../../contracts/workload-progress.js';
 import { RunStatus } from './execution-ledger-contract.js';
 import {
   createWorkflowPlanId,
@@ -12,7 +12,7 @@ import {
 } from './workflow-execution-contract.js';
 
 /**
- * @typedef {import('../../runtime/workload-progress.js').WorkloadProgress} Progress
+ * @typedef {import('../../contracts/workload-progress.js').WorkloadProgress} Progress
  * @typedef {{workloadId: string, scheduleId: string | null, workflowId: string | null, activityId: string, maxAgeMs: number}} Target
  * @typedef {'full'|'partial'|'unknown'|'failed'} Outcome
  * @typedef {{runId: string, startedAt: number, createdAt: number, finishedAt: number, outcome: Outcome, progress: Progress | null, reasonCodes: string[]}} Sample
@@ -30,7 +30,7 @@ const MILDEST_FIRST = ['full', 'partial', 'unknown', 'failed'];
  * verified trigger and creation actor, never through a result, caller metadata
  * or schedule input.
  * @param {{appId: string, revisionId: string, manifest: Record<string, any>}} identity - Sealed execution.
- * @param {Readonly<import('../../runtime/manifest-schedule-binding.js').ManifestScheduleBinding[]>} bindings - Exact calendars.
+ * @param {Readonly<import('../../execution/manifest-schedule-binding.js').ManifestScheduleBinding[]>} bindings - Exact calendars.
  * @returns {WorkloadScan | undefined} - Collector holding at most two samples per workload, or nothing when undeclared.
  */
 export function createWorkloadScan({ appId, revisionId, manifest }, bindings) {

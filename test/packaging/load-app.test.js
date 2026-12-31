@@ -5,7 +5,7 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { loadApp } from '../../../src/cli/app/load-app.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
 
 /** @typedef {(source: any) => void} SourceMutation */
 /** @typedef {[string, SourceMutation, RegExp]} InvalidSourceCase */
@@ -180,7 +180,7 @@ describe('Wharfie app loader', () => {
   });
 
   it('loads defineApp shorthand through the unchanged strict v4 compiler', async () => {
-    const appApiUrl = new URL('../../../src/app.js', import.meta.url).href;
+    const appApiUrl = new URL('../../src/app.js', import.meta.url).href;
     await writeModule(`
       import { defineApp } from ${JSON.stringify(appApiUrl)};
       export default defineApp({

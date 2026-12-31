@@ -1,18 +1,18 @@
 import { Command } from 'commander';
 
-import { sortCanonicalJsonValue } from '../../../../runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../contracts/canonical-order.js';
 import {
   getRunningExecutablePath,
   inspectArtifactBytes,
-} from '../../../../runtime/packaged-artifact.js';
-import { readEmbeddedRevisionRuntimePair } from '../../lib/revision-runtime-assets.js';
+} from '../../../host/packaged-artifact.js';
+import { readEmbeddedRevisionRuntimePair } from '../../../host/embedded/revision-runtime-assets.js';
 
 /**
  * Print immutable embedded metadata plus an observation of the exact executable
  * bytes running this command. Artifact provenance is deliberately not inferred
  * from those bytes.
  * @param {{ pretty?: boolean }} options - Output options.
- * @param {{ write?: (text: string) => void, assetProvider?: import('../../lib/revision-runtime-assets.js').EmbeddedRevisionRuntimeAssetProvider, artifactPath?: string }} [io] - Injected test I/O. `artifactPath` is intentionally not a CLI option.
+ * @param {{ write?: (text: string) => void, assetProvider?: import('../../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimeAssetProvider, artifactPath?: string }} [io] - Injected test I/O. `artifactPath` is intentionally not a CLI option.
  * @returns {Promise<void>} - Resolves after writing canonical JSON.
  */
 export async function printEmbeddedMetadata(options, io = {}) {

@@ -7,30 +7,30 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
-import { createProgram as createPackagedOperatorProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
-import { createPackagedDurableWorkflowStartCommand } from '../../src/core/resources/builds/actor-system-cli/control_cmds/start.js';
+import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
+import { createPackagedDurableWorkflowStartCommand } from '../../src/cli/packaged/control_cmds/start.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_PLAN_PAYLOAD_KIND,
   createWorkflowPlanId,
   createWorkflowRunId,
   normalizeWorkflowPlanPayload,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
-import { createDurableWorkflowStartCommand } from '../../src/core/runtime/operator/durable-workflow-start-command.js';
+} from '../../src/contracts/application-revision.js';
+import { createDurableWorkflowStartCommand } from '../../src/operator/durable-workflow-start-command.js';
 
 const sourceOpsCommand = createSourceOpsCommand();
 
-/** @typedef {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'prepared-source'}>} PreparedExecution */
 

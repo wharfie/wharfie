@@ -5,18 +5,18 @@ import { describe, expect, it, jest } from '@jest/globals';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createPackageCommand } from '../../../src/cli/cmds/app_cmds/package.js';
-import { getPackageArtifactFileName } from '../../../src/cli/app/package-artifact-file-name.js';
+import { createPackageCommand } from '../../src/cli/cmds/app_cmds/package.js';
+import { getPackageArtifactFileName } from '../../src/packaging/application/package-artifact-file-name.js';
 import {
   APPLICATION_PACKAGE_RECEIPT_KIND,
   APPLICATION_PACKAGE_RECEIPT_SCHEMA_VERSION,
   createApplicationPackageReceipt,
   parseApplicationPackageReceiptOutput,
   validateApplicationPackageReceipt,
-} from '../../../src/cli/app/package-command-receipt.js';
-import { createApplicationRevision } from '../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../../src/core/runtime/content-id.js';
+} from '../../src/packaging/application/package-command-receipt.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 
 const APP_ID = 'package-receipt-demo';
 const OUTPUT_DIR = path.resolve(os.tmpdir(), 'wharfie-package-receipt-output');

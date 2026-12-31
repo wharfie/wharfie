@@ -1,12 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
-import { validateArtifactRecordObservation } from '../../src/core/runtime/artifact-record.js';
-import { createSha256Id } from '../../src/core/runtime/content-id.js';
+import { validateArtifactRecordObservation } from '../../src/contracts/artifact-record.js';
+import { createSha256Id } from '../../src/contracts/content-id.js';
 import { hashDescriptor } from './files.js';
 import { check, Refusal } from './issues.js';
 import { readEmbeddedIdentity } from './sea.js';
 
 /**
- * @typedef {{artifactId: string, revisionId: string, recordDigest: string, revision: Readonly<import('../../src/core/runtime/application-revision.js').ApplicationRevision>, record: import('../../src/core/runtime/artifact-record.js').ArtifactRecord, signature: import('./tools.js').Signature}} Release
+ * @typedef {{artifactId: string, revisionId: string, recordDigest: string, revision: Readonly<import('../../src/contracts/application-revision.js').ApplicationRevision>, record: import('../../src/contracts/artifact-record.js').ArtifactRecord, signature: import('./tools.js').Signature}} Release
  * @typedef {{reader: import('./files.js').FileReader, tools: import('./tools.js').SystemTools}} Inspection
  */
 

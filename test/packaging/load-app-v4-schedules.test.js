@@ -5,7 +5,7 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { loadApp } from '../../../src/cli/app/load-app.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
 
 /** @type {string[]} */
 const temporaryDirectories = [];

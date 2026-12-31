@@ -10,14 +10,14 @@ import path from 'node:path';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
-import { runLocalDurableManifestActivity } from '../../src/core/runtime/durable-activity-host.js';
+} from '../../src/contracts/application-revision.js';
+import { runLocalDurableManifestActivity } from '../../src/service/durable-activity-host.js';
 
 const originalEnvironment = { ...process.env };
 

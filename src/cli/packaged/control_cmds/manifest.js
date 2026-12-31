@@ -1,11 +1,11 @@
 import { Command } from 'commander';
 
-import { stringifyAppManifest } from '../../../../runtime/app-manifest.js';
+import { stringifyAppManifest } from '../../../contracts/app-manifest.js';
 import { resolveAppManifest } from '../lib/app-manifest.js';
 
 /**
  * @param {{ pretty?: boolean, manifestFile?: string, manifest?: string }} options - options.
- * @param {{ write?: (text: string) => void, assetProvider?: import('../../lib/app-manifest-asset.js').EmbeddedManifestAssetProvider }} [io] - io.
+ * @param {{ write?: (text: string) => void, assetProvider?: import('../../../host/embedded/app-manifest-asset.js').EmbeddedManifestAssetProvider }} [io] - io.
  * @returns {Promise<void>} - Result.
  */
 export async function printEmbeddedManifest(options, io = {}) {

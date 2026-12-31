@@ -10,8 +10,8 @@ import {
   statSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import paths from '../../paths.js';
-import { getLmdbModule } from '../../lmdb-module.js';
+import paths from '../paths.js';
+import { getLmdbModule } from '../../host/lmdb-module.js';
 import {
   LocalStoreBusyError,
   LocalStoreLockError,

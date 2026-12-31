@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { getAwsSingleNodeHostActivationIntentId } from '../../src/core/runtime/deployment-aws-host-activation.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { getAwsSingleNodeHostActivationIntentId } from '../../../quarantine/aws-controller/src/deployment-aws-host-activation.js';
 import {
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_BLANK_FORMAT_PROOF_ID_PREFIX,
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_EXACT_PROFILE_FORMAT_PROOF_ID_PREFIX,
@@ -29,20 +29,20 @@ import {
   validateAwsSingleNodeHostRetainedStorageFormatJournalForDesired,
   validateAwsSingleNodeHostRetainedStorageFormatJournalSuccessor,
   validateAwsSingleNodeHostRetainedStorageFormatTarget,
-} from '../../src/core/runtime/deployment-aws-host-retained-storage-format-journal.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage-format-journal.js';
 import {
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_NVME_MODEL,
   createAwsSingleNodeHostApplicationStorageAdapter,
-} from '../../src/core/runtime/deployment-aws-host-retained-storage.js';
-import { getAwsSingleNodeHostRetainedStorageByIdPath } from '../../src/core/runtime/deployment-aws-host-retained-storage-projection.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage.js';
+import { getAwsSingleNodeHostRetainedStorageByIdPath } from '../../../quarantine/aws-controller/src/deployment-aws-host-retained-storage-projection.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_KIND,
   AWS_SINGLE_NODE_HOST_RUNTIME_IDENTITY_EVIDENCE_SCHEMA_VERSION,
-} from '../../src/core/runtime/deployment-aws-host-runtime-identity.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-identity.js';
 import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_GID,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID,
-} from '../../src/core/runtime/deployment-aws-host-runtime-account.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-account.js';
 import {
   clone,
   expectDeepFrozen,

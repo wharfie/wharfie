@@ -1,14 +1,14 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-returns-description -- TypeScript assertion signatures are not understood by the current JSDoc lint parser. */
 
-import { assertDomainSeparatedSha256Id } from '../../runtime/content-id.js';
+import { assertDomainSeparatedSha256Id } from '../../contracts/content-id.js';
 import {
   EXECUTION_PAYLOAD_STORAGE_KIND,
   createExecutionPayloadStorageIdentity,
   validateExecutionPayloadReference,
   verifyExecutionPayloadReference,
-} from '../../runtime/execution-payload.js';
-import { cloneJsonObject } from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+} from '../../contracts/execution-payload.js';
+import { cloneJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   ExecutionPayloadStoreIntegrityError,
   ExecutionPayloadStoreNotFoundError,
@@ -159,8 +159,8 @@ function normalizeLocalStorageIdentity(value) {
  * Local corruption is never hidden by a distributed fallback. Only the exact
  * local not-found classification permits a fetch, which is verified before it
  * is imported through the local store's create-if-absent hydration boundary.
- * @param {{localStore: {storage: unknown, putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, importBytes: (input: {reference: unknown, bytes: unknown}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}, distribution: {identity: unknown, publishImmutable: (input: {reference: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, bytes: Buffer}) => Promise<unknown>, readBytes: (reference: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>) => Promise<unknown>}}} options - Exact local replica and distribution port.
- * @returns {{storage: Readonly<{kind: 'wharfie.local-content-addressed.v1', storeId: string}>, distribution: Readonly<{kind: 'wharfie.execution-payload-distribution.v1', distributionId: string, storeId: string}>, putJson: (input: {value: unknown, payloadSchema: string}) => Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>, importBytes: (input: {reference: unknown, bytes: unknown}) => Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>, readBytes: (reference: unknown) => Promise<Buffer>, readVerified: (reference: unknown) => Promise<{reference: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, value: any}>, readJson: (reference: unknown) => Promise<any>, verify: (reference: unknown) => Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>}} - Replicated immutable payload-store API.
+ * @param {{localStore: {storage: unknown, putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, importBytes: (input: {reference: unknown, bytes: unknown}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}, distribution: {identity: unknown, publishImmutable: (input: {reference: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, bytes: Buffer}) => Promise<unknown>, readBytes: (reference: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>) => Promise<unknown>}}} options - Exact local replica and distribution port.
+ * @returns {{storage: Readonly<{kind: 'wharfie.local-content-addressed.v1', storeId: string}>, distribution: Readonly<{kind: 'wharfie.execution-payload-distribution.v1', distributionId: string, storeId: string}>, putJson: (input: {value: unknown, payloadSchema: string}) => Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>, importBytes: (input: {reference: unknown, bytes: unknown}) => Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>, readBytes: (reference: unknown) => Promise<Buffer>, readVerified: (reference: unknown) => Promise<{reference: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, value: any}>, readJson: (reference: unknown) => Promise<any>, verify: (reference: unknown) => Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>}} - Replicated immutable payload-store API.
  */
 export function createReplicatedExecutionPayloadStore(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -266,7 +266,7 @@ export function createReplicatedExecutionPayloadStore(options) {
 
   /**
    * @param {unknown} value - Candidate immutable reference.
-   * @returns {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} - Reference for this exact replica namespace.
+   * @returns {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} - Reference for this exact replica namespace.
    */
   function normalizeReplicatedReference(value) {
     const reference = validateExecutionPayloadReference(
@@ -285,8 +285,8 @@ export function createReplicatedExecutionPayloadStore(options) {
   }
 
   /**
-   * @param {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} left - Expected reference.
-   * @param {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} right - Candidate exact reference.
+   * @param {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} left - Expected reference.
+   * @param {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} right - Candidate exact reference.
    * @returns {boolean} - Whether every strict reference field agrees.
    */
   function sameReference(left, right) {
@@ -306,9 +306,9 @@ export function createReplicatedExecutionPayloadStore(options) {
   }
 
   /**
-   * @param {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} expected - Expected reference.
+   * @param {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} expected - Expected reference.
    * @param {unknown} value - Candidate local import result.
-   * @returns {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} - Exact imported reference.
+   * @returns {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} - Exact imported reference.
    */
   function normalizeImportedReference(expected, value) {
     const imported = normalizeReplicatedReference(value);
@@ -323,7 +323,7 @@ export function createReplicatedExecutionPayloadStore(options) {
 
   /**
    * Copy and bind untrusted bytes to one normalized reference.
-   * @param {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} reference - Expected immutable reference.
+   * @param {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} reference - Expected immutable reference.
    * @param {unknown} value - Candidate provider bytes.
    * @param {string} label - Safe integrity label.
    * @returns {Buffer} - Independent exact byte copy.
@@ -365,7 +365,7 @@ export function createReplicatedExecutionPayloadStore(options) {
   /**
    * Publish exact local bytes, then independently read and verify the durable
    * distribution before a reference may be returned to the ledger.
-   * @param {Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>} reference - Exact immutable reference.
+   * @param {Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>} reference - Exact immutable reference.
    * @param {Buffer} bytes - Locally verified canonical bytes.
    * @returns {Promise<void>} - Resolves only after verified readback.
    */
@@ -383,7 +383,7 @@ export function createReplicatedExecutionPayloadStore(options) {
 
   /**
    * @param {{value: unknown, payloadSchema: string}} input - Canonical JSON publication input.
-   * @returns {Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>} - Locally and distributively durable reference.
+   * @returns {Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>} - Locally and distributively durable reference.
    */
   async function putJson(input) {
     const reference = normalizeReplicatedReference(await localPutJson(input));
@@ -401,7 +401,7 @@ export function createReplicatedExecutionPayloadStore(options) {
    * distribution. This retains the local store's strict input validation and
    * immutable conflict behavior.
    * @param {{reference: unknown, bytes: unknown}} input - Exact import input.
-   * @returns {Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>} - Replicated reference.
+   * @returns {Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>} - Replicated reference.
    */
   async function importBytes(input) {
     const expected = normalizeReplicatedReference(input?.reference);
@@ -460,7 +460,7 @@ export function createReplicatedExecutionPayloadStore(options) {
 
   /**
    * @param {unknown} value - Candidate immutable reference.
-   * @returns {Promise<{reference: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, value: any}>} - Verified decoded payload.
+   * @returns {Promise<{reference: Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>, value: any}>} - Verified decoded payload.
    */
   async function readVerified(value) {
     const reference = normalizeReplicatedReference(value);
@@ -491,7 +491,7 @@ export function createReplicatedExecutionPayloadStore(options) {
 
   /**
    * @param {unknown} reference - Immutable reference.
-   * @returns {Promise<Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>>} - Verified reference.
+   * @returns {Promise<Readonly<import('../../contracts/execution-payload.js').ExecutionPayloadReference>>} - Verified reference.
    */
   async function verify(reference) {
     return (await readVerified(reference)).reference;

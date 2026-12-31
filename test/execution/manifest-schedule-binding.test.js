@@ -8,15 +8,15 @@ import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
-} from '../../src/core/runtime/application-revision.js';
-import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest-schedule-binding.js';
-import { createScheduleDefinitionId } from '../../src/core/lib/ledger/schedule-occurrence.js';
+} from '../../src/contracts/application-revision.js';
+import { resolveManifestScheduleBindings } from '../../src/execution/manifest-schedule-binding.js';
+import { createScheduleDefinitionId } from '../../src/ledger/records/schedule-occurrence.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 
-/** @typedef {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
 
 const TARGET = Object.freeze({

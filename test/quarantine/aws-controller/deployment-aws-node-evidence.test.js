@@ -1,10 +1,10 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
 import {
   AwsSingleNodeNodeEvidenceUnknownError,
   createAwsSingleNodeNodeReadableState,
@@ -16,17 +16,17 @@ import {
   getAwsSingleNodeNodeDesiredReadableState,
   getAwsSingleNodeNodeObservedStateDigest,
   getAwsSingleNodeNodeStateDigest,
-} from '../../src/core/runtime/deployment-aws-node-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-node-evidence.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
   validateDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   validateProviderScope,
-} from '../../src/core/runtime/deployment-provider-scope.js';
-import { createDeploymentIncarnationId } from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
+import { createDeploymentIncarnationId } from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 /** @typedef {Record<string, any>} AnyRecord */
 

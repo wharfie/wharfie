@@ -17,22 +17,22 @@ import {
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   ExecutionLedgerReadyWorkKind,
   createExecutionLedgerReadyWorkScope,
   getExecutionLedgerReadyWorkSortKey,
-} from '../../src/core/lib/ledger/ready-work.js';
+} from '../../src/ledger/records/ready-work.js';
 import {
   WorkflowCursorDisposition,
   createWorkflowRunId,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
 import {
   getEventSortKey,
   getWorkflowCursorProjectionSortKey,
-} from '../../src/core/lib/ledger/record-key.js';
+} from '../../src/ledger/records/record-key.js';
 
 const APP_ID = 'workflow-failure-app';
 const REVISION_ID = `wrv1_${createHash('sha256')
@@ -791,7 +791,7 @@ for (const adapter of getAdapterMatrix()) {
           } else {
             const failingDb = {
               ...harness.db,
-              /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} _params - Rejected terminal transaction. */
+              /** @param {import('../../src/storage/base.js').TransactionWriteParams} _params - Rejected terminal transaction. */
               async transactionWrite(_params) {
                 failureObserved = true;
                 throw new Error('injected terminal transaction failure');
@@ -865,7 +865,7 @@ for (const adapter of getAdapterMatrix()) {
           let winner;
           const guardedDb = {
             ...harness.db,
-            /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params - Losing transaction. */
+            /** @param {import('../../src/storage/base.js').TransactionWriteParams} params - Losing transaction. */
             async transactionWrite(params) {
               if (injectWinner) {
                 injectWinner = false;
@@ -986,7 +986,7 @@ for (const adapter of getAdapterMatrix()) {
           let winner;
           const guardedDb = {
             ...harness.db,
-            /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params - Losing reconciliation transaction. */
+            /** @param {import('../../src/storage/base.js').TransactionWriteParams} params - Losing reconciliation transaction. */
             async transactionWrite(params) {
               if (injectWinner) {
                 injectWinner = false;

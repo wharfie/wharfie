@@ -13,7 +13,7 @@ import {
   validateSystemdUserServiceInstallation,
   validateSystemdUserServiceLayout,
   validateSystemdUserServiceRelease,
-} from '../../../src/core/runtime/services/systemd-user-service.js';
+} from '../../../src/service/systemd/systemd-user-service.js';
 
 const DIGEST = 'A'.repeat(43);
 const OTHER_DIGEST = Buffer.alloc(32, 3).toString('base64url');

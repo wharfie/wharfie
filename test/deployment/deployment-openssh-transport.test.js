@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createBoundedProcessRunner } from '../../src/core/runtime/bounded-process.js';
+import { createBoundedProcessRunner } from '../../src/host/bounded-process.js';
 import {
   DEPLOYMENT_OPENSSH_MAX_DURATION_MILLISECONDS,
   DEPLOYMENT_OPENSSH_MAX_OUTPUT_BYTES,
@@ -11,7 +11,7 @@ import {
   DEPLOYMENT_OPENSSH_PATH,
   createDeploymentOpenSshTransport,
   encodePosixArgv,
-} from '../../src/core/runtime/deployment-openssh-transport.js';
+} from '../../src/deployment/deployment-openssh-transport.js';
 
 const PRIVATE_KEY_PATH =
   '/Users/example/Library/Application Support/wharfie/id_ed25519';

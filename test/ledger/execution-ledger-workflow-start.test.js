@@ -19,31 +19,31 @@ import {
   InvocationStatus,
   RunStatus,
   createExecutionLedger as createProductionExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { COORDINATOR_QUIESCENCE_BARRIER_SORT_KEY } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/execution-ledger.js';
+import { COORDINATOR_QUIESCENCE_BARRIER_SORT_KEY } from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../../src/ledger/schedule-control.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   ExecutionLedgerReadyWorkKind,
   createExecutionLedgerReadyWorkScope,
   getExecutionLedgerReadyWorkSortKey,
-} from '../../src/core/lib/ledger/ready-work.js';
+} from '../../src/ledger/records/ready-work.js';
 import {
   createScheduleOccurrenceId,
   createScheduleRunCause,
-} from '../../src/core/lib/ledger/schedule-occurrence.js';
+} from '../../src/ledger/records/schedule-occurrence.js';
 import {
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_PLAN_PAYLOAD_KIND,
   createWorkflowPlanId,
   createWorkflowRunId,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 
 const APP_ID = 'workflow-start-app';
 const REVISION_ID = `wrv1_${createHash('sha256')
@@ -144,7 +144,7 @@ async function listReadyWork(ledger) {
 /**
  * Read every V10 record in one run partition for atomicity and corruption
  * checks without relying on a private projection sort-key constructor.
- * @param {import('../../src/core/lib/db/base.js').DBClient} db - DB adapter.
+ * @param {import('../../src/storage/base.js').DBClient} db - DB adapter.
  * @param {string} tableName - Ledger table.
  * @param {string} runId - Run partition.
  * @returns {Promise<Record<string, any>[]>} Raw ledger records.
@@ -517,7 +517,7 @@ for (const adapter of getAdapterMatrix()) {
         let lostCombinedResponse = false;
         let hideCommittedRunRead = false;
         let hiddenCommittedRunRead = false;
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams | undefined} */
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams | undefined} */
         let combinedWrite;
         db.query = async (input) => {
           const records = await query(input);
@@ -723,7 +723,7 @@ for (const adapter of getAdapterMatrix()) {
           scheduleAdmission: delayedAdmission,
           actor: { kind: 'resident-schedule', id: APP_ID },
         });
-        /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams | undefined} */
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams | undefined} */
         let pendingCombinedWrite;
         let committedBetweenReconciliationReads = false;
         db.transactionWrite = async (input) => {
@@ -880,7 +880,7 @@ for (const adapter of getAdapterMatrix()) {
         let failNextTransaction = true;
         const failingDb = {
           ...db,
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params - Transaction request. */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params - Transaction request. */
           async transactionWrite(params) {
             if (failNextTransaction) {
               failNextTransaction = false;
@@ -925,7 +925,7 @@ for (const adapter of getAdapterMatrix()) {
         let injectWinner = true;
         const guardedDb = {
           ...db,
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params - Losing transaction. */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params - Losing transaction. */
           async transactionWrite(params) {
             if (injectWinner) {
               injectWinner = false;
@@ -969,7 +969,7 @@ for (const adapter of getAdapterMatrix()) {
         let winner;
         const guardedDb = {
           ...db,
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params - Losing transaction. */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params - Losing transaction. */
           async transactionWrite(params) {
             if (injectWinner) {
               injectWinner = false;

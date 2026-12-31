@@ -12,72 +12,72 @@ import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import {
   APPLICATION_STATE_TABLE_NAME,
   createControlDBClient,
-} from '../../src/core/lib/config/db.js';
+} from '../../src/storage/db.js';
 import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   LEDGER_SERVICE_OWNERSHIP_SCHEMA_VERSION,
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   CoordinatorQuiescenceBarrierState,
   createCoordinatorQuiescenceBarrier,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   createApplicationStateBusinessKey,
   createApplicationStateTable,
-} from '../../src/core/lib/db/tables/application-state.js';
+} from '../../src/ledger/destinations/application-state.js';
 import {
   ExecutionPayloadStoreNotFoundError,
   createLocalExecutionPayloadStore,
-} from '../../src/core/lib/payload-store/local.js';
-import { createReplicatedExecutionPayloadStore } from '../../src/core/lib/payload-store/replicated.js';
+} from '../../src/storage/payloads/local.js';
+import { createReplicatedExecutionPayloadStore } from '../../src/storage/payloads/replicated.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
-import { inventoryApplicationStateHistory } from '../../src/core/runtime/application-state-history-checkpoint.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
+} from '../../src/contracts/application-revision.js';
+import { inventoryApplicationStateHistory } from '../../src/application-state/application-state-history-checkpoint.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   ApplicationStateSnapshotNotFoundError,
   createApplicationStateSnapshotDistribution,
-} from '../../src/core/runtime/application-state-snapshot-distribution.js';
+} from '../../src/application-state/application-state-snapshot-distribution.js';
 import {
   publishApplicationStateSnapshot,
   transportApplicationStateSnapshot,
-} from '../../src/core/runtime/application-state-snapshot-lmdb.js';
-import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/application-state/application-state-snapshot-lmdb.js';
+import { openApplicationStateDB } from '../../src/application-state/application-state-store.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   recoverManualLedgerActivity,
   runManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { withReconstructedExecutionLedgerResidentAuthority } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { createResidentReplacementInputReceipt } from '../../src/core/runtime/resident-replacement-input.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { withReconstructedExecutionLedgerResidentAuthority } from '../../src/service/execution-ledger-store.js';
+import { createResidentReplacementInputReceipt } from '../../src/service/resident-replacement-input.js';
 import {
   ResidentExecutionReconstructionPolicy,
   reconstructResidentExecutionHistory,
-} from '../../src/core/runtime/services/resident-execution-reconstruction.js';
-import { runResidentActivityWorker } from '../../src/core/runtime/services/resident-activity-worker.js';
+} from '../../src/service/resident-execution-reconstruction.js';
+import { runResidentActivityWorker } from '../../src/service/resident-activity-worker.js';
 
 const APP_ID = 'reconstructed-resident-crossing';
 const ACTIVITY_ID = 'replacement-task';

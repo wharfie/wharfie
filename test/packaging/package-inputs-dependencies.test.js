@@ -6,16 +6,16 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { prepareInputs } from '../../../src/cli/app/package-inputs/prepare.js';
+import { prepareInputs } from '../../src/packaging/inputs/prepare.js';
 import {
   createProject,
   publishPackages,
   SENTINEL,
-} from '../../helpers/package-inputs-project.js';
+} from '../helpers/package-inputs-project.js';
 
 jest.setTimeout(60_000);
 
-/** @type {import('../../helpers/package-inputs-project.js').Project} */
+/** @type {import('../helpers/package-inputs-project.js').Project} */
 let project;
 
 beforeEach(() => {
@@ -35,7 +35,7 @@ afterEach(() => {
 });
 
 /**
- * @param {Record<string, import('../../helpers/package-inputs-project.js').Package>} packages
+ * @param {Record<string, import('../helpers/package-inputs-project.js').Package>} packages
  * @param {string[]} [roots]
  */
 async function publish(packages, roots = ['zip']) {

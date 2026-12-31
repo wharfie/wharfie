@@ -92,7 +92,10 @@ describe('CI build contract', () => {
     expect(scripts['test:coverage']).toBe(
       'TZ=UTC node ./test/run-jest.js --silent --coverage',
     );
-    expect(config.collectCoverageFrom).toEqual(['src/**/*.js']);
+    expect(config.collectCoverageFrom).toEqual([
+      'src/**/*.js',
+      'quarantine/**/*.js',
+    ]);
     expect(config.coverageThreshold).toEqual({
       global: { branches: 70, functions: 80, lines: 75, statements: 75 },
     });

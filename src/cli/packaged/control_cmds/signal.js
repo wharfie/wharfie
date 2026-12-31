@@ -1,8 +1,8 @@
-import { createDurableWorkflowSignalCommand } from '../../../../runtime/operator/durable-workflow-signal-command.js';
+import { createDurableWorkflowSignalCommand } from '../../../operator/durable-workflow-signal-command.js';
 
 /**
  * Build a fresh signal command scoped to this artifact's embedded application.
- * @param {{resolveExpectedIdentity: () => Promise<{appId: string, revisionId?: string}> | {appId: string, revisionId?: string}, output?: Partial<import('../../../../runtime/operator/durable-workflow-signal-command.js').DurableWorkflowSignalCommandOutput>, deliverSignal?: typeof import('../../../../runtime/operator/durable-workflow-signal-command.js').deliverLocalDurableWorkflowSignal, processRef?: {exitCode: number | undefined}}} options - Packaged host seams.
+ * @param {{resolveExpectedIdentity: () => Promise<{appId: string, revisionId?: string}> | {appId: string, revisionId?: string}, output?: Partial<import('../../../operator/durable-workflow-signal-command.js').DurableWorkflowSignalCommandOutput>, deliverSignal?: typeof import('../../../operator/durable-workflow-signal-command.js').deliverLocalDurableWorkflowSignal, processRef?: {exitCode: number | undefined}}} options - Packaged host seams.
  * @returns {import('commander').Command} - Fresh packaged signal command.
  */
 export function createPackagedDurableWorkflowSignalCommand(options) {

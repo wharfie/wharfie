@@ -10,12 +10,12 @@ import {
   decodeAwsSingleNodeRouteTableDiscoveryPage,
   decodeAwsSingleNodeRouteTableIdentity,
   decodeAwsSingleNodeRouteTableRecordState,
-} from '../../src/core/runtime/deployment-aws-route-table-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-route-table-evidence.js';
 import {
   AwsTaggedEc2EvidenceConflictError,
   AwsTaggedEc2EvidenceTransientError,
   AwsTaggedEc2EvidenceUnknownError,
-} from '../../src/core/runtime/deployment-aws-tagged-ec2-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-tagged-ec2-evidence.js';
 
 const ROUTE_TABLE_ID = 'rtb-00000000000000001';
 const OTHER_ROUTE_TABLE_ID = 'rtb-00000000000000002';

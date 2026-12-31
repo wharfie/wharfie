@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_RECEIPT_ID_DOMAIN,
   AWS_SINGLE_NODE_HOST_ACTIVATION_RECEIPT_ID_PREFIX,
@@ -16,8 +16,8 @@ import {
   validateAwsSingleNodeHostActivationReceiptContext,
   validateAwsSingleNodeHostActivationRequest,
   validateAwsSingleNodeHostActivationRequestContext,
-} from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
 import {
   IDS,
   clone,

@@ -2,19 +2,19 @@ import {
   assertExecutionLedgerPayloadStoreScope,
   createExecutionLedger,
   prepareExecutionLedgerCoordinatorAuthorityBinding,
-} from '../../lib/db/tables/execution-ledger.js';
+} from '../ledger/execution-ledger.js';
 import {
   CoordinatorAuthorityStaleError,
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthority,
-} from '../../lib/db/tables/coordinator-authority.js';
-import { createLedgerServiceOwnership } from '../../lib/db/tables/ledger-service-lifecycle.js';
+} from '../ledger/coordinator-authority.js';
+import { createLedgerServiceOwnership } from '../ledger/ledger-service-lifecycle.js';
 import {
   getLocalApplicationServiceStartFence,
   getLocalApplicationWriterFence,
-} from '../../lib/db/tables/local-application-activation.js';
-import { createLocalExecutionPayloadStore } from '../../lib/payload-store/local.js';
-import { assertReplicatedExecutionPayloadStore } from '../../lib/payload-store/replicated.js';
+} from '../ledger/local-application-activation.js';
+import { createLocalExecutionPayloadStore } from '../storage/payloads/local.js';
+import { assertReplicatedExecutionPayloadStore } from '../storage/payloads/replicated.js';
 import {
   DYNAMODB_RVN_COORDINATOR_AUTHORITY_PROFILE,
   createControlDBClient,
@@ -26,44 +26,44 @@ import {
   resolveExecutionPayloadStoreId,
   resolveLedgerServiceSessionPath,
   resolveResidentCoordinatorAuthorityConfiguration,
-} from '../../lib/config/db.js';
-import { createDynamoDBCoordinatorAuthorityProtocol } from '../../lib/db/tables/dynamodb-coordinator-authority.js';
-import { LocalStoreBusyError } from '../../lib/db/lmdb-holder-lock.js';
+} from '../storage/db.js';
+import { createDynamoDBCoordinatorAuthorityProtocol } from '../ledger/dynamodb-coordinator-authority.js';
+import { LocalStoreBusyError } from '../storage/lmdb-holder-lock.js';
 import {
   LOCAL_STORE_HOST_HELD_WAIT_MS,
   LocalStoreHeldError,
   acquireLocalStoreHost,
   assertLocalStoreNotHosted,
   findLocalStoreHost,
-} from '../local-store-host.js';
+} from '../storage/local-store-host.js';
 import {
   CoordinatorQuiescenceBarrierState,
   createCoordinatorQuiescenceBarrier,
-} from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../ledger/coordinator-quiescence-barrier.js';
 import {
   applicationStateReadinessAuthority,
   applicationStateReadinessDestination,
   validateApplicationStateReadinessRecord,
-} from '../../lib/db/tables/application-state-readiness.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../effects/application-state.js';
-import { localActivityWorkerGuard } from '../activity-worker-guard.js';
-import { sortCanonicalJsonValue } from '../canonical-order.js';
+} from '../ledger/destinations/application-state-readiness.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../ledger/destinations/application-state-effect.js';
+import { localActivityWorkerGuard } from '../execution/activity-worker-guard.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   applicationStateSnapshotTransportMatches,
   validateApplicationStateTransportReadiness,
-} from '../application-state-snapshot.js';
+} from '../application-state/application-state-snapshot.js';
 import {
   assertSettledApplicationStateHistory,
   inventoryApplicationStateHistory,
-} from '../application-state-history-checkpoint.js';
-import { assertApplicationRevisionId } from '../application-revision.js';
-import { assertDomainSeparatedSha256Id } from '../content-id.js';
-import { DYNAMODB_TABLE_RESOURCE_ID_PREFIX } from '../dynamodb-coordinator-authority-topology.js';
-import { validateAwsDynamoDBCoordinatorAuthorityTableTopology } from '../dynamodb-coordinator-authority-topology-provider.js';
-import { acquireLocalLedgerServiceSession } from '../services/ledger-service.js';
-import { createResidentCoordinatorAuthoritySupervisor } from '../services/resident-coordinator-authority.js';
-import { reconstructResidentExecutionHistory } from '../services/resident-execution-reconstruction.js';
-import { validateResidentReplacementInputReceipt } from '../resident-replacement-input.js';
+} from '../application-state/application-state-history-checkpoint.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
+import { DYNAMODB_TABLE_RESOURCE_ID_PREFIX } from '../ledger/dynamodb-coordinator-authority-topology.js';
+import { validateAwsDynamoDBCoordinatorAuthorityTableTopology } from '../ledger/dynamodb-coordinator-authority-topology-provider.js';
+import { acquireLocalLedgerServiceSession } from './ledger-service.js';
+import { createResidentCoordinatorAuthoritySupervisor } from './resident-coordinator-authority.js';
+import { reconstructResidentExecutionHistory } from './resident-execution-reconstruction.js';
+import { validateResidentReplacementInputReceipt } from './resident-replacement-input.js';
 
 /**
  * Only the native open can establish absence. A missing table, a damaged
@@ -83,7 +83,7 @@ export function isMissingReadOnlyStore(error) {
 }
 
 /**
- * @typedef {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore
+ * @typedef {import('../ledger/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore
  */
 /**
  * @typedef {Record<string, any> & {storage: Readonly<{kind: string, storeId: string}>, putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}} ExecutionPayloadStore
@@ -97,7 +97,7 @@ export function isMissingReadOnlyStore(error) {
  * name, timers, and adapter selection remain independently resolved and must
  * agree with that receipt before authority begins.
  * @param {{tableResourceId?: string, payloadStoreId?: string}} [options] - Optional provisioning-retained replacement identities.
- * @returns {Readonly<{adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string, payloadPath: string, payloadStoreId: string, sessionPath: string, region?: string, residentCoordinatorAuthority?: NonNullable<ReturnType<typeof resolveResidentCoordinatorAuthorityConfiguration>>}>} - One immutable command-local store configuration.
+ * @returns {Readonly<{adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string, payloadPath: string, payloadStoreId: string, sessionPath: string, region?: string, residentCoordinatorAuthority?: NonNullable<ReturnType<typeof resolveResidentCoordinatorAuthorityConfiguration>>}>} - One immutable command-local store configuration.
  */
 export function resolveExecutionLedgerStoreConfiguration(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -283,7 +283,7 @@ function assertResidentReplacementInputScope(input) {
  * ADOPTED destination pinned by the trusted replacement receipt.
  * @param {unknown} value - Candidate readiness record returned by preparation.
  * @param {ReturnType<typeof validateResidentReplacementInputReceipt>} receipt - Captured replacement receipt.
- * @param {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken} authority - Exact replacement authority that must own readiness.
+ * @param {import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken} authority - Exact replacement authority that must own readiness.
  * @returns {ReturnType<typeof validateApplicationStateReadinessRecord>} - Exact ADOPTED readiness record.
  */
 function validateResidentReplacementApplicationState(
@@ -323,7 +323,7 @@ function validateResidentReplacementApplicationState(
  * existing readiness handoff may open the local catalog.
  * @param {unknown} value - Candidate transport readiness.
  * @param {ReturnType<typeof validateResidentReplacementInputReceipt>} receipt - Captured replacement receipt.
- * @param {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken} authority - Exact replacement authority.
+ * @param {import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken} authority - Exact replacement authority.
  * @param {Record<string, any>} history - Current settled history checkpoint.
  * @param {Record<string, any>} closedBarrier - Current replacement admission barrier.
  * @returns {ReturnType<typeof validateApplicationStateTransportReadiness>} - Exact transport readiness.
@@ -389,7 +389,7 @@ function validateResidentReplacementApplicationStateTransport(
  * across both phases of the wait. `signal` ends
  * any such wait with LocalStoreWaitAbortedError, before anything is opened.
  * @template T
- * @param {(ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string, sessionPath: string, readOnly: boolean, payloadStore: ExecutionPayloadStore}) => Promise<T>} handler - Work to run against the ledger.
+ * @param {(ledger: ExecutionLedgerStore, context: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string, sessionPath: string, readOnly: boolean, payloadStore: ExecutionPayloadStore}) => Promise<T>} handler - Work to run against the ledger.
  * @param {{readOnly?: boolean, hostReads?: boolean, onHostHeld?: 'refuse'|'wait', heldWaitMs?: number, signal?: AbortSignal, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, payloadStore?: ExecutionPayloadStore}} [options] - Store access options and optional exact replicated payload store.
  * @returns {Promise<T>} - Handler result.
  */
@@ -403,7 +403,7 @@ export async function withExecutionLedger(handler, options = {}) {
   const heldWaitMs = options.heldWaitMs ?? LOCAL_STORE_HOST_HELD_WAIT_MS;
   const waitDeadline =
     options.onHostHeld === 'wait' ? Date.now() + heldWaitMs : undefined;
-  /** @type {import('../local-store-host.js').LocalStoreHost | undefined} */
+  /** @type {import('../storage/local-store-host.js').LocalStoreHost | undefined} */
   let host;
   if (localLmdb && !readOnly && options.hostReads === true) {
     host = await acquireLocalStoreHost({
@@ -414,7 +414,7 @@ export async function withExecutionLedger(handler, options = {}) {
   } else if (localLmdb && !readOnly) {
     await assertLocalStoreNotHosted({ storePath: configuration.controlPath });
   }
-  /** @type {import('../../lib/db/base.js').DBClient | undefined} */
+  /** @type {import('../storage/base.js').DBClient | undefined} */
   let db;
   /** @type {T | undefined} */
   let result;
@@ -555,7 +555,7 @@ export async function withExecutionLedger(handler, options = {}) {
  * perspective; every earlier or concurrent mutation was still fenced in the
  * same durable transaction.
  * @template T
- * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, tableName: string, readOnly: boolean, adapterName?: string}, residentRelease?: {revisionId: string, artifactId?: string}, predecessor?: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, handler: (ledger: ExecutionLedgerStore, authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot) => Promise<T>}} options - Authority-scoped operation.
+ * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../storage/base.js').DBClient, tableName: string, readOnly: boolean, adapterName?: string}, residentRelease?: {revisionId: string, artifactId?: string}, predecessor?: import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot, handler: (ledger: ExecutionLedgerStore, authority: import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot) => Promise<T>}} options - Authority-scoped operation.
  * @returns {Promise<T>} - Handler result after graceful authority release.
  */
 export async function withExecutionLedgerCoordinatorAuthority(options) {
@@ -604,7 +604,7 @@ export async function withExecutionLedgerCoordinatorAuthority(options) {
   if (predecessor !== undefined) {
     // Only the opt-in local service needs the destination and OS probes.
     const { consumeSupervisedPredecessor } =
-      await import('../services/local-resident-supervision.js');
+      await import('./local-resident-supervision.js');
     acquisition = await authorityStore.takeover({
       appId: options.appId,
       coordinatorId: options.coordinatorId,
@@ -623,7 +623,7 @@ export async function withExecutionLedgerCoordinatorAuthority(options) {
     });
   }
   const authority = acquisition.authority;
-  /** @type {import('../activity-worker-guard.js').LocalActivityWorkerGuard} */
+  /** @type {import('../execution/activity-worker-guard.js').LocalActivityWorkerGuard} */
   const workerGuard = new AbortController();
 
   /** @type {T | undefined} */
@@ -683,7 +683,7 @@ export async function withExecutionLedgerCoordinatorAuthority(options) {
  * LMDB-only resident product gates. Topology must be proved before acquisition,
  * observation, renewal, takeover, or handler execution can begin.
  * @template T
- * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, tableName: string, readOnly: boolean}, configuration: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, signal?: AbortSignal, handler: (ledger: ExecutionLedgerStore, session: Readonly<{authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, coordinatorAuthority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken, signal: AbortSignal, topology: Readonly<Record<string, any>>}>) => Promise<T> | T}} options - Exact resident authority session.
+ * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, tableName: string, readOnly: boolean}, configuration: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, signal?: AbortSignal, handler: (ledger: ExecutionLedgerStore, session: Readonly<{authority: import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot, coordinatorAuthority: import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken, signal: AbortSignal, topology: Readonly<Record<string, any>>}>) => Promise<T> | T}} options - Exact resident authority session.
  * @param {{validateTopology?: typeof validateAwsDynamoDBCoordinatorAuthorityTableTopology, createProtocol?: typeof createDynamoDBCoordinatorAuthorityProtocol, createSupervisor?: typeof createResidentCoordinatorAuthoritySupervisor}} [dependencies] - Focused construction seams.
  * @returns {Promise<T>} - Resident handler result after drain and release.
  */
@@ -884,7 +884,7 @@ export async function withExecutionLedgerResidentCoordinatorAuthority(
  * does not lift the LMDB-only resident product gates.
  * @template T
  * @template P
- * @param {{appId: string, currentRevisionId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, tableName: string, readOnly: boolean, payloadStore: Record<string, any>}, configuration: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, replacementInput: unknown, signal?: AbortSignal, transportApplicationState: (ledger: ExecutionLedgerStore, session: Readonly<Record<string, any>>) => Promise<unknown> | unknown, prepareApplicationState: (ledger: ExecutionLedgerStore, session: Readonly<Record<string, any>>) => Promise<P> | P, handler: (ledger: ExecutionLedgerStore, session: Readonly<Record<string, any>>) => Promise<T> | T}} options - Exact reconstructed resident authority session.
+ * @param {{appId: string, currentRevisionId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, tableName: string, readOnly: boolean, payloadStore: Record<string, any>}, configuration: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, replacementInput: unknown, signal?: AbortSignal, transportApplicationState: (ledger: ExecutionLedgerStore, session: Readonly<Record<string, any>>) => Promise<unknown> | unknown, prepareApplicationState: (ledger: ExecutionLedgerStore, session: Readonly<Record<string, any>>) => Promise<P> | P, handler: (ledger: ExecutionLedgerStore, session: Readonly<Record<string, any>>) => Promise<T> | T}} options - Exact reconstructed resident authority session.
  * @param {{validateTopology?: typeof validateAwsDynamoDBCoordinatorAuthorityTableTopology, createProtocol?: typeof createDynamoDBCoordinatorAuthorityProtocol, createSupervisor?: typeof createResidentCoordinatorAuthoritySupervisor, reconstructHistory?: typeof reconstructResidentExecutionHistory, inventoryApplicationState?: typeof inventoryApplicationStateHistory, createAdmissionBarrier?: typeof createCoordinatorQuiescenceBarrier}} [dependencies] - Focused internal seams.
  * @returns {Promise<T>} - Resident body result after supervised drain and release.
  */
@@ -1234,7 +1234,7 @@ export async function withReconstructedExecutionLedgerResidentAuthority(
  * fencing and retain any required operator confirmations. That authority is
  * not a provider lease or proof that physical work has stopped.
  * @template T
- * @param {{appId: string, context: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string, sessionPath: string, readOnly: boolean}, handler: (localOwner?: Record<string, any>) => Promise<T>}} options - Ownership-scoped mutation.
+ * @param {{appId: string, context: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string, sessionPath: string, readOnly: boolean}, handler: (localOwner?: Record<string, any>) => Promise<T>}} options - Ownership-scoped mutation.
  * @returns {Promise<T>} - Handler result.
  */
 export async function withLocalLedgerServiceMutationOwnership(options) {

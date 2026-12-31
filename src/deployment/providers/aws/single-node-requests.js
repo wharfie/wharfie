@@ -1,11 +1,11 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- This pure AWS mutation boundary keeps its exact immutable request contracts adjacent. */
 
-import { sortCanonicalJsonValue } from '../../canonical-order.js';
-import { sha256Base64Url } from '../../content-id.js';
+import { sortCanonicalJsonValue } from '../../../contracts/canonical-order.js';
+import { sha256Base64Url } from '../../../contracts/content-id.js';
 import {
   cloneBoundedJsonObject,
   cloneBoundedJsonValue,
-} from '../../json-value.js';
+} from '../../../contracts/json-value.js';
 import { SINGLE_NODE_CLOUD_INIT_MAX_BYTES } from '../../single-node-cloud-init.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,

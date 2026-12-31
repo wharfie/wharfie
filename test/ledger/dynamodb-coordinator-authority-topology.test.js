@@ -9,7 +9,7 @@ import {
   DynamoDBCoordinatorAuthorityTopologyUnknownError,
   assertDynamoDBCoordinatorAuthorityTableTopology,
   validateDynamoDBCoordinatorAuthorityTableTopology,
-} from '../../src/core/runtime/dynamodb-coordinator-authority-topology.js';
+} from '../../src/ledger/dynamodb-coordinator-authority-topology.js';
 
 const TABLE_NAME = 'execution-ledger';
 const REGION = 'us-east-2';

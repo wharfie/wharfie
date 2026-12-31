@@ -4,27 +4,30 @@ import { isIPv4 } from 'node:net';
 import { isAbsolute, normalize, posix } from 'node:path';
 import { setTimeout as sleepWithTimer } from 'node:timers/promises';
 
-import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
-import { isPreLifecycleSource } from './services/systemd-user-service.js';
+import { assertLocalApplicationActivationTransitionId } from '../ledger/local-application-activation.js';
+import { isPreLifecycleSource } from '../service/systemd/systemd-user-service.js';
 import {
   drainRelease,
   identifyDrain,
   nextDrainId,
   validateDrainFence,
   validateDrainGuard,
-} from './services/systemd-drain-fence.js';
-import { createBoundedProcessRunner } from './bounded-process.js';
-import { assertArtifactId } from './artifact-record.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+} from '../service/systemd/systemd-drain-fence.js';
+import { createBoundedProcessRunner } from '../host/bounded-process.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../contracts/content-id.js';
 import { createDeploymentOpenSshTransport } from './deployment-openssh-transport.js';
 import { ensureDeploymentSshHostKey } from './deployment-ssh-host-key.js';
-import { cloneBoundedJsonObject, cloneJsonObject } from './json-value.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
-import { openHeldArtifactSource } from './packaged-artifact.js';
+import {
+  cloneBoundedJsonObject,
+  cloneJsonObject,
+} from '../contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
+import { openHeldArtifactSource } from '../host/packaged-artifact.js';
 import {
   SINGLE_NODE_BOOTSTRAP_COMPLETE_PATH,
   SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH,
@@ -735,7 +738,7 @@ export class SingleNodeRemoteDrainRefusedError extends Error {
  * @param {Record<string, any> | undefined} outcome - Bounded SSH result, if delivered.
  * @param {string} appId - Expected application.
  * @param {string} source - Journal-pinned guest source.
- * @param {import('./services/systemd-drain-fence.js').DrainGuard} [guard] - Exact controller intent.
+ * @param {import('../service/systemd/systemd-drain-fence.js').DrainGuard} [guard] - Exact controller intent.
  * @returns {Error} - Static guidance with a validated count if available.
  */
 function drainFailure(outcome, appId, source, guard) {
@@ -1084,8 +1087,8 @@ function hasConsistentDrainRuntimeState(runtime) {
  * Pin the exact prospective change before asking the guest to pause.
  * @param {Record<string,any>} status - Observation using the committed wrapper.
  * @param {Readonly<Record<string,any>>} desired - Committed desired state.
- * @param {import('./services/systemd-drain-fence.js').Release} target - Requested peer.
- * @returns {import('./services/systemd-drain-fence.js').DrainFence} - Initial OPEN proof.
+ * @param {import('../service/systemd/systemd-drain-fence.js').Release} target - Requested peer.
+ * @returns {import('../service/systemd/systemd-drain-fence.js').DrainFence} - Initial OPEN proof.
  */
 export function prepareRemoteDrainFence(status, desired, target) {
   if (status.admission?.state !== 'OPEN')
@@ -1121,7 +1124,7 @@ export function prepareRemoteDrainFence(status, desired, target) {
  * @param {Record<string, any>} status - Status from the source's executable, with `--retained-transition`.
  * @param {Readonly<Record<string, any>>} source - Committed release.
  * @param {Readonly<Record<string, any>>} target - Pending `--drain` update target.
- * @param {import('./services/systemd-drain-fence.js').TakeoverGuard} [guard] - Journal fence or an exact CLOSED-only takeover guard. Absent for legacy inspection.
+ * @param {import('../service/systemd/systemd-drain-fence.js').TakeoverGuard} [guard] - Journal fence or an exact CLOSED-only takeover guard. Absent for legacy inspection.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact draining source projection.
  */
 export function validateSingleNodeRemoteDrainSource(
@@ -1664,7 +1667,7 @@ function createActivationEvidence(input, hostKey, remoteArtifactPath, service) {
 /**
  * Create the provider-neutral SSH activation boundary. The caller must supply
  * an address just read back from the exact provider-owned server.
- * @param {{runProcess: {run(options: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>}, ensureHostKey?: typeof ensureDeploymentSshHostKey, createTransport?: typeof createDeploymentOpenSshTransport, openArtifactSource?: typeof openHeldArtifactSource, sleep?: (milliseconds: number) => Promise<unknown>}} options - Process authority and optional deterministic seams.
+ * @param {{runProcess: {run(options: unknown): Promise<import('../host/bounded-process.js').BoundedProcessOutcome>}, ensureHostKey?: typeof ensureDeploymentSshHostKey, createTransport?: typeof createDeploymentOpenSshTransport, openArtifactSource?: typeof openHeldArtifactSource, sleep?: (milliseconds: number) => Promise<unknown>}} options - Process authority and optional deterministic seams.
  * @returns {{activate(value: unknown): Promise<Readonly<Record<string, any>>>}} - Exact remote activation operation.
  */
 export function createSingleNodeRemoteActivator(options) {

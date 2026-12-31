@@ -11,27 +11,27 @@ import {
   jest,
 } from '@jest/globals';
 
-import { createControlDBClient } from '../../src/core/lib/config/db.js';
+import { createControlDBClient } from '../../src/storage/db.js';
 import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createLocalApplicationActivationTransitionId } from '../../src/core/lib/db/tables/local-application-activation.js';
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
-import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/core/runtime/single-node-cloud-init.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createLocalApplicationActivationTransitionId } from '../../src/ledger/local-application-activation.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
+import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/deployment/single-node-cloud-init.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
   prepareSingleNodeDeploymentReleaseUpdate,
   recordSingleNodeDeploymentActivation,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
-import { createSingleNodeRemoteExecutor } from '../../src/core/runtime/single-node-remote-exec.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
+import { createSingleNodeRemoteExecutor } from '../../src/deployment/single-node-remote-exec.js';
 import {
   createCoordinatorAuthorityCommand,
   createCoordinatorAuthorityInspectionDocument,
   inspectCoordinatorAuthority,
   takeoverCoordinatorAuthority,
-} from '../../src/core/runtime/operator/coordinator-authority-command.js';
+} from '../../src/operator/coordinator-authority-command.js';
 import {
   activationEvidence,
   createHealthySingleNodeServiceStatus,
@@ -50,7 +50,7 @@ const REQUEST_ID = 'remote-operator-takeover';
 jest.setTimeout(30_000);
 /** @type {Buffer} */
 let initialDatabase;
-/** @type {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} */
+/** @type {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} */
 let initialAuthority;
 
 beforeAll(async () => {
@@ -157,7 +157,7 @@ async function createHarness() {
     lockedStatus: undefined,
     /** @type {Record<string, any> | undefined} */
     overrideCoordinatorResult: undefined,
-    /** @type {import('../../src/core/runtime/bounded-process.js').BoundedProcessOutcome | undefined} */
+    /** @type {import('../../src/host/bounded-process.js').BoundedProcessOutcome | undefined} */
     overrideCoordinatorOutcome: undefined,
   };
   const withLockedStatus = jest.fn(

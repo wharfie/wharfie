@@ -1,4 +1,4 @@
-import { createDurableWorkflowSignalCommand } from '../../../core/runtime/operator/durable-workflow-signal-command.js';
+import { createDurableWorkflowSignalCommand } from '../../../operator/durable-workflow-signal-command.js';
 import { displayFailure, displaySuccess } from '../../output/basic.js';
 
 /**

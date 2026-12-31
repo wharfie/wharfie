@@ -6,7 +6,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { TextDecoder } from 'node:util';
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_DATA_ROOT,
   AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_DIRECTORY_MODE,
@@ -17,7 +17,7 @@ import {
 } from './deployment-aws-host-retained-storage.js';
 import { createAwsSingleNodeHostRetainedStorageBlankFormatProof } from './deployment-aws-host-retained-storage-format-journal.js';
 import { getAwsSingleNodeHostRetainedStorageByIdPath } from './deployment-aws-host-retained-storage-projection.js';
-import { cloneBoundedJsonObject } from './json-value.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
 
 export const AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_UDEVADM_PATH =
   '/usr/bin/udevadm';

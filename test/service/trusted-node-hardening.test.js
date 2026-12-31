@@ -4,23 +4,23 @@ import { connect as tlsConnect } from 'node:tls';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
-import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import { loadPreparedDurableExecution } from '../../src/packaging/revision/load-durable-execution.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
-} from '../../src/core/runtime/activity-protocol.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { startDurableManifestWorkflow } from '../../src/core/runtime/durable-workflow-host.js';
-import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-nodes/dispatch.js';
+} from '../../src/contracts/activity-protocol.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/execution/app-runs.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
+import { startDurableManifestWorkflow } from '../../src/execution/durable-workflow-host.js';
+import { createTrustedWorkflowDispatch } from '../../src/service/trusted-nodes/dispatch.js';
 import {
   advanceNodeLease,
   assertPlacementAdmission,
@@ -31,14 +31,14 @@ import {
   nodeAttemptToken,
   trustedNodeCapabilities,
   validateGrant,
-} from '../../src/core/runtime/trusted-nodes/registry.js';
+} from '../../src/service/trusted-nodes/registry.js';
 import {
   certificatePin,
   connectTrustedNode,
   openTrustedNode,
   snapshotTrustedNodeCredentials,
   validateTrustedNodeEndpoint,
-} from '../../src/core/runtime/trusted-nodes/transport.js';
+} from '../../src/service/trusted-nodes/transport.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,

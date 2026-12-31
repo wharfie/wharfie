@@ -9,7 +9,7 @@ import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_SHELL,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_USER,
-} from '../../src/core/runtime/deployment-aws-host-runtime-account.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-host-runtime-account.js';
 
 describe('AWS single-node host runtime account', () => {
   it('exposes one frozen stable identity for retained media and host execution', () => {

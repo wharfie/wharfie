@@ -2,12 +2,12 @@ import { Readable } from 'node:stream';
 
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
+import { createApplicationRevision } from '../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../src/contracts/artifact-record.js';
 import {
   createDeploymentArtifactStageIntent,
   createDeploymentArtifactStageReceipt,
-} from '../../src/core/runtime/deployment-artifact-stage.js';
+} from '../../../quarantine/aws-controller/src/deployment-artifact-stage.js';
 import {
   createDeploymentArtifactStager,
   DEPLOYMENT_ARTIFACT_STAGE_CONTENT_TYPE,
@@ -15,17 +15,17 @@ import {
   DeploymentArtifactStageConflictError,
   DeploymentArtifactStageMissingError,
   DeploymentArtifactStageUnknownError,
-} from '../../src/core/runtime/deployment-artifact-stager.js';
+} from '../../../quarantine/aws-controller/src/deployment-artifact-stager.js';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { createOwnershipNonce } from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../src/deployment/deployment-profile.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { createOwnershipNonce } from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',

@@ -1,14 +1,14 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Internal exact-state helpers keep their types compact, and TypeScript assertion signatures are not understood by the current JSDoc lint parser. */
 
-import { assertApplicationRevisionId } from '../../../runtime/application-revision.js';
-import { assertArtifactId } from '../../../runtime/artifact-record.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { assertArtifactId } from '../contracts/artifact-record.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
-import { assertLogicalId } from '../../../runtime/logical-id.js';
-import { CONDITION_TYPE } from '../base.js';
+} from '../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../contracts/json-value.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { CONDITION_TYPE } from '../storage/base.js';
 import {
   createCoordinatorQuiescenceAdmissionFence,
   createCoordinatorQuiescenceBarrierFence,
@@ -149,7 +149,7 @@ export class LocalApplicationAdmissionClosedError extends Error {
   }
 }
 
-/** @param {string} propertyName - Field. @param {string|number|null} propertyValue - Value. @returns {import('../base.js').KeyCondition} - Equality condition. */
+/** @param {string} propertyName - Field. @param {string|number|null} propertyValue - Value. @returns {import('../storage/base.js').KeyCondition} - Equality condition. */
 function eq(propertyName, propertyValue) {
   return {
     conditionType: CONDITION_TYPE.EQUALS,
@@ -158,7 +158,7 @@ function eq(propertyName, propertyValue) {
   };
 }
 
-/** @param {string} propertyName - Field. @returns {import('../base.js').KeyCondition} - Nonexistence condition. */
+/** @param {string} propertyName - Field. @returns {import('../storage/base.js').KeyCondition} - Nonexistence condition. */
 function notExists(propertyName) {
   return { conditionType: CONDITION_TYPE.NOT_EXISTS, propertyName };
 }
@@ -632,7 +632,7 @@ function normalizeStorageRecord(raw, appId) {
   return record;
 }
 
-/** @param {Record<string, any>} record - Observed record. @returns {import('../base.js').KeyCondition[]} - Exact CAS conditions. */
+/** @param {Record<string, any>} record - Observed record. @returns {import('../storage/base.js').KeyCondition[]} - Exact CAS conditions. */
 function replacementConditions(record) {
   const conditions = [...STORAGE_RECORD_KEYS]
     .filter((key) => key !== KEY_NAME && key !== SORT_KEY_NAME)
@@ -645,7 +645,7 @@ function replacementConditions(record) {
   return conditions;
 }
 
-/** @param {import('../base.js').DBClient} db - DB client. @param {string} tableName - Table. @param {string} appId - Application. @returns {Promise<Record<string, any> | null>} - Strict record. */
+/** @param {import('../storage/base.js').DBClient} db - DB client. @param {string} tableName - Table. @param {string} appId - Application. @returns {Promise<Record<string, any> | null>} - Strict record. */
 async function readStored(db, tableName, appId) {
   const raw = await db.get({
     tableName,
@@ -727,8 +727,8 @@ function changeRecord(current, action, target, timestamp) {
  * Replace the activation check in the resident's pause transaction with an
  * exact CAS of that same record. No interval exists in which a pause can be
  * mistaken for an operator pause or recovered against a different target.
- * @param {{db: import('../base.js').DBClient, tableName: string, appId: string, revisionId: string, artifactId: string, target: {artifactId: string, revisionId: string}, transitionId: string, observedAt: number}} input - Resident identity and exact transition.
- * @returns {Promise<import('../base.js').TransactionPutRequest>}
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, appId: string, revisionId: string, artifactId: string, target: {artifactId: string, revisionId: string}, transitionId: string, observedAt: number}} input - Resident identity and exact transition.
+ * @returns {Promise<import('../storage/base.js').TransactionPutRequest>}
  */
 export async function prepareLocalDrainActivation(input) {
   const current = await readStored(input.db, input.tableName, input.appId);
@@ -759,7 +759,7 @@ export async function prepareLocalDrainActivation(input) {
 
 /**
  * Create the durable local application activation state machine.
- * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number}} options - Store dependencies.
+ * @param {{db: import('../storage/base.js').DBClient, tableName: string, now?: () => number}} options - Store dependencies.
  * @returns {Readonly<Record<string, Function>>} - Activation operations.
  */
 export function createLocalApplicationActivation({
@@ -797,7 +797,7 @@ export function createLocalApplicationActivation({
    * A stopped resident can still hold authority after SIGKILL. Compare the
    * exact release (or absence) through every selection barrier write.
    * @param {string} appId - Application.
-   * @returns {Promise<import('../base.js').TransactionConditionCheck>}
+   * @returns {Promise<import('../storage/base.js').TransactionConditionCheck>}
    */
   async function stoppedCoordinatorFence(appId) {
     const authority = await createCoordinatorAuthority({
@@ -825,7 +825,7 @@ export function createLocalApplicationActivation({
     };
   }
 
-  /** @param {string} appId - Application. @param {Record<string, any> | null} current - Current record. @param {Record<string, any>} record - Next record. @param {import('../base.js').TransactionConditionCheck[]} [checks] - Additional fences. @returns {Promise<{applied: true, activation: Readonly<Record<string, any>>}>} - Applied record. */
+  /** @param {string} appId - Application. @param {Record<string, any> | null} current - Current record. @param {Record<string, any>} record - Next record. @param {import('../storage/base.js').TransactionConditionCheck[]} [checks] - Additional fences. @returns {Promise<{applied: true, activation: Readonly<Record<string, any>>}>} - Applied record. */
   async function write(appId, current, record, checks = []) {
     normalizeStorageRecord(record, appId);
     const stopFence =
@@ -1570,7 +1570,7 @@ export function createLocalApplicationActivation({
   });
 }
 
-/** @param {string} appId - Application. @param {Record<string, any> | null} record - Activation record. @returns {Readonly<import('../base.js').TransactionConditionCheck>} - Portable transaction fence. */
+/** @param {string} appId - Application. @param {Record<string, any> | null} record - Activation record. @returns {Readonly<import('../storage/base.js').TransactionConditionCheck>} - Portable transaction fence. */
 function createAdmissionFence(appId, record) {
   const conditionCheck = {
     keyName: KEY_NAME,
@@ -1602,7 +1602,7 @@ function createAdmissionFence(appId, record) {
  * No local writer may enter the stop/selector gap. A manual command has no
  * selected-service start proof, so it must also wait through ACTIVATING.
  * Check both ownership and authority: a caller may pause between those steps.
- * @param {{db:import('../base.js').DBClient,tableName:string,appId:string,resident:boolean}} input - Local writer.
+ * @param {{db:import('../storage/base.js').DBClient,tableName:string,appId:string,resident:boolean}} input - Local writer.
  */
 export async function getLocalApplicationWriterFence(input) {
   const record = await readStored(input.db, input.tableName, input.appId);
@@ -1624,7 +1624,7 @@ export async function getLocalApplicationWriterFence(input) {
   return createAdmissionFence(input.appId, record);
 }
 
-/** @param {{db: import('../base.js').DBClient, tableName: string, appId: string, revisionId: string}} input - Run admission request. @returns {Promise<Readonly<import('../base.js').TransactionConditionCheck>>} - Same-transaction run fence. */
+/** @param {{db: import('../storage/base.js').DBClient, tableName: string, appId: string, revisionId: string}} input - Run admission request. @returns {Promise<Readonly<import('../storage/base.js').TransactionConditionCheck>>} - Same-transaction run fence. */
 export async function getLocalApplicationRunCreationFence(input) {
   if (!input?.db || typeof input.db.get !== 'function') {
     throw new TypeError(
@@ -1659,7 +1659,7 @@ export async function getLocalApplicationRunCreationFence(input) {
   return createAdmissionFence(input.appId, record);
 }
 
-/** @param {{db: import('../base.js').DBClient, tableName: string, appId: string, revisionId: string, artifactId?: string}} input - Service admission request. @returns {Promise<Readonly<import('../base.js').TransactionConditionCheck>>} - Same-transaction service fence. */
+/** @param {{db: import('../storage/base.js').DBClient, tableName: string, appId: string, revisionId: string, artifactId?: string}} input - Service admission request. @returns {Promise<Readonly<import('../storage/base.js').TransactionConditionCheck>>} - Same-transaction service fence. */
 export async function getLocalApplicationServiceStartFence(input) {
   if (!input?.db || typeof input.db.get !== 'function') {
     throw new TypeError(

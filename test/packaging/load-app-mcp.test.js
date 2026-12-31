@@ -2,28 +2,28 @@
 
 import { fileURLToPath } from 'node:url';
 
-import { defineApp } from '../../../src/app.js';
-import { compileApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
-import { loadApp } from '../../../src/cli/app/load-app.js';
+import { defineApp } from '../../src/app.js';
+import { compileApplicationRevision } from '../../src/packaging/revision/compile-application-revision.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
 import {
   MCP_DEFINITIONS_MAX_BYTES,
   MCP_MAX_TOOLS,
   validateAppManifest,
-} from '../../../src/core/runtime/app-manifest.js';
+} from '../../src/contracts/app-manifest.js';
 import {
   createApplicationRevision,
   validateApplicationRevision,
-} from '../../../src/core/runtime/application-revision.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
+} from '../../src/contracts/application-revision.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
 import {
   MCP_INPUT_SCHEMA_CACHE_MAX_ENTRIES,
   MCP_INPUT_SCHEMA_MAX_BYTES,
   compileMcpInputSchema,
-} from '../../../src/core/runtime/mcp-input-schema.js';
-import { createIsolatedAuthoredAppFixture } from '../../helpers/isolated-authored-app.js';
+} from '../../src/contracts/mcp-input-schema.js';
+import { createIsolatedAuthoredAppFixture } from '../helpers/isolated-authored-app.js';
 
 const exampleDir = fileURLToPath(
-  new URL('../../../examples/mcp-greetings', import.meta.url),
+  new URL('../../examples/mcp-greetings', import.meta.url),
 );
 const { manifest } = await loadApp({ dir: exampleDir });
 const { hello } = manifest.mcp.tools;

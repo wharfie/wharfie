@@ -1,12 +1,12 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- TypeScript assertion signatures and compact internal helpers are not understood cleanly by the current JSDoc lint parser. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../contracts/content-id.js';
 import { validateDeploymentRevision } from './deployment-revision.js';
-import { cloneJsonObject } from './json-value.js';
+import { cloneJsonObject } from '../contracts/json-value.js';
 
 export const PROVIDER_SCOPE_SCHEMA_VERSION = 1;
 export const PROVIDER_SCOPE_KIND = 'providerScope';

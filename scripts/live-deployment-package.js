@@ -15,9 +15,9 @@ import {
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { parseApplicationPackageReceiptOutput } from '../src/cli/app/package-command-receipt.js';
-import { getBuildTargetId } from '../src/core/runtime/build-target.js';
-import { getHostBuildTarget } from '../src/core/runtime/host-build-target.js';
+import { parseApplicationPackageReceiptOutput } from '../src/packaging/application/package-command-receipt.js';
+import { getBuildTargetId } from '../src/contracts/build-target.js';
+import { getHostBuildTarget } from '../src/host/host-build-target.js';
 import { assertPackageContents, REPO_ROOT } from './package-verification.js';
 import { verifyPreviewRecipientCandidate } from './preview-recipient-download.js';
 

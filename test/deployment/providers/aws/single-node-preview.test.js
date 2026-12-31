@@ -1,21 +1,21 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../../../../src/core/runtime/deployment-provider-scope.js';
-import { createAwsSingleNodePreviewFactory } from '../../../../src/core/runtime/providers/aws/single-node-preview.js';
+import { createApplicationRevision } from '../../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../../../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../../../../src/deployment/deployment-provider-scope.js';
+import { createAwsSingleNodePreviewFactory } from '../../../../src/deployment/providers/aws/single-node-preview.js';
 import {
   AWS_SINGLE_NODE_INSTANCE_TYPE,
   AWS_SINGLE_NODE_UBUNTU_OWNER_ACCOUNT_ID,
   resolveAwsSingleNodePlan,
-} from '../../../../src/core/runtime/providers/aws/single-node-plan.js';
-import { createSingleNodeDeploymentDesired } from '../../../../src/core/runtime/single-node-deployment-desired.js';
+} from '../../../../src/deployment/providers/aws/single-node-plan.js';
+import { createSingleNodeDeploymentDesired } from '../../../../src/deployment/single-node-deployment-desired.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../../../src/deployment/single-node-deployment-intent.js';
 
 const REGION = 'us-east-2';
 const ACCOUNT_ID = '123456789012';

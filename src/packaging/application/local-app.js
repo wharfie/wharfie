@@ -2,16 +2,16 @@ import { promises as fsp } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
-import ActorSystem from '../../core/resources/builds/actor-system.js';
-import SeaBuild from '../../core/resources/builds/sea-build.js';
+import ActorSystem from '../builds/actor-system.js';
+import SeaBuild from '../builds/sea-build.js';
 import {
   APP_MANIFEST_ASSET_PREFIX,
   APP_MANIFEST_ASSET_NAME,
   createEmbeddedAppManifestAsset,
   readEmbeddedAppManifest,
   stringifyEmbeddedAppManifest,
-} from '../../core/resources/builds/lib/app-manifest-asset.js';
-import { CORE_RUNTIME_DEPENDENCY_ASSET_PREFIX } from '../../core/resources/builds/lib/core-runtime-dependency-asset.js';
+} from '../../host/embedded/app-manifest-asset.js';
+import { CORE_RUNTIME_DEPENDENCY_ASSET_PREFIX } from '../../contracts/assets/core-runtime-dependency-asset.js';
 import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
@@ -21,39 +21,39 @@ import {
   readEmbeddedRevisionRuntimePair,
   stringifyEmbeddedApplicationRevision,
   stringifyEmbeddedArtifactRuntime,
-} from '../../core/resources/builds/lib/revision-runtime-assets.js';
-import FunctionResource from '../../core/resources/builds/function-resource.js';
-import CoreRuntimeDependenciesResource from '../../core/resources/builds/core-runtime-dependencies.js';
-import { assertSeaNodeVersionCompatible } from '../../core/resources/builds/lib/sea-node-version.js';
-import { withResourceScope } from '../../core/resources/resource-scope.js';
-import { AWS_PROVIDER_EMBEDDING_POLICY } from '../../core/lib/esbuild.js';
-import { WHARFIE_VERSION } from '../../core/lib/version.js';
-import { validateAppManifest } from '../../core/runtime/app-manifest.js';
-import { sortCanonicalJsonValue } from '../../core/runtime/canonical-order.js';
+} from '../../host/embedded/revision-runtime-assets.js';
+import FunctionResource from '../bundle/function-resource.js';
+import CoreRuntimeDependenciesResource from '../builds/core-runtime-dependencies.js';
+import { assertSeaNodeVersionCompatible } from '../builds/lib/sea-node-version.js';
+import { withResourceScope } from '../bundle/resources/resource-scope.js';
+import { AWS_PROVIDER_EMBEDDING_POLICY } from '../bundle/esbuild.js';
+import { WHARFIE_VERSION } from '../../host/version.js';
+import { validateAppManifest } from '../../contracts/app-manifest.js';
+import { sortCanonicalJsonValue } from '../../contracts/canonical-order.js';
 import {
   createArtifactRecord,
   validateArtifactRecord,
-} from '../../core/runtime/artifact-record.js';
+} from '../../contracts/artifact-record.js';
 import {
   APPLICATION_REVISION_ID_PREFIX,
   validateSha256Digest,
-} from '../../core/runtime/application-revision.js';
+} from '../../contracts/application-revision.js';
 import {
   createManifestActivityFunction,
   getManifestActivityNames,
   invokeManifestActivity,
-} from '../../core/runtime/app-runs.js';
-import { getHostBuildTarget } from '../../core/runtime/host-build-target.js';
+} from '../../execution/app-runs.js';
+import { getHostBuildTarget } from '../../host/host-build-target.js';
 import {
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_ASSET_PREFIX,
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_MANIFEST_ASSET_NAME,
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_SEA_ASSET_NAME,
-} from '../../core/runtime/single-node-deployment-payload.js';
-import { assertDomainSeparatedSha256Id } from '../../core/runtime/content-id.js';
+} from '../../deployment/single-node-deployment-payload.js';
+import { assertDomainSeparatedSha256Id } from '../../contracts/content-id.js';
 
-import { prepareApplicationRevision } from './compile-application-revision.js';
+import { prepareApplicationRevision } from '../revision/compile-application-revision.js';
 import { createArtifactProvenance } from './artifact-provenance.js';
-import { loadApp } from './load-app.js';
+import { loadApp } from '../revision/load-app.js';
 import {
   getPackageArtifactFileName,
   getPackageArtifactSafeAppName,
@@ -108,10 +108,10 @@ const PACKAGE_BUILD_STATE_STORE = Object.freeze({
 /**
  * @typedef LoadedAppForCommand
  * @property {string} [appDir] - Source application directory.
- * @property {import('./native-inputs.js').NativeInputs} [native] - Captured data-only app inputs.
+ * @property {import('../revision/native-inputs.js').NativeInputs} [native] - Captured data-only app inputs.
  * @property {any} manifest - manifest.
  * @property {'disk' | 'embedded'} source - source.
- * @property {import('../../core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} [embeddedRevision] - SEA revision/runtime identity.
+ * @property {import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} [embeddedRevision] - SEA revision/runtime identity.
  */
 
 /**
@@ -132,7 +132,7 @@ const PACKAGE_BUILD_STATE_STORE = Object.freeze({
  * @property {string} revisionId - Owning logical revision.
  * @property {{ algorithm: 'sha256', value: string }} byteDigest - Exact final-byte digest.
  * @property {number} size - Exact artifact byte length.
- * @property {import('../../core/runtime/artifact-record.js').ArtifactRecord} record - Immutable artifact record and provenance.
+ * @property {import('../../contracts/artifact-record.js').ArtifactRecord} record - Immutable artifact record and provenance.
  */
 
 /**
@@ -178,13 +178,13 @@ const PACKAGE_BUILD_STATE_STORE = Object.freeze({
 /**
  * @typedef SingleNodeDeploymentFrameworkAssets
  * @property {Record<string, string>} assets - Exact private payload paths.
- * @property {Record<string, import('../../core/runtime/application-revision.js').Sha256Digest>} assetDigests - Exact payload digest evidence.
+ * @property {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} assetDigests - Exact payload digest evidence.
  */
 
 /**
  * @typedef PackageLocalAppResult
  * @property {{ id: string }} app - App identity.
- * @property {import('../../core/runtime/application-revision.js').ApplicationRevision} revision - Immutable target-independent application revision.
+ * @property {import('../../contracts/application-revision.js').ApplicationRevision} revision - Immutable target-independent application revision.
  * @property {PackageArtifactTarget[]} [targets] - targets.
  * @property {string} outputDir - outputDir.
  * @property {PackageArtifactSummary[]} artifacts - artifacts.
@@ -498,7 +498,7 @@ async function resolveSingleNodeDeploymentFrameworkAssets(value) {
 
   /** @type {Record<string, string>} */
   const assets = {};
-  /** @type {Record<string, import('../../core/runtime/application-revision.js').Sha256Digest>} */
+  /** @type {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} */
   const assetDigests = {};
   for (const name of SINGLE_NODE_DEPLOYMENT_FRAMEWORK_ASSET_NAMES) {
     const assetPath = value.assets[name];
@@ -566,7 +566,7 @@ function assertPortableManifestContract(manifest) {
 }
 
 /**
- * @param {{ appDir: string, manifest: any, dependencyLock: { path: string, input: import('../../core/runtime/application-revision.js').LockedInputDescriptor }, nodeDownloadProgress?: (progress: {version: string, downloadedBytes: number, totalBytes: number|null}) => unknown }} loaded - loaded.
+ * @param {{ appDir: string, manifest: any, dependencyLock: { path: string, input: import('../../contracts/application-revision.js').LockedInputDescriptor }, nodeDownloadProgress?: (progress: {version: string, downloadedBytes: number, totalBytes: number|null}) => unknown }} loaded - loaded.
  * @returns {ActorSystem} - Result.
  */
 function toPackageableActorSystem(loaded) {
@@ -651,13 +651,13 @@ function validateAwsProviderEmbeddingPolicy(value) {
  * @property {string} stagedRecordPath - Private canonical record sidecar.
  * @property {string} finalRecordPath - Public record sidecar destination.
  * @property {PackageArtifactTarget} target - Artifact target.
- * @property {import('../../core/runtime/artifact-record.js').ArtifactRecord} record - Exact artifact record.
+ * @property {import('../../contracts/artifact-record.js').ArtifactRecord} record - Exact artifact record.
  */
 
 /**
  * @typedef PackageArtifactTransaction
  * @property {string} stagingDir - Private transaction directory.
- * @property {import('../../core/runtime/application-revision.js').ApplicationRevision} revision - Owning application revision.
+ * @property {import('../../contracts/application-revision.js').ApplicationRevision} revision - Owning application revision.
  * @property {StagedPackageArtifact[]} artifacts - Fully staged artifacts.
  */
 
@@ -829,9 +829,9 @@ function stringifyCanonicalJson(value) {
 /**
  * Read, validate, and compare one durable artifact-record sidecar.
  * @param {string} recordPath - Record sidecar path.
- * @param {import('../../core/runtime/artifact-record.js').ArtifactRecord} expectedRecord - Newly derived immutable association.
+ * @param {import('../../contracts/artifact-record.js').ArtifactRecord} expectedRecord - Newly derived immutable association.
  * @param {Buffer} artifactBytes - Exact associated artifact bytes.
- * @param {import('../../core/runtime/application-revision.js').ApplicationRevision} revision - Trusted owning revision.
+ * @param {import('../../contracts/application-revision.js').ApplicationRevision} revision - Trusted owning revision.
  * @param {string} label - Human-readable record label.
  * @returns {Promise<void>}
  */
@@ -868,7 +868,7 @@ async function assertMatchingArtifactRecordSidecar(
  * Copy every reconciled binary into a private directory on the destination
  * filesystem. Public output paths remain untouched until the entire artifact
  * set has been copied and verified.
- * @param {{ builds: SeaBuild[], appName: string, outputDir: string, actorSystem: ActorSystem, revision: import('../../core/runtime/application-revision.js').ApplicationRevision, macOSIdentityHash?: string, frameworkAssetDigests?: Record<string, import('../../core/runtime/application-revision.js').Sha256Digest> }} options - Staging inputs.
+ * @param {{ builds: SeaBuild[], appName: string, outputDir: string, actorSystem: ActorSystem, revision: import('../../contracts/application-revision.js').ApplicationRevision, macOSIdentityHash?: string, frameworkAssetDigests?: Record<string, import('../../contracts/application-revision.js').Sha256Digest> }} options - Staging inputs.
  * @returns {Promise<PackageArtifactTransaction>} - Result.
  */
 async function stagePackageArtifacts(options) {
@@ -1338,14 +1338,14 @@ function resolveBuildAssets(build, assetSource) {
 /**
  * @param {SeaBuild} build - build.
  * @param {unknown} source - Digest mapping or dynamic mapping.
- * @returns {Record<string, import('../../core/runtime/application-revision.js').Sha256Digest>} - Digest mapping.
+ * @returns {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} - Digest mapping.
  */
 function resolveBuildAssetDigests(build, source) {
   if (typeof source === 'function') {
     return resolveBuildAssetDigests(build, source.call(build));
   }
   return isObjectRecord(source)
-    ? /** @type {Record<string, import('../../core/runtime/application-revision.js').Sha256Digest>} */ (
+    ? /** @type {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} */ (
         source
       )
     : {};
@@ -1353,7 +1353,7 @@ function resolveBuildAssetDigests(build, source) {
 
 /**
  * @param {string | Buffer | Uint8Array} bytes - Exact asset bytes.
- * @returns {import('../../core/runtime/application-revision.js').Sha256Digest} - SHA-256 digest.
+ * @returns {import('../../contracts/application-revision.js').Sha256Digest} - SHA-256 digest.
  */
 function digestAssetBytes(bytes) {
   return {
@@ -1364,7 +1364,7 @@ function digestAssetBytes(bytes) {
 
 /**
  * @param {SeaBuild[]} builds - builds.
- * @param {import('../../core/runtime/application-revision.js').ApplicationRevision} revision - Target-independent application revision.
+ * @param {import('../../contracts/application-revision.js').ApplicationRevision} revision - Target-independent application revision.
  * @param {Record<string, string>} [additionalAssets] - additionalAssets.
  * @param {SingleNodeDeploymentFrameworkAssets | undefined} [frameworkAssets] - Exact framework-owned deployment assets.
  * @returns {Promise<Array<{ cleanup: () => Promise<void> }>>} - Temporary asset handles.

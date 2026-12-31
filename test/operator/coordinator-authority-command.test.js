@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createControlDBClient } from '../../../src/core/lib/config/db.js';
+import { createControlDBClient } from '../../src/storage/db.js';
 import {
   COORDINATOR_AUTHORITY_ID_DOMAIN,
   COORDINATOR_AUTHORITY_ID_PREFIX,
@@ -14,7 +14,7 @@ import {
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   COORDINATOR_AUTHORITY_INSPECTION_KIND,
   COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
@@ -27,9 +27,9 @@ import {
   inspectCoordinatorAuthority,
   takeoverCoordinatorAuthority,
   validateCoordinatorAuthorityInspectionDocument,
-} from '../../../src/core/runtime/operator/coordinator-authority-command.js';
-import { createCanonicalJsonSha256Id } from '../../../src/core/runtime/content-id.js';
-import { createPackagedCoordinatorAuthorityCommand } from '../../../src/core/resources/builds/actor-system-cli/control_cmds/coordinator.js';
+} from '../../src/operator/coordinator-authority-command.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
+import { createPackagedCoordinatorAuthorityCommand } from '../../src/cli/packaged/control_cmds/coordinator.js';
 
 const APP_ID = 'coordinator-command-app';
 const OTHER_APP_ID = 'other-coordinator-command-app';

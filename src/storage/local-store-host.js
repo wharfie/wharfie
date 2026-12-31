@@ -6,11 +6,11 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import v8 from 'node:v8';
 
-import { DB_ADAPTER_NAMES, brandDBClient } from '../lib/db/base.js';
+import { DB_ADAPTER_NAMES, brandDBClient } from './base.js';
 import {
   assertMayCreateLocalStore,
   waitForLocalStore,
-} from '../lib/db/lmdb-holder-lock.js';
+} from './lmdb-holder-lock.js';
 import {
   ensureLocalServiceSocketDirectory,
   getLocalServiceSessionPrincipalId,
@@ -85,7 +85,7 @@ const hostsInProcess = new Map();
 const hostClients = new WeakMap();
 
 /**
- * @typedef {{storeRoot: string, endpoint: string, serve: (openFacade: () => Promise<import('../lib/db/base.js').DBClient>, openWritableFacade?: () => Promise<import('../lib/db/base.js').DBClient>) => void, stopServing: () => Promise<void>, release: () => Promise<void>}} LocalStoreHost
+ * @typedef {{storeRoot: string, endpoint: string, serve: (openFacade: () => Promise<import('./base.js').DBClient>, openWritableFacade?: () => Promise<import('./base.js').DBClient>) => void, stopServing: () => Promise<void>, release: () => Promise<void>}} LocalStoreHost
  */
 
 /**
@@ -294,11 +294,11 @@ function rebuildError(described) {
  * is one atomic DB call on the host's own environment, exactly the call the
  * client would otherwise make after opening the store itself.
  * @param {import('node:net').Socket} socket - Accepted connection.
- * @param {{storeRoot: string, isServing: () => boolean, openFacade: () => (() => Promise<import('../lib/db/base.js').DBClient>) | undefined, openWritableFacade: () => (() => Promise<import('../lib/db/base.js').DBClient>) | undefined, track: (opening: Promise<import('../lib/db/base.js').DBClient>) => () => void}} context - Host state.
+ * @param {{storeRoot: string, isServing: () => boolean, openFacade: () => (() => Promise<import('./base.js').DBClient>) | undefined, openWritableFacade: () => (() => Promise<import('./base.js').DBClient>) | undefined, track: (opening: Promise<import('./base.js').DBClient>) => () => void}} context - Host state.
  * @returns {void}
  */
 function serveConnection(socket, context) {
-  /** @type {import('../lib/db/base.js').DBClient | undefined} */
+  /** @type {import('./base.js').DBClient | undefined} */
   let facade;
   let writable = false;
   /** @type {(() => void) | undefined} */
@@ -334,7 +334,7 @@ function serveConnection(socket, context) {
     }
     socket.write(frame(body));
   };
-  /** @type {Promise<import('../lib/db/base.js').DBClient> | undefined} */
+  /** @type {Promise<import('./base.js').DBClient> | undefined} */
   let opening;
   // The open stays tracked until its facade has closed, so the host's
   // stopServing always waits for every remote reference to its environment.
@@ -630,14 +630,14 @@ async function bindLocalStoreHost(storeRoot) {
     `${prefix}${process.pid}-${randomBytes(4).toString('hex')}${ENDPOINT_SUFFIX}`,
   );
 
-  /** @type {(() => Promise<import('../lib/db/base.js').DBClient>) | undefined} */
+  /** @type {(() => Promise<import('./base.js').DBClient>) | undefined} */
   let openFacade;
-  /** @type {(() => Promise<import('../lib/db/base.js').DBClient>) | undefined} */
+  /** @type {(() => Promise<import('./base.js').DBClient>) | undefined} */
   let openWritableFacade;
   let serving = false;
   /** @type {Set<import('node:net').Socket>} */
   const sockets = new Set();
-  /** @type {Set<Promise<import('../lib/db/base.js').DBClient>>} */
+  /** @type {Set<Promise<import('./base.js').DBClient>>} */
   const facades = new Set();
   const server = net.createServer((socket) => {
     sockets.add(socket);
@@ -1179,16 +1179,16 @@ const MAX_READ_REROUTES = 3;
  * Each read is independent, so a reroute between reads gives the same
  * per-read consistency as a direct open.
  * @param {Extract<HostConnection, {kind: 'opened'}>} connection - Opened remote facade.
- * @param {(() => Promise<import('../lib/db/base.js').DBClient>) | undefined} reopen - Re-resolve the store after a lost host.
+ * @param {(() => Promise<import('./base.js').DBClient>) | undefined} reopen - Re-resolve the store after a lost host.
  * @param {boolean} writable - Whether the host accepted writes on this connection.
  * @param {number} readDeadlineMs - Total bound on one read, reroutes included.
- * @returns {import('../lib/db/base.js').DBClient} - Remote client.
+ * @returns {import('./base.js').DBClient} - Remote client.
  */
 function createHostClient(connection, reopen, writable, readDeadlineMs) {
   const readOnly = async () => {
     throw new Error('LMDB client is read-only.');
   };
-  /** @typedef {import('../lib/db/base.js').DBClient} Client */
+  /** @typedef {import('./base.js').DBClient} Client */
   /** @type {Promise<void> | undefined} */
   let closing;
   /** @type {Client | undefined} */
@@ -1349,7 +1349,7 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
     DB_ADAPTER_NAMES.LMDB,
   );
   hostClients.set(client, connection);
-  return /** @type {import('../lib/db/base.js').DBClient} */ (client);
+  return /** @type {import('./base.js').DBClient} */ (client);
 }
 
 /**
@@ -1366,8 +1366,8 @@ export function isLocalStoreHostClient(db) {
  * process hosts it, which is the only case in which a caller may open the
  * store natively. A host that is starting or stopping is retried; one that
  * never accepts fails closed.
- * @param {{storePath: string, writable?: boolean, timeoutMs?: number, responseTimeoutMs?: number, callTimeoutMs?: number, readDeadlineMs?: number, reopen?: () => Promise<import('../lib/db/base.js').DBClient>}} options - Facade path of the store; whether to write through the host; how long to wait for a starting host, for a handshake answer, for one call, and for one read across all its attempts; and how to re-resolve the store if its host is lost mid-read.
- * @returns {Promise<import('../lib/db/base.js').DBClient | undefined>} - Remote client or undefined.
+ * @param {{storePath: string, writable?: boolean, timeoutMs?: number, responseTimeoutMs?: number, callTimeoutMs?: number, readDeadlineMs?: number, reopen?: () => Promise<import('./base.js').DBClient>}} options - Facade path of the store; whether to write through the host; how long to wait for a starting host, for a handshake answer, for one call, and for one read across all its attempts; and how to re-resolve the store if its host is lost mid-read.
+ * @returns {Promise<import('./base.js').DBClient | undefined>} - Remote client or undefined.
  */
 export async function connectLocalStoreHost(options) {
   if (process.platform === 'win32') return undefined;

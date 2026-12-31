@@ -1,15 +1,15 @@
 import {
   InvocationStatus,
   RunStatus,
-} from '../../lib/ledger/execution-ledger-contract.js';
-import { WorkflowCursorDisposition } from '../../lib/ledger/workflow-execution-contract.js';
+} from '../ledger/records/execution-ledger-contract.js';
+import { WorkflowCursorDisposition } from '../ledger/records/workflow-execution-contract.js';
 import {
   LOCAL_APPLICATION_QUIESCENCE_BLOCKER_SAMPLE_LIMIT,
   LOCAL_APPLICATION_QUIESCENCE_PAGE_SIZE,
-} from '../services/local-application-quiescence.js';
+} from '../service/local-application-quiescence.js';
 
 /**
- * @typedef {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} Ledger
+ * @typedef {import('../ledger/execution-ledger.js').ExecutionLedgerStore} Ledger
  * @typedef {'blocked'|'signal'|'timer'|'runnable'|'inProgress'} WorkState
  * @typedef {{runId: string, revisionId: string, kind: string, state: WorkState, stepId: string | null}} Blocker
  * @typedef {{scanned: number, nonterminal: number, blocked: number, waiting: {signal: number, timer: number}, runnable: number, inProgress: number, blockers: Blocker[], blockersTruncated: boolean}} WorkSummary
@@ -68,7 +68,7 @@ function classify(view) {
  * @param {Pick<Ledger, 'listRuns'|'rebuildRun'> | null} ledger - Existing ledger, or confirmed absent.
  * @param {string} appId - Application scope.
  * @param {() => Promise<void>} [beforeNextPage] - May reject to abandon a long scan.
- * @param {import('../../lib/ledger/workload-health.js').WorkloadScan} [workloads] - Optional terminal progress projection.
+ * @param {import('../ledger/records/workload-health.js').WorkloadScan} [workloads] - Optional terminal progress projection.
  * @returns {Promise<WorkSummary>} - Redacted observations, not a quiescence proof.
  */
 export async function summarizeOperatorWork(

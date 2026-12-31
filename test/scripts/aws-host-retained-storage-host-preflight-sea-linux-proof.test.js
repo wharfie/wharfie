@@ -24,7 +24,7 @@ import {
   stringifyAwsRetainedStorageHostPreflightSeaLinuxProofReceipt,
   validateAwsRetainedStorageHostPreflightSeaLinuxProofReceipt,
 } from '../../scripts/aws-host-retained-storage-host-preflight-sea-linux-proof.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 
 const SOURCE_COMMIT = 'cd'.repeat(20);
 const INVOCATION_ID = '12'.repeat(16);

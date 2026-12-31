@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 
-import { stringifyAppManifest } from '../../../core/runtime/app-manifest.js';
-import { loadAppForCommand } from '../../app/local-app.js';
+import { stringifyAppManifest } from '../../../contracts/app-manifest.js';
+import { loadAppForCommand } from '../../../packaging/application/local-app.js';
 import { displayFailure } from '../../output/basic.js';
 
 /**

@@ -529,8 +529,8 @@ async function openInstalledStore(
 async function createInstalledControlReader(installedPackageRoot, controlPath) {
   const [adapterModule, hostModule] = await Promise.all(
     [
-      ['src', 'core', 'lib', 'db', 'adapters', 'lmdb.js'],
-      ['src', 'core', 'runtime', 'local-store-host.js'],
+      ['src', 'storage', 'adapters', 'lmdb.js'],
+      ['src', 'storage', 'local-store-host.js'],
     ].map(
       async (segments) =>
         await import(
@@ -583,10 +583,7 @@ async function createInstalledLedgerLifecycleObserver(options) {
       path.join(
         options.installedPackageRoot,
         'src',
-        'core',
-        'lib',
-        'db',
-        'tables',
+        'ledger',
         'ledger-service-lifecycle.js',
       ),
     ).href
@@ -596,8 +593,7 @@ async function createInstalledLedgerLifecycleObserver(options) {
       path.join(
         options.installedPackageRoot,
         'src',
-        'core',
-        'runtime',
+        'storage',
         'local-service-session.js',
       ),
     ).href
@@ -665,10 +661,10 @@ async function createInstalledScheduleControlObserver(options) {
     workflowHostModule,
     workflowContractModule,
   ] = await Promise.all([
-    installedModule('src/core/lib/db/tables/schedule-control.js'),
-    installedModule('src/core/lib/ledger/schedule-occurrence.js'),
-    installedModule('src/core/runtime/durable-workflow-host.js'),
-    installedModule('src/core/lib/ledger/workflow-execution-contract.js'),
+    installedModule('src/ledger/schedule-control.js'),
+    installedModule('src/ledger/records/schedule-occurrence.js'),
+    installedModule('src/execution/durable-workflow-host.js'),
+    installedModule('src/ledger/records/workflow-execution-contract.js'),
   ]);
   const scheduleDefinition = options.manifest.schedules?.[options.scheduleId];
   if (!scheduleDefinition) {
@@ -774,24 +770,24 @@ async function createInstalledExecutionLedgerFixture(options) {
     activityProtocolModule,
     ledgerStoreModule,
   ] = await Promise.all([
-    installedModule('src/core/lib/db/adapters/lmdb.js'),
-    installedModule('src/core/lib/db/tables/execution-ledger.js'),
-    installedModule('src/core/lib/payload-store/local.js'),
-    installedModule('src/core/runtime/manual-ledger-run.js'),
-    installedModule('src/core/lib/config/db.js'),
-    installedModule('src/core/lib/db/tables/application-state.js'),
-    installedModule('src/core/lib/ledger/execution-ledger-contract.js'),
-    installedModule('src/core/runtime/effects/application-state.js'),
-    installedModule('src/core/runtime/effects/builtin-catalog.js'),
-    installedModule('src/core/lib/db/base.js'),
-    installedModule('src/core/lib/ledger/run-directory.js'),
-    installedModule('src/core/runtime/content-id.js'),
-    installedModule('src/core/lib/ledger/managed-effect-successor-contract.js'),
-    installedModule('src/core/runtime/execution-payload.js'),
-    installedModule('src/core/lib/ledger/record-key.js'),
-    installedModule('src/core/lib/ledger/workflow-execution-contract.js'),
-    installedModule('src/core/runtime/activity-protocol.js'),
-    installedModule('src/core/runtime/operator/execution-ledger-store.js'),
+    installedModule('src/storage/adapters/lmdb.js'),
+    installedModule('src/ledger/execution-ledger.js'),
+    installedModule('src/storage/payloads/local.js'),
+    installedModule('src/execution/manual-ledger-run.js'),
+    installedModule('src/storage/db.js'),
+    installedModule('src/ledger/destinations/application-state.js'),
+    installedModule('src/ledger/records/execution-ledger-contract.js'),
+    installedModule('src/ledger/destinations/application-state-effect.js'),
+    installedModule('src/execution/builtin-catalog.js'),
+    installedModule('src/storage/base.js'),
+    installedModule('src/ledger/records/run-directory.js'),
+    installedModule('src/contracts/content-id.js'),
+    installedModule('src/ledger/records/managed-effect-successor-contract.js'),
+    installedModule('src/contracts/execution-payload.js'),
+    installedModule('src/ledger/records/record-key.js'),
+    installedModule('src/ledger/records/workflow-execution-contract.js'),
+    installedModule('src/contracts/activity-protocol.js'),
+    installedModule('src/service/execution-ledger-store.js'),
   ]);
   const payloadStoreId = `payload-${createHash('sha256')
     .update(path.resolve(options.payloadPath), 'utf8')
@@ -813,9 +809,7 @@ async function createInstalledExecutionLedgerFixture(options) {
     options.installedPackageRoot,
     options.controlPath,
   );
-  const hostModule = await installedModule(
-    'src/core/runtime/local-store-host.js',
-  );
+  const hostModule = await installedModule('src/storage/local-store-host.js');
   /** @returns {Record<string, any>} - Write client, resolved on first use. */
   const openRoutedWriter = () => {
     /** @type {Promise<Record<string, any>> | undefined} */
@@ -1103,10 +1097,8 @@ async function createInstalledExecutionLedgerFixture(options) {
   };
   const [coordinatorAuthorityModule, coordinatorCommandModule] =
     await Promise.all([
-      installedModule('src/core/lib/db/tables/coordinator-authority.js'),
-      installedModule(
-        'src/core/runtime/operator/coordinator-authority-command.js',
-      ),
+      installedModule('src/ledger/coordinator-authority.js'),
+      installedModule('src/operator/coordinator-authority-command.js'),
     ]);
   /**
    * The coordinator authority exactly as `wharfie coordinator inspect`

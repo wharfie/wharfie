@@ -3,7 +3,7 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 
-import { ARTIFACT_ID_PREFIX } from './artifact-record.js';
+import { ARTIFACT_ID_PREFIX } from '../contracts/artifact-record.js';
 
 const READ_CHUNK_SIZE = 64 * 1024;
 const INVALID_ARTIFACT_PATH_ERROR =

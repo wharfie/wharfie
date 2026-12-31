@@ -1,12 +1,12 @@
-import { assertApplicationRevisionId } from '../../runtime/application-revision.js';
-import { createCanonicalJsonSha256Id } from '../../runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
-import { WORKFLOW_MAX_STEPS } from '../../runtime/workflow-definition.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
+import { createCanonicalJsonSha256Id } from '../../contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
+import { WORKFLOW_MAX_STEPS } from '../../contracts/workflow-definition.js';
 import {
   assertLedgerServiceId,
   createLedgerServiceId,
-} from '../db/tables/ledger-service-lifecycle.js';
+} from '../ledger-service-lifecycle.js';
 import {
   EXECUTION_LEDGER_SCHEMA_VERSION,
   assertNonnegativeSafeInteger,

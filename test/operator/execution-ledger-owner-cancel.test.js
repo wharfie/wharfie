@@ -15,38 +15,38 @@ import {
   WorkflowSignalWaitStatus,
   WorkflowTimerStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceOwnership,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { resolveExecutionPayloadStoreId } from '../../src/core/lib/config/db.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { resolveExecutionPayloadStoreId } from '../../src/storage/db.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
 import { openHostedControlDb } from '../helpers/hosted-control-store.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
   runManualLedgerActivity,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
-import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
-import { deliverWorkflowLedgerSignal } from '../../src/core/runtime/workflow-ledger-continuation.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/operator/execution-ledger-operator.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
+import { createLocalOwnerCommandServer } from '../../src/service/local-owner-command.js';
+import { acquireLocalLedgerServiceSession } from '../../src/service/ledger-service.js';
+import { deliverWorkflowLedgerSignal } from '../../src/execution/workflow-ledger-continuation.js';
 import {
   requestWorkflowLedgerRunCancellation,
   runWorkflowLedgerActivity,
-} from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/execution/workflow-ledger-run.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 // Most cases assert routing and durable outcomes, not the 1.5 s default bound,
 // which a loaded host can exceed and so turn a real answer into 'unconfirmed'.
 const OWNER_COMMAND_TIMEOUT_MS = 10_000;
 const EXECUTION_LEDGER_OPERATOR_MODULE_URL = new URL(
-  '../../src/core/runtime/operator/execution-ledger-operator.js',
+  '../../src/operator/execution-ledger-operator.js',
   import.meta.url,
 ).href;
 
@@ -232,7 +232,7 @@ function completedEvidence(start) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
  * @param {{appId: string, idempotencyKey: string}} options
  * @returns {Promise<string>}
  */
@@ -253,7 +253,7 @@ async function seedRunnableManualRun(ledger, options) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
  * @param {{appId: string, idempotencyKey: string}} options
  * @param {{id: string, kind: 'signal'} | {id: string, kind: 'timer', delayMs: number}} [wait]
  * @returns {Promise<string>}
@@ -285,7 +285,7 @@ async function seedWorkflowRun(ledger, options, wait) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+ * @param {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ledger
  * @param {{appId: string, idempotencyKey: string}} options
  * @returns {Promise<string>}
  */
@@ -329,7 +329,7 @@ async function seedCompletedManualRun(ledger, options) {
 
 /**
  * @param {ReturnType<typeof createConfiguration>} configuration
- * @param {{db: import('../../src/core/lib/db/base.js').DBClient, ledger: import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, runId: string}} options
+ * @param {{db: import('../../src/storage/base.js').DBClient, ledger: import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore, appId: string, runId: string}} options
  * @returns {Promise<{runner: Promise<Record<string, any>>, stop: () => Promise<void>, getAbortView: () => Record<string, any> | undefined, receivedRunIds: string[], ownerSessionId: string, ownerCommandEndpoint: string}>}
  */
 async function startActiveManualOwner(configuration, options) {
@@ -342,7 +342,7 @@ async function startActiveManualOwner(configuration, options) {
     ownership,
     sessionRoot: configuration.sessionPath,
   });
-  /** @type {import('../../src/core/runtime/manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPort | undefined} */
+  /** @type {import('../../src/execution/manual-ledger-run.js').ManualLedgerActiveAttemptCancellationPort | undefined} */
   let activePort;
   /** @type {Record<string, any> | undefined} */
   let abortView;
@@ -649,7 +649,7 @@ describe('execution-ledger local owner cancellation operator', () => {
     let owner;
     /** @type {Awaited<ReturnType<typeof createLocalOwnerCommandServer>> | undefined} */
     let server;
-    /** @type {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
+    /** @type {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
     let heldAuthority;
     try {
       const runId = await seedWorkflowRun(ledger, {
@@ -1354,7 +1354,7 @@ describe('execution-ledger local owner cancellation operator', () => {
           let owner;
           /** @type {Awaited<ReturnType<typeof createLocalOwnerCommandServer>> | undefined} */
           let server;
-          /** @type {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
+          /** @type {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
           let held;
           try {
             // Activity -> Timer wait transition between preflight and owner handling.

@@ -4,15 +4,15 @@ import path from 'node:path';
 
 import { parse } from '@babel/parser';
 
-import { transform } from '../../core/lib/esbuild.js';
-import { assertLogicalId } from '../../core/runtime/logical-id.js';
+import { transform } from '../bundle/esbuild.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   forEachJavaScriptAstChild,
   indexJavaScriptScopes,
   isSourcePathExcluded,
   resolveJavaScriptBinding,
   walkJavaScriptAst,
-} from './compile-application-revision.js';
+} from '../revision/compile-application-revision.js';
 
 const FUNCTION_NODE_TYPES = new Set([
   'ArrowFunctionExpression',

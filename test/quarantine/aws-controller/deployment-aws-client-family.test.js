@@ -5,12 +5,12 @@ import {
   AwsDeploymentClientFamilyInitializationError,
   createAwsDeploymentClientFamilyFromAuthority,
   openAwsDeploymentClientFamily,
-} from '../../src/core/runtime/deployment-aws-client-family.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-client-family.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   assertDBClientAdapterIdentity,
   DB_ADAPTER_NAMES,
-} from '../../src/core/lib/db/base.js';
+} from '../../../src/storage/base.js';
 
 /** @type {Readonly<Array<Readonly<Array<string>>>>} */
 const CLIENT_DEFINITIONS = Object.freeze([

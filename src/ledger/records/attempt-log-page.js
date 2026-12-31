@@ -1,13 +1,13 @@
 import {
   ACTIVITY_PROTOCOL_LOG_LEVELS,
   ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
-} from '../../runtime/activity-protocol.js';
-import { assertApplicationRevisionId } from '../../runtime/application-revision.js';
+} from '../../contracts/activity-protocol.js';
+import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
 import {
   cloneBoundedJsonObject,
   cloneJsonObject,
-} from '../../runtime/json-value.js';
-import { assertLogicalId } from '../../runtime/logical-id.js';
+} from '../../contracts/json-value.js';
+import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
   assertExactKeys,

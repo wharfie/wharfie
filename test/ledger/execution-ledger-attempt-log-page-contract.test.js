@@ -12,7 +12,7 @@ import {
   createExecutionLedgerAttemptLogPageCursor,
   normalizeExecutionLedgerAttemptLogPageOptions,
   parseExecutionLedgerAttemptLogPageCursor,
-} from '../../src/core/lib/ledger/attempt-log-page.js';
+} from '../../src/ledger/records/attempt-log-page.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 

@@ -1,10 +1,10 @@
-import { createDurableSubmitCommand } from '../../../../runtime/operator/durable-submit-command.js';
+import { createDurableSubmitCommand } from '../../../operator/durable-submit-command.js';
 import { loadEmbeddedDurableExecution } from '../lib/durable-execution.js';
 
 /**
  * Build a fresh submission command bound only to this artifact's embedded
  * application revision.
- * @param {{loadExecution?: () => Promise<import('../../../../runtime/operator/durable-submit-command.js').DurableSubmitExecutionHandle>, output?: Partial<import('../../../../runtime/operator/durable-submit-command.js').DurableSubmitCommandOutput>, submit?: import('../../../../runtime/operator/durable-submit-command.js').ResidentActivitySubmit, processRef?: import('../../../../runtime/operator/durable-submit-command.js').DurableSubmitProcess}} [options] - Test or packaged host seams.
+ * @param {{loadExecution?: () => Promise<import('../../../operator/durable-submit-command.js').DurableSubmitExecutionHandle>, output?: Partial<import('../../../operator/durable-submit-command.js').DurableSubmitCommandOutput>, submit?: import('../../../operator/durable-submit-command.js').ResidentActivitySubmit, processRef?: import('../../../operator/durable-submit-command.js').DurableSubmitProcess}} [options] - Test or packaged host seams.
  * @returns {import('commander').Command} - Fresh packaged submit command.
  */
 export function createPackagedDurableSubmitCommand(options = {}) {

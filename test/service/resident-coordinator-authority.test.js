@@ -15,13 +15,13 @@ import {
   CoordinatorAuthorityStaleError,
   CoordinatorAuthorityStatus,
   createCoordinatorAuthorityToken,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
-import { DynamoDBCoordinatorAuthorityTakeoverUnknownError } from '../../../src/core/lib/db/tables/dynamodb-coordinator-authority.js';
-import { createCanonicalJsonSha256Id } from '../../../src/core/runtime/content-id.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { DynamoDBCoordinatorAuthorityTakeoverUnknownError } from '../../src/ledger/dynamodb-coordinator-authority.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   ResidentCoordinatorAuthorityLostError,
   createResidentCoordinatorAuthoritySupervisor,
-} from '../../../src/core/runtime/services/resident-coordinator-authority.js';
+} from '../../src/service/resident-coordinator-authority.js';
 
 const APP_ID = 'resident-authority-app';
 const COORDINATOR_ID = 'resident-session-a';

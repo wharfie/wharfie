@@ -3,7 +3,7 @@
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import { createAwsSingleNodeDesiredResourceTargetCatalog } from './deployment-aws-desired-resource-targets.js';
 import {
   validateAwsSingleNodeProviderSpec,
@@ -14,18 +14,18 @@ import {
   validateDeploymentPlan,
   validateDeploymentPlanContext,
 } from './deployment-plan.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
 import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   assertDeploymentIncarnationId,
   validateOwnershipNonce,
 } from './deployment-resource-binding.js';
-import { validateDeploymentRevision } from './deployment-revision.js';
-import { cloneJsonObject } from './json-value.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 const INPUT_KEYS = new Set([
   'operation',

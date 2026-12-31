@@ -1,14 +1,14 @@
 import { beforeAll, describe, expect, it } from '@jest/globals';
 
-import { createApplicationRevision } from '../../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../../../../src/core/runtime/deployment-provider-scope.js';
+import { createApplicationRevision } from '../../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../../../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../../../../src/deployment/deployment-provider-scope.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,
   createAwsSingleNodeResourceIdentity,
   createAwsSingleNodeRunInstancesClientToken,
-} from '../../../../src/core/runtime/providers/aws/resource-identity.js';
+} from '../../../../src/deployment/providers/aws/resource-identity.js';
 import {
   AWS_SINGLE_NODE_PRIMARY_NETWORK_INTERFACE_DESCRIPTION,
   AWS_SINGLE_NODE_ROOT_VOLUME_IOPS,
@@ -19,20 +19,20 @@ import {
   createAwsSingleNodeDeleteVolumeRequest,
   createAwsSingleNodeRunInstancesRequest,
   createAwsSingleNodeTerminateInstancesRequest,
-} from '../../../../src/core/runtime/providers/aws/single-node-requests.js';
+} from '../../../../src/deployment/providers/aws/single-node-requests.js';
 import {
   AWS_SINGLE_NODE_INSTANCE_TYPE,
   resolveAwsSingleNodePlan,
-} from '../../../../src/core/runtime/providers/aws/single-node-plan.js';
-import { createAwsSingleNodeProvisioningIntent } from '../../../../src/core/runtime/providers/aws/single-node-provisioning-intent.js';
-import { SINGLE_NODE_CLOUD_INIT_MAX_BYTES } from '../../../../src/core/runtime/single-node-cloud-init.js';
-import { createSingleNodeDeploymentDesired } from '../../../../src/core/runtime/single-node-deployment-desired.js';
-import { createSingleNodeDeploymentIncarnationId } from '../../../../src/core/runtime/single-node-deployment-identity.js';
+} from '../../../../src/deployment/providers/aws/single-node-plan.js';
+import { createAwsSingleNodeProvisioningIntent } from '../../../../src/deployment/providers/aws/single-node-provisioning-intent.js';
+import { SINGLE_NODE_CLOUD_INIT_MAX_BYTES } from '../../../../src/deployment/single-node-cloud-init.js';
+import { createSingleNodeDeploymentDesired } from '../../../../src/deployment/single-node-deployment-desired.js';
+import { createSingleNodeDeploymentIncarnationId } from '../../../../src/deployment/single-node-deployment-identity.js';
 import {
   SINGLE_NODE_DEPLOYMENT_MODE,
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
-} from '../../../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../../../src/deployment/single-node-deployment-intent.js';
 
 const REGION = 'us-east-2';
 const ACCOUNT_ID = '123456789012';

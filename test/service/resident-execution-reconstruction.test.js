@@ -13,29 +13,29 @@ import {
   EffectStatus,
   InvocationStatus,
   RunStatus,
-} from '../../../src/core/lib/ledger/execution-ledger-contract.js';
+} from '../../src/ledger/records/execution-ledger-contract.js';
 import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   EXECUTION_PAYLOAD_DISTRIBUTION_KIND,
   createReplicatedExecutionPayloadStore,
-} from '../../../src/core/lib/payload-store/replicated.js';
+} from '../../src/storage/payloads/replicated.js';
 import {
   createExecutionLedgerReadyWorkScope,
   getExecutionLedgerReadyWorkSortKey,
-} from '../../../src/core/lib/ledger/ready-work.js';
-import { WorkflowCursorDisposition } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/ready-work.js';
+import { WorkflowCursorDisposition } from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   ResidentExecutionReconstructionClassification as Classification,
   ResidentExecutionReconstructionPolicy as Policy,
   classifyResidentExecutionView,
   reconstructResidentExecutionHistory,
-} from '../../../src/core/runtime/services/resident-execution-reconstruction.js';
-import { createVanillaDB } from '../../helpers/db-adapters.js';
+} from '../../src/service/resident-execution-reconstruction.js';
+import { createVanillaDB } from '../helpers/db-adapters.js';
 
 const APP_ID = 'replacement-reconstruction';
 const fixtureDigest = (value) =>

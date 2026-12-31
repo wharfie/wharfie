@@ -9,10 +9,13 @@ import { TextDecoder } from 'node:util';
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from './application-revision.js';
-import { ARTIFACT_ID_PREFIX, assertArtifactId } from './artifact-record.js';
-import { getBuildTargetId } from './build-target.js';
-import { assertDomainSeparatedSha256Id } from './content-id.js';
+} from '../../../src/contracts/application-revision.js';
+import {
+  ARTIFACT_ID_PREFIX,
+  assertArtifactId,
+} from '../../../src/contracts/artifact-record.js';
+import { getBuildTargetId } from '../../../src/contracts/build-target.js';
+import { assertDomainSeparatedSha256Id } from '../../../src/contracts/content-id.js';
 import { DEPLOYMENT_ARTIFACT_STAGE_MAX_BYTES } from './deployment-artifact-stage.js';
 import { AWS_SINGLE_NODE_HOST_ACTIVATION_INTENT_ID_PREFIX } from './deployment-aws-host-activation.js';
 import { AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_PREFIX } from './deployment-aws-host-agent-contract.js';
@@ -26,9 +29,9 @@ import {
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_UID,
   AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_USER,
 } from './deployment-aws-host-runtime-account.js';
-import { assertDeploymentInstanceId } from './deployment-provider-scope.js';
-import { assertLogicalId } from './logical-id.js';
-import { validateEmbeddedRevisionRuntimePair } from '../resources/builds/lib/revision-runtime-assets.js';
+import { assertDeploymentInstanceId } from '../../../src/deployment/deployment-provider-scope.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { validateEmbeddedRevisionRuntimePair } from '../../../src/host/embedded/revision-runtime-assets.js';
 
 const RUNTIME_TMP = `${AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_HOME}/tmp`;
 const RUNTIME_CONFIG = `${AWS_SINGLE_NODE_HOST_RUNTIME_ACCOUNT_HOME}/.config`;

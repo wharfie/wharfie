@@ -6,37 +6,37 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   COORDINATOR_AUTHORITY_SORT_KEY,
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityFence,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   COORDINATOR_QUIESCENCE_BARRIER_SORT_KEY,
   CoordinatorQuiescenceBarrierClosedError,
   createCoordinatorQuiescenceBarrier,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   createScheduleControl,
   reconcilePreparedScheduleWorkflowAdmission,
   resolvePreparedScheduleWorkflowAdmission,
-} from '../../src/core/lib/db/tables/schedule-control.js';
+} from '../../src/ledger/schedule-control.js';
 import {
   LocalApplicationActivationDestination,
   createLocalApplicationActivation,
   getLocalApplicationRunCreationFence,
-} from '../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../src/ledger/local-application-activation.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleRunCause } from '../../src/core/lib/ledger/schedule-occurrence.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createScheduleRunCause } from '../../src/ledger/records/schedule-occurrence.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
 
 const TABLE_NAME = 'schedule-control-test';
 const APP_ID = 'scheduled-app';
@@ -79,7 +79,7 @@ function createHarness() {
   return { db, control, ownership };
 }
 
-/** @param {import('../../src/core/lib/db/base.js').DBClient} db @param {string} [revisionId] */
+/** @param {import('../../src/storage/base.js').DBClient} db @param {string} [revisionId] */
 async function activateApplication(db, revisionId = REVISION_A) {
   const activation = createLocalApplicationActivation({
     db,
@@ -189,7 +189,7 @@ function expectedFromInput(input, cursor = input.expectedCursor) {
   };
 }
 
-/** @param {import('../../src/core/lib/db/base.js').DBClient} db */
+/** @param {import('../../src/storage/base.js').DBClient} db */
 function storeContext(db) {
   return { db, tableName: TABLE_NAME };
 }
@@ -218,7 +218,7 @@ async function createCoordinatorHarness() {
 
 /**
  * @param {ReturnType<typeof createCoordinatorAuthority>} authorities
- * @param {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} observedAuthority
+ * @param {import('../../src/ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} observedAuthority
  */
 async function takeOverCoordinator(authorities, observedAuthority) {
   return (
@@ -234,7 +234,7 @@ async function takeOverCoordinator(authorities, observedAuthority) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/base.js').DBClient} db
+ * @param {import('../../src/storage/base.js').DBClient} db
  * @param {number} [transactionNumber]
  */
 function createTransactionBarrier(db, transactionNumber = 1) {
@@ -251,7 +251,7 @@ function createTransactionBarrier(db, transactionNumber = 1) {
   let transactionCount = 0;
   const instrumented = {
     ...db,
-    /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+    /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
     async transactionWrite(params) {
       transactionCount += 1;
       if (transactionCount === transactionNumber) {
@@ -446,7 +446,7 @@ describe('atomic schedule control', () => {
     let loseNextResponse = false;
     const instrumented = {
       ...db,
-      /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+      /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
       async transactionWrite(params) {
         await db.transactionWrite(params);
         if (loseNextResponse) {
@@ -911,11 +911,11 @@ describe('atomic schedule control', () => {
 describe('coordinator-bound schedule control', () => {
   test('blocks fresh cursor mutations while exact replays stay available behind the barrier', async () => {
     const { db, owner, authority } = await createCoordinatorHarness();
-    /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams[]} */
+    /** @type {import('../../src/storage/base.js').TransactionWriteParams[]} */
     const transactions = [];
     const instrumented = {
       ...db,
-      /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+      /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
       async transactionWrite(params) {
         transactions.push(params);
         await db.transactionWrite(params);
@@ -1231,7 +1231,7 @@ describe('coordinator-bound schedule control', () => {
       let takenOver = false;
       const instrumented = {
         ...db,
-        /** @param {import('../../src/core/lib/db/base.js').GetParams} params */
+        /** @param {import('../../src/storage/base.js').GetParams} params */
         async get(params) {
           if (
             takenOver &&
@@ -1241,7 +1241,7 @@ describe('coordinator-bound schedule control', () => {
           }
           return await db.get(params);
         },
-        /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+        /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
         async transactionWrite(params) {
           transactionCount += 1;
           await db.transactionWrite(params);
@@ -1312,14 +1312,14 @@ describe('coordinator-bound schedule control', () => {
     let transactionCount = 0;
     const instrumented = {
       ...db,
-      /** @param {import('../../src/core/lib/db/base.js').GetParams} params */
+      /** @param {import('../../src/storage/base.js').GetParams} params */
       async get(params) {
         if (params.sortKeyValue === COORDINATOR_AUTHORITY_SORT_KEY) {
           throw new Error('exact readback must not revalidate authority');
         }
         return await db.get(params);
       },
-      /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+      /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
       async transactionWrite(params) {
         transactionCount += 1;
         await db.transactionWrite(params);
@@ -1364,14 +1364,14 @@ describe('coordinator-bound schedule control', () => {
       let prohibitWrites = false;
       const instrumented = {
         ...db,
-        /** @param {import('../../src/core/lib/db/base.js').GetParams} params */
+        /** @param {import('../../src/storage/base.js').GetParams} params */
         async get(params) {
           if (params.sortKeyValue === COORDINATOR_AUTHORITY_SORT_KEY) {
             throw new Error('prepared metadata must not read authority');
           }
           return await db.get(params);
         },
-        /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+        /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
         async transactionWrite(params) {
           if (prohibitWrites) {
             throw new Error('prepared metadata must remain read-only');

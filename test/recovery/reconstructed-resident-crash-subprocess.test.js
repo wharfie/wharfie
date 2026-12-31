@@ -8,33 +8,33 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, test } from '@jest/globals';
 
-import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
+import { loadPreparedDurableExecution } from '../../src/packaging/revision/load-durable-execution.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
 import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   CoordinatorAuthorityStaleError,
   CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   CoordinatorQuiescenceBarrierState,
   createCoordinatorQuiescenceBarrier,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { createApplicationStateTable } from '../../src/core/lib/db/tables/application-state.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { createReplicatedExecutionPayloadStore } from '../../src/core/lib/payload-store/replicated.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
-import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
-import { validateResidentReplacementInputReceipt } from '../../src/core/runtime/resident-replacement-input.js';
-import { ResidentExecutionReconstructionPolicy } from '../../src/core/runtime/services/resident-execution-reconstruction.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
+import { createApplicationStateTable } from '../../src/ledger/destinations/application-state.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createReplicatedExecutionPayloadStore } from '../../src/storage/payloads/replicated.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/execution/app-runs.js';
+import { openApplicationStateDB } from '../../src/application-state/application-state-store.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
+import { createManualLedgerRunId } from '../../src/execution/manual-ledger-run.js';
+import { validateResidentReplacementInputReceipt } from '../../src/service/resident-replacement-input.js';
+import { ResidentExecutionReconstructionPolicy } from '../../src/service/resident-execution-reconstruction.js';
 import { createFilesystemExecutionPayloadDistribution } from '../helpers/execution-payload-filesystem-distribution.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,

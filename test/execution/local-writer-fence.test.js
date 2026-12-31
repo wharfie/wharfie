@@ -3,8 +3,8 @@
 
 import { expect, it } from '@jest/globals';
 import { defineApp } from '../../src/app.js';
-import { validateAppManifest } from '../../src/core/runtime/app-manifest.js';
-import { createLocalWriterFence } from '../../src/core/runtime/local-writer-fence.js';
+import { validateAppManifest } from '../../src/contracts/app-manifest.js';
+import { createLocalWriterFence } from '../../src/execution/local-writer-fence.js';
 
 const appId = 'writer-test';
 const revisionId = 'current';

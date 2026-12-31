@@ -16,7 +16,7 @@ import {
 } from './validation-failure.js';
 import { fileURLToPath } from 'node:url';
 
-import { WHARFIE_VERSION } from '../src/core/lib/version.js';
+import { WHARFIE_VERSION } from '../src/host/version.js';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -183,8 +183,19 @@ function listFiles(absoluteDirectory, relativeDirectory) {
  * @returns {string[]} - Runtime files that must be present in the npm tarball.
  */
 function requiredRuntimeFiles() {
-  const coreFiles = listFiles(path.join(REPO_ROOT, 'src', 'core'), 'src/core');
-  const cliFiles = listFiles(path.join(REPO_ROOT, 'src', 'cli'), 'src/cli');
+  const domains = [
+    'application-state',
+    'contracts',
+    'deployment',
+    'execution',
+    'host',
+    'ledger',
+    'operator',
+    'packaging',
+    'service',
+    'storage',
+    'cli',
+  ];
 
   return [
     'LICENSE',
@@ -195,8 +206,9 @@ function requiredRuntimeFiles() {
     'src/app.d.ts',
     'src/single-node-deployment.js',
     'src/single-node-deployment.d.ts',
-    ...coreFiles,
-    ...cliFiles,
+    ...domains.flatMap((domain) =>
+      listFiles(path.join(REPO_ROOT, 'src', domain), `src/${domain}`),
+    ),
     ...REQUIRED_PREVIEW_FILES,
     ...REQUIRED_RELEASE_FILES,
   ];
@@ -222,9 +234,16 @@ export function assertPackageContents(manifest) {
 
   for (const packedPath of packedFiles) {
     assert.ok(
-      !['apps/', 'docs/', 'llm/', 'scratch/', 'scripts/', 'test/'].some(
-        (prefix) => packedPath.startsWith(prefix),
-      ),
+      !packedPath.startsWith('src/core/') &&
+        ![
+          'quarantine/',
+          'apps/',
+          'docs/',
+          'llm/',
+          'scratch/',
+          'scripts/',
+          'test/',
+        ].some((prefix) => packedPath.startsWith(prefix)),
       `npm tarball includes repository-only content: ${packedPath}`,
     );
     if (packedPath.startsWith('examples/')) {

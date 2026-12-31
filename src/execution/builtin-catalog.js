@@ -1,18 +1,18 @@
 /* eslint-disable jsdoc/require-param, jsdoc/require-returns -- Internal catalog closures keep their types compact. */
 
-import { APPLICATION_STATE_TABLE_NAME } from '../../lib/config/db.js';
-import { assertDBClientAdapterIdentity } from '../../lib/db/base.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../storage/db.js';
+import { assertDBClientAdapterIdentity } from '../storage/base.js';
 import {
   ApplicationStateStoreIdentityError,
   createApplicationStateTable,
-} from '../../lib/db/tables/application-state.js';
-import { validateApplicationStateCoordinatorAuthorityRecord } from '../../lib/db/tables/application-state-authority.js';
-import { assertCoordinatorAuthorityToken } from '../../lib/db/tables/coordinator-authority.js';
-import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { RETAINS_CANCELLED_EFFECT_REQUESTS } from '../activity-attempt.js';
-import { assertDomainSeparatedSha256Id } from '../content-id.js';
-import { executeManagedEffect } from '../managed-effect.js';
-import { assertLogicalId } from '../logical-id.js';
+} from '../ledger/destinations/application-state.js';
+import { validateApplicationStateCoordinatorAuthorityRecord } from '../ledger/destinations/application-state-authority.js';
+import { assertCoordinatorAuthorityToken } from '../ledger/coordinator-authority.js';
+import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
+import { RETAINS_CANCELLED_EFFECT_REQUESTS } from '../contracts/activity-attempt.js';
+import { assertDomainSeparatedSha256Id } from '../contracts/content-id.js';
+import { executeManagedEffect } from './managed-effect.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
 import {
   APPLICATION_STATE_ADAPTER_DESCRIPTOR,
   APPLICATION_STATE_BINDING_ID,
@@ -26,7 +26,7 @@ import {
   normalizeApplicationStateDestination,
   normalizeApplicationStatePutIfAbsentRequest,
   normalizeRetainedPutIfAbsentRequest,
-} from './application-state.js';
+} from '../ledger/destinations/application-state-effect.js';
 
 const CATALOG_OPTION_KEYS = new Set([
   'db',
@@ -111,7 +111,7 @@ function assertOptionalAbortSignal(value) {
   }
 }
 
-/** @param {unknown} value - Optional trusted coordinator binding. @param {string} appId - Catalog namespace. @param {string} label - Construction boundary. @returns {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken | undefined} - Exact immutable token. */
+/** @param {unknown} value - Optional trusted coordinator binding. @param {string} appId - Catalog namespace. @param {string} label - Construction boundary. @returns {import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken | undefined} - Exact immutable token. */
 function normalizeCatalogCoordinatorAuthority(value, appId, label) {
   if (value === undefined) return undefined;
   const authority = assertCoordinatorAuthorityToken(
@@ -211,7 +211,7 @@ function assertSameDestination(left, right) {
  * Build the exact credential-free destination for one already-verified store
  * binding. Both execution and recovery use this constructor so recovery
  * cannot silently reinterpret provider, store, table, or app namespace.
- * @param {{adapterName: import('../../lib/config/db.js').DBAdapterName, storeId: string, tableName: string, appId: string}} options - Verified binding inputs.
+ * @param {{adapterName: import('../storage/db.js').DBAdapterName, storeId: string, tableName: string, appId: string}} options - Verified binding inputs.
  * @returns {ReturnType<typeof normalizeApplicationStateDestination>} - Exact retained destination.
  */
 function createApplicationStateDestination(options) {
@@ -337,7 +337,7 @@ function createApplicationStateReconciliationSurface(options) {
  * before that lifetime closes.
  * A retained expectedStoreId pins an existing physical destination and forbids
  * bootstrapping a replacement before authority adoption.
- * @param {{db: import('../../lib/db/base.js').DBClient, appId: string, adapterName: import('../../lib/config/db.js').DBAdapterName, tableName?: string, allowTestAdapter?: boolean, createStoreId?: () => string, coordinatorAuthority?: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken | import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, expectedStoreId?: string, destinationAuthorityFloor?: unknown}} options - Trusted host configuration.
+ * @param {{db: import('../storage/base.js').DBClient, appId: string, adapterName: import('../storage/db.js').DBAdapterName, tableName?: string, allowTestAdapter?: boolean, createStoreId?: () => string, coordinatorAuthority?: import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken | import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot, expectedStoreId?: string, destinationAuthorityFloor?: unknown}} options - Trusted host configuration.
  * @returns {Promise<Readonly<BuiltinManagedEffectCatalog>>} - Finite catalog.
  */
 export async function createBuiltinManagedEffectCatalog(options) {
@@ -510,7 +510,7 @@ export async function createBuiltinManagedEffectCatalog(options) {
  * store identity and never calls `ensureStoreIdentity`, so a missing or
  * replacement store fails closed without creating operator-visible state.
  * No adapter resolver or executable callback is returned.
- * @param {{db: import('../../lib/db/base.js').DBClient, appId: string, adapterName: import('../../lib/config/db.js').DBAdapterName, tableName?: string, allowTestAdapter?: boolean}} options - Trusted host recovery configuration.
+ * @param {{db: import('../storage/base.js').DBClient, appId: string, adapterName: import('../storage/db.js').DBAdapterName, tableName?: string, allowTestAdapter?: boolean}} options - Trusted host recovery configuration.
  * @returns {Promise<Readonly<BuiltinManagedEffectRecoveryCatalog>>} - Recovery-only catalog.
  */
 export async function createBuiltinManagedEffectRecoveryCatalog(options) {
@@ -593,7 +593,7 @@ export async function createBuiltinManagedEffectRecoveryCatalog(options) {
  * and exposes neither normal execution nor the read-only recovery probe.
  * A supplied authority explicitly adopts the existing destination; an unbound
  * construction remains mutation-free for read-only destination preflight.
- * @param {{db: import('../../lib/db/base.js').DBClient, appId: string, adapterName: import('../../lib/config/db.js').DBAdapterName, tableName?: string, allowTestAdapter?: boolean, coordinatorAuthority?: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken | import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, expectedStoreId?: string, destinationAuthorityFloor?: unknown}} options - Trusted host reconciliation configuration.
+ * @param {{db: import('../storage/base.js').DBClient, appId: string, adapterName: import('../storage/db.js').DBAdapterName, tableName?: string, allowTestAdapter?: boolean, coordinatorAuthority?: import('../ledger/coordinator-authority.js').CoordinatorAuthorityToken | import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot, expectedStoreId?: string, destinationAuthorityFloor?: unknown}} options - Trusted host reconciliation configuration.
  * @returns {Promise<Readonly<BuiltinManagedEffectReconciliationCatalog>>} - Reconciliation-only catalog.
  */
 export async function createBuiltinManagedEffectReconciliationCatalog(options) {
@@ -710,7 +710,7 @@ export async function createBuiltinManagedEffectReconciliationCatalog(options) {
  * Bind the finite catalog to one durable run/invocation. Component code sees
  * only Activity Protocol frames; credentials, DB clients, and destinations
  * remain in this host closure.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, catalog: BuiltinManagedEffectCatalog, actor?: {kind: string, id: string}}} options - Durable handler inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, catalog: BuiltinManagedEffectCatalog, actor?: {kind: string, id: string}}} options - Durable handler inputs.
  * @returns {(request: Readonly<Record<string, any>>, controls: {signal: AbortSignal}) => Promise<Readonly<Record<string, any>>>} - Worker transport handler.
  */
 export function createBuiltinManagedEffectHandler(options) {

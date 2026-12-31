@@ -4,37 +4,37 @@ import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
   createControlDBClient,
-} from '../lib/config/db.js';
-import { localPayloadStoreId } from '../lib/config/local-payload-identity.js';
-import { createApplicationStateTable } from '../lib/db/tables/application-state.js';
-import { createCoordinatorAuthority } from '../lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../storage/db.js';
+import { localPayloadStoreId } from '../storage/local-payload-identity.js';
+import { createApplicationStateTable } from '../ledger/destinations/application-state.js';
+import { createCoordinatorAuthority } from '../ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../ledger/coordinator-quiescence-barrier.js';
 import {
   AttemptStatus,
   RunStatus,
   createExecutionLedger,
-} from '../lib/db/tables/execution-ledger.js';
+} from '../ledger/execution-ledger.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalApplicationActivation } from '../lib/db/tables/local-application-activation.js';
-import { inspectScheduleHandoff } from '../lib/db/tables/local-schedule-handoff.js';
-import { readManualRequestId } from '../lib/db/tables/run-now-index.js';
-import { createScheduleControl } from '../lib/db/tables/schedule-control.js';
+} from '../ledger/ledger-service-lifecycle.js';
+import { createLocalApplicationActivation } from '../ledger/local-application-activation.js';
+import { inspectScheduleHandoff } from '../ledger/local-schedule-handoff.js';
+import { readManualRequestId } from '../ledger/run-now-index.js';
+import { createScheduleControl } from '../ledger/schedule-control.js';
 import {
   RUN_NOW_ACTOR_KIND,
   readRunNowRequest,
-} from '../lib/db/tables/schedule-run-now.js';
-import { hasSameCanonicalJson } from '../lib/ledger/execution-ledger-contract.js';
+} from '../ledger/schedule-run-now.js';
+import { hasSameCanonicalJson } from '../ledger/records/execution-ledger-contract.js';
 import {
   localPause,
   selectedLocalRevision,
-} from '../lib/ledger/local-admission.js';
-import { createRunNowRunId } from '../lib/ledger/run-now.js';
-import { createScheduleOccurrenceId } from '../lib/ledger/schedule-occurrence.js';
-import { createLocalExecutionPayloadStore } from '../lib/payload-store/local.js';
+} from '../ledger/records/local-admission.js';
+import { createRunNowRunId } from '../ledger/records/run-now.js';
+import { createScheduleOccurrenceId } from '../ledger/records/schedule-occurrence.js';
+import { createLocalExecutionPayloadStore } from '../storage/payloads/local.js';
 import {
   assertSettledApplicationStateHistory,
   inventoryApplicationStateHistory,
@@ -43,14 +43,14 @@ import { resolveApplicationStateWriteBinding } from './application-state-readine
 import {
   APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS,
   normalizeApplicationStateDestination,
-} from './effects/application-state.js';
-import { validateExecutionPayloadReference } from './execution-payload.js';
+} from '../ledger/destinations/application-state-effect.js';
+import { validateExecutionPayloadReference } from '../contracts/execution-payload.js';
 
 /**
  * @typedef {{appId: string, revisionId: string, artifactId: string}} CheckpointIdentity
  * @typedef {Readonly<Record<string, string>>} Layout
- * @typedef {{db: import('../lib/db/base.js').DBClient, tableName: string}} Control
- * @typedef {import('../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} Authority
+ * @typedef {{db: import('../storage/base.js').DBClient, tableName: string}} Control
+ * @typedef {import('../ledger/coordinator-authority.js').CoordinatorAuthoritySnapshot} Authority
  */
 
 export const MAX_CHECKPOINT_PAYLOADS = 50000;

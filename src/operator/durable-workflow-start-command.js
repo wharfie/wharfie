@@ -2,20 +2,20 @@ import { randomUUID } from 'node:crypto';
 
 import { Command } from 'commander';
 
-import { parseLosslessJson } from '../../lib/code-execution/native-json.js';
-import { unwrapModuleNamespace } from '../../lib/module-namespace.js';
+import { parseLosslessJson } from '../execution/activities/native-json.js';
+import { unwrapModuleNamespace } from '../host/module-namespace.js';
 
-import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
-import { resolveManifestWorkflowStartBinding } from '../durable-workflow-host.js';
+import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
+import { resolveManifestWorkflowStartBinding } from '../execution/durable-workflow-host.js';
 import {
   WORKFLOW_START_PAYLOAD_MAX_BYTES,
   createWorkflowRunId,
-} from '../../lib/ledger/workflow-execution-contract.js';
+} from '../ledger/records/workflow-execution-contract.js';
 import {
   cloneBoundedJsonObject,
   cloneBoundedJsonValue,
-} from '../json-value.js';
-import { startLocalDurableManifestWorkflow } from '../services/resident-activity-worker.js';
+} from '../contracts/json-value.js';
+import { startLocalDurableManifestWorkflow } from '../service/resident-activity-worker.js';
 import {
   createDurableWorkflowStartReceipt,
   formatDurableWorkflowStartHumanRow,
@@ -31,7 +31,7 @@ import {
 
 /**
  * @typedef DurableWorkflowStartExecutionHandle
- * @property {import('../durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
+ * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution-scoped resources.
  */
 
@@ -42,11 +42,11 @@ import {
  */
 
 /**
- * @typedef {(execution: import('../durable-activity-host.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowCliModuleLoader
+ * @typedef {(execution: import('../service/durable-activity-host.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowCliModuleLoader
  */
 
 /**
- * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowStarter
+ * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowStarter
  */
 
 /**
@@ -165,7 +165,7 @@ async function projectDurableCliInput(options) {
 /**
  * Recheck a prepared source runtime after async application code returns.
  * Packaged executions are already bound to embedded runtime bytes.
- * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Bound execution.
+ * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Bound execution.
  * @returns {Promise<void>} - Resolves when the source runtime remains stable.
  */
 async function verifyPreparedSourceRuntime(execution) {
@@ -177,7 +177,7 @@ async function verifyPreparedSourceRuntime(execution) {
 /**
  * Project application arguments and retain both an adapter failure and a
  * concurrent prepared-runtime drift failure when they happen together.
- * @param {{execution: import('../durable-activity-host.js').ManifestActivityExecution, moduleLike: Record<string, any> | null, exportName: string, appArgs: string[]}} options - Adapter invocation.
+ * @param {{execution: import('../service/durable-activity-host.js').ManifestActivityExecution, moduleLike: Record<string, any> | null, exportName: string, appArgs: string[]}} options - Adapter invocation.
  * @returns {Promise<any>} - Bounded JSON workflow input.
  */
 export async function projectVerifiedDurableCliInput(options) {

@@ -1,24 +1,24 @@
 import { describe, expect, it } from '@jest/globals';
 
-import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
-import { createApplicationStateBusinessKey } from '../../src/core/lib/db/tables/application-state.js';
-import { createSha256Id } from '../../src/core/runtime/content-id.js';
-import { getDeploymentArtifactStageObjectLocation } from '../../src/core/runtime/deployment-artifact-stage.js';
-import { getAwsSingleNodeManagedArtifactObjectLocation } from '../../src/core/runtime/deployment-aws-runtime-identity-contract.js';
-import { DEPLOYMENT_CONTROL_BUCKET_VERSIONING_READY_KEY } from '../../src/core/runtime/deployment-control-bucket.js';
+import { APPLICATION_STATE_TABLE_NAME } from '../../src/storage/db.js';
+import { createApplicationStateBusinessKey } from '../../src/ledger/destinations/application-state.js';
+import { createSha256Id } from '../../src/contracts/content-id.js';
+import { getDeploymentArtifactStageObjectLocation } from '../../quarantine/aws-controller/src/deployment-artifact-stage.js';
+import { getAwsSingleNodeManagedArtifactObjectLocation } from '../../quarantine/aws-controller/src/deployment-aws-runtime-identity-contract.js';
+import { DEPLOYMENT_CONTROL_BUCKET_VERSIONING_READY_KEY } from '../../quarantine/aws-controller/src/deployment-control-bucket.js';
 import {
   DEPLOYMENT_CONTROL_TABLE_NAME,
   getDeploymentControlHeadRecordKey,
   getDeploymentControlHostActivationAuthorityRecordKey,
-} from '../../src/core/runtime/deployment-control-table.js';
-import { DEPLOYMENT_CAPABILITY_KINDS } from '../../src/core/runtime/deployment-profile.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { createDeploymentIncarnationId } from '../../src/core/runtime/deployment-resource-binding.js';
-import { getDeploymentServiceHealthObjectLocation } from '../../src/core/runtime/deployment-service-health.js';
-import { assertLogicalId } from '../../src/core/runtime/logical-id.js';
-import { SINGLE_NODE_DATA_ROOT } from '../../src/core/runtime/single-node-cloud-init.js';
-import { createSingleNodeDeploymentJournalPaths } from '../../src/core/runtime/single-node-deployment-journal.js';
-import { getSingleNodeRemoteArtifactPaths } from '../../src/core/runtime/single-node-remote-activation.js';
+} from '../../quarantine/aws-controller/src/deployment-control-table.js';
+import { DEPLOYMENT_CAPABILITY_KINDS } from '../../src/deployment/deployment-profile.js';
+import { createAwsProviderScope } from '../../src/deployment/deployment-provider-scope.js';
+import { createDeploymentIncarnationId } from '../../quarantine/aws-controller/src/deployment-resource-binding.js';
+import { getDeploymentServiceHealthObjectLocation } from '../../quarantine/aws-controller/src/deployment-service-health.js';
+import { assertLogicalId } from '../../src/contracts/logical-id.js';
+import { SINGLE_NODE_DATA_ROOT } from '../../src/deployment/single-node-cloud-init.js';
+import { createSingleNodeDeploymentJournalPaths } from '../../src/deployment/single-node-deployment-journal.js';
+import { getSingleNodeRemoteArtifactPaths } from '../../src/deployment/single-node-remote-activation.js';
 
 const artifactId = createSha256Id({ prefix: 'waf1', payload: 'synthetic' });
 const deploymentInstanceId = createSha256Id({

@@ -4,13 +4,13 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createProgram as createPackagedOperatorProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
 import {
   DURABLE_WORKFLOW_SIGNAL_RECEIPT_KIND,
   createDurableWorkflowSignalReceipt,
   createDurableWorkflowSignalCommand,
-} from '../../src/core/runtime/operator/durable-workflow-signal-command.js';
+} from '../../src/operator/durable-workflow-signal-command.js';
 
 const APP_ID = 'workflow-signal-command-demo';
 const REVISION_ID = 'workflow-signal-revision';

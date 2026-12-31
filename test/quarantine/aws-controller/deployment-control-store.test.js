@@ -12,45 +12,45 @@ import {
   DEPLOYMENT_CONTROL_RECORD_TYPES,
   DEPLOYMENT_CONTROL_STORAGE_SCHEMA_VERSION,
   DeploymentControlStoreIntegrityError,
-} from '../../src/core/runtime/deployment-control-store.js';
+} from '../../../quarantine/aws-controller/src/deployment-control-store.js';
 import {
   AWS_SINGLE_NODE_MACHINE_IMAGE_PARAMETERS,
   createAwsSingleNodeProviderSpec,
-} from '../../src/core/runtime/deployment-aws-provider-spec.js';
-import { createAwsSingleNodeHostActivationRequest } from '../../src/core/runtime/deployment-aws-host-agent-contract.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-provider-spec.js';
+import { createAwsSingleNodeHostActivationRequest } from '../../../quarantine/aws-controller/src/deployment-aws-host-agent-contract.js';
 import {
   createDeploymentArtifactStageIntent,
   createDeploymentArtifactStageReceipt,
   DEPLOYMENT_ARTIFACT_STAGE_RECEIPT_ID_DOMAIN,
   DEPLOYMENT_ARTIFACT_STAGE_RECEIPT_ID_PREFIX,
   validateDeploymentArtifactStageReceipt,
-} from '../../src/core/runtime/deployment-artifact-stage.js';
+} from '../../../quarantine/aws-controller/src/deployment-artifact-stage.js';
 import {
   createCanonicalJsonSha256Id,
   createSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
-import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js';
-import { createDeploymentPlan } from '../../src/core/runtime/deployment-plan.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../src/core/runtime/deployment-resource-graph.js';
+} from '../../../src/contracts/content-id.js';
+import { createDeploymentHead } from '../../../quarantine/aws-controller/src/deployment-head.js';
+import { createDeploymentPlan } from '../../../quarantine/aws-controller/src/deployment-plan.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 import {
   createAwsSingleNodeProvider,
   createDeploymentProfile,
-} from '../../src/core/runtime/deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import {
   createAwsProviderScope,
   getDeploymentInstanceId,
-} from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentResourceBinding,
   createDeploymentIncarnationId,
   createOwnershipNonce,
   DEPLOYMENT_PROVIDER_RESOURCE_ID_MAX_BYTES,
-} from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 import {
   createMockedDynamoDB,
   createVanillaDB,
-} from '../helpers/db-adapters.js';
+} from '../../helpers/db-adapters.js';
 import {
   makeFixture,
   makeReconcileFixture,
@@ -417,7 +417,7 @@ function blockHead(head) {
 
 /**
  * @typedef AdapterHarness
- * @property {import('../../src/core/lib/db/base.js').DBClient} db - Branded portable DB adapter.
+ * @property {import('../../../src/storage/base.js').DBClient} db - Branded portable DB adapter.
  * @property {() => Promise<void>} cleanup - Close the adapter and remove local files.
  */
 

@@ -4,8 +4,8 @@ import { promises as fsp } from 'node:fs';
 import {
   AwsSingleNodeHostActivationPersistenceCorruptError,
   createAwsSingleNodeHostActivationPersistence,
-} from '../../../src/core/runtime/deployment-aws-host-activation-persistence.js';
-import { acquireLinuxAbstractOperationLock } from '../../../src/core/runtime/linux-abstract-operation-lock.js';
+} from '../../../../quarantine/aws-controller/src/deployment-aws-host-activation-persistence.js';
+import { acquireLinuxAbstractOperationLock } from '../../../../src/host/linux-abstract-operation-lock.js';
 
 /**
  * The bounded FIFO probe runs on macOS as well as Linux, so it uses the same

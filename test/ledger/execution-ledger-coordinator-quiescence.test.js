@@ -6,21 +6,21 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   CoordinatorQuiescenceBarrierClosedError,
   createCoordinatorQuiescenceBarrier,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   ExecutionLedgerConflictError,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/execution-ledger.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 
 const APP_ID = 'coordinator-quiescence-ledger';
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
@@ -109,16 +109,16 @@ function workflowRun(key) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/base.js').DBClient} db
+ * @param {import('../../src/storage/base.js').DBClient} db
  * @param {() => Promise<void>} beforeConditionedWrite
  */
 function interceptFirstConditionedWrite(db, beforeConditionedWrite) {
   let intercepted = false;
-  return /** @type {import('../../src/core/lib/db/base.js').DBClient} */ (
+  return /** @type {import('../../src/storage/base.js').DBClient} */ (
     new Proxy(db, {
       get(target, property, receiver) {
         if (property === 'transactionWrite') {
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
           return async (params) => {
             if (!intercepted && params.conditionChecks?.length) {
               intercepted = true;

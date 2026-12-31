@@ -3,25 +3,25 @@
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from './application-revision.js';
-import { assertArtifactId } from './artifact-record.js';
+} from '../../../src/contracts/application-revision.js';
+import { assertArtifactId } from '../../../src/contracts/artifact-record.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_CAPABILITY_IDS,
   validateDeploymentProfile,
-} from './deployment-profile.js';
+} from '../../../src/deployment/deployment-profile.js';
 import { validateDeploymentHead } from './deployment-head.js';
 import {
   AWS_SINGLE_NODE_PROVIDER_SPEC_ID_PREFIX,
@@ -43,7 +43,7 @@ import {
   getAwsSingleNodeResourceApplyOrder,
   getAwsSingleNodeResourceDefinition,
 } from './deployment-resource-graph.js';
-import { validateDeploymentRevision } from './deployment-revision.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 import { validateDeploymentPlanContext } from './deployment-plan.js';
 import {
   getDeploymentServiceHealthObjectLocation,
@@ -53,9 +53,9 @@ import {
   validateDeploymentServiceHealthObservation,
   validateDeploymentServiceHealthObservationFreshness,
 } from './deployment-service-health-s3.js';
-import { cloneJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const DEPLOYMENT_INSPECTION_SCHEMA_VERSION = 6;
 export const DEPLOYMENT_INSPECTION_KIND = 'deploymentInspection';

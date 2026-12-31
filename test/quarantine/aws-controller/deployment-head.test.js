@@ -6,16 +6,16 @@ import {
   createDeploymentHead,
   getDeploymentOperationId,
   validateDeploymentHead,
-} from '../../src/core/runtime/deployment-head.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
-import { DEPLOYMENT_PLAN_ID_PREFIX } from '../../src/core/runtime/deployment-plan.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
+} from '../../../quarantine/aws-controller/src/deployment-head.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
+import { DEPLOYMENT_PLAN_ID_PREFIX } from '../../../quarantine/aws-controller/src/deployment-plan.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   DEPLOYMENT_ACTION_ID_PREFIX,
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,
-} from '../../src/core/runtime/deployment-resource-binding.js';
+} from '../../../quarantine/aws-controller/src/deployment-resource-binding.js';
 
 /** @template T @param {T} value @returns {T} */
 function clone(value) {

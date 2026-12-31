@@ -5,7 +5,7 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import paths from '../../../src/core/lib/paths.js';
+import paths from '../../src/storage/paths.js';
 
 describe('Wharfie path creation', () => {
   test('creates a missing config hierarchy privately under a permissive umask', async () => {

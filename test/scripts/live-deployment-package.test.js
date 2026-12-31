@@ -37,7 +37,7 @@ import {
   capture,
   verify,
 } from '../../scripts/live-deployment-fixture-activities.js';
-import { getBuildTargetId } from '../../src/core/runtime/build-target.js';
+import { getBuildTargetId } from '../../src/contracts/build-target.js';
 import { REPO_ROOT } from '../../scripts/package-verification.js';
 import packageMetadata from '../../package.json' with { type: 'json' };
 import awsMetadata from '../../packages/aws/package.json' with { type: 'json' };

@@ -1,7 +1,7 @@
 import { describe, expect, test } from '@jest/globals';
 
-import * as ledgerFacade from '../../src/core/lib/db/tables/execution-ledger.js';
-import * as ledgerContract from '../../src/core/lib/ledger/execution-ledger-contract.js';
+import * as ledgerFacade from '../../src/ledger/execution-ledger.js';
+import * as ledgerContract from '../../src/ledger/records/execution-ledger-contract.js';
 
 describe('execution ledger contract facade', () => {
   test('preserves public status, error, constant, and function identity', () => {

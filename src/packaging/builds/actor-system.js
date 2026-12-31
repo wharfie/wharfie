@@ -1,19 +1,19 @@
 import BuildResourceGroup from './build-resource-group.js';
 import NodeBinary from './node-binary.js';
-import BuildResource from './build-resource.js';
+import BuildResource from '../bundle/build-resource.js';
 import CoreRuntimeDependenciesResource from './core-runtime-dependencies.js';
-import FunctionResource from './function-resource.js';
+import FunctionResource from '../bundle/function-resource.js';
 import SeaBuild, { PACKAGED_CLI_SPECIFIER } from './sea-build.js';
 import MacOSBinarySignature from './macos-binary-signature.js';
 import {
   getMacOSSigningCredentials,
   setMacOSSigningCredentials,
 } from './lib/macos-signing-credentials.js';
-import { assertCoreRuntimeDependencyTargetSupported } from './lib/core-runtime-dependency-asset.js';
-import operatorCli from './actor-system-cli/index.js';
-import { withResourceScope } from '../resource-scope.js';
-import { createResourceScope } from '../runtime-config.js';
-import { moduleNamespaceUrl } from '../../lib/module-namespace.js';
+import { assertCoreRuntimeDependencyTargetSupported } from '../../contracts/assets/core-runtime-dependency-asset.js';
+import operatorCli from '../../cli/packaged/index.js';
+import { withResourceScope } from '../bundle/resources/resource-scope.js';
+import { createResourceScope } from '../bundle/resources/runtime-config.js';
+import { moduleNamespaceUrl } from '../../host/module-namespace.js';
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,7 +45,7 @@ const actorSystemDir =
 /**
  * @typedef WharfieActorSystemProperties
  * @property {BuildTarget[] | function(): BuildTarget[]} targets - targets.
- * @property {import('./function.js').default[]} [functions] - functions.
+ * @property {import('../../execution/activities/function.js').default[]} [functions] - functions.
  * @property {{ entrypoint: string, export?: string }} [cli] - CLI entrypoint config.
  * @property {boolean} [includeMcp] - Bundle the optional stdio operator command.
  */
@@ -164,17 +164,17 @@ function resolveNodeBinaryVersion(nodeBinary, configuredVersion) {
 /**
  * @typedef WharfieActorSystemOptions
  * @property {string} name - name.
- * @property {import('./function.js').default[]} [functions] - functions.
+ * @property {import('../../execution/activities/function.js').default[]} [functions] - functions.
  * @property {Partial<import('./lib/macos-signing-credentials.js').MacOSSigningCredentials>} [macosSigningCredentials] - Ephemeral macOS signing credentials.
  * @property {string} [parent] - parent.
- * @property {import('../reconcilable.js').default.Status} [status] - status.
- * @property {WharfieActorSystemProperties & import('../../actors/typedefs.js').SharedProperties} properties - properties.
- * @property {import('../reconcilable.js').default[]} [dependsOn] - dependsOn.
- * @property {Object<string, import('../base-resource.js').default | import('../base-resource-group.js').default>} [resources] - resources.
+ * @property {import('../bundle/resources/reconcilable.js').default.Status} [status] - status.
+ * @property {WharfieActorSystemProperties & import('../bundle/resources/typedefs.js').SharedProperties} properties - properties.
+ * @property {import('../bundle/resources/reconcilable.js').default[]} [dependsOn] - dependsOn.
+ * @property {Object<string, import('../bundle/resources/base-resource.js').default | import('../bundle/resources/base-resource-group.js').default>} [resources] - resources.
  * @property {any} [stateDB] - Compatibility alias for the scoped state store.
  * @property {import('node:events').EventEmitter} [emitter] - Compatibility alias for the scoped telemetry emitter.
- * @property {import('../runtime-config.js').WharfieRuntimeConfig} [runtime] - Structured runtime configuration.
- * @property {{ path: string, input: import('../../runtime/application-revision.js').LockedInputDescriptor }} [dependencyLock] - Transient sealed dependency lock for target packaging.
+ * @property {import('../bundle/resources/runtime-config.js').WharfieRuntimeConfig} [runtime] - Structured runtime configuration.
+ * @property {{ path: string, input: import('../../contracts/application-revision.js').LockedInputDescriptor }} [dependencyLock] - Transient sealed dependency lock for target packaging.
  * @property {(progress: {version: string, downloadedBytes: number, totalBytes: number|null}) => unknown} [nodeDownloadProgress] - Optional throttled Node archive progress observer.
  */
 
@@ -281,13 +281,13 @@ class ActorSystem extends BuildResourceGroup {
   /**
    * @param {string|undefined} parent - parent.
    * @param {ResolvedBuildTarget} target - target.
-   * @returns {(import('../base-resource.js').default | import('../base-resource-group.js').default)[]} - Result.
+   * @returns {(import('../bundle/resources/base-resource.js').default | import('../bundle/resources/base-resource-group.js').default)[]} - Result.
    */
   _defineTargetResources(
     parent,
     { nodeVersion, platform, architecture, libc },
   ) {
-    /** @type {(import('../base-resource.js').default | import('../base-resource-group.js').default)[]} */
+    /** @type {(import('../bundle/resources/base-resource.js').default | import('../bundle/resources/base-resource-group.js').default)[]} */
     const resources = [];
     const node_binary = new NodeBinary({
       name: `${this.name}-node-binary-${nodeVersion}-${platform}-${architecture}`,
@@ -302,7 +302,7 @@ class ActorSystem extends BuildResourceGroup {
     const resolvedPlatform = /** @type {'darwin'|'linux'|'win32'} */ (platform);
     const resolvedArchitecture = /** @type {'arm64'|'x64'} */ (architecture);
     const resolvedLibc = /** @type {'glibc'} */ (libc);
-    /** @returns {import('../../runtime/build-target.js').BuildTarget} - Exact resolved target. */
+    /** @returns {import('../../contracts/build-target.js').BuildTarget} - Exact resolved target. */
     const buildTarget = () => ({
       nodeVersion: resolveNodeBinaryVersion(node_binary, nodeVersion),
       platform: resolvedPlatform,
@@ -318,7 +318,9 @@ class ActorSystem extends BuildResourceGroup {
       },
     });
     const targetFunctions = this.functions.map(
-      (/** @type {import('./function.js').default} */ func) => {
+      (
+        /** @type {import('../../execution/activities/function.js').default} */ func,
+      ) => {
         return new FunctionResource({
           name: `${this.name}-activity-${func.name}-${nodeVersion}-${platform}-${architecture}`,
           parent,
@@ -354,35 +356,24 @@ class ActorSystem extends BuildResourceGroup {
               : null;
           const packagedAppEntryPath = path.resolve(
             actorSystemDir,
-            'packaged-app-entry.js',
+            '../../cli/packaged/packaged-app-entry.js',
           );
           const runtimeCliPath = path.resolve(
             actorSystemDir,
-            'actor-system-cli',
+            '../../cli/packaged',
             this.get('includeMcp', false) ? 'with-mcp.js' : 'index.js',
           );
           const runtimeLedgerServicePath = path.resolve(
             actorSystemDir,
-            '..',
-            '..',
-            'runtime',
-            'services',
-            'ledger-service-command.js',
+            '../../cli/packaged/ledger-service-command.js',
           );
           const packagedAppStoragePath = path.resolve(
             actorSystemDir,
-            '..',
-            '..',
-            'runtime',
-            'packaged-app-storage.js',
+            '../../host/packaged-app-storage.js',
           );
           const localAppStorageContextPath = path.resolve(
             actorSystemDir,
-            '..',
-            '..',
-            'lib',
-            'config',
-            'local-app-storage-context.js',
+            '../../host/local-app-storage-context.js',
           );
           const developerCliLoader = developerCliEntrypoint()
             ? `const loadDeveloperCliModule = () => import(${JSON.stringify(
@@ -394,10 +385,7 @@ class ActorSystem extends BuildResourceGroup {
               import { preparePackagedCoreRuntimeDependencies } from ${JSON.stringify(
                 path.resolve(
                   actorSystemDir,
-                  '..',
-                  '..',
-                  'runtime',
-                  'core-runtime-dependencies.js',
+                  '../../host/core-runtime-dependencies.js',
                 ),
               )};
               import { runPackagedApp } from ${JSON.stringify(
@@ -455,7 +443,7 @@ class ActorSystem extends BuildResourceGroup {
           const activityAssets = targetFunctions.reduce(
             (
               /** @type {{ [x: string]: string; }} */ acc,
-              /** @type {import('./function-resource.js').default} */ func,
+              /** @type {import('../bundle/function-resource.js').default} */ func,
             ) => {
               acc[String(func.get('functionName'))] = func.get(
                 'singleExecutableAssetPath',
@@ -473,8 +461,8 @@ class ActorSystem extends BuildResourceGroup {
         functionAssetDigests: () => {
           return targetFunctions.reduce(
             (
-              /** @type {{ [x: string]: import('../../runtime/application-revision.js').Sha256Digest; }} */ acc,
-              /** @type {import('./function-resource.js').default} */ func,
+              /** @type {{ [x: string]: import('../../contracts/application-revision.js').Sha256Digest; }} */ acc,
+              /** @type {import('../bundle/function-resource.js').default} */ func,
             ) => {
               acc[String(func.get('functionName'))] = func.get(
                 'singleExecutableAssetDigest',
@@ -486,7 +474,7 @@ class ActorSystem extends BuildResourceGroup {
         },
       },
     });
-    /** @type {(import('../base-resource.js').default | import('../base-resource-group.js').default)[]} */
+    /** @type {(import('../bundle/resources/base-resource.js').default | import('../bundle/resources/base-resource-group.js').default)[]} */
     resources.push(
       node_binary,
       coreRuntimeDependencies,
@@ -511,10 +499,10 @@ class ActorSystem extends BuildResourceGroup {
 
   /**
    * @param {string|undefined} parent - parent.
-   * @returns {(import('../base-resource.js').default | import('../base-resource-group.js').default)[]} - Result.
+   * @returns {(import('../bundle/resources/base-resource.js').default | import('../bundle/resources/base-resource-group.js').default)[]} - Result.
    */
   defineActorSystemResources(parent) {
-    /** @type {(import('../base-resource.js').default | import('../base-resource-group.js').default)[]} */
+    /** @type {(import('../bundle/resources/base-resource.js').default | import('../bundle/resources/base-resource-group.js').default)[]} */
     const resources = [];
     this.get('targets', []).forEach(
       (/** @type {ResolvedBuildTarget} */ target) => {

@@ -3,12 +3,12 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
   createDomainSeparatedSha256Id,
-} from './content-id.js';
+} from '../../../src/contracts/content-id.js';
 import { AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_ID_PREFIX } from './deployment-aws-host-agent-contract.js';
 import {
   AWS_SINGLE_NODE_HOST_ACTIVATION_INTENT_ID_DOMAIN,
@@ -29,11 +29,11 @@ import {
 import {
   assertDeploymentInstanceId,
   PROVIDER_SCOPE_ID_PREFIX,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import { assertDeploymentIncarnationId } from './deployment-resource-binding.js';
-import { cloneBoundedJsonObject } from './json-value.js';
-import { assertLogicalId } from './logical-id.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+import { cloneBoundedJsonObject } from '../../../src/contracts/json-value.js';
+import { assertLogicalId } from '../../../src/contracts/logical-id.js';
+import { assertManifestIsSecretFree } from '../../../src/contracts/manifest-security.js';
 
 export const AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_FORMAT_TARGET_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_HOST_RETAINED_STORAGE_FORMAT_TARGET_KIND =

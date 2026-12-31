@@ -1,7 +1,7 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { macOSLoginSessionId } from '../../../src/core/runtime/services/macos-login-session.js';
+import { macOSLoginSessionId } from '../../src/service/macos-login-session.js';
 
 function observation(uid = 501, asid = 101) {
   const security = `\tsecurity context = {\n\t\tuid = ${uid}\n\t\tasid = ${asid}\n\t}`;

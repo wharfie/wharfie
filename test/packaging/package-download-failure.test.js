@@ -12,11 +12,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { removeOwnedTempRoot } from '../../run-jest.js';
+import { removeOwnedTempRoot } from '../run-jest.js';
 
-const cli = fileURLToPath(new URL('../../../bin/wharfie', import.meta.url));
+const cli = fileURLToPath(new URL('../../bin/wharfie', import.meta.url));
 const binary = new URL(
-  '../../../src/core/resources/builds/node-binary.js',
+  '../../src/packaging/builds/node-binary.js',
   import.meta.url,
 );
 

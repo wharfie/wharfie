@@ -7,11 +7,11 @@ import createDynamoDB, {
   assertDynamoDBTablePinnedForClient,
   describeDynamoDBTableForClient,
   pinDescribedDynamoDBTableForClient,
-} from '../../src/core/lib/db/adapters/dynamodb.js';
-import { validateAwsDynamoDBCoordinatorAuthorityTableTopology } from '../../src/core/runtime/dynamodb-coordinator-authority-topology-provider.js';
+} from '../../src/storage/adapters/dynamodb.js';
+import { validateAwsDynamoDBCoordinatorAuthorityTableTopology } from '../../src/ledger/dynamodb-coordinator-authority-topology-provider.js';
 import { createAwsProviderModule } from '../helpers/aws-provider.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').KeyCondition} KeyCondition */
+/** @typedef {import('../../src/storage/base.js').KeyCondition} KeyCondition */
 /** @typedef {{ TableName: string }} TableRequest */
 /** @typedef {{ RequestItems: NonNullable<import('@aws-sdk/lib-dynamodb').BatchWriteCommandInput['RequestItems']> }} BatchRequest */
 /** @typedef {{ TransactItems: NonNullable<import('@aws-sdk/lib-dynamodb').TransactWriteCommandInput['TransactItems']> }} TransactionRequest */

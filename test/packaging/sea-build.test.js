@@ -18,9 +18,9 @@ import {
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_PURPOSE,
   CORE_RUNTIME_DEPENDENCY_ROOT,
-} from '../../../src/core/resources/builds/lib/core-runtime-dependency-asset.js';
-import { digestFrozenDependencyClosurePlan } from '../../../src/core/resources/builds/lib/frozen-dependency-closure-plan.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
+} from '../../src/contracts/assets/core-runtime-dependency-asset.js';
+import { digestFrozenDependencyClosurePlan } from '../../src/contracts/assets/frozen-dependency-closure-plan.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
 
 const CHILD_PROCESS_IMPORT = 'node:child_process';
 const MISMATCHED_NODE_VERSION =
@@ -30,7 +30,7 @@ const NODE_SEA_SENTINEL_FUSE = Buffer.from(
   'ascii',
 );
 
-/** @param {string} value @returns {{digest: import('../../../src/core/runtime/application-revision.js').Sha256Digest, size: number}} */
+/** @param {string} value @returns {{digest: import('../../src/contracts/application-revision.js').Sha256Digest, size: number}} */
 const evidenceFor = (value) => ({
   digest: {
     algorithm: /** @type {'sha256'} */ ('sha256'),
@@ -57,7 +57,7 @@ function readInlineSourceMap(bundle) {
 
 describe('SeaBuild', () => {
   afterEach(() => {
-    jest.unstable_unmockModule('../../../src/core/lib/esbuild.js');
+    jest.unstable_unmockModule('../../src/packaging/bundle/esbuild.js');
     jest.resetModules();
     jest.restoreAllMocks();
   });
@@ -86,7 +86,7 @@ describe('SeaBuild', () => {
         ],
       }),
     );
-    jest.unstable_mockModule('../../../src/core/lib/esbuild.js', () => ({
+    jest.unstable_mockModule('../../src/packaging/bundle/esbuild.js', () => ({
       AWS_PROVIDER_EMBEDDING_POLICY: Object.freeze({
         PROVIDER_FREE: 'provider-free',
         EMBED_IF_AVAILABLE: 'embed-if-available',
@@ -99,11 +99,11 @@ describe('SeaBuild', () => {
     }));
 
     const { default: FunctionResource } =
-      await import('../../../src/core/resources/builds/function-resource.js');
+      await import('../../src/packaging/bundle/function-resource.js');
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const buildTarget =
-      /** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */ ({
+      /** @type {import('../../src/contracts/build-target.js').BuildTarget} */ ({
         nodeVersion: process.versions.node,
         platform: process.platform,
         architecture: process.arch,
@@ -171,9 +171,9 @@ describe('SeaBuild', () => {
 
   it('removes guarded module startup from both bundles without a warning', async () => {
     const { default: FunctionResource } =
-      await import('../../../src/core/resources/builds/function-resource.js');
+      await import('../../src/packaging/bundle/function-resource.js');
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const buildDir = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-guarded-startup-'),
@@ -229,7 +229,7 @@ describe('SeaBuild', () => {
       const source = `export default 'built'; // ${'x'.repeat(5_000_000)}\n`;
       await fsp.writeFile(path.join(root, 'large.js'), source);
       const seaBuildUrl = pathToFileURL(
-        path.resolve('src/core/resources/builds/sea-build.js'),
+        path.resolve('src/packaging/builds/sea-build.js'),
       ).href;
       const script = `
         import SeaBuild from ${JSON.stringify(seaBuildUrl)};
@@ -278,10 +278,10 @@ describe('SeaBuild', () => {
 
   it('canonicalizes private snapshot paths without weakening inspector source binding', async () => {
     const { default: ActorSystem } =
-      await import('../../../src/core/resources/builds/actor-system.js');
+      await import('../../src/packaging/builds/actor-system.js');
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
-    const inspector = await import('../../../scripts/sea-inspector.js');
+      await import('../../src/packaging/builds/sea-build.js');
+    const inspector = await import('../../scripts/sea-inspector.js');
     /** @type {string[]} */
     const roots = [];
     /** @param {string} label */
@@ -365,19 +365,19 @@ describe('SeaBuild', () => {
         /wharfie-inline-map-|revision-(?:alpha|beta)/,
       );
       const packagedAppEntryPath = path.resolve(
-        'src/core/resources/builds/packaged-app-entry.js',
+        'src/cli/packaged/packaged-app-entry.js',
       );
       const packagedAppEntry = await fsp.readFile(packagedAppEntryPath, 'utf8');
       expect(
         inspector.resolveSourceMapAnchor(left.sourceMap, {
-          sourceSuffix: 'src/core/resources/builds/packaged-app-entry.js',
+          sourceSuffix: 'src/cli/packaged/packaged-app-entry.js',
           anchor: 'await runDeveloperCli(developerCliModule, {',
           expectedSourceContent: packagedAppEntry,
         }),
       ).toEqual(
         expect.objectContaining({
           source: expect.stringMatching(
-            /src\/core\/resources\/builds\/packaged-app-entry\.js$/,
+            /src\/cli\/packaged\/packaged-app-entry\.js$/,
           ),
         }),
       );
@@ -400,7 +400,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
 
     const build = new SeaBuild({
       name: 'no-sea-fallback',
@@ -432,7 +432,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
 
     const build = new SeaBuild({
       name: 'mismatched-node-version',
@@ -491,14 +491,14 @@ describe('SeaBuild', () => {
         status: 0,
       })),
     }));
-    jest.unstable_mockModule('../../../src/core/lib/cmd.js', () => ({
+    jest.unstable_mockModule('../../src/packaging/builds/cmd.js', () => ({
       execFile,
       runCmd: jest.fn(),
     }));
     jest.unstable_mockModule('postject', () => ({ inject }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const tmpRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-sea-exec-argv-'),
     );
@@ -676,14 +676,14 @@ describe('SeaBuild', () => {
           status: 0,
         })),
       }));
-      jest.unstable_mockModule('../../../src/core/lib/cmd.js', () => ({
+      jest.unstable_mockModule('../../src/packaging/builds/cmd.js', () => ({
         execFile,
         runCmd,
       }));
       jest.unstable_mockModule('postject', () => ({ inject }));
 
       const { default: SeaBuild } =
-        await import('../../../src/core/resources/builds/sea-build.js');
+        await import('../../src/packaging/builds/sea-build.js');
       const tmpRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), `wharfie-sea-nested-fuse-${platform}-`),
       );
@@ -818,7 +818,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const originalBuildDir = SeaBuild.BUILD_DIR;
     const originalBinariesDir = SeaBuild.BINARIES_DIR;
     const tmpRoot = await fsp.mkdtemp(
@@ -883,7 +883,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const originalBuildDir = SeaBuild.BUILD_DIR;
     const originalBinariesDir = SeaBuild.BINARIES_DIR;
     const tmpRoot = await fsp.mkdtemp(
@@ -968,7 +968,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const originalBuildDir = SeaBuild.BUILD_DIR;
     const originalBinariesDir = SeaBuild.BINARIES_DIR;
     const tmpRoot = await fsp.mkdtemp(
@@ -1038,7 +1038,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const originalBuildDir = SeaBuild.BUILD_DIR;
     const originalBinariesDir = SeaBuild.BINARIES_DIR;
     const tmpRoot = await fsp.mkdtemp(
@@ -1103,7 +1103,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const originalBuildDir = SeaBuild.BUILD_DIR;
     const originalBinariesDir = SeaBuild.BINARIES_DIR;
     const tmpRoot = await fsp.mkdtemp(
@@ -1175,9 +1175,9 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const { default: NodeBinary } =
-      await import('../../../src/core/resources/builds/node-binary.js');
+      await import('../../src/packaging/builds/node-binary.js');
     const originalBuildDir = SeaBuild.BUILD_DIR;
     const originalBinariesDir = SeaBuild.BINARIES_DIR;
     const tmpRoot = await fsp.mkdtemp(
@@ -1294,7 +1294,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const originalBuildDir = SeaBuild.BUILD_DIR;
     const originalBinariesDir = SeaBuild.BINARIES_DIR;
     const tmpRoot = await fsp.mkdtemp(
@@ -1376,7 +1376,7 @@ describe('SeaBuild', () => {
     }));
 
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const originalBuildDir = SeaBuild.BUILD_DIR;
     const originalBinariesDir = SeaBuild.BINARIES_DIR;
     const tmpRoot = await fsp.mkdtemp(
@@ -1495,7 +1495,7 @@ describe('SeaBuild', () => {
 
   it('bundles the running Wharfie app API instead of an app-local copy', async () => {
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const tmpRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-sea-runtime-alias-'),
     );
@@ -1568,9 +1568,9 @@ describe('SeaBuild', () => {
 
   it('embeds the native program once without duplicating it in the SEA source map', async () => {
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const { writeNativeSources } =
-      await import('../../../src/cli/app/native-adapters.js');
+      await import('../../src/packaging/revision/native-adapters.js');
     const root = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-native-map-'),
     );
@@ -1609,7 +1609,7 @@ describe('SeaBuild', () => {
 
   it('never reads an external source map named by an input module', async () => {
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const tmpRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-sea-config-leak-'),
     );
@@ -1666,7 +1666,7 @@ describe('SeaBuild', () => {
 
   it('seals assets in canonical order and records their exact digests', async () => {
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const tmpRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-sea-assets-'),
     );
@@ -1731,14 +1731,14 @@ describe('SeaBuild', () => {
 
   it('seals a matched core LMDB receipt and archive as one target-bound pair', async () => {
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const tmpRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-sea-core-assets-'),
     );
     const buildDir = path.join(tmpRoot, 'build');
     const manifestPath = path.join(tmpRoot, 'core-manifest.json');
     const archivePath = path.join(tmpRoot, 'core-archive.tgz');
-    /** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */
+    /** @type {import('../../src/contracts/build-target.js').BuildTarget} */
     const target = {
       nodeVersion: process.versions.node,
       platform: /** @type {'darwin'|'linux'|'win32'} */ (process.platform),
@@ -1870,7 +1870,7 @@ describe('SeaBuild', () => {
 
   it('rejects an asset mutated after its expected digest was recorded', async () => {
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const tmpRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-sea-asset-mutation-'),
     );
@@ -1912,7 +1912,7 @@ describe('SeaBuild', () => {
 
   it('rejects symbolic-link asset sources', async () => {
     const { default: SeaBuild } =
-      await import('../../../src/core/resources/builds/sea-build.js');
+      await import('../../src/packaging/builds/sea-build.js');
     const tmpRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-sea-asset-symlink-'),
     );
@@ -1969,7 +1969,7 @@ describe('SeaBuild', () => {
     'rejects %s before reading asset bytes',
     async (_label, invalidAssets, digests, error) => {
       const { default: SeaBuild } =
-        await import('../../../src/core/resources/builds/sea-build.js');
+        await import('../../src/packaging/builds/sea-build.js');
       const tmpRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'wharfie-sea-asset-invalid-'),
       );

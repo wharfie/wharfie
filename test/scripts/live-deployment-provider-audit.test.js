@@ -2,23 +2,23 @@ import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 
 import { createLiveDeploymentCleanupChildAuditor } from '../../scripts/live-deployment-audit-child.js';
 import { createLiveDeploymentCleanupAuditor } from '../../scripts/live-deployment-provider-audit.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { getAwsSingleNodeDeploymentInventoryFilters } from '../../src/core/runtime/providers/aws/ownership.js';
-import { createAwsSingleNodeRunInstancesClientToken } from '../../src/core/runtime/providers/aws/resource-identity.js';
-import { AWS_UNTRACKED_ID_LIMIT } from '../../src/core/runtime/providers/aws/single-node-inventory.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../../src/deployment/deployment-provider-scope.js';
+import { getAwsSingleNodeDeploymentInventoryFilters } from '../../src/deployment/providers/aws/ownership.js';
+import { createAwsSingleNodeRunInstancesClientToken } from '../../src/deployment/providers/aws/resource-identity.js';
+import { AWS_UNTRACKED_ID_LIMIT } from '../../src/deployment/providers/aws/single-node-inventory.js';
 import {
   createAwsDeletionRecord,
   createAwsProvisionedResourceRecord,
   createAwsProvisioningMutationAttempt,
-} from '../../src/core/runtime/providers/aws/single-node-journal-evidence.js';
-import { resolveAwsSingleNodePlan } from '../../src/core/runtime/providers/aws/single-node-plan.js';
-import { createAwsSingleNodeProvisioningIntent } from '../../src/core/runtime/providers/aws/single-node-provisioning-intent.js';
-import { HetznerApiError } from '../../src/core/runtime/providers/hetzner/api-client.js';
-import { getHetznerDeploymentLabelSelector } from '../../src/core/runtime/providers/hetzner/ownership.js';
-import { createHetznerProvisioningMutationAttempt } from '../../src/core/runtime/providers/hetzner/single-node-provisioning.js';
-import { createSingleNodeDeploymentDesired } from '../../src/core/runtime/single-node-deployment-desired.js';
-import { createSingleNodeDeploymentIntent } from '../../src/core/runtime/single-node-deployment-intent.js';
+} from '../../src/deployment/providers/aws/single-node-journal-evidence.js';
+import { resolveAwsSingleNodePlan } from '../../src/deployment/providers/aws/single-node-plan.js';
+import { createAwsSingleNodeProvisioningIntent } from '../../src/deployment/providers/aws/single-node-provisioning-intent.js';
+import { HetznerApiError } from '../../src/deployment/providers/hetzner/api-client.js';
+import { getHetznerDeploymentLabelSelector } from '../../src/deployment/providers/hetzner/ownership.js';
+import { createHetznerProvisioningMutationAttempt } from '../../src/deployment/providers/hetzner/single-node-provisioning.js';
+import { createSingleNodeDeploymentDesired } from '../../src/deployment/single-node-deployment-desired.js';
+import { createSingleNodeDeploymentIntent } from '../../src/deployment/single-node-deployment-intent.js';
 import {
   advanceSingleNodeDeploymentJournal,
   completeSingleNodeDeploymentMutation,
@@ -29,12 +29,12 @@ import {
   recordSingleNodeDeploymentAwsComputeObservation,
   recordSingleNodeDeploymentAwsUntrackedIds,
   recordSingleNodeDeploymentDeletion,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
   createSingleNodeStatusInitialJournal,
-} from '../runtime/fixtures/single-node-status-fixture.js';
+} from '../deployment/fixtures/single-node-status-fixture.js';
 
 const DATA_ROOT = '/private/live-acceptance/controller';
 const AWS_SCOPE = createAwsProviderScope({

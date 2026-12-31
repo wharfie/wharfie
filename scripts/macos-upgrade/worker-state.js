@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { assertApplicationRevisionId } from '../../src/core/runtime/application-revision.js';
+import { assertApplicationRevisionId } from '../../src/contracts/application-revision.js';
 
 /** Captured output must describe the present, not an earlier attempt. */
 export const OBSERVATION_MAX_AGE_MS = 10 * 60_000;

@@ -3,8 +3,11 @@
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
-import { createCanonicalJsonSha256Id, sha256Base64Url } from './content-id.js';
+} from '../../../src/contracts/canonical-order.js';
+import {
+  createCanonicalJsonSha256Id,
+  sha256Base64Url,
+} from '../../../src/contracts/content-id.js';
 import {
   getAwsSingleNodeDefaultIpv4RouteProviderResourceId,
   getAwsSingleNodeDefaultIpv4RouteStateDigest,
@@ -33,8 +36,8 @@ import { getAwsSingleNodeSubnetStateDigest } from './deployment-aws-subnet-resou
 import { getAwsSingleNodeVpcStateDigest } from './deployment-aws-vpc-resource.js';
 import { validateDeploymentHead } from './deployment-head.js';
 import { validateDeploymentPlanContext } from './deployment-plan.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import {
   createDeploymentResourceBinding,
   validateOwnershipNonce,

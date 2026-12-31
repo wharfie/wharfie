@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, jest } from '@jest/globals';
-import { createPackagedDeploymentCommand } from '../../src/core/resources/builds/actor-system-cli/control_cmds/deployment.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import { createPackagedDeploymentCommand } from '../../src/cli/packaged/control_cmds/deployment.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 import {
   abandonSingleNodeDeploymentReleaseUpdate,
   advanceSingleNodeDeploymentJournal,
@@ -9,9 +9,9 @@ import {
   recordSingleNodeDeploymentActivation,
   settleSingleNodeDeploymentReleaseTransition,
   validateSingleNodeDeploymentJournalSuccessor,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
-import { createSingleNodeRemoteExecutor } from '../../src/core/runtime/single-node-remote-exec.js';
-import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../src/core/runtime/single-node-runtime-account.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
+import { createSingleNodeRemoteExecutor } from '../../src/deployment/single-node-remote-exec.js';
+import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../src/deployment/single-node-runtime-account.js';
 import {
   activationEvidence,
   createHealthySingleNodeServiceStatus,

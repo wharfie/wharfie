@@ -14,12 +14,12 @@ import { constants, tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { prepareApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
-import { loadApp } from '../../../src/cli/app/load-app.js';
+import { prepareApplicationRevision } from '../../src/packaging/revision/compile-application-revision.js';
+import { loadApp } from '../../src/packaging/revision/load-app.js';
 import {
   compileNativeProgram,
   hasCompiler,
-} from '../../helpers/native-program.js';
+} from '../helpers/native-program.js';
 
 jest.setTimeout(60_000);
 

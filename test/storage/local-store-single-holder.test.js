@@ -19,10 +19,10 @@ import { afterEach, describe, expect, test } from '@jest/globals';
 import {
   createControlDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../src/core/lib/config/db.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { takeoverCoordinatorAuthority } from '../../src/core/runtime/operator/coordinator-authority-command.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
+} from '../../src/storage/db.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
+import { takeoverCoordinatorAuthority } from '../../src/operator/coordinator-authority-command.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
 
 // At most one process holds a local store's LMDB environment. Every other
 // process reads through it, or is refused before any native open. These

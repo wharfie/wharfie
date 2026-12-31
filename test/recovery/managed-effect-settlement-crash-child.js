@@ -3,16 +3,16 @@
 import { closeSync, fsyncSync, openSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import { createApplicationStateDBClient } from '../../src/core/lib/config/db.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLedgerServiceOwnership } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { MANAGED_EFFECT_OUTCOME_PAYLOAD_SCHEMA } from '../../src/core/lib/ledger/execution-ledger-contract.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
-import { createBuiltinManagedEffectRecoveryCatalog } from '../../src/core/runtime/effects/builtin-catalog.js';
-import { recoverStoppedManagedEffects } from '../../src/core/runtime/managed-effect.js';
-import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import { createApplicationStateDBClient } from '../../src/storage/db.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLedgerServiceOwnership } from '../../src/ledger/ledger-service-lifecycle.js';
+import { MANAGED_EFFECT_OUTCOME_PAYLOAD_SCHEMA } from '../../src/ledger/records/execution-ledger-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/ledger/destinations/application-state-effect.js';
+import { createBuiltinManagedEffectRecoveryCatalog } from '../../src/execution/builtin-catalog.js';
+import { recoverStoppedManagedEffects } from '../../src/execution/managed-effect.js';
+import { acquireLocalLedgerServiceSession } from '../../src/service/ledger-service.js';
 
 const FIXTURE_ENV = 'WHARFIE_SETTLEMENT_CRASH_FIXTURE';
 const Boundary = Object.freeze({

@@ -20,7 +20,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from '@jest/globals';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
 
 /** @type {string[]} */
 const temporaryDirectories = [];
@@ -33,10 +33,8 @@ const supportsDefaultAclProbe =
 
 /** @param {string} directory @param {boolean} readOnly */
 function runFreshNativeModeProbe(directory, readOnly) {
-  const adapter = new URL(
-    '../../src/core/lib/db/adapters/lmdb.js',
-    import.meta.url,
-  ).href;
+  const adapter = new URL('../../src/storage/adapters/lmdb.js', import.meta.url)
+    .href;
   const script = `
     import assert from 'node:assert/strict';
     import {existsSync,statSync} from 'node:fs';
@@ -259,7 +257,7 @@ describe('LMDB read-only observer mode', () => {
     const controlPath = mkdtempSync(join(tmpdir(), 'wharfie-lmdb-read-only-'));
     temporaryDirectories.push(controlPath);
     const writer = createLMDB({ path: controlPath });
-    /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
+    /** @type {import('../../src/storage/base.js').DBClient | undefined} */
     let reader;
     try {
       await writer.put({
@@ -338,7 +336,7 @@ describe('LMDB read-only observer mode', () => {
     const controlPath = mkdtempSync(join(tmpdir(), 'wharfie-lmdb-read-only-'));
     temporaryDirectories.push(controlPath);
     const writer = createLMDB({ path: controlPath });
-    /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
+    /** @type {import('../../src/storage/base.js').DBClient | undefined} */
     let reader;
     try {
       await writer.put({

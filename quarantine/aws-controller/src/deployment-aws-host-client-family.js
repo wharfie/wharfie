@@ -1,8 +1,8 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- This boundary owns one exact host-only SDK lifetime behind the V67 and V70 adapters. */
 
-import { getRegisteredAwsProviderBindings } from './aws-provider-module.js';
+import { getRegisteredAwsProviderBindings } from '../../../src/host/aws-provider-module.js';
 
-import BaseAWS from '../lib/aws/base.js';
+import BaseAWS from '../../../src/host/aws-base.js';
 import { createAwsSingleNodeHostActivationAuthorityAdapter } from './deployment-aws-host-activation-authority.js';
 import { openAwsSingleNodeHostInstanceCredentialSource } from './deployment-aws-host-instance-credentials.js';
 import { createAwsSingleNodeHostRuntimeIdentityAdapter } from './deployment-aws-host-runtime-identity.js';
@@ -13,7 +13,7 @@ import {
 import {
   assertDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 
 /** @typedef {import('@aws-sdk/client-sts').STSClient} AwsSTSClient */
 /** @typedef {import('@aws-sdk/client-dynamodb').DynamoDBClient} AwsDynamoDBClient */
@@ -89,7 +89,7 @@ function isPlainObject(value) {
  * Reject inherited, accessor-backed, hidden, symbol, and extra opener input
  * before constructing a credential source or SDK client.
  * @param {unknown} value - Candidate exact opener options.
- * @returns {{providerScope: Readonly<import('./deployment-provider-scope.js').AwsProviderScope>, deploymentInstanceId: string}} - Canonical bound options.
+ * @returns {{providerScope: Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope>, deploymentInstanceId: string}} - Canonical bound options.
  */
 function validateOpenOptions(value) {
   if (!isPlainObject(value)) throw new TypeError(INVALID_OPEN_OPTIONS);
@@ -165,7 +165,7 @@ function discardCapability(capability, receiver) {
  * EC2 instance metadata provider with IMDSv1 fallback disabled; the operator
  * default credential chain is never consulted.
  * @param {unknown} options - Exact `{providerScope,deploymentInstanceId}` options.
- * @returns {Readonly<{providerScope: Readonly<import('./deployment-provider-scope.js').AwsProviderScope>, runtimeIdentity: Readonly<{observe: Function, validateEvidence: Function}>, activationAuthority: Readonly<{readAuthorizedRequest: Function, authorizeRequest: Function}>, artifactStorage: Readonly<{getObject: Function}>, close: () => Promise<void>}>} - Owned host client family.
+ * @returns {Readonly<{providerScope: Readonly<import('../../../src/deployment/deployment-provider-scope.js').AwsProviderScope>, runtimeIdentity: Readonly<{observe: Function, validateEvidence: Function}>, activationAuthority: Readonly<{readAuthorizedRequest: Function, authorizeRequest: Function}>, artifactStorage: Readonly<{getObject: Function}>, close: () => Promise<void>}>} - Owned host client family.
  */
 export function openAwsSingleNodeHostClientFamily(options) {
   const { providerScope, deploymentInstanceId } = validateOpenOptions(options);

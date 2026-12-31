@@ -1,23 +1,23 @@
-import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
-import { createLocalApplicationActivationTransitionId } from '../../lib/db/tables/local-application-activation.js';
-import { inspectScheduleHandoff } from '../../lib/db/tables/local-schedule-handoff.js';
+import { createCoordinatorQuiescenceBarrier } from '../../ledger/coordinator-quiescence-barrier.js';
+import { createLocalApplicationActivationTransitionId } from '../../ledger/local-application-activation.js';
+import { inspectScheduleHandoff } from '../../ledger/local-schedule-handoff.js';
 import {
   admissionRequestId,
   localPause,
   selectedLocalRevision,
-} from '../../lib/ledger/local-admission.js';
-import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
-import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
-import { sendResidentAdmissionChange } from '../operator/local-admission-command.js';
-import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
+} from '../../ledger/records/local-admission.js';
+import { RunStatus } from '../../ledger/records/execution-ledger-contract.js';
+import { resolveManifestScheduleBindings } from '../../execution/manifest-schedule-binding.js';
+import { sendResidentAdmissionChange } from '../../operator/local-admission-command.js';
+import { inspectLocalApplicationQuiescence } from '../local-application-quiescence.js';
 import { identifyDrain, managedClose } from './systemd-drain-fence.js';
 
 /**
  * @typedef {{artifactId: string, revisionId: string}} Release
  * @typedef {Readonly<Record<string, any>>} Activation
- * @typedef {import('../../lib/ledger/local-admission.js').AdmissionChange} Change
- * @typedef {import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} Pair
- * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string}} Context
+ * @typedef {import('../../ledger/records/local-admission.js').AdmissionChange} Change
+ * @typedef {import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} Pair
+ * @typedef {{db: import('../../storage/base.js').DBClient, tableName: string}} Context
  * @typedef {{activation: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>, coordinator: Readonly<Record<string, Function>>, ledger: {listRuns: Function, getRun: Function}, control: Context, suspendControl: () => Promise<void>}} DrainRuntime
  */
 

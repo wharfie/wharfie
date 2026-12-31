@@ -3,11 +3,11 @@
 
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 
-import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
-import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../src/core/runtime/deployment-resource-graph.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { AWS_SINGLE_NODE_RESOURCE_GRAPH } from '../../../quarantine/aws-controller/src/deployment-resource-graph.js';
 
 const ROUTER_IMPORT =
-  '../../src/core/runtime/deployment-aws-resource-router.js';
+  '../../../quarantine/aws-controller/src/deployment-aws-resource-router.js';
 /** @type {ReadonlyArray<'executeAction'|'verifySettlement'>} */
 const ROUTER_METHODS = Object.freeze(['executeAction', 'verifySettlement']);
 
@@ -35,107 +35,112 @@ const FACTORY_DEFINITIONS = Object.freeze([
     factoryId: 'managedArtifact',
     clientKey: 'managedArtifact',
     modulePath:
-      '../../src/core/runtime/deployment-aws-managed-artifact-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-managed-artifact-resource.js',
     exportName: 'createAwsSingleNodeManagedArtifactResource',
   }),
   Object.freeze({
     factoryId: 'volume',
     clientKey: 'volume',
-    modulePath: '../../src/core/runtime/deployment-aws-volume-resource.js',
+    modulePath:
+      '../../../quarantine/aws-controller/src/deployment-aws-volume-resource.js',
     exportName: 'createAwsSingleNodeVolumeResource',
   }),
   Object.freeze({
     factoryId: 'vpc',
     clientKey: 'network',
-    modulePath: '../../src/core/runtime/deployment-aws-vpc-resource.js',
+    modulePath:
+      '../../../quarantine/aws-controller/src/deployment-aws-vpc-resource.js',
     exportName: 'createAwsSingleNodeVpcResource',
   }),
   Object.freeze({
     factoryId: 'internetGateway',
     clientKey: 'network',
     modulePath:
-      '../../src/core/runtime/deployment-aws-internet-gateway-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-internet-gateway-resource.js',
     exportName: 'createAwsSingleNodeInternetGatewayResource',
   }),
   Object.freeze({
     factoryId: 'internetGatewayAttachment',
     clientKey: 'network',
     modulePath:
-      '../../src/core/runtime/deployment-aws-internet-gateway-attachment-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-internet-gateway-attachment-resource.js',
     exportName: 'createAwsSingleNodeInternetGatewayAttachmentResource',
   }),
   Object.freeze({
     factoryId: 'subnet',
     clientKey: 'network',
-    modulePath: '../../src/core/runtime/deployment-aws-subnet-resource.js',
+    modulePath:
+      '../../../quarantine/aws-controller/src/deployment-aws-subnet-resource.js',
     exportName: 'createAwsSingleNodeSubnetResource',
   }),
   Object.freeze({
     factoryId: 'routeTable',
     clientKey: 'network',
-    modulePath: '../../src/core/runtime/deployment-aws-route-table-resource.js',
+    modulePath:
+      '../../../quarantine/aws-controller/src/deployment-aws-route-table-resource.js',
     exportName: 'createAwsSingleNodeRouteTableResource',
   }),
   Object.freeze({
     factoryId: 'defaultIpv4Route',
     clientKey: 'network',
     modulePath:
-      '../../src/core/runtime/deployment-aws-default-ipv4-route-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-default-ipv4-route-resource.js',
     exportName: 'createAwsSingleNodeDefaultIpv4RouteResource',
   }),
   Object.freeze({
     factoryId: 'subnetRouteTableAssociation',
     clientKey: 'network',
     modulePath:
-      '../../src/core/runtime/deployment-aws-subnet-route-table-association-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-subnet-route-table-association-resource.js',
     exportName: 'createAwsSingleNodeSubnetRouteTableAssociationResource',
   }),
   Object.freeze({
     factoryId: 'securityGroup',
     clientKey: 'network',
     modulePath:
-      '../../src/core/runtime/deployment-aws-security-group-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-security-group-resource.js',
     exportName: 'createAwsSingleNodeSecurityGroupResource',
   }),
   Object.freeze({
     factoryId: 'runtimeRole',
     clientKey: 'runtimeIdentity',
     modulePath:
-      '../../src/core/runtime/deployment-aws-runtime-role-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-runtime-role-resource.js',
     exportName: 'createAwsSingleNodeRuntimeRoleResource',
   }),
   Object.freeze({
     factoryId: 'runtimeRolePolicy',
     clientKey: 'runtimeIdentity',
     modulePath:
-      '../../src/core/runtime/deployment-aws-runtime-role-policy-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-runtime-role-policy-resource.js',
     exportName: 'createAwsSingleNodeRuntimeRolePolicyResource',
   }),
   Object.freeze({
     factoryId: 'instanceProfile',
     clientKey: 'runtimeIdentity',
     modulePath:
-      '../../src/core/runtime/deployment-aws-instance-profile-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-instance-profile-resource.js',
     exportName: 'createAwsSingleNodeInstanceProfileResource',
   }),
   Object.freeze({
     factoryId: 'instanceProfileRoleAssociation',
     clientKey: 'runtimeIdentity',
     modulePath:
-      '../../src/core/runtime/deployment-aws-instance-profile-role-association-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-instance-profile-role-association-resource.js',
     exportName: 'createAwsSingleNodeInstanceProfileRoleAssociationResource',
   }),
   Object.freeze({
     factoryId: 'node',
     clientKey: 'node',
-    modulePath: '../../src/core/runtime/deployment-aws-node-resource.js',
+    modulePath:
+      '../../../quarantine/aws-controller/src/deployment-aws-node-resource.js',
     exportName: 'createAwsSingleNodeNodeResource',
   }),
   Object.freeze({
     factoryId: 'volumeAttachment',
     clientKey: 'volumeAttachment',
     modulePath:
-      '../../src/core/runtime/deployment-aws-volume-attachment-resource.js',
+      '../../../quarantine/aws-controller/src/deployment-aws-volume-attachment-resource.js',
     exportName: 'createAwsSingleNodeVolumeAttachmentResource',
   }),
 ]);

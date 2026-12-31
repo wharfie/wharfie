@@ -1,8 +1,8 @@
 import { Command, InvalidArgumentError } from 'commander';
-import { LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE } from '../local-store-host.js';
+import { LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE } from '../storage/local-store-host.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import { readOperatorStatus } from './operator-status.js';
-import { renderTerminalSafeJson } from './terminal-safe-json.js';
+import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
 
 const DIRECTORY_MAX_BYTES = 4096;
 

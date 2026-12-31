@@ -1,6 +1,6 @@
 import envPaths from 'env-paths';
 import { promises } from 'node:fs';
-import { assertMayCreateLocalStore } from './db/lmdb-holder-lock.js';
+import { assertMayCreateLocalStore } from './lmdb-holder-lock.js';
 
 const paths = envPaths('wharfie');
 const PRIVATE_DIRECTORY_MODE = 0o700;

@@ -16,8 +16,8 @@
   },
   "include": [
     "src/app.d.ts",
-    "src/core/**/*.js",
-    "src/cli/**/*.js",
+    "src/**/*.js",
+    "quarantine/**/*.js",
     "examples/**/*.js",
     "packages/aws/**/*.js",
     "scripts/check-layout.js",

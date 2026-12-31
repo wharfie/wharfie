@@ -3,22 +3,25 @@
 import {
   CoordinatorQuiescenceBarrierState,
   assertCoordinatorQuiescenceBarrierSnapshot,
-} from '../lib/db/tables/coordinator-quiescence-barrier.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../lib/db/tables/application-state-authority.js';
-import { assertCoordinatorAuthorityToken } from '../lib/db/tables/coordinator-authority.js';
+} from '../ledger/coordinator-quiescence-barrier.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../ledger/destinations/application-state-authority.js';
+import { assertCoordinatorAuthorityToken } from '../ledger/coordinator-authority.js';
 import {
   assertDomainSeparatedSha256Id,
   assertSha256Base64Url,
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from './content-id.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
-import { normalizeApplicationStateDestination } from './effects/application-state.js';
+} from '../contracts/content-id.js';
+import { sortCanonicalJsonValue } from '../contracts/canonical-order.js';
+import { normalizeApplicationStateDestination } from '../ledger/destinations/application-state-effect.js';
 import {
   assertSettledApplicationStateHistory,
   validateApplicationStateHistoryCheckpoint,
 } from './application-state-history-checkpoint.js';
-import { cloneBoundedJsonObject, cloneJsonObject } from './json-value.js';
+import {
+  cloneBoundedJsonObject,
+  cloneJsonObject,
+} from '../contracts/json-value.js';
 
 export const APPLICATION_STATE_SNAPSHOT_REFERENCE_SCHEMA_VERSION = 1;
 export const APPLICATION_STATE_SNAPSHOT_REFERENCE_KIND =

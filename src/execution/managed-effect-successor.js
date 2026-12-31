@@ -4,14 +4,14 @@ import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolComponentFrame,
-} from './activity-protocol.js';
-import { cloneJsonObject } from './json-value.js';
-import { hasSameCanonicalJson } from '../lib/ledger/execution-ledger-contract.js';
+} from '../contracts/activity-protocol.js';
+import { cloneJsonObject } from '../contracts/json-value.js';
+import { hasSameCanonicalJson } from '../ledger/records/execution-ledger-contract.js';
 import {
   MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID,
   createManagedEffectSuccessorRequestDigest,
   normalizeManagedEffectSuccessorAuthorization,
-} from '../lib/ledger/managed-effect-successor-contract.js';
+} from '../ledger/records/managed-effect-successor-contract.js';
 
 const DEFAULT_ACTOR = Object.freeze({
   kind: 'runtime',
@@ -27,7 +27,7 @@ const SUCCESSOR_UNCERTAINTY_REASON = Object.freeze({
 
 /**
  * @param {unknown} value - Candidate ledger API.
- * @returns {import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} - Dedicated successor-capable ledger.
+ * @returns {import('../ledger/execution-ledger.js').ExecutionLedgerStore} - Dedicated successor-capable ledger.
  */
 function requireSuccessorLedger(value) {
   const ledger = /** @type {Record<string, any>} */ (value);
@@ -44,7 +44,7 @@ function requireSuccessorLedger(value) {
       'Managed-effect successor execution requires the dedicated V10 ledger lifecycle.',
     );
   }
-  return /** @type {import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} */ (
+  return /** @type {import('../ledger/execution-ledger.js').ExecutionLedgerStore} */ (
     value
   );
 }
@@ -182,7 +182,7 @@ function normalizeTargetState(view, authorization) {
 }
 
 /**
- * @param {import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger - Durable ledger.
+ * @param {import('../ledger/execution-ledger.js').ExecutionLedgerStore} ledger - Durable ledger.
  * @param {Record<string, any>} authorization - Expected target authority.
  * @returns {Promise<ReturnType<typeof normalizeTargetState>>} - Fresh verified target state.
  */
@@ -301,7 +301,7 @@ function validateStartedDelivery(delivery, authorization, request) {
 }
 
 /**
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, authorization: Record<string, any>, actor: {kind: string, id: string}}} options - Target-only interruption inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, authorization: Record<string, any>, actor: {kind: string, id: string}}} options - Target-only interruption inputs.
  * @returns {Promise<Record<string, any>>} - Verified retained outcome after an interruption decision.
  */
 async function interruptStartedSuccessor(options) {
@@ -348,7 +348,7 @@ async function interruptStartedSuccessor(options) {
 }
 
 /**
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, authorization: Record<string, any>, actor: {kind: string, id: string}, outcome: Record<string, any>}} options - Target-only terminal commit inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, authorization: Record<string, any>, actor: {kind: string, id: string}, outcome: Record<string, any>}} options - Target-only terminal commit inputs.
  * @returns {Promise<Record<string, any>>} - Verified terminal or blocked outcome.
  */
 async function commitStartedSuccessorOutcome(options) {
@@ -434,7 +434,7 @@ async function commitStartedSuccessorOutcome(options) {
 
 /**
  * @param {unknown} value - Candidate target-only executor inputs.
- * @returns {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, authorization: Record<string, any>, request: Record<string, any>, catalog?: Record<string, any>, actor: {kind: string, id: string}, createFencingToken: () => string}} - Validated executor inputs.
+ * @returns {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, authorization: Record<string, any>, request: Record<string, any>, catalog?: Record<string, any>, actor: {kind: string, id: string}, createFencingToken: () => string}} - Validated executor inputs.
  */
 function normalizeExecutorOptions(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -485,7 +485,7 @@ function normalizeExecutorOptions(value) {
  * Execute one effect-only successor without loading or replaying its source
  * application activity. The only adapter entry is immediately after the
  * dedicated atomic start transition creates both STARTED attempt and effect.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, authorization: Record<string, any>, request: Record<string, any>, catalog?: Record<string, any>, actor?: {kind: string, id: string}, createFencingToken?: () => string}} options - Target-only execution authority.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, authorization: Record<string, any>, request: Record<string, any>, catalog?: Record<string, any>, actor?: {kind: string, id: string}, createFencingToken?: () => string}} options - Target-only execution authority.
  * @returns {Promise<{authorization: Record<string, any>, outcome: Record<string, any>}>} - Durable target outcome.
  */
 export async function executeManagedEffectSuccessorRun(options) {
@@ -642,7 +642,7 @@ export async function executeManagedEffectSuccessorRun(options) {
  * Conservatively stop a retained target after an owner has confirmed the
  * prior successor process is gone. This routine deliberately never invokes
  * the adapter; reconciliation from destination truth is a later operation.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, actor?: {kind: string, id: string}}} options - Source-free retained target recovery inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, actor?: {kind: string, id: string}}} options - Source-free retained target recovery inputs.
  * @returns {Promise<{authorization: Record<string, any>, outcome: Record<string, any>} | null>} - Verified target recovery state.
  */
 export async function recoverManagedEffectSuccessorRun(options) {

@@ -4,13 +4,13 @@ import path from 'node:path';
 import {
   NATIVE_JSON_MAX_BYTES,
   parseNativeJson,
-} from '../../core/lib/code-execution/native-json.js';
+} from '../../execution/activities/native-json.js';
 import {
   APP_MANIFEST_SCHEMA_VERSION,
   validateAppManifest,
-} from '../../core/runtime/app-manifest.js';
-import { getHostBuildTarget } from '../../core/runtime/host-build-target.js';
-import { createNativeEntrypoint } from '../../core/runtime/native-entrypoint.js';
+} from '../../contracts/app-manifest.js';
+import { getHostBuildTarget } from '../../host/host-build-target.js';
+import { createNativeEntrypoint } from '../../contracts/native-entrypoint.js';
 import { createNativeInputs, readNativeInput } from './native-inputs.js';
 
 export const NATIVE_MANIFEST_FILE = 'wharfie.app.json';

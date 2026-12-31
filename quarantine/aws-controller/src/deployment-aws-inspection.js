@@ -3,7 +3,7 @@
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from './canonical-order.js';
+} from '../../../src/contracts/canonical-order.js';
 import { createAwsSingleNodeDesiredResourceTargetCatalog } from './deployment-aws-desired-resource-targets.js';
 import { createAwsSingleNodeDestroyedResourceLocator } from './deployment-aws-destroyed-resource-locator.js';
 import { validateAwsSingleNodeProviderSpecContext } from './deployment-aws-provider-spec.js';
@@ -11,17 +11,17 @@ import { createAwsSingleNodeResourceObservationAuthority } from './deployment-aw
 import { validateAwsSingleNodeResourceObservation } from './deployment-aws-resource-observation.js';
 import { validateDeploymentHead } from './deployment-head.js';
 import { createDeploymentInspection } from './deployment-inspection.js';
-import { validateDeploymentProfile } from './deployment-profile.js';
+import { validateDeploymentProfile } from '../../../src/deployment/deployment-profile.js';
 import {
   assertDeploymentInstanceId,
   getDeploymentInstanceId,
   validateProviderScope,
-} from './deployment-provider-scope.js';
+} from '../../../src/deployment/deployment-provider-scope.js';
 import {
   assertDeploymentIncarnationId,
   validateDeploymentResourceBinding,
 } from './deployment-resource-binding.js';
-import { validateDeploymentRevision } from './deployment-revision.js';
+import { validateDeploymentRevision } from '../../../src/deployment/deployment-revision.js';
 import { getAwsSingleNodeResourceApplyOrder } from './deployment-resource-graph.js';
 import {
   DeploymentServiceHealthConflictError,
@@ -30,7 +30,7 @@ import {
   DeploymentServiceHealthUnknownError,
   validateDeploymentServiceHealthObservation,
 } from './deployment-service-health-s3.js';
-import { cloneJsonObject } from './json-value.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 const FACTORY_KEYS = new Set([
   'resourceObservationRouter',

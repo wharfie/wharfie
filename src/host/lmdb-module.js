@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 
-import { requirePackagedCoreRuntimeDependency } from '../runtime/core-runtime-dependencies.js';
+import { requirePackagedCoreRuntimeDependency } from './core-runtime-dependencies.js';
 import { isSea } from './node-sea.js';
 
 const sourceRequire = createRequire(import.meta.url);

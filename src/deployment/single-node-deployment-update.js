@@ -2,14 +2,14 @@
 
 import path from 'node:path';
 
-import { createBoundedProcessRunner } from './bounded-process.js';
+import { createBoundedProcessRunner } from '../host/bounded-process.js';
 import { createDeploymentSshIdentityStore } from './deployment-ssh-identity.js';
 import { createProductionSingleNodeRemoteExecutor } from './single-node-remote-exec.js';
 import {
   drainRelease,
   validateDrainFence,
-} from './services/systemd-drain-fence.js';
-import { assertManifestIsSecretFree } from './manifest-security.js';
+} from '../service/systemd/systemd-drain-fence.js';
+import { assertManifestIsSecretFree } from '../contracts/manifest-security.js';
 import {
   abandonSingleNodeDeploymentReleaseUpdate,
   createSingleNodeDeploymentJournalStore,

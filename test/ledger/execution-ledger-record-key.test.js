@@ -17,13 +17,13 @@ import {
   getRunProjectionSortKey,
   getTransitionSortKey,
   getWorkflowCursorProjectionSortKey,
-} from '../../src/core/lib/ledger/record-key.js';
+} from '../../src/ledger/records/record-key.js';
 import {
   EXECUTION_LEDGER_RUN_DIRECTORY_PARTITION_DOMAIN,
   EXECUTION_LEDGER_RUN_DIRECTORY_SCHEMA_VERSION,
   EXECUTION_LEDGER_RUN_DIRECTORY_SORT_KEY_PREFIX,
   getExecutionLedgerRunDirectorySortKey,
-} from '../../src/core/lib/ledger/run-directory.js';
+} from '../../src/ledger/records/run-directory.js';
 
 describe('execution ledger record key codec', () => {
   test('creates typed collision-safe keys for opaque IDs', () => {

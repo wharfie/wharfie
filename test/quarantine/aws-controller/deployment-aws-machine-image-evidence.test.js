@@ -6,7 +6,7 @@ import {
   AwsSingleNodeMachineImageEvidenceUnknownError,
   decodeAwsSingleNodeExactMachineImageParameterResponse,
   decodeAwsSingleNodeExactMachineImageResponse,
-} from '../../src/core/runtime/deployment-aws-machine-image-evidence.js';
+} from '../../../quarantine/aws-controller/src/deployment-aws-machine-image-evidence.js';
 
 const NOW = Date.parse('2026-01-01T00:00:00.000Z');
 const PARAMETER_NAME =

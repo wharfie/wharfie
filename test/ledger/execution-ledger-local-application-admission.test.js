@@ -9,21 +9,21 @@ import { join } from 'node:path';
 import {
   ExecutionLedgerRunConflictError,
   createExecutionLedger,
-} from '../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/ledger/execution-ledger.js';
 import {
   LocalApplicationActivationAction,
   LocalApplicationActivationDestination,
   LocalApplicationAdmissionClosedError,
   createLocalApplicationActivation,
-} from '../../src/core/lib/db/tables/local-application-activation.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/local-application-activation.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   createMutableDBTestFacade,
   getAdapterMatrix,
 } from '../helpers/db-adapters.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
 
 const REVISION_A = `wrv1_${'A'.repeat(43)}`;
 const REVISION_B = `wrv1_${'B'.repeat(42)}A`;
@@ -113,7 +113,7 @@ function interceptFirstConditionedWrite(db, beforeConditionedWrite) {
     new Proxy(facade, {
       get(target, property, receiver) {
         if (property === 'transactionWrite') {
-          /** @param {import('../../src/core/lib/db/base.js').TransactionWriteParams} params */
+          /** @param {import('../../src/storage/base.js').TransactionWriteParams} params */
           return async (params) => {
             if (!intercepted && params.conditionChecks?.length) {
               intercepted = true;

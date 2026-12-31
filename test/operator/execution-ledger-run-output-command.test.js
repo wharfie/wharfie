@@ -7,9 +7,9 @@ import {
   EXECUTION_LEDGER_RUN_OUTPUT_DISCLOSURE,
   EXECUTION_LEDGER_RUN_OUTPUT_KIND,
   EXECUTION_LEDGER_RUN_OUTPUT_SCHEMA_VERSION,
-} from '../../src/core/lib/ledger/run-output.js';
-import { createExecutionLedgerRunOutputCommand } from '../../src/core/runtime/operator/execution-ledger-run-output-command.js';
-import { renderBoundedTerminalSafeJson } from '../../src/core/runtime/operator/terminal-safe-json.js';
+} from '../../src/ledger/records/run-output.js';
+import { createExecutionLedgerRunOutputCommand } from '../../src/operator/execution-ledger-run-output-command.js';
+import { renderBoundedTerminalSafeJson } from '../../src/host/json/terminal-safe-json.js';
 import { createSourceExecutionLedgerRunOutputCommand } from '../../src/cli/cmds/ops_cmds/output.js';
 
 const APP_ID = 'run-output-command-demo';

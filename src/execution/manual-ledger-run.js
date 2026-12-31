@@ -6,16 +6,16 @@ import {
   ExecutionLedgerTransitionConflictError,
   InvocationStatus,
   RunStatus,
-} from '../lib/db/tables/execution-ledger.js';
+} from '../ledger/execution-ledger.js';
 import {
   MAX_EXECUTION_LEDGER_OPAQUE_ID_BYTES,
   assertLedgerOpaqueId,
-} from '../lib/ledger/record-key.js';
-import { assertApplicationRevisionId } from './application-revision.js';
-import { createCanonicalJsonSha256Id } from './content-id.js';
-import { assertLogicalId } from './logical-id.js';
-import { serializeActivityAttemptError } from './activity-attempt.js';
-import { transportDiagnosticFields } from './activity-transport-diagnostic.js';
+} from '../ledger/records/record-key.js';
+import { assertApplicationRevisionId } from '../contracts/application-revision.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
+import { assertLogicalId } from '../contracts/logical-id.js';
+import { serializeActivityAttemptError } from '../contracts/activity-attempt.js';
+import { transportDiagnosticFields } from '../contracts/activity-transport-diagnostic.js';
 import { createDurableActivityLogSink } from './activity-log-sink.js';
 import {
   isRetryableVersionConflict,
@@ -235,7 +235,7 @@ function getCurrentAttempt(view, invocation) {
 }
 
 /**
- * @param {import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger - Ledger store.
+ * @param {import('../ledger/execution-ledger.js').ExecutionLedgerStore} ledger - Ledger store.
  * @param {string} runId - Durable run identity.
  * @param {string} invocationId - Durable invocation identity.
  * @returns {Promise<{view: Record<string, any>, run: Record<string, any>, invocation: Record<string, any>}>} - Verified current state.
@@ -636,7 +636,7 @@ function outcomeFromCancellationResult(result, reused = false) {
  * so bounded retries rebind the same stable request ID to the new state. No
  * retry sends a physical signal; the caller does that only after this function
  * returns a durably verified request.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, transitionId: string, requestId: string, actor: Record<string, any>, reason: Record<string, any>, expectedAttempt?: ManualLedgerCancellationAttemptFence}} options - Durable cancellation inputs.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, transitionId: string, requestId: string, actor: Record<string, any>, reason: Record<string, any>, expectedAttempt?: ManualLedgerCancellationAttemptFence}} options - Durable cancellation inputs.
  * @returns {Promise<Record<string, any>>} - Accepted request or authoritative current state.
  */
 async function requestActiveOwnerCancellation(options) {
@@ -784,7 +784,7 @@ async function requestActiveOwnerCancellation(options) {
 }
 
 /**
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, attempt: Record<string, any>, expectedVersion: number, transitionId: string, actor: Record<string, any>, reason: Record<string, any>}} options - Uncertainty transition options.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, attempt: Record<string, any>, expectedVersion: number, transitionId: string, actor: Record<string, any>, reason: Record<string, any>}} options - Uncertainty transition options.
  * @returns {Promise<{outcome: ReturnType<typeof outcomeFromState>, changed: boolean}>} - Blocked or already terminal outcome with transition ownership.
  */
 async function markUncertainOrReadTerminalResult(options) {
@@ -852,7 +852,7 @@ async function markUncertainOrReadTerminal(options) {
 }
 
 /**
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, expectedAttempt: Record<string, any>, transitionId: string, actor: Record<string, any>, phase: string, error: unknown}} options - Failed local-dispatch state.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, expectedAttempt: Record<string, any>, transitionId: string, actor: Record<string, any>, phase: string, error: unknown}} options - Failed local-dispatch state.
  * @returns {Promise<ReturnType<typeof outcomeFromState> | never>} - Blocked/terminal outcome, or rethrows a safely pre-start failure.
  */
 async function settleDispatchFailure(options) {
@@ -931,7 +931,7 @@ async function settleDispatchFailure(options) {
  * `mayExecute` means only that no pre-existing started attempt blocks a later
  * execution decision. It is not a coordinator lease and never authorizes a
  * caller to dispatch a changed revision.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId?: string, actor?: {kind: string, id: string}}} options - Existing run recovery request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId?: string, actor?: {kind: string, id: string}}} options - Existing run recovery request.
  * @returns {Promise<ManualLedgerRecoveryResult>} - Recovered durable state.
  */
 export async function recoverManualLedgerActivity(options) {
@@ -1125,7 +1125,7 @@ function getRetainedUncertaintyEvent(view, invocation, attempt) {
  * race: the core transition owns the exact original uncertainty fence and
  * its stable receipt identity. A live LMDB runner must be excluded by the
  * caller's local ownership fence before this helper is entered.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId?: string, reconciliationId: string, evidence: Record<string, any>, reason?: Record<string, any>, actor?: {kind: string, id: string}}} options - Exact source-independent reconciliation request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId?: string, reconciliationId: string, evidence: Record<string, any>, reason?: Record<string, any>, actor?: {kind: string, id: string}}} options - Exact source-independent reconciliation request.
  * @returns {Promise<ManualLedgerReconciliationResult>} - Reconciliation result and verified readback.
  */
 export async function reconcileManualLedgerActivity(options) {
@@ -1246,7 +1246,7 @@ export async function reconcileManualLedgerActivity(options) {
  * This deliberately returns only stable identity and lifecycle fields. Input,
  * caller metadata, payload references, event actors, and fencing material stay
  * behind the verified ledger read boundary.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, appId: string, revisionId: string, activityId: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}}} options - Bound manual activity submission.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, appId: string, revisionId: string, activityId: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}}} options - Bound manual activity submission.
  * @returns {Promise<ManualLedgerSubmissionResult>} - Compact durable acceptance result.
  */
 export async function submitManualLedgerActivity(options) {
@@ -1357,7 +1357,7 @@ export async function submitManualLedgerActivity(options) {
  * append-only ledger. A normal repeat never steals a RUNNING attempt because
  * coordinator leases do not exist yet; recovery is a separate operator action
  * that never accepts or compiles current application source.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, appId: string, revisionId: string, activityId: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: ManualLedgerOwnerCancellation, registerActiveAttemptCancellationPort?: ManualLedgerActiveAttemptCancellationPortRegistrar, createFencingToken?: () => string, executeAttempt?: (startFrame: Readonly<Record<string, any>>, options: {signal: AbortSignal, onComponentFrame: (frame: Readonly<Record<string, any>>) => Promise<void>}) => Promise<Readonly<Record<string, any>>>, prepareAttemptDispatch?: (context: Readonly<ManualLedgerAttemptDispatchContext>) => ManualLedgerPreparedAttemptDispatch|Promise<ManualLedgerPreparedAttemptDispatch>}} options - Bound authored activity execution. Exactly one dispatch option is required.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, runId: string, appId: string, revisionId: string, activityId: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: ManualLedgerOwnerCancellation, registerActiveAttemptCancellationPort?: ManualLedgerActiveAttemptCancellationPortRegistrar, createFencingToken?: () => string, executeAttempt?: (startFrame: Readonly<Record<string, any>>, options: {signal: AbortSignal, onComponentFrame: (frame: Readonly<Record<string, any>>) => Promise<void>}) => Promise<Readonly<Record<string, any>>>, prepareAttemptDispatch?: (context: Readonly<ManualLedgerAttemptDispatchContext>) => ManualLedgerPreparedAttemptDispatch|Promise<ManualLedgerPreparedAttemptDispatch>}} options - Bound authored activity execution. Exactly one dispatch option is required.
  * @returns {Promise<ReturnType<typeof outcomeFromState>>} - Durable terminal, blocked, or in-progress result.
  */
 export async function runManualLedgerActivity(options) {

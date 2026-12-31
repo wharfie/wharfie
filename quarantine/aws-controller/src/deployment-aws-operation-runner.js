@@ -1,5 +1,5 @@
 import { openAwsSingleNodeDeploymentInvocation } from './deployment-aws-invocation.js';
-import { cloneJsonObject } from './json-value.js';
+import { cloneJsonObject } from '../../../src/contracts/json-value.js';
 
 const REQUEST_KEYS = Object.freeze([
   'region',

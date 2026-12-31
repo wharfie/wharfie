@@ -21,7 +21,7 @@ import { createAwsSingleNodeSubnetRouteTableAssociationResourceObserver } from '
 import { createAwsSingleNodeVolumeAttachmentResourceObserver } from './deployment-aws-volume-attachment-resource-observer.js';
 import { createAwsSingleNodeVolumeResourceObserver } from './deployment-aws-volume-resource-observer.js';
 import { createAwsSingleNodeVpcResourceObserver } from './deployment-aws-vpc-resource-observer.js';
-import { validateProviderScope } from './deployment-provider-scope.js';
+import { validateProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
 import { createDeploymentServiceHealthS3 } from './deployment-service-health-s3.js';
 
 const FACTORY_KEYS = new Set([

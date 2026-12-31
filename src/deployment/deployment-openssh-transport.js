@@ -4,7 +4,7 @@ import { isIPv4 } from 'node:net';
 import { isAbsolute, normalize, posix } from 'node:path';
 import { Readable } from 'node:stream';
 
-import { createBoundedProcessRunner } from './bounded-process.js';
+import { createBoundedProcessRunner } from '../host/bounded-process.js';
 import { SINGLE_NODE_RUNTIME_ACCOUNT } from './single-node-runtime-account.js';
 
 export const DEPLOYMENT_OPENSSH_PATH = '/usr/bin/ssh';
@@ -246,8 +246,8 @@ export function encodePosixArgv(value) {
  * Create one strict OpenSSH transport to the fixed Wharfie runtime account.
  * The only remote execution surface accepts argv; callers cannot supply raw
  * shell text, SSH options, a user, or a port.
- * @param {{address: string, privateKeyPath: string, knownHostsPath: string, runProcess: {run(options: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>}}} options - Exact endpoint, identity paths, and process port.
- * @returns {{runRemoteArgv(value: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>}} - Bounded remote argv execution.
+ * @param {{address: string, privateKeyPath: string, knownHostsPath: string, runProcess: {run(options: unknown): Promise<import('../host/bounded-process.js').BoundedProcessOutcome>}}} options - Exact endpoint, identity paths, and process port.
+ * @returns {{runRemoteArgv(value: unknown): Promise<import('../host/bounded-process.js').BoundedProcessOutcome>}} - Bounded remote argv execution.
  */
 export function createDeploymentOpenSshTransport(options) {
   const input = snapshotExactObject(
@@ -388,7 +388,7 @@ export function createDeploymentOpenSshTransport(options) {
     /**
      * Execute one exact remote argv through the fixed strict transport.
      * @param {unknown} value - Remote argv, input, and finite bounds.
-     * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact process outcome.
+     * @returns {Promise<import('../host/bounded-process.js').BoundedProcessOutcome>} - Exact process outcome.
      */
     async runRemoteArgv(value) {
       const request = snapshotExactObject(

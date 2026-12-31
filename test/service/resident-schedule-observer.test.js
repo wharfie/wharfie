@@ -7,69 +7,69 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 import {
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
   createCoordinatorAuthorityFence,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   admissionRequestId,
   localPause,
-} from '../../../src/core/lib/ledger/local-admission.js';
+} from '../../src/ledger/records/local-admission.js';
 import {
   changeLocalAdmission,
   checkLocalWorkerSelection,
-} from '../../../src/core/runtime/services/local-admission.js';
-import { inspectScheduleHandoff } from '../../../src/core/lib/db/tables/local-schedule-handoff.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
+} from '../../src/service/local-admission.js';
+import { inspectScheduleHandoff } from '../../src/ledger/local-schedule-handoff.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
 import {
   LocalApplicationActivationAction,
   LocalApplicationActivationDestination,
   LocalApplicationActivationPhase,
   LocalApplicationAdmissionClosedError,
   createLocalApplicationActivation,
-} from '../../../src/core/lib/db/tables/local-application-activation.js';
+} from '../../src/ledger/local-application-activation.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   createScheduleControl,
   scheduleCursorFence,
-} from '../../../src/core/lib/db/tables/schedule-control.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
-import { createScheduleRunCause } from '../../../src/core/lib/ledger/schedule-occurrence.js';
-import { createWorkflowRunId } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/schedule-control.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { createScheduleRunCause } from '../../src/ledger/records/schedule-occurrence.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
   getApplicationRevisionId,
-} from '../../../src/core/runtime/application-revision.js';
-import { resolveManifestScheduleBindings } from '../../../src/core/runtime/manifest-schedule-binding.js';
-import { inspectScheduleWindow } from '../../../src/core/runtime/operator/local-admission-command.js';
-import { createExecutionLedgerOperatorView } from '../../../src/core/runtime/operator/execution-ledger-view.js';
+} from '../../src/contracts/application-revision.js';
+import { resolveManifestScheduleBindings } from '../../src/execution/manifest-schedule-binding.js';
+import { inspectScheduleWindow } from '../../src/operator/local-admission-command.js';
+import { createExecutionLedgerOperatorView } from '../../src/operator/execution-ledger-view.js';
 import {
   requestWorkflowLedgerRunCancellation,
   runWorkflowLedgerActivity,
-} from '../../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/execution/workflow-ledger-run.js';
 import {
   ResidentScheduleOwnershipLostError,
   createResidentScheduleObserver,
   runResidentScheduleObserver,
-} from '../../../src/core/runtime/services/resident-schedule-observer.js';
-import { runResidentActivityWorker } from '../../../src/core/runtime/services/resident-activity-worker.js';
+} from '../../src/service/resident-schedule-observer.js';
+import { runResidentActivityWorker } from '../../src/service/resident-activity-worker.js';
 
-/** @typedef {import('../../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
 
 const TABLE_NAME = 'resident-schedule-observer-test';
@@ -240,7 +240,7 @@ function digest(value) {
 /**
  * @param {string} [cron]
  * @param {{overlap?: 'allow'|'coalesce', source?: string, second?: boolean, input?: string, extraSchedules?: string[], timeZone?: string, runAtLogin?: true}} [changes]
- * @returns {{binding: import('../../../src/core/runtime/manifest-schedule-binding.js').ManifestScheduleBinding, execution: EmbeddedExecution}}
+ * @returns {{binding: import('../../src/execution/manifest-schedule-binding.js').ManifestScheduleBinding, execution: EmbeddedExecution}}
  */
 function createExecutionContext(cron = '* * * * *', changes = {}) {
   const scheduleDefinition = Object.freeze({
@@ -400,7 +400,7 @@ function expectedOccurrence(binding, scheduledAt) {
 }
 
 /**
- * @typedef {import('../../../src/core/lib/ledger/local-admission.js').AdmissionChange} AdmissionChange
+ * @typedef {import('../../src/ledger/records/local-admission.js').AdmissionChange} AdmissionChange
  * @param {ReturnType<typeof createHarness>} harness
  * @param {EmbeddedExecution} execution
  * @param {Awaited<ReturnType<ReturnType<typeof createCoordinatorAuthority>['acquire']>>['authority']} [predecessor]
@@ -434,7 +434,7 @@ async function selectResident(harness, execution, predecessor, loginSessionId) {
    * @param {AdmissionChange['action']} action
    * @param {number} expectedVersion
    * @param {number} minute
-   * @param {{fromRevisionId?: string, resetSchedules?: string[], db?: import('../../../src/core/lib/db/base.js').DBClient}} [overrides]
+   * @param {{fromRevisionId?: string, resetSchedules?: string[], db?: import('../../src/storage/base.js').DBClient}} [overrides]
    */
   function change(action, expectedVersion, minute, overrides = {}) {
     const identity = { appId: APP_ID, revisionId, expectedVersion };
@@ -1250,7 +1250,7 @@ describe('resident schedule observer', () => {
     const race = {
       ...harness.db,
       async transactionWrite(
-        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) {
         await owner.observer.observe({ observedAt: 3 * MINUTE });
         await harness.db.transactionWrite(params);
@@ -1261,7 +1261,7 @@ describe('resident schedule observer', () => {
     const lostReply = {
       ...harness.db,
       async transactionWrite(
-        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) {
         await harness.db.transactionWrite(params);
         throw new Error('lost close response');
@@ -1282,7 +1282,7 @@ describe('resident schedule observer', () => {
     const changed = {
       ...harness.db,
       async transactionWrite(
-        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) {
         await harness.db.update({
           tableName: TABLE_NAME,
@@ -1318,7 +1318,7 @@ describe('resident schedule observer', () => {
     const db = {
       ...harness.db,
       async transactionWrite(
-        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) {
         // Lose the durable cursor after the operator has reviewed the watermark.
         const cursor = await harness.scheduleControl.getCursor({
@@ -1660,7 +1660,7 @@ describe('resident schedule observer', () => {
     const fault = (/** @type {boolean} */ after) => ({
       ...harness.db,
       async transactionWrite(
-        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+        /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
       ) {
         const reopened = params.putRequests?.some(
           (item) => item.record.last_action === 'reopen',
@@ -1743,12 +1743,12 @@ describe('resident schedule observer', () => {
         coordinatorId: ownership.sessionId,
         requestId: 'schedule-observer-authority-a',
       });
-      /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams[]} */
+      /** @type {import('../../src/storage/base.js').TransactionWriteParams[]} */
       const transactions = [];
       const observedDb = {
         ...harness.db,
         async transactionWrite(
-          /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           transactions.push(params);
           return await harness.db.transactionWrite(params);

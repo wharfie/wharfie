@@ -5,36 +5,36 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
-import { createProgram as createPackagedOperatorProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
+import { createProgram as createPackagedOperatorProgram } from '../../src/cli/packaged/index.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
-import { createDurableWorkflowRunCommand } from '../../src/core/runtime/operator/durable-workflow-run-command.js';
-import { LocalServiceSessionActiveError } from '../../src/core/runtime/local-service-session.js';
-import { LocalStoreHeldError } from '../../src/core/runtime/local-store-host.js';
+} from '../../src/contracts/application-revision.js';
+import { createDurableWorkflowRunCommand } from '../../src/operator/durable-workflow-run-command.js';
+import { LocalServiceSessionActiveError } from '../../src/storage/local-service-session.js';
+import { LocalStoreHeldError } from '../../src/storage/local-store-host.js';
 import {
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_PLAN_PAYLOAD_KIND,
   createWorkflowPlanId,
   createWorkflowRunId,
   normalizeWorkflowPlanPayload,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 
 const APP_ID = 'foreground-run-demo';
 const WORKFLOW_ID = 'main';
 const STEP_ID = 'greet-step';
 const WAIT_STEP_ID = 'wait-step';
 const FINAL_STEP_ID = 'say-hello';
-/** @typedef {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
-/** @typedef {Parameters<import('../../src/core/runtime/operator/durable-workflow-run-command.js').DurableWorkflowForegroundWorker>[0]} ForegroundRequest */
+/** @typedef {Parameters<import('../../src/operator/durable-workflow-run-command.js').DurableWorkflowForegroundWorker>[0]} ForegroundRequest */
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',

@@ -5,7 +5,7 @@ import { isIPv4 } from 'node:net';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from '../../canonical-order.js';
+} from '../../../contracts/canonical-order.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from './ownership.js';
 import { isAwsInstanceNotFound } from './instance-not-found.js';
 import {

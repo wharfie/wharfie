@@ -1,10 +1,10 @@
-import { loadPreparedDurableExecution } from '../../app/load-durable-execution.js';
+import { loadPreparedDurableExecution } from '../../../packaging/revision/load-durable-execution.js';
 import {
   displayFailure,
   displayInfo,
   displaySuccess,
 } from '../../output/basic.js';
-import { createDurableWorkerCommand } from '../../../core/runtime/operator/durable-worker-command.js';
+import { createDurableWorkerCommand } from '../../../operator/durable-worker-command.js';
 
 /**
  * Build one source resident-worker command.

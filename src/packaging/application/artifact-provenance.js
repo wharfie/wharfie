@@ -1,21 +1,21 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 
-import FunctionResource from '../../core/resources/builds/function-resource.js';
-import CoreRuntimeDependenciesResource from '../../core/resources/builds/core-runtime-dependencies.js';
-import MacOSBinarySignature from '../../core/resources/builds/macos-binary-signature.js';
-import NodeBinary from '../../core/resources/builds/node-binary.js';
+import FunctionResource from '../bundle/function-resource.js';
+import CoreRuntimeDependenciesResource from '../builds/core-runtime-dependencies.js';
+import MacOSBinarySignature from '../builds/macos-binary-signature.js';
+import NodeBinary from '../builds/node-binary.js';
 import {
   APP_MANIFEST_ASSET_NAME,
   stringifyEmbeddedAppManifest,
-} from '../../core/resources/builds/lib/app-manifest-asset.js';
+} from '../../host/embedded/app-manifest-asset.js';
 import {
   CORE_RUNTIME_DEPENDENCY_ASSET_KIND,
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_PURPOSE,
   CORE_RUNTIME_DEPENDENCY_ASSET_SCHEMA_VERSION,
   validateCoreRuntimeDependencyManifest,
-} from '../../core/resources/builds/lib/core-runtime-dependency-asset.js';
+} from '../../contracts/assets/core-runtime-dependency-asset.js';
 import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
@@ -23,26 +23,26 @@ import {
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
   stringifyEmbeddedApplicationRevision,
   stringifyEmbeddedArtifactRuntime,
-} from '../../core/resources/builds/lib/revision-runtime-assets.js';
+} from '../../host/embedded/revision-runtime-assets.js';
 import {
   validateApplicationRevision,
   validateDependencyLockInput,
   validateSha256Digest,
-} from '../../core/runtime/application-revision.js';
-import { validateArtifactProvenance } from '../../core/runtime/artifact-record.js';
+} from '../../contracts/application-revision.js';
+import { validateArtifactProvenance } from '../../contracts/artifact-record.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../../core/runtime/build-target.js';
+} from '../../contracts/build-target.js';
 import {
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_MANIFEST_ASSET_NAME,
   SINGLE_NODE_DEPLOYMENT_PAYLOAD_SEA_ASSET_NAME,
-} from '../../core/runtime/single-node-deployment-payload.js';
+} from '../../deployment/single-node-deployment-payload.js';
 import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
-} from '../../core/runtime/canonical-order.js';
-import { cloneJsonValue } from '../../core/runtime/json-value.js';
+} from '../../contracts/canonical-order.js';
+import { cloneJsonValue } from '../../contracts/json-value.js';
 
 export const ARTIFACT_TOOLCHAIN_DIGEST_DOMAIN = 'wharfie:artifact-toolchain:v1';
 export const ARTIFACT_DEPENDENCY_CLOSURE_DIGEST_DOMAIN =
@@ -93,8 +93,8 @@ function loadToolchainPackageManifest(packageName) {
  * @typedef DependencyClosureActivity
  * @property {string} activity - Canonical activity name.
  * @property {{name: string, version: string}[]} externals - Exact direct external declarations.
- * @property {import('../../core/runtime/application-revision.js').Sha256Digest} closureDigest - Exact semantic target closure digest.
- * @property {import('../../core/runtime/application-revision.js').Sha256Digest} archiveDigest - Exact embedded target archive digest.
+ * @property {import('../../contracts/application-revision.js').Sha256Digest} closureDigest - Exact semantic target closure digest.
+ * @property {import('../../contracts/application-revision.js').Sha256Digest} archiveDigest - Exact embedded target archive digest.
  */
 
 /**
@@ -102,7 +102,7 @@ function loadToolchainPackageManifest(packageName) {
  * @param {string} domain - Digest domain.
  * @param {unknown} value - Canonical JSON input.
  * @param {string} valuePath - Input boundary label.
- * @returns {import('../../core/runtime/application-revision.js').Sha256Digest} - Domain-separated digest.
+ * @returns {import('../../contracts/application-revision.js').Sha256Digest} - Domain-separated digest.
  */
 function createCanonicalDigest(domain, value, valuePath) {
   const canonicalJson = JSON.stringify(
@@ -134,7 +134,7 @@ function hasSameCanonicalJson(left, right) {
 
 /**
  * @param {string | Buffer} bytes - Exact bytes.
- * @returns {import('../../core/runtime/application-revision.js').Sha256Digest} - Digest.
+ * @returns {import('../../contracts/application-revision.js').Sha256Digest} - Digest.
  */
 function digestBytes(bytes) {
   return {
@@ -147,7 +147,7 @@ function digestBytes(bytes) {
  * Accept only the exact deployment payload digest pair. The generation check
  * below then binds this evidence to bytes SeaBuild actually sealed.
  * @param {unknown} value - Candidate framework digest evidence.
- * @returns {Record<string, import('../../core/runtime/application-revision.js').Sha256Digest>} - Canonical digest mapping.
+ * @returns {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} - Canonical digest mapping.
  */
 function validateSingleNodeDeploymentFrameworkAssetDigests(value) {
   if (value === undefined) return {};
@@ -183,8 +183,8 @@ function validateSingleNodeDeploymentFrameworkAssetDigests(value) {
  * Cross-check every behavior-bearing SEA asset against the immutable revision
  * and deterministic reserved metadata encodings.
  * @param {Record<string, any>} generation - Successful build generation.
- * @param {import('../../core/runtime/application-revision.js').ApplicationRevision} revision - Owning revision.
- * @param {import('../../core/runtime/build-target.js').BuildTarget} target - Artifact target.
+ * @param {import('../../contracts/application-revision.js').ApplicationRevision} revision - Owning revision.
+ * @param {import('../../contracts/build-target.js').BuildTarget} target - Artifact target.
  * @param {unknown} frameworkAssetDigests - Exact framework-owned asset digest evidence.
  * @returns {void}
  */
@@ -215,7 +215,7 @@ function validateGenerationAssets(
   };
   const validatedFrameworkAssetDigests =
     validateSingleNodeDeploymentFrameworkAssetDigests(frameworkAssetDigests);
-  /** @type {Record<string, import('../../core/runtime/application-revision.js').Sha256Digest>} */
+  /** @type {Record<string, import('../../contracts/application-revision.js').Sha256Digest>} */
   const expectedAssets = {
     ...Object.fromEntries(
       (revision.inputs.assets || []).map((asset) => [asset.name, asset.digest]),
@@ -345,7 +345,7 @@ function getInstalledPackageVersion(packageName, value) {
 /**
  * Describe and digest the concrete package-time toolchain.
  * @param {string} builderVersion - Exact Wharfie builder version.
- * @returns {import('../../core/runtime/application-revision.js').Sha256Digest} - Canonical toolchain digest.
+ * @returns {import('../../contracts/application-revision.js').Sha256Digest} - Canonical toolchain digest.
  */
 export function createArtifactToolchainDigest(builderVersion) {
   const components = [
@@ -378,7 +378,7 @@ export function createArtifactToolchainDigest(builderVersion) {
 /**
  * Resolve the strict target represented by a SEA build resource.
  * @param {any} build - SEA build resource.
- * @returns {import('../../core/runtime/build-target.js').BuildTarget} - Canonical target.
+ * @returns {import('../../contracts/build-target.js').BuildTarget} - Canonical target.
  */
 export function getArtifactBuildTarget(build) {
   if (!build || typeof build.get !== 'function') {
@@ -400,7 +400,7 @@ export function getArtifactBuildTarget(build) {
 
 /**
  * Return the official archive name for a canonical Node target.
- * @param {import('../../core/runtime/build-target.js').BuildTarget} target - Canonical target.
+ * @param {import('../../contracts/build-target.js').BuildTarget} target - Canonical target.
  * @returns {string} - Official Node distribution filename.
  */
 function getOfficialNodeArchiveName(target) {
@@ -414,9 +414,9 @@ function getOfficialNodeArchiveName(target) {
 /**
  * Build exact Node binary provenance and cross-check any official receipt.
  * @param {any} build - SEA build resource.
- * @param {import('../../core/runtime/build-target.js').BuildTarget} target - Canonical target.
+ * @param {import('../../contracts/build-target.js').BuildTarget} target - Canonical target.
  * @param {Record<string, any>} generation - Successful SEA build evidence.
- * @returns {Promise<import('../../core/runtime/artifact-record.js').ArtifactProvenance['node']>} - Node provenance.
+ * @returns {Promise<import('../../contracts/artifact-record.js').ArtifactProvenance['node']>} - Node provenance.
  */
 async function createNodeProvenance(build, target, generation) {
   const nodeSource = generation.nodeSource;
@@ -550,10 +550,10 @@ function getDeclaredExternals(resource) {
 /**
  * Digest the exact target external archives embedded by this SEA build.
  * @param {any} build - SEA build resource.
- * @param {import('../../core/runtime/build-target.js').BuildTarget} target - Canonical target.
+ * @param {import('../../contracts/build-target.js').BuildTarget} target - Canonical target.
  * @param {unknown} revision - Owning immutable application revision.
  * @param {Record<string, any>} generation - Successful SEA build generation evidence.
- * @returns {import('../../core/runtime/application-revision.js').Sha256Digest} - Canonical dependency closure digest.
+ * @returns {import('../../contracts/application-revision.js').Sha256Digest} - Canonical dependency closure digest.
  */
 export function createArtifactDependencyClosureDigest(
   build,
@@ -922,8 +922,8 @@ export function createArtifactDependencyClosureDigest(
  * Resolve the completed non-secret signing result associated with a build.
  * @param {any} actorSystem - Owning actor system.
  * @param {any} build - SEA build resource.
- * @param {import('../../core/runtime/build-target.js').BuildTarget} target - Canonical target.
- * @returns {import('../../core/runtime/artifact-record.js').ArtifactProvenance['signing']} - Signing result.
+ * @param {import('../../contracts/build-target.js').BuildTarget} target - Canonical target.
+ * @returns {import('../../contracts/artifact-record.js').ArtifactProvenance['signing']} - Signing result.
  */
 function getArtifactSigning(actorSystem, build, target) {
   if (!actorSystem || typeof actorSystem.getResources !== 'function') {
@@ -964,7 +964,7 @@ function getArtifactSigning(actorSystem, build, target) {
 /**
  * Construct truthful package-time provenance from reconciled build resources.
  * @param {{build: any, actorSystem: any, revision: unknown, builderVersion: string, artifactBytes: Buffer | Uint8Array, frameworkAssetDigests?: unknown}} options - Packaging inputs.
- * @returns {Promise<import('../../core/runtime/artifact-record.js').ArtifactProvenance>} - Validated artifact provenance.
+ * @returns {Promise<import('../../contracts/artifact-record.js').ArtifactProvenance>} - Validated artifact provenance.
  */
 export async function createArtifactProvenance({
   build,

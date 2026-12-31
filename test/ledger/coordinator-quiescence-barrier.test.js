@@ -6,12 +6,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { CONDITION_TYPE } from '../../src/core/lib/db/base.js';
+import { CONDITION_TYPE } from '../../src/storage/base.js';
 import {
   COORDINATOR_AUTHORITY_SORT_KEY,
   CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
+} from '../../src/ledger/coordinator-authority.js';
 import {
   COORDINATOR_QUIESCENCE_BARRIER_SORT_KEY,
   CoordinatorQuiescenceBarrierClosedError,
@@ -23,7 +23,7 @@ import {
   createCoordinatorQuiescenceAdmissionFence,
   createCoordinatorQuiescenceBarrier,
   getCoordinatorQuiescenceBarrierPartitionKey,
-} from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+} from '../../src/ledger/coordinator-quiescence-barrier.js';
 import {
   createMockedDynamoDB,
   createVanillaDB,
@@ -36,7 +36,7 @@ const APP_ID = 'quiescence-app';
  * @typedef {{
  *   name: string,
  *   create: () => Promise<{
- *     db: import('../../src/core/lib/db/base.js').DBClient,
+ *     db: import('../../src/storage/base.js').DBClient,
  *     cleanup: () => Promise<void>,
  *   }>,
  * }} AdapterCase
@@ -98,7 +98,7 @@ async function createAdapter(adapterCase) {
   return adapter.db;
 }
 
-/** @param {import('../../src/core/lib/db/base.js').DBClient} db */
+/** @param {import('../../src/storage/base.js').DBClient} db */
 async function acquireAuthority(db) {
   const authority = createCoordinatorAuthority({
     db,
@@ -133,8 +133,8 @@ function reverseObjectKeys(value) {
 }
 
 /**
- * @param {import('../../src/core/lib/db/base.js').DBClient} db
- * @param {import('../../src/core/lib/db/base.js').TransactionConditionCheck} conditionCheck
+ * @param {import('../../src/storage/base.js').DBClient} db
+ * @param {import('../../src/storage/base.js').TransactionConditionCheck} conditionCheck
  * @param {string} id
  */
 async function commitProof(db, conditionCheck, id) {
@@ -483,7 +483,7 @@ describe.each(adapterCases)(
       const afterCommitDb = {
         ...db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           await db.transactionWrite(params);
           if (loseAfterCommit) {
@@ -523,7 +523,7 @@ describe.each(adapterCases)(
       const beforeCommitDb = {
         ...db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ params,
         ) {
           if (failBeforeCommit) {
             failBeforeCommit = false;
@@ -576,7 +576,7 @@ describe.each(adapterCases)(
       const reorderedDb = {
         ...db,
         async get(
-          /** @type {import('../../src/core/lib/db/base.js').GetParams} */ params,
+          /** @type {import('../../src/storage/base.js').GetParams} */ params,
         ) {
           const record = await db.get(params);
           return record?.record_kind ===
@@ -647,7 +647,7 @@ describe.each(adapterCases)(
       const failingDb = {
         ...db,
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ _params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ _params,
         ) {
           if (!replaced) {
             replaced = true;
@@ -688,7 +688,7 @@ describe.each(adapterCases)(
       const failingDb = {
         ...db,
         async get(
-          /** @type {import('../../src/core/lib/db/base.js').GetParams} */ params,
+          /** @type {import('../../src/storage/base.js').GetParams} */ params,
         ) {
           if (params.sortKeyValue === COORDINATOR_AUTHORITY_SORT_KEY) {
             throw authorityReadFailure;
@@ -696,7 +696,7 @@ describe.each(adapterCases)(
           return await db.get(params);
         },
         async transactionWrite(
-          /** @type {import('../../src/core/lib/db/base.js').TransactionWriteParams} */ _params,
+          /** @type {import('../../src/storage/base.js').TransactionWriteParams} */ _params,
         ) {
           throw writeFailure;
         },

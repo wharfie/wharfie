@@ -1,6 +1,6 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact immutable post-destroy authority contracts are clearer than repeated parser-specific expansions. */
 
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import { getAwsSingleNodeDefaultIpv4RouteProviderResourceId } from './deployment-aws-default-ipv4-route-resource.js';
 import { getAwsSingleNodeInternetGatewayAttachmentProviderResourceId } from './deployment-aws-internet-gateway-attachment-resource.js';
 import { createAwsSingleNodeResourceObservationAuthority } from './deployment-aws-resource-observation-authority.js';

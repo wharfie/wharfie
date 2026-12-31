@@ -2,7 +2,7 @@ import { isIPv4 } from 'node:net';
 
 import { Command, InvalidArgumentError } from 'commander';
 
-import { assertDomainSeparatedSha256Id } from '../../../../runtime/content-id.js';
+import { assertDomainSeparatedSha256Id } from '../../../contracts/content-id.js';
 import {
   SINGLE_NODE_ACCESS_KIND,
   SINGLE_NODE_DEPLOYMENT_MODE,
@@ -10,14 +10,14 @@ import {
   createAwsSingleNodeDeploymentProvider,
   createHetznerSingleNodeDeploymentProvider,
   createSingleNodeDeploymentIntent,
-} from '../../../../runtime/single-node-deployment-intent.js';
-import { createSingleNodeDeploymentDesired } from '../../../../runtime/single-node-deployment-desired.js';
-import { rollbackSingleNodeDeployment } from '../../../../runtime/single-node-deployment-rollback.js';
-import { requireAwsProvider } from '../../../../runtime/aws-provider-module.js';
+} from '../../../deployment/single-node-deployment-intent.js';
+import { createSingleNodeDeploymentDesired } from '../../../deployment/single-node-deployment-desired.js';
+import { rollbackSingleNodeDeployment } from '../../../deployment/single-node-deployment-rollback.js';
+import { requireAwsProvider } from '../../../host/aws-provider-module.js';
 import {
   assertSingleNodeDeploymentInstanceId,
   getSingleNodeDeploymentInstanceId,
-} from '../../../../runtime/single-node-deployment-identity.js';
+} from '../../../deployment/single-node-deployment-identity.js';
 import {
   assertSingleNodeDeploymentDestroyPolicy,
   createSingleNodeDeploymentJournalStore,
@@ -25,58 +25,58 @@ import {
   getSingleNodeDeploymentEffectiveDesired,
   getSingleNodeDeploymentReleaseTransition,
   validateSingleNodeDeploymentJournal,
-} from '../../../../runtime/single-node-deployment-journal.js';
+} from '../../../deployment/single-node-deployment-journal.js';
 import {
   SINGLE_NODE_DEPLOYMENT_UPDATE_RESULT_KIND,
   SINGLE_NODE_DEPLOYMENT_UPDATE_RESULT_SCHEMA_VERSION,
   createProductionSingleNodeDeploymentUpdateCoordinator,
-} from '../../../../runtime/single-node-deployment-update.js';
+} from '../../../deployment/single-node-deployment-update.js';
 import {
   createSingleNodeDeploymentPreview,
   validateSingleNodeDeploymentPreview,
-} from '../../../../runtime/single-node-deployment-preview.js';
+} from '../../../deployment/single-node-deployment-preview.js';
 import {
   createSingleNodeDeploymentStatus,
   validateSingleNodeDeploymentStatus,
-} from '../../../../runtime/single-node-deployment-status.js';
-import { resolveStableLocalAppDataRoot } from '../../../../runtime/local-app-storage.js';
-import { readEmbeddedSingleNodeDeploymentPayload } from '../../../../runtime/single-node-deployment-payload.js';
+} from '../../../deployment/single-node-deployment-status.js';
+import { resolveStableLocalAppDataRoot } from '../../../host/local-app-storage.js';
+import { readEmbeddedSingleNodeDeploymentPayload } from '../../../deployment/single-node-deployment-payload.js';
 import {
   executeSingleNodeRemoteApplication,
   inspectSingleNodeRemoteCoordinator,
   prepareSingleNodeRemoteRollback,
   takeoverSingleNodeRemoteCoordinator,
-} from '../../../../runtime/single-node-remote-exec.js';
-import { acquireSingleNodeDeploymentOperationLock } from '../../../../runtime/single-node-deployment-operation-lock.js';
-import { createCoordinatorAuthorityCommand } from '../../../../runtime/operator/coordinator-authority-command.js';
-import { readOperatorJsonObjectFile } from '../../../../runtime/operator/json-document-file.js';
-import { SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX } from '../../../../runtime/single-node-remote-activation.js';
-import { inspectSingleNodeRemoteStatus } from '../../../../runtime/single-node-remote-status.js';
-import { createAwsSingleNodePreview } from '../../../../runtime/providers/aws/single-node-preview.js';
-import { inspectAwsSingleNodeStatus } from '../../../../runtime/providers/aws/single-node-status.js';
+} from '../../../deployment/single-node-remote-exec.js';
+import { acquireSingleNodeDeploymentOperationLock } from '../../../deployment/single-node-deployment-operation-lock.js';
+import { createCoordinatorAuthorityCommand } from '../../../operator/coordinator-authority-command.js';
+import { readOperatorJsonObjectFile } from '../../../host/json/json-document-file.js';
+import { SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX } from '../../../deployment/single-node-remote-activation.js';
+import { inspectSingleNodeRemoteStatus } from '../../../deployment/single-node-remote-status.js';
+import { createAwsSingleNodePreview } from '../../../deployment/providers/aws/single-node-preview.js';
+import { inspectAwsSingleNodeStatus } from '../../../deployment/providers/aws/single-node-status.js';
 import {
   AWS_SINGLE_NODE_APPLY_RESULT_KIND,
   AWS_SINGLE_NODE_APPLY_RESULT_SCHEMA_VERSION,
   createProductionAwsSingleNodeApplyCoordinator,
-} from '../../../../runtime/providers/aws/single-node-apply.js';
+} from '../../../deployment/providers/aws/single-node-apply.js';
 import {
   AWS_SINGLE_NODE_DESTROY_RESULT_KIND,
   AWS_SINGLE_NODE_DESTROY_RESULT_SCHEMA_VERSION,
   createProductionAwsSingleNodeDestroyCoordinator,
-} from '../../../../runtime/providers/aws/single-node-destroy.js';
+} from '../../../deployment/providers/aws/single-node-destroy.js';
 import {
   HETZNER_SINGLE_NODE_APPLY_RESULT_KIND,
   HETZNER_SINGLE_NODE_APPLY_RESULT_SCHEMA_VERSION,
   createProductionHetznerSingleNodeApplyCoordinator,
-} from '../../../../runtime/providers/hetzner/single-node-apply.js';
+} from '../../../deployment/providers/hetzner/single-node-apply.js';
 import {
   HETZNER_SINGLE_NODE_DESTROY_RESULT_KIND,
   HETZNER_SINGLE_NODE_DESTROY_RESULT_SCHEMA_VERSION,
   createProductionHetznerSingleNodeDestroyCoordinator,
-} from '../../../../runtime/providers/hetzner/single-node-destroy.js';
-import { createHetznerSingleNodePreview } from '../../../../runtime/providers/hetzner/single-node-preview.js';
-import { inspectHetznerSingleNodeStatus } from '../../../../runtime/providers/hetzner/single-node-status.js';
-import { readEmbeddedRevisionRuntimePair } from '../../lib/revision-runtime-assets.js';
+} from '../../../deployment/providers/hetzner/single-node-destroy.js';
+import { createHetznerSingleNodePreview } from '../../../deployment/providers/hetzner/single-node-preview.js';
+import { inspectHetznerSingleNodeStatus } from '../../../deployment/providers/hetzner/single-node-status.js';
+import { readEmbeddedRevisionRuntimePair } from '../../../host/embedded/revision-runtime-assets.js';
 
 export const PACKAGED_DEPLOYMENT_APPLY_RECEIPT_SCHEMA_VERSION = 1;
 export const PACKAGED_DEPLOYMENT_APPLY_RECEIPT_KIND =
@@ -488,7 +488,7 @@ function createRecoverReceipt(action, receipt, authority) {
  * A nonzero observed application exit is still a successful execution of the
  * operator command boundary and is relayed unchanged to the caller.
  * @param {unknown} value - Candidate bounded remote process outcome.
- * @returns {import('../../../../runtime/bounded-process.js').BoundedProcessOutcome} - Exact finite outcome.
+ * @returns {import('../../../host/bounded-process.js').BoundedProcessOutcome} - Exact finite outcome.
  */
 function validateRemoteExecutionOutcome(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -521,7 +521,7 @@ function validateRemoteExecutionOutcome(value) {
       'Packaged deployment exec did not observe an exact remote exit. The command may still be running or have completed. Check its effects before retrying.',
     );
   }
-  return /** @type {import('../../../../runtime/bounded-process.js').BoundedProcessOutcome} */ (
+  return /** @type {import('../../../host/bounded-process.js').BoundedProcessOutcome} */ (
     outcome
   );
 }
@@ -1535,7 +1535,7 @@ export function createPackagedDeploymentCommand(options = {}) {
       'Arguments passed to the deployed application',
     )
     .action(async (applicationArgv, commandOptions) => {
-      /** @type {import('../../../../runtime/bounded-process.js').BoundedProcessOutcome|undefined} */
+      /** @type {import('../../../host/bounded-process.js').BoundedProcessOutcome|undefined} */
       let outcome;
       /** @type {unknown} */
       let operationError;
@@ -1570,7 +1570,7 @@ export function createPackagedDeploymentCommand(options = {}) {
       }
 
       const result =
-        /** @type {import('../../../../runtime/bounded-process.js').BoundedProcessOutcome & {exitCode: number}} */ (
+        /** @type {import('../../../host/bounded-process.js').BoundedProcessOutcome & {exitCode: number}} */ (
           outcome
         );
       output.stdout(result.stdout);
