@@ -123,19 +123,21 @@ A tool name is 1–128 ASCII letters, digits, underscores, dots or hyphens, such
 as `get_item`. It is case-sensitive, and secret-like words such as `token` are
 refused. IDs of activities and workflows keep Wharfie's stricter form. This
 section and the next are for the Rust resident: the Node builder accepts only
-`mcp.tools`, with logical IDs as names. Add optional text and hints for the
-client:
+`mcp.tools`, with logical IDs as names. To add optional text and hints for
+the client, merge this `mcp` field into a manifest with a `find-page` activity:
 
 ```json
-"mcp": {
-  "instructions": "Call find_page first.\nThen read one page at a time.",
-  "tools": {
-    "find_page": {
-      "title": "Find a page",
-      "description": "Search the local snapshot.",
-      "annotations": { "readOnlyHint": true, "openWorldHint": false },
-      "inputSchema": { "type": "object" },
-      "activity": "find-page"
+{
+  "mcp": {
+    "instructions": "Call find_page first.\nThen read one page at a time.",
+    "tools": {
+      "find_page": {
+        "title": "Find a page",
+        "description": "Search the local snapshot.",
+        "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        "inputSchema": { "type": "object" },
+        "activity": "find-page"
+      }
     }
   }
 }

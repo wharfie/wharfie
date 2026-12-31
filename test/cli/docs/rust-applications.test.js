@@ -47,8 +47,15 @@ describe('Rust guide examples', () => {
 
   it('connects the MCP client to the opt-in host and scopes usage to newer builds', async () => {
     const { page: mcp, commands } = await rustExamples('mcp');
-    const client = JSON.parse(mcp.split('```json\n')[1].split('```')[0]);
-    expect(client.mcpServers.greetings.args).toEqual(['wharfie', 'mcp']);
+    const examples = [...mcp.matchAll(/^```json\n([\s\S]*?)^```$/gmu)].map(
+      ([, json]) => JSON.parse(json),
+    );
+    expect(
+      examples.find((item) => item.mcpServers)?.mcpServers.greetings.args,
+    ).toEqual(['wharfie', 'mcp']);
+    expect(
+      examples.find((item) => item.mcp)?.mcp.tools.find_page.activity,
+    ).toBe('find-page');
     expect(mcp).toContain('--features mcp --example mcp-greetings');
     expect(mcp).toMatch(/## Measure calls locally\s+\*\*Not in v0\.0\.20\./u);
     expect(mcp).toMatch(/## Inspect local MCP usage\s+\*\*Not in v0\.0\.20\./u);
