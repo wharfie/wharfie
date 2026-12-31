@@ -858,7 +858,7 @@ function resolveManifestActivityAttemptExecution(execution) {
  * this normalized descriptor, never a caller-owned object that could change
  * after preflight.
  * @param {unknown} execution - Candidate immutable execution descriptor.
- * @returns {Readonly<{identity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, execution: {kind: 'prepared-source', prepared: import('../packaging/revision/compile-application-revision.js').PreparedApplicationRevision} | {kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}}>} - Bound durable execution identity and normalized executor input.
+ * @returns {Readonly<{identity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, execution: {kind: 'prepared-source', prepared: import('../contracts/application-revision.js').PreparedApplicationRevision} | {kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}}>} - Bound durable execution identity and normalized executor input.
  */
 export function resolveManifestActivityExecutionBinding(execution) {
   const resolved = resolveManifestActivityAttemptExecution(execution);
@@ -1008,7 +1008,7 @@ export async function bootManifestActivityAttempt(options) {
  * frame. This is the narrow scheduler seam: the frame must name the selected
  * revision and activity, but its run/invocation/attempt/fence identity is not
  * regenerated or otherwise changed by the runtime.
- * @param {{ activityName: string, startFrame: Record<string, any>, signal?: AbortSignal, onComponentFrame?: (frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>, handleEffect?: (request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>, booted?: import('./activities/function.js').BootedActivityAttempt, execution: { kind: 'prepared-source', prepared: import('../packaging/revision/compile-application-revision.js').PreparedApplicationRevision } | { kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair } }} options - Durable invocation options.
+ * @param {{ activityName: string, startFrame: Record<string, any>, signal?: AbortSignal, onComponentFrame?: (frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>, handleEffect?: (request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>, booted?: import('./activities/function.js').BootedActivityAttempt, execution: { kind: 'prepared-source', prepared: import('../contracts/application-revision.js').PreparedApplicationRevision } | { kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair } }} options - Durable invocation options.
  * @returns {Promise<Readonly<import('../contracts/activity-attempt.js').ActivityAttemptEvidence>>} - Physical attempt evidence.
  */
 export async function invokeManifestActivityAttemptWithStart(options) {
@@ -1044,7 +1044,7 @@ export async function invokeManifestActivityAttemptWithStart(options) {
  * Execute one source or packaged activity as exactly one bounded physical
  * Activity Protocol attempt. The returned evidence is not a durable result;
  * callers that want a value must explicitly unwrap only a completed terminal.
- * @param {{ activityName: string, input?: any, callerMetadata?: Record<string, any>, deadlineUnixMs?: number, signal?: AbortSignal, execution: { kind: 'prepared-source', prepared: import('../packaging/revision/compile-application-revision.js').PreparedApplicationRevision } | { kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair } }} options - Bound invocation options.
+ * @param {{ activityName: string, input?: any, callerMetadata?: Record<string, any>, deadlineUnixMs?: number, signal?: AbortSignal, execution: { kind: 'prepared-source', prepared: import('../contracts/application-revision.js').PreparedApplicationRevision } | { kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair } }} options - Bound invocation options.
  * @returns {Promise<Readonly<import('../contracts/activity-attempt.js').ActivityAttemptEvidence>>} - Physical attempt evidence.
  */
 export async function invokeManifestActivityAttempt(options) {
@@ -1150,3 +1150,7 @@ export default {
   resolveManifestActivityExecutionIdentity,
   unwrapCompletedActivityAttempt,
 };
+
+/**
+ * @typedef {{kind: 'prepared-source', prepared: import('../contracts/application-revision.js').PreparedApplicationRevision} | {kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}} ManifestActivityExecution
+ */

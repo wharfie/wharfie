@@ -68,7 +68,7 @@ import { RUN_NOW_COMMAND } from '../../src/service/resident-run-now.js';
 
 /** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
 /** @typedef {import('../../src/ledger/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore */
-/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/execution/app-runs.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
 /** @typedef {typeof import('../../src/service/durable-activity-host.js').runPersistedDurableManifestActivity} RunActivity */
 /** @typedef {typeof import('../../src/execution/durable-workflow-host.js').runPersistedDurableManifestWorkflowActivity} RunWorkflowActivity */

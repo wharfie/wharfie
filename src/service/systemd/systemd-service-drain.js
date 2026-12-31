@@ -8,7 +8,7 @@ import {
 } from '../../ledger/records/local-admission.js';
 import { RunStatus } from '../../ledger/records/execution-ledger-contract.js';
 import { resolveManifestScheduleBindings } from '../../execution/manifest-schedule-binding.js';
-import { sendResidentAdmissionChange } from '../../operator/local-admission-command.js';
+import { sendResidentAdmissionChange } from '../local-admission-client.js';
 import { inspectLocalApplicationQuiescence } from '../local-application-quiescence.js';
 import { identifyDrain, managedClose } from './systemd-drain-fence.js';
 

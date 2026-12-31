@@ -46,18 +46,7 @@ export const COORDINATOR_QUIESCENCE_BARRIER_RECEIPT_DOMAIN =
 export const COORDINATOR_QUIESCENCE_BARRIER_RECEIPT_PREFIX = 'wcqbc1';
 export const COORDINATOR_QUIESCENCE_BARRIER_MAX_RECORD_BYTES = 32 * 1024;
 
-/**
- * @typedef {Readonly<{
- *   schemaVersion: 1,
- *   appId: string,
- *   state: 'OPEN' | 'CLOSED',
- *   version: number,
- *   authority: import('./coordinator-authority.js').CoordinatorAuthorityToken,
- *   lastAction: 'close' | 'adopt' | 'reopen',
- *   lastRequestId: string,
- *   updatedAt: number,
- * }>} CoordinatorQuiescenceBarrierSnapshot
- */
+/** @typedef {import('./records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot} CoordinatorQuiescenceBarrierSnapshot */
 
 /**
  * @typedef {'close' | 'adopt' | 'reopen'} CoordinatorQuiescenceBarrierActionValue

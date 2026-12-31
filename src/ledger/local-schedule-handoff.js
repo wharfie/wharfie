@@ -11,7 +11,7 @@ import {
 } from './schedule-control.js';
 
 /**
- * @typedef {import('../execution/manifest-schedule-binding.js').ManifestScheduleBinding} Binding
+ * @typedef {import('../contracts/schedule-definition.js').ManifestScheduleBinding} Binding
  * @typedef {{db: import('../storage/base.js').DBClient, tableName: string}} Context
  * @typedef {{appId: string, revisionId: string, version: number, schedules: {scheduleId: string, policyId: string, cursor: Readonly<Record<string, any>>}[]}} Watermark
  * @typedef {{conditionChecks: import('../storage/base.js').TransactionConditionCheck[], putRequests: import('../storage/base.js').TransactionPutRequest[]}} Changes

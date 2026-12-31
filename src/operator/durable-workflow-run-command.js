@@ -47,7 +47,7 @@ const STOP_FOLLOWING_STATUSES = new Set([
 
 /**
  * @typedef DurableWorkflowRunExecutionHandle
- * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Embedded immutable execution descriptor.
+ * @property {import('../execution/app-runs.js').ManifestActivityExecution} execution - Embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution resources.
  */
 
@@ -61,15 +61,15 @@ const STOP_FOLLOWING_STATUSES = new Set([
  */
 
 /**
- * @typedef {(execution: import('../service/durable-activity-host.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowRunCliModuleLoader
+ * @typedef {(execution: import('../execution/app-runs.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowRunCliModuleLoader
  */
 
 /**
- * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowRunStarter
+ * @typedef {(options: {execution: import('../execution/app-runs.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowRunStarter
  */
 
 /**
- * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, foregroundRunId: string, signal: AbortSignal}) => Promise<unknown> | unknown} DurableWorkflowForegroundWorker
+ * @typedef {(options: {execution: import('../execution/app-runs.js').ManifestActivityExecution, foregroundRunId: string, signal: AbortSignal}) => Promise<unknown> | unknown} DurableWorkflowForegroundWorker
  */
 
 /**

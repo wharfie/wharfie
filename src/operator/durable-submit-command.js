@@ -20,7 +20,7 @@ import { withOperatorStdoutReserved } from './durable-workflow-start-command.js'
 
 /**
  * @typedef DurableSubmitExecutionHandle
- * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
+ * @property {import('../execution/app-runs.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution-scoped resources.
  */
 
@@ -31,7 +31,7 @@ import { withOperatorStdoutReserved } from './durable-workflow-start-command.js'
  */
 
 /**
- * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, activityName: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Record<string, any>> | Record<string, any>} ResidentActivitySubmit
+ * @typedef {(options: {execution: import('../execution/app-runs.js').ManifestActivityExecution, activityName: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Record<string, any>> | Record<string, any>} ResidentActivitySubmit
  */
 
 /**

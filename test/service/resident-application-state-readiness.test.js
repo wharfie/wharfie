@@ -207,7 +207,7 @@ function digest(value) {
   };
 }
 
-/** @param {string} appId @returns {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} */
+/** @param {string} appId @returns {import('../../src/execution/app-runs.js').ManifestActivityExecution} */
 function makeEmbeddedExecution(appId) {
   const contract = {
     schemaVersion: 4,

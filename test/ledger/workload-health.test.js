@@ -120,7 +120,7 @@ function build(appContract, source = 'A') {
   return {
     revisionId,
     execution:
-      /** @type {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} */ ({
+      /** @type {import('../../src/execution/app-runs.js').ManifestActivityExecution} */ ({
         kind: 'embedded',
         manifest: { ...appContract, targets: [target] },
         embeddedRevision: {

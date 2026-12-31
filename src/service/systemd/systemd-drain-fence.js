@@ -166,7 +166,7 @@ export function nextDrainId(appId, generation, source, target) {
  * Follow only the retained receipts for this managed watermark. A later
  * manual pause/resume on the same release must invalidate the proof.
  * @param {Parameters<typeof createCoordinatorQuiescenceBarrier>[0]} control - Service store.
- * @param {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot|null} barrier - Observed generation.
+ * @param {import('../../ledger/records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot|null} barrier - Observed generation.
  * @returns {Promise<Document|null>} - Exact managed close, if any.
  */
 export async function managedClose(control, barrier) {

@@ -6,7 +6,7 @@ import { WORKFLOW_MAX_STEPS } from '../../contracts/workflow-definition.js';
 import {
   assertLedgerServiceId,
   createLedgerServiceId,
-} from '../ledger-service-lifecycle.js';
+} from './service-identity.js';
 import {
   EXECUTION_LEDGER_SCHEMA_VERSION,
   assertNonnegativeSafeInteger,

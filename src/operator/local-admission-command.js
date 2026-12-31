@@ -1,25 +1,20 @@
+import { sendResidentAdmissionChange } from '../service/local-admission-client.js';
 import { Command } from 'commander';
 import { createCoordinatorQuiescenceBarrier } from '../ledger/coordinator-quiescence-barrier.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
-  createLedgerServiceOwnership,
 } from '../ledger/ledger-service-lifecycle.js';
 import { createScheduleControl } from '../ledger/schedule-control.js';
 import { inspectScheduleHandoff } from '../ledger/local-schedule-handoff.js';
 import { RunStatus } from '../ledger/records/execution-ledger-contract.js';
 import {
-  admissionRequestId,
   localPause,
   selectedLocalRevision,
 } from '../ledger/records/local-admission.js';
 import { createScheduleOccurrenceId } from '../ledger/records/schedule-occurrence.js';
 import { resolveManifestActivityExecutionIdentity } from '../execution/app-runs.js';
 import { compareCanonicalStrings } from '../contracts/canonical-order.js';
-import {
-  getLocalServiceSessionPrincipalId,
-  getLocalServiceSessionScopeId,
-} from '../storage/local-service-session.js';
 import { resolveManifestScheduleBindings } from '../execution/manifest-schedule-binding.js';
 import {
   SCHEDULE_MINUTE_MS,
@@ -27,7 +22,6 @@ import {
   findDueScheduleOccurrences,
   nearbyScheduleMinute,
 } from '../contracts/schedule-definition.js';
-import { LOCAL_ADMISSION_COMMAND } from '../service/local-admission.js';
 import { inspectLocalApplicationQuiescence } from '../service/local-application-quiescence.js';
 import { readRunNowRun } from '../service/resident-run-now.js';
 import { verifyCoalescedRunStatus } from '../service/resident-schedule-observer.js';
@@ -37,17 +31,12 @@ import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
 } from '../service/execution-ledger-store.js';
-import {
-  LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
-  LocalOwnerCommandError,
-  sendLocalOwnerCommand,
-} from '../service/local-owner-command.js';
 
 /**
  * Never expose a sealed input or infer an admission from the cron expression.
  * The last matching slot is shown only with its retained occurrence record.
  * @param {ReturnType<typeof createScheduleControl> | null} store - Read-only schedule store, or confirmed absent.
- * @param {import('../execution/manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
+ * @param {import('../contracts/schedule-definition.js').ManifestScheduleBinding} binding - Sealed schedule.
  * @param {number} minute - Observed UTC minute.
  * @param {boolean} [carry] - The reviewed handoff preserves this calendar.
  * @param {import('../ledger/execution-ledger.js').ExecutionLedgerStore | null} [ledger] - For operator status, verify the run holding this cursor.
@@ -206,7 +195,7 @@ export async function inspectScheduleWindow(
  * Inspect a retained pause even with the worker stopped. Mutations always
  * require the live, exact resident. A lost reply never authorizes fallback to
  * a direct store write or an unreviewed generation.
- * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Selected sealed app.
+ * @param {import('../execution/app-runs.js').ManifestActivityExecution} execution - Selected sealed app.
  * @param {'pause'|'resume'|'status'|'handoff'} action - Operation.
  * @param {{ifVersion?: string, fromRevision?: string, resetSchedule?: string[], timing?: boolean}} flags - Reviewed generation and handoff policy.
  * @returns {Promise<Record<string, any>>} - Redacted report or receipt.
@@ -316,76 +305,6 @@ async function operate(execution, action, flags) {
 }
 
 /**
- * @param {{db: import('../storage/base.js').DBClient, tableName: string}} context - Exact control store.
- * @param {string} sessionRoot - Packaged or source session root.
- * @param {import('../ledger/records/local-admission.js').AdmissionChange} request - Reviewed intent.
- * @param {string} [artifactId] - Required installed artifact for service changes.
- * @returns {Promise<Record<string, any>>} - Authenticated generation receipt.
- */
-export async function sendResidentAdmissionChange(
-  context,
-  sessionRoot,
-  request,
-  artifactId,
-) {
-  const { appId, revisionId, action } = request;
-  const requestId = admissionRequestId(request);
-  const serviceId = createLedgerServiceId({ appId });
-  const owner = await createLedgerServiceOwnership(context).getOwnership({
-    serviceId,
-  });
-  const service = await createLedgerServiceLifecycle(context).get({
-    serviceId,
-  });
-  if (
-    !owner ||
-    owner.ownerKind !== 'resident' ||
-    owner.scopeId !== getLocalServiceSessionScopeId({ sessionRoot }) ||
-    owner.principalId !== getLocalServiceSessionPrincipalId() ||
-    service?.sessionId !== owner.sessionId ||
-    service?.status !== 'READY' ||
-    (artifactId !== undefined && service.artifactId !== artifactId) ||
-    service.revisionId !== revisionId
-  ) {
-    throw new Error(
-      'Admission changes require the ready local worker for this revision.',
-    );
-  }
-  const receipt = await sendLocalOwnerCommand({
-    serviceId,
-    sessionId: owner.sessionId,
-    sessionRoot,
-    requestId,
-    command: LOCAL_ADMISSION_COMMAND,
-    request,
-    timeoutMs: LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
-  });
-  // A resident that predates this command, or is already stopping, answers
-  // without dispatching it.
-  if (
-    receipt.outcome === 'request-unavailable' &&
-    receipt.delivery === 'not-delivered'
-  ) {
-    throw new LocalOwnerCommandError(
-      'rejected',
-      'The local worker does not accept admission changes.',
-      { requestId },
-    );
-  }
-  if (
-    receipt.appId !== appId ||
-    receipt.revisionId !== revisionId ||
-    receipt.state !== (action === 'pause' ? 'CLOSED' : 'OPEN') ||
-    !Number.isSafeInteger(receipt.version) ||
-    (receipt.version !== request.expectedVersion + 1 &&
-      !(action !== 'pause' && receipt.version === request.expectedVersion + 2))
-  ) {
-    throw new Error('Unverified admission receipt. Inspect status.');
-  }
-  return { appId, revisionId, state: receipt.state, version: receipt.version };
-}
-
-/**
  * @param {{loadExecution: (options: Record<string, any>) => Promise<import('./durable-worker-command.js').DurableWorkerExecutionHandle>, includeDirOption?: boolean, processRef?: {exitCode: number | undefined}}} options - Source or embedded loader.
  * @returns {Command} - Fresh operator command.
  */
@@ -427,3 +346,5 @@ export function createLocalAdmissionCommand(options) {
     }
   });
 }
+
+export { sendResidentAdmissionChange } from '../service/local-admission-client.js';

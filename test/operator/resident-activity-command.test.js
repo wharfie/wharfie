@@ -48,7 +48,7 @@ function digest(value) {
 }
 
 /**
- * @returns {Extract<import('../../src/service/durable-activity-host.js').ManifestActivityExecution, {kind: 'embedded'}>} - Valid embedded test execution.
+ * @returns {Extract<import('../../src/execution/app-runs.js').ManifestActivityExecution, {kind: 'embedded'}>} - Valid embedded test execution.
  */
 function makeEmbeddedExecution() {
   const contract = {

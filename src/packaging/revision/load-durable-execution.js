@@ -67,7 +67,7 @@ export async function loadPreparedDurableExecution(options = {}) {
  * Import the developer CLI module from the sealed prepared-source snapshot.
  * The runtime lock is checked around the import so the adapter and eventual
  * durable work are both bound to the same immutable revision.
- * @param {import('../../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared source execution.
+ * @param {import('../../execution/app-runs.js').ManifestActivityExecution} execution - Prepared source execution.
  * @returns {Promise<Readonly<{namespace: Record<string, any>}>>} - Boxed developer CLI module namespace.
  */
 export async function loadPreparedDurableCliModule(execution) {

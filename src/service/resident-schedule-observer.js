@@ -393,7 +393,7 @@ export async function verifyCoalescedRunStatus(options) {
 /**
  * Build one stateful observer over schedules derived from an exact sealed
  * source or packaged execution.
- * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('./durable-activity-host.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../storage/base.js').DBClient, tableName: string}, ownership: Readonly<Record<string, any>>, ownershipOnly?: boolean, signal?: AbortSignal, onWorkflowReady?: () => void | Promise<void>, readLoginSession?: () => string}} options
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('../execution/app-runs.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../storage/base.js').DBClient, tableName: string}, ownership: Readonly<Record<string, any>>, ownershipOnly?: boolean, signal?: AbortSignal, onWorkflowReady?: () => void | Promise<void>, readLoginSession?: () => string}} options
  */
 export function createResidentScheduleObserver(options) {
   if (

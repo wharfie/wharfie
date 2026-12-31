@@ -31,7 +31,7 @@ import {
 export const LOCAL_ADMISSION_COMMAND = 'local-admission';
 
 /**
- * @typedef {import('../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot} Barrier
+ * @typedef {import('../ledger/records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot} Barrier
  * @typedef {import('../ledger/execution-ledger.js').ExecutionLedgerStore} Ledger
  * @typedef {{db: import('../storage/base.js').DBClient, tableName: string}} Context
  */
@@ -63,7 +63,7 @@ export async function checkLocalWorkerSelection(ledger, context, identity) {
  * Only an authenticated command from the holder can change a local pause.
  * The retained generation fences all fresh admissions, including offline
  * starts. The draining worker keeps its regular dispatch and recovery path.
- * @param {{ledger: Ledger, controlContext: Context, execution: import('./durable-activity-host.js').ManifestActivityExecution, artifactId?: string, ownership: Readonly<Record<string, any>>, requestId: string, request: import('../ledger/records/local-admission.js').AdmissionChange, now?: () => number}} options - Held worker and operator intent.
+ * @param {{ledger: Ledger, controlContext: Context, execution: import('../execution/app-runs.js').ManifestActivityExecution, artifactId?: string, ownership: Readonly<Record<string, any>>, requestId: string, request: import('../ledger/records/local-admission.js').AdmissionChange, now?: () => number}} options - Held worker and operator intent.
  * @returns {Promise<{appId: string, revisionId: string, state: string, version: number}>} - Accepted generation.
  */
 export async function changeLocalAdmission(options) {

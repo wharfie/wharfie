@@ -9476,8 +9476,8 @@
       "old": "src/app.js",
       "mode": "100644",
       "blob": "f8299ca637517f58be0645abfff4fb327a0b0cab",
-      "destinations": ["src/app.js"],
-      "disposition": "keep",
+      "destinations": ["src/app.js", "src/contracts/define-app.js"],
+      "disposition": "split",
       "writer": "integrator",
       "pack": "core",
       "typePrograms": ["tsconfig.app-implementation.json"],
@@ -10510,8 +10510,11 @@
       "old": "src/core/lib/db/tables/coordinator-quiescence-barrier.js",
       "mode": "100644",
       "blob": "a74bced2df3c2315b2b19fecc852b2fed0d830d2",
-      "destinations": ["src/ledger/coordinator-quiescence-barrier.js"],
-      "disposition": "move",
+      "destinations": [
+        "src/ledger/coordinator-quiescence-barrier.js",
+        "src/ledger/records/quiescence-barrier.js"
+      ],
+      "disposition": "split",
       "writer": "integrator",
       "pack": "core",
       "typePrograms": [
@@ -10559,8 +10562,11 @@
       "old": "src/core/lib/db/tables/ledger-service-lifecycle.js",
       "mode": "100644",
       "blob": "a84f7cc8b3b019b5dbcbba50a62c94628038b25a",
-      "destinations": ["src/ledger/ledger-service-lifecycle.js"],
-      "disposition": "move",
+      "destinations": [
+        "src/ledger/ledger-service-lifecycle.js",
+        "src/ledger/records/service-identity.js"
+      ],
+      "disposition": "split",
       "writer": "integrator",
       "pack": "core",
       "typePrograms": [
@@ -10575,8 +10581,11 @@
       "old": "src/core/lib/db/tables/local-application-activation.js",
       "mode": "100644",
       "blob": "763e167b79d16cf7f63d2214d4f2848c0aa60f8b",
-      "destinations": ["src/ledger/local-application-activation.js"],
-      "disposition": "move",
+      "destinations": [
+        "src/ledger/local-application-activation.js",
+        "src/ledger/records/activation-identity.js"
+      ],
+      "disposition": "split",
       "writer": "integrator",
       "pack": "core",
       "typePrograms": [
@@ -14090,8 +14099,11 @@
       "old": "src/core/runtime/operator/coordinator-authority-command.js",
       "mode": "100644",
       "blob": "62857e64c0e4e50c68634d4e138d4dfeab2869b7",
-      "destinations": ["src/operator/coordinator-authority-command.js"],
-      "disposition": "move",
+      "destinations": [
+        "src/operator/coordinator-authority-command.js",
+        "src/ledger/coordinator-authority-documents.js"
+      ],
+      "disposition": "split",
       "writer": "integrator",
       "pack": "core",
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
@@ -14210,8 +14222,11 @@
       "old": "src/core/runtime/operator/execution-ledger-operator.js",
       "mode": "100644",
       "blob": "fc79e2005c53009a26f179a02cc7b2e75373faf7",
-      "destinations": ["src/operator/execution-ledger-operator.js"],
-      "disposition": "move",
+      "destinations": [
+        "src/operator/execution-ledger-operator.js",
+        "src/execution/stopped-effect-recovery.js"
+      ],
+      "disposition": "split",
       "writer": "integrator",
       "pack": "core",
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
@@ -14305,8 +14320,11 @@
       "old": "src/core/runtime/operator/local-admission-command.js",
       "mode": "100644",
       "blob": "8f17d3c181c342b70e3fe12137e6fe385f43bd1f",
-      "destinations": ["src/operator/local-admission-command.js"],
-      "disposition": "move",
+      "destinations": [
+        "src/operator/local-admission-command.js",
+        "src/service/local-admission-client.js"
+      ],
+      "disposition": "split",
       "writer": "integrator",
       "pack": "core",
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
@@ -20190,13 +20208,30 @@
       "old": "test/runtime/managed-namespaces.test.js",
       "mode": "100644",
       "blob": "55256da4b42b130804a39ff1a9e568c0de5bf109",
-      "destinations": ["test/deployment/managed-namespaces.test.js"],
-      "disposition": "move",
+      "destinations": [
+        "test/deployment/managed-namespaces.test.js",
+        "test/quarantine/aws-controller/managed-namespaces.test.js"
+      ],
+      "disposition": "split",
       "writer": "integrator",
       "pack": null,
       "typePrograms": ["tsconfig.test.json"],
       "suites": ["test/runtime/managed-namespaces.test.js"],
-      "faultIds": []
+      "faultIds": [],
+      "caseMappings": [
+        {
+          "oldFullName": "managed storage namespaces keeps even app IDs spelled like internal directories in the application slot",
+          "destination": "test/deployment/managed-namespaces.test.js"
+        },
+        {
+          "oldFullName": "managed storage namespaces refuses alternate segments before path normalization",
+          "destination": "test/deployment/managed-namespaces.test.js"
+        },
+        {
+          "oldFullName": "managed storage namespaces keeps exact managed keys out of user data even when supplied verbatim as business keys",
+          "destination": "test/quarantine/aws-controller/managed-namespaces.test.js"
+        }
+      ]
     },
     {
       "old": "test/runtime/manifest-schedule-binding.test.js",
@@ -22893,5 +22928,110 @@
     "test/scripts/check-layout.test.js",
     "test/scripts/layout-breakpoints.test.js",
     "test/scripts/systemd-proof-store.test.js"
+  ],
+  "symbolMoves": [
+    {
+      "old": "src/app.js",
+      "destination": "src/contracts/define-app.js",
+      "symbols": [
+        "APP_SHORTHAND_KEYS",
+        "APP_SHORTHAND_ACTIVITY_KEYS",
+        "CONVENTIONAL_EXPORT_NAME_PATTERN",
+        "isPlainObject",
+        "assertShorthandKeys",
+        "defineApp"
+      ]
+    },
+    {
+      "old": "src/cli/app/compile-application-revision.js",
+      "destination": "src/contracts/application-revision.js",
+      "symbols": ["PreparedApplicationRevision"]
+    },
+    {
+      "old": "src/core/runtime/durable-activity-host.js",
+      "destination": "src/execution/app-runs.js",
+      "symbols": ["ManifestActivityExecution"]
+    },
+    {
+      "old": "src/core/runtime/manifest-schedule-binding.js",
+      "destination": "src/contracts/schedule-definition.js",
+      "symbols": ["ManifestScheduleBinding"]
+    },
+    {
+      "old": "src/core/lib/db/tables/coordinator-quiescence-barrier.js",
+      "destination": "src/ledger/records/quiescence-barrier.js",
+      "symbols": ["CoordinatorQuiescenceBarrierSnapshot"]
+    },
+    {
+      "old": "src/core/lib/db/tables/ledger-service-lifecycle.js",
+      "destination": "src/ledger/records/service-identity.js",
+      "symbols": [
+        "LEDGER_SERVICE_ID_SCHEMA_VERSION",
+        "LEDGER_SERVICE_ID_DOMAIN",
+        "LEDGER_SERVICE_ID_PREFIX",
+        "assertLedgerServiceId",
+        "createLedgerServiceId"
+      ]
+    },
+    {
+      "old": "src/core/lib/db/tables/local-application-activation.js",
+      "destination": "src/ledger/records/activation-identity.js",
+      "symbols": [
+        "LOCAL_APPLICATION_ACTIVATION_TRANSITION_PREFIX",
+        "assertLocalApplicationActivationTransitionId"
+      ]
+    },
+    {
+      "old": "src/core/runtime/operator/coordinator-authority-command.js",
+      "destination": "src/ledger/coordinator-authority-documents.js",
+      "symbols": [
+        "COORDINATOR_AUTHORITY_INSPECTION_SCHEMA_VERSION",
+        "COORDINATOR_AUTHORITY_INSPECTION_KIND",
+        "COORDINATOR_AUTHORITY_TAKEOVER_SCHEMA_VERSION",
+        "COORDINATOR_AUTHORITY_TAKEOVER_KIND",
+        "COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES",
+        "COORDINATOR_AUTHORITY_TAKEOVER_RECEIPT_MAX_BYTES",
+        "COORDINATOR_AUTHORITY_OPERATOR_RELEASE_REQUEST_DOMAIN",
+        "COORDINATOR_AUTHORITY_OPERATOR_RELEASE_REQUEST_PREFIX",
+        "INSPECTION_KEYS",
+        "SNAPSHOT_KEYS",
+        "TAKEOVER_RECEIPT_KEYS",
+        "TOKEN_KEYS",
+        "isObject",
+        "assertExactKeys",
+        "normalizeAppId",
+        "normalizeAuthoritySnapshot",
+        "sameAuthoritySnapshot",
+        "sameAuthorityToken",
+        "createCoordinatorAuthorityOperatorReleaseRequestId",
+        "createCoordinatorAuthorityInspectionDocument",
+        "validateCoordinatorAuthorityInspectionDocument",
+        "validateCoordinatorAuthorityTakeoverReceipt"
+      ],
+      "extracted": {
+        "takeoverCoordinatorAuthority": "createCoordinatorAuthorityTakeoverReceipt"
+      }
+    },
+    {
+      "old": "src/core/runtime/operator/local-admission-command.js",
+      "destination": "src/service/local-admission-client.js",
+      "symbols": ["sendResidentAdmissionChange"]
+    },
+    {
+      "old": "src/core/runtime/operator/execution-ledger-operator.js",
+      "destination": "src/service/local-owner-command.js",
+      "symbols": ["EXECUTION_LEDGER_CANCEL_OWNER_COMMAND"]
+    },
+    {
+      "old": "src/core/runtime/operator/execution-ledger-operator.js",
+      "destination": "src/execution/stopped-effect-recovery.js",
+      "symbols": [
+        "isTerminalRun",
+        "TERMINAL_INVOCATION_STATUSES",
+        "TERMINAL_ATTEMPT_STATUSES",
+        "hasCompetingManagedEffectRecoveryAuthority",
+        "recoverStoppedManagedEffectsAtOperatorBoundary"
+      ]
+    }
   ]
 }

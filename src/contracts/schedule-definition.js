@@ -625,3 +625,15 @@ export default {
   validateScheduleDefinitions,
   validateUtcCronExpression,
 };
+
+/**
+ * @typedef ManifestScheduleBinding
+ * @property {string} appId - Exact application identity.
+ * @property {string} revisionId - Exact immutable application revision.
+ * @property {string} scheduleId - Manifest schedule logical ID.
+ * @property {string} definitionId - Revision- and workflow-plan-bound schedule identity.
+ * @property {string} workflowId - Target workflow logical ID.
+ * @property {string} planId - Exact normalized workflow plan identity.
+ * @property {Readonly<ScheduleDefinition>} scheduleDefinition - Frozen static schedule definition and policies.
+ * @property {Readonly<Record<string, any>>} workflowPlanPayload - Frozen normalized workflow plan sealed into the revision.
+ */

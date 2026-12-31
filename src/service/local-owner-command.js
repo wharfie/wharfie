@@ -1113,3 +1113,5 @@ export default {
   createLocalOwnerCommandServer,
   sendLocalOwnerCommand,
 };
+
+export const EXECUTION_LEDGER_CANCEL_OWNER_COMMAND = 'execution-ledger-cancel';

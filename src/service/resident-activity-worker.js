@@ -54,10 +54,7 @@ import {
   deliverWorkflowLedgerSignal,
   fireWorkflowLedgerTimer,
 } from '../execution/workflow-ledger-continuation.js';
-import {
-  EXECUTION_LEDGER_CANCEL_OWNER_COMMAND,
-  recoverStoppedManagedEffectsAtOperatorBoundary,
-} from '../operator/execution-ledger-operator.js';
+import { recoverStoppedManagedEffectsAtOperatorBoundary } from '../execution/stopped-effect-recovery.js';
 import {
   isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
@@ -66,6 +63,7 @@ import {
   withLocalLedgerServiceMutationOwnership,
 } from './execution-ledger-store.js';
 import {
+  EXECUTION_LEDGER_CANCEL_OWNER_COMMAND,
   LOCAL_OWNER_COMMAND_MAX_REQUEST_BYTES,
   LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
   createLocalOwnerCommandServer,
@@ -1054,7 +1052,7 @@ async function findRunnableWork(
  * resident owner. It hosts the authenticated submission/cancellation endpoint,
  * consumes exact ready work serially, and drains an active attempt during
  * graceful shutdown.
- * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('./durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, controlContext: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string}, owner: Record<string, any>, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, runActivity?: typeof runPersistedDurableManifestActivity, runWorkflowActivity?: ResidentWorkflowActivityPort, fireTimer?: typeof fireWorkflowLedgerTimer, submitActivity?: typeof submitDurableManifestActivity, startWorkflow?: typeof startDurableManifestWorkflow, deliverSignal?: typeof deliverWorkflowLedgerSignal, recoverActivity?: typeof recoverManualLedgerActivity, recoverWorkflowActivity?: typeof recoverWorkflowLedgerActivity, requestWorkflowCancellation?: typeof requestWorkflowLedgerRunCancellation, recoverManagedEffects?: typeof recoverResidentManagedEffects, createCommandServer?: typeof createLocalOwnerCommandServer, runScheduleObserver?: typeof runResidentScheduleObserver, onReady?: () => void | Promise<void>, onStopping?: () => void | Promise<void>}} options - Held service dependencies.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('../execution/app-runs.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, controlContext: {db: import('../storage/base.js').DBClient, adapterName: import('../storage/db.js').DBAdapterName, controlPath: string, tableName: string}, owner: Record<string, any>, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, runActivity?: typeof runPersistedDurableManifestActivity, runWorkflowActivity?: ResidentWorkflowActivityPort, fireTimer?: typeof fireWorkflowLedgerTimer, submitActivity?: typeof submitDurableManifestActivity, startWorkflow?: typeof startDurableManifestWorkflow, deliverSignal?: typeof deliverWorkflowLedgerSignal, recoverActivity?: typeof recoverManualLedgerActivity, recoverWorkflowActivity?: typeof recoverWorkflowLedgerActivity, requestWorkflowCancellation?: typeof requestWorkflowLedgerRunCancellation, recoverManagedEffects?: typeof recoverResidentManagedEffects, createCommandServer?: typeof createLocalOwnerCommandServer, runScheduleObserver?: typeof runResidentScheduleObserver, onReady?: () => void | Promise<void>, onStopping?: () => void | Promise<void>}} options - Held service dependencies.
  * @param {NodeJS.ProcessEnv} [webhookEnv] - Host listener configuration.
  * @returns {Promise<Readonly<{processed: number}>>} - Graceful drain summary.
  */
@@ -1852,7 +1850,7 @@ export async function runResidentActivityWorker(
  * attempt drain. After the bounded grace period, manual work uses its durable
  * cancellation path while workflow work is physically interrupted and then
  * settles conservatively without inventing cancellation authority.
- * @param {{execution: import('./durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, onStoreHeld?: 'refuse'|'wait', supervision?: import('./local-resident-supervision.js').LocalSupervisorRequest}} options - Local resident service request. While another process holds the store, a resident refuses at once (LocalServiceSessionActiveError), or, when onStoreHeld is 'wait', waits a bounded time first.
+ * @param {{execution: import('../execution/app-runs.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, onStoreHeld?: 'refuse'|'wait', supervision?: import('./local-resident-supervision.js').LocalSupervisorRequest}} options - Local resident service request. While another process holds the store, a resident refuses at once (LocalServiceSessionActiveError), or, when onStoreHeld is 'wait', waits a bounded time first.
  * @param {NodeJS.ProcessEnv} [webhookEnv] - Host listener configuration; foreground drivers pass an empty environment.
  * @returns {Promise<Readonly<{processed: number}>>} - Worker drain summary.
  */
@@ -2323,7 +2321,7 @@ export async function submitLocalDurableManifestActivity(options) {
 /**
  * Persist one exact manifest workflow locally using the same authenticated
  * resident-or-short-lived-owner fence as manual activity submission.
- * @param {{execution: import('./durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} options - Local durable workflow start.
+ * @param {{execution: import('../execution/app-runs.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} options - Local durable workflow start.
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable workflow start result.
  */
 export async function startLocalDurableManifestWorkflow(options) {

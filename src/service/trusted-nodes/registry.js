@@ -36,7 +36,7 @@ import { assertLogicalId } from '../../contracts/logical-id.js';
 
 /** @typedef {{db: import('../../storage/base.js').DBClient, tableName: string}} Control */
 /** @typedef {import('../../ledger/coordinator-authority.js').CoordinatorAuthorityToken} Authority */
-/** @typedef {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} Barrier */
+/** @typedef {import('../../ledger/records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} Barrier */
 /** @typedef {{runtime: string, platform: string, architecture: string}} Capabilities */
 /** @typedef {{appId: string, deploymentId: string, revisionId: string, activityId: string, nodeId: string, workerPin: string, coordinatorPin: string, required: Capabilities}} Grant */
 /** @typedef {{authority: Authority, generation: number, challenge: string, start: Readonly<Record<string, any>>}} Assignment */

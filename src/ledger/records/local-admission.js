@@ -1,6 +1,6 @@
 import { assertApplicationRevisionId } from '../../contracts/application-revision.js';
 import { assertArtifactId } from '../../contracts/artifact-record.js';
-import { assertLocalApplicationActivationTransitionId } from '../local-application-activation.js';
+import { assertLocalApplicationActivationTransitionId } from './activation-identity.js';
 import { compareCanonicalStrings } from '../../contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
@@ -10,7 +10,7 @@ import { assertLogicalId } from '../../contracts/logical-id.js';
 import { SCHEDULE_MAX_DEFINITIONS } from '../../contracts/schedule-definition.js';
 
 /**
- * @typedef {import('../coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot} Barrier
+ * @typedef {import('./quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot} Barrier
  * @typedef {{transitionId: string, target: {artifactId: string, revisionId: string}}} ServiceDrain
  * @typedef {{appId: string, revisionId: string, expectedVersion: number, drain?: ServiceDrain} & ({action: 'pause'|'resume'} | {action: 'handoff', fromRevisionId: string, resetSchedules: string[]})} AdmissionChange
  */

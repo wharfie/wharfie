@@ -16,3 +16,7 @@ admission checks in the transaction with events, projections and receipts.
 Look up exact replay before classifying stale authority. Ready rows locate
 work; they cannot authorize it. Run the transaction-fence and affected
 adapter suites when a write changes. Dependencies: contracts, host, storage.
+
+`records/` owns service and activation IDs. Keep session creation and writes
+in the lifecycle modules. `coordinator-authority-documents.js` validates the
+same inspection and takeover records for local commands and remote execution.

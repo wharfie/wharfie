@@ -93,7 +93,7 @@ const HELD_STORE_CODES = Object.freeze([
  * Read-only and complete before anything is sent. A retained decision answers
  * a repeated key even when the worker is stopped or admission is paused.
  * @param {ReturnType<typeof resolveExecutionLedgerStoreConfiguration>} configuration - Local control store.
- * @param {import('../execution/manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
+ * @param {import('../contracts/schedule-definition.js').ManifestScheduleBinding} binding - Sealed schedule.
  * @param {import('../service/resident-run-now.js').RunNowRequest} request - Exact request.
  * @returns {Promise<RunNowEvidence>} - Durable evidence.
  */
@@ -232,7 +232,7 @@ async function askWorker(sessionId, sessionRoot, request) {
 }
 
 /**
- * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Exact source or packaged application.
+ * @param {import('../execution/app-runs.js').ManifestActivityExecution} execution - Exact source or packaged application.
  * @param {{schedule: string, idempotencyKey: string}} flags - Operator selection.
  * @returns {Promise<RunNowReport>} - Public fields only.
  */

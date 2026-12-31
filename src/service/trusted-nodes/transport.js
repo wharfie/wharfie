@@ -285,7 +285,7 @@ function channel(socket) {
 /**
  * Listen only on an explicitly supplied endpoint. The worker receives a
  * single redemption capability, no ledger, provider keys or source paths.
- * @param {{listen: Endpoint, credentials: Credentials, grant: Grant, execution: import('../durable-activity-host.js').ManifestActivityExecution, consume: (lease: import('./registry.js').Lease) => Promise<string>}} options - Provisioned node.
+ * @param {{listen: Endpoint, credentials: Credentials, grant: Grant, execution: import('../../execution/app-runs.js').ManifestActivityExecution, consume: (lease: import('./registry.js').Lease) => Promise<string>}} options - Provisioned node.
  * @returns {Promise<{port: number, close: () => Promise<void>}>} - Owned listener.
  */
 export async function openTrustedNode({

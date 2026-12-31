@@ -44,7 +44,7 @@ function digest(value) {
   };
 }
 
-/** @returns {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} - Valid embedded execution fixture. */
+/** @returns {import('../../src/execution/app-runs.js').ManifestActivityExecution} - Valid embedded execution fixture. */
 function makeEmbeddedExecution() {
   const contract = {
     schemaVersion: 4,

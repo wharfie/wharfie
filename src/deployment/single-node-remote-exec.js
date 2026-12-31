@@ -41,7 +41,7 @@ import {
   COORDINATOR_AUTHORITY_TAKEOVER_RECEIPT_MAX_BYTES,
   validateCoordinatorAuthorityInspectionDocument,
   validateCoordinatorAuthorityTakeoverReceipt,
-} from '../operator/coordinator-authority-command.js';
+} from '../ledger/coordinator-authority-documents.js';
 import { renderTerminalSafeJson } from '../host/json/terminal-safe-json.js';
 
 export const SINGLE_NODE_REMOTE_EXEC_TIMEOUT_MILLISECONDS = 10 * 60 * 1000;

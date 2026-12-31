@@ -16,7 +16,7 @@ import { runLocalResidentActivityService } from '../../src/service/resident-acti
 
 /** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
 /** @typedef {'preparing-committed' | 'destination-committed'} CrashBoundary */
-/** @typedef {{mode: 'crash' | 'resident', boundary?: CrashBoundary, execution: import('../../src/service/durable-activity-host.js').ManifestActivityExecution, control: ReturnType<typeof import('../../src/service/execution-ledger-store.js').resolveExecutionLedgerStoreConfiguration>, applicationState: ReturnType<typeof import('../../src/application-state/application-state-store.js').resolveApplicationStateStoreConfiguration>}} ChildOptions */
+/** @typedef {{mode: 'crash' | 'resident', boundary?: CrashBoundary, execution: import('../../src/execution/app-runs.js').ManifestActivityExecution, control: ReturnType<typeof import('../../src/service/execution-ledger-store.js').resolveExecutionLedgerStoreConfiguration>, applicationState: ReturnType<typeof import('../../src/application-state/application-state-store.js').resolveApplicationStateStoreConfiguration>}} ChildOptions */
 
 /** @returns {ChildOptions} */
 function parseOptions() {

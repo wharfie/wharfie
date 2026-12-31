@@ -3,7 +3,7 @@ import { assertLogicalId } from '../../contracts/logical-id.js';
 import {
   assertLedgerServiceId,
   createLedgerServiceId,
-} from '../ledger-service-lifecycle.js';
+} from './service-identity.js';
 import { assertLedgerOpaqueId, encodeLedgerKeySegment } from './record-key.js';
 
 /**

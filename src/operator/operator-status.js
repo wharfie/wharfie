@@ -257,7 +257,7 @@ async function observeResident(ledger, context, appId) {
 /**
  * Use the same verified schedule windows as admission status. A different
  * inspecting build can forecast its own calendar, not the serving build's.
- * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Sealed build.
+ * @param {import('../execution/app-runs.js').ManifestActivityExecution} execution - Sealed build.
  * @param {Ledger | null} ledger - Verified history or absent volume.
  * @param {Context | null} context - Existing store or absent volume.
  * @returns {Promise<OperatorStatus>} - Status V1, without command-specific next steps.
@@ -382,7 +382,7 @@ async function observe(execution, ledger, context) {
 /**
  * One read-only handle for every table. The normal adapter routes these
  * reads to a live host and arbitrates races with the native holder lock.
- * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Inspected source or SEA.
+ * @param {import('../execution/app-runs.js').ManifestActivityExecution} execution - Inspected source or SEA.
  * @returns {Promise<OperatorStatus>} - Non-authoritative observation.
  */
 export async function readOperatorStatus(execution) {

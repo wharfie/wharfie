@@ -38,8 +38,8 @@ import { createResidentScheduleObserver } from '../../src/service/resident-sched
 import { runWorkflowLedgerActivity } from '../../src/execution/workflow-ledger-run.js';
 
 /** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
-/** @typedef {Extract<import('../../src/service/durable-activity-host.js').ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
-/** @typedef {import('../../src/execution/manifest-schedule-binding.js').ManifestScheduleBinding} Binding */
+/** @typedef {Extract<import('../../src/execution/app-runs.js').ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
+/** @typedef {import('../../src/contracts/schedule-definition.js').ManifestScheduleBinding} Binding */
 
 export const APP_ID = 'run-now-app';
 export const SCHEDULE_ID = 'refresh';

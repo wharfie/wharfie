@@ -4,7 +4,8 @@
 Verify live runtime inputs before and after an attempt, including when the
 attempt fails. `activities/` owns worker and native adapters. For effects
 start at `managed-effect.js`; a destination receipt by itself does not settle
-the ledger. Check uncertain, stopped and conflicting outcomes.
+the ledger. For a competing recovery, `stopped-effect-recovery.js` verifies
+the winning invocation and attempt for both the resident and operator.
 
 Run `test/execution/managed-effect.test.js` and the matching crash case in
 `test/recovery/`. For workers run `test/execution/worker-lifecycle-isolation.test.js`

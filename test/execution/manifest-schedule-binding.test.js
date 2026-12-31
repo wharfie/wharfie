@@ -16,7 +16,7 @@ import {
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
 } from '../../src/host/embedded/revision-runtime-assets.js';
 
-/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/execution/app-runs.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
 
 const TARGET = Object.freeze({

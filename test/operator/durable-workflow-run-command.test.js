@@ -32,7 +32,7 @@ const WORKFLOW_ID = 'main';
 const STEP_ID = 'greet-step';
 const WAIT_STEP_ID = 'wait-step';
 const FINAL_STEP_ID = 'say-hello';
-/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/execution/app-runs.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
 /** @typedef {Parameters<import('../../src/operator/durable-workflow-run-command.js').DurableWorkflowForegroundWorker>[0]} ForegroundRequest */
 

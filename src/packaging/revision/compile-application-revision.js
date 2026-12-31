@@ -2139,16 +2139,7 @@ export async function createBehaviorAssetInputs(assets) {
   );
 }
 
-/**
- * @typedef PreparedApplicationRevision
- * @property {import('../../contracts/application-revision.js').ApplicationRevision} revision - Immutable logical revision.
- * @property {string} appDir - Sealed source snapshot root consumed by execution/build.
- * @property {Record<string, any>} manifest - Canonical app manifest for the snapshot.
- * @property {Record<string, string>} assets - Sealed named behavior assets.
- * @property {{ path: string, input: import('../../contracts/application-revision.js').LockedInputDescriptor }} dependencyLock - Sealed dependency lock consumed by target packaging.
- * @property {() => Promise<void>} verifyRuntime - Recheck the live Wharfie runtime lock after consumption.
- * @property {() => Promise<void>} cleanup - Idempotently remove the snapshot.
- */
+/** @typedef {import('../../contracts/application-revision.js').PreparedApplicationRevision} PreparedApplicationRevision */
 
 /**
  * Compare two named digest values.

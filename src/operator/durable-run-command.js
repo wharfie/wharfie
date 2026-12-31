@@ -23,7 +23,7 @@ import { withOperatorStdoutReserved } from './durable-workflow-start-command.js'
 
 /**
  * @typedef DurableRunExecutionHandle
- * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
+ * @property {import('../execution/app-runs.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution-scoped resources.
  */
 

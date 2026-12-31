@@ -97,7 +97,7 @@ function recoveryRequired(error) {
 
 /**
  * @typedef DurableWorkerExecutionHandle
- * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
+ * @property {import('../execution/app-runs.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution-scoped resources.
  */
 
@@ -110,7 +110,7 @@ function recoveryRequired(error) {
  */
 
 /**
- * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, signal: AbortSignal, supervision?: import('../service/local-resident-supervision.js').LocalSupervisorRequest}) => Promise<unknown> | unknown} ResidentActivityWorkerRunner
+ * @typedef {(options: {execution: import('../execution/app-runs.js').ManifestActivityExecution, signal: AbortSignal, supervision?: import('../service/local-resident-supervision.js').LocalSupervisorRequest}) => Promise<unknown> | unknown} ResidentActivityWorkerRunner
  */
 
 /**

@@ -98,7 +98,7 @@ const digest = {
 };
 /**
  * @param {Record<string, any>} appContract
- * @returns {{execution: import('../../src/service/durable-activity-host.js').ManifestActivityExecution, revisionId: string}}
+ * @returns {{execution: import('../../src/execution/app-runs.js').ManifestActivityExecution, revisionId: string}}
  */
 function makeExecution(appContract) {
   const built = createApplicationRevision({

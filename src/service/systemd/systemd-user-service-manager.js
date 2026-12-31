@@ -3443,7 +3443,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {Readonly<Record<string, any>> | null} installation - Physical receipt.
    * @param {Readonly<Record<string, any>> | null} marker - Uninstall marker.
    * @param {Readonly<{artifactId: string, revisionId: string}>} desired - Invoking SEA identity.
-   * @param {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} [admission] - Durable admission barrier.
+   * @param {import('../../ledger/records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} [admission] - Durable admission barrier.
    * @param {boolean} [checkManualOwner] - Include local owner proof for a retained managed drain.
    * @param {boolean} [checkResidentOwner] - Check a killed resident on retained rollback preflight.
    * @returns {Promise<Readonly<Record<string, any>>>} - Coherent read-only snapshot.
@@ -4525,7 +4525,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} admission - Barrier snapshot.
+   * @param {import('../../ledger/records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} admission - Barrier snapshot.
    * @returns {boolean} - Whether a managed service drain still holds admission closed.
    */
   function hasPendingServiceDrain(admission) {
@@ -4535,7 +4535,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * Expose only the revision fence and managed request, never the pause
    * watermark or coordinator credentials. No barrier means unpinned OPEN.
-   * @param {import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} barrier - Exact admission observation.
+   * @param {import('../../ledger/records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} barrier - Exact admission observation.
    * @returns {Readonly<Record<string, any>>} - Admission proof.
    */
   function projectAdmission(barrier) {
@@ -4677,7 +4677,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * from one read-only control-store handle.
    * @param {{pair: import('../../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
    * @param {boolean} [includeDrain] - Prove the prior managed watermark.
-   * @returns {Promise<Readonly<{activation: Readonly<Record<string, any>> | null, admission: import('../../ledger/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null, close?:Readonly<Record<string,any>>|null}>>} Control snapshot.
+   * @returns {Promise<Readonly<{activation: Readonly<Record<string, any>> | null, admission: import('../../ledger/records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null, close?:Readonly<Record<string,any>>|null}>>} Control snapshot.
    */
   async function readControlStateSnapshot(context, includeDrain = false) {
     try {

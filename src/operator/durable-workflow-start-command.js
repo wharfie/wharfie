@@ -31,7 +31,7 @@ import {
 
 /**
  * @typedef DurableWorkflowStartExecutionHandle
- * @property {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
+ * @property {import('../execution/app-runs.js').ManifestActivityExecution} execution - Prepared-source or embedded immutable execution descriptor.
  * @property {() => void | Promise<void>} [cleanup] - Release execution-scoped resources.
  */
 
@@ -42,11 +42,11 @@ import {
  */
 
 /**
- * @typedef {(execution: import('../service/durable-activity-host.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowCliModuleLoader
+ * @typedef {(execution: import('../execution/app-runs.js').ManifestActivityExecution) => Promise<Record<string, any> | null> | Record<string, any> | null} DurableWorkflowCliModuleLoader
  */
 
 /**
- * @typedef {(options: {execution: import('../service/durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowStarter
+ * @typedef {(options: {execution: import('../execution/app-runs.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input: any, callerMetadata: Record<string, any>, actor?: {kind: string, id: string}}) => Promise<Readonly<Record<string, any>>> | Readonly<Record<string, any>>} DurableWorkflowStarter
  */
 
 /**
@@ -165,7 +165,7 @@ async function projectDurableCliInput(options) {
 /**
  * Recheck a prepared source runtime after async application code returns.
  * Packaged executions are already bound to embedded runtime bytes.
- * @param {import('../service/durable-activity-host.js').ManifestActivityExecution} execution - Bound execution.
+ * @param {import('../execution/app-runs.js').ManifestActivityExecution} execution - Bound execution.
  * @returns {Promise<void>} - Resolves when the source runtime remains stable.
  */
 async function verifyPreparedSourceRuntime(execution) {
@@ -177,7 +177,7 @@ async function verifyPreparedSourceRuntime(execution) {
 /**
  * Project application arguments and retain both an adapter failure and a
  * concurrent prepared-runtime drift failure when they happen together.
- * @param {{execution: import('../service/durable-activity-host.js').ManifestActivityExecution, moduleLike: Record<string, any> | null, exportName: string, appArgs: string[]}} options - Adapter invocation.
+ * @param {{execution: import('../execution/app-runs.js').ManifestActivityExecution, moduleLike: Record<string, any> | null, exportName: string, appArgs: string[]}} options - Adapter invocation.
  * @returns {Promise<any>} - Bounded JSON workflow input.
  */
 export async function projectVerifiedDurableCliInput(options) {

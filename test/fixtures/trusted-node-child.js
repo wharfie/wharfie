@@ -35,7 +35,7 @@ const { mode, grant, external, port, replacementInput, partition } = JSON.parse(
 );
 const send = (/** @type {object} */ message) => process.send?.(message);
 
-/** @param {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} execution */
+/** @param {import('../../src/execution/app-runs.js').ManifestActivityExecution} execution */
 async function worker(execution) {
   process.env.TRUSTED_NODE_TEST_ROOT = root;
   const server = await openTrustedNode({
@@ -67,7 +67,7 @@ async function worker(execution) {
   await server.close();
 }
 
-/** @param {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} execution */
+/** @param {import('../../src/execution/app-runs.js').ManifestActivityExecution} execution */
 async function coordinator(execution) {
   const currentRevisionId =
     resolveManifestActivityExecutionIdentity(execution).revisionId;

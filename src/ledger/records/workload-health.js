@@ -30,7 +30,7 @@ const MILDEST_FIRST = ['full', 'partial', 'unknown', 'failed'];
  * verified trigger and creation actor, never through a result, caller metadata
  * or schedule input.
  * @param {{appId: string, revisionId: string, manifest: Record<string, any>}} identity - Sealed execution.
- * @param {Readonly<import('../../execution/manifest-schedule-binding.js').ManifestScheduleBinding[]>} bindings - Exact calendars.
+ * @param {Readonly<import('../../contracts/schedule-definition.js').ManifestScheduleBinding[]>} bindings - Exact calendars.
  * @returns {WorkloadScan | undefined} - Collector holding at most two samples per workload, or nothing when undeclared.
  */
 export function createWorkloadScan({ appId, revisionId, manifest }, bindings) {

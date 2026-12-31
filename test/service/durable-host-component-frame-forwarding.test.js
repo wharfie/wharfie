@@ -26,8 +26,6 @@ const EXECUTION_LEDGER_STORE_IMPORT =
 const LOCAL_OWNER_COMMAND_IMPORT = '../../src/service/local-owner-command.js';
 const LEDGER_SERVICE_LIFECYCLE_IMPORT =
   '../../src/ledger/ledger-service-lifecycle.js';
-const EXECUTION_LEDGER_OPERATOR_IMPORT =
-  '../../src/operator/execution-ledger-operator.js';
 const DURABLE_ACTIVITY_HOST_IMPORT =
   '../../src/service/durable-activity-host.js';
 const DURABLE_WORKFLOW_HOST_IMPORT =
@@ -265,16 +263,13 @@ jest.unstable_mockModule(EXECUTION_LEDGER_STORE_IMPORT, () => ({
 }));
 
 jest.unstable_mockModule(LOCAL_OWNER_COMMAND_IMPORT, () => ({
+  EXECUTION_LEDGER_CANCEL_OWNER_COMMAND: 'cancel-owner',
   createLocalOwnerCommandServer,
 }));
 
 jest.unstable_mockModule(LEDGER_SERVICE_LIFECYCLE_IMPORT, () => ({
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-}));
-
-jest.unstable_mockModule(EXECUTION_LEDGER_OPERATOR_IMPORT, () => ({
-  EXECUTION_LEDGER_CANCEL_OWNER_COMMAND: 'cancel-owner',
 }));
 
 beforeEach(() => {

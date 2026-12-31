@@ -153,7 +153,7 @@ export function openControl(root, external, intercept) {
  * A held session can also expose the resident's real owner command handler.
  * Local dispatch is refused unless a test supplies its own manual runner.
  * @typedef {(command: string, requestId: string, request: Record<string, any>) => Promise<Record<string, any>>} OwnerCommand
- * @param {{context: ReturnType<typeof openControl>['context'], ledger: Ledger, execution: import('../../src/service/durable-activity-host.js').ManifestActivityExecution, grant: Grant, port: number, root: string, observedAt: number, signal?: AbortSignal, stopAfter: number, sessionId?: string, onCommands?: (send: OwnerCommand) => void, onDispatch?: (runId: string) => void, runActivity?: typeof import('../../src/service/durable-activity-host.js').runPersistedDurableManifestActivity}} options
+ * @param {{context: ReturnType<typeof openControl>['context'], ledger: Ledger, execution: import('../../src/execution/app-runs.js').ManifestActivityExecution, grant: Grant, port: number, root: string, observedAt: number, signal?: AbortSignal, stopAfter: number, sessionId?: string, onCommands?: (send: OwnerCommand) => void, onDispatch?: (runId: string) => void, runActivity?: typeof import('../../src/service/durable-activity-host.js').runPersistedDurableManifestActivity}} options
  */
 export async function driveResident({
   context,

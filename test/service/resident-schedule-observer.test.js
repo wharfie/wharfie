@@ -69,7 +69,7 @@ import {
 } from '../../src/service/resident-schedule-observer.js';
 import { runResidentActivityWorker } from '../../src/service/resident-activity-worker.js';
 
-/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/execution/app-runs.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
 
 const TABLE_NAME = 'resident-schedule-observer-test';
@@ -240,7 +240,7 @@ function digest(value) {
 /**
  * @param {string} [cron]
  * @param {{overlap?: 'allow'|'coalesce', source?: string, second?: boolean, input?: string, extraSchedules?: string[], timeZone?: string, runAtLogin?: true}} [changes]
- * @returns {{binding: import('../../src/execution/manifest-schedule-binding.js').ManifestScheduleBinding, execution: EmbeddedExecution}}
+ * @returns {{binding: import('../../src/contracts/schedule-definition.js').ManifestScheduleBinding, execution: EmbeddedExecution}}
  */
 function createExecutionContext(cron = '* * * * *', changes = {}) {
   const scheduleDefinition = Object.freeze({

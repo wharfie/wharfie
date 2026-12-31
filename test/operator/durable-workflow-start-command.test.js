@@ -30,7 +30,7 @@ import { createDurableWorkflowStartCommand } from '../../src/operator/durable-wo
 
 const sourceOpsCommand = createSourceOpsCommand();
 
-/** @typedef {import('../../src/service/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
+/** @typedef {import('../../src/execution/app-runs.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'prepared-source'}>} PreparedExecution */
 

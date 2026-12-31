@@ -1,11 +1,12 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Internal exact-state helpers keep their types compact, and TypeScript assertion signatures are not understood by the current JSDoc lint parser. */
 
+import {
+  LOCAL_APPLICATION_ACTIVATION_TRANSITION_PREFIX,
+  assertLocalApplicationActivationTransitionId,
+} from './records/activation-identity.js';
 import { assertApplicationRevisionId } from '../contracts/application-revision.js';
 import { assertArtifactId } from '../contracts/artifact-record.js';
-import {
-  assertDomainSeparatedSha256Id,
-  createCanonicalJsonSha256Id,
-} from '../contracts/content-id.js';
+import { createCanonicalJsonSha256Id } from '../contracts/content-id.js';
 import { cloneBoundedJsonObject } from '../contracts/json-value.js';
 import { assertLogicalId } from '../contracts/logical-id.js';
 import { CONDITION_TYPE } from '../storage/base.js';
@@ -33,7 +34,6 @@ export const LOCAL_APPLICATION_ACTIVATION_PARTITION_DOMAIN =
 export const LOCAL_APPLICATION_ACTIVATION_PARTITION_PREFIX = 'wlap';
 export const LOCAL_APPLICATION_ACTIVATION_TRANSITION_DOMAIN =
   'wharfie:local-application-activation-transition:v1';
-export const LOCAL_APPLICATION_ACTIVATION_TRANSITION_PREFIX = 'wlat';
 export const LOCAL_APPLICATION_ACTIVATION_MAX_RECORD_BYTES = 32 * 1024;
 
 export const LocalApplicationActivationPhase = Object.freeze({
@@ -262,18 +262,6 @@ function normalizeAction(value, includeInstall) {
     );
   }
   return action;
-}
-
-/** @param {unknown} value - Candidate transition ID. @param {string} [label] - Boundary label. @returns {asserts value is string} */
-export function assertLocalApplicationActivationTransitionId(
-  value,
-  label = 'transitionId',
-) {
-  assertDomainSeparatedSha256Id(
-    value,
-    LOCAL_APPLICATION_ACTIVATION_TRANSITION_PREFIX,
-    label,
-  );
 }
 
 /**
@@ -1513,7 +1501,7 @@ export function createLocalApplicationActivation({
    * Explicitly retire a never-accepted pause after verifying the source.
    * Race the resident's atomic pause+beginChange on both records: either it
    * wins and we must recover CLOSED, or its old request can never commit.
-   * @param {{appId:string, transitionId:string, target:{artifactId:string,revisionId:string}, barrier:import('./coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot|null}} input - Exact observed request.
+   * @param {{appId:string, transitionId:string, target:{artifactId:string,revisionId:string}, barrier:import('./records/quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot|null}} input - Exact observed request.
    * @returns {Promise<Record<string,any>>} - Fenced retention.
    */
   async function retireDrain({ appId, transitionId, target, barrier }) {
@@ -1724,3 +1712,8 @@ export async function getLocalApplicationServiceStartFence(input) {
   }
   return createAdmissionFence(input.appId, record);
 }
+
+export {
+  LOCAL_APPLICATION_ACTIVATION_TRANSITION_PREFIX,
+  assertLocalApplicationActivationTransitionId,
+} from './records/activation-identity.js';

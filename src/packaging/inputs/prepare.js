@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { defineApp } from '../../app.js';
+import { defineApp } from '../../contracts/define-app.js';
 import { isSea } from '../../host/node-sea.js';
 import { WHARFIE_VERSION } from '../../host/version.js';
 import { validateAppManifest } from '../../contracts/app-manifest.js';

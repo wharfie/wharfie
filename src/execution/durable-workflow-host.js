@@ -101,7 +101,7 @@ export function resolveManifestWorkflowActivityBinding(options) {
  * Persist one exact manifest workflow start without executing user code. The
  * caller must hold the app mutation owner; source and packaged command hosts
  * share this boundary.
- * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('../service/durable-activity-host.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}}} options - Immutable workflow start request.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('./app-runs.js').ManifestActivityExecution, workflowId: string, idempotencyKey: string, input?: any, callerMetadata?: Record<string, any>, actor?: {kind: string, id: string}}} options - Immutable workflow start request.
  * @returns {Promise<Readonly<{appId: string, revisionId: string, workflowId: string, planId: string, idempotencyKey: string, runId: string, outcome: Record<string, any>}>>} - Durable start result.
  */
 export async function startDurableManifestWorkflow(options) {
@@ -187,7 +187,7 @@ export async function startDurableManifestWorkflow(options) {
  * Execute one exact persisted workflow activation against the workflow plan
  * sealed into the selected source or embedded revision. No managed-effect
  * handler is installed: workflow attempt effects remain deliberately closed.
- * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('../service/durable-activity-host.js').ManifestActivityExecution, runId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: import('./workflow-ledger-run.js').WorkflowLedgerOwnerCancellation, registerActiveWorkflowCancellationPort?: import('./workflow-ledger-run.js').WorkflowLedgerActiveCancellationPortRegistrar, createFencingToken?: () => string}} options - Exact resident workflow activation.
+ * @param {{ledger: import('../ledger/execution-ledger.js').ExecutionLedgerStore, execution: import('./app-runs.js').ManifestActivityExecution, runId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: import('./workflow-ledger-run.js').WorkflowLedgerOwnerCancellation, registerActiveWorkflowCancellationPort?: import('./workflow-ledger-run.js').WorkflowLedgerActiveCancellationPortRegistrar, createFencingToken?: () => string}} options - Exact resident workflow activation.
  * @returns {Promise<WorkflowActivityResult>} - Durable activation result.
  */
 export async function runPersistedDurableManifestWorkflowActivity(options) {

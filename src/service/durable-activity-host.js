@@ -32,19 +32,19 @@ import { hasSameCanonicalJson } from '../ledger/records/execution-ledger-contrac
 import { assertLedgerOpaqueId } from '../ledger/records/record-key.js';
 import { cloneJsonObject, cloneJsonValue } from '../contracts/json-value.js';
 import { createLocalWriterFence } from '../execution/local-writer-fence.js';
-import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../operator/execution-ledger-operator.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
 } from './execution-ledger-store.js';
-import { createLocalOwnerCommandServer } from './local-owner-command.js';
+import {
+  EXECUTION_LEDGER_CANCEL_OWNER_COMMAND,
+  createLocalOwnerCommandServer,
+} from './local-owner-command.js';
 import { assertLocalStoreNotHosted } from '../storage/local-store-host.js';
 
-/**
- * @typedef {{kind: 'prepared-source', prepared: import('../packaging/revision/compile-application-revision.js').PreparedApplicationRevision} | {kind: 'embedded', manifest: any, embeddedRevision: import('../host/embedded/revision-runtime-assets.js').EmbeddedRevisionRuntimePair}} ManifestActivityExecution
- */
+/** @typedef {import('../execution/app-runs.js').ManifestActivityExecution} ManifestActivityExecution */
 
 /**
  * @typedef DurableManifestActivityRequest
