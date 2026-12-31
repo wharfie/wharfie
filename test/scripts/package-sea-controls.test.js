@@ -71,8 +71,11 @@ afterEach(() => {
 describe('relocated SEA evidence and process controls', () => {
   it('requires a durable continuation marker after the single adapter hit', async () => {
     const marker = join(workspace(), 'continuation.json');
-    writeFileSync(marker, '{"nonce":"delivered"}');
     const session = inspector(['a']);
+    session.resume.mockImplementation(async () => {
+      if (session.resume.mock.calls.length === 2)
+        writeFileSync(marker, '{"nonce":"delivered"}');
+    });
     await expect(
       resumeToSeaCrashBoundary(
         session,
@@ -103,15 +106,32 @@ describe('relocated SEA evidence and process controls', () => {
   });
 
   it.each([
-    { hits: [['x']], message: 'forbidden execution path activity' },
-    { hits: [['a'], ['a']], message: 'successor adapter too often' },
-    { hits: [['a'], ['w'], ['w']], message: 'application-state too often' },
     {
+      reason: 'forbidden dispatch',
+      hits: [['x']],
+      message: 'forbidden execution path activity',
+    },
+    {
+      reason: 'duplicate adapter entry',
+      hits: [['a'], ['a']],
+      message: 'successor adapter too often',
+    },
+    {
+      reason: 'duplicate application-state write',
+      hits: [['a'], ['w'], ['w']],
+      message: 'application-state too often',
+    },
+    {
+      reason: 'unrelated breakpoint at the target',
       hits: [['a'], ['w'], ['t', 'other']],
       message: 'outside breakpoint commit',
     },
-    { hits: [['a'], ['t']], message: 'strictly equal' },
-  ])('rejects an invalid successor trace: $hits', async ({ hits, message }) => {
+    {
+      reason: 'missing application-state write',
+      hits: [['a'], ['t']],
+      message: null,
+    },
+  ])('rejects a successor trace with $reason', async ({ hits, message }) => {
     await expect(
       resumeToSeaSuccessorCrashBoundary(
         inspector(...hits),
@@ -122,7 +142,11 @@ describe('relocated SEA evidence and process controls', () => {
         target,
         [forbidden],
       ),
-    ).rejects.toThrow(message);
+    ).rejects.toMatchObject(
+      message
+        ? { message: expect.stringContaining(message) }
+        : { code: 'ERR_ASSERTION', actual: 0, expected: 1 },
+    );
   });
 
   it('accounts for both aggregates and rejects a missing referenced payload', () => {
