@@ -177,10 +177,11 @@ describeOnUnix('one holder per local store', () => {
       const outcomes = await Promise.all(pair.map((host) => host.next()));
       const ready = outcomes.filter((outcome) => outcome.ready === true);
       const refused = outcomes.filter((outcome) => outcome.refused === true);
-      expect({ round, ready: ready.length, refused: refused.length }).toEqual({
+      // Keep both child reports in the failure diff, including refusal codes.
+      expect({ round, ready, refused }).toEqual({
         round,
-        ready: 1,
-        refused: 1,
+        ready: [expect.objectContaining({ ready: true })],
+        refused: [expect.objectContaining({ refused: true })],
       });
       expect(refused[0].name).toBe('LocalServiceSessionActiveError');
       expect(refused[0].message).toContain(`pid ${ready[0].pid}`);

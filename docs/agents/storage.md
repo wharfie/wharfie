@@ -8,6 +8,8 @@ holder-lock module's built-in imports and ownership rules narrow.
 `node scripts/check-layout.js` checks the lazy adapter boundary, including
 quarantine. Only the adapter may import `src/host/lmdb-module.js`.
 
+For routed reads, `test/storage/local-store-host.test.js` distinguishes a
+socket removed after listing from a refused socket with a live owner.
 Run `test/storage/lmdb-open-choke-point.test.js` before changing an opener,
 then `test/storage/local-store-single-holder.test.js` and the affected
 adapter cases in `test/storage/db-adapters-contract.test.js`. For payload

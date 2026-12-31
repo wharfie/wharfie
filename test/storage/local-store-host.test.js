@@ -1549,6 +1549,37 @@ describeOnUnix('local store host', () => {
     expect(Date.now() - started).toBeLessThan(30_000);
   }, 60_000);
 
+  test.each(['probe', 'connect'])(
+    'treats an endpoint removed between listing and %s as absent',
+    async (operation) => {
+      const storePath = join(createRoot(), 'control');
+      const host = await startHostChild(storePath);
+      host.child.kill('SIGKILL');
+      await host.exited;
+      cleanups.push(async () => rmSync(host.endpoint, { force: true }));
+
+      // Another process cleans up the dead host after readdir. Let the real
+      // socket report ENOENT instead of racing the cleanup against connect.
+      const connect = net.createConnection;
+      const probe = jest
+        .spyOn(net, 'createConnection')
+        .mockImplementationOnce((address) => {
+          expect(address).toBe(host.endpoint);
+          rmSync(host.endpoint);
+          return connect(address);
+        });
+      try {
+        const lookup =
+          operation === 'probe' ? findLocalStoreHost : connectLocalStoreHost;
+        expect(await lookup({ storePath })).toBeUndefined();
+        expect(probe).toHaveBeenCalledTimes(1);
+      } finally {
+        probe.mockRestore();
+      }
+    },
+    30_000,
+  );
+
   test('never treats a refused endpoint as free while the process that bound it is alive', async () => {
     const root = createRoot();
     const storePath = join(root, 'control');
