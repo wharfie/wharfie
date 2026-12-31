@@ -37,5 +37,4 @@ release and platform proofs. Report commands, results and skipped checks.
 
 Change the nearest test and task guide with the decision. Keep published
 URLs and heading fragments stable. `PROJECT.md` and accepted ADRs set the
-product contract. `llm/checkpoints/`, `llm/design/` and the cutover map
-are historical evidence. Do not register new files in the cutover map.
+product contract. `llm/checkpoints/` and `llm/design/` are historical evidence.

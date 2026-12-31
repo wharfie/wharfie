@@ -26,9 +26,7 @@ Linux SEA result.
 files before checking: the checker uses Git for membership and reads the
 working tree for content. It checks direct imports and types, generated
 entry points, test selectors, guide links and crash breakpoints. Follow the
-reported file, line, domain and rule. During cutover the integrator also
-passes `--base <frozen SHA> --map docs/plans/agent-reorg-map.json` to compare
-the index with the frozen tree. Ordinary changes need no map updates.
+reported file, line, domain and rule.
 
 For the retained-storage host preflight, validate a clean `git archive` of
 the selected commit, including tests and historical files. The source

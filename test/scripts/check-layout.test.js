@@ -4,7 +4,6 @@ import path from 'node:path';
 import { jest } from '@jest/globals';
 import { checkLayout } from '../../scripts/check-layout.js';
 import { checkDependencies } from '../../scripts/layout/dependencies.js';
-import { verifyFreeze } from '../../scripts/layout/freeze.js';
 import { links, references, selectors } from '../../scripts/layout/paths.js';
 
 /** @param {Record<string,string>} tree */
@@ -350,7 +349,8 @@ describe('checkout references', () => {
     const report = jest.fn();
     references(
       new Map([
-        ['docs/plans/agent-reorg-map.md', 'src/core/runtime/old.js'],
+        ['llm/checkpoints/2026-01-01-example.md', 'src/core/runtime/old.js'],
+        ['docs/plans/example.md', 'src/core/runtime/old.js'],
         [
           'docs/guides/example.md',
           '[history](https://github.com/wharfie/wharfie/blob/8ff96b76/src/core/lib/id.js)\n`src/core/lib/id.js`',
@@ -360,10 +360,6 @@ describe('checkout references', () => {
           `expect(list).not.toContain('src/core/old.js');\npath.join(root, 'src',\n'core','lib');`,
         ],
         ['scripts/helper.py', `root / "test" / "runtime" / "a.test.js"`],
-        [
-          'scripts/layout/freeze.js',
-          `assert.deepEqual(retired, ['src/core/README.md']);\nimport 'src/core/anything.js';`,
-        ],
         [
           'scripts/package-verification.js',
           `!packedPath.startsWith('src/core/') && !['quarantine/', 'apps/'].some(isPacked);\nload('src/core/runtime/a.js');\nload('src/core/');\nload('src/core/lib/duckdb-client.js');`,
@@ -378,10 +374,10 @@ describe('checkout references', () => {
       report,
     );
     expect(report.mock.calls).toEqual([
+      ['docs/plans/example.md', 1, 'stale-path', 'src/core'],
       ['docs/guides/example.md', 2, 'stale-path', 'src/core'],
       ['test/fixtures/entry.js', 2, 'stale-path', 'src/core'],
       ['scripts/helper.py', 1, 'stale-path', 'test/runtime'],
-      ['scripts/layout/freeze.js', 2, 'stale-path', 'src/core'],
       ['scripts/package-verification.js', 2, 'stale-path', 'src/core'],
       ['scripts/package-verification.js', 3, 'stale-path', 'src/core'],
       ['scripts/package-verification.js', 4, 'stale-path', 'src/core'],
@@ -486,49 +482,6 @@ describe('checkout references', () => {
       '1 node-free: sdk/rust/tests/git_consumers.py',
       '1 node-free: resident-apps -- --include-ignored',
     ]);
-  });
-
-  it('requires every input to opt into a real many-to-one merge in the index', () => {
-    const cwd = mkdtempSync(path.join(process.cwd(), 'tmp-layout-'));
-    /** @param {...string} args */
-    const git = (...args) =>
-      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
-    try {
-      git('init', '-q');
-      const retired = 'src/core/README.md';
-      const first = 'src/cli/first.js';
-      const second = 'src/cli/second.js';
-      for (const file of [retired, first, second]) {
-        mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
-        writeFileSync(path.join(cwd, file), `// ${file}\n`);
-      }
-      git('add', 'src');
-      const base = git('write-tree');
-      const files = [retired, first, second].map((old) => ({
-        old,
-        blob: git('rev-parse', `${base}:${old}`),
-        mode: '100644',
-        destinations: old === retired ? [] : [first],
-        disposition: old === retired ? 'retire-doc' : 'merge',
-      }));
-      const manifest = path.join(cwd, 'map.json');
-      const verify = () => {
-        writeFileSync(manifest, JSON.stringify({ base, files, additions: [] }));
-        verifyFreeze(base, manifest, cwd);
-      };
-      git('rm', '-q', '--cached', retired, second);
-      verify();
-      files[1].disposition = 'keep';
-      expect(verify).toThrow('already claimed');
-      files[1].disposition = 'merge';
-      git('add', second);
-      expect(verify).toThrow('original still tracked');
-      files[2].destinations = [second];
-      files[2].disposition = 'keep';
-      expect(verify).toThrow('merge with only one input');
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-    }
   });
 
   it('checks the working contents of real tracked files, including strict implementation roots', () => {

@@ -616,7 +616,7 @@ export function links(files, report) {
 // Dated logs and retired design documents describe old trees. Do not exempt
 // current guides, ADRs, or a whole caller just because it has a negative test.
 const history =
-  /^(?:docs\/plans\/agent-reorg(?:-(?:map|checks|evidence))?\.md$|docs\/plans\/agent-reorg-map\.json$|llm\/(?:checkpoints\/\d{4}-\d{2}-\d{2}-|design\/)|llm_artifacts\/)/u;
+  /^(?:llm\/(?:checkpoints\/\d{4}-\d{2}-\d{2}-|design\/)|llm_artifacts\/)/u;
 const retired =
   /\b(?:src\/\s*(?:core|cli\/\s*app)|test\/\s*(?:db|runtime|cli\/\s*app|cli\/\s*cmds\/\s*ops-workflow-sigkill\.test\.js)|experiments\/\s*rust-runtime\/\s*(?:\{,)?apps|sdk\/\s*rust\/\s*apps\/\s*src\/\s*bin\/\s*steady-file)(?=\/|[^\w.-]|$)/giu;
 const domainPath = new RegExp(
@@ -678,12 +678,6 @@ export function references(files, report) {
             /^src\/core\/(?:lib\/(?:aws\/athena|duckdb)|resources\/aws\/athena-workgroup\.js)(?=['"/])/u.test(
               normalized.slice(last),
             ))
-        )
-          continue;
-        if (
-          file === 'scripts/layout/freeze.js' &&
-          prefix.endsWith("assert.deepEqual(retired, ['") &&
-          normalized.startsWith("src/core/README.md']", last)
         )
           continue;
         if (
