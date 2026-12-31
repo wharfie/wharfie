@@ -1011,7 +1011,8 @@ export function inspectLimaHost({ infoPath, limaHome, planPath }) {
     plan.arch,
     'Lima architecture differs from the selected image.',
   );
-  const version = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(info.version);
+  // Official archives retain the tag prefix in `info`, unlike `--version`.
+  const version = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(info.version);
   assert.ok(
     version &&
       (Number(version[1]) > 2 ||

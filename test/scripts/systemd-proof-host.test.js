@@ -24,6 +24,7 @@ import {
   assertLimaSocketPath,
   createProofSource,
   deriveLimaConfig,
+  inspectLimaHost,
   planLimaImage,
   publishProofReceipt,
   reserveProofReceipt,
@@ -817,6 +818,35 @@ describe('scenario-bound host cleanup evidence', () => {
 });
 
 describe('pinned one-image Lima configuration', () => {
+  test('accepts official Lima release tags without lowering the host version floor', () => {
+    const limaHome = ownedRoot();
+    const infoPath = join(limaHome, 'info.json');
+    const planPath = join(limaHome, 'image-plan.json');
+    const location = join(limaHome, 'guestagent.gz');
+    write(location, 'installed x64 guest agent');
+    write(planPath, JSON.stringify({ hostOS: 'linux', arch: 'x86_64' }));
+    /** @param {string} version */
+    function inspect(version) {
+      write(
+        infoPath,
+        JSON.stringify({
+          version,
+          limaHome,
+          hostOS: 'linux',
+          hostArch: 'x86_64',
+          guestAgents: { x86_64: { location } },
+        }),
+      );
+      return inspectLimaHost({ infoPath, limaHome, planPath });
+    }
+    expect(() => inspect('v2.0.9')).toThrow('Lima 2.1');
+    expect(() => inspect('vv2.3.2')).toThrow('Lima 2.1');
+    expect(inspect('v2.3.2')).toMatchObject({
+      limaVersion: 'v2.3.2',
+      guestAgentSha256: hash('installed x64 guest agent'),
+    });
+  });
+
   test('Linux KVM changes only the lifecycle hypervisor on x64', () => {
     const options = {
       config: PINNED_CONFIG,
