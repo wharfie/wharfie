@@ -594,8 +594,10 @@ export function createResidentScheduleObserver(options) {
     if (
       !(error instanceof Error) ||
       (error.name !== 'ConditionalCheckFailedException' &&
-        !(error instanceof LocalApplicationAdmissionClosedError &&
-          error.operation === 'run-creation'))
+        !(
+          error instanceof LocalApplicationAdmissionClosedError &&
+          error.operation === 'run-creation'
+        ))
     ) {
       throw error;
     }
@@ -766,7 +768,7 @@ export function createResidentScheduleObserver(options) {
    * @param {Readonly<Record<string, any>>} cursor
    * @param {number} observedAt
    * @param {string} [requestId]
-   * @returns {Promise<'waiting'|'advanced'|'admitted'|'replayed'|'joined'>}
+   * @returns {Promise<'waiting'|'advanced'|'admitted'|'replayed'|'joined'|false>} False stops the calendar pass after losing admission.
    */
   async function evaluateSchedule(binding, cursor, observedAt, requestId) {
     const throughInclusive =
@@ -818,12 +820,15 @@ export function createResidentScheduleObserver(options) {
         return 'waiting';
       }
       // Each schedule is independently authoritative.
-      const result = await scheduleControl.advance({
-        expectedCursor: cursor,
-        throughInclusive,
-        owner: ownership,
-        observedAt,
-      });
+      const result = await scheduleControl
+        .advance({
+          expectedCursor: cursor,
+          throughInclusive,
+          owner: ownership,
+          observedAt,
+        })
+        .catch(deferLostObservation);
+      if (!result) return false;
       cacheCursor(binding, result.cursor);
       return result.applied ? 'advanced' : 'waiting';
     }
@@ -892,7 +897,7 @@ export function createResidentScheduleObserver(options) {
             !(error instanceof Error) ||
             error.name !== 'ConditionalCheckFailedException'
           ) {
-            throw error;
+            return await deferLostObservation(error);
           }
           await probeAuthority();
           await refreshCursor(binding);
@@ -904,13 +909,18 @@ export function createResidentScheduleObserver(options) {
       const scheduleAdmission =
         await scheduleControl.prepareWorkflowAdmission(slot);
       if (signal?.aborted) return 'waiting';
-      outcome = await options.ledger.createWorkflowRun({
-        ...start,
-        runId,
-        cause,
-        scheduleAdmission,
-        actor: { kind: 'resident-schedule', id: binding.appId },
-      });
+      // Only calendar transactions can defer. An operator needs the original
+      // rejection, and a failed postcommit read or wake-up is not a lost CAS.
+      outcome = await options.ledger
+        .createWorkflowRun({
+          ...start,
+          runId,
+          cause,
+          scheduleAdmission,
+          actor: { kind: 'resident-schedule', id: binding.appId },
+        })
+        .catch(requestId !== undefined ? undefined : deferLostObservation);
+      if (!outcome) return false;
     } else {
       if (signal?.aborted) return 'waiting';
       outcome = await options.ledger.createWorkflowRun({
@@ -1069,9 +1079,7 @@ export function createResidentScheduleObserver(options) {
       )
         continue;
       // eslint-disable-next-line no-await-in-loop
-      const result = await evaluateSchedule(binding, cursor, observedAt).catch(
-        deferLostObservation,
-      );
+      const result = await evaluateSchedule(binding, cursor, observedAt);
       if (!result) break;
       if (result === 'advanced') advanced += 1;
       if (result === 'admitted') admitted += 1;

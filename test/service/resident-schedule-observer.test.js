@@ -2354,6 +2354,94 @@ describe('resident schedule observer', () => {
     );
   });
 
+  test.each(['owner', 'coordinator', 'artifact'])(
+    'a lost transaction must recheck the selected %s',
+    async (displaced) => {
+      const harness = createHarness();
+      const { execution, binding } = createExecutionContext();
+      const { revisionId } = binding;
+      await activateManagedRevision(harness.activation, revisionId);
+      const resident = await selectResident(harness, execution);
+      const observer = createResidentScheduleObserver({
+        ...resident,
+        artifactId: displaced === 'artifact' ? ARTIFACT_B : ARTIFACT_A,
+        ledger: {
+          ...resident.ledger,
+          async createWorkflowRun() {
+            await harness.activation.beginChange({
+              appId: APP_ID,
+              action: LocalApplicationActivationAction.UPDATE,
+              source: { artifactId: ARTIFACT_A, revisionId },
+              target: { artifactId: ARTIFACT_B, revisionId },
+              observedAt: 3 * MINUTE,
+            });
+            if (displaced === 'owner') {
+              await resident.stop();
+              await claimResident(harness.ownershipStore);
+            } else if (displaced === 'coordinator') {
+              const store = createCoordinatorAuthority(harness.controlContext);
+              await store.takeover({
+                appId: APP_ID,
+                coordinatorId: createLedgerServiceSessionId(),
+                requestId: 'replace-before-recheck',
+                observedAuthority: await store.get({ appId: APP_ID }),
+                confirmAuthorityReplacement: true,
+              });
+            }
+            throw Object.assign(new Error('lost transaction'), {
+              name: 'ConditionalCheckFailedException',
+            });
+          },
+        },
+      });
+      await observer.observe({ observedAt: ACTIVATION_AT });
+      const attempt = observer.observe({ observedAt: 3 * MINUTE });
+      if (displaced === 'artifact') {
+        await expect(attempt).rejects.toMatchObject({
+          name: 'LocalApplicationAdmissionClosedError',
+          operation: 'service-start',
+        });
+      } else {
+        await expect(attempt).rejects.toBeInstanceOf(
+          displaced === 'owner'
+            ? ResidentScheduleOwnershipLostError
+            : CoordinatorAuthorityStaleError,
+        );
+      }
+    },
+  );
+
+  test('a postcommit wake-up failure cannot be mistaken for a lost write', async () => {
+    const harness = createHarness();
+    const { execution, binding } = createExecutionContext();
+    const { revisionId } = binding;
+    await activateManagedRevision(harness.activation, revisionId);
+    const resident = await selectResident(harness, execution);
+    const failure = Object.assign(new Error('wake-up failed'), {
+      name: 'ConditionalCheckFailedException',
+    });
+    const observer = createResidentScheduleObserver({
+      ...resident,
+      artifactId: ARTIFACT_A,
+      async onWorkflowReady() {
+        await harness.activation.beginChange({
+          appId: APP_ID,
+          action: LocalApplicationActivationAction.UPDATE,
+          source: { artifactId: ARTIFACT_A, revisionId },
+          target: { artifactId: ARTIFACT_B, revisionId: REVISION_B },
+          observedAt: 3 * MINUTE + 1,
+        });
+        throw failure;
+      },
+    });
+    await observer.observe({ observedAt: ACTIVATION_AT });
+    await expect(observer.observe({ observedAt: 3 * MINUTE })).rejects.toBe(
+      failure,
+    );
+    const { runId } = expectedOccurrence(binding, 3 * MINUTE);
+    expect(await harness.ledger.getRun(runId)).toMatchObject({ runId });
+  });
+
   test.each(['foreground', 'different coordinator session', 'wrong artifact'])(
     'refuses ordinary quiescence deferral for an initialized observer: %s',
     async (scenario) => {
