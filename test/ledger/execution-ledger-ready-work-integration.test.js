@@ -212,6 +212,29 @@ function effectRequest(attemptId) {
 
 for (const adapter of getAdapterMatrix()) {
   describe(`${adapter.name} execution-ledger ready-work integration`, () => {
+    test('checks for paging at read time, even after binding the ledger', async () => {
+      const { db, cleanup } = await adapter.create();
+      try {
+        const view = Object.create(db, {
+          queryPage: { value: undefined, configurable: true },
+        });
+        const ledger = createExecutionLedger({
+          db: view,
+          tableName: 'execution-ledger-ready-paging',
+          now: createClock(),
+        });
+        await expect(listReadyWork(ledger)).rejects.toThrow(
+          'requires a DB client with queryPage for ready work',
+        );
+        delete view.queryPage;
+        await expect(listReadyWork(ledger)).resolves.toMatchObject({
+          items: [],
+        });
+      } finally {
+        await cleanup();
+      }
+    });
+
     test('projects runnable, recovery, started, and terminal lifecycle atomically', async () => {
       const { db, cleanup } = await adapter.create();
       const runId = 'ready-lifecycle';
@@ -740,16 +763,18 @@ for (const adapter of getAdapterMatrix()) {
           ...createExecutionLedgerReadyWorkRecord(expected),
           corrupt_condition_value: { nested: true },
         };
-        await db.batchWrite({
-          tableName,
-          putRequests: [
-            {
-              keyName: 'run_id',
-              sortKeyName: 'sort_key',
-              record: corruptRecord,
-            },
-          ],
-        });
+        const corrupt = () =>
+          db.batchWrite({
+            tableName,
+            putRequests: [
+              {
+                keyName: 'run_id',
+                sortKeyName: 'sort_key',
+                record: corruptRecord,
+              },
+            ],
+          });
+        await corrupt();
         await expect(listReadyWork(ledger)).resolves.toMatchObject({
           items: [],
         });
@@ -759,6 +784,19 @@ for (const adapter of getAdapterMatrix()) {
             appId: APP_ID,
             revisionId: REVISION_ID,
             runId,
+          }),
+        ).resolves.toEqual({ applied: true, runId, expected });
+        expectSingleReadyItem(await listReadyWork(ledger), expected);
+
+        // A reader saw the canonical key before its stored bytes changed.
+        // Repair must replace it without also deleting that same key.
+        await corrupt();
+        await expect(
+          ledger.repairReadyWork({
+            appId: APP_ID,
+            revisionId: REVISION_ID,
+            runId,
+            observed: expected,
           }),
         ).resolves.toEqual({ applied: true, runId, expected });
         expectSingleReadyItem(await listReadyWork(ledger), expected);

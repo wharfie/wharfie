@@ -195,6 +195,33 @@ describe('arrival order', () => {
 });
 
 describe('concurrent decisions', () => {
+  test('two prepared manual starts with one key retain one request and run', async () => {
+    const { harness, resident, binding } = await setup();
+    const peer = await openPeer(resident);
+    const before = await harness.cursor();
+    // Force the second view to win after the first prepared its write. A
+    // simultaneous start can instead find the receipt before either CAS.
+    const fired = harness.once('before', isRunNowWrite, async () => {
+      await expect(
+        runNow(peer, binding, 'same', STARTED_AT),
+      ).resolves.toMatchObject({ origin: 'manual', outcome: 'created' });
+    });
+    const result = await runNow(resident.main, binding, 'same', STARTED_AT);
+    expect(fired()).toBe(true);
+    expect(result).toMatchObject({
+      origin: 'manual',
+      runId: createRunNowRunId(APP_ID, createRunNowId(APP_ID, 'same')),
+    });
+    expect(await harness.runs()).toHaveLength(1);
+    expect(await harness.cursor()).toEqual({
+      ...before,
+      version: before.version + 1,
+    });
+    await expect(
+      runNow(peer, binding, 'same', STARTED_AT + 1),
+    ).resolves.toMatchObject({ outcome: 'replayed', runId: result.runId });
+  });
+
   test('a calendar admission prepared first cannot commit after a request', async () => {
     const { harness, resident, binding } = await setup();
     const peer = await openPeer(resident);
