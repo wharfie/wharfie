@@ -15,16 +15,19 @@ from dispatch import decode, require
 from ssh_proof import running, transport, until
 
 
-def checks(home, image, network, db):
+def checks(home, image, network, db, registered):
     # A new client process and container per invocation. Only its private home
     # (including the public starter) survives; no repo, compiler, Python or daemon.
+    project = 'marginal' if registered else 'count-words'
+    module = 'dispatcher/src/plan.rs' if registered else 'src/main.rs'
+
     def command(*args, app=False, detached=False):
         return ['docker', 'run', *(['--detach'] if detached else ['--rm']),
                 '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                 '--tmpfs=/tmp:rw,nosuid,nodev,mode=1777', '--network', network,
                 '--user', f'{os.getuid()}:{os.getgid()}', '--env=HOME=/controller',
                 '--mount', f'type=bind,source={home},target=/controller',
-                '--workdir=/controller/count-words' if app else '--workdir=/controller',
+                f'--workdir=/controller/{project}' if app else '--workdir=/controller',
                 image, '/wharfie-builder', *args]
 
     def run(*args, app=False, status=0):
@@ -47,47 +50,61 @@ def checks(home, image, network, db):
         return events
 
     run('host', 'import', 'forge', '--profile', '/controller/forge.json', '--identity', '/controller/key')
-    run('host', 'probe', 'forge')
+    local = decode(run('host', 'describe', 'forge', '--json'))
+    probe = decode(run('host', 'probe', 'forge', '--json'))
+    require(probe['capabilities']['protocol'] == (2 if registered else 1), 'wrong protocol')
     check = ['ssh', 'check', '--host', 'forge', '--json', '--submission']
-    client = subprocess.check_output(command(*check, 'lost', app=True, detached=True), text=True).strip()
-    try:
-        first = until(lambda: job('lost'))
-        running(first)
-    finally:
-        subprocess.check_call(['docker', 'rm', '-f', client], timeout=30)
-    require(first['attempt'] == decode(run('ssh', 'inspect', '--submission', 'lost', '--json'))['attempt'],
-            'could not recover the running job')
-    run('ssh', 'cancel', '--submission', 'lost', '--json')
-    until(lambda: job('lost')['releases'] == 1)
-    require(job('lost')['state'] == 'cancelled', 'cancel did not stop the original attempt')
+    if not registered:
+        # The cold starter gives us a long enough window to interrupt an active check.
+        client = subprocess.check_output(command(*check, 'lost', app=True, detached=True), text=True).strip()
+        try:
+            first = until(lambda: job('lost'))
+            running(first)
+        finally:
+            subprocess.check_call(['docker', 'rm', '-f', client], timeout=30)
+        require(first['attempt'] == decode(run('ssh', 'inspect', '--submission', 'lost', '--json'))['attempt'],
+                'could not recover the running job')
+        run('ssh', 'cancel', '--submission', 'lost', '--json')
+        until(lambda: job('lost')['releases'] == 1)
+        require(job('lost')['state'] == 'cancelled', 'cancel did not stop the original attempt')
 
-    main = home / 'count-words/src/main.rs'
+    main = home / project / module
     original = main.read_text()
     main.write_text(original.replace('words.len()', 'words.lun()'))
     plan = decode(run('ssh', 'plan', 'check', '--host', 'forge', '--json', app=True))
+    require(local['registrationDigest'] == plan['registrationDigest'], 'registration changed')
+    if registered:
+        require(set(plan['plan']['manifest']['files']) == {
+            'Cargo.toml', 'Cargo.lock', 'dispatcher/src/main.rs', module, 'dispatcher/crew.example.json'
+        }, 'wrong registered input selection')
     error = run(*check, 'broken', '--plan', plan['digest'], app=True, status=2)
     broken = job('broken')
     events = result(error, broken)
     require(broken['digest'] == plan['requestDigest'] and events[-1]['planDigest'] == plan['digest']
             and broken['outcome'] == 'compile-error' and any(
                 event['event'] == 'diagnostic' and event['location'] == 'current'
-                and event['diagnostic']['path'] == 'src/main.rs' and event['diagnostic']['code'] == 'E0599'
+                and event['diagnostic']['path'] == module and event['diagnostic']['code'] == 'E0599'
                 for event in events),
             'wrong edit or missing diagnostic')
     main.write_text(original)
     success = run(*check, 'fixed', app=True)
     fixed = job('fixed')
     require(fixed['outcome'] == 'success', 'fix did not pass')
-    result(success, fixed)
+    last = result(success, fixed)[-1]
+    if registered:
+        require(last['check']['kind'] == 'wharfie.builder.check.v2'
+                and last['check']['project'] == local['host']['project']
+                and last['check']['reused_dependency'], 'wrong registered receipt')
     require(result(run(*check, 'fixed', app=True), fixed)[0]['retry'], 'expected recovery by ID')
-    require(db.execute('SELECT count(*),sum(releases) FROM jobs').fetchone()[:] == (3, 3),
+    count = 2 if registered else 3
+    require(db.execute('SELECT count(*),sum(releases) FROM jobs').fetchone()[:] == (count, count),
             'wrong number of releases')
     require(not db.execute('SELECT 1 FROM payloads WHERE packet IS NOT NULL').fetchone(),
             'host retained source')
-    print('Native-only client recovered and cancelled the original check, fixed E0599 and replayed by ID.')
+    print(f'Native-only client checked {project}, fixed E0599 and replayed by ID.')
 
 
-def prove(root, dist):
+def prove(root, dist, registered):
     kit = root / 'wharfie-builder-host'
     tools = kit / 'experiments/builders'
     home = root / 'author'
@@ -104,10 +121,24 @@ def prove(root, dist):
     digest = operator('bundle.py', '--verify', kit)
     require(digest == decode((dist / 'builder-candidate.json').read_bytes())['hostChecksumsSha256'],
             'wrong host kit')
-    # Qualify cold and seeded checks. Use a cold service for a long enough
-    # cancellation window even on a fast runner.
-    qualified = decode(operator('prepare.py', 'build', '--kit-pins', '--seeded'))
+    prepare, register = [], []
+    if registered:
+        # Synthetic source only. The operator gets just the two approved Cargo files.
+        app = home / 'marginal'
+        fixture = Path(__file__).resolve().parent / 'fixtures/marginal'
+        metadata = root / 'metadata'
+        metadata.mkdir()
+        shutil.copytree(fixture / 'dispatcher', app / 'dispatcher')
+        for name in ('Cargo.toml', 'Cargo.lock'):
+            shutil.copyfile(fixture / name, metadata / name)
+            shutil.copyfile(fixture / name, app / name)
+        (app / 'local').mkdir()
+        (app / 'local/crew.json').write_text('never transfer')
+        prepare = ['--marginal', metadata]
+    qualified = decode(operator('prepare.py', 'build', '--kit-pins', '--seeded', *prepare))
     require(qualified.get('seed'), 'missing seed qualification')
+    if registered:
+        register = [*prepare, '--seed', qualified['seed']]
     image = controller(root / 'context', dist / 'wharfie-builder-x86_64-unknown-linux-gnu', native=True)
     supervisor = [*python, str(tools / 'supervisor.py'), str(service)]
     with bridge() as (network, gateway), transport(
@@ -116,7 +147,7 @@ def prove(root, dist):
         shutil.move(root / 'client', home / 'key')
         operator('register.py', 'init', 'forge', '--root', service, '--host', gateway,
                  '--user', endpoint['user'], '--port', str(endpoint['port']), '--host-key', root / 'host.pub',
-                 '--fingerprint', pin, '--image', qualified['image'], '--slots', '1')
+                 '--fingerprint', pin, '--image', qualified['image'], '--slots', '1', *register)
         operator('register.py', 'export', 'forge', '--root', service, '--output', home / 'forge.json')
         with closing(sqlite3.connect(service / 'jobs.sqlite')) as db:
             db.row_factory = sqlite3.Row
@@ -129,7 +160,7 @@ def prove(root, dist):
                     return db.execute('SELECT heartbeat FROM service').fetchone()[0] >= started
 
                 until(ready)
-                checks(home, image, network, db)
+                checks(home, image, network, db, registered)
                 subprocess.check_call([*supervisor, 'drain'], cwd=root)
                 operator('register.py', 'drained', '--root', service)
             finally:
@@ -139,5 +170,6 @@ def prove(root, dist):
 
 if __name__ == '__main__':
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.getuid() != 0, 'hosted Linux only')
-    with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
-        prove(Path(tmp), Path(sys.argv[1]).resolve())
+    for registered in (False, True):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
+            prove(Path(tmp), Path(sys.argv[1]).resolve(), registered)

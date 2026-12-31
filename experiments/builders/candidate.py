@@ -1,4 +1,4 @@
-"""Assemble a protocol-1 evaluation kit on CI, independently of the npm preview."""
+"""Assemble the native evaluation kit on CI, independently of the npm preview."""
 
 import gzip
 import hashlib
@@ -56,7 +56,8 @@ def assemble(clients, kit, out):
     files = {f.name: dict(sha256=digest(f), bytes=f.stat().st_size) for f in sorted(out.iterdir())}
     manifest = dict(kind='wharfie.builder.candidate', schemaVersion=1, source=source, version=version,
                     hostChecksumsSha256=digest(kit / 'SHA256SUMS'),
-                    protocol=1, recipe='count-words/resident-check-v1', files=files)
+                    protocol=1, recipe='count-words/resident-check-v1',
+                    registered={'protocol': 2, 'recipe': 'marginal-intelligence/mi-check-v2'}, files=files)
     (out / 'builder-candidate.json').write_text(json.dumps(manifest, indent=2) + '\n')
     (out / 'SHA256SUMS').write_text(''.join(f'{digest(f)}  {f.name}\n' for f in sorted(out.iterdir())))
 
