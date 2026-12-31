@@ -315,7 +315,7 @@ jobs:
           export PATH="$shims:$PATH"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/wharfie-target"
           cargo test --locked --manifest-path sdk/rust/Cargo.toml --release -p wharfie-resident
-          cargo test --locked --manifest-path experiments/rust-runtime/Cargo.toml --release -p resident-apps -- --include-ignored
+          cargo test --locked --manifest-path sdk/rust/Cargo.toml --release -p resident-apps -- --include-ignored
           python3 -B sdk/rust/tests/consumer.py --login-fixture "$RUNNER_TEMP/login-words"
           python3 -B sdk/rust/tests/git_consumers_test.py
           # Warm the full locked registry graph, including optional MCP and other targets.
@@ -348,8 +348,8 @@ jobs:
       - run: npm ci
       - name: check the Node bridge and TypeScript fixture
         run: |
-          node_modules/.bin/eslint --max-warnings=0 experiments/rust-runtime/{,apps/}*.mjs experiments/rust-runtime/tests/typed-app/wharfie.app.js
-          node_modules/.bin/prettier --check experiments/rust-runtime/{,apps/}*.mjs experiments/rust-runtime/apps/src/bin/*/*.json experiments/rust-runtime/tests/typed-app/*.{ts,js} experiments/rust-runtime/README.md
+          node_modules/.bin/eslint --max-warnings=0 experiments/rust-runtime/*.mjs experiments/rust-runtime/tests/typed-app/wharfie.app.js
+          node_modules/.bin/prettier --check experiments/rust-runtime/*.mjs experiments/rust-runtime/tests/typed-app/*.{ts,js} experiments/rust-runtime/README.md
           node_modules/.bin/tsc --strict --noEmit --module nodenext --target es2023 --types node experiments/rust-runtime/tests/typed-app/handlers.ts
           node --test experiments/rust-runtime/bridge.test.mjs
           python3 -B -m unittest discover -s experiments/rust-runtime -p '*_test.py'
@@ -360,16 +360,16 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          ../../node_modules/.bin/eslint --max-warnings=0 tests/*.mjs
-          ../../node_modules/.bin/prettier --check tests/*.mjs
+          ../../node_modules/.bin/eslint --max-warnings=0 tests/*.mjs apps/*.mjs
+          ../../node_modules/.bin/prettier --check tests/*.mjs apps/*.mjs apps/src/bin/*/*.json
           cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked --workspace --exclude resident-apps --all-targets --all-features -- -D warnings
           cargo doc --locked --package wharfie-app --package wharfie-resident --no-deps
-          cargo test --locked --workspace --all-features
+          cargo test --locked --workspace --exclude resident-apps --all-features
       - name: run Rust activities against the protocol validator
         working-directory: sdk/rust
         run: |
-          cargo build --locked --workspace
+          cargo build --locked --workspace --exclude resident-apps
           cargo build --locked -p wharfie-resident --features mcp --example mcp-greetings
           node --test --test-timeout=60000 tests/*.test.mjs
       - name: package and resume the Rust SDK example on the Node resident
@@ -377,19 +377,19 @@ jobs:
         run: |
           cargo build --locked --release --package steady-file-example
           node --test --test-timeout=240000 tests/packaged.mjs
-      - name: check the Rust integration fixtures
-        working-directory: experiments/rust-runtime
+      - name: check the native fixtures with default features
+        working-directory: sdk/rust
         run: |
-          cargo fmt --all --check
           cargo clippy --locked --package resident-apps --all-targets -- -D warnings
       - name: check their identities and transcripts against Wharfie's own
-        working-directory: experiments/rust-runtime
+        working-directory: sdk/rust
         run: |
           cargo build --locked --package resident-apps
           node --test --test-timeout=60000 apps/identity.test.mjs
       - name: lint and recover the bundled steady-file app
         working-directory: experiments/rust-runtime
         run: |
+          cargo fmt --all --check
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --release --features bundled-node -- --include-ignored
       - name: test TypeScript dispatch, managed writes and reconciliation
