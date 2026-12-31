@@ -399,6 +399,11 @@ fn diagnostics(plan: &Request, row: &Value, source: &str) -> Result<()> {
         .as_array()
         .context("missing diagnostics")?;
     ensure!(events.len() <= 24, "too many diagnostics");
+    if plan.project.is_some()
+        && (row["deadline"] == 0 || row["state"] == "queued" || row["state"] == "expired")
+    {
+        ensure!(events.is_empty(), "diagnostics without a running attempt");
+    }
     for e in events {
         ensure!(
             e.as_object()
@@ -447,9 +452,7 @@ pub fn validate(job: &Job, op: &str, row: &Value, revoked: bool) -> Result<()> {
     let busy = state == "busy";
     if busy {
         ensure!(
-            plan.project.is_some()
-                && row["deadline"] == 0
-                && (op == "submit" || row["diagnostics"].as_array().is_some_and(Vec::is_empty)),
+            plan.project.is_some() && row["deadline"] == 0,
             "invalid capacity refusal"
         );
     }

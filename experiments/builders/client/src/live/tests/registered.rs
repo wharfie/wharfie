@@ -158,6 +158,47 @@ fn registered_packets_diagnostics_and_winning_receipts_match_the_original_bytes(
 }
 
 #[test]
+fn contradictory_diagnostics_do_not_settle_a_registered_job() {
+    let t = Trial::new(false);
+    t.register_marginal(false);
+    let (job, _) = t.review("diag", None).unwrap();
+    t.exchange(&job, "submit", "admit", &mut false).unwrap();
+    let winner = t.exchange(&job, "inspect", "broken", &mut false).unwrap();
+    let mut running = winner.clone();
+    running.as_object_mut().unwrap().remove("check");
+    running["outcome"] = Value::Null;
+    running["releases"] = json!(0);
+    running["state"] = json!("claimed");
+    wire::validate(&job, "inspect", &running, false).unwrap();
+    let mut fence = running.clone();
+    fence["state"] = json!("cancelled");
+    fence["deadline"] = json!(0);
+    fence["releases"] = json!(1);
+    assert!(wire::validate(&job, "cancel", &fence, false).is_err());
+
+    let mut changed = winner.clone();
+    changed["diagnostics"][0]["line"] = json!(2);
+    let mut replies = [running, changed].into_iter();
+    let error = waiter("check")
+        .drive(&job, false, |job, op, _, _| {
+            let row = replies.next().unwrap();
+            wire::validate(job, op, &row, false)?;
+            Ok(row)
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("diagnostic history"));
+    assert!(job.path.join("blobs").exists());
+    assert!(!job.path.join("settled").exists());
+    let recovered = waiter("inspect")
+        .drive(&job, false, |job, op, _, sent| {
+            t.exchange(job, op, "draining", sent)
+        })
+        .unwrap();
+    assert_eq!(recovered, winner);
+    assert!(!job.path.join("blobs").exists());
+}
+
+#[test]
 fn busy_settles_once_even_if_the_submission_reply_was_lost() {
     for dropped in [false, true] {
         let t = Trial::new(false);

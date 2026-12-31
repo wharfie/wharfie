@@ -136,6 +136,12 @@ impl Wait {
         let mut seen = Vec::new();
         loop {
             let mut row = request(job, op, deadline, &mut self.uncertain)?;
+            // Reject a rewritten diagnostic stream before a terminal reply
+            // can settle the ID and prune the source needed for recovery.
+            let diagnostics = row["diagnostics"].as_array();
+            if let Some(items) = diagnostics {
+                ensure!(items.starts_with(&seen), "inconsistent diagnostic history");
+            }
             job.remember(&row)?;
             if let Some(attempt) = row["attempt"].as_str() {
                 self.attempt = Some(attempt.to_owned());
@@ -143,8 +149,7 @@ impl Wait {
             if !checking || row["state"] == "unknown" {
                 return Ok(row);
             }
-            if let Some(items) = row["diagnostics"].as_array() {
-                ensure!(items.starts_with(&seen), "inconsistent diagnostic history");
+            if let Some(items) = diagnostics {
                 if items.len() > seen.len() {
                     let location =
                         if env::current_dir().is_ok_and(|root| store::current(job, &root)) {
