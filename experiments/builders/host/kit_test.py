@@ -395,8 +395,11 @@ class Images(unittest.TestCase):
             def start(argv, **kwargs):
                 self.assertEqual(argv, ['docker', 'start', '-a', container])
                 events = [dict(reason='compiler-artifact', fresh=False, features=[],
+                               package_id='path+file:///source#marginal-intelligence@0.2.0',
+                               manifest_path='/source/Cargo.toml',
+                               profile=dict(opt_level='0', test=False, debug_assertions=True),
                                filenames=[f'/work/target/{TARGET}/debug/deps/libmi-123.rmeta'],
-                               target=dict(kind=['bin'], crate_types=['bin'], name='mi',
+                               target=dict(kind=['bin'], crate_types=['bin'], name='mi', edition='2024',
                                            src_path='/source/dispatcher/src/main.rs')),
                           dict(reason='build-finished', success=True)]
                 if reuse:

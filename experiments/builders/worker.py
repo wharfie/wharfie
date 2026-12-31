@@ -377,10 +377,10 @@ class Evidence:
                   and unit.get('src_path') == '/source/' + (MI_MAIN if registered else 'src/main.rs'))
         if registered and binary:
             package = 'path+file:///source#marginal-intelligence@0.2.0'
-            require(event.get('package_id', package) == package
-                    and event.get('manifest_path', '/source/Cargo.toml') == '/source/Cargo.toml'
-                    and unit.get('edition', '2024') == '2024'
-                    and unit.get('crate_types', ['bin']) == ['bin'], 'wrong binary target')
+            require(event.get('package_id') == package
+                    and event.get('manifest_path') == '/source/Cargo.toml'
+                    and unit.get('edition') == '2024'
+                    and unit.get('crate_types') == ['bin'], 'wrong binary target')
         if event['reason'] == 'build-finished':
             require(type(event['success']) is bool, 'invalid finish')
             self.finished = event['success']
@@ -389,7 +389,10 @@ class Evidence:
             require(not self.artifact and unit.get('crate_types') == ['bin'] and event['fresh'] is False,
                     'wrong output')
             if registered:
-                require(event['features'] == [] and mi_output(event, directory), 'wrong output')
+                profile = event.get('profile')
+                require(isinstance(profile, dict) and profile.get('opt_level') == '0'
+                        and profile.get('test') is False and profile.get('debug_assertions') is True
+                        and event['features'] == [] and mi_output(event, directory), 'wrong output')
             else:
                 require(event['features'] == ['resident']
                         and (not self.linked or (event.get('executable') == directory + 'count-words'

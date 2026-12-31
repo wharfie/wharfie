@@ -920,11 +920,14 @@ class RegisteredCheck(unittest.TestCase):
     def artifact(self, **changes):
         return dict(reason='compiler-artifact', package_id='path+file:///source#marginal-intelligence@0.2.0',
                     manifest_path='/source/Cargo.toml', target=self.target, features=[], fresh=False,
+                    profile=dict(opt_level='0', test=False, debug_assertions=True),
                     executable=None, filenames=[self.output]) | changes
 
     def test_require_new_selected_dev_metadata_and_mapped_errors(self):
         manifest = decode(decode(self.packet())['request'])['manifest']
         for bad in (dict(fresh=True), dict(features=['mcp']), dict(features=['resident']),
+                    dict(profile=dict(opt_level='3', test=False, debug_assertions=False)),
+                    dict(profile=dict(opt_level='0', test=True, debug_assertions=True)),
                     dict(package_id='path+file:///source#other@0.2.0'),
                     dict(filenames=[self.output.replace('/debug/', '/release/')]),
                     dict(filenames=[self.output.replace('libmi-', 'libother-')]),
@@ -932,6 +935,11 @@ class RegisteredCheck(unittest.TestCase):
             proof = Evidence({}, manifest, print, project=self.project)
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 proof.observe(encode(self.artifact(**bad)))
+        for key in ('package_id', 'manifest_path', 'profile'):
+            incomplete = self.artifact()
+            del incomplete[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                Evidence({}, manifest, print, project=self.project).observe(encode(incomplete))
         for target in (dict(self.target, name='count-words'), dict(self.target, src_path='/source/src/main.rs'),
                        dict(self.target, kind=['lib'])):
             proof = Evidence({}, manifest, print, project=self.project)
@@ -942,6 +950,7 @@ class RegisteredCheck(unittest.TestCase):
                      dict(file_name=self.module, is_primary=False)):
             proof = Evidence({}, manifest, self.fail, project=self.project)
             proof.observe(encode(dict(reason='compiler-message', target=self.target,
+                                      package_id=self.artifact()['package_id'], manifest_path='/source/Cargo.toml',
                                       message=dict(level='error', spans=[span]))))
             proof.observe(encode(dict(reason='build-finished', success=False)))
             self.assertEqual(proof.result(101), 'worker-error')
@@ -979,7 +988,8 @@ class RegisteredCheck(unittest.TestCase):
                 packet = self.packet(seed=self.seed)
                 span = dict(file_name='/source/' + self.module, is_primary=True,
                             line_start=42, column_start=9)
-                error = dict(reason='compiler-message', target=self.target, message=dict(
+                error = dict(reason='compiler-message', target=self.target,
+                             package_id=self.artifact()['package_id'], manifest_path='/source/Cargo.toml', message=dict(
                     level='error', message='x' * 500, code=dict(code='E0599'), spans=[span]))
                 events = [dict(reason='compiler-artifact', fresh=True,
                                target=dict(kind=['lib'], name='wharfie_app'))] + [error] * 25
