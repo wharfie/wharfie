@@ -466,10 +466,12 @@ TypeScript program does not prove that a suppressed test body was checked.
 
 The four checked programs have distinct jobs:
 
-- `tsconfig.json` checks shipped source, quarantined modules, supported examples, and ordinary
-  repository scripts.
-- `tsconfig.app-implementation.json` explicitly checks `src/app.js`; its
-  same-basename declaration file would otherwise shadow the implementation.
+- `tsconfig.json` checks shipped source and declarations, quarantined modules,
+  supported examples and ordinary repository scripts, including the macOS
+  upgrade preflight entry point.
+- `tsconfig.app-implementation.json` explicitly checks `src/app.js` and
+  `src/single-node-deployment.js`. Their same-name declarations can otherwise
+  shadow the implementations.
 - `tsconfig.test.json` checks the Jest and type-contract suites.
 - `tsconfig.sea-verifier.json` checks the bounded native/host proof harnesses
   under the temporary strictness boundary above.

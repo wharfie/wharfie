@@ -343,6 +343,7 @@ async function verifyGeneratedEntryBoundary(installedCoreRoot, root) {
     const edges = inputs.get(file)?.imports;
     assert.ok(edges);
     for (const [index, specifier] of probes.entries()) {
+      /** @type {import('esbuild').Metafile['inputs'][string]['imports']} */
       const matches = edges.filter((edge) => edge.original === specifier);
       assert.equal(matches.length, 1, specifier);
       const [edge] = matches;

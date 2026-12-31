@@ -543,6 +543,7 @@ describe('checkout references', () => {
       execFileSync('git', ['init', '-q'], { cwd: dir });
       write('src/app.d.ts', 'export {};');
       write('src/app.js', 'export {};');
+      write('src/single-node-deployment.d.ts', 'export {};');
       write('src/single-node-deployment.js', 'export {};');
       write('src/host/use.js', "import '../contracts/id.js';");
       write('src/contracts/id.js', 'export {};');
@@ -570,6 +571,13 @@ describe('checkout references', () => {
         );
       expect(relevant()).toEqual([]);
       write(
+        'tsconfig.json',
+        JSON.stringify({
+          compilerOptions: { strict: true, allowJs: true, checkJs: true },
+          include: ['src/**/*.js', 'src/app.d.ts'],
+        }),
+      );
+      write(
         'src/host/use.js',
         "import '../contracts/ID.js';\nimport './other.js';",
       );
@@ -586,6 +594,7 @@ describe('checkout references', () => {
       expect(relevant()).toEqual([
         expect.stringContaining('ignored-output: src/contracts/id.js'),
         expect.stringContaining('implementation-root: src/app.js'),
+        expect.stringContaining('strict-root: src/single-node-deployment.d.ts'),
         expect.stringContaining(
           'use.js:1 [host] untracked-or-wrong-case: ../contracts/ID.js',
         ),
