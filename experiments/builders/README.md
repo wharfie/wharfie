@@ -16,6 +16,9 @@ between this fixture pilot and support for registered applications.
 For parallel reviewers, see [pair a client with Marginal](candidate.md#use-with-marginal),
 the [registered mi recipe](registered-check.md) and
 [agent acceptance tests](marginal.md#local-loopback-trial).
+For a short-lived two-slot `mi` worker, see the
+[Hetzner operator pilot](hetzner/README.md) and
+[Lambda MicroVM feasibility assessment](serverless/microvms.md).
 
 ## Acceptance plan
 

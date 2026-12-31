@@ -44,10 +44,18 @@ class Project:
         if method == 'GET':
             return {kind[:-1]: deepcopy(self.objects[kind])}
         self.writes.append((method, path))
+        if path.endswith('/actions/set_rules'):
+            obj = self.objects['firewalls']
+            assert method == 'POST' and path == f"firewalls/{obj['id']}/actions/set_rules"
+            obj['rules'] = body['rules']
+            if self.fail == 'set_rules':
+                raise TimeoutError('lost firewall response')
+            return dict(actions=[])
         if method == 'DELETE':
             assert path == f"{kind}/{self.objects[kind]['id']}"
             if kind == 'servers':
                 self.objects['primary_ips']['assignee_id'] = None
+                self.objects['firewalls']['applied_to'] = []
             del self.objects[kind]
             return {}
         assert method == 'POST' and kind not in self.objects
@@ -57,6 +65,7 @@ class Project:
         if kind == 'servers':
             ip = self.objects['primary_ips']
             ip['assignee_id'] = obj['id']
+            self.objects['firewalls']['applied_to'] = [dict(type='server', server=dict(id=obj['id']))]
             obj.update(location=LOCATION, server_type=dict(name=body['server_type']),
                        image=dict(name='ubuntu-24.04'), volumes=[], private_net=[], status='running',
                        locked=False, public_net=dict(ipv4=dict(id=ip['id'], ip=ip['ip']),
@@ -160,11 +169,83 @@ class LeaseTests(unittest.TestCase):
     def test_existing_resources_never_become_deletion_targets(self):
         self.api.objects['servers'] = dict(id=99, labels={}, name='original')
         self.plan['excluded'] = cloud.baseline(self.api)
+        self.cloud = cloud.Resources(self.api, self.state, Mock())
         self.assertEqual(self.cloud.inventory(), {})
         self.state['ids']['servers'] = 99
         with self.assertRaisesRegex(ValueError, 'pre-existing'):
             cloud.Resources(self.api, self.state, Mock())
         self.assertEqual(self.api.writes, [])
+
+    def test_roaming_replaces_only_private_firewall_and_reconciles_without_resend(self):
+        self.cloud.create()
+        firewall = self.api.objects['firewalls']
+        old_plan = deepcopy(self.plan)
+        with self.assertRaises(ValueError):
+            self.cloud.move_source('0.0.0.0')
+        firewall['applied_to'].append(dict(type='server', server=dict(id=7)))
+        with self.assertRaisesRegex(ValueError, 'this server alone'):
+            self.cloud.move_source('8.8.8.8')
+        firewall['applied_to'].pop()
+        self.api.fail = 'set_rules'
+        with self.assertRaises(TimeoutError):
+            self.cloud.move_source('8.8.8.8')
+        self.assertEqual(self.saves[-1]['moving'], '8.8.8.8')
+        self.assertEqual(firewall['rules'], [dict(direction='in', protocol='tcp', port='22',
+                                                  source_ips=['8.8.8.8/32'])])
+        with self.assertRaisesRegex(ValueError, 'pending'):
+            self.cloud.move_source('9.9.9.9')
+        reopened = cloud.Resources(self.api, self.state, Mock())
+        lease.progress(self.state, Mock(), reopened)
+        self.assertNotIn('moving', self.state)
+        self.assertEqual(self.state['plan'], old_plan)
+        self.assertEqual(cloud.Resources(self.api, self.state, Mock()).address(), '192.0.2.22')
+        self.assertEqual(self.api.writes.count(('POST', 'firewalls/101/actions/set_rules')), 1)
+
+    def test_a_timeout_or_admitted_cancellation_cannot_authorize_a_new_send(self):
+        host = node.Host(self.dir, self.state)
+        host.checked = Mock(return_value=self.dir / 'unused')
+        host.activity = Mock(return_value=dict(count=1, busy=0))
+        host.mi = Mock(return_value=dict(enabled=False, unresolved=[],
+                                         grant=dict(state='failed', host=self.plan['name'])))
+        fence = dict(submission='first', placement='host-' + self.plan['name'], action='inspect',
+                     state='cancelled', deadline=0, releases=1, outcome=None, certified=False)
+        with patch.object(node.subprocess, 'check_output') as inspect:
+            inspect.side_effect = subprocess.CalledProcessError(3, 'inspect')
+            with self.assertRaises(subprocess.CalledProcessError):
+                host.confirm_fence('first')
+            inspect.side_effect = None
+            for change in (dict(submission='another'), dict(placement='wrong'), dict(deadline=500),
+                           dict(state='busy'), dict(state='unknown'), dict(releases=0)):
+                inspect.return_value = encode({**fence, **change})
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'fence'):
+                    host.confirm_fence('first')
+            inspect.return_value = encode(fence)
+            self.assertEqual(host.confirm_fence('first'), fence)
+            host.mi.return_value['unresolved'] = [dict(submission='first')]
+            with self.assertRaisesRegex(ValueError, 'settled'):
+                host.confirm_fence('first')
+            self.assertTrue(all(args[0][1:3] == ['ssh', 'inspect'] for args, _ in inspect.call_args_list))
+
+    def test_no_combined_upload_on_expiry_or_changed_selection(self):
+        host = node.Host(self.dir, self.state)
+        baseline = dict(enabled=True, state='passed', settled=True, stale=False)
+        host.mi = Mock()
+        for digest, now in [('changed', 123), ('approved', self.state['deadline'])]:
+            host.grant = Mock(side_effect=[baseline, dict(digest=digest)])
+            with patch.object(node.time, 'time', return_value=now), self.assertRaisesRegex(ValueError, 'combined'):
+                host.prove('approved')
+        host.mi.assert_not_called()
+
+    def test_reopen_after_deadline_drains_even_if_activity_is_unreachable(self):
+        self.cloud.create()
+        self.state.update(phase='ready', deadline=10)
+        host = Mock()
+        host.retire.side_effect = TimeoutError('lost drain reply')
+        with self.assertRaises(TimeoutError):
+            lease.progress(self.state, host, self.cloud)
+        host.activity.assert_not_called()
+        self.assertEqual(self.saves[-1]['phase'], 'draining')
+        self.assertIn('servers', self.api.objects)
 
     def test_only_approved_pair_and_public_material_cross_admin_ssh(self):
         pair = {'Cargo.toml': b'toml', 'Cargo.lock': b'lock'}
@@ -179,11 +260,13 @@ class LeaseTests(unittest.TestCase):
         subprocess.run(['/bin/bash', '-n', installer], check=True)
         self.plan.update(candidate=str(self.dir), project=marginal_project(pair), commit='commit',
                          sums=sha(sums), install=sha(installer.read_bytes()))
-        self.state.update(address='192.0.2.1')
+        self.state.update(address='192.0.2.1', deadline=1912345678)
         self.state.update(pin=node.pin(self.state, KEY))
         with tarfile.open(fileobj=io.BytesIO(node.payload(self.state))) as tar:
             self.assertEqual(set(tar.getnames()), {'kit.tar.gz', 'kit.digest', 'install.sh', 'Cargo.toml',
-                             'Cargo.lock', 'inputs.sha256', 'address', 'controller.pub', 'name', 'fingerprint', 'rate'})
+                             'Cargo.lock', 'inputs.sha256', 'address', 'controller.pub', 'name', 'fingerprint',
+                             'deadline', 'rate'})
+            self.assertEqual(tar.extractfile('deadline').read(), b'1912345678')
             self.assertEqual(tar.extractfile('controller.pub').read(), PUBLIC.encode())
         (self.dir / 'Cargo.lock').write_bytes(b'different')
         with self.assertRaisesRegex(ValueError, 'unapproved Cargo'):

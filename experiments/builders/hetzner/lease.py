@@ -93,16 +93,20 @@ def expiration(state, host, now, close):
             state['phase'] = 'deleting'
         return
     if state['phase'] == 'ready':
-        activity = host.activity()
-        if activity['busy'] or state.get('count') != activity['count']:
-            state.update(count=activity['count'], active=now)
-        if not (close or now >= state['deadline'] or now >= state['active'] + IDLE):
-            return
+        if not close and now < state['deadline']:
+            activity = host.activity()
+            if activity['busy'] or state.get('count') != activity['count']:
+                state.update(count=activity['count'], active=now)
+            if now < state['active'] + IDLE:
+                return
         state['phase'] = 'draining'
 
 
 def progress(state, host, cloud, close=False):
     now = int(time.time())
+    if 'moving' in state:
+        # A lost reply may have changed the rule before the journal was updated.
+        cloud.move_source(state['moving'])
     expiration(state, host, now, close)
     cloud.save()
     if state['phase'] == 'draining':
@@ -132,7 +136,7 @@ def progress(state, host, cloud, close=False):
 
 def summary(state):
     return {key: state[key] for key in ('phase', 'ids', 'removed', 'address', 'creating', 'deleting',
-                                       'deadline', 'active', 'count', 'until', 'proof') if key in state}
+                                       'deadline', 'active', 'count', 'until', 'proof', 'moving') if key in state}
 
 
 def execute(args):
@@ -175,6 +179,10 @@ def execute(args):
                         if state['phase'] != 'closed':
                             time.sleep(2)
                 raise
+        elif args.command == 'move-source':
+            cloud.move_source(args.source)
+            # Hetzner applies the rule asynchronously. install/pair/prove verify
+            # the applied attachment and original address before using SSH.
         elif args.command == 'status':
             return {**summary(state), 'observed': {k: obj['id'] for k, obj in cloud.inventory().items()}}
         elif args.command in ('down', 'watch'):
@@ -202,10 +210,19 @@ def execute(args):
                 require(phase == 'ready', 'pair the worker first')
                 return host.grant('preview')
             elif args.command == 'prove':
-                require(phase == 'ready' and 'proof' not in state, 'proof already requested; inspect the original')
+                require(phase == 'ready', 'pair the worker first')
+                if args.after_fence:
+                    require(state.get('proof') == 'requested' and 'fence' not in state,
+                            'only the first failed baseline can be recovered')
+                else:
+                    require('proof' not in state, 'proof already requested; inspect the original')
                 preview = host.grant('preview')
                 require(preview['digest'] == args.grant and preview['baseline'] == doc['revision'],
                         'review the exact pilot inputs first')
+                host.probe()
+                if args.after_fence:
+                    state['fence'] = host.confirm_fence(args.after_fence)
+                require(time.time() < state['deadline'], 'outside pilot window')
                 state.update(proof='requested', active=now)
                 save()
                 result = host.prove(args.grant)
@@ -228,9 +245,13 @@ def main():
     preview.add_argument('--source', required=True, help='one authorized public IPv4 for SSH')
     preview.add_argument('--size', choices=('cx43', 'cpx42'), required=True)
     commands.add_parser('up').add_argument('--approve', required=True)
+    commands.add_parser('move-source').add_argument('--source', required=True,
+                                                    help='replace the pilot SSH rule with this public IPv4')
     commands.add_parser('install').add_argument('--console-key', required=True,
                                                  help='Ed25519 public key blob from Hetzner console')
-    commands.add_parser('prove').add_argument('--grant', required=True)
+    proof = commands.add_parser('prove')
+    proof.add_argument('--grant', required=True)
+    proof.add_argument('--after-fence', metavar='ID', help='recover only a fenced, never-admitted first baseline')
     for command in ('status', 'pair', 'preview', 'watch', 'down'):
         commands.add_parser(command)
     args = parser.parse_args()
@@ -254,6 +275,8 @@ def main():
             if current['phase'] == 'closed':
                 return
             delay = {'deleting': 5, 'retaining': 300}.get(current['phase'], 30)
+            if current['phase'] == 'retaining':
+                delay = min(delay, max(1, current['until'] - time.time()))
         except ERRORS as exc:
             print(f'Cleanup unconfirmed: {exc}', file=sys.stderr, flush=True)
             delay = 60

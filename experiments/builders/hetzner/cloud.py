@@ -156,7 +156,9 @@ class Resources:
     """The caller holds the controller lock. Persist intent before each mutation."""
     def __init__(self, api, state, save):
         self.api, self.state, self.save = api, state, save
-        self.plan, self.ids = state['plan'], state['ids']
+        self.plan, self.ids = dict(state['plan']), state['ids']
+        if 'sshSource' in state:
+            self.plan['source'] = state['sshSource']
         require(api.binding == self.plan['binding'], 'use the original dedicated project token')
         require(all(number not in self.plan['excluded'][kind] for kind, number in self.ids.items()),
                 'pre-existing resources cannot belong to a lease')
@@ -219,6 +221,43 @@ class Resources:
                 and vm['public_net']['firewalls'] == [dict(id=self.ids['firewalls'], status='applied')],
                 'wait for the server, IPv4 and firewall to settle')
         return str(IPv4Address(ip['ip']))
+
+    def move_source(self, source):
+        """Replace the one SSH /32. On a lost reply only reconcile, never re-POST."""
+        require(self.state['phase'] in ('allocated', 'installing', 'ready', 'draining', 'retaining', 'archiving'),
+                'access changes require a live pilot')
+        target = {**self.plan, 'source': source}
+        desired = rules(target)
+        pending = self.state.get('moving')
+        require(pending in (None, source), 'finish the pending access change first')
+        path = f"firewalls/{self.ids['firewalls']}"
+
+        def attached(plan):
+            obj = self.api.request('GET', path)['firewall']
+            validate(plan, 'firewalls', obj, self.ids)
+            require(obj['applied_to'] == [dict(type='server', server=dict(id=self.ids['servers']))],
+                    'expected a firewall directly attached to this server alone')
+
+        if pending is None:
+            address = self.address()
+            require(self.state.get('address', address) == address, 'IPv4 changed')
+            attached(self.plan)
+            if source == self.plan['source']:
+                return
+            self.state['moving'] = source
+            self.save()
+            try:
+                self.api.request('POST', path + '/actions/set_rules', dict(rules=desired))
+            except Rejected:
+                del self.state['moving']
+                self.save()
+                raise
+        attached(target)
+        # Keep the original allocation plan and its approval digest immutable.
+        self.state['sshSource'] = source
+        self.plan['source'] = source
+        del self.state['moving']
+        self.save()
 
     def delete_one(self):
         require(self.state['phase'] == 'deleting', 'lease has not been released')

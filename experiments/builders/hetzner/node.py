@@ -55,10 +55,12 @@ def pin(state, blob):
 def payload(state):
     plan = state['plan']
     files = inputs(plan)
+    require(type(state['deadline']) is int and state['deadline'] > 0, 'invalid lease deadline')
     # Registered rate is USD micros, not a conversion from another billing currency.
     price = plan['quote']
     rate = (Decimal(price['hourly']) * 1000000 / 3600).to_integral_value(rounding=ROUND_CEILING)
     files.update({'controller.pub': plan['controller'].encode(), 'name': plan['name'].encode(),
+                  'deadline': str(state['deadline']).encode(),
                   'address': state['address'].encode(), 'fingerprint': state['pin']['fingerprint'].encode(),
                   'rate': str(rate if price['currency'] == 'USD' else 0).encode()})
     files['inputs.sha256'] = ''.join(f'{sha(data)}  {name}\n' for name, data in files.items()).encode()
@@ -121,6 +123,11 @@ class Host:
         require(decode(regular(profile, 8192)) == result, 'registration changed')
         if not (self.paired / '.wharfie-builder' / 'ssh-v1' / f'host-{name}.json').exists():
             self.client('import', name, '--profile', profile, '--identity', self.directory / 'controller')
+        self.probe()
+
+    def probe(self):
+        name = self.plan['name']
+        result = decode(regular(self.directory / 'profile.json', 8192))
         require(self.client('describe', name)['host'] == result, 'wrong imported profile')
         greeting = self.client('probe', name)
         require(greeting['capabilities']['state'] == 'accepting'
@@ -135,16 +142,37 @@ class Host:
     def grant(self, action, *args):
         return self.mi(action, self.checked('builder'), self.paired, self.plan['name'], *args)
 
+    def confirm_fence(self, submission):
+        """Only recover a failed first baseline with affirmative proof of non-admission."""
+        status = self.mi('status')
+        require(status['enabled'] is False and status['unresolved'] == []
+                and status['grant']['state'] == 'failed' and status['grant']['host'] == self.plan['name'],
+                'need a failed, settled baseline in the private pilot store')
+        row = decode(subprocess.check_output(
+            [self.checked('builder'), 'ssh', 'inspect', '--submission', submission, '--json'],
+            env=dict(ENV, HOME=str(self.paired)), cwd=self.paired, timeout=135))
+        require(row['submission'] == submission and row['placement'] == 'host-' + self.plan['name']
+                and row['action'] == 'inspect' and row['state'] == 'cancelled' and row['deadline'] == 0
+                and row['releases'] == 1 and row['outcome'] is None and row['certified'] is False
+                and self.activity() == dict(count=1, busy=0), 'expected a single pre-admission fence')
+        return row
+
     def prove(self, consent):
         started = time.monotonic()
         baseline = self.grant('enable', consent)
-        require(baseline['enabled'] is True, 'baseline refused; inspect status before another send')
+        require(baseline['enabled'] is True and baseline['state'] == 'passed'
+                and baseline['settled'] is True and baseline['stale'] is False,
+                'baseline refused; inspect status before another send')
         elapsed = time.monotonic() - started
+        require(self.grant('preview')['digest'] == consent and time.time() < self.state['deadline'],
+                'selection changed or lease expired before the combined check')
+        combined = time.monotonic()
         result = self.mi('check')
         require(result['state'] == 'passed' and result['settled'] is True and result['stale'] is False
                 and result['revision'] == self.plan['revision'], 'combined commit not certified')
+        finished = time.monotonic()
         return dict(baseline=baseline, combined=result, baselineSeconds=round(elapsed, 3),
-                    totalSeconds=round(time.monotonic() - started, 3))
+                    combinedSeconds=round(finished - combined, 3), totalSeconds=round(finished - started, 3))
 
     def operator(self, script):
         return decode(self.ssh(f'cd {TOOLS} && runuser -u builder -- /usr/bin/python3 -E -s -B -',
