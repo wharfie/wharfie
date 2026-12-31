@@ -310,8 +310,11 @@ replacement. Native x64 GitHub CI runs the same proof; the Mac driver uses an
 owned Lima VM with Rosetta for the x64 payload on Apple Silicon.
 
 `npm run verify:service:systemd:lima` is a separate destructive gate for one
-newly owned Ubuntu VM on macOS with Lima 2.1 or newer and the pinned Node
-24.13.1 host runtime. It builds the installed npm package's SEAs, kills the
+newly owned Ubuntu VM with Lima 2.1 or newer and the pinned Node 24.13.1
+host runtime. Use macOS with VZ or a disposable Linux x86_64 runner with
+QEMU, OVMF and read/write access to `/dev/kvm`. The Linux driver supports
+only this lifecycle scenario. It selects the same digest-pinned x64 image,
+guest provisioning and probes as the x64 Mac. The driver builds the installed npm package's SEAs, kills the
 resident, force-cycles the VM, and requires explicit inspected coordinator
 takeover-and-release before fresh destination adoption and READY. Automatic
 restart must fail closed while the crashed coordinator remains ACTIVE.

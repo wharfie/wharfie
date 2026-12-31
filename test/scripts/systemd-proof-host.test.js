@@ -817,6 +817,29 @@ describe('scenario-bound host cleanup evidence', () => {
 });
 
 describe('pinned one-image Lima configuration', () => {
+  test('Linux KVM changes only the lifecycle hypervisor on x64', () => {
+    const options = {
+      config: PINNED_CONFIG,
+      hostArch: 'x86_64',
+      imagePath: join(ownedRoot(), 'image.img'),
+    };
+    const mac = deriveLimaConfig(options);
+    const linux = deriveLimaConfig({ ...options, hostOS: 'Linux' });
+    expect(linux.config).toBe(mac.config.replace('vmType: vz', 'vmType: qemu'));
+    expect(linux.digest).toBe(X86_DIGEST);
+    expect(linux.derivedConfigSha256).toBe(hash(linux.config));
+    expect(() =>
+      deriveLimaConfig({ ...options, hostOS: 'Linux', hostArch: 'arm64' }),
+    ).toThrow('Unsupported Lima host');
+    const remote = readFileSync(
+      new URL('../systemd/remote-recovery-lima.yaml', import.meta.url),
+      'utf8',
+    );
+    expect(() =>
+      deriveLimaConfig({ ...options, hostOS: 'Linux', config: remote }),
+    ).toThrow('Unsupported Lima host');
+  });
+
   test.each(['arm64', 'x86_64'])(
     'remote recovery selects its image and limits Rosetta to arm64 on %s',
     (hostArch) => {

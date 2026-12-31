@@ -789,10 +789,15 @@ export function assertLimaSocketPath({ limaHome, instance }) {
  * provision/probes remain byte-identical.
  * Refuse includes, remote fallbacks, extra top-level keys, mounts or downloads
  * introduced outside that deliberately narrow config surface.
- * @param {{config: string, hostArch: string, imagePath: string}} options - Immutable config bytes and owned local image.
+ * @param {{config: string, hostArch: string, imagePath: string, hostOS?: string}} options - Immutable config bytes and owned local image.
  * @returns {{config: string, arch: string, url: string, digest: string, originalConfigSha256: string, derivedConfigSha256: string}} - Exact one-image derivation.
  */
-export function deriveLimaConfig({ config, hostArch, imagePath }) {
+export function deriveLimaConfig({
+  config,
+  hostArch,
+  imagePath,
+  hostOS = 'Darwin',
+}) {
   assertSafeAbsolutePath(imagePath, true);
   const usesRosetta = config.includes('\nvmOpts:\n');
   const arch =
@@ -801,7 +806,12 @@ export function deriveLimaConfig({ config, hostArch, imagePath }) {
       : hostArch === 'x86_64'
         ? 'x86_64'
         : null;
-  assert.ok(arch, 'Unsupported macOS proof architecture.');
+  assert.ok(arch, 'Unsupported Lima proof architecture.');
+  assert.ok(
+    hostOS === 'Darwin' ||
+      (hostOS === 'Linux' && arch === 'x86_64' && !usesRosetta),
+    'Unsupported Lima host or scenario.',
+  );
   const keys = config
     .split('\n')
     .filter((line) => line && !line.startsWith(' ') && !line.startsWith('#'))
@@ -919,6 +929,9 @@ export function deriveLimaConfig({ config, hostArch, imagePath }) {
   if (arch === 'x86_64') {
     derived = derived.replace(REMOTE_RECOVERY_ROSETTA, '');
   }
+  if (hostOS === 'Linux') {
+    derived = derived.replace(/^vmType: vz$/m, 'vmType: qemu');
+  }
   return {
     config: derived,
     arch,
@@ -930,10 +943,16 @@ export function deriveLimaConfig({ config, hostArch, imagePath }) {
 }
 
 /**
- * @param {{configPath: string, hostArch: string, cacheRoot: string, outputRoot: string}} options - Newly owned local paths.
+ * @param {{configPath: string, hostArch: string, cacheRoot: string, outputRoot: string, hostOS?: string}} options - Newly owned local paths.
  * @returns {Record<string, any>} - Download plan; this helper never downloads.
  */
-export function planLimaImage({ configPath, hostArch, cacheRoot, outputRoot }) {
+export function planLimaImage({
+  configPath,
+  hostArch,
+  cacheRoot,
+  outputRoot,
+  hostOS = 'Darwin',
+}) {
   assertSafeAbsolutePath(configPath);
   assertSafeAbsolutePath(cacheRoot);
   assertSafeAbsolutePath(outputRoot, true);
@@ -946,6 +965,7 @@ export function planLimaImage({ configPath, hostArch, cacheRoot, outputRoot }) {
   const result = deriveLimaConfig({
     config: fs.readFileSync(configPath, 'utf8'),
     hostArch,
+    hostOS,
     imagePath,
   });
   const derivedConfigPath = path.join(outputRoot, 'lima.yaml');
@@ -956,6 +976,7 @@ export function planLimaImage({ configPath, hostArch, cacheRoot, outputRoot }) {
   const plan = {
     schemaVersion: 1,
     kind: 'wharfie.systemd-proof.image-plan',
+    hostOS: hostOS.toLowerCase(),
     arch: result.arch,
     originalUrl: result.url,
     expectedDigest: result.digest,
@@ -983,7 +1004,8 @@ export function inspectLimaHost({ infoPath, limaHome, planPath }) {
     limaHome,
     'Lima did not use the private task-owned home.',
   );
-  assert.equal(info.hostOS, 'darwin', 'Lima lifecycle proof requires macOS.');
+  assert.ok(plan.hostOS === 'darwin' || plan.hostOS === 'linux');
+  assert.equal(info.hostOS, plan.hostOS, 'Lima host differs from image plan.');
   assert.equal(
     info.hostArch,
     plan.arch,
@@ -1387,11 +1409,16 @@ function main(args) {
       assertLimaSocketPath({ limaHome: values[0], instance: values[1] });
       break;
     case 'image-plan': {
-      assert.equal(values.length, 4);
-      const [configPath, hostArch, cacheRoot, outputRoot] = values;
-      process.stdout.write(
-        `${planLimaImage({ configPath, hostArch, cacheRoot, outputRoot }).originalUrl}\n`,
-      );
+      assert.equal(values.length, 5);
+      const [configPath, hostArch, cacheRoot, outputRoot, hostOS] = values;
+      const plan = planLimaImage({
+        configPath,
+        hostArch,
+        cacheRoot,
+        outputRoot,
+        hostOS,
+      });
+      process.stdout.write(`${plan.originalUrl}\n`);
       break;
     }
     case 'host-info':

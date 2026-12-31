@@ -68,10 +68,18 @@ GUEST_PROOF_ROOT="/var/tmp/wharfie-systemd-proof"
 GUEST_PREPARE_PATH="${GUEST_PROOF_ROOT}/${GUEST_PREPARE_NAME}"
 GUEST_FINAL_PATH="${GUEST_PROOF_ROOT}/${GUEST_FINAL_NAME}"
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "The Lima driver currently requires macOS; run the inner Linux verifier directly on other disposable hosts." >&2
-  exit 1
-fi
+HOST_OS="$(uname -s)"
+case "${HOST_OS}" in
+  Darwin) DEFAULT_TEMP_PARENT=/private/tmp ;;
+  Linux)
+    if [[ "${SCENARIO}" != lifecycle || "$(uname -m)" != x86_64 || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+      echo "Linux Lima requires the lifecycle scenario and accessible x86_64 KVM." >&2
+      exit 1
+    fi
+    DEFAULT_TEMP_PARENT=/tmp
+    ;;
+  *) echo "The Lima driver requires macOS or Linux with KVM." >&2; exit 1 ;;
+esac
 if ! command -v limactl >/dev/null 2>&1; then
   echo "limactl is required (Lima 2.1 or newer)." >&2
   exit 1
@@ -101,7 +109,7 @@ if [[ "${KEEP_VM}" != "0" && "${KEEP_VM}" != "1" ]]; then
 fi
 
 HOST_USER="$(id -un)"
-TEMP_PARENT="${WHARFIE_SYSTEMD_PROOF_TEMP_PARENT:-/private/tmp}"
+TEMP_PARENT="${WHARFIE_SYSTEMD_PROOF_TEMP_PARENT:-${DEFAULT_TEMP_PARENT}}"
 TEMP_PARENT="$(cd "${TEMP_PARENT}" && pwd -P)"
 TEMP_ROOT="$(mktemp -d "${TEMP_PARENT%/}/wfs.XXXXXX")"
 HOST_HELPER="${TEMP_ROOT}/host-helper.mjs"
@@ -360,7 +368,7 @@ host verify-helper "${SOURCE_ROOT}/source-provenance.json"
 copy_host_evidence
 echo "Proof source mode: ${SOURCE_MODE}; immutable commit: ${COMMIT}. Original HEAD and content hashes are recorded in source-provenance.json."
 
-IMAGE_URL="$(host image-plan "${SOURCE_ROOT}/lima-original.yaml" "$(uname -m)" "${PROOF_CACHE_ROOT}" "${HOST_PROOF_ROOT}")"
+IMAGE_URL="$(host image-plan "${SOURCE_ROOT}/lima-original.yaml" "$(uname -m)" "${PROOF_CACHE_ROOT}" "${HOST_PROOF_ROOT}" "${HOST_OS}")"
 lima info > "${HOST_PROOF_ROOT}/lima-info.json"
 host host-info "${HOST_PROOF_ROOT}/lima-info.json" "${PROOF_LIMA_HOME}" "${IMAGE_PLAN}"
 if instance_is_listed; then
