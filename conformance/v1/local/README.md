@@ -40,6 +40,10 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    inputs separately. The local digest uses [M1 framing](../README.md#qualification-unit)
    over the **union** of the M1 members and all tracked `local/**` (including
    checks), relative to `conformance/v1/`. This does not add files to M1.
+   The stack point `6c0925d3` has 12 M1 identity rows. With the M1 trial
+   matrix introduced by [#515](https://github.com/wharfie/wharfie/pull/515),
+   also require the 13th (escapes) and the BOM and underflow refusals.
+   Recheck both digests and the combined head after integration.
    Keep raw bytes, markers, keys and transcripts private; retain assertion
    names and minimal synthetic recipes. A changed answer requires separate
    review; a breaking change after sealing needs a new version.

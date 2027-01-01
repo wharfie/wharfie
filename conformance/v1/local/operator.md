@@ -22,7 +22,9 @@ mapper tokens; `L` is decimal 1..100; `C` is the opaque cursor below.
 One compact UTF-8 document plus LF; no other stdout. Every row adds
 `schemaVersion:2` and `kind:"wharfie.portable."` plus the indicated suffix.
 All fields required, no others. `?` means nullable; list order matters, key
-order does not. Exit 0 and empty stderr except as specified below.
+order does not. Use codec-01 number spelling, nonnegative safe integer
+timestamps and indices, positive safe sequences and generations except where
+zero is specified. Exit 0 and empty stderr except as specified below.
 
 | Exact suffix argv | Kind suffix | Remaining fields |
 | --- | --- | --- |
@@ -78,7 +80,7 @@ order does not. Exit 0 and empty stderr except as specified below.
 ## Immutable decision vs present observation
 
 Fixed [receipt vectors](receipts.raw) use the [synthetic identities](vectors.raw),
-one label then a space then exact stdout including LF. `start publish
+one label then a space then example stdout including LF. `start publish
 --name print --json -- a` at 80 (`admit`), reject delivery `early` for
 `go`, fire at 85, consume `go` with value 1 under another ID, claim,
 start at 90 and abandon `write` with no terminal. Those are the seven
@@ -116,7 +118,9 @@ don't compare the **new** head to the **old** head on receipt lookup.
   in progress. Already terminal/blocked `resume` without takeover is a read.
   No implicit replacement. Use authenticated exact live routing for
   queue/control mutations, else short-lived authority on proven idle; never
-  fall back on ambiguous ownership. `reconcile` requires quiescence.
+  fall back on ambiguous ownership. Acquire, admit and release an offline
+  queued submission in one transaction: abort consumes no epoch; commit
+  leaves IDLE even after reply loss. `reconcile` requires quiescence.
 * `worker` takes one new session from IDLE, or explicitly replaces ACTIVE
   or DRAINING at E, flushes its epoch **before** dispatch, exits 0 after
   drain. A killed worker has no fabricated exit. `stop` compares ACTIVE E,
@@ -125,6 +129,11 @@ don't compare the **new** head to the **old** head on receipt lookup.
   graceful drain by that session; release unstarted claims, finish started
   supervision. Verify exit separately. Repeat an old E after release:
   `STALE_EPOCH`. Ambiguous replies require status readback.
+  Never print a second acknowledgement. After acknowledgement, an invalid
+  attempt blocks that invocation but the worker remains available to drain.
+  On authority loss finish supervision, exit 4 `STALE_EPOCH`; on fatal
+  pre-claim I/O or changed launch bytes exit 6 `IO` or `INTEGRITY` with
+  unchanged work and no implicit release.
 * Recovery-only replaces exactly E, fences and accounts for outstanding
   claims/starts, releases to IDLE at E+1, no settings or dispatch. Include
   an unrelated ready run and overdue timer, unchanged. Repeat with original
@@ -141,9 +150,10 @@ don't compare the **new** head to the **old** head on receipt lookup.
   N, `UNKNOWN_RUN`, null scope/current/reason and false replay; consume no ID.
   On a signal wait accept only the exact step (`ACCEPTED`, null reason);
   another ID for the same consumed step cannot advance again. Otherwise
-  `REJECTED`: at a different signal wait or for an undeclared signal,
-  `unexpected-signal`; for a declared step already passed or terminal run,
-  `late-signal`; for a future declared step, `early-signal`. No inbox.
+  `REJECTED`, first applicable reason: undeclared signal → `unexpected-signal`;
+  terminal run or declared step already passed → `late-signal`; at a
+  different signal wait → `unexpected-signal`; remaining future declared
+  step → `early-signal`. No inbox.
   Direct target: `UNSUPPORTED`. Different payload under the same delivery
   key is `CONFLICT`, including after rejection.
 * Trial `print`: `go` before creation → unknown, same ID during `wait` →
@@ -199,7 +209,9 @@ path, transcript, actor, reason text or input in redacted output.
   an unstarted attempt is corruption. Default 50, maximum 100 items.
 * `nextCursor` null at end; else unpadded base64url of canonical
   `{schemaVersion:2,scope,snapshot,nextIndex,previousSequence}` ≤4096 ASCII
-  bytes. Verify exact encoding, frozen prefix and boundary, never treat as
+  bytes. `nextIndex` counts items already returned from this prefix;
+  `previousSequence` is the last sequence returned. Both are positive
+  and less than the frozen count. Verify exact encoding and boundary, never treat as
   authentication. Three logs, L=2 → `[1,2]`; append fourth, continue → `[3]`
   only; fresh L=4 → `[1,2,3,4]`. Reject foreign scope, altered coordinates,
   bad encoding or corruption **even beyond** page end. Recheck a stable
@@ -209,15 +221,21 @@ path, transcript, actor, reason text or input in redacted output.
 
 Errors: exactly the uppercase code plus LF on stderr. **Empty stdout**
 except the explicit receipts here. First check argv (consent first for
-sensitive verbs), then support, descriptor, pinned identity, inputs, scope,
-existing receipt, authority/state and verified contents. No diagnostics
+sensitive verbs), then staging pin, descriptor, support, pinned identity,
+existing store binding, inputs, scope, existing receipt, authority/state
+and verified contents. Classify malformed declarations first, including
+missing fields, bad versions and duplicate capabilities. Otherwise a
+well-formed unknown profile or unsupported capability is `UNSUPPORTED`.
+Before execution authority acquisition or replacement check the required
+absolute witness setting. Reads, exact replays, queued admission, drain
+and recovery-only need no setting. No diagnostics
 from parsers, paths or handlers. An output-device failure can lose the
 reply, never undo a decision.
 
 | Exit | Code and trigger |
 | --- | --- |
 | 1 | With `run`/`resume` receipt: `FAILED`, `CANCELLED`, `UNCERTAIN` or `IN_PROGRESS` according to current. With rejected signal receipt: `SIGNAL_REJECTED`. |
-| 2 | `CONSENT` bad confirmation (including runner confirmation); `USAGE` other malformed argv; `DESCRIPTOR` invalid declaration; `MAPPER` failed mapper/invalid reply; `PAYLOAD` invalid signal; `LIMIT` well-formed but impossible initial request/timer or oversized signal. |
+| 2 | `CONSENT` bad confirmation (including runner confirmation); `USAGE` other malformed argv; `DESCRIPTOR` invalid declaration; `SETTINGS` missing or invalid execution setting; `MAPPER` failed mapper/invalid reply; `PAYLOAD` invalid signal; `LIMIT` well-formed but impossible initial request/timer, oversized signal or exhausted safe counter. |
 | 3 | `NOT_FOUND` missing store/run/attempt; only unknown-run signal includes the explicit absence receipt. |
 | 4 | `CONFLICT` changed key or disallowed repeated cancellation; `STALE_EPOCH` wrong takeover/drain/stop predecessor; `STALE_GENERATION` wrong admission predecessor; `OWNER_ACTIVE` required idle or unreachable active owner; `PAUSED` fresh admission while paused; `EVIDENCE` wrong anchor, unconfirmed exit or insufficient proof. |
 | 5 | `UNSUPPORTED` unknown operation/profile/capability; `WRONG_STORE` foreign, incomplete or incompatible root. |

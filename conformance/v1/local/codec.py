@@ -93,11 +93,12 @@ def order(key):
     return (1, key.encode("utf-16-be"))
 
 
-def canonical(value):
+def canonical(value, *, ascii_only=False):
     if isinstance(value, list):
-        return b"[" + b",".join(map(canonical, value)) + b"]"
+        return b"[" + b",".join(canonical(v, ascii_only=ascii_only) for v in value) + b"]"
     if isinstance(value, dict):
-        items = (canonical(k) + b":" + canonical(value[k]) for k in sorted(value, key=order))
+        items = (canonical(k, ascii_only=ascii_only) + b":" + canonical(value[k], ascii_only=ascii_only)
+                 for k in sorted(value, key=order))
         return b"{" + b",".join(items) + b"}"
     if isinstance(value, float):
         # Integral exponents >= 21 were already refused. repr supplies
@@ -107,4 +108,4 @@ def canonical(value):
             return format(decimal, "f").encode()
         digits, exponent = format(decimal, "e").split("e")
         return f"{digits}e{int(exponent):+d}".encode()
-    return json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+    return json.dumps(value, ensure_ascii=ascii_only, allow_nan=False).encode()

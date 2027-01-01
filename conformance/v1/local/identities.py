@@ -77,10 +77,12 @@ def chain(descriptor, workflow, request, direct=None):
     return rows
 
 
-def inherited():
+def inherited(matrix):
     vectors = M1 / "vectors"
     descriptor = decode((M1 / "descriptor.json").read_bytes())
     rows = chain(descriptor, "check", "check")
+    if matrix:
+        rows.append(answer("codec", "escapes", decode((vectors / "escapes.raw").read_bytes())))
     expected = decode((vectors / "ids.json").read_bytes())
     require(expected == dict(algorithm="sha256", separatorHex="00",
                              vectors=[row for row, _ in rows]), "m1-ids")
@@ -98,8 +100,8 @@ def compare(descriptor, answers):
     return {r["name"]: r["id"] for r, _ in rows}
 
 
-def check_ids():
-    inherited()
+def check_ids(matrix):
+    inherited(matrix)
     raw = (LOCAL / "descriptor.raw").read_bytes()
     descriptor = decode(raw)
     require(raw == canonical(descriptor) + b"\n", "descriptor-bytes")

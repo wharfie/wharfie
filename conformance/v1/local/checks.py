@@ -32,26 +32,34 @@ def inventory():
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "vectors", "local"], cwd=M1)
     paths = set(tracked.decode().rstrip("\0").split("\0"))
     first = set(registry["suiteFiles"]) | {p for p in paths if p.startswith("vectors/")}
+    # #515 added the trial matrix and three decoder inputs together after
+    # the stack point. Never silently drop one when integrating that draft.
+    parent = registry["profiles"][local["requires"]]
+    matrix = "trialMatrix" in parent
+    additions = {"trials.json", "schedules.json", "vectors/escapes.raw",
+                 "vectors/reject/bom.raw", "vectors/reject/underflow.raw"}
+    require(first & additions == (additions if matrix else set()), "m1-matrix")
     bundle = first | paths
     for name in ("README", "register", "profile", "operator", "interruption", "limits"):
         require(f"local/{name}.md" in paths, "membership")
     print(f"{len(rows)} blocker pairs (/accept + /reject); fixture controls only")
     print(f"M1 SHA-256 ({len(first)} files): {digest(first)}")
     print(f"Local SHA-256 ({len(bundle)} files): {digest(bundle)}")
+    return matrix
 
 
 if __name__ == "__main__":
-    inventory()
-    ids = check_ids()
-    print("12 M1 and 14 local ID/preimage rows verified")
+    matrix = inventory()
+    ids = check_ids(matrix)
+    print(f"{13 if matrix else 12} M1 and 14 local ID/preimage rows verified")
     for label, check, args in [
-        ("codec and depth", check_values, ()),
+        ("codec and depth", check_values, (matrix,)),
         ("descriptor and staged sizes", check_descriptor, ()),
         ("operator replay and disclosure", check_receipts, (ids,)),
         ("raw stdout vs canonical logs", check_wire, (ids,)),
         ("selected request, signal, result and time", check_inputs, ()),
         ("successor failure facts", check_successors, ()),
-        ("35 interruption and proof orders", check_proofs, ()),
+        ("35 interruption orders and framed cancellation proofs", check_proofs, (ids,)),
         ("whole rendered snapshot", check_snapshot, (ids,)),
     ]:
         check(*args)

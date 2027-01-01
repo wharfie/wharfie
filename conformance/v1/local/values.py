@@ -29,6 +29,7 @@ def positive(value):
 
 
 def step(record, previous, activities):
+    require(type(record) is dict, "fields")
     kind = record.get("kind")
     if kind == "timer":
         keys(record, "id kind delayMs")
@@ -42,12 +43,13 @@ def step(record, previous, activities):
         if timed:
             positive(record["timeoutMs"])
         choice = record["input"]
+        require(type(choice) is dict, "selector")
         if choice.get("kind") == "literal":
             keys(choice, "kind value")
             authored(choice["value"])
         elif choice.get("kind") == "step-output":
             keys(choice, "kind step")
-            require(choice["step"] in previous, "selector")
+            require(type(choice["step"]) is str and choice["step"] in previous, "selector")
         else:
             require(choice == {"kind": "workflow-input"}, "selector")
     logical(record["id"])
@@ -73,14 +75,14 @@ def descriptor(raw):
     for digest in [locks[key] for key in locks if key != "algorithm"] + [
         record["sha256"] for record in data["payloads"].values()
     ]:
-        require(re.fullmatch("[a-f0-9]{64}", digest), "digest")
+        require(type(digest) is str and re.fullmatch("[a-f0-9]{64}", digest), "digest")
     contract = data["contract"]
     variable = {"activities", "writerGroups", "appId", "workflows"}
     fixed = dict(profile="local.v1", capabilities=["linear", "signals", "timer", "unsafe-activity"],
                  operatorVersion=2, processVersion=2, protocolVersion=1, interpreterPrefix=[],
                  settings=["WHARFIE_SETTING_WITNESS"],
                  roles=dict(cli="handler", mapper="handler", activity="handler"))
-    require(variable <= contract.keys() and canonical(fixed) == canonical(
+    require(type(contract) is dict and variable <= contract.keys() and canonical(fixed) == canonical(
         {k: v for k, v in contract.items() if k not in variable}), "contract")
     logical(contract["appId"])
     activities = contract["activities"]
@@ -88,10 +90,11 @@ def descriptor(raw):
     for activity in activities:
         logical(activity)
     require(activities == sorted(set(activities)), "activity-order")
+    require(type(contract["writerGroups"]) is dict, "group")
     for activity, group in contract["writerGroups"].items():
         require(activity in activities, "group")
         logical(group)
-    require(1 <= len(contract["workflows"]) <= 64, "workflows")
+    require(type(contract["workflows"]) is dict and 1 <= len(contract["workflows"]) <= 64, "workflows")
     for name, plan in contract["workflows"].items():
         logical(name)
         keys(plan, "steps")
@@ -99,6 +102,7 @@ def descriptor(raw):
         seen = set()
         for record in plan["steps"]:
             step(record, seen, activities)
+    return contract
 
 
 def check_descriptor():
@@ -119,12 +123,14 @@ def check_descriptor():
     steps = ["workflows", "publish", "steps"]
     for field, bad, reason in [
         (["workloads"], {}, "contract"), (["protocolVersion"], True, "contract"),
+        (["writerGroups"], [], "group"), (["workflows"], [None], "workflows"),
         (["writerGroups", "extra"], "g", "group"),
         (["activities"], ["save", "save"], "activity-order"),
         (steps + [0, "timeoutMs"], 1, "fields"),
         (steps + [2, "timeoutMs"], 0, "positive"),
         (steps + [2, "activity"], "missing", "activity"),
         (steps + [2, "id"], "go", "step-id"),
+        (steps + [2, "input"], None, "selector"),
         (steps + [2, "input", "step"], "write", "selector"),
         (steps + [2, "input", "value"], 42, "fields"),
     ]:
@@ -148,7 +154,7 @@ def check_descriptor():
     triplet(268435456, "file-size", stage)
 
 
-def check_values():
+def check_values(matrix):
     invalid = {
         "duplicate": "duplicate", "exponent": "unsafe", "high-surrogate": "surrogate",
         "low-surrogate": "surrogate", "negative-zero": "negative-zero",
@@ -156,6 +162,8 @@ def check_values():
         "trailing": "syntax", "unsafe": "unsafe", "utf8": "utf8",
     }
     folder = M1 / "vectors/reject"
+    if matrix:
+        invalid.update(bom="syntax", underflow="rounded")
     require({p.stem for p in folder.glob("*.raw")} == invalid.keys(), "negative-set")
     require((folder / "utf8.raw").read_bytes() == b'"\xc3("\n', "utf8-bytes")
     errors = [(reason, (folder / (key + ".raw")).read_bytes()) for key, reason in invalid.items()]
@@ -163,7 +171,7 @@ def check_values():
         reason, raw = line.split(b" ", 1)
         errors.append((reason.decode(), raw))
     accepted = [line.split(b" ", 1) for line in (LOCAL / "accepted.raw").read_bytes().splitlines()]
-    require(len(accepted) == 4 and len(errors) == 26, "raw-inventory")
+    require(len(accepted) == 4 and len(errors) == len(invalid) + 15, "raw-inventory")
 
     # Surround the original bytes, including invalid UTF-8. None of these
     # lexical probes may 'pass' just through rejecting a surrounding schema.

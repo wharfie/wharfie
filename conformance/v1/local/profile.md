@@ -108,14 +108,25 @@ plan rotate; run keyed by app/name does not. Change signing only: revision
 stays; final byte digest and `waf1_` plus base64url digest change. Require a
 separate trusted record binding actual final engine and handler bytes, lengths,
 loader/runtime, toolchain, target, engine, descriptor bytes and revision.
-Recheck at launch. An installation binds those records to an isolated root
+For Linux staging use the [M1 paths](../interfaces.md#root-01-and-consent-01)
+and require `WHARFIE_PORTABLE_DESCRIPTOR_SHA256` from that trusted record:
+64 lowercase hex digits over the exact descriptor including whitespace.
+Absent, malformed or stale pin → `INTEGRITY` before decode. A matched
+pin over malformed bytes → `DESCRIPTOR`. Check the actual immutable
+payloads after decoding; mismatch → `INTEGRITY`. Recheck at launch. Remove
+the descriptor, pin and data root variables from every app role.
+An installation binds those records to an isolated root
 and settings. Neither a copied 0030 path receipt nor a fabricated `nodeVersion`
 is evidence. A portable package receipt belongs to `artifact-01`, not M1 or
 this staged contract.
 
 ## Storage, scheduling and cuts
 
-* Serialize root selection **across engines** before any DB creation. Under
+* Serialize root selection **across engines** before any DB creation.
+  Use Linux `flock(LOCK_EX)` on the precreated private root directory
+  itself, opened read-only with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+  Check identity and enumerate afresh under lock. Release after stable
+  initialization, before admission; this is not the writer lock. Under
   exclusive ownership, bind `{engine,appId,revisionScheme,revisionId,schema}`
   to a private empty root, durably claim initialization, then publish one
   complete matching store. Kill before claim (empty), after claim (only that

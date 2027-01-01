@@ -74,6 +74,19 @@ outcome. On equal arrival/abandonment times the positive observation is
 ordered first; reverse that order as a negative. Test both a wrong host
 reason and unconfirmed group exit with an otherwise valid proof.
 
+[cancel.raw](cancel.raw) fixes the frame bodies for three alternate endings
+of the same `write` attempt in [the receipt example](operator.md#immutable-decision-vs-present-observation).
+Split each LF-delimited line at the first ASCII space into type and exact
+body. Prefix each body with its four-byte length. Send `start` (S=90,
+epoch 2, generation 1, synthetic fence), retain R=97, then `cancel` at 98.
+Observe `log` at 101 then **one** terminal at 102. `cancelled` proves
+cancellation, `protocol-failed` passes the wire only, `failed` fails the
+wire. Repeat with abandonment at 103 and reconciliation at 200. Compare
+the captured bytes to their original retained digest and the decoded start
+and host cancel to the independently retained bindings by canonical bytes.
+Alter only the reason, generation, input or component attempt. Separately
+omit, truncate or repeat the cancel. None can establish a cancelled outcome.
+
 | Trial | Physical facts, in order | Required result |
 | --- | --- | --- |
 | normal | completed T=99, commit 110 | COMPLETED, retain result; no expiry rewrite |

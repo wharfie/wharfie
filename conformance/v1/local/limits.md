@@ -98,7 +98,11 @@ event when it creates the timer, never from subsequent replay time.
 
 [successors.raw](successors.raw) gives the fixed rows in order: source,
 settlement path, retained status, attempt or delivery status (`-` for
-timer), disposition and code. Apply each to both causes.
+timer), disposition and code. Apply each to both causes. The hosted
+controls use a `first` step with output `0`, empty metadata, `p` as above
+(`"go"` for a signal) and `next`. They check the actual selector in a
+validated plan and rehash the retained output. Remove those bytes or append
+one space under the old digest; neither permits an overflow decision.
 
 Confirmed terminal is exactly `{type:"failed",error:{name:"WorkflowError",
 code,message:"Cannot materialize successor.",details:{stepId:"next"}}}`

@@ -1,10 +1,11 @@
 """Check independently sized inputs, full disclosures and compound failure examples."""
 
 import json
+from hashlib import sha256
 
 from codec import SAFE, Refusal, authored, canonical, decode, rejects, require
 from identities import LOCAL
-from values import positive, triplet
+from values import descriptor, positive, triplet
 from wire import frame, mapper, request_body
 
 
@@ -78,7 +79,7 @@ def compact(value, ascii_only=True):
 def render(doc):
     # Budget the entire escaped document, including both occurrences of the
     # final value. This check intentionally runs before writing any bytes.
-    raw = compact(doc)
+    raw = canonical(doc, ascii_only=True)
     require(len(raw) <= 67108864, "snapshot-bytes")
     return raw
 
@@ -114,12 +115,17 @@ def check_snapshot(ids):
     text = {"𐀀": "\x1b\x7f\u202e"}
     require(render(text) == b'{"\\ud800\\udc00":"\\u001b\\u007f\\u202e"}'
             and decode(render(text)) == text, "inert")
+    require(render(decode(b"[1e-06,1e-07]")) == b"[0.000001,1e-7]", "rendered-numbers")
 
 
-def verify_failure(source, mode, fact, cause, evidence):
-    # Assertions about a submitted fact set, never instructions for changing
-    # state. A missing source is not a size error.
-    require(evidence is not None and fact["prefix"] == [0, evidence], "prefix")
+def verify_failure(plan, mode, fact, retained, digest, observed):
+    # Check the submitted facts against the pinned next step and the bytes
+    # that were actually retained. Never take a claimed overflow as input.
+    require(retained is not None and sha256(retained).digest() == digest, "output-link")
+    value = decode(retained)["value"]
+    require(canonical(fact["prefix"]) == canonical([0, value]), "prefix")
+    source = plan[1]["kind"]
+    target = plan[2]
     require(fact["step"] == "p" and fact["work"] == [] and not fact["created"]
             and fact["status"] == "FAILED", "no-successor")
     if source == "activity":
@@ -133,42 +139,75 @@ def verify_failure(source, mode, fact, cause, evidence):
     require(fact["terminal"] == dict(type="failed", error=dict(
         name="WorkflowError", code=f"workflow-{source}-successor-failed",
         message="Cannot materialize successor.", details=dict(stepId="next"))), "failure")
-    try:
-        if "input" in cause:
-            request_body(cause)
+    if target["kind"] == "activity":
+        selector = target["input"]
+        if selector["kind"] == "step-output":
+            require(selector["step"] == "p", "selector-binding")
+            selected = value
         else:
-            instant(cause["observed"], cause["delay"])
-    except Refusal as exc:
-        require(str(exc) == ("selected-request" if "input" in cause else "sum"), "cause")
-        return
+            selected = selector["value"]
+        try:
+            request_body(request(selected))
+        except Refusal as exc:
+            require(str(exc) == "selected-request", "cause")
+            return
+    elif target["kind"] == "timer":
+        if observed + target["delayMs"] > SAFE:
+            return
     raise Refusal("no-overflow")
 
 
 def check_successors():
-    large = "x" * (983041 - len(b'{"caller":{"metadata":{}},"input":""}'))
-    valid = request(large[:-1])
-    request_body(valid)
-    outputs = dict(activity=large, signal=signal(b'"go"'),
-                   timer=dict(scheduledAt=SAFE - 10, dueAt=SAFE - 5, firedAt=SAFE - 5))
+    def activity(key, selector):
+        return dict(id=key, kind="activity", activity="save", input=selector)
+
+    def literal(value):
+        return dict(kind="literal", value=value)
+
+    def plan_for(source, target):
+        doc = decode((LOCAL / "descriptor.raw").read_bytes())
+        previous = dict(activity=activity("p", literal(1)), signal=dict(id="p", kind="signal"),
+                        timer=dict(id="p", kind="timer", delayMs=5))
+        doc["contract"]["workflows"]["publish"]["steps"] = [
+            activity("first", literal(0)), previous[source], target]
+        return descriptor(canonical(doc))["workflows"]["publish"]["steps"]
+
+    observed = SAFE - 5
     seen = []
     for line in (LOCAL / "successors.raw").read_text().splitlines():
         source, mode, retained, detail, cursor, code = line.split(" ")
         seen.append((source, mode))
-        value = outputs[source]
-        fact = dict(retained=retained, detail=detail, step="p", status="FAILED",
-                    prefix=[0, value], work=[], created=False, disposition=cursor,
-                    terminal=dict(type="failed", error=dict(name="WorkflowError", code=code,
-                                  message="Cannot materialize successor.", details=dict(stepId="next"))))
-        for cause in (request(large), dict(observed=SAFE - 5, delay=6)):
-            verify_failure(source, mode, fact, cause, value)
-            for reason, mutation in [
-                ("prefix", dict(prefix=[0])), ("no-successor", dict(step="next")),
-                ("no-successor", dict(created=True)), ("no-successor", dict(work=["next"])),
-                ("cursor", dict(disposition="FAILED")), ("failure", dict(terminal=None)),
-            ]:
-                rejects(reason, verify_failure, source, mode, dict(fact, **mutation), cause, value)
-            rejects("prefix", verify_failure, source, mode, fact, cause, None)
-        for fitting in (valid, dict(observed=SAFE - 5, delay=5)):
-            rejects("no-overflow", verify_failure, source, mode, fact, fitting, value)
+        for delta in (-1, 0, 1):
+            large = "x" * (983040 + delta - len(b'{"caller":{"metadata":{}},"input":""}'))
+            value = dict(activity=large, signal=signal(b'"go"'),
+                         timer=dict(scheduledAt=SAFE - 10, dueAt=observed, firedAt=observed))[source]
+            raw = canonical(dict(schemaVersion=1, kind="workflowOutput", value=value))
+            digest = sha256(raw).digest()
+            error = dict(name="WorkflowError", code=code, message="Cannot materialize successor.",
+                         details=dict(stepId="next"))
+            fact = dict(retained=retained, detail=detail, step="p", status="FAILED",
+                        prefix=[0, value], work=[], created=False, disposition=cursor,
+                        terminal=dict(type="failed", error=error))
+            selector = dict(kind="step-output", step="p") if source == "activity" else literal(large)
+            for target in (activity("next", selector), dict(id="next", kind="timer", delayMs=5 + delta)):
+                plan = plan_for(source, target)
+                if delta <= 0:
+                    rejects("no-overflow", verify_failure, plan, mode, fact, raw, digest, observed)
+                    continue
+                verify_failure(plan, mode, fact, raw, digest, observed)
+                for reason, mutation in [
+                    ("prefix", dict(prefix=[0])), ("no-successor", dict(step="next")),
+                    ("no-successor", dict(created=True)), ("no-successor", dict(work=["next"])),
+                    ("cursor", dict(disposition="FAILED")),
+                    ("failure", dict(terminal=dict(type="failed", error=dict(error, details={"stepId": "p"})))),
+                    ({"activity": "attempt", "signal": "delivery", "timer": "fire"}[source],
+                     dict(detail="LOST")),
+                ]:
+                    rejects(reason, verify_failure, plan, mode, dict(fact, **mutation), raw, digest, observed)
+                for invalid in (None, raw + b" "):
+                    rejects("output-link", verify_failure, plan, mode, fact, invalid, digest, observed)
+            if source == "activity" and delta == 1:
+                unselected = plan_for(source, activity("next", literal(None)))
+                rejects("no-overflow", verify_failure, unselected, mode, fact, raw, digest, observed)
     require(seen == [("activity", "direct"), ("activity", "reconciled"),
                      ("timer", "direct"), ("signal", "direct")], "successor-inventory")
