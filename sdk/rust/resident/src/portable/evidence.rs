@@ -32,6 +32,9 @@ impl Traffic {
         let frame = parse(body)?;
         transcript::verify_component(&frame, attempt, self.sequence)?;
         if frame["type"] == "log" {
+            // Reject a stream that cannot fit even one more body. A live
+            // writer need not close stdout or offer another length prefix.
+            ensure!(self.raw < 9 * MAX_BYTES, "no space for terminal");
             // An externally tagged unit variant can otherwise deserialize
             // from an object such as {"info":null}. The wire requires text.
             self.logs += canonical(&frame).len();

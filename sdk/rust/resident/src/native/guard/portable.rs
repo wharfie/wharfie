@@ -32,7 +32,11 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
-        unix::{net::UnixStream, process::CommandExt},
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -178,19 +182,90 @@ fn wait_clock(pid: i32) -> Result<()> {
     }
 }
 
+// A prepared guard can wait across several commits. Keep the original
+// directory open across that wait and through cleanup. A replacement at
+// the same name is neither our working directory nor ours to remove.
+struct Scratch {
+    path: PathBuf,
+    dir: File,
+    remove_on_drop: bool,
+}
+
+impl Scratch {
+    fn new() -> Result<Self> {
+        let temp = tempfile::Builder::new()
+            .prefix("wharfie-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let mut scratch = Self::pin(temp.path().to_owned())?;
+        let _ = temp.keep();
+        scratch.remove_on_drop = true;
+        Ok(scratch)
+    }
+
+    fn pin(path: PathBuf) -> Result<Self> {
+        let dir = stage::private(&path)?;
+        Ok(Self {
+            path,
+            dir,
+            remove_on_drop: false,
+        })
+    }
+
+    fn check_name(&self) -> Result<()> {
+        let pinned = self.dir.metadata()?;
+        let named = fs::symlink_metadata(&self.path)?;
+        ensure!(
+            (pinned.dev(), pinned.ino()) == (named.dev(), named.ino()),
+            Refusal::Integrity
+        );
+        Ok(())
+    }
+
+    fn ready(&self) -> Result<()> {
+        self.check_name()?;
+        let meta = self.dir.metadata()?;
+        ensure!(
+            meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o7777 == 0o700
+                && fs::read_dir(&self.path)?.next().is_none(),
+            Refusal::Integrity
+        );
+        self.check_name()
+    }
+
+    fn remove(&mut self) -> Result<()> {
+        self.remove_on_drop = false;
+        self.check_name()?;
+        // An empty scratch must still be removable with no free descriptors.
+        if fs::remove_dir(&self.path).is_err() {
+            self.check_name()?;
+            fs::remove_dir_all(&self.path)?;
+        }
+        ensure!(self.dir.metadata()?.nlink() == 0, Refusal::Integrity);
+        Ok(())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = self.remove();
+        }
+    }
+}
+
 struct Pipes {
     input: Option<File>,
     output: File,
     command: Command,
-    scratch: tempfile::TempDir,
+    scratch: Scratch,
 }
 
 impl Pipes {
     fn new(mut command: Command, activity: bool) -> Result<Self> {
         adopt()?;
-        let scratch = tempfile::Builder::new()
-            .prefix("wharfie-")
-            .tempdir_in("/tmp")?;
+        let scratch = Scratch::new()?;
         let (out, writer) = io::pipe()?;
         nonblocking(&out)?;
         let input = if activity {
@@ -204,7 +279,7 @@ impl Pipes {
         };
         command
             .process_group(0)
-            .current_dir(scratch.path())
+            .current_dir(&scratch.path)
             .stderr(Stdio::null())
             .stdout(writer);
         Ok(Self {
@@ -222,9 +297,15 @@ impl Pipes {
             mut command,
             scratch,
         } = self;
+        scratch.ready()?;
         let (mut child, started, delivery) = if let Some((release, delivery)) = launch {
             let now = monotonic()?;
-            ensure!(release <= now && now < release + PATIENCE, "expired grant");
+            ensure!(
+                release <= delivery.received
+                    && delivery.received - release <= Duration::from_millis(250)
+                    && now < release + PATIENCE,
+                "expired grant"
+            );
             let child = command.spawn()?;
             drop(command);
             (child, Ok(release), Some(delivery))
@@ -243,22 +324,16 @@ impl Pipes {
         Self::complete(scratch, result)
     }
 
-    fn complete(scratch: tempfile::TempDir, result: Result<Report>) -> Result<(Vec<u8>, Value)> {
+    fn complete(mut scratch: Scratch, result: Result<Report>) -> Result<(Vec<u8>, Value)> {
         let report = match result {
             Ok(report) => report,
             Err(error) => {
                 // Scratch may still be live. Never remove it under a helper.
-                let _ = scratch.keep();
+                scratch.remove_on_drop = false;
                 return Err(error.context(Refusal::Io));
             }
         };
-        // Even with no descriptors available an empty scratch can be
-        // removed by name. A nonempty one needs the no-follow traversal.
-        if fs::remove_dir(scratch.path()).is_ok() {
-            let _ = scratch.keep();
-        } else {
-            scratch.close()?;
-        }
+        scratch.remove()?;
         let (bytes, eof) = report.response?;
         ensure!(
             report.alone && report.status.success() && eof,
@@ -271,6 +346,7 @@ impl Pipes {
 }
 
 struct Delivery<'a> {
+    received: Duration,
     channel: &'a mut UnixStream,
     frame: Vec<u8>,
     transcript: &'a mut File,
@@ -286,7 +362,7 @@ struct Response {
 }
 
 impl Response {
-    fn append(&mut self, chunk: &[u8], attempt: Option<&str>) -> Result<()> {
+    fn append(&mut self, chunk: &[u8], attempt: Option<&str>, read_at: Instant) -> Result<()> {
         ensure!(self.terminal.is_none(), "unexpected bytes");
         let limit = if attempt.is_some() {
             9 * MAX_BYTES + 257 * 4
@@ -312,7 +388,7 @@ impl Response {
             };
             self.end = next;
             if terminal {
-                self.terminal = Some(Instant::now());
+                self.terminal = Some(read_at);
                 ensure!(self.bytes.len() == self.end, "trailing bytes");
                 break;
             }
@@ -401,13 +477,23 @@ fn exchange(
         // Reserve part of this same grace period for SIGKILL and reap.
         let until = (detected + end.saturating_sub(now)).min(deadline - Duration::from_secs(1));
         drain_output(child, output, delivery, until);
-    } else if delivery.is_some() && response.is_err() && now >= end {
+    } else if let Some(d) = &delivery
+        && response.is_err()
+        && now >= end
+    {
         // The exercise expired: no response can now settle. Terminate the
         // whole group, allowing handlers to close their pipes before the
         // hard kill. Both phases spend the original cleanup budget.
+        // A clock sample can precede the actual write. Never credit that
+        // gap as live exercise. Receipt precedes spawn and cannot extend
+        // either settlement eligibility or the original cleanup cap.
+        let wait = (d.received + PATIENCE).saturating_sub(now);
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
         let _ = kill_process_group(Pid::from_child(child), Signal::TERM);
-        let left = (end + Duration::from_millis(250)).saturating_sub(now);
-        drain_output(child, output, delivery, detected + left);
+        let until = (Instant::now() + Duration::from_millis(250)).min(deadline);
+        drain_output(child, output, delivery, until);
     }
     account(child, response, end, deadline)
 }
@@ -485,6 +571,9 @@ fn transfer(
         }
         // Check for already queued output before writing more input. A
         // final successful write must not legitimize a premature response.
+        // These pipes are nonblocking. A descheduled guard cannot move a
+        // terminal's exit deadline past a read that has already succeeded.
+        let read_at = Instant::now();
         let read = match output.read(&mut buffer) {
             Ok(0) => {
                 if response.terminal.is_none() {
@@ -511,8 +600,12 @@ fn transfer(
                 *rejected = Some(observed);
                 bail!("unexpected bytes");
             }
-            progress = observed;
-            if let Err(error) = response.append(&buffer[..read], attempt) {
+            if incomplete && progress.elapsed() >= GRACE {
+                *rejected = Some(progress + GRACE);
+                bail!("stalled transfer");
+            }
+            progress = read_at;
+            if let Err(error) = response.append(&buffer[..read], attempt, read_at) {
                 *rejected = Some(response.terminal.unwrap_or(progress));
                 return Err(error);
             }
@@ -522,12 +615,14 @@ fn transfer(
             let rest = &d.frame[sent..];
             #[cfg(all(feature = "portable-test", debug_assertions))]
             let rest = if sent < 2 { &rest[..2 - sent] } else { rest };
+            let write_at = Instant::now();
             match writer.write(rest) {
                 Ok(0) => bail!("closed input"),
                 Ok(n) => {
                     d.transcript.write_all(&rest[..n])?;
                     sent += n;
-                    progress = Instant::now();
+                    ensure!(progress.elapsed() < GRACE, "stalled transfer");
+                    progress = write_at;
                     #[cfg(all(feature = "portable-test", debug_assertions))]
                     if sent == 2 {
                         synchronize(d.channel, child)?;
@@ -775,11 +870,12 @@ pub(crate) fn guard() -> Result<()> {
             .map(str::to_owned)
             .context("invalid temporary name")
     };
-    let paths = [name(pipes.scratch.path())?, name(transcript.path())?];
+    let paths = [name(&pipes.scratch.path)?, name(transcript.path())?];
     codec::write(&mut preparation, &serde_json::to_vec(&paths)?)?;
     for _ in 0..2 {
         read_ack(&mut preparation)?;
-        ready(&mut preparation, stage.recheck())?;
+        let checked = stage.recheck().and_then(|()| pipes.scratch.ready());
+        ready(&mut preparation, checked)?;
     }
     channel.set_read_timeout(Some(GRACE))?;
     channel.set_write_timeout(Some(GRACE))?;
@@ -800,11 +896,13 @@ pub(crate) fn guard() -> Result<()> {
     let observed = Sha256::new().chain_update(&frame);
     // Merely receiving a start cannot release code. The last stage
     // check precedes a distinct, single-use grant from the fenced owner.
-    ready(&mut channel, stage.recheck())?;
+    let checked = stage.recheck().and_then(|()| pipes.scratch.ready());
+    ready(&mut channel, checked)?;
     let mut grant = [0; 8];
     channel.read_exact(&mut grant)?;
     let release = Duration::from_nanos(u64::from_be_bytes(grant));
     let delivery = Delivery {
+        received: monotonic()?,
         channel: &mut channel,
         frame,
         transcript: &mut transcript,
@@ -884,7 +982,7 @@ struct Prepared<'a> {
     child: Child,
     gate: Arc<Gate>,
     prepare_by: Duration,
-    cleanup: Option<(PathBuf, PathBuf)>,
+    cleanup: Option<(Scratch, PathBuf)>,
     reaped: bool,
 }
 
@@ -974,8 +1072,8 @@ impl Prepared<'_> {
         // A queued success is not timely proof after a scheduling gap,
         // even when the first try_wait finds the guard already dead.
         if forced.is_some() || !status.success() || !alone || Instant::now() >= deadline {
-            if let Some((scratch, unused)) = self.cleanup.take() {
-                let _ = fs::remove_dir_all(scratch);
+            if let Some((mut scratch, unused)) = self.cleanup.take() {
+                let _ = scratch.remove();
                 let _ = fs::remove_file(unused);
             }
             bail!("unconfirmed guard exit");
@@ -1060,7 +1158,8 @@ impl Runner for External {
                 && !unused.contains('/'),
             "invalid guard paths"
         );
-        launch.cleanup = Some((Path::new("/tmp").join(scratch), self.directory.join(unused)));
+        let scratch = Scratch::pin(Path::new("/tmp").join(scratch))?;
+        launch.cleanup = Some((scratch, self.directory.join(unused)));
         launch.prepared()?;
         *self.handoff.pending.lock().unwrap() = Arc::downgrade(&launch.gate);
         Ok(Box::new(launch))
@@ -1163,6 +1262,41 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn prepared_scratch_must_stay_private_empty_and_linked() -> Result<()> {
+        let mut scratch = Scratch::new()?;
+        scratch.ready()?;
+        fs::set_permissions(&scratch.path, fs::Permissions::from_mode(0o755))?;
+        assert!(scratch.ready().is_err());
+        fs::set_permissions(&scratch.path, fs::Permissions::from_mode(0o700))?;
+        fs::write(scratch.path.join("old"), b"stale")?;
+        assert!(scratch.ready().is_err());
+        fs::remove_file(scratch.path.join("old"))?;
+        scratch.ready()?;
+        let moved = tempfile::tempdir_in("/tmp")?;
+        let original = moved.path().join("original");
+        fs::rename(&scratch.path, &original)?;
+        fs::create_dir(&scratch.path)?;
+        fs::set_permissions(&scratch.path, fs::Permissions::from_mode(0o700))?;
+        assert!(scratch.ready().is_err() && scratch.remove().is_err());
+        assert!(original.is_dir() && scratch.path.is_dir());
+        fs::remove_dir(&scratch.path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_clock_includes_a_pause_after_the_read() -> Result<()> {
+        let body = json!({"protocol":"wharfie.activity","protocolVersion":1,
+            "attemptId":"a","type":"completed","sequence":1,"result":null});
+        let mut wire = Vec::new();
+        codec::write(&mut wire, &codec::canonical(&body))?;
+        let mut response = Response::default();
+        let before = Instant::now() - GRACE;
+        response.append(&wire, Some("a"), before)?;
+        assert_eq!(response.terminal, Some(before));
+        Ok(())
+    }
+
+    #[test]
     fn queued_paths_and_challenges_do_not_renew_preparation() -> Result<()> {
         let (channel, mut guard) = UnixStream::pair()?;
         guard.write_all(&[1])?;
@@ -1213,6 +1347,7 @@ pub(crate) mod tests {
             Some(File::from(OwnedFd::from(input))),
             &mut File::from(OwnedFd::from(out)),
             Some(Delivery {
+                received: monotonic()?,
                 channel: &mut channel,
                 frame: vec![1; MAX_BYTES],
                 transcript: transcript.as_file_mut(),
@@ -1257,6 +1392,7 @@ pub(crate) mod tests {
                 Some(File::from(OwnedFd::from(input))),
                 &mut output,
                 Some(Delivery {
+                    received: monotonic()?,
                     channel: &mut channel,
                     frame: vec![1, 2],
                     transcript: transcript.as_file_mut(),
@@ -1298,9 +1434,9 @@ pub(crate) mod tests {
             input: None,
             output: File::from(OwnedFd::from(out)),
             command,
-            scratch: tempfile::tempdir()?,
+            scratch: Scratch::new()?,
         };
-        let path = pipes.scratch.path().to_owned();
+        let path = pipes.scratch.path.clone();
         let start = Instant::now();
         let error = pipes.run(None).unwrap_err();
         let elapsed = start.elapsed();
@@ -1339,9 +1475,9 @@ pub(crate) mod tests {
                 input: None,
                 output: File::from(OwnedFd::from(out)),
                 command: cmd,
-                scratch: tempfile::tempdir()?,
+                scratch: Scratch::new()?,
             };
-            let path = pipes.scratch.path().to_owned();
+            let path = pipes.scratch.path.clone();
             let error = pipes.run(None).unwrap_err();
             ensure!(error.to_string() == "supervision timeout");
             ensure!(!path.try_exists()?);
@@ -1377,8 +1513,8 @@ pub(crate) mod tests {
         use rustix::process::{test_kill_process, test_kill_process_group};
 
         for live in [false, true] {
-            let scratch = tempfile::tempdir()?;
-            let path = scratch.path().to_owned();
+            let scratch = Scratch::new()?;
+            let path = scratch.path.clone();
             let (output, writer) = io::pipe()?;
             nonblocking(&output)?;
             let mut cmd = Command::new("/bin/sh");
@@ -1445,7 +1581,11 @@ pub(crate) mod tests {
         };
         let start = Instant::now();
         let released = monotonic()?;
-        // Scheduling between grant and launch spends the exercise budget.
+        // The sample can precede the send. A later launch cannot renew
+        // the exercise. Require TERM between receipt + 60 and grant + 60.5.
+        thread::sleep(Duration::from_millis(100));
+        let received = monotonic()?;
+        let since = start.elapsed();
         thread::sleep(Duration::from_millis(500));
         let mut leader = spawn(0)?;
         let mut helper = spawn(leader.id().try_into()?)?;
@@ -1469,6 +1609,7 @@ pub(crate) mod tests {
             Some(File::from(OwnedFd::from(input))),
             &mut File::from(OwnedFd::from(out)),
             Some(Delivery {
+                received,
                 channel: &mut channel,
                 frame: vec![1, 2],
                 transcript: transcript.as_file_mut(),
@@ -1478,7 +1619,7 @@ pub(crate) mod tests {
         )?;
         let reaped = start.elapsed();
         let (notices, signalled) = signal.join().unwrap()?;
-        ensure!(&notices == b"TT" && signalled >= PATIENCE && signalled < reaped);
+        ensure!(&notices == b"TT" && signalled >= since + PATIENCE && signalled < reaped);
         ensure!(signalled < PATIENCE + Duration::from_millis(500));
         ensure!(reaped >= PATIENCE + Duration::from_millis(250) && reaped < PATIENCE + GRACE);
         ensure!(report.response.is_err() && !report.alone);
@@ -1545,6 +1686,7 @@ pub(crate) mod tests {
             Some(File::from(OwnedFd::from(input))),
             &mut File::from(OwnedFd::from(out)),
             Some(Delivery {
+                received: released,
                 channel: &mut channel,
                 frame,
                 transcript: &mut transcript,
@@ -1619,6 +1761,7 @@ pub(crate) mod tests {
                 Some(File::from(OwnedFd::from(input))),
                 &mut File::from(OwnedFd::from(out)),
                 Some(Delivery {
+                    received: monotonic()?,
                     channel: &mut channel,
                     frame: vec![0; 8 * 65536],
                     transcript: &mut tempfile::tempfile()?,
@@ -1673,6 +1816,7 @@ pub(crate) mod tests {
                 Some(File::from(OwnedFd::from(input))),
                 &mut File::from(OwnedFd::from(out)),
                 Some(Delivery {
+                    received: monotonic()?,
                     channel: &mut channel,
                     frame: vec![0, 0],
                     transcript: &mut transcript,

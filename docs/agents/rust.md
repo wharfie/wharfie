@@ -77,16 +77,22 @@ start under a fresh SQLite rollback-journal read transaction. The guard
 receives the framed start and confirms its last stage check. The worker
 then releases it by writing eight big-endian `CLOCK_MONOTONIC` nanosecond
 bytes to the private guard socket in one operation. A partial write grants
-nothing. The exercise clock includes time from this grant through fork
-and exec. The worker retains the read lock through the launch ACK, then
+nothing. Reject a grant if more than 250 ms elapsed between the sample
+and guard receipt, before spawning. Pin the empty 0700 scratch directory,
+recheck it at the challenges and launch, and confirm its original inode
+was removed after reap. The worker retains the read lock through the launch ACK, then
 drops it before input delivery. Takeover winning before release prevents even
 initialization. Takeover after release cannot disable supervision. A dead
 owner stays ACTIVE or DRAINING. Inspect first; after confirming owner
 death use an explicit takeover with that epoch. A lost claim requeues
 with a new generation. A lost start blocks, even if the independent
-guard finishes. At 60 seconds from activity release the guard rejects
-any further outcome and sends SIGTERM to the group. Allow up to 250 ms
-for shutdown before SIGKILL, within the five-second cleanup bound.
+guard finishes. At 60 seconds from the sample the guard rejects any
+further outcome. For a held activity the guard waits until 60 seconds
+from grant receipt before group SIGTERM. Both clocks include fork and
+exec. Allow up to 250 ms for shutdown before SIGKILL, with cleanup
+still due 65 seconds from the sample. Measure terminal arrival from
+the nonblocking read, including time spent decoding or descheduled.
+Reject a log that consumes the entire raw body budget immediately.
 On malformed traffic the guard closes input immediately. Even premature
 stdout is retained from the first chunk in the same bounded transcript.
 The guard drains output for evidence only, allowing natural exit and

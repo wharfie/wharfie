@@ -211,6 +211,29 @@ fn rejection_closes_input_and_drains_a_blocked_sender_without_resetting_grace() 
 }
 
 #[test]
+fn a_final_log_can_exhaust_the_raw_budget_before_eof() -> Result<()> {
+    use super::evidence::Traffic;
+    use wharfie_app::host::MAX_BYTES;
+
+    let start = start_frame()?;
+    let attempt = start["attemptId"].as_str().unwrap();
+    let mut traffic = Traffic::default();
+    for sequence in 1..=9 {
+        let mut raw = canonical(&json!({"type":"log","protocol":"wharfie.activity",
+            "protocolVersion":1,"attemptId":attempt,"sequence":sequence,
+            "level":"info","message":"","fields":{}}));
+        raw.resize(MAX_BYTES, b' ');
+        let result = traffic.accept(attempt, &raw);
+        if sequence == 9 {
+            assert_eq!(result.unwrap_err().to_string(), "no space for terminal");
+        } else {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn full_wire_budget_is_independent_of_normalized_terminal_size() -> Result<()> {
     use super::evidence::decode;
     use wharfie_app::host::MAX_BYTES;
