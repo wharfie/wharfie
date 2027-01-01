@@ -53,6 +53,11 @@ priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate
         std.sys.Stdio.write_out("rolled-back $epoch\n")?
         return
     }
+    if args[0] == "aborted-replay" {
+        // The receipt is durably identical, but this transaction was ended.
+        if !result.replayed { fail ledger.Error { code: "USAGE" } }
+        ledger.abort(store)?
+    }
     if args[0] == "before-commit" {
         ledger.flush(store)?
         gate(fd, "before-commit", item.run_id, epoch)?

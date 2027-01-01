@@ -148,8 +148,26 @@ pub fn abort(store: Store) needs { Sql } fails { Error } {
     if Sql.autocommit(store.db) != 1 { fail io() }
 }
 
-/// A failed COMMIT is not permission to repeat the mutation. End any
-/// remaining transaction and verify the exact immutable decision afresh.
+// Both callers have a deferred rollback. A BUSY writer is still in its
+// transaction; an automatic rollback may already be back in autocommit.
+// Neither may take credit for a later writer reaching the same state.
+priv fn needs_readback(db: Db) -> bool needs { Sql } fails { Error } {
+    require_writer(db)?
+    let s = query(db, "COMMIT", [])?
+    let rolled_back: i32 = 0
+    let step = Sql.commit_step(s, mut rolled_back)
+    let ended = Sql.autocommit(db) == 1 && Sql.state(db, c"main") == 0
+    let finished = Sql.finish(s)
+    let rc = if step == 101 { finished } else { step }
+    if !ended || rolled_back != 0 { fail sql_error(rc) }
+    if step == 101 && finished == 0 { return false }
+    // A lost I/O result with neither a pending writer nor an observed
+    // rollback requires durable verification. Never retry the mutation.
+    if rc % 256 != 10 { fail sql_error(rc) }
+    true
+}
+
+/// Resolve an ambiguous COMMIT only through the exact immutable decision.
 pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Os, Sql } fails { Error } {
     // A bad handoff must also end the pending transaction.
     defer { rollback(store.db) }
@@ -157,17 +175,24 @@ pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) 
     require_writer(store.db)?
     same_store(store)?
     binding(store.db, app)?
-    if (try exec(store.db, "COMMIT")).is_err() {
-        rollback(store.db)
-        let check = inspect(store, app, item.name) ?? fail io()
+    if needs_readback(store.db)? {
+        same_store(store)?
+        let check = try {
+            inspect(store, app, item.name)?
+        } catch {
+            e => {
+                if e.code == "NOT_FOUND" { fail io() }
+                fail e
+            }
+        }
         if check.seal != decision.view.seal { fail io() }
     }
 }
 
 priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Os, Sql } fails { Error } {
     same_store(store)?
-    if (try exec(store.db, "COMMIT")).is_err() {
-        rollback(store.db)
+    if needs_readback(store.db)? {
+        same_store(store)?
         let actual = observe(store, app)?
         if !same_owner(actual, wanted) { fail io() }
     }

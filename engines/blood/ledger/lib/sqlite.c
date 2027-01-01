@@ -18,6 +18,20 @@ sqlite3_stmt *wf_db_prepare(sqlite3 *db, const char *sql, size_t n, int *rc) {
     return s;
 }
 
+// The ledger exclusively owns this connection and its rollback hook.
+// Report the actual callback separately from the step result: SQLite may
+// already have rolled back by the time sqlite3_step returns to Blood.
+static void rollback_seen(void *flag) { *(int *)flag = 1; }
+
+int wf_db_commit_step(sqlite3_stmt *s, int *rolled_back) {
+    sqlite3 *db = sqlite3_db_handle(s);
+    *rolled_back = 0;
+    sqlite3_rollback_hook(db, rollback_seen, rolled_back);
+    int rc = sqlite3_step(s);
+    sqlite3_rollback_hook(db, NULL, NULL);
+    return rc;
+}
+
 int wf_db_bind(sqlite3_stmt *s, int i, const char *p, size_t n) {
     return sqlite3_bind_text64(s, i, n ? p : "", n, SQLITE_TRANSIENT, SQLITE_UTF8);
 }

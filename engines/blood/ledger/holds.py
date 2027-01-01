@@ -252,7 +252,8 @@ def commit_abort(f, kind, mode):
             else:
                 f.start(root, f.q, name="candidate")
             stable = contents(root)
-            print(f"{mode} {kind}: rollback observed before competing commit" +
+            evidence = "SQLITE_BUSY in WRITE then ROLLBACK" if kind == "busy" else "commit veto rollback, status suppressed"
+            print(f"{mode} {evidence}: rollback observed before competing commit" +
                   (" on identical session" if drain else " on identical request"))
             go(p)
             finish(p, "rolled-back " + mode, "IO")
@@ -261,7 +262,15 @@ def commit_abort(f, kind, mode):
         f.receipt(unchanged(f, root, "inspect"), epoch=2, state="DRAINING")
     else:
         f.receipt(unchanged(f, root, "start", **kw), True, name="candidate")
-    print("Only the second caller acknowledged")
+    print("Only the second caller acknowledged; no readback by aborted caller")
+
+
+def explicit_abort(f):
+    root = private(f.base / "aborted-replay")
+    f.start(root, f.p)
+    unchanged(f, root, "aborted-replay", path=f.p, error="IO")
+    f.receipt(unchanged(f, root, "start", path=f.p), True)
+    print("Commit after explicit abort refused despite exact durable receipt")
 
 
 def lost(f, mode, read_error):
@@ -309,7 +318,7 @@ def main(base):
     cases = [(preopened, normal, live) for live in (False, True)]
     cases += [(unlink, wrapped, foreign) for foreign in (False, True)]
     cases += [(mask, normal, bits) for bits in (0o277, 0o777, 0)]
-    cases += [(absent, normal), (truncated, normal), (index_only, normal)]
+    cases += [(absent, normal), (truncated, normal), (index_only, normal), (explicit_abort, normal)]
     cases += [(storage_fault, wrapped, kind, b"E", "IO") for kind in
               ("root-open", "main-open", "main-stat", "prefix", "tail", "prepare-10")]
     cases += [(storage_fault, wrapped, "prepare-11", b"C", "INTEGRITY"),

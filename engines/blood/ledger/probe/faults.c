@@ -93,14 +93,15 @@ static int veto(void *unused) { return 1; }
 
 int __real_sqlite3_step(sqlite3_stmt *);
 int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
-    static int busy, lost;
+    static int busy, lost, aborted;
     if (!stmt || !(fault("busy") || fault("veto") || fault("lost") || fault("lost-read-error")))
         return __real_sqlite3_step(stmt);
     // SQLite can step its own internal statements without saved SQL.
     const char *sql = sqlite3_sql(stmt);
-    if (!sql || (!busy && !lost && strcmp(sql, "COMMIT"))) return __real_sqlite3_step(stmt);
+    if (!sql || (!busy && !lost && !aborted && strcmp(sql, "COMMIT"))) return __real_sqlite3_step(stmt);
     sqlite3 *db = sqlite3_db_handle(stmt);
     if (!db || !file_db(db)) return __real_sqlite3_step(stmt);
+    if (aborted && !strcmp(sql, "BEGIN")) report('U'); // unexpected readback
     if (!strcmp(sql, "COMMIT")) {
         if (sqlite3_get_autocommit(db) || sqlite3_txn_state(db, "main") != SQLITE_TXN_WRITE) _exit(94);
         if (fault("veto")) sqlite3_commit_hook(db, veto, NULL);
@@ -113,7 +114,11 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
             report('B');
         } else if (fault("veto")) {
             if (rc != SQLITE_CONSTRAINT || !ended) _exit(96);
+            aborted = 1;
             pause_at('V'); // SQLite itself rolled back before returning.
+            // Same apparent error and autocommit state as the lost-success
+            // control. The rollback observation must still distinguish them.
+            return SQLITE_IOERR;
         } else if (fault("lost") || fault("lost-read-error")) {
             if (rc != SQLITE_DONE || !ended || lost) _exit(97);
             lost = 1;
@@ -131,6 +136,7 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
         if (rc != SQLITE_DONE || !sqlite3_get_autocommit(db) ||
             sqlite3_txn_state(db, "main") != SQLITE_TXN_NONE) _exit(98);
         busy = 0;
+        aborted = 1;
         pause_at('R');
     }
     if (lost && !strcmp(sql, "BEGIN") && rc == SQLITE_DONE && !sqlite3_get_autocommit(db)) report('S');
