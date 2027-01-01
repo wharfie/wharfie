@@ -52,7 +52,7 @@ authority and persistence. Never infer a scheme from an ID prefix.
 [Blood codec](../../../.github/workflows/blood-codec.yml) uses one exact
 candidate checkout. The workflow checks the [build tools](../../../experiments/blood-runtime/toolchain)
 against the Git tree verified by [#511](https://github.com/wharfie/wharfie/pull/511).
-The external driver checks the [30-member case bundle](../../../conformance/v1/README.md#qualification-unit)
+The external driver checks the [31-member case bundle](../../../conformance/v1/README.md#qualification-unit)
 against `CASE_BUNDLE_SHA256` before using the fixed vectors. Reconcile
 these pins explicitly when changing either input. The compiler receives
 only the codec workspace, never the expected answers.
@@ -73,8 +73,9 @@ python3 -I engines/blood/codec/checks.py "$root/probe" conformance/v1
 ```
 
 The driver sends raw bytes on stdin. It compares canonical bytes, digest and
-ID against every fixed row and both raw positives, and requires each raw
-negative to fail **decoding** with empty output. For each changed input in
+ID against every fixed row and both raw positives, and requires all 14 raw
+negatives (including `1e20` and `1e21`) to fail **decoding** with empty
+output both alone and inside a selector. For each changed input in
 [identity-01](../../../conformance/v1/README.md#identity-trial-anchors) the
 driver rebuilds the entire chain using independently calculated parent IDs.
 It checks all 13 triples, signing-only stability and the three exact

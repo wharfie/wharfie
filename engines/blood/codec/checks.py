@@ -12,7 +12,7 @@ import sys
 PROBE, CONTRACT = map(Path, sys.argv[1:])
 VECTORS = CONTRACT / "vectors"
 LIMIT = 1_048_576
-CASE_BUNDLE_SHA256 = "5384121a3f2174a01194f8992d95da078f3e5ef7fd4575d0ea67d82b488e41ff"
+CASE_BUNDLE_SHA256 = "b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f"
 
 
 def check_case_bundle():
@@ -24,7 +24,7 @@ def check_case_bundle():
         data = path.read_bytes()
         digest.update(path.relative_to(CONTRACT).as_posix().encode() + b"\0")
         digest.update(str(len(data)).encode() + b"\0" + data)
-    assert len(members) == 30 and digest.hexdigest() == CASE_BUNDLE_SHA256
+    assert len(members) == 31 and digest.hexdigest() == CASE_BUNDLE_SHA256
     print(f"Case bundle SHA-256 ({len(members)} files): {digest.hexdigest()}", flush=True)
 
 
@@ -68,7 +68,7 @@ def vectors():
         wrapped = b'{"value":' + data + b"}"
         assert run(file, wrapped, "select") == b'{"value":' + line + b"}"
     rejects = sorted((VECTORS / "reject").iterdir())
-    assert len(rejects) == 13
+    assert len(rejects) == 14
     for path in rejects:
         raw = path.read_bytes()
         run(path.name, raw, status=2)
