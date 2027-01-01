@@ -358,6 +358,49 @@ fn framed_peer_checks_boundaries_and_the_portable_identity_chain() -> Result<()>
 }
 
 #[test]
+#[ignore = "requires both staged executables"]
+fn pinned_literal_probes_use_the_original_bytes_on_both_builds() -> Result<()> {
+    let mut rejected = vec![b"1e21\n".to_vec(), b"\xef\xbb\xbf0\n".to_vec()];
+    for file in fs::read_dir(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../conformance/v1/vectors/reject"
+    ))? {
+        rejected.push(fs::read(file?.path())?);
+    }
+    for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
+        let t = Trial::stage(program)?;
+        let root = t.root("empty")?;
+        let path = t.stage.path().join("descriptor.json");
+        let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let capture = &mut descriptor["contract"]["workflows"]["check"]["steps"][0];
+        capture["input"] = json!({"kind":"literal","value":null});
+        let template = descriptor.to_string();
+        let (prefix, suffix) = template.split_once("null").unwrap();
+        let inspect = |raw: &[u8], accepted: bool| -> Result<()> {
+            let bytes = [prefix.as_bytes(), raw, suffix.as_bytes()].concat();
+            fs::write(&path, &bytes)?;
+            let mut cmd = t.engine(&root, &["inspect", "--name", "run", "--json"]);
+            cmd.env("WHARFIE_PORTABLE_DESCRIPTOR_SHA256", sha(&bytes));
+            if accepted {
+                refused(&mut cmd, 3, "NOT_FOUND")
+            } else {
+                refused(&mut cmd, 2, "DESCRIPTOR")
+            }
+        };
+        for raw in &rejected {
+            inspect(raw, false)?;
+        }
+        inspect(b"1e-6\n", true)?;
+        for depth in [63, 64, 65] {
+            let raw = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            inspect(raw.as_bytes(), depth <= 64)?;
+        }
+        ensure!(fs::read_dir(root)?.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the hosted native witness"]
 fn only_the_mapper_owns_the_opaque_suffix() -> Result<()> {
     use std::os::unix::ffi::OsStrExt;

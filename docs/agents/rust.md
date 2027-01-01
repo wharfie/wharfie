@@ -95,9 +95,14 @@ after building. Supply their absolute paths as `--runtime-lock` and
 `--loader-lock` to the independent driver. It measures each actual payload
 separately. Pass `--probe` only for instrumented runs and use the matching
 contender and fixtures from the joint gate for `--root-inputs`.
+On the Rust draft branch the focused workflow also invokes both independent
+engine commands once `conformance/v1/driver/run.py` is in the candidate.
+Without the joint inputs expect missing cells and a failing exit. Use the
+driver's redacted schedules to distinguish them from failed assertions.
 
 `resident/tests/portable.rs` and `resident/tests/portable/cuts.rs` exercise
-the native witness and real process deaths. Rust portable also runs the
+the native witness and real process deaths. `resident/tests/portable/storage.rs`
+covers physical rollback and damaged authority. Rust portable also runs the
 unchanged Cargo identity suite and selected consumer regressions. These
 checks complement the independent driver, node-free and rust-runtime jobs.
 Only the joint gate covers cross-engine roots and the complete inventory.

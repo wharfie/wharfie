@@ -100,3 +100,28 @@ jobs:
         run: |
           cargo fmt -p wharfie-resident
           git diff --exit-code -- resident
+      # Draft integration preflight. Use only the checked-out driver and
+      # witness. The joint gate owns the other engine and foreign fixtures;
+      # keep the driver's missing-cell report and failure without them.
+      - name: Drive both Rust builds with the integrated independent judge
+        if: github.head_ref == 'dual/493-rust-portable' && hashFiles('conformance/v1/driver/run.py') != ''
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git diff --exit-code HEAD -- conformance/v1
+          target="$GITHUB_WORKSPACE/sdk/rust/target"
+          common=(
+            --engine rust --schema rust-portable-1
+            --reader "$target/debug/portable-reader"
+            --handler "$RUNNER_TEMP/handler"
+            --runtime-lock "$RUNNER_TEMP/locks/runtime.lock"
+            --loader-lock "$RUNNER_TEMP/locks/loader.lock"
+          )
+          status=0
+          python3 -B conformance/v1/driver/run.py engine "${common[@]}" \
+            --program "$target/debug/wharfie-portable" \
+            --verifier "$target/debug/portable-verifier" \
+            --probe "$target/debug/portable-probe" || status=$?
+          python3 -B conformance/v1/driver/run.py engine "${common[@]}" \
+            --program "$target/release/wharfie-portable" --release || status=$?
+          exit "$status"

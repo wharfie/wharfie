@@ -161,8 +161,10 @@ fn ordinary_traffic_cannot_request_an_effect_then_complete() -> Result<()> {
         "type":"effect-request","attemptId":attempt,"sequence":1,
         "effectId":"effect-1","capability":"store","operation":"write","input":{},
         "requestedReplayProperties":["idempotent"]});
+    assert_eq!(canonical(&request).len(), 267);
+    let result = json!({"bytes":6,"path":"/input","sha256":sha(b"alpha\n")});
     let completed = json!({"protocol":"wharfie.activity","protocolVersion":1,
-        "type":"completed","attemptId":attempt,"sequence":2,"result":null});
+        "type":"completed","attemptId":attempt,"sequence":2,"result":result});
     let mut traffic = Traffic::default();
     assert!(traffic.accept(attempt, &canonical(&request)).is_err());
     let mut bytes = Vec::new();

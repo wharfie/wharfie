@@ -420,51 +420,62 @@ fn root_and_admission_crashes_do_not_consume_uncommitted_epochs() -> Result<()> 
 #[test]
 #[ignore = "requires the hosted native witness"]
 fn concurrent_starts_have_one_immutable_decision() -> Result<()> {
-    let t = Trial::new()?;
-    for conflict in [false, true] {
-        let root = t.root(if conflict { "conflict" } else { "same" })?;
-        let mut second = t.submit(&root, "run");
-        if conflict {
-            second = t.engine(
-                &root,
-                &[
-                    "start",
-                    "check",
-                    "--name",
-                    "run",
-                    "--json",
-                    "--",
-                    "/different",
-                ],
+    for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
+        let t = Trial::stage(program)?;
+        admission_race(&t, "same", &t.input)?;
+        admission_race(&t, "conflict", "/different")?;
+    }
+    Ok(())
+}
+
+fn admission_race(t: &Trial, name: &str, second: &str) -> Result<()> {
+    let root = t.root(name)?;
+    let conflict = second != t.input;
+    let spawn = |path: &str| -> Result<_> {
+        let args = ["start", "check", "--name", "run", "--json", "--", path];
+        Ok((json!({"path":path}), t.engine(&root, &args).spawn()?))
+    };
+    // Label the callers before collecting either reply. The two run IDs
+    // are identical, and completion order cannot identify the winner.
+    let callers = [spawn(&t.input)?, spawn(second)?];
+    let mut winner = None;
+    for (input, child) in callers {
+        let out = child.wait_with_output()?;
+        if out.status.success() {
+            ensure!(out.stderr.is_empty());
+            let receipt: Value = serde_json::from_slice(&out.stdout)?;
+            ensure!(receipt["current"]["status"] == "READY");
+            if receipt["replayed"] == false {
+                ensure!(winner.replace(input).is_none());
+            } else {
+                ensure!(!conflict && receipt["replayed"] == true);
+            }
+        } else {
+            ensure!(
+                conflict
+                    && out.status.code() == Some(4)
+                    && out.stdout.is_empty()
+                    && out.stderr == b"CONFLICT\n"
             );
         }
-        let a = t.submit(&root, "run").spawn()?;
-        let b = second.spawn()?;
-        let mut created = 0;
-        for out in [a.wait_with_output()?, b.wait_with_output()?] {
-            if out.status.success() {
-                ensure!(out.stderr.is_empty());
-                let receipt: Value = serde_json::from_slice(&out.stdout)?;
-                if receipt["replayed"] == false {
-                    created += 1
-                } else {
-                    ensure!(!conflict)
-                }
-            } else {
-                ensure!(
-                    conflict
-                        && out.status.code() == Some(4)
-                        && out.stdout.is_empty()
-                        && out.stderr == b"CONFLICT\n"
-                );
-            }
-        }
-        assert_eq!(created, 1);
-        let observed = t.read(&root)?;
-        assert_eq!(observed["authority"]["epoch"], 1);
-        assert_eq!(observed["runs"][0]["head"], 1);
-        assert_eq!(observed["work"].as_array().unwrap().len(), 1);
     }
+    let winner = winner.context("missing creation reply")?;
+    let observed = t.read(&root)?;
+    let run = &observed["runs"][0];
+    for retained in [
+        &run["events"][0]["body"]["input"],
+        &run["receipt"]["input"],
+        &run["invocations"][0]["input"],
+    ] {
+        ensure!(*retained == winner, "wrong caller won admission");
+    }
+    ensure!(observed["runs"].as_array().unwrap().len() == 1);
+    ensure!(observed["authority"] == json!({"state":"IDLE","epoch":1,"sessionDigest":null}));
+    ensure!(run["head"] == 1 && run["attempts"] == json!([]));
+    ensure!(run["receipt"]["admissionEpoch"] == 1);
+    ensure!(observed["work"].as_array().unwrap().len() == 1);
+    ensure!(observed["work"][0]["kind"] == "ACTIVITY");
+    ensure!(t.stage.path().join("witness/init").metadata()?.len() == 0);
     Ok(())
 }
 
@@ -877,16 +888,29 @@ fn release_capture_arm(t: &Trial, root: &Path) -> Result<()> {
     use std::net::Shutdown;
 
     let ready = t.read(root)?;
-    let cuts = ["capture-before-cleanup", "wait-committed"]
-        .map(|s| key(&ready["runs"][0], "timer-replay-01", s, 2));
-    let (mut socket, mut peer) = arm(None, &cuts)?;
+    let run = &ready["runs"][0];
+    let cut = key(run, "timer-replay-01", "capture-before-cleanup", 2);
+    let (mut socket, mut peer) = arm(None, std::slice::from_ref(&cut))?;
     let owner = t.worker(root, None, Some(&peer))?;
     wait_for(t, root, "WAITING")?;
+    let waiting = t.read(root)?;
+    let attempt = &waiting["runs"][0]["attempts"][0];
+    ensure!(attempt["attemptId"] == cut["attemptId"] && attempt["epoch"] == cut["epoch"]);
+    // WAITING commits before cleanup. Do not kill the worker in that gap.
+    let start = Instant::now();
+    let attempts = root.join("portable-rust/attempts");
+    while fs::read_dir(&attempts)?.next().is_some() {
+        ensure!(start.elapsed() < Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(5));
+    }
     drop(owner);
     socket.shutdown(Shutdown::Write)?;
-    let expected = json!({"version":1,"clockUnixMs":null,"cuts":cuts});
-    ensure!(receive(&mut peer)? == expected, "release consumed control");
-    ensure!(peer.read(&mut [0])? == 0);
+    let mut expected = Vec::new();
+    let message = json!({"version":1,"clockUnixMs":null,"cuts":[cut]});
+    send(&mut expected, &message)?;
+    let mut queued = Vec::new();
+    peer.read_to_end(&mut queued)?;
+    ensure!(queued == expected, "release consumed control");
     drop(peer);
     ensure!(socket.read(&mut [0])? == 0, "release sent a control reply");
     Ok(())
@@ -1130,7 +1154,18 @@ fn a_live_superseded_owner_waits_for_its_guard_and_cannot_settle() -> Result<()>
 
 fn delayed_reporter(t: Trial) -> Result<()> {
     let root = t.root("late")?;
-    let (mut old, mut input) = hold_input(&t, &root)?;
+    let witness = t.stage.path().join("witness");
+    let hold = witness.join("hold-entry");
+    File::create_new(&hold)?;
+    t.start(&root)?;
+    let mut old = t.worker(&root, None, None)?;
+    let start = Instant::now();
+    while fs::metadata(witness.join("synced"))?.len() == 0 {
+        ensure!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(5));
+    }
+    let guard = child_of(old.0.id())?;
+    let app = child_of(guard)?;
     let started = t.read(&root)?;
     ensure!(started["runs"][0]["head"] == 3);
     let new = t.worker(&root, Some(2), None)?;
@@ -1146,9 +1181,21 @@ fn delayed_reporter(t: Trial) -> Result<()> {
         old.0.try_wait()?.is_none(),
         "old owner abandoned supervision"
     );
-    input.write_all(b"alpha\n")?;
-    drop(input);
+    ensure!(child_of(guard)? == app);
+    fs::remove_file(hold)?;
     exited(old, 4, "STALE_EPOCH\n")?;
+    gone(app)?;
+    gone(guard)?;
+    let frames = guard_receipt(&root)?.with_extension("frames");
+    let bytes = fs::read(frames)?;
+    ensure!(fs::read(witness.join("wire"))? == bytes);
+    ensure!(fs::read(witness.join("synced"))? == [1]);
+    let mut raw = bytes.as_slice();
+    let delivered = receive(&mut raw)?;
+    let terminal = receive(&mut raw)?;
+    ensure!(delivered["attemptId"] == started["runs"][0]["attempts"][0]["attemptId"]);
+    ensure!(terminal["attemptId"] == delivered["attemptId"] && raw.is_empty());
+    ensure!(terminal["type"] == "completed" && terminal["result"]["sha256"] == sha(b"alpha\n"));
     ensure!(before == t.read(&root)?, "stale worker published a result");
     ensure!(t.output(&root)?["terminal"].is_null());
     t.drain(&root, new, 3)
