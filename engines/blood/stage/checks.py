@@ -431,9 +431,11 @@ def schema_edges(f):
         bad = mutate(f.descriptor, ("contract.profile", "future.x-1"), change)
         f.check("mixed unsupported/malformed", encode(bad), "DESCRIPTOR")
         n += 1
+    for size in (62, 63, 64):
+        data = encode(mutate(f.descriptor, ("contract.appId", "a" * size)))
+        f.check(f"appId-{size}", data, "DESCRIPTOR" if size > 63 else None)
     for count in (63, 64, 65):
         for field, value in [
-            ("appId", "a" * count),
             ("activities", sorted(["capture", "verify", *(f"x{i}" for i in range(count - 2))])),
             ("workflows", {f"w{i}": plan for i in range(count)}),
         ]:
