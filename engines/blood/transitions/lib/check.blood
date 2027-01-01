@@ -73,7 +73,7 @@ priv fn check_calls(db: Db, s: Track) needs { Sql } fails { Error } {
 }
 
 priv fn check_attempts(db: Db, s: Track) needs { Sql } fails { Error } {
-    let q = query(db, "SELECT invocation,attempt,generation,epoch,fence,fence_digest,status,start,start_digest FROM attempts WHERE run=?1 ORDER BY rowid",
+    let q = query(db, "SELECT invocation,attempt,generation,epoch,fence,fence_digest,status,start,start_digest,settlement FROM attempts WHERE run=?1 ORDER BY rowid",
         [t(s.workflow.run.id)])?
     defer { let _ = Sql.finish(q) }
     for i in 0..s.attempts.len() {
@@ -82,7 +82,8 @@ priv fn check_attempts(db: Db, s: Track) needs { Sql } fails { Error } {
             integer(q, 2)? != a.generation || integer(q, 3)? != a.epoch ||
             text(q, 4)? != a.fence || text(q, 5)? != codec.sha256_hex(a.fence) ||
             text(q, 6)? != a.status || optional_text(q, 7)? != a.start ||
-            optional_text(q, 8)? != a.digest { fail corrupt() }
+            optional_text(q, 8)? != a.digest ||
+            optional_text(q, 9)? != settlement_projection(db, s.workflow.run.id, a)? { fail corrupt() }
     }
     if row(q)? || scalar(db, "SELECT count(*) FROM settlements WHERE run=?1",
         [t(s.workflow.run.id)])? != s.settlements { fail corrupt() }

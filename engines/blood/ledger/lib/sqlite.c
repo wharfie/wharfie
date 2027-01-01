@@ -32,6 +32,10 @@ int wf_db_shared(sqlite3_file *f) {
     return f->pMethods->xLock(f, SQLITE_LOCK_SHARED);
 }
 
+int wf_db_reserved(sqlite3_file *f, int *held) {
+    return f->pMethods->xCheckReservedLock(f, held);
+}
+
 int wf_db_unlock(sqlite3_file *f) {
     return f->pMethods->xUnlock(f, SQLITE_LOCK_NONE);
 }

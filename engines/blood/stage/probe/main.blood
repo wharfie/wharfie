@@ -155,6 +155,12 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
         match args[1] {
             "timer" => { a.target = timer.target.clone() }
             "sibling" => { a.target = verify.target.clone() }
+            "delay" => { a.delay_ms = timer.delay_ms }
+            "foreign-target" => {
+                let other = stage.workflow(d, "check", "other")?
+                let first = stage.activate(other, 0)?
+                a.target = first.target.clone()
+            }
             "foreign" => {
                 let other = stage.workflow(d, "check", "other")?
                 let first = stage.activate(other, 0)?

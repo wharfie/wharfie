@@ -20,11 +20,11 @@ Allow FFI on each dependency edge to `stage`, `guard` and `ledger`.
 The execution build omits the standalone worker's `acquire`, `draining`
 and `release` operations. There is no runtime choice of layout.
 
-The [#526 merge](https://github.com/wharfie/wharfie/commit/8326c5615f7d9721fc8f0e97f3b7f04ca7244909)
-includes `entry.blood` and the stage tree `235c2d88` from `64024ee3`.
+The [#526 ledger](https://github.com/wharfie/wharfie/commit/825b1767303e55f9748ef9ee1291440f5e10979c)
+includes `entry.blood` and `journal.blood`. The current stage is `66e0001f`.
 Both manifests allow the SQLite VFS and process-slot symbols. Use the
 execution manifest for all three consumers below. The guard library
-remains `dd4bad64`. Worker signatures and the persistent layout are unchanged.
+is `6e27a453`. Use a fresh disposable database for this draft.
 
 | Consumer | Additional staged files |
 | --- | --- |
@@ -209,8 +209,13 @@ The temporary permission never enters a database copy or export.
 | 6 CLAIMED / 7 STARTED | 2 | 2 | 1 | 1 | 2 | RECOVERY |
 | 8 COMPLETED | 2 | 2 | 2 | 1 | 3 | empty |
 
-Use `rowid` creation order. `attempts.start` is nullable canonical JSON
-TEXT. `settlements.transcript` includes the framed start and all framed
+Use `rowid` creation order. `attempts.start` and `attempts.settlement`
+are nullable canonical JSON TEXT. The terminal transaction records the
+settlement projection on the attempt separately from the full evidence.
+Replay verifies the evidence, then compares every projection field.
+This lets a private probe remove an exit fact while leaving the original
+attempt intact. Earlier draft catalogs without this column fail the
+physical catalog check. `settlements.transcript` includes the framed start and all framed
 component records, including original prefixes and whitespace.
 `settlements.exit` is canonical JSON TEXT with `leaderExitCode`,
 `stdoutEnded`, `reporterStopped` and `groupExited`. Missing start or exit

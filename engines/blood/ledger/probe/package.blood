@@ -7,7 +7,7 @@ Package {
         Dep { name: "ledger", allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["wf_probe_wait", "wf_probe_writes"]
-        linux: Link { c_sources: ["gate.c"] }
+        symbols: ["wf_probe_wait", "wf_probe_writes", "wf_probe_thread"]
+        linux: Link { c_sources: ["gate.c", "thread.c"] }
     }
 }

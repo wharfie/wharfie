@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,68 @@ static void pause_at(char code) {
     struct pollfd input = {.fd = 0, .events = POLLIN};
     char command;
     if (poll(&input, 1, 10000) != 1 || read(0, &command, 1) != 1 || command != 'G') _exit(91);
+}
+
+// A separate fixture process using the very same SQLite object. Interrupt a
+// real DELETE-mode commit after the DB sync and before the journal unlink.
+// No ledger operation runs here. In the spill cases the first synced journal
+// segment covers only an unrelated page; the identity changes come later.
+static int before_delete(const char *path) {
+    const char *name = strrchr(path, '/');
+    if (!name || strcmp(name, "/blood.sqlite3-journal")) _exit(71);
+    pause_at('K');
+    _exit(72); // the driver must kill this process
+}
+
+int __real_main(int, char **, char **);
+int __wrap_main(int argc, char **argv, char **envp) {
+    if (!fault("rewrite") && !fault("rewrite-spill")) return __real_main(argc, argv, envp);
+    char *path = sqlite3_mprintf("%s/blood.sqlite3", getenv("WHARFIE_DATA_ROOT"));
+    sqlite3 *db = NULL;
+    sqlite3_vfs *v = sqlite3_vfs_find(NULL);
+    if (!path || !v || !v->xSetSystemCall ||
+        sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) ||
+        sqlite3_exec(db, "PRAGMA synchronous=FULL; BEGIN IMMEDIATE", NULL, NULL, NULL)) _exit(73);
+    if (fault("rewrite-spill") &&
+        (sqlite3_exec(db, "UPDATE authority SET state='FROZEN'", NULL, NULL, NULL) ||
+         sqlite3_db_cacheflush(db) ||
+         sqlite3_exec(db, "UPDATE binding SET schema_id='blood.m1.2'", NULL, NULL, NULL))) _exit(74);
+    if (v->xSetSystemCall(v, "unlink", (sqlite3_syscall_ptr)before_delete)) _exit(75);
+    sqlite3_exec(db, "PRAGMA user_version=2; COMMIT", NULL, NULL, NULL);
+    _exit(76);
+}
+
+// Observe actual lock results and stop after the first real monotonic wait.
+// Once resumed, distinguish a new physical proof from a later SQL refusal.
+static char denial;
+static int resumed;
+int __real_wf_db_shared(sqlite3_file *);
+int __wrap_wf_db_shared(sqlite3_file *f) {
+    int rc = __real_wf_db_shared(f);
+    if (resumed) report('S');
+    if (rc == SQLITE_BUSY) denial = 'S';
+    return rc;
+}
+
+int __real_wf_db_read(sqlite3_file *, void *, size_t, int64_t);
+int __wrap_wf_db_read(sqlite3_file *f, void *p, size_t n, int64_t at) {
+    int rc = __real_wf_db_read(f, p, n, at);
+    if (resumed && !rc && n == 8192 && !at) report('P');
+    return rc;
+}
+
+int __real_wf_dir_wait(int64_t);
+int __wrap_wf_dir_wait(int64_t ms) {
+    int rc = __real_wf_dir_wait(ms);
+    if (!resumed && (fault("retry") || fault("deadline"))) {
+        if (rc || !denial) _exit(77);
+        if (fault("deadline")) {
+            report(denial);
+            raise(SIGSTOP);
+        } else pause_at(denial);
+        resumed = 1;
+    }
+    return rc;
 }
 
 int __real_wf_dir_open(int, const char *, size_t, int, int, int);
@@ -112,6 +175,7 @@ static int file_db(sqlite3 *db) {
 
 sqlite3_stmt *__real_wf_db_prepare(sqlite3 *, const char *, size_t, int *);
 sqlite3_stmt *__wrap_wf_db_prepare(sqlite3 *db, const char *sql, size_t n, int *rc) {
+    if (resumed && file_db(db) && n >= 5 && !memcmp(sql, "BEGIN", 5)) report('B');
     if (n == strlen("PRAGMA integrity_check") && !memcmp(sql, "PRAGMA integrity_check", n) &&
         (fault("prepare-11") || fault("prepare-26") || fault("prepare-10")) && file_db(db)) {
         *rc = fault("prepare-11") ? SQLITE_CORRUPT : fault("prepare-26") ? SQLITE_NOTADB : SQLITE_IOERR;
@@ -162,6 +226,12 @@ static int journal_open(const char *path, int flags, int mode) {
 int __real_sqlite3_step(sqlite3_stmt *);
 int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     static int busy, lost, aborted;
+    if (fault("retry") || fault("deadline")) {
+        int rc = __real_sqlite3_step(stmt);
+        if (rc == SQLITE_BUSY && sqlite3_sql(stmt) && !strcmp(sqlite3_sql(stmt), "BEGIN IMMEDIATE"))
+            denial = 'R';
+        return rc;
+    }
     if (fault("journal-open") && !original_open) {
         sqlite3_vfs *v = sqlite3_vfs_find(NULL);
         if (!v || v->iVersion < 3 || !v->xGetSystemCall || !v->xSetSystemCall) _exit(82);

@@ -45,6 +45,26 @@ priv fn read_exit(raw: str) -> guard.Exit fails { Error } {
 
 priv struct Evidence { proof: guard.Verified, raw_digest: str }
 
+// Materialize the attempt projection in the terminal transaction. Keep
+// this independent of the underlying exit and wire bytes: losing either
+// must be detectable even if the projection is still intact.
+priv fn settlement_projection(db: Db, run: str, a: Attempt) -> str needs { Sql } fails { Error } {
+    if a.status != "COMPLETED" && a.status != "FAILED" { return "" }
+    let q = query(db, "SELECT start_digest,frames_digest,terminal_digest,exit FROM settlements WHERE run=?1 AND attempt=?2",
+        [t(run), t(a.id)])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { fail corrupt() }
+    let start = text(q, 0)?
+    let frames = text(q, 1)?
+    let terminal = text(q, 2)?
+    let facts = text(q, 3)?
+    let _ = read_exit(facts)?
+    if row(q)? || start != a.digest { fail corrupt() }
+    let fields = facts[1..facts.len() - 1]
+    let raw = "{\"startDigest\":\"$start\",\"framesDigest\":\"$frames\",\"terminalDigest\":\"$terminal\",$fields}"
+    canonical(codec.decode(raw) ?? fail corrupt())?
+}
+
 priv fn verify_bytes(start: str, data: [u8], observed: guard.Exit) -> Evidence fails { Error } {
     let expected = codec.decode(start) ?? fail corrupt()
     let proof = guard.verify(expected, data, observed) ?? fail corrupt()
