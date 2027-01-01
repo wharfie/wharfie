@@ -83,7 +83,7 @@ jobs:
       - name: Package both clients, the host kit and the locked starter
         run: |
           python3 -B experiments/builders/worker_test.py
-          (cd experiments/builders && python3 -B -m unittest hetzner.lease_test)
+          (cd experiments/builders && python3 -B -m unittest hetzner.lease_test hetzner.ingress_test)
           python3 -B experiments/builders/latency/native_test.py
           python3 -B experiments/builders/host/kit_test.py
           python3 -B experiments/builders/host/bundle.py --output "$RUNNER_TEMP/host"

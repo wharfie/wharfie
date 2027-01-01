@@ -56,13 +56,14 @@ def pair(host, save):
     require(state['stage'] in ('new', 'preparing', 'importing', 'pairing'), 'mode already used; inspect status')
     if state['stage'] in ('importing', 'pairing'):
         require('registration' in state, 'missing journaled registration')
+        require('ledgerDigest' in state, 'missing original ledger pin')
     if state['stage'] == 'pairing':
         require('registrationDigest' in state, 'missing native registration pin')
         host.registration_digest()
     if host.mode == 'seeded':
         previous = lease['modes']['cold']
         require(previous['stage'] == 'stopped' and previous.get('proof') == 'passed'
-                and {'history', 'until', 'registration', 'registrationDigest', 'grant'} <= previous.keys(),
+                and {'history', 'until', 'registration', 'registrationDigest', 'ledgerDigest', 'grant'} <= previous.keys(),
                 'finish the approved cold mode first')
         # Check for late local sends as well as the remote predecessor check.
         cold = Host(host.directory.parent, lease, 'cold')
@@ -164,6 +165,8 @@ def close(host, save):
             require('history' in state and 'until' in state, 'missing shutdown history')
         if state.get('proof') or origin in ('pairing', 'ready'):
             require('registrationDigest' in state, 'missing native registration pin')
+        if origin in ('importing', 'pairing', 'ready'):
+            require('ledgerDigest' in state, 'missing original ledger pin')
         if profile is None:
             require(may_be_absent
                     and not withdrawal_requested(host.directory / 'profile.json')
@@ -209,6 +212,8 @@ def close(host, save):
             state['until'] = max(state['until'], row['deadline'] + 86400)
     history = sha(encode_sorted(rows))
     require(state.get('history', history) == history, 'terminal ledger changed')
+    if state.get('proof') == 'passed':
+        evidence.retirement(host, drained, rows)
     state.update(stage='stopped', count=len(rows), history=history)
     save()
 

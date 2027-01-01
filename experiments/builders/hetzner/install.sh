@@ -46,7 +46,7 @@ if [[ -f paired.sh ]]; then
     # journaled operator step will bring up each placement in turn.
     test -f "$tools/host/timing.py"
     worker "$tools/host/prepare.py" qualify --image "$(field image)" --marginal "$pair" > cold.json
-    install -m 0444 worker_export.py /opt/wharfie/worker_export.py
+    install -m 0444 worker_export.py ingress.py /opt/wharfie/
     keys="$keys-cold $keys-seeded"
 else
     worker "$tools/host/register.py" init "$name" --root "$state" --host "$(cat address)" \

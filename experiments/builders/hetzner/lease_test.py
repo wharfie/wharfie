@@ -4,6 +4,7 @@ import base64
 from copy import deepcopy
 import io
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 import subprocess
 import tarfile
@@ -507,17 +508,36 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(self.saves[-1]['phase'], 'draining')
         self.assertIn('servers', self.api.objects)
 
+    def test_paired_trial_requires_the_exact_standalone_fixture(self):
+        repo = self.dir / 'author'
+        shutil.copytree(node.HERE.parent / 'fixtures/marginal', repo)
+
+        def git(*args):
+            return subprocess.check_output(['/usr/bin/git', '-c', 'core.hooksPath=/dev/null',
+                                            '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+                                            *args], cwd=repo, env=node.ENV, text=True).strip()
+
+        git('init', '-q')
+        git('commit', '-qm', 'Empty root', '--allow-empty')
+        git('add', '.')
+        git('commit', '-qm', 'Fixture')
+        tip = git('rev-parse', 'HEAD')
+        node.check_fixture(repo, tip)
+        (repo / 'unexpected').touch()
+        with self.assertRaisesRegex(ValueError, 'standalone synthetic'):
+            node.check_fixture(repo, tip)
+
     def test_comparison_is_an_explicit_allocation_choice(self):
         repo = self.dir / 'repo'
         repo.mkdir()
         (repo / 'Cargo.toml').write_bytes(b'toml')
         (repo / 'Cargo.lock').write_bytes(b'lock')
-        lease.write(self.dir / 'builder-candidate.json', dict(source='commit'))
+        lease.write(self.dir / 'builder-candidate.json', dict(source='commit', hostChecksumsSha256='1' * 64))
         for name in ('mi', 'builder'):
             (self.dir / name).write_bytes(b'fake')
             (self.dir / name).chmod(0o700)
         args = SimpleNamespace(api=self.api, command='plan', marginal=repo, candidate=self.dir,
-                               mi=self.dir / 'mi', builder=self.dir / 'builder', paired=False,
+                               mi=self.dir / 'mi', builder=self.dir / 'builder', paired=False, seeded_repo=None,
                                sums='a' * 64, source='1.1.1.1', size='cpx42')
         keys = ['ssh-ed25519 ' + char * 68 for char in 'abcde']
         with patch.object(lease, 'ROOT', self.dir), patch.object(lease, 'inputs'), \
@@ -527,12 +547,16 @@ class LeaseTests(unittest.TestCase):
             self.assertNotIn('paired', single['plan'])
             self.assertEqual(single['plan']['controller'], keys[1])
             args.paired = True
+            with self.assertRaisesRegex(ValueError, 'seeded-repo'):
+                lease.execute(args)
+            args.seeded_repo = self.dir / 'second'
+            args.seeded_repo.mkdir()
             paired = lease.execute(args)
             plan = paired['plan']
             self.assertTrue(plan['paired'] and plan['timing'])
             self.assertNotIn('controller', plan)
             self.assertEqual(plan['controllers'], dict(cold=keys[3], seeded=keys[4]))
-            self.assertEqual(plan['placements'], ['host-' + plan['name'] + '-' + mode for mode in node.MODES])
+            self.assertEqual(plan['placements'], ['host-cold', 'host-seeded'])
             self.assertEqual((plan['slots'], plan['lifetime'], plan['idle'], plan['receiptRetention']),
                              (2, 7200, 900, 86400))
             self.assertEqual(plan['quote']['hourly'], '0.1110')
@@ -583,8 +607,9 @@ class LeaseTests(unittest.TestCase):
                 node.inputs(dict(self.plan, sums=sha(old_sums)))
             (self.dir / 'builder-candidate.json').write_bytes(assets['builder-candidate.json'])
             (self.dir / 'SHA256SUMS').write_bytes(sums)
-        with self.subTest('paired bootstrap'):
-            paired = dict(self.plan, paired=True, helpers={k: sha((node.HERE / k).read_bytes()) for k in node.HELPERS},
+        with self.subTest('paired bootstrap'), patch.object(node, 'check_fixture'):
+            paired = dict(self.plan, paired=True, kitDigest='1' * 64, seededRepo=str(self.dir), revision='tip',
+                          helpers={k: sha((node.HERE / k).read_bytes()) for k in node.HELPERS},
                           controllers=dict(cold='ssh-ed25519 ' + 'a' * 68, seeded='ssh-ed25519 ' + 'b' * 68))
             del paired['controller']
             with self.assertRaisesRegex(ValueError, 'host kit'):
@@ -604,7 +629,7 @@ class LeaseTests(unittest.TestCase):
             with tarfile.open(fileobj=io.BytesIO(node.payload(dict(self.state, plan=paired)))) as tar:
                 self.assertEqual(set(tar.getnames()), {'kit.tar.gz', 'kit.digest', 'install.sh', 'Cargo.toml',
                                  'Cargo.lock', 'inputs.sha256', 'address', 'cold.pub', 'seeded.pub', 'name',
-                                 'fingerprint', 'deadline', 'rate', 'paired.sh', 'worker_export.py'})
+                                 'fingerprint', 'deadline', 'rate', 'paired.sh', 'worker_export.py', 'ingress.py'})
                 for mode in node.MODES:
                     self.assertEqual(tar.extractfile(mode + '.pub').read(), paired['controllers'][mode].encode())
             (self.dir / 'wharfie-builder-host.tar.gz').write_bytes(assets['wharfie-builder-host.tar.gz'])
@@ -629,6 +654,8 @@ class ComparisonTests(unittest.TestCase):
         self.name = 'mi-' + 'b' * 24
         self.directory = evidence.directory(self.root / self.name)
         self.plan = dict(name=self.name, repo=str(self.root), revision='tip', project=self.project,
+                         seededRepo=str(self.root / 'second'), kitDigest='1' * 64,
+                         controllers=dict(cold=PUBLIC, seeded='ssh-ed25519 ' + 'a' * 68),
                          admin=PUBLIC, source='1.1.1.1', admitUntil=True, paired=True, timing=True,
                          binding=self.api.binding, excluded=cloud.baseline(self.api),
                          quote=cloud.quote(self.api, 'cpx42'), builder_digest='e' * 64)
@@ -641,7 +668,8 @@ class ComparisonTests(unittest.TestCase):
         self.profiles = {}
         for mode in node.MODES:
             evidence.directory(self.directory / mode)
-            profile = dict(schemaVersion=2, placement='host-' + self.name + '-' + mode,
+            evidence.directory(self.directory / mode / 'tmp')
+            profile = dict(schemaVersion=2, placement='host-' + mode,
                            host=self.state['address'], port=22, user='builder', public_key=PUBLIC,
                            slots=2, builds=False, project=self.project,
                            profile=dict(image=cold['image'], target='x86_64-unknown-linux-gnu',
@@ -658,9 +686,11 @@ class ComparisonTests(unittest.TestCase):
         self.until = dict(cold=None, seeded=None)
         self.rows = {mode: [] for mode in node.MODES}
         self.traces = {mode: {} for mode in node.MODES}
+        self.ingress = {mode: [] for mode in node.MODES}
         self.clock = 1000
         for obj, attr, value in [
                 (lease, 'ROOT', self.root), (lease.time, 'time', lambda: self.clock),
+                (node, 'check_fixture', Mock()),
                 (node.Host, 'ssh', lambda h, *a, **kw: self.ssh(h, *a, **kw)),
                 (node.Host, 'operator', lambda h, script: self.operator(h, script)),
                 (node.Host, 'checked', lambda h, name: self.root / name),
@@ -707,7 +737,9 @@ class ComparisonTests(unittest.TestCase):
                         state='revoked' if revoked else 'draining', last_receipt_expiry=self.until[host.mode])
         if 'collect(service)' in script:
             self.observe(host, 'export')
-            return dict(jobs=self.rows[host.mode], worker=self.traces[host.mode])
+            return dict(jobs=self.rows[host.mode], worker=self.traces[host.mode], ingress=self.ingress[host.mode])
+        if 'print(encode(ledger_digest(root))' in script:
+            return sha(host.mode.encode())
         if 'ORDER BY submission LIMIT' in script:
             self.observe(host, 'archive')
             return self.rows[host.mode]
@@ -717,7 +749,7 @@ class ComparisonTests(unittest.TestCase):
         return True
 
     def client(self, host, action, name, *args):
-        self.assertEqual(name, self.name + '-' + host.mode)
+        self.assertEqual(name, host.mode)
         self.observe(host, action)
         if action == 'import':
             state = evidence.directory(evidence.directory(host.paired / '.wharfie-builder') / 'ssh-v1')
@@ -739,7 +771,12 @@ class ComparisonTests(unittest.TestCase):
         if action == 'disable':
             self.disabled.add(host.mode)
         active = host.mode not in self.disabled and host.state.get('proof') == 'passed'
-        return dict(grant=dict(state='active' if active else 'disabled', host=host.plan['name']),
+        return dict(grant=dict(state='active' if active else 'disabled', host=host.plan['name'], protocol=2,
+                               recipe=native.MARGINAL, approvalDigest=host.mode,
+                               registrationDigest=host.state.get('registrationDigest')),
+                    dispatcher=dict(current=True, version='0', revision='a' * 40, installation=sha(host.mode.encode()),
+                                    builderProtocols=[1, 2]),
+                    capacity=dict(limit=2, held=0, queued=0, available=2),
                     enabled=active, unresolved=[])
 
     def list_jobs(self, argv, *, env, cwd, timeout):
@@ -747,14 +784,49 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(str(cwd), env['HOME'])
         self.assertIn(cwd, [self.directory / mode / 'paired' for mode in node.MODES])
         evidence.directory(evidence.directory(cwd / '.wharfie-builder') / 'ssh-v1')
-        return encode(dict(jobs=self.pending[cwd.parent.name]))
+        return encode(dict(kind='wharfie.builder.ssh.list', schemaVersion=1, jobs=self.pending[cwd.parent.name]))
+
+    def proof(self, mode):
+        receipt = dict(submission='Setup', attempt='1' * 32, planDigest='2' * 64, requestDigest='3' * 64,
+                       sourceDigest='4' * 64, expires=100000, revision='tip', snapshot='5' * 64,
+                       registrationDigest=self.state['modes'][mode]['registrationDigest'], grantDigest=mode)
+        baseline = dict(state='passed', enabled=True, settled=True, stale=False, recovered=False,
+                        diagnostics=[], attempt=receipt['attempt'], receipt=receipt)
+        return dict(checks=[], grant=mode, baseline=baseline)
 
     def proven(self, mode):
         self.command('pair', mode)
-        # Existing tests exercise enable/check and both live receipts. Stub
-        # those two submissions only, keeping the per-mode approval journal.
-        with patch.object(node.Host, 'prove', return_value=dict(checks=[], grant=mode)):
+        # Lifecycle tests use an empty peer. Exercise the setup send separately.
+        with patch.object(node.Host, 'prove', return_value=self.proof(mode)):
             self.command('prove', mode, grant=mode, after_fence=None)
+
+    def test_exactly_one_enrollment_before_trial_and_no_combined_upload(self):
+        self.command('pair', 'cold')
+        host = self.host('cold')
+        baseline = self.proof('cold')['baseline']
+        receipt = baseline['receipt']
+        check = dict(submission='Setup', attempt=receipt['attempt'], digest=receipt['requestDigest'],
+                     source=receipt['sourceDigest'])
+        host.grant = Mock(side_effect=[baseline, dict(digest='cold', baseline='tip')])
+        host.winning_check = Mock(return_value=check)
+        host.mi = Mock(side_effect=AssertionError('unexpected second send'))
+        self.assertEqual(host.prove('cold')['checks'], [check])
+        host.winning_check.assert_called_once_with(set(), baseline)
+
+    def test_missing_ledger_pin_and_late_ingress_block_handoff(self):
+        self.proven('cold')
+        state = self.state['modes']['cold']
+        pin = state.pop('ledgerDigest')
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'ledger pin'):
+            self.command('handoff', 'cold', machine='1' * 64)
+        self.state['modes']['cold']['ledgerDigest'] = pin
+        self.save()
+        self.command('finish', 'cold')
+        self.ingress['cold'].append('a' * 64)
+        with self.assertRaisesRegex(ValueError, 'conflicting private evidence'):
+            self.command('pair', 'seeded')
+        self.assertNotIn(('seeded', 'start'), self.calls)
 
     def test_isolated_handoffs_and_one_way_switch_without_automatic_uploads(self):
         with self.assertRaisesRegex(ValueError, 'mode'):
@@ -787,10 +859,10 @@ class ComparisonTests(unittest.TestCase):
                 self.command('prove', 'seeded', grant='cold', after_fence=None)
         with self.assertRaisesRegex(ValueError, 'proof'):
             self.command('handoff', 'seeded', machine=machine)
-        with patch.object(node.Host, 'prove', return_value=dict(checks=[], grant='seeded')):
+        with patch.object(node.Host, 'prove', return_value=self.proof('seeded')):
             self.command('prove', 'seeded', grant='seeded', after_fence=None)
         seeded = self.command('handoff', 'seeded', machine=machine)
-        for field in ('HOME', 'pairedHome', 'MI_HOME', 'host', 'worker', 'state'):
+        for field in ('HOME', 'pairedHome', 'MI_HOME', 'TMPDIR', 'repo', 'host', 'worker', 'state'):
             self.assertNotEqual(cold[field], seeded[field])
         for item in (cold, seeded):
             self.assertEqual(item['client'], str(self.root / 'builder'))
@@ -802,6 +874,12 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual([h['qualification'] for h in headers], list(self.qualified.values()))
         self.assertNotEqual(headers[0]['registrationDigest'], headers[1]['registrationDigest'])
         self.assertEqual(headers[0]['worker'], headers[1]['worker'])
+        services = [native.read(Path(h['evidence']) / 'service.json') for h in (cold, seeded)]
+        self.assertEqual(services[1]['afterLedgerDigest'], services[0]['ledgerDigest'])
+        self.assertEqual(services[1]['after'], 'host-cold')
+        self.assertNotEqual(services[0]['controllerKeyDigest'], services[1]['controllerKeyDigest'])
+        for key in ('list', 'retired', 'jobs', 'drained', 'ingress', 'enable'):
+            self.assertTrue((Path(cold['evidence']) / (key + '.json')).is_file())
         self.assertLess(self.calls.index(('cold', 'export')), self.calls.index(('seeded', 'prepare')))
         self.assertFalse({'check', 'enable'} & {action for _, action in self.calls})
         with self.assertRaisesRegex(ValueError, 'used'):
@@ -891,7 +969,7 @@ class ComparisonTests(unittest.TestCase):
                 self.command('prove', 'cold', grant='cold', after_fence=None)
             with self.assertRaisesRegex(ValueError, 'already requested'):
                 self.command('prove', 'cold', grant='cold', after_fence=None)
-            with self.assertRaisesRegex(ValueError, 'unchanged approval'):
+            with self.assertRaisesRegex(ValueError, 'fenced enrollment'):
                 self.command('prove', 'cold', grant='other', after_fence='Original')
             with self.assertRaisesRegex(ValueError, 'proof'):
                 self.command('handoff', 'cold', machine='1' * 64)
@@ -1176,6 +1254,7 @@ class ComparisonTests(unittest.TestCase):
 
     def test_worker_projection_rejects_unsafe_paths_and_oversized_files(self):
         timing = evidence.directory(self.root / 'timing')
+        (self.root / 'ingress').touch(mode=0o600)
         row = dict(submission='Id', digest='a' * 64, attempt='a' * 32, placement='host-a',
                    deadline=1234, state='complete', outcome='success', releases=1)
         service = SimpleNamespace(root=self.root, placement='host-a', db=Mock())

@@ -16,7 +16,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from dispatch import decode, encode, private
-from hetzner import comparison, evidence
+from hetzner import comparison, evidence, node
 from hetzner.cloud import Cloud, IDLE, LIFETIME, Resources, baseline, quote, rules
 from hetzner.evidence import write
 from hetzner.node import ENV, HELPERS, MODES, Host, inputs, pin
@@ -64,9 +64,16 @@ def plan(args, api):
                 'install the pilot binaries outside the repository')
         doc[name], doc[name + '_digest'] = str(binary), sha(regular(binary, 64 * 1024 * 1024))
     if args.paired:
+        require(args.seeded_repo is not None, 'supply a separate --seeded-repo for paired mode')
+        second = args.seeded_repo.resolve(strict=True)
+        require(second != repo and all(second not in Path(doc[name]).parents for name in ('mi', 'builder')),
+                'use separate fixture repositories and installations')
         doc.update(paired=True, timing=True, order=list(MODES),
-                   placements=['host-' + doc['name'] + '-' + mode for mode in MODES],
+                   seededRepo=str(second), kitDigest=info['hostChecksumsSha256'],
+                   placements=['host-' + mode for mode in MODES],
                    helpers={name: sha(regular(HERE / name, 16384)) for name in HELPERS})
+    else:
+        require(args.seeded_repo is None, '--seeded-repo requires --paired')
     inputs(doc)
     directory = ROOT / doc['name']
     directory.mkdir(mode=0o700)
@@ -74,6 +81,8 @@ def plan(args, api):
     state = dict(phase='preview', plan=doc, ids={}, removed=[])
     if args.paired:
         doc['controllers'] = {mode: key(evidence.directory(directory / mode), 'controller') for mode in MODES}
+        for mode in MODES:
+            evidence.directory(directory / mode / 'tmp')
         require(len({doc['admin'], *doc['controllers'].values()}) == 3, 'need distinct pilot keys')
         state['modes'] = {mode: dict(stage='new') for mode in MODES}
     else:
@@ -163,6 +172,7 @@ def prove(args, state, host, save):
     doc = state['plan']
     arm = state['modes'][args.mode] if doc.get('paired') else state
     if args.after_fence:
+        require(not doc.get('paired'), 'a fenced enrollment invalidates a paired trial')
         require(arm.get('proof') == 'requested' and 'fence' not in arm and arm.get('grant') == args.grant,
                 'only the first failed baseline with unchanged approval can be recovered')
     else:
@@ -172,6 +182,7 @@ def prove(args, state, host, save):
     require(preview['digest'] == args.grant and preview['baseline'] == doc['revision'],
             'review the exact pilot inputs first')
     if doc.get('paired'):
+        node.check_fixture(host.repo, doc['revision'])
         require(all(other.get('grant') != args.grant for mode, other in state['modes'].items()
                     if mode != host.mode), 'need a separate grant per mode')
     host.probe()
@@ -185,6 +196,12 @@ def prove(args, state, host, save):
     save()
     result = host.prove(args.grant)
     evidence.preserve(host.directory / 'proof.json', result)
+    if doc.get('paired'):
+        baseline = result['baseline']
+        enable = evidence.select(baseline, 'state enabled settled stale recovered diagnostics attempt')
+        enable['receipt'] = evidence.select(baseline['receipt'], 'submission attempt planDigest requestDigest '
+                                            'sourceDigest expires revision snapshot registrationDigest grantDigest')
+        evidence.preserve(host.directory / 'evidence' / 'enable.json', enable)
     observed = len(result['checks']) + int('fence' in arm)
     arm.update(proof='passed', count=max(arm['count'], observed))
     state['active'] = int(time.time())
@@ -282,6 +299,7 @@ def execute(args):
                     return summary(state)
                 require(arm['stage'] == 'ready', 'mode closed to new work')
                 require('registrationDigest' in arm, 'missing native registration pin')
+                require('ledgerDigest' in arm, 'missing original ledger pin')
                 host.validate_registration(arm['registration'])
                 host.registration_digest()
                 if args.command == 'handoff':
@@ -324,6 +342,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     preview = commands.add_parser('plan')
     preview.add_argument('--paired', action='store_true', help='sequential cold and seeded with private timing')
+    preview.add_argument('--seeded-repo', type=Path, help='second standalone copy of the same synthetic commit')
     for arg in ('candidate', 'marginal', 'builder', 'mi'):
         preview.add_argument('--' + arg, required=True, type=Path)
     preview.add_argument('--sums', required=True, help='Actions summary SHA-256 of SHA256SUMS')

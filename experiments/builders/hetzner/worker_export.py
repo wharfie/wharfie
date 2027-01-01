@@ -2,19 +2,37 @@
 
 import os
 import re
+import stat
 import time
 
 from dispatch import decode, encode, job_path, private
-from worker import OUTCOMES, regular, require
+from worker import OUTCOMES, regular, require, sha
 
 
 MAX_JOBS = 512  # 404 measured edits plus proofs, failures and fences
+MAX_UPLOADS = 128
 MAX_BYTES = 5 << 20
 POINTS = {
     'admit': set('admit validated reserved admitted'.split()),
     'execute': set('dispatch snapshot verified claim claimed stage staged create created start dependencies '
                    'cargo diagnostic cargoFinished detached remove removed cleaned settled'.split()),
 }
+
+
+def ledger_digest(root):
+    info = (private(root) / 'jobs.sqlite').lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
+            'wrong service ledger')
+    return sha(encode([info.st_dev, info.st_ino]))
+
+
+def uploads(root):
+    path = private(root) / 'ingress'
+    info = path.lstat()
+    require(info.st_uid == os.getuid() and not info.st_mode & 0o077, 'unsafe ingress journal')
+    raw = regular(path, 65 * MAX_UPLOADS)
+    require(re.fullmatch(rb'(?:[0-9a-f]{64}\n)*', raw), 'malformed ingress journal')
+    return raw.decode('ascii').splitlines()
 
 
 def sidecar(path, limit):
@@ -31,7 +49,9 @@ def sidecar(path, limit):
 def validate(root, placement, data):
     rows, files = data['jobs'], data['worker']
     require(isinstance(rows, list) and len(rows) <= MAX_JOBS and isinstance(files, dict)
-            and set(data) == {'jobs', 'worker'}, 'invalid worker export')
+            and set(data) == {'jobs', 'worker', 'ingress'} and isinstance(data['ingress'], list)
+            and len(data['ingress']) <= MAX_UPLOADS
+            and all(re.fullmatch('[0-9a-f]{64}', key) for key in data['ingress']), 'invalid worker export')
     attempts = {}
     for row in rows:
         job_path(root, row['submission'])
@@ -89,7 +109,7 @@ def collect(service):
     rows = [dict(row) for row in service.db.execute(
         'SELECT submission,attempt,digest,placement,deadline,state,outcome,releases '
         'FROM jobs ORDER BY submission LIMIT ?', (MAX_JOBS + 1,))]
-    data = dict(jobs=rows, worker={})
+    data = dict(jobs=rows, worker={}, ingress=uploads(root))
     validate(root, service.placement, data)
     for row in rows:
         for op in POINTS:

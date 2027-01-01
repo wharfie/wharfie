@@ -23,7 +23,20 @@ TOOLS = '/opt/wharfie/forge/experiments/builders'
 STATE = '/srv/wharfie/forge'
 ENV = dict(PATH='/usr/bin:/bin', LANG='C')
 MODES = ('cold', 'seeded')
-HELPERS = ('paired.sh', 'worker_export.py')
+HELPERS = ('paired.sh', 'worker_export.py', 'ingress.py')
+FIXTURE_TREE = '902f620d60dd62902ebb02c7c93438ebb8cd9fc5'
+
+
+def check_fixture(path, revision):
+    """Only the two-commit synthetic repository is eligible for a paired lease."""
+    def git(*args):
+        return subprocess.check_output(['/usr/bin/git', '--no-replace-objects', *args],
+                                       cwd=path, env=ENV, text=True).strip()
+
+    require((path / '.git').is_dir() and not (path / '.git').is_symlink()
+            and git('rev-parse', 'HEAD') == revision and git('rev-parse', 'HEAD^{tree}') == FIXTURE_TREE
+            and git('rev-list', '--count', 'HEAD') == '2' and not git('ls-tree', 'HEAD^')
+            and not git('status', '--porcelain', '--ignored'), 'expected clean, standalone synthetic fixture')
 
 
 def inputs(plan):
@@ -59,6 +72,9 @@ def inputs(plan):
                             for m in archive), 'need the matched timing kit')
         except tarfile.TarError:
             raise ValueError('invalid host kit') from None
+        require(info['hostChecksumsSha256'] == plan['kitDigest'], 'changed paired host kit')
+        for path in (plan['repo'], plan['seededRepo']):
+            check_fixture(Path(path), plan['revision'])
         pair.update(helpers)
     return {**pair, 'kit.tar.gz': kit,
             'kit.digest': info['hostChecksumsSha256'].encode(), 'install.sh': install}
@@ -114,7 +130,11 @@ class Host:
             # when the corresponding local controller directory is missing.
             self.directory = directory / mode
             self.state = state['modes'][mode]
-            self.plan = dict(self.plan, name=self.plan['name'] + '-' + mode)
+            # Names are scoped to a fresh native HOME. The dispatcher requires
+            # these exact placement labels for the synthetic experiment.
+            self.plan = dict(self.plan, name=mode)
+            if mode == 'seeded':
+                self.plan['repo'] = self.plan['seededRepo']
             self.root += '-' + mode
         self.repo = Path(self.plan['repo'])
         self.paired = self.directory / 'paired'
@@ -217,6 +237,8 @@ class Host:
             private(self.store)
         env = dict(ENV, HOME=str(self.directory), MI_HOME=str(self.store),
                    TMPDIR=os.environ.get('TMPDIR', '/tmp'))
+        if self.mode:
+            env['TMPDIR'] = str(private(self.directory / 'tmp'))
         return decode(subprocess.check_output([self.checked('mi'), 'builder', action, *args],
                                               cwd=self.repo, env=env, timeout=330))
 
@@ -295,7 +317,19 @@ class Host:
         preview = self.grant('preview')
         require(preview['digest'] == consent and preview['baseline'] == self.plan['revision']
                 and time.time() < self.lease['deadline'],
-                'selection changed or lease expired before the combined check')
+                'selection changed or lease expired after baseline' if self.mode
+                else 'selection changed or lease expired before the combined check')
+        if self.mode:
+            # trial-pair checks for exactly one approved baseline in the store.
+            receipt = baseline['receipt']
+            require(baseline['recovered'] is False and baseline['diagnostics'] == []
+                    and receipt['grantDigest'] == consent
+                    and receipt['registrationDigest'] == self.state['registrationDigest']
+                    and receipt['revision'] == self.plan['revision']
+                    and receipt['submission'] == first['submission'] and receipt['attempt'] == first['attempt']
+                    and receipt['requestDigest'] == first['digest'] and receipt['sourceDigest'] == first['source'],
+                    'wrong baseline receipt')
+            return dict(baseline=baseline, checks=[first], grant=consent, baselineSeconds=round(elapsed, 3))
         combined = time.monotonic()
         result = self.mi('check')
         require(result['state'] == 'passed' and result['settled'] is True and result['stale'] is False
@@ -339,7 +373,15 @@ print(json.dumps(dict(count=count, busy=busy)))
             grant = status.get('grant')
             require(grant is None or (grant['host'] == self.plan['name']
                     and grant['state'] not in ('active', 'pending')), 'unconfirmed grant closure')
-        self.check_pending()
+        pending = self.check_pending()
+        if self.mode and self.state.get('proof') == 'passed':
+            require('registrationDigest' in self.state, 'missing native registration pin')
+            require(grant is not None and grant['state'] == 'disabled'
+                    and grant['approvalDigest'] == self.state['grant']
+                    and grant['registrationDigest'] == self.state['registrationDigest']
+                    and status['capacity'] == dict(limit=2, held=0, queued=0, available=2),
+                    'unconfirmed original grant retirement')
+        return status, pending
 
     def check_pending(self):
         if self.mode:
@@ -356,11 +398,14 @@ print(json.dumps(dict(count=count, busy=busy)))
             job_path(self.paired, key)  # validate the opaque ID before displaying it
             raise ValueError('resolve pending native sends in the paired HOME before retiring: '
                              f'wharfie-builder ssh inspect --submission {key}')
+        return pending
 
     def ledger_script(self):
         config = {k: v for k, v in self.state['registration'].items()
                   if k not in ('schemaVersion', 'host', 'port', 'user', 'public_key')}
         cutoff = int(self.lease['deadline']) if self.plan.get('admitUntil') is True else None
+        pin = self.state.get('ledgerDigest')
+        require(pin is None or re.fullmatch('[a-f0-9]{64}', pin), 'invalid ledger pin')
         return f'''
 from pathlib import Path
 from dispatch import encode
@@ -368,13 +413,28 @@ from supervisor import Supervisor
 from host.register import drained
 from worker import require, sha
 root = Path("{self.root}")
+if {bool(pin)}:
+    import sys
+    sys.path.insert(0, '/opt/wharfie')
+    from worker_export import ledger_digest
+    require(ledger_digest(root) == "{pin}", "replaced pilot ledger")
 service = Supervisor(root)
 require(sha(encode(service.config)) == "{sha(encode(config))}" and getattr(service, 'admit_until', None) == {cutoff},
         "wrong pilot service")
 '''
 
     def check_ledger(self):
-        require(self.operator(self.ledger_script() + '\nprint("true")') is True, 'wrong service ledger')
+        digest = self.operator(self.ledger_script() + '''
+import sys
+sys.path.insert(0, '/opt/wharfie')
+from worker_export import ledger_digest
+print(encode(ledger_digest(root)).decode())
+''')
+        require(re.fullmatch('[0-9a-f]{64}', digest)
+                and self.state.get('ledgerDigest', digest) == digest
+                and all(digest != arm.get('ledgerDigest') for mode, arm in self.lease['modes'].items()
+                        if mode != self.mode), 'wrong service ledger')
+        self.state['ledgerDigest'] = digest
 
     def retire(self):
         # Pre-cutoff pilots saved the original exported profile separately.
@@ -389,7 +449,7 @@ require(sha(encode(service.config)) == "{sha(encode(config))}" and getattr(servi
         # Neither failure allows the caller to progress to deletion.
         controller_error = None
         try:
-            self.stop_sends()
+            self.closed_controller = self.stop_sends()
         except ValueError as error:
             controller_error = error
             raise

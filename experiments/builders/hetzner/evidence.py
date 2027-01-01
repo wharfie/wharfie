@@ -1,5 +1,6 @@
 """Publish only immutable qualifications and bounded timing observations."""
 
+import base64
 import os
 import tempfile
 
@@ -40,6 +41,43 @@ def preserve(path, value):
             and regular(path, len(data)) == data, 'conflicting private evidence')
 
 
+def identity(host):
+    """The portable service record excludes endpoint, paths and key material."""
+    plan, mode, state = host.plan, host.mode, host.state
+    public = base64.b64decode(plan['controllers'][mode].split()[1], validate=True)
+    profile = state['registration']
+    service = dict(kind='mi.builder.service.v1', kit=native.digest(plan['kitDigest']),
+                   placement=profile['placement'], after=None, controllerKeyDigest=sha(public),
+                   ledgerDigest=native.digest(state['ledgerDigest']),
+                   worker=sha(profile['profile']['destination'].encode()),
+                   profileDigest=sha(native.encode_sorted(profile)),
+                   qualificationDigest=sha(native.encode_sorted(host.lease['qualifications'][mode])))
+    if mode == 'seeded':
+        cold = host.lease['modes']['cold']
+        service.update(after=cold['registration']['placement'], afterLedgerDigest=cold['ledgerDigest'])
+    return service
+
+
+def select(value, keys):
+    return {k: value[k] for k in keys.split()}
+
+
+def retirement(host, drained, rows):
+    status, pending = host.closed_controller
+    root = directory(host.directory / 'evidence')
+    retired = select(status, 'enabled unresolved capacity')
+    retired['dispatcher'] = select(status['dispatcher'], 'current version revision installation builderProtocols')
+    retired['grant'] = select(status['grant'], 'host state protocol recipe registrationDigest approvalDigest')
+    require(pending == dict(kind='wharfie.builder.ssh.list', schemaVersion=1, jobs=[]), 'wrong native list')
+    preserve(root / 'service.json', identity(host))
+    preserve(root / 'retired.json', retired)
+    preserve(root / 'list.json', pending)
+    preserve(root / 'jobs.json', rows)
+    # Revocation can supersede a previous drain. Neither record may be rewritten.
+    name = 'revoked.json' if drained['state'] == 'revoked' else 'drained.json'
+    preserve(root / name, select(drained, 'state placement outstanding last_receipt_expiry'))
+
+
 def handoff(host, machine):
     lease, state = host.lease, host.state
     require(state.get('proof') == 'passed', 'need separate approved proof for this mode')
@@ -47,7 +85,10 @@ def handoff(host, machine):
     builder, mi = host.checked('builder'), host.checked('mi')
     status = host.mi('status')
     require(status['enabled'] is True and status['grant']['host'] == plan['name']
-            and status['grant']['state'] == 'active' and status['unresolved'] == [],
+            and status['grant']['state'] == 'active' and status['unresolved'] == []
+            and status['grant']['registrationDigest'] == state['registrationDigest']
+            and status['grant']['approvalDigest'] == state['grant']
+            and status['capacity'] == dict(limit=2, held=0, queued=0, available=2),
             'need an active settled grant')
     preview = host.grant('preview')
     require(preview['digest'] == state['grant'] and preview['baseline'] == plan['revision'],
@@ -55,20 +96,24 @@ def handoff(host, machine):
     host.check_pending()
     host.probe()
     root = directory(host.directory / 'evidence')
+    service = identity(host)
     header = dict(kind=native.TRIAL, schemaVersion=1, environment='independent-host',
                   driver='marginal', mode=host.mode, slots=2, machine=native.digest(machine),
-                  worker=sha(encode([lease['ids']['servers'], lease['pin']['fingerprint']])),
+                  worker=service['worker'],
                   client=plan['builder_digest'], placement=registration['placement'],
                   registrationDigest=state['registrationDigest'], project=plan['project'],
                   image=registration['profile']['image'], seed=registration.get('seed'),
                   qualification=lease['qualifications'][host.mode], complete=False, edits=[])
     native.validate(header)
+    preserve(root / 'service.json', service)
+    preserve(host.store / 'crew.json', dict(astra='fixture/tree0', opus='fixture/tree1'))
     preserve(root / 'qualification.json', header['qualification'])
     preserve(root / 'header.json', header)
     # Local operator metadata is deliberately separate from the trial.
     return dict(mode=host.mode, client=str(builder), mi=str(mi), repo=str(host.repo),
                 HOME=str(host.directory), MI_HOME=str(host.store), pairedHome=str(host.paired),
-                host=plan['name'], WHARFIE_BUILDER_TIMING='1', deadline=lease['deadline'],
+                 TMPDIR=str(private(host.directory / 'tmp')), approvalDigest=state['grant'],
+                 host=plan['name'], WHARFIE_BUILDER_TIMING='1', deadline=lease['deadline'],
                 evidence=str(root), qualification=str(root / 'qualification.json'),
                 header=str(root / 'header.json'), state=str(directory(root / 'state')),
                 worker=str(directory(root / 'worker')))
@@ -164,4 +209,5 @@ sys.stdout.buffer.write(collect(service))
         for relative, trace in client_files(host, row, records[key], source, state):
             preserve(client / relative, trace)
     preserve(root / 'qualification.json', host.lease['qualifications'][host.mode])
+    preserve(root / 'ingress.json', data['ingress'])
     return rows

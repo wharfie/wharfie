@@ -149,15 +149,26 @@ an admitted cancellation or a previous completion cannot authorize that step.
 
 ## Paired lease
 
-Use the same prerequisites and verified download, including `host/timing.py`
-and the matching native client. Have the trusted, separately installed
-Marginal dispatcher and its private measurement driver ready first. Use
-one stable opaque 64-lowercase-hex controller hash `MACHINE` across both
-runs and the independently observed reference. Verify physical separation.
+This opt-in mode is restricted to the synthetic registered project. Use
+the same prerequisites and verified download, including `host/timing.py`
+and the matching native client. Require a jointly qualified Marginal
+dispatcher with `mi builder trial-pair`. Verify its exact kit checksum and
+client hash before approving a lease. Use one stable opaque 64-lowercase-hex
+controller hash `MACHINE` across both runs and an independently observed
+[limited-local reference](../latency/native.md). Verify physical separation.
+Without that reference the CPU comparison remains pending.
+
+For this mode only, `REPO` and `SECOND` are two private standalone clones
+of the **same** clean, two-commit fixture: an empty root followed by just
+the five files in `experiments/builders/fixtures/marginal` at repository
+root (tree `902f620d60dd62902ebb02c7c93438ebb8cd9fc5`). Do not point
+either argument at the dispatcher development checkout. The plan and
+each enrollment recheck the fixture. The two fixed placement names
+`host-cold` and `host-seeded` live in separate, fresh client homes.
 
 ```sh
 python3 -I -B "$op" plan --paired --size cpx42 --source "$SOURCE" --candidate "$DIST" \
-    --sums "$SUMS" --marginal "$REPO" --mi "$MI" --builder "$BUILDER"
+    --sums "$SUMS" --marginal "$REPO" --seeded-repo "$SECOND" --mi "$MI" --builder "$BUILDER"
 ```
 
 Review both placements, private timing, separate controller keys, installer
@@ -178,29 +189,30 @@ python3 -I -B "$op" handoff --mode cold --machine "$MACHINE"
 
 `pair` saves the two actual qualification objects, checks the selected
 ledger and cutoff, imports and pins the native profile, then starts that
-supervisor and timer and probes without source. `prove` sends the same baseline and
-combined checks as the single-worker procedure. Keep these outside the
-measured sequence. The 15-minute idle watch begins with the first pairing;
+supervisor and timer and probes without source. In paired mode `prove`
+enrolls exactly **one** unmeasured baseline. The private trial driver
+requires an otherwise empty job history. The 15-minute idle watch begins with the first pairing;
 it continues **between modes**. A new mode gets no extra lease time.
 
 ### Dispatcher handoff and export
 
 `handoff` prints private JSON for the trusted owner. It runs no workload.
-Use `repo` as cwd, the absolute `mi`, `HOME` and `MI_HOME` for Marginal,
+Use `repo` as cwd, the absolute `mi`, `HOME`, `TMPDIR` and `MI_HOME` for Marginal,
 and the exact `client`, `pairedHome` (native HOME) and `host` for its
 already enabled grant. Propagate `WHARFIE_BUILDER_TIMING=1` to both native
 plan and check, only for the measurement. Keep the owner shell's HOME
 unchanged for `lease.py`. Never give reviewers the handoff or operator keys.
 
-Have that driver perform the [two-tree sequence and clocks](../latency/native.md#workload-and-clocks)
-with distinct opaque IDs and approvals. Use at most 404 measured edits
-and 512 total submissions per mode including fences, proofs and failures.
-Record every intent and reconcile by original ID. Join all processes before
-`finish`. In a new private trial file copy the object at `header`, fill in
-`edits` with the dispatcher's validated rows and set `complete` only after
-successful completion and reconciliation. Keep the original header intact.
-Never put the handoff itself, keys, grant store, filenames, logs, messages,
-source, entire HOME or spool in that file.
+The handoff installs the two synthetic crew routes in the dedicated store.
+After explicit authorization, use `mi builder trial-pair APPROVAL_DIGEST INDEX`
+with the handoff's `approvalDigest`, for each index from 0 through 11 in order.
+Each index launches two simultaneous checks. Save each successful JSON
+acknowledgement as `completed/INDEX.json` and the corresponding
+`MI_HOME/paired-INDEX/pair.json` as `pairs/INDEX.json` under `evidence`.
+Use private directories, exclusive files and `umask 077`. Preserve the
+first four edits separately from the 20 warm edits. Stop on any error;
+never rerun an index. Reconcile by original ID. Join all processes before
+`finish`. Each complete mode has 25 uploads including its baseline.
 
 ```sh
 python3 -I -B "$op" finish --mode cold
@@ -226,11 +238,21 @@ python3 -I -B "$n" bind "$SEEDED_TRIAL" --state "$SEEDED_STATE" --worker "$SEEDE
 python3 -I -B "$n" report "$PRIVATE/cold.bound" "$PRIVATE/seeded.bound"
 ```
 
-Only the qualification, header and allowlisted plan/check and admit/execute
-sidecars belong in `evidence/`. Missing observations stay missing. A
-repeated approval cannot supply two plan timings. Treat incomplete trials
-as pending. Keep failed work in the cost accounting; allocate the one
-observed bill, including idle and retention, once across both modes.
+For the generic commands above, build each trial from the saved `header`
+and the validated dispatcher rows following the [clock contract](../latency/native.md#workload-and-clocks).
+Prefer the matching private analyzer: use `cold/` and `seeded/` packet
+directories containing the respective `evidence/` contents. Alongside
+the header and timings, the operator saves `qualification.json`, `service.json`,
+`enable.json`, `retired.json`, `list.json`, `drained.json`, `jobs.json` and
+`ingress.json`. The last file counts hashes of `[submission, requestDigest]`
+before deduplication. The forced command refuses uploads if its ledger was
+replaced or its 128-entry journal cannot be appended. Verify one upload per
+expected request and the seeded record's `afterLedgerDigest` against cold.
+Exclude owner paths, keys, source, logs and the handoff from the packet.
+Require clean retirement through deletion. A `revoked.json`, late or duplicate
+upload, absent measurement or incomplete pair disqualifies a complete trial.
+Keep failed work in the accounting; allocate the one observed bill,
+including startup, idle and retention, once across both modes.
 
 ### Interrupted comparison
 
@@ -239,8 +261,8 @@ proof. Resume `preparing`, `importing` or `pairing` with the same `pair --mode â
 use `preview` for `ready`. Each mode has its own `profile.json`, `proof.json`,
 `paired/` and `dispatch/` under `<name>/<mode>/`. Use that mode's homes and
 the original binaries for `mi builder status`, `mi builder reconcile ID`
-and the native inspect/cancel procedure above, including `--mode` on any
-authorized `prove --after-fence`. Resume `closing` with `finish` or use
+and the native inspect/cancel procedure above. A fenced baseline invalidates
+the paired trial; `--after-fence` remains single-worker only. Resume `closing` with `finish` or use
 `down` to abandon further work. A lost reply never licenses a fresh send.
 
 On the VM, `/srv/wharfie/forge-{cold,seeded}` have separate ledgers,

@@ -9,7 +9,7 @@ flock -x 9
 test -s qualifications.json
 mode=$2
 [[ "$mode" = cold || "$mode" = seeded ]]
-name=$(cat name)-$mode
+name=$mode
 root=/srv/wharfie/forge-$mode
 tools=/opt/wharfie/forge/experiments/builders
 unit=wharfie-builder-$mode.service
@@ -21,6 +21,11 @@ worker() {
 }
 profile() {
     runuser -u builder -- head -c 8193 "$root/profile.json"
+}
+ledger() {
+    local identity
+    identity=$(stat -c '[%d,%i]' "$root/jobs.sqlite")
+    printf '%s' "$identity" | sha256sum | cut -d' ' -f1
 }
 
 case "$1" in
@@ -81,22 +86,29 @@ if [[ "$1" = prepare ]]; then
         worker "$tools/host/register.py" export "$name" --root "$stage/service" \
             --output "$stage/service/profile.json" >/dev/null
         runuser -u builder -- mkdir -m 0700 "$stage/service/timing"
+        runuser -u builder -- install -m 0600 /dev/null "$stage/service/ingress"
         runuser -u builder -- mv -T "$stage/service" "$root"
         runuser -u builder -- rmdir "$stage"
     fi
-    touch "$mode.published"
+    if [[ ! -e "$mode.published" ]]; then
+        ledger > "$mode.tmp"
+        mv -T "$mode.tmp" "$mode.published"
+    fi
+    test "$(cat "$mode.published")" = "$(ledger)"
     profile
     exit 0
 fi
 
 test -f "$mode.published"
 test -s "$root/jobs.sqlite"
+pin=$(ledger)
+test "$(cat "$mode.published")" = "$pin"
 systemctl --quiet enable --now "wharfie-drain-$mode.timer"
 systemctl --quiet enable --now "$unit"
 for ((i=0; i<90; ++i)); do
     if worker "$tools/supervisor.py" "$root" status | grep -q '"state":"accepting"'; then
-        printf 'restrict,command="/usr/bin/python3 -E -s -B %s/supervisor.py %s exchange" %s\n' \
-            "$tools" "$root" "$(cat "$mode.pub")" > "$key.tmp"
+        printf 'restrict,command="/usr/bin/python3 -E -s -B /opt/wharfie/ingress.py %s %s" %s\n' \
+            "$root" "$pin" "$(cat "$mode.pub")" > "$key.tmp"
         chmod 0644 "$key.tmp"
         mv -T "$key.tmp" "$key"
         exit 0
