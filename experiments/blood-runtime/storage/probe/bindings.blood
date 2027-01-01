@@ -1,0 +1,81 @@
+namespace storage
+
+// The producer is overwritten, then goes out of scope before SQLite steps.
+priv fn bind_payload(s: Stmt) needs { Sql } {
+    let bytes: Vec<u8> = Vec.filled(64, 65)
+    bytes[1] = 0
+    bytes[63] = 255
+    assert Sql.bind(s, 1, bytes) == OK
+    for i in 0..bytes.len() { bytes[i] = 90 }
+    assert bytes[63] == 90
+}
+
+priv fn bindings() needs { Sql, std.sys.Clock, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let db = open_db(c":memory:", CREATE)?
+    defer { assert Sql.close(db) == OK }
+    let rc: i32 = 0
+    let invalid = Sql.prepare(db, c"SELECT FROM", mut rc)
+    assert invalid is .None
+    assert rc == 1 && Sql.error(db) == 1
+    // With DQS disabled an unknown quoted identifier is not a string.
+    let quoted = Sql.prepare(db, c"SELECT \"not_a_column\"", mut rc)
+    assert quoted is .None
+    assert rc == 1 && Sql.error(db) == 1
+
+    let s = prepare(db, c"SELECT ?1, ?2, ?3, ?4, ?5, ?6")?
+    assert Sql.bind_int(s, 7, 0) == 25 // SQLITE_RANGE
+    bind_payload(s)
+    let empty: Vec<u8> = []
+    assert Sql.bind(s, 2, empty) == OK
+    assert Sql.bind_int(s, 3, 42) == OK
+    assert Sql.bind_null(s, 3) == OK
+    assert Sql.bind_int(s, 4, std.i64.MIN) == OK
+    assert Sql.bind_int(s, 5, std.i64.MAX) == OK
+    assert Sql.bind_int(s, 6, 9007199254740993) == OK
+    assert Sql.step(s) == ROW
+    let short: Vec<u8> = Vec.filled(63, 99)
+    assert Sql.kind(s, 0) == 4
+    assert Sql.copy_blob(s, 0, mut short) == -1
+    for i in 0..short.len() { assert short[i] == 99 }
+    let out: Vec<u8> = Vec.filled(64, 0)
+    assert Sql.copy_blob(s, 0, mut out) == 64
+    assert Sql.kind(s, 1) == 4 && Sql.copy_blob(s, 1, mut short) == 0
+    assert Sql.kind(s, 2) == 5
+    assert Sql.text(s, 2) is .None
+    assert Sql.integer(s, 3) == std.i64.MIN
+    assert Sql.integer(s, 4) == std.i64.MAX
+    assert Sql.integer(s, 5) == 9007199254740993
+    assert complete(s) == DONE
+    // Only the Blood-owned copy is valid after finalization.
+    assert out[0] == 65 && out[1] == 0 && out[63] == 255
+    for i in 2..63 { assert out[i] == 65 }
+    // Both results require SQLite allocations. text() finalizes each statement.
+    let kept = text(db, c"SELECT printf('computed: %lld', 9007199254740993)")?
+    assert text(db, c"SELECT printf('computed: %lld', 9007199254740994)")? == "computed: 9007199254740994"
+    assert kept == "computed: 9007199254740993"
+
+    assert scalar(db, c"SELECT sqlite_compileoption_used('OMIT_LOAD_EXTENSION')")? == 1
+    assert scalar(db, c"SELECT sqlite_compileoption_used('THREADSAFE=1')")? == 1
+    assert scalar(db, c"SELECT sqlite_compileoption_used('DQS=0')")? == 1
+    // Use the same conditional write for the last valid advance and exhaustion.
+    seed(db)?
+    exec(db, c"BEGIN IMMEDIATE")?
+    exec(db, c"UPDATE authority SET epoch=9223372036854775806")?
+    exec(db, c"UPDATE history SET epoch=9223372036854775806")?
+    exec(db, c"UPDATE cursor SET epoch=9223372036854775806")?
+    assert advance(db, std.i64.MAX - 1, 7, 11)?
+    exec(db, c"COMMIT")?
+    assert scalar(db, c"SELECT epoch FROM authority")? == std.i64.MAX
+    exec(db, c"BEGIN IMMEDIATE")?
+    assert !advance(db, std.i64.MAX, 11, 22)?
+    assert scalar(db, c"SELECT epoch FROM authority")? == std.i64.MAX
+    assert scalar(db, c"SELECT count(*) FROM history")? == 2
+    std.sys.Stdio.write_out("exhausted changes=${Sql.changes(db)}\n")?
+    report(db)?
+
+    let version = Sql.version().to_str() ?? fail Failure { op: "version", code: -1 }
+    let source = Sql.source().to_str() ?? fail Failure { op: "source", code: -1 }
+    let wall = std.sys.Clock.wall().ns
+    let mono = std.sys.Clock.now()
+    std.sys.Stdio.write_out("sqlite $version $source\nclocks $wall $mono\n")?
+}

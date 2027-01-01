@@ -5,6 +5,14 @@ card below for the decision you need to change; follow its callers only as
 far as the task requires. `test/` mirrors `src/`; process deaths live in
 `test/recovery/`. Put fixtures beside their consumers.
 
+**Node orchestration is maintenance-only.** No new scheduling, ledger,
+execution, recovery or coordinator behavior, including via shared modules.
+For repairs, cite the existing guarantee, a specific regression case, the
+owner and release impact. JS/TS authoring, activity adapters and transport,
+packaging and build tools remain active. Split mixed changes. Start new
+engine behavior with a conformance case and implement it independently in
+Rust and Blood. See the [routing rules](docs/architecture/dual-engine-plan.md#freeze-and-baseline).
+
 | Task | Start here |
 | --- | --- |
 | IDs, wire formats, manifest rules | [contracts](docs/agents/contracts.md) |

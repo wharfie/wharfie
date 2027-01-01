@@ -1,0 +1,129 @@
+namespace storage
+
+// One tiny fixture, not an engine schema. The three independently readable
+// tables must survive as one prefix, including the winning writer's identity.
+priv fn seed(db: Db) needs { Sql } fails { Failure } {
+    exec(db, c"BEGIN IMMEDIATE")?
+    exec(db, c"CREATE TABLE authority(slot INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, owner INTEGER NOT NULL) STRICT")?
+    exec(db, c"CREATE TABLE history(epoch INTEGER PRIMARY KEY, owner INTEGER NOT NULL) STRICT")?
+    exec(db, c"CREATE TABLE cursor(slot INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, owner INTEGER NOT NULL) STRICT")?
+    exec(db, c"INSERT INTO authority VALUES(1,1,7)")?
+    exec(db, c"INSERT INTO history VALUES(1,7)")?
+    exec(db, c"INSERT INTO cursor VALUES(1,1,7)")?
+    exec(db, c"COMMIT")?
+}
+
+priv fn observe(db: Db) -> (i64, i64) needs { Sql } fails { Failure } {
+    let s = prepare(db, c"SELECT epoch,owner FROM authority WHERE slot=1")?
+    assert Sql.step(s) == ROW
+    let epoch = Sql.integer(s, 0)
+    let owner = Sql.integer(s, 1)
+    assert complete(s) == DONE
+    (epoch, owner)
+}
+
+// This is the only path to advancing the fixture. Comparison happens in the
+// UPDATE under the writer lock; a prior SELECT is deliberately insufficient.
+priv fn advance(db: Db, epoch: i64, owner: i64, actor: i64) -> bool needs { Sql } fails { Failure } {
+    assert Sql.autocommit(db) == 0
+    let s = prepare(db, c"UPDATE authority SET epoch=epoch+1,owner=?3 WHERE slot=1 AND epoch=?1 AND owner=?2 AND epoch<9223372036854775807")?
+    assert Sql.bind_int(s, 1, epoch) == OK
+    assert Sql.bind_int(s, 2, owner) == OK
+    assert Sql.bind_int(s, 3, actor) == OK
+    assert complete(s) == DONE
+    if Sql.changes(db) == 0 {
+        exec(db, c"ROLLBACK")?
+        assert Sql.autocommit(db) == 1
+        return false
+    }
+    assert Sql.changes(db) == 1
+    exec(db, c"INSERT INTO history SELECT epoch,owner FROM authority")?
+    assert Sql.changes(db) == 1
+    exec(db, c"UPDATE cursor SET (epoch,owner)=(SELECT epoch,owner FROM authority) WHERE slot=1")?
+    assert Sql.changes(db) == 1
+    assert Sql.autocommit(db) == 0
+    true
+}
+
+priv fn reject_stale(db: Db) needs { Sql, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let (epoch, owner) = observe(db)?
+    let prior = epoch - 1
+    exec(db, c"BEGIN IMMEDIATE")?
+    assert !advance(db, prior, owner, 99)?
+    std.sys.Stdio.write_out("refused epoch $prior $owner changes=${Sql.changes(db)}\n")?
+    exec(db, c"BEGIN IMMEDIATE")?
+    assert !advance(db, epoch, 99, 99)?
+    std.sys.Stdio.write_out("refused owner $epoch 99 changes=${Sql.changes(db)}\n")?
+    // A blanket refusal would also leave the file unchanged. Prove the next
+    // exact pair advances all three tables, then discard only that advance.
+    exec(db, c"BEGIN IMMEDIATE")?
+    assert advance(db, epoch, owner, 99)?
+    report(db)?
+    exec(db, c"ROLLBACK")?
+    assert Sql.autocommit(db) == 1
+    std.sys.Stdio.write_out("rolled back\n")?
+}
+
+priv fn report(db: Db) needs { Sql, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    assert text(db, c"PRAGMA integrity_check")? == "ok"
+    let s = prepare(db, c"SELECT 1,slot,epoch,owner FROM authority UNION ALL SELECT 2,epoch,epoch,owner FROM history UNION ALL SELECT 3,slot,epoch,owner FROM cursor ORDER BY 1,2")?
+    defer { assert Sql.finish(s) == OK }
+    let rc = Sql.step(s)
+    while rc == ROW {
+        for i in 0..4 { assert Sql.kind(s, i.to_i32()) == 1 }
+        let line = "${Sql.integer(s, 0)} ${Sql.integer(s, 1)} ${Sql.integer(s, 2)} ${Sql.integer(s, 3)}\n"
+        std.sys.Stdio.write_out(line)?
+        rc = Sql.step(s)
+    }
+    assert rc == DONE
+}
+
+// A one-byte rendezvous, never a timing guess. At a cut the test driver
+// keeps the pipe open without sending another byte and kills this process.
+priv fn gate(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+    let input = std.bytes.Bytes.new()
+    assert std.sys.Stdio.read_in_max(mut input, 1)? == 1
+    assert (input.to_str() ?? "") == "G"
+}
+
+priv fn race(db: Db, actor: i64, before: bool, delay: bool) needs { Sql, std.sys.Stdio, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let (epoch, owner) = observe(db)?
+    let begin = prepare(db, c"BEGIN IMMEDIATE")?
+    try { gate("ready $actor $epoch $owner")? } catch {
+        e => {
+            assert Sql.finish(begin) == OK
+            fail e
+        }
+    }
+    let start = std.sys.Clock.now()
+    let rc = complete(begin)
+    let elapsed = std.sys.Clock.now() - start
+    if before && rc == BUSY {
+        assert Sql.autocommit(db) == 1
+        std.sys.Stdio.write_out("busy $actor $elapsed\n")?
+        return
+    }
+    // The after-cut driver releases a BUSY contender only once COMMIT has
+    // returned. Retry BEGIN, never the observation or the conditional write.
+    let retries: i32 = 0
+    while rc == BUSY && retries < 3 {
+        assert Sql.autocommit(db) == 1
+        if retries == 0 { gate("retry $actor $epoch $owner $elapsed")? }
+        retries = retries + 1
+        rc = complete(prepare(db, c"BEGIN IMMEDIATE")?)
+    }
+    if rc != DONE { fail Failure { op: "begin", code: rc } }
+    if !advance(db, epoch, owner, actor)? {
+        std.sys.Stdio.write_out("stale $actor\n")?
+        return
+    }
+    // Spill uncommitted pages into the main file to force journal recovery.
+    assert Sql.flush(db) == OK
+    if before { gate("before $actor")? }
+    if delay { gate("holding $actor")? }
+    exec(db, c"COMMIT")?
+    assert Sql.autocommit(db) == 1
+    if !before { gate("after $actor")? }
+    std.sys.Stdio.write_out("ack $actor\n")?
+}
