@@ -83,6 +83,10 @@ describe('direct product edges', () => {
       ['probe.rs', 'use wharfie_app::codec;'],
       ['probe.rs', 'fn check() { wharfie_resident::replay(); }'],
       ['probe.rs', 'include!("../../test/helpers/codec.rs");'],
+      ['probe.rs', '#[path = r"../../sdk/rust/src/json.rs"] mod json;'],
+      ['probe.rs', '#[path = r#"../../sdk/rust/src/finite.rs"#] mod finite;'],
+      ['probe.rs', 'include!(r##"../../sdk/rust/src/json.rs"##);'],
+      ['probe.rs', 'include_bytes!(r"../../sdk/rust/src/json.rs");'],
       ['Cargo.toml', 'codec = { path = "../../sdk/rust" }'],
       ['Cargo.toml', 'resident = { package = "wharfie-resident" }'],
       ['probe.blood', 'import engines.blood.codec'],
@@ -110,6 +114,7 @@ describe('direct product edges', () => {
         'conformance/v1/driver/witness.go':
           'import (\n "os/exec"\n "encoding/json"\n)',
         'conformance/v1/check.rs': 'use std::io; use serde_json::Value;',
+        'conformance/v1/reader.rs': '#[path = r#"check.rs"#] mod check;',
         'conformance/v1/probe.blood': 'import std.ffi',
         'conformance/v1/probe.c': '#include <stdio.h>\n#include "local.h"',
         'conformance/v1/local.h': '',

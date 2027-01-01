@@ -40,8 +40,9 @@ admission leaves IDLE 1, so the first worker must acknowledge ACTIVE 2.
   list below names values in order, each wrapped with its exact coordinates.
 * The numbered histories below are prefixes of the manifest event arrays.
   At every read or refusal require **no change** in history, work, holds,
-  authority, marker counts or payloads attributable to that command.
-  A replay still maps once. No second owner or duplicate run may appear.
+  [private authority including sessionDigest](observations.md#authority-session),
+  marker counts or payloads attributable to that command. A replay still
+  maps once. No second owner or duplicate run may appear.
 
 ## Success actions
 
@@ -55,7 +56,7 @@ admission leaves IDLE 1, so the first worker must acknowledge ACTIVE 2.
 | kill-reap, replace-B, inspect-wait | SIGKILL and reap worker before consumption. Replace A by B. Inspect as above, still history 4, ACTIVE E, same original schedule, even if overdue. |
 | wrong-epoch, reinspect-wait | Attempt takeover with E+1 (not current) → 4 `STALE_EPOCH`. Inspect the unchanged WAITING prefix at ACTIVE E. |
 | owner-active, reinspect-owner | Ordinary worker without takeover → 4 `OWNER_ACTIVE`. Inspect unchanged again; still no dispatch. |
-| takeover | Use **observed E**. Require worker receipt and committed new ACTIVE epoch E+1. Check retained D in history even if firing is immediate. No activity before the original eligibility instant. |
+| takeover | Use **observed E**. Require worker receipt and committed new ACTIVE epoch E+1 with a new session. Check retained D in history even if firing is immediate. No verify activity before the original eligibility instant. |
 | await-terminal | Inspect COMPLETED verify at ACTIVE E+1. History 8, exactly one fire, `D ≤ F ≤ J`, no work, both outcomes, no live group. Exactly two releases, initializers, starts and synced entries, capture then verify, distinct attempt IDs and fences, capture at E and verify at E+1. |
 | output | Confirmed output → snapshot COMPLETED, lastSequence 8, values `[A(P),T,V]`, terminal `{type:"completed",result:V}`. Save privately. Check both paths, sizes and digests separately from `stable`. |
 | drain, inspect-idle, delete | Drain E+1, observe receipt and worker exit 0. Inspect COMPLETED, IDLE E+1 and no helpers. Unlink P and sync its parent. |
@@ -72,24 +73,87 @@ Inspect WAITING while the committed hook is paused (no writer lock).
 The capture, cleanup, kill, replacement, refusals, reads and takeover
 must all fit before the original D; never pause or reset that clock.
 
-Use `timing[trial]` for both delays. `before` and `after` use real
-clocks: require the takeover commit strictly before D and strictly after D
-respectively. For `after` hold the successor offline past D. Observe the
-commit time at the authority boundary or bracket it using the invocation
-and receipt; inconclusive brackets don't establish order. `due-minus-one`,
-`due`, `due-plus-one` use a controlled wall clock, fixed at S for the first
-worker, then set to D−1, D, D+1 respectively before takeover. Force an
-eligibility observation at each offset in `passesFromDueMs`, in order.
+Use `timing[trial]` and `dispatch` for both delays. With a free slot,
+require one fire and verify dispatch within **10 seconds monotonic** of
+the later of takeover commit and original eligibility. Measure commit at
+the authority boundary or conservatively bracket it by invocation and
+acknowledgement. Check event and actual release times, never infer from
+later inspection. Use L=2000 ms on PRs. `timer-replay-60` repeats with
+L=60000 before promotion; changing delay changes plan and revision.
+
+### First eligible decision
+
+At takeover use the retained timer immediately. If early, the wake target
+is the original D; if already due, process it on the first scheduling
+pass. The first eligible decision must fire exactly once and proceed to
+verify without any new delay, even when claim and start commit separately.
+The 10 s bound alone cannot distinguish a fresh 2 s wait.
+
+In instrumented trials record the actual scheduling decisions from
+acquisition through dispatch, including the first pass, before any sleep.
+Bind each observation to the worker epoch, timer ID and retained head;
+record sampled eligibility time, original due, and whether it defers
+(with next wake target) or fires (with committed fire sequence). Require
+no defer beyond D, no eligible no-op and no reset between fire and release.
+An eventual history without these observations is insufficient. Release
+uses the external dispatch proof below, without internal hooks.
+
+`due-minus-one`, `due`, `due-plus-one` use a controlled wall clock,
+fixed at S for the first worker, then set to D−1, D, D+1 respectively
+before takeover. Force an eligibility observation at each offset in
+`passesFromDueMs`, in order.
 At D−1 require one unchanged pass,
 no fire/verify, then advance to D. At D and D+1 require eligibility on that
 first pass. Keep time fixed through dispatch. Require F and J equal to the
 eligible clock in controlled trials.
 
-With a free slot, require one fire and verify dispatch within **10 seconds
-monotonic** after both takeover and eligibility (the later boundary). Check
-event and actual release times, never infer from later inspection. No
-restart-relative interval. Use L=2000 ms on PRs. `timer-replay-60` repeats
-with L=60000 before promotion; changing delay changes plan and revision.
+### Real dispatch proof
+
+For **both** real trials on **each** build, record O immediately before
+invoking the takeover process, R at its flushed acquisition receipt, and X
+at the externally observed exec of the verified `verify` image, before app
+code. Identify the PID by matching launch, exact physical start and entry.
+Use one host monotonic clock. Correlate S and D to that clock by bracketing
+real Unix time with monotonic readings on the same host, before and after
+the interval. Include timestamp precision and sampling uncertainty. Never
+start the stopwatch at R, at a later inspect or when a worker reports ready.
+
+* `before`: after reinspection, keep the successor offline until at least
+  S+L/2. Require `S+L/2 ≤ O ≤ R ≤ D−L/4` on that common timeline. Thus
+  at least 500 ms remain at acknowledgement in the short case and at most
+  1000 ms remain at invocation. The takeover commits strictly before D.
+* `after`: keep the successor offline until **O > D**. Still require
+  the original WAITING prefix through both refusals. The takeover commits
+  strictly after D.
+* `original-dispatch`: in addition to `D ≤ F ≤ J` and no early release,
+  require `max(0, D−O) ≤ X−O < L` in **each** trial. In particular, even
+  the overdue PR case must dispatch in **less than 2000 ms** from O.
+  Include startup, acquisition and any polling; no subtraction for setup
+  after O. Apply the independent 10 s bound as well.
+
+Use worst-case interval endpoints to prove the inequalities (e.g. earliest
+X ≥ latest D and latest X − earliest O < L). A clock step, missed exec,
+unschedulable bracket or inconclusive bound fails the trial; no retries
+or rounding into a pass. Use a warm, otherwise idle runner with the locked
+files staged before O and enough CPU to acknowledge in the window from
+50% to 75% of L. This tests a full restart delay, not a millisecond latency
+target. Intentional offline holding is not a watchdog failure.
+
+### Dispatch controls
+
+Use the manifest's `dispatch.controls` offsets in ms from S on a common
+synthetic timeline, L=2000. Require the judge to accept `dispatch-before`
+and `dispatch-after` as complete traces (O, R, F, J, X respectively).
+For each separately, `reset-dispatch` keeps S, D, O, R, the original
+WAITING row and all observations through acquisition fixed. Move F to
+R+L and shift the fire-and-later suffix by that delta, including J, X, the
+actual fired time in T and all dependent projections, outputs and
+observations. Model a new wait until R+L before the first eligible pass;
+the worker still finishes correctly inside 10 s. Keep all IDs, results
+and ordering valid.
+Check `original-due` first, then the measured `original-dispatch` bound
+before pass diagnostics. Both variants must fail first at
+`original-dispatch`, never a timeout, missing observation or changed D.
 
 ## Lost-start-01
 

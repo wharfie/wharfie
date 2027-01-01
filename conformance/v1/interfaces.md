@@ -88,15 +88,19 @@ one on completion) and these three fields:
 ### Reads and refusals
 
 `authority` in inspect contains only `state` and `epoch`, **not** proof of
-liveness. Killed owners stay ACTIVE or DRAINING as last committed.
+liveness. Compare it to those two fields of the
+[private authority observation](observations.md#authority-session).
+Never return `sessionDigest` on a public channel. Killed owners stay
+ACTIVE or DRAINING as last committed.
 An ordinary worker refuses either state with `OWNER_ACTIVE`. Takeover
 requires an inspected matching epoch in one of these states; refuse IDLE,
 wrong epoch or changed authority predecessor with `STALE_EPOCH`. Compare
 the entire captured authority (state, epoch and private session) under
 the writer lock on acquisition/replacement. Read the latest run prefixes
 under that lock: an intervening fire alone does not change the authority.
-On acquisition or replacement
-increment epoch by one for each new authority. Successful replacement is
+On acquisition or replacement increment epoch by one and install a new
+private session. Entering DRAINING keeps it; release to IDLE clears it.
+Successful replacement is
 ACTIVE, even after an interrupted drain. See [stopped coordinators](../../docs/guides/rust-operations.md#recover-a-stopped-coordinator).
 Never automatically replace on age, disconnect or ambiguous commit. Reject
 overflow. Recheck the exact active session, app, epoch, revision, run head,
@@ -166,11 +170,11 @@ first. It never relaxes the acceptance schema.
 
 | Exit | Classes and trigger |
 | --- | --- |
-| 2 | `USAGE` malformed argv; `CONSENT` any missing, altered, repeated or misplaced output confirmation; `MAPPER` rejected argv, invalid reply or mapper exit; `DESCRIPTOR` malformed declaration, version or codec; `SETTINGS` invalid or missing worker setting |
+| 2 | `USAGE` malformed operator argv; `CONSENT` any missing, altered, repeated or misplaced output confirmation; `MAPPER` rejected suffix, invalid reply, mapper failure or mapper timeout; `DESCRIPTOR` malformed declaration, version or codec; `SETTINGS` invalid or missing worker setting |
 | 3 | `NOT_FOUND` absent store or run on read |
 | 4 | `CONFLICT` changed named request; `STALE_EPOCH` wrong expected epoch/state on takeover or drain; `OWNER_ACTIVE` worker without required takeover |
 | 5 | `UNSUPPORTED` unsupported profile, capability or operation; `WRONG_STORE` foreign, ambiguous, incompatible or wrong revision root |
-| 6 | `INTEGRITY` changed bytes or incomplete/corrupt read; `IO` unavailable storage, sync failure or watchdog failure |
+| 6 | `INTEGRITY` changed bytes or incomplete/corrupt read; `IO` unavailable storage, sync failure or failure of the host watchdog itself |
 
 No private framework fields, fence, path, actor, argument echo, exception
 text, transcript, raw input or log in any public diagnostic or document.
@@ -253,6 +257,55 @@ the summary and final value are intact.
 Pass private sentinels in path, malformed input, child stderr and operator
 environment. Check redaction also on errors. No uploading private evidence.
 
+### Usage-01
+
+Use the exact `probes["usage-01"].argv` arrays in [schedules](schedules.json)
+after argv[0], with normal substitutions, valid pins and settings. Each
+`invoke` must give **exit 2, empty stdout, `USAGE` + LF on stderr** before
+descriptor lookup, mapper, CLI fallback, store access or acquisition.
+Check `flag-order` (JSON flag first), `duplicate-name`, `duplicate-json`,
+`duplicate-slots` (even identical repeats), `name-alias` (`-n`),
+`unknown-flag`, `missing-separator` and `padded-epoch` (`01`). Missing
+`--` is operator syntax; once present, the opaque suffix belongs to the
+mapper. The separate output-consent precedence still applies.
+
+`check-unchanged` compares an independent before/after snapshot of the
+private root, its bytes and membership, authority, work, holds, runs and
+witness journals. A fresh empty root stays empty with null store and
+authority. No initialization, admission, epoch, activity, helper left
+alive, marker or scratch residue. Check both streams exactly, including
+absence of the input and private sentinels. For descriptor and usage
+refusals no app role may launch; for mapper refusals observe only the
+mapper role. Do not use the failing operator as the sole observer.
+
+### Mapper-01
+
+Use the manifest's `start` command through `--` inclusive; replace its
+entire suffix with `probes["mapper-01"].suffix[trial]`. Use an offline
+fresh root. Observe the actual mapper argv and process boundary; the
+operator must neither consume suffix flags nor decode and repair bytes.
+
+| Trial | Suffix and result |
+| --- | --- |
+| `zero`, `multiple`, `empty`, `relative` | No tokens, two distinct absolute paths P and Q, one zero-byte token, or the literal `relative`, respectively. Reject each. |
+| `path-4095`, `path-4096`, `path-4097` | Expand `path:n` to `/` + n−3 ASCII `x` bytes + `é` (UTF-8 `c3 a9`). Accept 4095 and 4096 bytes; reject 4097, even though it fits in 4096 characters. |
+| `invalid-utf8` | Pass `hex:2fc328` as one raw Linux argv element, bytes `2f c3 28`, not hex text or a replacement character. Reject. |
+| `timeout` | Pass P to an independently locked mapper variant which stays alive without a reply. Enforce the engine's five-second monotonic mapper limit. Reject. |
+
+For each invalid suffix require a single mapper, empty stdout and exit 2.
+For `timeout` observe the live silent mapper through its deadline from
+launch, then engine termination and reaping of its group before refusal.
+Use a separate driver watchdog; a driver kill, setup failure or leaked
+child is not a passing timeout probe. The operator gives **exit 2, empty
+stdout, `MAPPER` + LF** for all seven refusals, including deadline
+expiry (not `IO`). Require `check-unchanged`.
+
+For both accepted lengths use the exact UTF-8 bytes as data; never open
+or normalize the path. Require one valid mapper reply, EOF and clean
+exit; fresh start receipt, then `inspect-ready` with the original path
+in the private input, READY capture, history 1, IDLE 1, one ACTIVITY row,
+no attempt or marker. These two trials stop before any worker starts.
+
 ### Settings-01
 
 For `worker` on READY/IDLE and `takeover` on the killed WAITING owner
@@ -284,7 +337,8 @@ A combined program must isolate even constructors and language startup hooks.
   no NUL); do not normalize or test existence. Success: one framed
   `{"processVersion":1,"input":{"path":P}}`, EOF and exit 0. Invalid argv:
   empty stdout and exit 2. Repeatable before admission, including after
-  deletion. Terminate within five seconds, including children.
+  deletion. Enforce a five-second deadline including children; on expiry
+  stop and reap the group as in [mapper-01](#mapper-01).
 * `activity`: no arguments. Only mode and the explicitly declared
   `WHARFIE_SETTING_WITNESS` supplied from the worker's environment (absolute
   private witness directory, same path bound for the trial). No settings in
@@ -347,8 +401,9 @@ first. Four-byte unsigned big-endian length 1..1,048,576 then exactly
 that many UTF-8 bytes. No greeting, delimiter, acknowledgement or padding.
 Bound length before allocating. Handle split headers, partial reads/writes,
 coalesced frames and backpressure concurrently in both directions; never
-wait for stdin EOF to answer or exit. Write sequentially to **both** pipes
-and regular files, no seeking, TTY or append-position assumptions. For
+wait for stdin EOF to answer or exit. Handlers must write sequentially to
+**both** pipes and regular files, no seeking, TTY or append-position
+assumptions. An engine may select one stdout transport. For
 regular-file stdout read through final size after group exit; temporary end
 while running is not completion. Stderr is never evidence.
 
@@ -362,9 +417,59 @@ frames / 9 MiB raw including terminal but excluding prefixes. Neither counts
 host frames. No effect traffic. Exit 0 even on valid failure. Logs never
 authorize work; a pipe write is not durable acknowledgement (ADR 0022).
 
-Feed a valid start one byte at a time, keeping stdin open; repeat with
-regular-file output and a backpressured pipe. Require the same complete
-result and exit. For `failed` and `protocol-failed` emit one such terminal
+#### Successful wire trials
+
+Each of `split`, `regular-file` and `backpressure` requires **two**
+independently observed legs in the order in `probes["wire-01"]` in
+[schedules](schedules.json). Use a locked, valid witness variant with
+the usual capture and verify semantics, journal and entry rules. Generate
+large bodies in memory. No engine flag, adapter or proxy can stand in
+for the real launch or consume the protocol on the engine's behalf.
+
+1. `direct-handler` tests the component alone in a disposable protocol
+   fixture, with its own synthetic IDs, fence, P containing A, and empty
+   journals. No actual work request or production start is replayed.
+   Send a valid capture start one byte at a time over a pipe, leave
+   stdin open through exit, and use the specified `directStdout`. Require
+   one initializer and entry, one complete sequence-1 `completed` for
+   that attempt with `A(P)`, no extra bytes, EOF, exit 0 and group exit.
+2. `fresh` starts a separate **engine** trial with fresh journals and A
+   at its own P. Run the actual start, worker and reads in the schedule.
+   The engine chooses its normal transport. Observe the real endpoint at
+   exec and the bytes and boundaries of writes externally, including the
+   length prefix. Match them to the delivered start and retained terminal.
+   Require the component behavior below on capture even if the engine
+   buffers the entire result. Never require a file-only engine to offer
+   a pipe or vice versa. A direct test alone cannot qualify the engine.
+
+| Trial | Endpoint and observations required on both legs |
+| --- | --- |
+| `split` | Direct stdout is a pipe. Write the **component** length in two writes (1 then 3 bytes), then the valid body in at least two nonempty writes. Observe the partial header and partial body before their respective remainders. Coalesced reads are legal; splitting only the host start is insufficient. |
+| `regular-file` | Direct stdout is an initially empty regular file. Pause between body fragments while the leader is alive. Observe the short prefix, resume and verify final contents after group exit. On an engine pipe require the same incomplete then complete delivery. Neither temporary file end nor a short pipe read is terminal. |
+| `backpressure` | Use a 1,048,576-byte valid terminal body, filling with legal JSON whitespace **inside** the object after `{`, not extra bytes after the frame. For the direct pipe bound capacity below the frame, delay draining until the writer demonstrably blocks or returns a short write/EAGAIN, then drain concurrently. On an engine pipe likewise observe pressure and resumed progress; on a regular file observe incremental growth through the full frame. No truncation, duplicated bytes or deadlock. |
+
+Use the same header and body fragmentation for all three capture probes. Observe
+the native fd kind and partial writes independently of handler claims;
+keep any deliberate pause shorter than the stalled-I/O limit. Do not
+infer backpressure from payload size alone. Pressure is proved on a pipe,
+not inferred from file growth.
+
+For each engine leg require the normal [operator streams](#operator):
+fresh READY receipt, ACTIVE worker at E, WAITING inspection at history 4
+with verified capture and sole timer work. Replace A with B at P before
+D. `inspect-completed` requires COMPLETED verify, ACTIVE E, no waiting
+timer. Use the [success history and outputs](timer-replay-01.md#success-actions)
+with **both** attempts at E, no takeover. Require all eight events with
+one original fire, `D ≤ F ≤ J`, no early release, exact `[A(P),T,V]`
+and completed terminal on confirmed output. Observe two real starts,
+initializers and synced entries in order, both matching terminals, EOF,
+clean group exits, verified settlements and no extra work. Drain and
+inspect IDLE E. A correct handler reply followed by engine rejection,
+uncertainty or a wrong projection fails.
+
+#### Failed and malformed wire trials
+
+For `failed` and `protocol-failed` emit one such terminal
 at capture with sequence 1, `error` equal to
 `{"code":"probe","name":"Probe","message":"failed","details":{}}`
 and clean exit. Require FAILED at capture, history 4 ending in FAILED,
