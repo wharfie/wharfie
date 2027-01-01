@@ -102,6 +102,7 @@ pub(super) fn run(raw: &[OsString]) -> Result<()> {
     let directory = root::directory(&root);
     let app = Application {
         stage: stage.clone(),
+        handoff: Arc::default(),
         workflow: match &action {
             Action::Start(id, ..) => id.to_string(),
             _ => String::new(),
@@ -143,6 +144,7 @@ pub(super) fn run(raw: &[OsString]) -> Result<()> {
                 &mut db,
                 stage.clone(),
                 directory.join("attempts"),
+                app.handoff.clone(),
                 takeover,
             )?;
             reply("worker", json!({"epoch":worker.epoch()}))?;

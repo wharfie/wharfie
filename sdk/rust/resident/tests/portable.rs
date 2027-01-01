@@ -33,6 +33,8 @@ const CONFIRM: &str = "--confirm-sensitive-output";
 mod cuts;
 #[path = "portable/identity.rs"]
 mod identity;
+#[path = "portable/storage.rs"]
+mod storage;
 
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))

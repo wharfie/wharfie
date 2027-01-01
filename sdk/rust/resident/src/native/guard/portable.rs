@@ -24,6 +24,7 @@ use rustix::{
     process::{Pid, Signal, getpgid, kill_process, kill_process_group},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, File},
@@ -338,6 +339,16 @@ fn acknowledge(mut channel: &UnixStream) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "portable-test", debug_assertions))]
+fn delivered(channel: &UnixStream) -> Result<()> {
+    // Only exchange can observe a stalled pipe. One large frame can keep
+    // making progress for longer than GRACE before the final ACK arrives.
+    channel.set_read_timeout(Some(PATIENCE))?;
+    acknowledge(channel)?;
+    channel.set_read_timeout(Some(GRACE))?;
+    Ok(())
+}
+
 pub(crate) fn guard() -> Result<()> {
     let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     channel.set_read_timeout(Some(PATIENCE))?;
@@ -381,6 +392,7 @@ pub(crate) fn guard() -> Result<()> {
     let mut transcript = transcript.persist_noclobber(&path)?;
     let mut frame = Vec::new();
     codec::write(&mut frame, &body)?;
+    let observed = Sha256::new().chain_update(&frame);
     stage.recheck()?;
     let result = pipes.run(Some(Delivery {
         channel: &mut channel,
@@ -389,19 +401,41 @@ pub(crate) fn guard() -> Result<()> {
         attempt,
     }));
     transcript.sync_all()?;
-    let (_, exit) = result?;
+    let (response, exit) = result?;
+    // The exchange returned only after writing the entire start, seeing
+    // the last complete response and EOF, and reaping the group. Seal those
+    // actual bytes, not a reread of either file in the attempts directory.
+    let seal = observed
+        .chain_update(response)
+        .chain_update(codec::canonical(&exit))
+        .finalize();
     let mut receipt = tempfile::NamedTempFile::new_in(".")?;
     serde_json::to_writer(&mut receipt, &exit)?;
     receipt.as_file().sync_all()?;
     receipt.persist_noclobber(path.with_extension("exit"))?;
     File::open(".")?.sync_all()?;
+    // A dead owner cannot receive the seal. Its replacement never accepts
+    // the loose copy, even with an apparently successful exit receipt.
+    let _ = channel.write_all(&seal);
     Ok(())
+}
+
+/// One in-process slot, consumed exactly once after joining the launch.
+/// The ledger and any capture use the very bytes checked against the guard.
+#[derive(Default)]
+pub(crate) struct Handoff(Mutex<Option<(Vec<u8>, Value)>>);
+
+impl Handoff {
+    pub fn take(&self) -> Result<(Vec<u8>, Value)> {
+        self.0.lock().unwrap().take().context("missing guard proof")
+    }
 }
 
 pub(crate) struct External {
     pub stage: Arc<Stage>,
     pub directory: PathBuf,
     pub setting: String,
+    pub handoff: Arc<Handoff>,
 }
 
 struct Prepared<'a> {
@@ -551,7 +585,10 @@ impl Runner for External {
     }
 }
 
-pub(crate) fn finished(directory: &Path, fence: &str) -> Result<(Vec<u8>, Value)> {
+fn finished(directory: &Path, fence: &str, channel: &mut UnixStream) -> Result<(Vec<u8>, Value)> {
+    let mut seal = [0; 32];
+    channel.read_exact(&mut seal)?;
+    ensure!(channel.read(&mut [0])? == 0, "extra guard traffic");
     let path = directory.join(transcript_name(fence));
     let file = stage::open(&path)?;
     ensure!(super::is_released(&file), "busy reporter");
@@ -566,6 +603,12 @@ pub(crate) fn finished(directory: &Path, fence: &str) -> Result<(Vec<u8>, Value)
     ensure!(facts.len() <= 1024, "oversized receipt");
     let mut exit = codec::parse(&facts)?;
     codec::keys(&exit, &["leaderExitCode", "stdoutEnded", "groupExited"])?;
+    let actual: [u8; 32] = Sha256::new()
+        .chain_update(&bytes)
+        .chain_update(codec::canonical(&exit))
+        .finalize()
+        .into();
+    ensure!(actual == seal, "changed guard evidence");
     // Only reached after a successful wait for this attempt's own guard.
     exit["reporterStopped"] = json!(true);
     Ok((bytes, exit))
@@ -577,6 +620,7 @@ impl Launch for Prepared<'_> {
             .stage
             .recheck()
             .context(crate::portable::Refusal::Integrity)?;
+        stage::private(Path::new(&self.host.setting))?;
         (&self.channel).write_all(&[1])?;
         acknowledge(&self.channel)
     }
@@ -593,7 +637,7 @@ impl Launch for Prepared<'_> {
             acknowledge(&self.channel)?;
             crate::portable::control::delivery("mid-header", start)?;
             self.channel.write_all(&[1])?;
-            acknowledge(&self.channel)?;
+            delivered(&self.channel)?;
         }
         #[cfg(all(feature = "portable-test", debug_assertions))]
         let withheld = crate::portable::control::withhold(start)?;
@@ -601,16 +645,93 @@ impl Launch for Prepared<'_> {
         #[cfg(all(feature = "portable-test", debug_assertions))]
         ensure!(!withheld, "unconfirmed exit");
         let fence = start["fencingToken"].as_str().context("missing fence")?;
-        let (bytes, exit) = finished(&self.host.directory, fence)?;
-        Ok(evidence::verify(start, &bytes, &exit)?
+        let (bytes, exit) = finished(&self.host.directory, fence, &mut self.channel)?;
+        let event = evidence::verify(start, &bytes, &exit)?
             .context("foreign evidence")?
-            .event)
+            .event;
+        let mut slot = self.host.handoff.0.lock().unwrap();
+        ensure!(slot.is_none(), "unconsumed guard proof");
+        *slot = Some((bytes, exit));
+        Ok(event)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    #[test]
+    fn the_final_delivery_ack_allows_slow_progress_but_not_a_stall() -> Result<()> {
+        let mut reply = tempfile::NamedTempFile::new()?;
+        let body = json!({"protocol":"wharfie.activity","protocolVersion":1,
+            "attemptId":"a","type":"completed","sequence":1,"result":null});
+        codec::write(&mut reply, &codec::canonical(&body))?;
+        for stall in [false, true] {
+            let (mut owner, mut channel) = UnixStream::pair()?;
+            owner.set_read_timeout(Some(GRACE))?;
+            let (reader, input) = io::pipe()?;
+            let (out, writer) = io::pipe()?;
+            nonblocking(&input)?;
+            nonblocking(&out)?;
+            let mut cmd = if stall {
+                let mut cmd = Command::new("/bin/sleep");
+                cmd.arg("30");
+                cmd
+            } else {
+                // Drain 64 KiB at a time, faster than the inactivity bound
+                // but much slower than a single five-second ACK deadline.
+                let mut cmd = Command::new("/bin/sh");
+                cmd.arg("-ec")
+                    .arg(
+                        r#"for i in 1 2 3 4 5 6 7 8; do
+                            sleep 1
+                            dd bs=65536 count=1 iflag=fullblock of=/dev/null status=none
+                        done
+                        exec cat "$1""#,
+                    )
+                    .arg("slow-reader")
+                    .arg(reply.path());
+                cmd
+            };
+            let mut child = cmd.stdin(reader).stdout(writer).process_group(0).spawn()?;
+            drop(cmd);
+            let ack = thread::spawn(move || -> Result<Duration> {
+                for _ in 0..2 {
+                    acknowledge(&owner)?;
+                    owner.write_all(&[1])?;
+                }
+                let start = Instant::now();
+                delivered(&owner)?;
+                Ok(start.elapsed())
+            });
+            let start = Instant::now();
+            let result = exchange(
+                &child,
+                Some(File::from(OwnedFd::from(input))),
+                &mut File::from(OwnedFd::from(out)),
+                Some(Delivery {
+                    channel: &mut channel,
+                    frame: vec![0; 8 * 65536],
+                    transcript: &mut tempfile::tempfile()?,
+                    attempt: "a",
+                }),
+            );
+            drop(channel);
+            let (status, alone) = reap_group(&mut child, GRACE)?;
+            let elapsed = ack.join().unwrap();
+            ensure!(alone);
+            if stall {
+                ensure!(result.unwrap_err().to_string() == "stalled transfer");
+                ensure!(!status.success() && elapsed.is_err());
+                ensure!((GRACE..GRACE + Duration::from_secs(2)).contains(&start.elapsed()));
+            } else {
+                ensure!(status.success() && elapsed? > GRACE);
+                ensure!(result? == (fs::read(reply.path())?, true));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn invalid_log_or_early_eof_cannot_buy_a_silent_handler_another_minute() -> Result<()> {

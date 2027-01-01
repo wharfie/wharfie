@@ -4,6 +4,7 @@ pub(crate) struct Worker {
     owner: Authority,
     stage: Arc<Stage>,
     directory: PathBuf,
+    handoff: Arc<Handoff>,
 }
 
 struct Submission {
@@ -27,6 +28,7 @@ impl Worker {
         db: &mut Ledger,
         stage: Arc<Stage>,
         directory: PathBuf,
+        handoff: Arc<Handoff>,
         takeover: Option<i64>,
     ) -> Result<Self> {
         let d = &stage.descriptor;
@@ -60,13 +62,10 @@ impl Worker {
         let runs = members(&tx).context(Refusal::Integrity)?;
         let owner = prior.acquire(&tx)?;
         for name in runs {
-            let mut h = checked(&tx, d, &name)?;
-            prior.check_history(&h)?;
+            // These are still the predecessor's live attempts. Replacing
+            // them and the authority row is one indivisible transaction.
+            let mut h = checked_for(&tx, d, &name, &prior)?;
             if h.claimed || matches!(h.run.phase, Phase::Started) {
-                ensure!(
-                    h.run.epoch == prior.row.epoch && !prior.row.is_idle(),
-                    Refusal::Integrity
-                );
                 h.publish(&tx, Change::Abandon, &[], owner.row.epoch, now()?)?;
             }
         }
@@ -75,6 +74,7 @@ impl Worker {
             owner,
             stage,
             directory,
+            handoff,
         })
     }
 
@@ -306,7 +306,7 @@ impl Worker {
             self.settle(db, run, &report, None)?;
             return Ok(());
         };
-        let (bytes, exit) = finished(&self.directory, &report.fence)?;
+        let (bytes, exit) = self.handoff.take()?;
         let verified = crate::portable::evidence::verify(&run.start_frame()?, &bytes, &exit)?
             .context(Refusal::Integrity)?;
         ensure!(

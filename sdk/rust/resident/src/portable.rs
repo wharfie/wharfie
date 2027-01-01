@@ -69,6 +69,7 @@ impl std::error::Error for Refusal {}
 struct Application {
     stage: Arc<Stage>,
     workflow: String,
+    handoff: Arc<guard::Handoff>,
 }
 
 impl Host for Application {
@@ -93,6 +94,7 @@ impl Host for Application {
             stage: self.stage.clone(),
             directory: root.join("attempts"),
             setting,
+            handoff: self.handoff.clone(),
         }))
     }
 

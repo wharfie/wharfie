@@ -1,7 +1,7 @@
 //! No call to Ledger::open, including on an apparent first use. That entry
 //! point may recover, initialize or upgrade an embedded Cargo store.
 use super::*;
-use crate::portable::stage;
+use crate::{native::program::file_id, portable::stage};
 use rustix::{
     fs::{FlockOperation, flock},
     io::retry_on_intr,
@@ -9,7 +9,7 @@ use rustix::{
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::PathBuf,
 };
 
@@ -108,7 +108,7 @@ fn regular(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn probe(dir: &Path, id: &Identity) -> Result<()> {
+fn probe(dir: &Path, id: &Identity, access: &Access) -> Result<()> {
     stage::private(dir)?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -130,31 +130,93 @@ fn probe(dir: &Path, id: &Identity) -> Result<()> {
     regular(&dir.join("binding"))?
         .take(4097)
         .read_to_end(&mut marker)?;
+    ensure!(marker.len() <= 4096, Refusal::Store);
     let record = codec::parse(&marker)?;
     ensure!(
         record["identity"] == identity(id) && record["state"] == "ready",
         Refusal::Store
     );
     let path = dir.join("ledger");
-    regular(&path)?;
-    // The ownership and DDL pages are immutable for this schema. Probe
-    // those *only* without journal processing, even for a hot foreign DB.
-    // Never read a run this way. A normal locked connection follows.
-    let mut uri = String::from("file:");
-    for byte in path.as_os_str().as_encoded_bytes() {
-        use std::fmt::Write;
-        write!(&mut uri, "%{byte:02x}")?;
+    // Reject empty and WAL stores before even a read-only SQLite open can
+    // clean up a journal or create a sidecar. The two format bytes never
+    // change in this DELETE-mode schema. Page count and change counter do.
+    let mut format = [0; 2];
+    regular(&path)?.read_exact_at(&mut format, 18)?;
+    ensure!(format == [1, 1], Refusal::Store);
+    let start = Instant::now();
+    loop {
+        // Never use immutable=1 on a live database. Take a real SQLite
+        // snapshot so readers wait out an exclusive writer, including a
+        // growing commit that has written page 1 but not the new pages.
+        let result = readonly(&path).and_then(|db| verify_owner(&db, id, &record));
+        let needs_rollback = result.as_ref().err().is_some_and(|error| {
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+                == Some(rusqlite::ErrorCode::ReadOnly)
+        });
+        if !needs_rollback || !matches!(access, Access::Query | Access::Writer) {
+            return result;
+        }
+        if preview_rollback(dir, id, &record)? {
+            return Ok(());
+        }
+        // Another opener completed or started recovery during the copy.
+        // Discard the entire preview and go back through SQLite locking.
+        ensure!(start.elapsed() < WAIT, Refusal::Io);
     }
-    uri.push_str("?immutable=1");
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW
-        | OpenFlags::SQLITE_OPEN_URI;
-    let db = Connection::open_with_flags(uri, flags)?;
+}
+
+fn readonly(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(WAIT)?;
+    db.execute_batch("PRAGMA query_only=ON")?;
+    Ok(db)
+}
+
+fn verify_owner(db: &Connection, id: &Identity, record: &Value) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let digest = schema(&tx)?;
     ensure!(
-        record == json!({"identity":identity(id),"schemaDigest":schema(&db)?,"state":"ready"}),
+        *record == json!({"identity":identity(id),"schemaDigest":digest,"state":"ready"}),
         Refusal::Store
     );
-    bound(&db, id)
+    check(&tx, id)
+}
+
+// The committed authority revision is part of the ownership proof. A hot
+// journal can cover that page too: neither its uncommitted bytes nor the
+// external marker alone suffice. Let the same SQLite pager roll back only
+// a private copy, checking both source file identities across the copy.
+fn preview_rollback(dir: &Path, id: &Identity, record: &Value) -> Result<bool> {
+    let ledger = dir.join("ledger");
+    let journal = dir.join("ledger-journal");
+    let mut db = regular(&ledger)?;
+    let mut rollback = match regular(&journal) {
+        Ok(file) => file,
+        Err(_) if !journal.try_exists()? => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let before = (file_id(&db.metadata()?), file_id(&rollback.metadata()?));
+    let copy = tempfile::Builder::new()
+        .prefix("wharfie-recovery-")
+        .tempdir_in("/tmp")?;
+    let path = copy.path().join("ledger");
+    io::copy(&mut db, &mut File::create_new(&path)?)?;
+    let mut log = File::create_new(copy.path().join("ledger-journal"))?;
+    io::copy(&mut rollback, &mut log)?;
+    drop(log);
+    if !fs::symlink_metadata(&ledger).is_ok_and(|m| file_id(&m) == before.0)
+        || !fs::symlink_metadata(&journal).is_ok_and(|m| file_id(&m) == before.1)
+    {
+        return Ok(false);
+    }
+    let preview = open_query_only(&path, WAIT)?;
+    verify_owner(&preview, id, record)?;
+    Ok(true)
 }
 
 fn bound(db: &Connection, id: &Identity) -> Result<()> {
@@ -239,7 +301,7 @@ fn connect(
         return Ok(None);
     }
     let dir = directory(root);
-    probe(&dir, id).context(Refusal::Store)?;
+    probe(&dir, id, &access).context(Refusal::Store)?;
     drop(guard);
     let path = dir.join("ledger");
     // Only the already-proven owner's operator can recover a hot journal.
@@ -257,15 +319,7 @@ fn connect(
             db
         }
         #[cfg(all(feature = "portable-test", debug_assertions))]
-        Access::Observer => {
-            let db = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
-            db.busy_timeout(WAIT)?;
-            db.execute_batch("PRAGMA query_only=ON")?;
-            db
-        }
+        Access::Observer => readonly(&path)?,
     };
     check(&db, id)?;
     Ok(Some(Ledger(db, id.clone(), None, Default::default())))

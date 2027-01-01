@@ -43,17 +43,26 @@ Only the worker needs `WHARFIE_SETTING_WITNESS`. Never use an installed
 application root or run a handler to check whether it is executable.
 
 `scheduler::coordinate` prepares a trusted guard before claim. The owner
-checks the live control channel before claim and again before STARTED. Follow
+checks the live control channel and private settings directory before
+claim and again before STARTED. Follow
 `ledger/portable/worker.rs` for epoch/session fencing, then
 `native/guard/portable.rs` for the single release after STARTED. A dead
 owner stays ACTIVE or DRAINING. Inspect first; after confirming owner
 death use an explicit takeover with that epoch. A lost claim requeues
 with a new generation. A lost start blocks, even if the independent
-guard finishes. `ledger/portable/history.rs` verifies the retained start,
+guard finishes. The guard sends a digest of the delivered start, ordered
+response bytes and exit facts over its private socket. Only the matching
+bytes go to the ledger and pre-cleanup capture. A live claim or start
+must belong to the current non-IDLE epoch; takeover checks it against
+the predecessor in the replacement transaction.
+`ledger/portable/history.rs` verifies the retained start,
 physical transcript, exit facts and projected rows on readback. The private
 admission retains the original store, epoch and session; the current
-session clears on IDLE. `ledger/portable/root.rs` proves ownership before
-operator journal recovery. The external reader refuses a hot journal. Never
+session clears on IDLE. `ledger/portable/root.rs` checks the whole binding
+and takes a locked read-only SQLite snapshot. If rollback is necessary,
+the operator first checks schema, binding and committed authority revision
+on a private copy of the database and journal. The external reader
+refuses a hot journal. Never
 recover a result from a loose file. Confirmed output contains application
 data; keep it and private observations out of logs and artifacts.
 

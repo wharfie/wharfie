@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     Runner,
-    native::guard::portable::finished,
+    native::guard::portable::Handoff,
     portable::{Refusal, codec, descriptor::Descriptor, stage::Stage},
 };
 use rusqlite::TransactionBehavior::Immediate;
@@ -57,6 +57,12 @@ impl Authority {
 
     fn check_history(&self, h: &History) -> Result<()> {
         ensure!(h.run.epoch <= self.row.epoch, Refusal::Integrity);
+        if h.claimed || matches!(h.run.phase, Phase::Started) {
+            ensure!(
+                !self.row.is_idle() && h.run.epoch == self.row.epoch,
+                Refusal::Integrity
+            );
+        }
         let receipt = &h.data["receipt"];
         if receipt["admissionEpoch"] == self.row.epoch
             && let Some(session) = &self.session
@@ -175,10 +181,14 @@ fn members(db: &Connection) -> Result<Vec<String>> {
 }
 
 fn checked(db: &Connection, d: &Descriptor, name: &str) -> Result<History> {
+    checked_for(db, d, name, &Authority::read(db, &d.id)?)
+}
+
+fn checked_for(db: &Connection, d: &Descriptor, name: &str, owner: &Authority) -> Result<History> {
     let h = History::load(db, d, name)
         .context(Refusal::Integrity)?
         .context(Refusal::NotFound)?;
-    Authority::read(db, &d.id)?.check_history(&h)?;
+    owner.check_history(&h)?;
     Ok(h)
 }
 
