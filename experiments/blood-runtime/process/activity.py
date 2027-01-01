@@ -1,0 +1,144 @@
+"""External fixture, run by the guard with only the attempt's three streams."""
+
+import os
+
+# Deliberately observable module initialization, even without a byte of input.
+fd = os.open("../init", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+os.write(fd, f"{os.getpid()}\n".encode())
+os.fsync(fd)
+os.close(fd)
+
+import json
+from pathlib import Path
+import select
+import signal
+import stat
+import sys
+import time
+
+
+def mark(name, data=b"1"):
+    with (root / name).open("xb") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def barrier(name):
+    while not (root / name).exists():
+        time.sleep(.005)
+
+
+def read(size):
+    data = bytearray()
+    while len(data) < size:
+        piece = os.read(0, min(3071, size - len(data)))
+        if not piece:
+            break
+        data.extend(piece)
+    return data
+
+
+def send(kind, seq, **fields):
+    obj = dict(protocol="wharfie.activity", protocolVersion=1, type=kind,
+               attemptId="attempt-1", sequence=seq, **fields)
+    data = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode()
+    header = len(data).to_bytes(4, "big")
+    for part in [header[:1], header[1:3], header[3:], data[:5], data[5:]]:
+        view = memoryview(part)
+        while view:
+            view = view[os.write(1, view):]
+        time.sleep(.003)
+
+
+def still_open():
+    # Both EOF and an extra host byte make the read end readable.
+    assert not select.select([0], [], [], .02)[0]
+
+
+root = Path("..")
+case = (root / "case").read_text()
+assert sys.flags.isolated and sys.flags.no_site
+assert Path.cwd().name == "scratch" and stat.S_IMODE(Path.cwd().stat().st_mode) == 0o700
+assert os.umask(0o077) == 0o077
+assert Path("/proc/self/environ").read_bytes() == b"WHARFIE_NATIVE_MODE=activity\0"
+assert {p.name for p in Path("/proc/self/fd").iterdir() if p.exists()} == {"0", "1", "2"}
+assert os.readlink("/proc/self/fd/2") == "/dev/null"
+assert stat.S_ISFIFO(os.fstat(0).st_mode)
+assert (stat.S_ISREG if (root / "file").exists() else stat.S_ISFIFO)(os.fstat(1).st_mode)
+assert os.getpgrp() == os.getpid() and os.getsid(0) == os.getppid()
+assert (root / "synced").exists()
+mark("isolated")
+
+prefix = read(1) + read(3) + read(12)
+length = int.from_bytes(prefix[:4], "big")
+assert len(prefix) == 16 and 131072 < length <= 1048576
+mark("prefix")
+if case == "partial":
+    barrier("read-rest")
+stream = prefix + read(length - 12)
+if case in ("partial", "unacknowledged"):
+    # The guard must close the writer, never repair or re-send an ambiguous frame.
+    stream += read(1048577 - len(stream))
+mark("received", stream)
+if case == "partial":
+    assert len(stream) < length + 4
+    sys.exit(0)
+assert len(stream) == length + 4
+start = json.loads(stream[4:])
+assert start["input"] == "a" * 131072 and start["type"] == "start"
+assert start["attemptId"] == "attempt-1"
+due = start["deadlineUnixMs"]
+assert due == int((root / "synced").read_text())
+if case != "unacknowledged":
+    still_open()
+mark("entry", str(due).encode())
+
+if case in ("stuck", "watchdog", "leftover"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if not os.fork():
+        mark("helper", f"{os.getpid()} {os.getpgrp()}".encode())
+        time.sleep(60)
+        mark("escaped")
+        os._exit(1)
+    barrier("helper")
+    if case != "leftover":
+        time.sleep(60)
+        sys.exit(1)
+
+if case == "oversize":
+    os.write(1, (1048577).to_bytes(4, "big"))
+    time.sleep(60)
+    sys.exit(1)
+if case == "truncated":
+    os.write(1, b"\0\0\0\x08{")
+    sys.exit(0)
+
+send("log", 1, level="info", message="x" * 65536 + "✓", fields={})
+if case == "finish":
+    barrier("finish")
+if case in ("cancel", "crossed"):
+    header = read(4)
+    size = int.from_bytes(header, "big")
+    assert 0 < size <= 4096
+    cancel = read(size)
+    mark("delivered", header + cancel)
+    assert json.loads(cancel) == {
+        "protocol": "wharfie.activity", "protocolVersion": 1, "type": "cancel",
+        "attemptId": "attempt-1",
+        "reason": {"code": "stop", "name": "Cancel", "message": "stop", "details": {}},
+    }
+if case == "cancel":
+    # A cancellation accepted before expiry still owns grace across it.
+    while time.time_ns() // 1_000_000 <= due:
+        time.sleep(.005)
+    still_open()
+    send("cancelled", 2, error=json.loads(cancel)["reason"])
+else:
+    if case != "unacknowledged":
+        still_open()
+    send("completed", 2, result=2)
+if case == "trailing":
+    os.write(1, b"!")
+if case == "nonzero":
+    sys.exit(17)

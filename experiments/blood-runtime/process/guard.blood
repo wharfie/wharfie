@@ -1,0 +1,163 @@
+namespace supervision
+
+priv fn activity(input: i32, output: i32, sink: i32) -> u8 needs { Os } {
+    if Os.setpgid(0, 0) != 0 || Os.chdir(c"scratch") != 0 { return 101 }
+    if Os.dup2(input, 0) != 0 || Os.dup2(output, 1) != 1 || Os.dup2(sink, 2) != 2 { return 102 }
+    // Bound regular stdout too. Two maximum frames and one trailing byte.
+    if Os.limit(1, 2097161) != 0 || Os.close_range(3, std.u32.MAX, 0) != 0 { return 103 }
+    let _ = Os.exec(c"/usr/bin/python3", c"-ISB", c"../activity.py", c"WHARFIE_NATIVE_MODE=activity")
+    104
+}
+
+priv struct Attempt {
+    writer: i32
+    deadline: i64
+    stop: i64
+    ack: bool = false
+    lost: bool = false
+    interrupt: Interruption = .None
+    interrupted: i64 = 0
+    term: i64 = 0
+    killed: i64 = 0
+    leader_status: i32 = -1
+    reaped: i32 = 0
+    empty: bool = false
+    failed: bool = false
+}
+
+priv fn observe_owner(control: i32, mut a: Attempt) needs { Os } {
+    if a.lost { return }
+    let byte = std.bytes.Bytes.zeroed(1)
+    let buf = byte.slice_mut(0, 1)
+    let n = Os.read(control, mut buf)
+    if n == -11 || n == -4 { return }
+    if n == 1 && !a.ack && (byte.to_str() ?? "") == "S" {
+        a.ack = true
+        if !save(c"ack", "1") { a.failed = true }
+        return
+    }
+    if n != 0 { a.failed = true }
+    a.lost = true
+    if !a.ack {
+        // No complete-delivery latch: even a whole frame might be in flight.
+        let _ = Os.close(a.writer)
+        a.writer = -1
+    }
+    if !save(c"lost", "${Os.ms(0)}") { a.failed = true }
+}
+
+priv fn interrupt(mut a: Attempt) needs { Os } {
+    if a.interrupt != .None { return }
+    let now = Os.ms(0)
+    if now >= a.deadline {
+        a.interrupt = .Expired
+    } else if a.ack && exists(c"authorized") {
+        a.interrupt = .Cancel
+        if !relay(a.writer) { a.failed = true }
+    } else {
+        return
+    }
+    a.interrupted = now
+    a.stop = Os.ms(1) + 5000
+    if !save(c"interruption", "$now") { a.failed = true }
+}
+
+// waitid(WNOWAIT) leaves the leader pinning the group number until after
+// the last group signal. Even a clean leader may have left running helpers.
+priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { Os } {
+    let exiting = false
+    while !a.failed && !wire.invalid {
+        observe_owner(control, mut a)
+        if !wire.terminal { interrupt(mut a) }
+        let had_terminal = wire.terminal
+        receive(output, mut wire, a.interrupt, false)
+        if !had_terminal && wire.terminal && a.stop > Os.ms(1) + 5000 {
+            a.stop = Os.ms(1) + 5000
+        }
+        let seen = Os.waitid(pid, 16777221) // WNOWAIT | WNOHANG | WEXITED
+        if seen == pid {
+            exiting = true
+            break
+        }
+        if seen < 0 && seen != -4 { a.failed = true }
+        if Os.ms(1) >= a.stop { break }
+        pause()
+    }
+    if !exiting {
+        a.term = Os.ms(0)
+        let _ = Os.signal(-pid, 15)
+        let end = Os.ms(1) + 100
+        while Os.ms(1) < end { pause() }
+    }
+    a.killed = Os.ms(0)
+    let rc = Os.signal(-pid, 9)
+    if rc < 0 && rc != -3 { a.failed = true }
+    if a.writer >= 0 { let _ = Os.close(a.writer) }
+}
+
+priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { Os } {
+    let end = Os.ms(1) + 2000
+    while Os.ms(1) < end {
+        let status: i32 = -1
+        let child = Os.wait(-1, mut status, 1) // WNOHANG, including adopted orphans
+        if child > 0 {
+            a.reaped += 1
+            if child == pid { a.leader_status = status }
+        } else if child == -10 { // ECHILD
+            a.empty = a.leader_status >= 0 && Os.signal(-pid, 0) == -3
+            break
+        } else if child < 0 && child != -4 {
+            break
+        } else {
+            pause()
+        }
+    }
+    while a.empty && !wire.ended && !wire.invalid && Os.ms(1) < end {
+        let count = wire.reads
+        receive(output, mut wire, a.interrupt, true)
+        if wire.reads == count && !wire.ended { pause() }
+    }
+}
+
+priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } {
+    let valid = a.ack && !a.failed && a.term == 0 && a.leader_status == 0 &&
+        wire.terminal && wire.ended && !wire.invalid
+    let info = "pid=$pid deadline=${a.deadline} ack=${a.ack} lost=${a.lost} interruption=${a.interrupt} at=${a.interrupted}"
+    info.push(" term=${a.term} kill=${a.killed} status=${a.leader_status} reaped=${a.reaped} empty=${a.empty}")
+    info.push(" bytes=${wire.data.len()} reads=${wire.reads} terminal=${wire.terminal} valid=$valid")
+    if !save(c"stdout.bin", wire.data) || !save(c"evidence", info) || !sync_root() { return 44 }
+    if a.empty && Os.rmdir(c"scratch") != 0 { return 45 }
+    // These observations go to the owner only. A broken proof pipe after
+    // owner death cannot undo the retained evidence or publish a decision.
+    if valid { let _ = Os.write(proof, "V") }
+    if a.empty && !exists(c"withhold-exit") { let _ = Os.write(proof, "X") }
+    0
+}
+
+priv fn supervise(control: i32, input: i32, writer: i32, sink: i32, proof: i32, deadline: i64) -> u8 needs { Os } {
+    let reader: i32 = -1
+    let output: i32 = -1
+    if exists(c"file") {
+        output = Os.open(c"stdout.file", 193, 384)
+        reader = Os.open(c"stdout.file", 0, 0)
+        if output < 0 || reader < 0 { return 40 }
+    } else {
+        if Os.pipe(mut reader, mut output, 0) != 0 || Os.fcntl(reader, 4, 2048) != 0 { return 41 }
+    }
+    let watchdog: i64 = if exists(c"watchdog") { 30000 } else { 15000 }
+    let a = Attempt { writer, deadline, stop: Os.ms(1) + watchdog }
+    let wire = Wire { data: std.bytes.Bytes.new() }
+    let pid = Os.fork()
+    if pid < 0 { return 42 }
+    if pid == 0 { return activity(input, output, sink) }
+    let _ = Os.close(input)
+    let _ = Os.close(output)
+    if Os.setpgid(pid, pid) != 0 && Os.getpgid(pid) != pid {
+        a.failed = true
+        let _ = Os.signal(pid, 9)
+    }
+    run_group(pid, control, reader, mut a, mut wire)
+    collect(pid, reader, mut a, mut wire)
+    let _ = Os.close(reader)
+    record(pid, proof, a, wire)
+}

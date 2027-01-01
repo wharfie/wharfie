@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,10 @@ def gone(pid):
 
 
 def trial(root, case):
+    shutil.copyfile(Path(__file__).with_name("activity.py"), root / "activity.py")
+    (root / "case").write_text(case)
+    if case == "file":
+        (root / "file").touch()
     with open(os.devnull, "rb") as sentinel:
         owner = subprocess.Popen([executable], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  cwd=root, pass_fds=(sentinel.fileno(),),
@@ -39,12 +44,20 @@ def trial(root, case):
     assert os.getsid(guard) == guard
     assert (root / "scratch").stat().st_mode & 0o777 == 0o700
     assert not (root / "started").exists()
-    if case == "started":
+    if case != "unstarted":
         (root / "admit").touch()
         wait_for((root / "synced").exists)
         frame = (root / "started").read_bytes()
         assert int.from_bytes(frame[:4], "big") == len(frame) - 4
         assert json.loads(frame[4:])["deadlineUnixMs"] == int((root / "synced").read_text())
+    if case in ("pipe", "file"):
+        (root / "release").touch()
+        assert owner.wait(timeout=15) == 0
+        evidence = (root / "evidence").read_text()
+        print(json.dumps(dict(case=case, evidence=evidence)))
+        assert (root / "received").read_bytes() == frame
+        assert owner.stdout.read() == b"ELIGIBLE"
+        return
     owner.kill()
     assert owner.wait(timeout=2) == -9
     wait_for(lambda: gone(guard))
@@ -57,6 +70,6 @@ def trial(root, case):
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve(strict=True)
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # adopt orphaned guards
-    for scenario in ("unstarted", "started"):
+    for scenario in ("unstarted", "started", "pipe", "file"):
         with tempfile.TemporaryDirectory() as tmp:
             trial(Path(tmp), scenario)

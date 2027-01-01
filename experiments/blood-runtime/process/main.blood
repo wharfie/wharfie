@@ -12,9 +12,10 @@ priv fn start_frame(deadline: i64) -> std.bytes.Bytes {
     frame
 }
 
-priv fn guard(control: i32, input: i32, writer: i32) -> u8 needs { Os } {
+priv fn guard(control: i32, input: i32, writer: i32, proof: i32) -> u8 needs { Os } {
     let sink = Os.open(c"/dev/null", 2, 0)
-    if sink < 0 || Os.dup2(sink, 1) != 1 || Os.setsid() < 0 { return 30 }
+    // Only the owner can emit a settlement decision on the original stdout.
+    if sink < 0 || Os.dup2(sink, 1) != 1 || Os.dup2(sink, 0) != 0 || Os.setsid() < 0 { return 30 }
     if Os.subreaper(1) != 0 || Os.mkdir(c"scratch", 448) != 0 { return 31 }
     if !save(c"ready", "${Os.getpid()}") { return 32 }
     let release = std.bytes.Bytes.zeroed(8)
@@ -29,14 +30,61 @@ priv fn guard(control: i32, input: i32, writer: i32) -> u8 needs { Os } {
         if n == 8 {
             let deadline = std.bytes.load_u64_be(release, 0).to_i64()
             if deadline <= 0 || !exists(c"started") { return 34 }
-            let _ = Os.close(input)
-            let _ = Os.close(writer)
-            return 35
+            return supervise(control, input, writer, sink, proof, deadline)
         }
         if n != -11 && n != -4 { return 36 }
         pause()
     }
     37
+}
+
+// Only this owner writes start. Offset advances on positive write counts only.
+// The guard already holds a second writer, but never has a start-send path.
+priv fn send_start(fd: i32, frame: [u8], deadline: i64) -> bool needs { Os } {
+    if Os.write(fd, frame[..1]) != 1 { return false }
+    let pos: u64 = 1
+    let short = false
+    let full = false
+    let stop = Os.ms(1) + 5000
+    while pos < frame.len() && Os.ms(1) < stop && Os.ms(0) < deadline {
+        let n = Os.write(fd, frame[pos..])
+        if n > 0 {
+            pos += n.to_u64()
+            if pos < frame.len() { short = true }
+        } else if n == -11 {
+            if !full {
+                if !save(c"pressure", "$pos $short") { return false }
+                full = true
+            }
+            pause()
+        } else if n != -4 {
+            return false
+        }
+    }
+    pos == frame.len()
+}
+
+priv fn settle(pid: i32, reader: i32) -> u8 needs { Os } {
+    let until = Os.ms(1) + 40000
+    let status: i32 = -1
+    while Os.ms(1) < until {
+        let done = Os.wait(pid, mut status, 1)
+        if done == pid {
+            let proof = std.bytes.Bytes.zeroed(3)
+            let buf = proof.slice_mut(0, 3)
+            let n = Os.read(reader, mut buf)
+            let bytes = if n > 0 { n.to_u64() } else { 0 }
+            if !save(c"observed", proof.view_range(0, bytes)) { return 19 }
+            let eligible = status == 0 && bytes == 2 && (proof.to_str_range(0, 2) ?? "") == "VX"
+            let decision = if eligible { "ELIGIBLE" } else { "BLOCKED" }
+            if Os.write(1, decision) != decision.len().to_i64() { return 20 }
+            if status != 0 { return 21 }
+            return 0
+        }
+        if done < 0 && done != -4 { return 22 }
+        pause()
+    }
+    23
 }
 
 priv fn owner() -> u8 needs { Os } {
@@ -46,30 +94,46 @@ priv fn owner() -> u8 needs { Os } {
     let release: i32 = -1
     let input: i32 = -1
     let writer: i32 = -1
+    let reader: i32 = -1
+    let proof: i32 = -1
     if Os.pipe(mut control, mut release, 2048) != 0 || Os.pipe(mut input, mut writer, 0) != 0 { return 11 }
+    if Os.pipe(mut reader, mut proof, 2048) != 0 { return 11 }
     // Force short writes even on runners with large default pipes.
     if Os.fcntl(writer, 1031, 4096) != 4096 || Os.fcntl(writer, 4, 2048) != 0 { return 12 }
     let pid = Os.fork()
     if pid < 0 { return 13 }
     if pid == 0 {
         let _ = Os.close(release)
-        return guard(control, input, writer)
+        let _ = Os.close(reader)
+        return guard(control, input, writer, proof)
     }
+    let _ = Os.close(proof)
     let _ = Os.close(control)
     let _ = Os.close(input)
     if !await_file(c"ready") || !await_file(c"admit") { return 14 }
-    let deadline = Os.ms(0) + 10000
+    let duration: i64 = if exists(c"watchdog") { 45000 } else if exists(c"short") { 2500 } else { 10000 }
+    let deadline = Os.ms(0) + duration
     let start = start_frame(deadline)
     if !save(c"pending", start) || Os.rename(c"pending", c"started") != 0 || !sync_root() { return 15 }
     if !save(c"synced", "$deadline") || !await_file(c"release") { return 16 }
     let decision = std.bytes.Bytes.new()
     decision.push_u64_be(deadline.to_u64())
     if Os.write(release, decision) != 8 { return 17 }
-    18
+    let complete = send_start(writer, start, deadline)
+    let _ = Os.close(writer)
+    if complete && (!exists(c"hold-ack") || await_file(c"resume")) {
+        if Os.write(release, "S") != 1 { return 18 }
+    } else {
+        let _ = Os.close(release)
+    }
+    settle(pid, reader)
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { std.sys.Env } {
     provide { Os } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "cancel" { return request_cancel() }
+        if args.len() != 0 { return 1 }
         owner()
     }
 }

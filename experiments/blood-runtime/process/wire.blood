@@ -1,0 +1,104 @@
+namespace supervision
+
+// An exact, deliberately tiny language of UTF-8 JSON fixtures. This process
+// probe does not accept arbitrary handler output or implement the v1 codec.
+priv fn cancel_frame() -> std.bytes.Bytes {
+    let body = r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"cancel","attemptId":"attempt-1","reason":{"code":"stop","name":"Cancel","message":"stop","details":{}}}"#
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(body.len().to_u32())
+    frame.push_str(body)
+    frame
+}
+
+// Separate invocation, including after the owner dies. Only expose the
+// request to the guard once its file and directory have been synced.
+priv fn request_cancel() -> u8 needs { Os } {
+    if !exists(c"synced") { return 2 }
+    if exists(c"authorized") { return 0 }
+    if !save(c"request", cancel_frame()) || !sync_root() { return 3 }
+    if !save(c"authorized", "1") { return 4 }
+    0
+}
+
+priv fn relay(fd: i32) -> bool needs { Os } {
+    let expected = cancel_frame()
+    let file = Os.open(c"request", 0, 0)
+    if file < 0 { return false }
+    let data = std.bytes.Bytes.zeroed(4096)
+    let buf = data.slice_mut(0, 4096)
+    let n = Os.read(file, mut buf)
+    let _ = Os.close(file)
+    if n != expected.len().to_i64() || std.bytes.common_prefix_len(data, expected) != expected.len() { return false }
+    // One nonblocking write below PIPE_BUF. Never re-attempt an ambiguous send.
+    Os.write(fd, expected) == n && save(c"relayed", expected)
+}
+
+priv struct Wire {
+    data: std.bytes.Bytes
+    offset: u64 = 0
+    size: u64 = 0
+    reads: u64 = 0
+    logged: bool = false
+    terminal: bool = false
+    invalid: bool = false
+    ended: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Interruption { None, Cancel, Expired }
+
+priv fn accept(mut wire: Wire, interrupt: Interruption) -> bool {
+    let body = wire.data.to_str_range(wire.offset + 4, wire.data.len()) ?? ""
+    if !wire.logged {
+        let log = std.bytes.Bytes.new()
+        log.push_str(r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"log","attemptId":"attempt-1","sequence":1,"level":"info","message":""#)
+        log.resize(log.len() + 65536, 120)
+        log.push_str(r#"✓","fields":{}}"#)
+        wire.logged = interrupt != .Expired && body == (log.to_str() ?? "")
+        return wire.logged
+    }
+    let expected = match interrupt {
+        .Cancel => r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"cancelled","attemptId":"attempt-1","sequence":2,"error":{"code":"stop","name":"Cancel","message":"stop","details":{}}}"#,
+        .None => r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"completed","attemptId":"attempt-1","sequence":2,"result":2}"#,
+        .Expired => r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"deadline-exceeded","attemptId":"attempt-1","sequence":2,"error":{"code":"expired","name":"Deadline","message":"expired","details":{}}}"#,
+    }
+    wire.terminal = body == expected
+    wire.terminal
+}
+
+// One bounded read per turn, including under pressure. Never cross a frame
+// boundary or trust an announced length. Split even a buffered prefix.
+priv fn receive(fd: i32, mut wire: Wire, interrupt: Interruption, final_read: bool) needs { Os } {
+    if wire.invalid || wire.ended { return }
+    let used = wire.data.len() - wire.offset
+    let want: u64 = 1
+    if used > 0 && used < 4 { want = 4 - used }
+    if used >= 4 {
+        want = wire.size + 4 - used
+        if want > 4096 { want = 4096 }
+    }
+    let chunk = std.bytes.Bytes.zeroed(want)
+    let buf = chunk.slice_mut(0, want)
+    let n = Os.read(fd, mut buf)
+    if n == -11 || n == -4 { return }
+    if n == 0 {
+        // EOF on a regular file is provisional until all writers are gone.
+        if final_read { wire.ended = true }
+        return
+    }
+    if n < 0 || wire.terminal {
+        wire.invalid = true
+        return
+    }
+    wire.reads += 1
+    wire.data.push_bytes(chunk.view_range(0, n.to_u64()))
+    let have = wire.data.len() - wire.offset
+    if have == 4 {
+        wire.size = std.bytes.load_u32_be(wire.data, wire.offset).to_u64()
+        if wire.size == 0 || wire.size > 1048576 { wire.invalid = true }
+    } else if have > 4 && have == wire.size + 4 {
+        if !accept(mut wire, interrupt) { wire.invalid = true }
+        wire.offset = wire.data.len()
+        wire.size = 0
+    }
+}
