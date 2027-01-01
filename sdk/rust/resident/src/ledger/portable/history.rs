@@ -8,10 +8,20 @@ use crate::portable::evidence;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", deny_unknown_fields)]
 pub(super) enum Change {
-    Admit { store: Value, session: String },
-    Claim { nonce: String },
-    Start { start: Value },
-    Settle { exit: Value },
+    Admit {
+        store: Value,
+        session: String,
+        nonce: String,
+    },
+    Claim {
+        nonce: String,
+    },
+    Start {
+        start: Value,
+    },
+    Settle {
+        exit: Value,
+    },
     Fire,
     Abandon,
 }
@@ -28,6 +38,13 @@ fn step_id(step: &Step) -> &str {
     match step {
         Step::Activity { id, .. } | Step::Timer { id, .. } | Step::Signal { id, .. } => id,
     }
+}
+
+fn valid_nonce(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 fn last<'a>(data: &'a mut Value, table: &str) -> Result<&'a mut Value> {
@@ -212,7 +229,11 @@ impl History {
         let owner = run.epoch;
         run.epoch = epoch;
         let (kind, body) = match change {
-            Change::Admit { store, session } => {
+            Change::Admit {
+                store,
+                session,
+                nonce,
+            } => {
                 let id = Identity {
                     app_id: run.request.app_id.clone(),
                     revision_id: run.request.revision_id.clone(),
@@ -220,11 +241,9 @@ impl History {
                 ensure!(
                     sequence == 1
                         && *store == root::identity(&id)
-                        && session.len() == 32
-                        && session
-                            .bytes()
-                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-                    "invalid admission authority"
+                        && valid_nonce(session)
+                        && valid_nonce(nonce),
+                    "invalid admission receipt"
                 );
                 let mut receipt = json!({"name":run.name,"workflowId":run.request.workflow_id,
                     "input":run.request.input,"caller":{"metadata":{}}});
