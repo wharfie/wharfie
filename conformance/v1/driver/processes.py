@@ -683,12 +683,14 @@ class NoRequests(EntryAudit):
 
     WRITES = (1, 18, 20, 44, 46, 77, 296, 307, 328)
 
-    def __init__(self, trial):
+    def __init__(self, trial, *, guard_only=False):
         from private_facts import store_targets
         self.trial = trial
         self.observer = trial.observer
         self.root = str(trial.root) + "/"
-        self.store = {self.root + name for name in store_targets(trial.build.schema)}
+        self.guard_only = guard_only
+        self.store = set() if guard_only else {
+            self.root + name for name in store_targets(trial.build.schema)}
         self.pairs = {}
         self.guards = {}
         self.transactions = {}
@@ -797,10 +799,11 @@ class NoRequests(EntryAudit):
             require(os.path.samestat(info, os.fstat(fd)), "effect-private-file")
         self.created.discard(name)
 
-    def check(self, snapshot):
-        from private_facts import check_store, exit_record
+    def check_guard(self, wire):
+        from private_facts import exit_record
         require(not self.created, "effect-private-file")
-        wire = (self.observer.witness / "wire").read_bytes()
+        if self.guard_only:
+            require(not self.transactions, "effect-private-file")
         transcript = receipt = 0
         for fd in self.guards.values():
             data = os.pread(fd, max(len(wire), 4096)+1, 0)
@@ -810,6 +813,11 @@ class NoRequests(EntryAudit):
                 require(exit_record(data), "effect-private-file")
                 receipt += 1
         require(transcript == 1 and receipt <= 1, "effect-private-file")
+
+    def check_snapshot(self, snapshot):
+        from private_facts import check_store
+        require(not self.guard_only, "effect-record")
+        self.check_guard((self.observer.witness / "wire").read_bytes())
         check_store(self.trial, snapshot, guard_files=self.guards)
         # The peer writes a fresh atomic snapshot for abandonment and for
         # release. The inodes need not share the previous writer's pathname.

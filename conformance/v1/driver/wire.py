@@ -238,7 +238,7 @@ def hostile(t):
     snapshot = t.check(t.authority, HISTORY[:3]+["FAILED"] if failed else NEGATIVE,
                        [t.admission]+[t.epoch]*3, [0])
     if effects:
-        effects.check(snapshot)
+        effects.check_snapshot(snapshot)
         require(recipe["trials"][name]["writes"] == 1 and len(expected) <= 4096 and
                 t.observer.writes == [(len(expected), len(expected))], "effect-writes")
         require(t.path.read_bytes() == MANIFEST["files"]["A"]["utf8"].encode()
@@ -252,7 +252,7 @@ def hostile(t):
     t.drain(worker)
     idle = t.inspect()
     if effects:
-        effects.check(idle)
+        effects.check_snapshot(idle)
     t.mark("inspect-idle")
     same(t.actions, actions(recipe["actions"]), "fault-wire-order")
 
