@@ -38,33 +38,45 @@ worker "$tools/host/prepare.py" build --seeded --kit-pins --marginal "$pair" > q
 field() {
     python3 -I -c 'import json,sys; print(json.load(open("qualified.json"))[sys.argv[1]])' "$1"
 }
-worker "$tools/host/register.py" init "$name" --root "$state" --host "$(cat address)" \
-    --host-key /etc/ssh/ssh_host_ed25519_key.pub --fingerprint "$(cat fingerprint)" \
-    --image "$(field image)" --seed "$(field seed)" --marginal "$pair" \
-    --user builder --slots 2 --max-seconds 180 --max-bytes 1048576 \
-    --micros-per-second "$(cat rate)" --admit-until "$deadline"
-worker "$tools/host/register.py" export "$name" --root "$state" --output /srv/wharfie/profile.json
-
 # No project token or administrator key is available to the exchange account.
 install -d -m 0755 /etc/ssh/wharfie
-printf 'restrict,command="/usr/bin/python3 -E -s -B %s/supervisor.py %s exchange" %s\n' \
-    "$tools" "$state" "$(cat controller.pub)" > /etc/ssh/wharfie/builder
-cat > /etc/ssh/sshd_config.d/01-wharfie.conf <<'EOF'
+keys=/etc/ssh/wharfie/builder
+if [[ -f paired.sh ]]; then
+    # No service, keys or admissions during paired bootstrap. A separate,
+    # journaled operator step will bring up each placement in turn.
+    test -f "$tools/host/timing.py"
+    worker "$tools/host/prepare.py" qualify --image "$(field image)" --marginal "$pair" > cold.json
+    install -m 0444 worker_export.py ingress.py /opt/wharfie/
+    keys="$keys-cold $keys-seeded"
+else
+    worker "$tools/host/register.py" init "$name" --root "$state" --host "$(cat address)" \
+        --host-key /etc/ssh/ssh_host_ed25519_key.pub --fingerprint "$(cat fingerprint)" \
+        --image "$(field image)" --seed "$(field seed)" --marginal "$pair" \
+        --user builder --slots 2 --max-seconds 180 --max-bytes 1048576 \
+        --micros-per-second "$(cat rate)" --admit-until "$deadline"
+    worker "$tools/host/register.py" export "$name" --root "$state" --output /srv/wharfie/profile.json
+    printf 'restrict,command="/usr/bin/python3 -E -s -B %s/supervisor.py %s exchange" %s\n' \
+        "$tools" "$state" "$(cat controller.pub)" > "$keys"
+fi
+cat > /etc/ssh/sshd_config.d/01-wharfie.conf <<EOF
 PasswordAuthentication no
 PermitRootLogin prohibit-password
 Match User builder
     AuthenticationMethods publickey
-    AuthorizedKeysFile /etc/ssh/wharfie/builder
+    AuthorizedKeysFile $keys
     DisableForwarding yes
     PermitUserRC no
 Match all
 EOF
 /usr/sbin/sshd -t
 systemctl reload ssh
-install -m 0644 "$tools/host/wharfie-builder.service" /etc/systemd/system/wharfie-builder.service
 # Stop admissions even when the operator is asleep. Never stop supervision,
 # erase receipts or put cloud deletion credentials on the worker.
-cat > /etc/systemd/system/wharfie-drain.service <<EOF
+units() {
+local state=/srv/wharfie/forge$1
+sed "s|/srv/wharfie/forge|$state|g" "$tools/host/wharfie-builder.service" \
+    > "/etc/systemd/system/wharfie-builder$1.service"
+cat > "/etc/systemd/system/wharfie-drain$1.service" <<EOF
 [Unit]
 Description=Close this pilot's admission ledger
 RequiresMountsFor=$state $kit
@@ -76,7 +88,7 @@ ExecStart=/usr/bin/python3 -E -s -B $tools/supervisor.py $state drain
 Restart=on-failure
 RestartSec=10s
 EOF
-cat > /etc/systemd/system/wharfie-drain.timer <<EOF
+cat > "/etc/systemd/system/wharfie-drain$1.timer" <<EOF
 [Unit]
 Description=Enforce the absolute pilot admission deadline
 [Timer]
@@ -86,6 +98,18 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+}
+if [[ -f paired.sh ]]; then
+    units -cold
+    units -seeded
+    systemctl daemon-reload
+    test "$deadline" -gt "$(date +%s)"
+    # Publish the two actual prepare.py outputs together, only on success.
+    printf '{"cold":%s,"seeded":%s}\n' "$(cat cold.json)" "$(cat qualified.json)" > qualifications.tmp
+    mv qualifications.tmp qualifications.json
+    exit 0
+fi
+units ''
 systemctl daemon-reload
 test "$deadline" -gt "$(date +%s)"
 systemctl enable --now wharfie-drain.timer
