@@ -45,7 +45,7 @@ priv fn drift(root: str, app: stage.Stage, operation: str, field: str, label: st
                     let pending = ledger.begin_admission(store, app, item, view.owner) ?? fail fault()
                     if pending.replayed { fail fault() }
                     try {
-                        ledger.commit(store, changed, item, pending)?
+                        let _ = ledger.commit(store, changed, item, pending)?
                     } catch {
                         e => {
                             // Must be able to begin a new snapshot on this

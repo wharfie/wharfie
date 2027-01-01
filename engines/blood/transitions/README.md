@@ -17,14 +17,14 @@ workspace include `codec/lib`, `stage/lib` and `guard/lib`. Copy
 onto it, replacing **both** `profile.blood` and `package.blood`. The
 package name stays `ledger`. Add the pinned SQLite amalgamation and header.
 Allow FFI on each dependency edge to `stage`, `guard` and `ledger`.
-The execution build omits the standalone worker's `acquire`, `draining`
+The execution build omits the standalone worker's `ready`, `acquire`, `draining`
 and `release` operations. There is no runtime choice of layout.
 
-The [#526 ledger](https://github.com/wharfie/wharfie/commit/825b1767303e55f9748ef9ee1291440f5e10979c)
+The [#526 ledger](https://github.com/wharfie/wharfie/commit/748b9d8e6cc4f275199fbb0d785134c3f7eda512)
 includes `entry.blood` and `journal.blood`. The current stage is `66e0001f`.
 Both manifests allow the SQLite VFS and process-slot symbols. Use the
 execution manifest for all three consumers below. The guard library
-is `6e27a453`. Use a fresh disposable database for this draft.
+is `e66a5b11`. Use a fresh disposable database for this draft.
 
 | Consumer | Additional staged files |
 | --- | --- |
@@ -96,7 +96,11 @@ worker's POSIX locks. The guard child drops the database descriptor before exec.
    The short `BEGIN IMMEDIATE` rechecks the full owner,
    revision, head, continuation, invocation, generation, attempt, fence,
    seal and start through the nonblocking `guard.release` write, then rolls
-   back before supervision. For the three delivery cuts only, use
+   back before supervision. `guard.release` samples `Os.now()` before
+   sending. In the last 500 ms of preparation, it samples again after a
+   successful write and can publish that upper bound using `lseek` on
+   the shared launch descriptor. This leaves the sealed bytes intact.
+   For the three delivery cuts only, use
    `launch_armed(..., mut h, boundary)`; it binds and arms before that same
    writer. Call `guard.await_cut` outside the writer.
 5. Never retry a failed or ambiguous release. Call `guard.collect(mut h)`
@@ -168,7 +172,11 @@ ID, authoritative session, event coordinates, body and applicable start
 or raw transcript digest. On ambiguous COMMIT use a fresh checked snapshot
 and require that exact seal at that sequence, even if a later owner has
 advanced the head. A competing identical write after rollback has a
-different seal. Authority changes use the [#526 readback rules](../ledger/README.md#commit-outcomes).
+different seal. For admission, pass the decision returned by `commit`
+to `start_json`. The verified current view can already be WAITING or
+COMPLETED while the creator still receives `replayed:false`. See the
+[COMMIT controls](AMBIGUITY.md). Authority changes use the
+[#526 readback rules](../ledger/README.md#commit-outcomes).
 Never resend. The storage model assumes cooperating processes on a private
 local filesystem; hashes cannot authenticate a malicious storage owner.
 
@@ -256,7 +264,10 @@ unreadable proof returns `IO`. Either lost spend outcome forbids delivery.
 The armed probe checks the original frames and receipt at zero and two
 bytes before settling the incomplete reports as started abandonments.
 Other controls vary each reported digest, terminal, exit and transcript,
-move the start clock behind a late fire, and overflow the original due time.
+move the start clock behind a late fire, and check [overflow](OVERFLOW.md)
+on both sides of the largest representable due time. A verified capture
+survives an impossible successor. The [profile controls](PROFILES.md)
+also exercise writable opens, journal damage and read-only spool refusal.
 
 The two profiles use the same app and revision for the cross-read controls.
 Each publishes and admits into its own root, then spills a second admission
@@ -278,6 +289,11 @@ framed exchange, observed exit facts and physical capture. Paired-engine
 proof, full schedules and release qualification remain separate. The
 [standalone admission gate](../../../.github/workflows/blood-ledger.yml)
 continues to exercise its own `blood.m1.2` profile.
+
+At `93843322` the [integrated run](https://github.com/wharfie/wharfie/actions/runs/53213328716/job/164786998798)
+checked the updated guard and M6 ledger, including recovery after denied
+SHARED access and two one-use launch permissions on one connection.
+That run predates the overflow, profile and ambiguous admission changes.
 
 At `281e73a6` both the [push](https://github.com/wharfie/wharfie/actions/runs/53200478543/job/164746233849)
 and [PR head](https://github.com/wharfie/wharfie/actions/runs/53200483270/job/164746249866)

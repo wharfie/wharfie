@@ -55,7 +55,9 @@ One start uses:
    `defer { ledger.close(store) }`. Capture `prior = ledger.observe(store, app)?`
    before the writer lock. `decision = ledger.begin_admission(store, app, item, prior)?`
    is **pending**. Pass the same arguments and decision to
-   `ledger.commit(store, app, item, decision)?` before replying. Only `commit`,
+   `ledger.commit(store, app, item, decision)?` before replying. Use its
+   returned `Decision` for the reply. Readback can observe a newer cursor
+   while preserving the original `replayed` flag. Only `commit`,
    `abort` or the crash-test `flush` may follow while pending. `abort`
    discards a pending transaction. Never commit an aborted decision, use
    it with a different transaction or resend a write on a lost result.

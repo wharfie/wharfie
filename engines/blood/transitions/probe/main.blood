@@ -26,8 +26,8 @@ priv fn admit(root: str, app: stage.Stage, mode: str, raw: str) needs { ledger.O
     defer { ledger.close(store) }
     let prior = ledger.observe(store, app)?
     let result = ledger.begin_admission(store, app, item, prior)?
-    ledger.commit(store, app, item, result)?
-    let document = ledger.start_json(app, name, result)?
+    let confirmed = ledger.commit(store, app, item, result)?
+    let document = ledger.start_json(app, name, confirmed)?
     std.sys.Stdio.write_out("$document\n")?
 }
 
@@ -50,7 +50,7 @@ priv fn handoff(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger
             _ => { d.view.invocation_status = "RUNNABLE" }
         }
         try {
-            ledger.commit(store, app, item, d)?
+            let _ = ledger.commit(store, app, item, d)?
             fail bad()
         } catch {
             e => { if e.code != "IO" { fail e } }
@@ -74,7 +74,7 @@ priv fn handoff(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger
             e => { if e.code != "IO" { fail e } }
         }
     }
-    ledger.commit(store, app, item, pending)?
+    let _ = ledger.commit(store, app, item, pending)?
 }
 
 priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {

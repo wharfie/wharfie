@@ -164,8 +164,9 @@ priv fn commit_result_lost(db: Db) -> bool needs { Sql } fails { Error } {
     true
 }
 
-/// Resolve an ambiguous COMMIT only through the exact immutable decision.
-pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Os, Sql } fails { Error } {
+/// Reply from the confirmed snapshot. A later execution can advance its
+/// cursor without changing which admission this call created or replayed.
+pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) -> Decision needs { Os, Sql } fails { Error } {
     owned(store)?
     // On this live handle, a rejected handoff aborts the pending writer.
     // RELEASE of an inner savepoint does not commit the outer transaction.
@@ -186,7 +187,9 @@ pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) 
             }
         }
         if check.seal != decision.view.seal { fail io() }
+        return Decision { replayed: decision.replayed, view: move check }
     }
+    decision.clone()
 }
 
 priv fn predecessor(db: Db, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> bool needs { Sql } fails { Error } {

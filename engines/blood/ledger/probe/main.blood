@@ -67,11 +67,11 @@ priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate
         gate(fd, "enter-commit", item.run_id, epoch)?
         if Gate.writes(fd) != 0 { fail fault() }
     }
-    ledger.commit(store, app, item, result)?
+    let confirmed = ledger.commit(store, app, item, result)?
     if args[0] == "after-commit" { gate(fd, "after-commit", item.run_id, epoch)? }
-    let run = run_scope(app, result.view)
-    let now = current(result.view)
-    std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.start\",\"schemaVersion\":1,\"scope\":$run,\"name\":\"${args[1]}\",\"workflowId\":\"${result.view.workflow}\",\"replayed\":${result.replayed},\"current\":$now}\n")?
+    let run = run_scope(app, confirmed.view)
+    let now = current(confirmed.view)
+    std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.start\",\"schemaVersion\":1,\"scope\":$run,\"name\":\"${args[1]}\",\"workflowId\":\"${confirmed.view.workflow}\",\"replayed\":${confirmed.replayed},\"current\":$now}\n")?
 }
 
 priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Option<i64>, fd: i32) needs { Gate, ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
