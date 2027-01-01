@@ -158,8 +158,10 @@ the independent outer watchdog.
   On reporter loss, explicit takeover fences the predecessor; append
   ABANDONED **once** for that exact generation. A delayed stale reporter
   cannot commit. Preserve invocation UNCERTAIN, run BLOCKED, disposition
-  ACTIVITY_UNCERTAIN, no result/error, terminal or work. A later cancellation
-  fences future continuation only, leaves these facts intact. A verified
+   ACTIVITY_UNCERTAIN, no result/error, terminal or work. If no decision
+   exists, a first later cancellation fences future continuation only.
+   [Replay first; a new ID conflicts](operator.md#immutable-decision-vs-present-observation)
+   after either REQUESTED or FENCED. A verified
   failure remains failure, a final success completes, a nonfinal success
   retains its value but cannot continue past that fence.
 * The guard survives owner death, can finish draining and enforce the original

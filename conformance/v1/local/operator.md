@@ -205,12 +205,14 @@ don't compare the **new** head to the **old** head on receipt lookup.
   and refresh any locator head, even if the cursor is unchanged. For an
   **unused** ID on missing
   N, `UNKNOWN_RUN`, null scope/current/reason and false replay; consume no ID.
-  On a signal wait accept only the exact step (`ACCEPTED`, null reason);
-  another ID for the same consumed step cannot advance again. Otherwise
-  `REJECTED`, first applicable reason: undeclared signal → `unexpected-signal`;
-  terminal run or declared step already passed → `late-signal`; at a
-  different signal wait → `unexpected-signal`; remaining future declared
-  step → `early-signal`. No inbox.
+  On a RUNNING signal wait accept only the exact waiting step (`ACCEPTED`,
+  null reason). For every other delivery to a workflow, retain `REJECTED`
+  with the **first** applicable reason, following
+  [Node](../../../src/ledger/execution/signal-rules.js#L23-L46) and
+  [Rust](../../../sdk/rust/resident/src/ledger/signals.rs#L9-L29):
+  undeclared signal **or different signal while waiting** → `unexpected-signal`;
+  otherwise non-RUNNING (including BLOCKED/UNCERTAIN) **or** declared index
+  ≤ cursor index → `late-signal`; otherwise → `early-signal`. No inbox.
   Unused ID on direct target: `UNSUPPORTED`, no ID consumed. For **both**
   accepted and rejected deliveries replay the same canonical value with a
   different file and whitespace. Change just actor, signal, value or name
@@ -223,10 +225,24 @@ don't compare the **new** head to the **old** head on receipt lookup.
   all IDs after `write`, preserving decisions and observing current terminal.
   Replay with only file whitespace changed succeeds. Check no raw payload
   in any receipt. Also accept a signal that ends in successor overflow.
-* `cancel` outcome is `CANCELLED` before begun work, `REQUESTED` for an
-  active start, `FENCED` on blocked work. A distinct subsequent request
-  against a previously cancelled/requested or terminal run is `CONFLICT`;
-  exact replay retains its decision. `reconcile` uses only the immutable
+* Order witnesses: use signal `a`, signal `b`, activity `write`, signal `c`.
+  Accept `a`. While waiting at `b`, fresh `a` (passed) and `c` (future)
+  both reject **unexpected**, then `b` accepts. At RUNNING `write`, fresh
+  `a` is late and `c` early. Lose the start: at BLOCKED/UNCERTAIN, fresh
+  `c` is **late**, undeclared `other` unexpected. Replay all earlier IDs
+  against this head: original answers, current blocked projection, no append.
+  Each new rejection added one event, never consumed a wait or changed U.
+* For `cancel`, **first** replay an exact retained key; changed reuse
+  conflicts. For a new key a terminal run or **any** prior cancellation
+  decision wins over current eligibility: 4 `CONFLICT`, empty stdout,
+  no receipt, ID consumption, event, epoch or delivery. Only the **first**
+  new decision is `CANCELLED` before begun work, `REQUESTED` for an active
+  start or `FENCED` on already blocked work. At head 9 on both `fenced`
+  and `requested` above, repeat `stop` and separately send `second`.
+  The former returns 0 and the original FENCED or REQUESTED with
+  `replayed:true`, current BLOCKED/UNCERTAIN; the latter conflicts in
+  **both** histories. Never convert the earlier REQUESTED to a new fence.
+* `reconcile` uses only the immutable
   host evidence at T and exact uncertainty event U; no outcome, fence or
   caller-chosen transcript on argv. See [proof requirements](interruption.md).
 
@@ -248,24 +264,32 @@ epoch, locator and zero new initializers/entries after restart.
   for this fresh direct run. If already progressed, retain the actual
   activation, head and last attempt. Background workers skip the held
   member, remain ACTIVE and can serve unrelated work.
-* **Unsafe deadline sum.** Use a workflow beginning with timed `write`
-  (literal 1, `timeoutMs:10`) and `S=MAX−9`. Separately `resume` the
-  READY `write` of `publish` at that instant. The run is already admitted.
+* **Unsafe deadline sum.** In a fresh root replace `publish.steps` with
+  just its timed `write`, changing the selector to literal 1 (`timeoutMs:10`).
+  Use `run --workflow publish --name print --json -- a` at `S=MAX−9`.
+  Separately `resume` the READY `write` of the original `publish` at that
+  instant (after its timer and `go`). The run is already admitted.
   Append CLAIMED, then on unsafe addition **no STARTED**: commit
   `ABANDONED(started:false)`, release that claim's hold and restore the
   same READY invocation, generation 1 consumed, ACTIVITY locator at the
   new head. No start binding, deadline, terminal, uncertainty or automatic
-  re-claim. Return 2 `LIMIT`, empty stdout. A worker already acknowledged
+  re-claim. Following [0028](../../../docs/architecture/decisions/0028-versioned-durable-operation-receipts.md#L88-L99),
+  emit the durable `run` (`replayed:false`) or `resume` document before
+  exit 1 `IN_PROGRESS`: READY, RUNNING/RUNNABLE, ACTIVITY_RUNNABLE,
+  `attempt:{generation:1,status:"ABANDONED"}` at `write` index 0/head 3
+  or index 2/head 5 respectively. A worker already acknowledged
   keeps that single document, performs the same unstarted disposition,
   releases to IDLE at its own epoch and exits 2 `LIMIT`. If interrupted
   while still CLAIMED, require ordinary fenced unstarted recovery. A
-  combined fire/start must never commit a partial start; on unsafe sum use
-  the separate fire → READY form and this unstarted disposition.
+  combined fire/start must never commit a partial start; on unsafe sum
+  stop at READY then claim, or commit fire with CLAIMED only, then apply
+  this same unstarted disposition.
 * Exact `run` replay after either stop: 1 `IN_PROGRESS` with `replayed:true`,
   no acquisition or dispatch; after overflow show `{generation:1,status:"ABANDONED"}`.
   A later explicit resume or new worker may claim when eligible (generation
   2 after overflow), never recycle the abandoned attempt. Contrast an
-  impossible **initial** request/timer: 2 `LIMIT` before admission, no epoch.
+  impossible **initial** request/timer (`publish` at MAX−4): 2 `LIMIT`
+  before admission, empty stdout, no head or new epoch.
 * **Stale cancel.** Pause after binding cancellation to the waiting head.
   Commit timer fire or accepted signal first, including final, successor
    failure, combined-claim and combined-start variants. The losing conditional cancel rereads
@@ -280,10 +304,15 @@ epoch, locator and zero new initializers/entries after restart.
 and JSON. Foreground rows start at IDLE 3. `document` is the exact public
 shape or null for empty stdout, `hold` names the surviving holder or null,
 `releases` counts app releases. `resume-held` uses the `held` history.
-The next four rows describe the losing cancel at the winning head. The
-last two give the three output fields for a workflow with nonfinal `p`
-returning 1 before host interruption, then no successor (normal settlement
-and resolution after a later fence). Neither a private observation wrapper
+Substitute `@timed` only in the `overflow` scope with the exact revision
+of the one-step variant; the app/name run ID stays fixed. The token never
+appears on the wire. Check the losing cancel at each winning head and
+the fresh and replayed requests on both blocked histories. The last three
+rows give the output fields for a workflow with nonfinal `p` returning 1,
+no successor. Require actual REQUESTED at 4 on direct `nonfinal` and
+`nonfinal-prior` (rejection at 5, U=6); require FENCED at 5 after U=4 on
+`nonfinal-recovered`. Replacing the decision with `SIGNAL_REJECTED` keeps
+the count but **cannot** justify this cancelled prefix. Neither a private observation wrapper
 nor an event list belongs on stdout.
 
 ## Sensitive reads
@@ -363,8 +392,8 @@ reply, never undo a decision.
 
 | Exit | Code and trigger |
 | --- | --- |
-| 1 | With `run`/`resume` receipt: `FAILED`, `CANCELLED`, `UNCERTAIN` or `IN_PROGRESS` according to current. With rejected signal receipt: `SIGNAL_REJECTED`. |
-| 2 | `CONSENT` bad confirmation (including runner confirmation); `USAGE` other malformed argv; `DESCRIPTOR` invalid declaration; `SETTINGS` missing or invalid execution setting; `MAPPER` failed/timed-out mapper or invalid reply; `PAYLOAD` invalid signal; `LIMIT` well-formed but impossible initial request/timer, oversized signal, unsafe STARTED sum or exhausted safe counter. |
+| 1 | With `run`/`resume` receipt: `FAILED`, `CANCELLED`, `UNCERTAIN` or `IN_PROGRESS` according to current, including READY after unsafe STARTED sum. With rejected signal receipt: `SIGNAL_REJECTED`. |
+| 2 | `CONSENT` bad confirmation (including runner confirmation); `USAGE` other malformed argv; `DESCRIPTOR` invalid declaration; `SETTINGS` missing or invalid execution setting; `MAPPER` failed/timed-out mapper or invalid reply; `PAYLOAD` invalid signal; `LIMIT` impossible initial request/timer, oversized signal, exhausted safe counter or already-acknowledged worker stopping on unsafe STARTED sum. |
 | 3 | `NOT_FOUND` missing store/run/attempt; only unknown-run signal includes the explicit absence receipt. |
 | 4 | `CONFLICT` changed key, stale conditional cancel or disallowed repeated cancellation; `STALE_EPOCH` wrong takeover/drain/stop predecessor; `STALE_GENERATION` wrong admission predecessor; `OWNER_ACTIVE` required idle or unreachable active owner; `PAUSED` fresh admission while paused; `EVIDENCE` wrong anchor, unconfirmed exit or insufficient proof. |
 | 5 | `UNSUPPORTED` unknown operation/profile/capability; `WRONG_STORE` foreign, incomplete or incompatible root. |

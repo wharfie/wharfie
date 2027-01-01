@@ -4,8 +4,9 @@ from hashlib import sha256
 
 from bounds import instant, signal
 from codec import SAFE, canonical, decode, rejects, require
-from identities import LOCAL
+from identities import LOCAL, chain
 from receipts import match
+from values import descriptor
 
 
 def histories():
@@ -18,11 +19,16 @@ def histories():
         rows = []
         anchor = None
         transition = None
+        decision = None
         for tx, commit in enumerate(commits, 1):
             require("+" not in commit or commit in ("TIMER_FIRED+CLAIMED", "TIMER_FIRED+CLAIMED+STARTED"),
                     "atomic")
             for event in commit.split("+"):
                 seq = len(rows) + 1
+                if event.startswith("CANCEL_DECIDED:"):
+                    require(decision is None and (event == "CANCEL_DECIDED:FENCED") == (anchor is not None),
+                            "intent-order")
+                    decision = event
                 if event == "ABANDONED:started":
                     require(anchor is None and transition == "STARTED", "abandon")
                     anchor = seq
@@ -43,7 +49,7 @@ def histories():
         require(last == str(len(rows)) and uncertainty == ("-" if anchor is None else str(anchor)),
                 "public-sequence")
         traces[name] = rows
-    require(len(traces) == 21, "event-inventory")
+    require(len(traces) == 22, "event-inventory")
     return traces
 
 
@@ -51,7 +57,8 @@ def check_history(traces, stops):
     documents = dict(line.split(b" ", 1) for line in (LOCAL / "receipts.raw").read_bytes().splitlines())
     blocked = traces["blocked"]
     require(decode(documents[b"output"])["snapshot"]["lastSequence"] == len(blocked), "output-head")
-    require(traces["fenced"][:7] == blocked and traces["resolved"][:-1] == traces["fenced"]
+    require(traces["fenced"] == blocked + [(8, 8, "SIGNAL_REJECTED"), (9, 9, "CANCEL_DECIDED:FENCED")]
+            and traces["resolved"][:-1] == traces["fenced"]
             and traces["resolved"][-1] == (10, 10, "RECONCILED:7"), "anchor")
     requested = traces["requested"]
     require(requested[:6] == blocked[:6] and requested[6:] == [
@@ -123,6 +130,81 @@ def check_keys():
         require(lookups == ["missing", "single"] and len(saved) == 1, "new-key")
 
 
+def check_signal_order():
+    # Independent plan variant: a and b are adjacent waits, then an unsafe
+    # activity, then c. Classify against the original head, never replay time.
+    steps = [("signal", "a"), ("signal", "b"), ("activity", "write"), ("signal", "c")]
+    declared = {key: i for i, (kind, key) in enumerate(steps) if kind == "signal"}
+
+    def verify(index, run, disposition, signal_id, observed):
+        waiting = disposition == "SIGNAL_WAITING"
+        if run == "RUNNING" and waiting and steps[index] == ("signal", signal_id):
+            expected = "ACCEPTED"
+        elif signal_id not in declared or waiting:
+            expected = "unexpected-signal"
+        elif run != "RUNNING" or declared[signal_id] <= index:
+            expected = "late-signal"
+        else:
+            expected = "early-signal"
+        require(observed == expected, "delivery-once")
+
+    answers = ("ACCEPTED", "unexpected-signal", "early-signal", "late-signal")
+    for index, run, disposition, sent, expected in [
+        (1, "RUNNING", "SIGNAL_WAITING", "b", "ACCEPTED"),
+        (1, "RUNNING", "SIGNAL_WAITING", "a", "unexpected-signal"),
+        (1, "RUNNING", "SIGNAL_WAITING", "c", "unexpected-signal"),
+        (2, "RUNNING", "ACTIVITY_RUNNING", "a", "late-signal"),
+        (2, "RUNNING", "ACTIVITY_RUNNING", "c", "early-signal"),
+        (2, "BLOCKED", "ACTIVITY_UNCERTAIN", "c", "late-signal"),
+        (2, "BLOCKED", "ACTIVITY_UNCERTAIN", "other", "unexpected-signal"),
+        (2, "CANCELLED", "CANCELLED", "c", "late-signal"),
+        (3, "COMPLETED", "COMPLETED", "c", "late-signal"),
+        (3, "COMPLETED", "COMPLETED", "write", "unexpected-signal"),
+    ]:
+        verify(index, run, disposition, sent, expected)
+        for bad in answers:
+            if bad != expected:
+                rejects("delivery-once", verify, index, run, disposition, sent, bad)
+
+
+def check_cancel_keys(ids, traces, stops):
+    scope = dict(appId="paper", revisionId=ids["revision"], runId=ids["run"])
+    blocked = dict(stepId="write", stepIndex=2, status="UNCERTAIN", runStatus="BLOCKED",
+                   invocationStatus="UNCERTAIN", disposition="ACTIVITY_UNCERTAIN")
+    for name, seq, outcome in (("fenced", 9, "FENCED"), ("requested", 7, "REQUESTED")):
+        rows = traces[name]
+        decisions = [(i, event.split(":")[1]) for i, _, event in rows if event.startswith("CANCEL_DECIDED:")]
+        require(decisions == [(seq, outcome)], "intent-order")
+        saved = {"stop": ("print", "local", decisions[0])}
+
+        def lookup(key, target="print", actor="local"):
+            if key in saved:
+                run, principal, (_, decision) = saved[key]
+                require((target, actor) == (run, principal), "CONFLICT")
+                return dict(schemaVersion=2, kind="wharfie.portable.cancel", scope=scope, requestId=key,
+                            outcome=decision, replayed=True, current=blocked)
+            # A previous decision takes precedence over eligibility to
+            # create a *first* continuation fence on blocked work.
+            require(not decisions, "CONFLICT")
+
+        replay = lookup("stop")
+        expected = dict(exit=0, stderr="", document=replay, head=len(rows), deliveries=0, epochDelta=0)
+        actual = stops.pop(name + "-replay")
+        match(actual, expected)
+        for patch in (dict(replayed=False), dict(outcome="CANCELLED"), dict(current=None)):
+            rejects("receipt-shape", match, dict(actual, document=dict(replay, **patch)), expected)
+        rejects("CONFLICT", lookup, "stop", "missing")
+        rejects("CONFLICT", lookup, "stop", "print", "other")
+        rejects("CONFLICT", lookup, "second")
+        conflict = dict(exit=4, stderr="CONFLICT\n", stdout="", requestStored=False,
+                        head=len(rows), deliveries=0, epochDelta=0)
+        actual = stops.pop(name + "-new")
+        match(actual, conflict)
+        for patch in (dict(exit=0), dict(stdout="{}\n"), dict(requestStored=True),
+                      dict(head=len(rows) + 1), dict(deliveries=1), dict(epochDelta=1)):
+            rejects("receipt-shape", match, dict(actual, **patch), conflict)
+
+
 def check_stops(ids, traces, stops):
     scope = dict(appId="paper", revisionId=ids["revision"], runId=ids["direct-run"])
     current = dict(stepId="save", stepIndex=0, status="READY", runStatus="RUNNING",
@@ -132,38 +214,78 @@ def check_stops(ids, traces, stops):
     resumed = dict(schemaVersion=2, kind="wharfie.portable.resume", scope=scope,
                    current=current, attempt=None)
     idle = dict(state="IDLE", epoch=4, sessionDigest=None)
-    for name, document in (("held", held), ("resume-held", resumed), ("overflow", None),
-                           ("resume-overflow", None)):
-        events = [row[2] for row in traces["held" if document else name]]
-        if document:
+    rejects("sum", instant, SAFE - 4, 5)
+    initial = dict(exit=2, stderr="LIMIT\n", document=None, authority=dict(idle, epoch=3),
+                   head=0, work=[], generation=0, hold=None, releases=0)
+    match(stops.pop("initial-limit"), initial)
+
+    # A fresh root with publish reduced to a single timed literal step
+    # rotates the revision, but the workflow name key still yields ids["run"].
+    doc = decode((LOCAL / "descriptor.raw").read_bytes())
+    plan = doc["contract"]["workflows"]["publish"]
+    plan["steps"] = [dict(plan["steps"][2], input=dict(kind="literal", value=1))]
+    descriptor(canonical(doc))
+    variant = {row["name"]: row["id"] for row, _ in chain(doc, "publish", "print")}
+    require(variant["revision"] != ids["revision"] and variant["run"] == ids["run"], "timed-revision")
+    abandoned = dict(generation=1, status="ABANDONED")
+    timed = dict(schemaVersion=2, kind="wharfie.portable.run", name="print", workflowId="publish",
+                 scope=dict(scope, revisionId=variant["revision"], runId=ids["run"]), replayed=False,
+                 current=dict(current, stepId="write"), attempt=abandoned)
+    retry = dict(resumed, scope=dict(scope, runId=ids["run"]),
+                 current=dict(current, stepId="write", stepIndex=2), attempt=abandoned)
+    for name, document in (("held", held), ("resume-held", resumed), ("overflow", timed),
+                           ("resume-overflow", retry)):
+        events = [row[2] for row in traces["held" if name == "resume-held" else name]]
+        if document["attempt"] is None:
             require(events == ["ADMITTED"], "unclaimed")
-            stop = dict(exit=1, stderr="IN_PROGRESS\n", document=document, generation=0,
-                        hold=ids["write-attempt"])
+            generation, holder = 0, ids["write-attempt"]
         else:
             rejects("sum", instant, SAFE - 9, 10)
-            require(events[-2:] == ["CLAIMED", "ABANDONED:unstarted"] and "STARTED" not in events,
-                    "unstarted")
-            stop = dict(exit=2, stderr="LIMIT\n", document=None, generation=1, hold=None)
-        expected = dict(stop, authority=idle, work=["ACTIVITY"], head=len(events), releases=0)
+            before = ["ADMITTED"] if name == "overflow" else ["ADMITTED", "TIMER_FIRED", "SIGNAL_ACCEPTED"]
+            require(events == before + ["CLAIMED", "ABANDONED:unstarted"], "unstarted")
+            generation, holder = 1, None
+        expected = dict(exit=1, stderr="IN_PROGRESS\n", document=document, generation=generation,
+                        hold=holder, authority=idle, work=["ACTIVITY"], head=len(events), releases=0)
         actual = stops.pop(name)
+        if name == "overflow":
+            binding = actual["document"]["scope"]
+            require(binding["revisionId"] == "@timed", "timed-revision")
+            binding["revisionId"] = variant["revision"]
         match(actual, expected)
         for patch in (dict(work=[]), dict(work=["RECOVERY"]), dict(authority=dict(idle, state="ACTIVE")),
                       dict(hold="new"), dict(generation=2), dict(releases=1), dict(head=len(events) + 1),
-                      dict(document=None if document else held), dict(exit=0)):
+                      dict(document=None), dict(exit=0), dict(stderr="LIMIT\n"),
+                      dict(document=None, exit=2, stderr="LIMIT\n")):
             rejects("receipt-shape", match, dict(actual, **patch), expected)
+        if generation:
+            for bad in (None, dict(abandoned, generation=2), dict(abandoned, status="STARTED")):
+                rejects("receipt-shape", match, dict(actual, document=dict(document, attempt=bad)), expected)
 
     # Local-v1 proposed cancelled prefix, not a legacy reader expectation.
-    for name in ("nonfinal", "nonfinal-recovered"):
+    for name, suffix in {
+        "nonfinal": ["CANCEL_DECIDED:REQUESTED", "COMPLETED"],
+        "nonfinal-recovered": ["ABANDONED:started", "CANCEL_DECIDED:FENCED", "RECONCILED:4"],
+        "nonfinal-prior": ["CANCEL_DECIDED:REQUESTED", "SIGNAL_REJECTED", "ABANDONED:started",
+                           "RECONCILED:6"],
+    }.items():
         rows = traces[name]
-        require(rows[-1][2] == ("COMPLETED" if name == "nonfinal" else "RECONCILED:4"), "settlement")
+        events = ["ADMITTED", "CLAIMED", "STARTED", *suffix]
+
+        def check_prefix(history, output):
+            require(history == [(i, i, event) for i, event in enumerate(events, 1)], "intent-order")
+            match(output, expected)
+
         prefix = [dict(stepIndex=0, stepId="p", value=1)]
-        snapshot = dict(status="CANCELLED", runKind="workflow", lastSequence=len(rows))
+        snapshot = dict(status="CANCELLED", runKind="workflow", lastSequence=len(events))
         expected = dict(snapshot=snapshot, outputs=prefix, terminal=dict(type="cancelled", error=dict(
             code="cancelled", name="Cancelled", message="Cancelled by operator.", details={})))
         actual = stops.pop(name)
-        match(actual, expected)
-        rejects("receipt-shape", match, dict(actual, outputs=[]), expected)
-        rejects("receipt-shape", match, dict(actual, terminal=dict(type="completed", result=1)), expected)
+        check_prefix(rows, actual)
+        missing = [(i, tx, "SIGNAL_REJECTED" if event.startswith("CANCEL_DECIDED:") else event)
+                   for i, tx, event in rows]
+        rejects("intent-order", check_prefix, missing, actual)
+        rejects("receipt-shape", check_prefix, rows, dict(actual, outputs=[]))
+        rejects("receipt-shape", check_prefix, rows, dict(actual, terminal=dict(type="completed", result=1)))
 
 
 def check_observations(manifest, schedules):
@@ -288,5 +410,8 @@ def check_operations(ids):
         stops[name.decode()] = decode(raw)
     check_history(traces, stops)
     check_keys()
+    check_signal_order()
+    check_cancel_keys(ids, traces, stops)
     check_stops(ids, traces, stops)
     require(not stops, "stop-inventory")
+    print(f"{len(traces)} run histories; signal precedence, cancel replays and foreground receipts")
