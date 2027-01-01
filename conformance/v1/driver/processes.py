@@ -401,7 +401,7 @@ class LaunchAudit(EntryAudit):
 
 
 def launch_audit(observer):
-    return LaunchAudit(observer)
+    return compose(LaunchAudit(observer), observer.file_inputs)
 
 
 class RequestInput(EntryAudit):
@@ -499,7 +499,7 @@ PATH_AT = (257, 258, 259, 260, 261, 262, 263, 264, 265, 267, 268, 269,
 PATH_FD = (5, 78, 81, 138, 193, 196, 217)  # fstat, getdents*, fchdir, fstatfs, f*xattr
 
 
-def lookup(pid, number, args):
+def lookup(pid, number, args, *, resolve=True):
     """Resolve a stopped lookup in the child's actual cwd or directory fd."""
     if number in PATH_FD:
         return os.readlink(f"/proc/{pid}/fd/{args[0]}")
@@ -513,8 +513,12 @@ def lookup(pid, number, args):
     if not os.path.isabs(name):
         fd = ctypes.c_int(args[0]).value if at else -100
         source = "cwd" if fd == -100 else f"fd/{fd}"
-        name = os.path.join(os.readlink(f"/proc/{pid}/{source}"), name)
-    return os.path.realpath(name)
+        base = f"/proc/{pid}/{source}"
+        name = os.path.join(os.readlink(base) if resolve else base, name)
+    for prefix in ("/proc/self/", "/proc/thread-self/"):
+        if name.startswith(prefix):
+            name = f"/proc/{pid}/" + name[len(prefix):]
+    return os.path.realpath(name) if resolve else name
 
 
 def unresolved(*forbidden, rule):
@@ -539,6 +543,126 @@ def unresolved(*forbidden, rule):
     return EntryAudit((2, 4, 6, 21, 76, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 92, 94,
                        132, 133, 137, 161, 188, 189, 191, 192, 194, 195, 197, 198, 235,
                        254, 266, *PATH_AT, *PATH_FD), check)
+
+
+class FileHistory:
+    """Retain a count and digest, never a copy of unrelated store writes."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.length = 0
+        self.digest = hashlib.sha256()
+        self.pending = self.sealed = False
+
+    def matches(self, data):
+        return (not self.pending and self.length == len(data)
+                and self.digest.digest() == hashlib.sha256(data).digest())
+
+
+class FileInputs(EntryAudit):
+    """An input may have been filled or repaired before its first exec."""
+
+    # sendfile, splice and copy_file_range take different destination fds.
+    OTHER = {40: 0, 275: 2, 326: 2, 285: 0}  # also fallocate
+    ASYNC = (206, 209, 425, 426, 427)
+
+    def __init__(self, observer):
+        self.observer = observer
+        self.files = {}
+        self.bound = set()
+        self.opaque = False
+        super().__init__((*LaunchAudit.WRITE, *self.OTHER, *self.ASYNC,
+                          2, 9, 16, 76, 77, 85, 257, 437), self.observe)
+
+    def reject(self, key):
+        require(key not in self.bound, "host-reply")
+        self.files[key] = None
+
+    def observe(self, pid, number, args):
+        if number in self.ASYNC:
+            self.opaque = True
+            require(not self.bound, "unobserved-host-io")
+            return
+        if number in (2, 76, 85, 257, 437):
+            if number not in (76, 85):
+                flags = args[1 if number == 2 else 2]
+                if number == 437:
+                    flags, = struct.unpack("Q", sample(pid, flags, 8))
+                if not flags & os.O_TRUNC:
+                    return
+            path = lookup(pid, number, args, resolve=False)
+            try:
+                info = os.stat(path)
+            except FileNotFoundError:
+                return  # opening a new file
+            if not info.st_size and number != 76:
+                return
+        else:
+            if number == 9 and (not args[3] & 1 or args[3] & 32):  # shared, file-backed
+                return
+            if number == 16 and args[1] not in (0x40049409, 0x4020940d):  # FICLONE, FICLONERANGE
+                return
+            index = 4 if number == 9 else self.OTHER.get(number, 0)
+            path = f"/proc/{pid}/fd/{ctypes.c_int(args[index]).value}"
+            info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        key = info.st_dev, info.st_ino
+        if key not in self.files:
+            # Include descendants doing setup before exec. A pathname or
+            # the PID of the eventual guard cannot identify the input yet.
+            require(len(self.files) < 256, "host-file-count")
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            self.observer.retained.append(fd)
+            require(os.path.samestat(info, os.fstat(fd)), "host-file-inode")
+            self.files[key] = FileHistory(fd)
+        history = self.files[key]
+        if history is None:
+            return
+        if (number not in LaunchAudit.WRITE or history.pending or history.sealed
+                or info.st_size != history.length):
+            return self.reject(key)
+        vectors = buffers(pid, number, args)
+        history.pending = True
+
+        def accepted(size):
+            history.pending = False
+            if size <= 0:
+                return
+            length = history.length + size
+            if length > MIB+4 or os.fstat(history.fd).st_size != length:
+                return self.reject(key)
+            history.digest.update(accepted_bytes(pid, vectors, size, size))
+            history.length = length
+
+        return accepted
+
+    def bind(self, fd):
+        info = os.fstat(fd)
+        key = info.st_dev, info.st_ino
+        require(not self.opaque and key not in self.bound, "shared-host-channel")
+        history = self.files.setdefault(key, FileHistory(fd))
+        require(history and info.st_size <= MIB+4 and
+                history.matches(os.pread(fd, info.st_size+1, 0)), "host-reply")
+        self.bound.add(key)
+
+    def verify(self, fd, expected, rule, final):
+        info = os.fstat(fd)
+        history = self.files[info.st_dev, info.st_ino]
+        require(history.matches(expected) and info.st_size == len(expected)
+                and os.pread(fd, len(expected)+1, 0) == expected, rule)
+        if not final:
+            return
+        # A regular-file EOF can be temporary. Check all still-live
+        # descriptor tables and keep observing this inode through shutdown.
+        history.sealed = True
+        for pid in self.observer.live:
+            for alias in Path(f"/proc/{pid}/fd").iterdir():
+                with suppress(FileNotFoundError):
+                    if os.path.samestat(alias.stat(), info):
+                        fields = Path(f"/proc/{pid}/fdinfo/{alias.name}").read_text().splitlines()
+                        flags, = [int(s.split()[1], 8) for s in fields if s.startswith("flags:")]
+                        require(not flags & os.O_ACCMODE, "host-channel-open")
 
 
 class NoRequests(EntryAudit):
@@ -916,6 +1040,7 @@ class Observer:
         self.watch_input = False
         self.inputs = {}
         self.host_pipes = {}
+        self.file_inputs = FileInputs(self)
         self.prefilled = {}
         self.retained = []
         self.input_fd = None
@@ -958,27 +1083,13 @@ class Observer:
             output = self.stdout.get(thread_group(pid))
         if output is None:
             return
-        require(pid not in self.io_stops and pid not in self.writers, "channel-write")
-        if number == 1:
-            buffers = [args[1:3]]
-        else:
-            require(number == 20 and args[2] <= 1024, "channel-write")
-            rows = sample(pid, args[1], args[2]*16)
-            require(len(rows) == args[2]*16, "channel-vector")
-            buffers = list(struct.iter_unpack("QQ", rows))
+        require(pid not in self.io_stops and pid not in self.writers and number in (1, 20),
+                "channel-write")
+        vectors = buffers(pid, number, args)
 
         def accepted(size):
-            if size <= 0:
-                return
-            require(len(output)+size <= 1048580, "extra-channel-bytes")
-            for address, length in buffers:
-                take = min(size, length)
-                if take:
-                    data = sample(pid, address, take)
-                    require(len(data) == take, "channel-write")
-                    output.extend(data)
-                    size -= take
-            require(size == 0, "channel-write")
+            if size > 0:
+                output.extend(accepted_bytes(pid, vectors, size, MIB+4-len(output)))
 
         self.io_stops[pid] = accepted
 
@@ -1006,7 +1117,8 @@ class Observer:
         digest = self.release_info[app.pid].digest
         require(digest is None or digest == sha(start), "guard-start")
         if stat.S_ISREG(os.fstat(fd).st_mode):
-            require(os.pread(fd, len(start)+1, 0) == start, "host-reply")
+            require(held or app.pid in self.exits and app.parent in self.exits, "host-channel")
+            self.file_inputs.verify(fd, start, "host-reply", not held)
             return
         self.host_bytes(fd, start, "host-reply")
         require(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)) == bytes(4), "host-reply")
@@ -1023,7 +1135,7 @@ class Observer:
         require(self.input_fd is not None, "delivery-channel")
         info = os.fstat(self.input_fd)
         if stat.S_ISREG(info.st_mode):
-            require(os.pread(self.input_fd, len(expected)+1, 0) == expected, "delivery-cut")
+            self.file_inputs.verify(self.input_fd, expected, "delivery-cut", final)
             return
         queued, = struct.unpack("i", fcntl.ioctl(self.input_fd, termios.FIONREAD, bytes(4)))
         require(queued == len(expected), "delivery-cut")
@@ -1197,6 +1309,8 @@ class Observer:
                 self.host_pipes[name] = bytearray()
                 self.prefilled[name], = struct.unpack("i", fcntl.ioctl(
                     self.inputs[pid], termios.FIONREAD, bytes(4)))
+            else:
+                self.file_inputs.bind(self.inputs[pid])
             if self.watch_input:
                 require(self.input_fd is None, "extra-host-channel")
                 self.input_fd = self.inputs[pid]
@@ -1292,15 +1406,15 @@ class Observer:
             if callable(result):
                 self.io_stops[pid] = combine([self.io_stops.get(pid), result])
             sig = 0
-        elif sig == (signal.SIGTRAP | 0x80) and pid in self.io_stops:
-            accept = self.io_stops.pop(pid)
-            op, info = syscall_stop(pid, False)
-            require(op == 2, "io-exit-stop")
-            accept(ctypes.c_int64(info[3]).value)
-            sig = 0
         elif sig == (signal.SIGTRAP | 0x80):
-            require(pid in self.writers, "unexpected-writer")
+            # A regular-file stdout can also be a candidate file before
+            # the next exec. Its exit must reach both independent checks.
+            accept = self.io_stops.pop(pid, None)
+            require(accept or pid in self.writers, "unexpected-writer")
             op, info = syscall_stop(pid, False)
+            if accept:
+                require(op == 2, "io-exit-stop")
+                accept(ctypes.c_int64(info[3]).value)
             if op == 1 and info[3] == 1 and info[4] == 1:
                 require(pid not in self.writing, "writer-stop-incomplete")
                 self.first_write.setdefault(pid, time.monotonic())

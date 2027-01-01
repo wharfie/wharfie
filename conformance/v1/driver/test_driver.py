@@ -21,7 +21,7 @@ from processes import Command, pipe_end, syscall_stop, unresolved, until
 from recovery import delayed_reporter, fire_cut, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
-from schedules import first_worker, success, verdict
+from schedules import first_worker, success, verdict, waiting
 from trial import fresh
 from wire import hostile, mapper_checks, variant
 
@@ -145,6 +145,29 @@ class Judge(unittest.TestCase):
                 with self.assertRaisesRegex(Violation, "^host-reply$"):
                     with fresh(cfg, "timer-replay-01", "due") as t:
                         held(t) if live else success(t)
+
+    def test_regular_input_retains_all_accepted_writes_through_shutdown(self):
+        def run(cfg):
+            with fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                worker = t.acquire(cuts=[t.cut("wait-committed", 2, t.ids.attempt(0))])
+                t.hit(worker)
+                self.assertEqual(len(t.observer.file_inputs.bound), 1)
+                waiting(t, worker.epoch)
+                worker.resume()
+                t.drain(worker)
+
+        with peer(options, "file-input") as cfg:
+            run(cfg)
+        with peer(options, "file-prefix") as cfg, \
+                fresh(cfg, "lost-start-01", "mid-header", name="lost-start") as t:
+            lost_delivery(t, "mid-header")
+        for fault in ("file-repair", "file-repair-before-exec", "file-repair-path",
+                      "file-overwrite", "file-open-writer", "file-late-write"):
+            rule = "host-channel-open" if fault == "file-open-writer" else "host-reply"
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    run(cfg)
 
     def test_judge_cannot_reap_for_the_guard(self):
         with peer(options, "orphan-helper") as cfg, tempfile.TemporaryDirectory() as directory:

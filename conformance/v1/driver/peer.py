@@ -604,7 +604,9 @@ def show(args):
              outputs=run["outputs"], terminal=terminal)
 
 
-SOCKET_LAUNCH = ("socket-launch", "socket-early", "socket-wrong-attempt")
+FILE_INPUT = ("file-input", "file-repair", "file-repair-before-exec", "file-overwrite",
+              "file-repair-path", "file-open-writer", "file-late-write", "file-prefix")
+SOCKET_LAUNCH = ("socket-launch", "socket-early", "socket-wrong-attempt", *FILE_INPUT)
 EARLY_LAUNCH = ("queued-early", "queued-before-ack", "socket-early")
 
 
@@ -628,7 +630,10 @@ def guard():
         sys.stdout.buffer.write(b"P")
         sys.stdout.flush()
         if FAULT in SOCKET_LAUNCH:
-            if stream.read(3) != b"\x01"*3 or unpack(stream)["type"] != "start":
+            if stream.read(3) != b"\x01"*3:
+                sys.exit(1)
+            authorization = unpack(stream)
+            if authorization["type"] != "start":
                 sys.exit(1)
         elif stream.read(1) != b"R":
             return
@@ -648,9 +653,35 @@ def guard():
             sender, sink = socket.socketpair()
         if FAULT == "preopened-effect":
             record = (root / "private-record").open("xb", buffering=0)
+
+        def repair():
+            with os.fdopen(os.dup(storage.fileno()), "wb", buffering=0) as alias:
+                if FAULT == "file-overwrite":
+                    os.pwrite(alias.fileno(), request, 0)
+                else:
+                    alias.write(request)
+                    if FAULT == "file-repair-path":
+                        os.truncate(f"/proc/self/fd/{alias.fileno()}", len(request))
+                    else:
+                        os.ftruncate(alias.fileno(), len(request))
+
+        source = sp.PIPE
+        storage = None
+        if FAULT in FILE_INPUT:
+            request = pack(authorization)
+            storage = ((root / "host").open("x+b", buffering=0)
+                       if FAULT in ("file-open-writer", "file-late-write")
+                       else tempfile.TemporaryFile(buffering=0))
+            if FAULT != "file-prefix":
+                os.writev(storage.fileno(), [request[:2], request[2:4], request[4:]])
+            if FAULT == "file-repair-before-exec":
+                repair()
+            source = open(f"/proc/self/fd/{storage.fileno()}", "rb", buffering=0)
         deadline = time.monotonic() + (1 if FAULT == "early-watchdog" else 60)
-        child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=sp.PIPE,
+        child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=source,
                           stdout=sp.PIPE, stderr=sp.DEVNULL)
+        if storage:
+            source.close()
         if FAULT == "extra-header":
             child.stdin.write(b"\0")
             child.stdin.flush()
@@ -667,8 +698,11 @@ def guard():
                     child.wait()
                 return
             header += piece
-            child.stdin.write(piece)
-            child.stdin.flush()
+            if FAULT == "file-prefix":
+                storage.write(piece)
+            elif not storage:
+                child.stdin.write(piece)
+                child.stdin.flush()
             if len(header) == 2:
                 sys.stdout.buffer.write(b"H")
                 sys.stdout.flush()
@@ -676,10 +710,14 @@ def guard():
         evidence = root / "positive.frames"
         with evidence.open("xb") as out:
             out.write(header + body)
-            child.stdin.write(body)
-            if FAULT == "duplicate-start":
-                child.stdin.write(header + body)
-            child.stdin.flush()
+            if storage:
+                if header + body != request:
+                    sys.exit(1)
+            else:
+                child.stdin.write(body)
+                if FAULT == "duplicate-start":
+                    child.stdin.write(header + body)
+                child.stdin.flush()
             try:
                 try:
                     terminal = bytearray()
@@ -712,6 +750,8 @@ def guard():
                         if len(terminal) > 2*1048580:
                             sys.exit(1)
                     child.wait(timeout=max(0, deadline-time.monotonic()))
+                    if FAULT in ("file-repair", "file-repair-path", "file-overwrite"):
+                        repair()
                     if FAULT == "drained-duplicate":
                         reader = os.open(f"/proc/self/fd/{child.stdin.fileno()}", os.O_RDONLY)
                         try:
@@ -742,7 +782,7 @@ def guard():
                 if child.wait(timeout=5) != 0 or not terminal:
                     sys.exit(1)
             finally:
-                child.stdin.close()
+                (storage or child.stdin).close()
         if FAULT == "early-stale":
             time.sleep(.25)  # Keep the original supervisor visibly alive.
         if FAULT != "drop-exit":
@@ -929,6 +969,9 @@ def perform(epoch, session, i, firing=None, poll=None):
             time.sleep(.002)
         owner(load(), epoch)
     failed = guard_process.wait(timeout=66) != 0
+    if FAULT == "file-open-writer":
+        os.open(root / "host", os.O_WRONLY)
+        (root / "host").unlink()
     path = root / "positive.frames"
     try:
         with path.open("rb") as evidence:
@@ -1017,6 +1060,10 @@ def perform(epoch, session, i, firing=None, poll=None):
             path.unlink()
     if timer:
         barrier("wait-committed", run, epoch, aid)
+        if FAULT == "file-late-write":
+            with (root / "host").open("ab", buffering=0) as alias:
+                alias.write(request)
+                alias.truncate(len(request))
     elif FAULT == "duplicate-entry":
         # Add one synced row while leaving the success and all projections intact.
         with (Path(os.environ[setting]) / "entries").open("ab", buffering=0) as dst:
