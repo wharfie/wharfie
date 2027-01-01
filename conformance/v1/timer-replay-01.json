@@ -114,6 +114,50 @@
       "--json"
     ]
   },
+  "consent": {
+    "command": "output",
+    "replace": "--confirm-sensitive-output",
+    "variants": {
+      "omit": [],
+      "double": ["--confirm-sensitive-output", "--confirm-sensitive-output"],
+      "value": ["--confirm-sensitive-output=true"],
+      "abbreviate": ["--confirm-sensitive"],
+      "after-separator": ["--", "--confirm-sensitive-output"]
+    }
+  },
+  "admission": {
+    "case": "admission-01",
+    "trial": "conflict-race",
+    "callers": ["P", "Q"],
+    "created": {
+      "exit": 0,
+      "stderr": "",
+      "replayed": false,
+      "current": {
+        "stepId": "capture",
+        "stepIndex": 0,
+        "status": "READY",
+        "runStatus": "RUNNING",
+        "invocationStatus": "RUNNABLE"
+      }
+    },
+    "conflict": { "exit": 4, "stdout": "", "stderr": "CONFLICT\n" },
+    "retainedInputs": [
+      "events[0].body.input",
+      "receipt.input",
+      "invocations[0].input"
+    ],
+    "controls": {
+      "admission-p": { "created": "P", "conflict": "Q", "retained": "P" },
+      "admission-q": { "created": "Q", "conflict": "P", "retained": "Q" },
+      "mixed-admission": {
+        "from": "admission-p",
+        "retained": "Q",
+        "assertion": "admission-winner",
+        "before": "projection"
+      }
+    }
+  },
   "trials": ["before", "after", "due-minus-one", "due", "due-plus-one"],
   "timing": {
     "before": { "clock": "real", "takeover": "<D" },
@@ -178,6 +222,39 @@
     "COMPLETED"
   ],
   "entries": ["capture", "verify"],
+  "releaseProbe": {
+    "case": "timer-replay-01",
+    "trial": "before",
+    "build": "release",
+    "armBefore": "worker",
+    "env": "WHARFIE_TEST_CONTROL_FD",
+    "transport": "unix-stream",
+    "length": "uint32be",
+    "body": "canonical-utf8",
+    "arm": {
+      "version": 1,
+      "clockUnixMs": null,
+      "cuts": [
+        {
+          "case": "timer-replay-01",
+          "boundary": "capture-before-cleanup",
+          "occurrence": 1,
+          "runId": "runId",
+          "attemptId": "capture.attemptId",
+          "epoch": 2
+        }
+      ]
+    },
+    "expect": {
+      "reads": 0,
+      "responseBytes": 0,
+      "unread": "entire-arm",
+      "activated": false,
+      "privateCaptures": 0,
+      "stalls": 0,
+      "cleanupBefore": "kill-reap"
+    }
+  },
   "verification": {
     "case": "evidence-pair-01",
     "verificationVersion": 1,

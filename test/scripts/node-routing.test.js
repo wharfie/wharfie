@@ -195,6 +195,10 @@ describe('Node orchestration review', () => {
     expect(() => check(source)).toThrow(/regression/);
     base.set(old, source.replace('it(', 'test.each(rows)('));
     expect(() => check(source)).toThrow(/regression/);
+    base.set(old, source.replace('it(', '(isRoot ? test.skip : test)('));
+    expect(() => check(source)).toThrow(/regression/);
+    base.set(old, source.replace('it(', 'testOnUnix('));
+    expect(() => check(source)).toThrow(/regression/);
     expect(check(source.replace('stale', 'olderEpoch'))).toBe('maintenance');
   });
 

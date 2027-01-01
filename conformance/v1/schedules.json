@@ -180,6 +180,52 @@
       "refuseActions": ["fresh", "invoke", "check-unchanged"],
       "refusal": "MAPPER"
     },
+    "consent-01": {
+      "states": ["missing", "present"],
+      "argv": {
+        "omit": ["wharfie", "output", "--name", "N", "--json"],
+        "double": [
+          "wharfie",
+          "output",
+          "--name",
+          "N",
+          "--confirm-sensitive-output",
+          "--confirm-sensitive-output",
+          "--json"
+        ],
+        "value": [
+          "wharfie",
+          "output",
+          "--name",
+          "N",
+          "--confirm-sensitive-output=true",
+          "--json"
+        ],
+        "abbreviate": [
+          "wharfie",
+          "output",
+          "--name",
+          "N",
+          "--confirm-sensitive",
+          "--json"
+        ],
+        "after-separator": [
+          "wharfie",
+          "output",
+          "--name",
+          "N",
+          "--",
+          "--confirm-sensitive-output",
+          "--json"
+        ]
+      },
+      "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr": "CONSENT\n",
+        "resolverCalls": 0
+      }
+    },
     "drain-01": {
       "interrupted": {
         "refusals": {
@@ -210,6 +256,21 @@
           "stdout": "",
           "stderr": "STALE_EPOCH\n",
           "unchanged": ["inspect", "snapshot", "journals", "activity-group"]
+        }
+      }
+    },
+    "stale-owner-01": {
+      "stale-head": {
+        "at": "submit-stale",
+        "field": "expectedHead",
+        "from": 3,
+        "to": 2,
+        "expect": {
+          "rejected": true,
+          "head": 3,
+          "status": "STARTED",
+          "unchanged": ["authority", "snapshot", "journals"],
+          "authenticCommits": 1
         }
       }
     },
@@ -297,6 +358,28 @@
             "exit": 0
           },
           "effect": { "frames": [{ "type": "effect" }], "exit": 0 },
+          "effect-request": {
+            "prependBody": {
+              "attemptId": "capture.attemptId",
+              "capability": "store",
+              "effectId": "effect-1",
+              "input": {},
+              "operation": "write",
+              "protocol": "wharfie.activity",
+              "protocolVersion": 1,
+              "requestedReplayProperties": ["idempotent"],
+              "sequence": 1,
+              "type": "effect-request"
+            },
+            "frames": [{ "sequence": 2 }],
+            "exit": 0,
+            "expect": {
+              "hostFrames": ["start"],
+              "effectDispatches": 0,
+              "effectRecords": 0,
+              "externalRequests": 0
+            }
+          },
           "sequence-gap": { "frames": [{ "sequence": 2 }], "exit": 0 },
           "two-terminals": { "frames": [{}, { "sequence": 2 }], "exit": 0 },
           "trailing-byte": { "frames": [{}], "suffixHex": "00", "exit": 0 },
@@ -486,7 +569,8 @@
       ],
       "stale-attempt": ["@stale-binding"],
       "stale-generation": ["@stale-binding"],
-      "stale-fence": ["@stale-binding"]
+      "stale-fence": ["@stale-binding"],
+      "stale-head": ["@stale-binding"]
     },
     "pre-start-01": {
       "prepare": [

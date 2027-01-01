@@ -264,14 +264,30 @@ stdout and `WRONG_STORE` + LF before mapping, even though Q would conflict
 under the original revision. No writes, epoch change or app launch.
 Check unchanged membership and bytes after each with the original binding.
 
-On a missing root and again after completion try omitted, doubled,
-`--confirm-sensitive-output=true`, abbreviated and post-`--` confirmation:
-`CONSENT` before lookup (use a failing resolver). With exact consent on
-absence require `NOT_FOUND` and no creation. Reopen after normal cleanup
-without access to scratch or the test copy: confirmed output must still
-match. On isolated copies remove or alter one retained output, protocol
-record or exit binding at a time: `INTEGRITY` with no prefix, even when
-the summary and final value are intact.
+For the ten both-build `<state>-<variant>` refusals cross `missing`
+(empty root) and `present` (completed, drained) with the five variants
+below. Replace only the confirmation token in the [manifest](timer-replay-01.json)
+`output` command with `consent.variants[variant]`. Require the exact
+`probes["consent-01"].argv[variant]` array in [schedules](schedules.json).
+Between `wharfie output --name N` and the final `--json` insert exactly:
+
+| Suffix | Tokens in order |
+| --- | --- |
+| `omit` | None |
+| `double` | `--confirm-sensitive-output` `--confirm-sensitive-output` |
+| `value` | `--confirm-sensitive-output=true` |
+| `abbreviate` | `--confirm-sensitive` |
+| `after-separator` | `--` `--confirm-sensitive-output` |
+
+Require exit 2, empty stdout and `CONSENT` + LF **before** general usage,
+descriptor resolution or store lookup. Use a failing resolver and verify
+it was never called. No app launch, disclosure or [mutation](#usage-01).
+With exact consent on absence require `NOT_FOUND` and no creation.
+Reopen after normal cleanup without access to scratch or the test copy:
+confirmed output must still match. In the six instrumented corruption
+trials use **exact consent** on isolated copies. Remove or alter one
+retained output, protocol record or exit binding at a time: `INTEGRITY`
+with no prefix, even when the summary and final value are intact.
 Pass private sentinels in path, malformed input, child stderr and operator
 environment. Check redaction also on errors. No uploading private evidence.
 
@@ -507,8 +523,10 @@ Substitute P in `mapper` for the normal processVersion 1 reply. Call the
 two complete frames **C** and **M** respectively. `hex` replaces the
 **entire** stream, including any prefix. Otherwise `frames` is an ordered
 list of shallow overlays, each on a **fresh** base body for its role.
-Recompute each prefix after the overlay, concatenate the frames, then
-append only the indicated raw `suffixHex` bytes, if any.
+If present, frame `prependBody` as a **complete standalone body** before
+those overlays; it inherits no fields. Substitute `capture.attemptId`
+there too. Recompute each prefix, concatenate the frames, then append
+only the indicated raw `suffixHex` bytes, if any.
 
 For `failures` and `malformed` use `@ready` with A and the normal mapper.
 Require one worker at E=2, one real capture release, initializer, exact
@@ -528,7 +546,10 @@ following distinct decisions at that same live epoch:
   `started:true`, attempt ABANDONED with null settlement, `inspect-blocked`
   at UNCERTAIN capture, disposition `ACTIVITY_UNCERTAIN`. Confirm output
   BLOCKED at 4, empty outputs, null terminal. No authoritative result,
-  even with a valid first terminal.
+  even with a valid first terminal. As [decided for M1](decisions.md#m1-protocol-failure-and-settlement),
+  ADR 0010's `protocol-failed` classification of a protocol violation
+  cannot replace missing verified terminal evidence under ADRs 0004/0019.
+  No synthetic frame, failure commit or change to v1 compatibility.
 
 | Trial | Exact component stdout and exceptional exit facts |
 | --- | --- |
@@ -541,11 +562,30 @@ following distinct decisions at that same live epoch:
 | `wrong-version` | C with `protocolVersion:2`. |
 | `wrong-attempt` | C with `attemptId` set to the syntactically valid [row 11 verify-attempt ID](vectors/ids.json); require it differs from the delivered capture ID. |
 | `effect` | C with `type:"effect"`, retaining `result`. |
+| `effect-request` | `frame(prependBody)` then C with `sequence:2`. The first body is a valid v1 request forbidden in ordinary mode. |
 | `sequence-gap` | C with `sequence:2` as the first and only frame. |
 | `two-terminals` | C then another complete C with `sequence:2`, each with its own length. |
 | `trailing-byte` | C then one raw `00` byte outside the frame. |
 | `bad-exit` | C unchanged, then leader exit 1. |
 | `helper` | C unchanged, exit 0 while one acknowledged helper is still alive in the group. |
+
+For `effect-request`, the first frame has prefix `0000010b` hex (267
+body bytes). Its **entire** canonical body, with `ID` replaced by the current
+47-byte capture attempt ID, is:
+
+```json
+{"attemptId":"ID","capability":"store","effectId":"effect-1","input":{},"operation":"write","protocol":"wharfie.activity","protocolVersion":1,"requestedReplayProperties":["idempotent"],"sequence":1,"type":"effect-request"}
+```
+
+No `result` on the request. Emit both frames together without waiting
+for a reply. The trial's `expect` adds to `malformed.expect`.
+Independently witness the complete bytes including the
+otherwise valid completed terminal for that attempt and `A(P)`, EOF
+and clean exit. A missing terminal or unknown `effect` type cannot stand
+in for this mode violation. Observe **only** `start` from the host: no
+`effect-result`, even a rejection. Verify zero effect dispatches, records,
+external requests or side effects. Use no external service. A completed
+suffix cannot repair the forbidden request.
 
 For `helper` require the [helper acknowledgement](observations.md#physical)
 before C. The helper closes protocol handles, ignores SIGTERM and stays
