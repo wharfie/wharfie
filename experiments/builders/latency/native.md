@@ -138,8 +138,12 @@ p50/p90. Diagnostics use only broken edits. Native `captureStageUs` is the
 union of capture and staging, including recapture. `submitUs` and `inspectUs`
 contain SSH startup, authentication through greeting, packet, transfer,
 acknowledgement or reply, exit and validation. The reply can overlap most
-of the worker's execution. `outsideNativeUs` includes the queue and time
-outside the two instrumented invocations. Protocol bytes exclude SSH framing.
+of the worker's execution. Each complete exchange must include its own
+ordered phases and subsequent reconciliation. The worker's time from
+admission to diagnostic must fit within the native interval from submit
+through the inspection that returned that diagnostic. `outsideNativeUs`
+includes the queue and time outside the two instrumented invocations.
+Protocol bytes exclude SSH framing.
 
 Worker points use a single Linux boot. `serviceUs` spans admission through
 settlement. `workerQueueUs` is the nonnegative gap from the admission return

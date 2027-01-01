@@ -142,7 +142,7 @@ def union(spans):
     return total
 
 
-def worker_times(edit, broken):
+def worker_times(edit, broken, feedback_budget):
     if not edit.get('admit') or not edit.get('execute'):
         return {}
     points = {}
@@ -176,8 +176,8 @@ def worker_times(edit, broken):
             and (budget is None or max(points['admitted'], points['cleaned']) - points['admit'] <= budget)
             and (elapsed is None or service <= elapsed),
             'worker interval outside client check')
-    if broken and edit.get('diagnosticUs') is not None:
-        require(points['diagnostic'] - points['admit'] <= edit['diagnosticUs'],
+    if broken and feedback_budget is not None:
+        require(points['diagnostic'] - points['admit'] <= feedback_budget,
                 'feedback predates worker diagnostic')
     return dict(cargoUs=cargo, workerQueueUs=queue, serviceUs=service,
                 outsideServiceUs=elapsed - service if elapsed is not None else None,
@@ -195,6 +195,29 @@ def worker_times(edit, broken):
                 settlementUs=points['settled'] - points['cleaned'],
                 cleanupUs=points['settled'] - points['cargoFinished'],
                 orchestrationUs=elapsed - cargo if elapsed is not None else None)
+
+
+def exchanges(spans, inspections):
+    # A non-truncated successful check records these phases once per SSH
+    # exchange. A union of only the surviving spans would understate the cost.
+    opening = ('ssh_spawn', 'auth_greeting', 'verify_greeting', 'packet', 'transfer')
+    require(len(spans.get('submit', [])) == len(spans.get('delivery', [])) == len(spans.get('ack', [])) == 1
+            and len(spans.get('inspect', [])) == len(spans.get('reply', [])) == inspections
+            and all(len(spans.get(k, [])) == inspections + 1
+                    for k in (*opening, 'ssh_exit', 'validate', 'remember')),
+            'missing or repeated native operation')
+    calls = spans['submit'] + spans['inspect']
+    responses = spans['ack'] + spans['reply']
+    previous = 0
+    for i, (start, end) in enumerate(calls):
+        bounds = [previous, start]
+        for phase in opening:
+            bounds.extend(spans[phase][i])
+        bounds.extend((*responses[i], *spans['ssh_exit'][i], *spans['validate'][i], end, *spans['remember'][i]))
+        require(bounds == sorted(bounds), 'invalid exchange timing')
+        previous = bounds[-1]
+    require(previous <= spans['delivery'][0][0], 'delivery before final inspection')
+    return calls
 
 
 def client_times(edit, plan, native, spans):
@@ -258,6 +281,7 @@ def sample(edit, mode, header):
         integer(queue)
         require(elapsed is None or queue < elapsed, 'invalid dispatcher queue')
     diagnostic = edit.get('diagnosticUs')
+    feedback_budget = diagnostic
     if broken and diagnostic is not None:
         require((queue or 0) < integer(diagnostic, True) and (elapsed is None or diagnostic <= elapsed),
                 'invalid feedback timing')
@@ -286,27 +310,22 @@ def sample(edit, mode, header):
                 'native result or immutable worker mismatch')
         require(elapsed is None or prefix + native['elapsedUs'] <= elapsed, 'missing native execution time')
         if not native['truncated']:
-            require(len(spans.get('submit', [])) == 1 and len(spans.get('delivery', [])) == 1
-                    and len(spans.get('diagnostic', [])) == int(broken)
-                    and len(spans.get('inspect', [])) == integer(native['inspections'], True)
-                    and len(spans.get('auth_greeting', [])) == native['inspections'] + 1,
-                    'missing or repeated native operation')
-            exchanges = spans['submit'] + spans['inspect']
-            previous = 0
-            for (start, end), (auth, greeting) in zip(exchanges, spans['auth_greeting']):
-                require(previous <= start <= auth <= greeting <= end, 'invalid exchange timing')
-                previous = end
-            require(previous <= spans['delivery'][0][0], 'delivery before final inspection')
+            calls = exchanges(spans, integer(native['inspections'], True))
+            require(len(spans.get('diagnostic', [])) == int(broken), 'missing or repeated native diagnostic')
             metrics['pollDelayUs'] = union(spans.get('poll_delay', []))
-            metrics['sshUs'] = union(exchanges)
+            metrics['sshUs'] = union(calls)
             metrics['authGreetingUs'] = union(spans['auth_greeting'])
             metrics.update(client_times(edit, plan, native, spans))
-            if broken and diagnostic is not None:
+            if broken:
                 emitted, flushed = spans['diagnostic'][0]
                 following = spans['inspect'][1:] + spans['delivery']
-                require(any(end <= emitted <= flushed <= start
-                            for (_, end), (start, _) in zip(spans['inspect'], following))
-                        and diagnostic >= prefix + emitted, 'invalid native feedback time')
+                observed = next((end for i, (_, end) in enumerate(spans['inspect'])
+                                 if spans['remember'][i + 1][1] <= emitted <= flushed <= following[i][0]), None)
+                require(observed is not None and (diagnostic is None or diagnostic >= prefix + emitted),
+                        'invalid native feedback time')
+                # Admission through diagnostic must fit inside submit through
+                # the inspection that supplied it, regardless of reviewer delay.
+                feedback_budget = observed - calls[0][0]
         metrics['inspections'] = integer(native['inspections'], True)
         metrics['transferBytes'] = integer(native['sentBytes'], True) + integer(native['receivedBytes'], True)
         if plan and all(t.get('cpuUs') is not None for t in (native, plan)):
@@ -316,7 +335,7 @@ def sample(edit, mode, header):
             if 'maxRssBytes' in metrics:
                 require(metrics['maxRssBytes'] >= max(integer(t['maxRssBytes'], True) for t in (plan, native)),
                         'laptop RSS excludes native work')
-    metrics.update(worker_times(edit, broken))
+    metrics.update(worker_times(edit, broken, feedback_budget))
     return metrics
 
 

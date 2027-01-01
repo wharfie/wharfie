@@ -166,6 +166,26 @@ class RegisteredTrials(unittest.TestCase):
         row['diagnosticUs'] = row['queueUs'] + row['plan']['elapsedUs'] + 4_000_020
         self.assertEqual(self.report()['qualification'], 'met')
 
+    def test_each_inspection_contributes_one_reply_inside_its_exchange(self):
+        trace = self.cold['edits'][4]['native']
+        replies = [s for s in trace['spans'] if s[0] == 'reply']
+        self.assertEqual(len(replies), 2)
+        trace['spans'].remove(replies[0])
+        with self.assertRaisesRegex(ValueError, 'missing or repeated'):
+            self.report()
+        trace['spans'].append(replies[0])
+        with self.assertRaisesRegex(ValueError, 'exchange timing'):
+            self.report()
+
+    def test_worker_diagnostic_must_fit_before_the_observing_inspection_returns(self):
+        row = self.cold['edits'][4]
+        # Reviewer delivery at 5 s cannot explain a worker taking 4.5 s
+        # to produce the diagnostic already seen in the first 4 s of check.
+        points = row['execute']['pointsUs']
+        points['diagnostic'] = row['admit']['pointsUs']['admit'] + 4_500_000
+        with self.assertRaisesRegex(ValueError, 'predates worker diagnostic'):
+            self.report()
+
     def test_binds_the_intended_diagnostic_and_reference(self):
         result = self.report()['modes']['cold']
         self.assertEqual(result['baseline'], n.sha(n.encode_sorted(self.local)))
