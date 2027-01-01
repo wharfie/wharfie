@@ -15,8 +15,8 @@ if [[ ${4:-} == --trace ]]; then
   # Only the evidence builds record argv and request an LLD map.
   mkdir "$out.trace"
   ln -s "$llvm" "$out.trace/llvm"
-  ln -s "$llvm/ld.lld" "$out.trace/ld.lld"
-  install -m 755 "$here/trace-clang" "$out.trace/clang"
+  install -m 755 "$here/trace-driver" "$out.trace/ld.lld"
+  install -m 755 "$here/trace-driver" "$out.trace/clang"
   cc=$out.trace/clang
 fi
 exec env -i HOME="$root/home" PATH="$llvm:/usr/bin:/bin" LC_ALL=C \

@@ -5,19 +5,21 @@ export LC_ALL=C
 source "$(dirname "$(realpath "$0")")/lock.sh"
 exe=$1
 trace=$exe.trace
-for args in "$trace"/argv.*; do
-  tr '\n' ' ' <"$args"
-  echo
-done
+link=$trace/link.args
+grep -vE '\.o"?$' "$link"
 test -s "$trace/link.map"
-link=$(grep -lFx -- '-Wl,--gc-sections' "$trace"/argv.*)
-for flag in -Wl,--build-id=none -Wl,-z,relro,-z,now -lm -ldl -lpthread; do
-  grep -Fx -- "$flag" "$link"
+for flag in --gc-sections --build-id=none relro now -lm -ldl -lpthread; do
+  grep -Fxq -- "$flag" "$link"
 done
 objects=0
 for args in "$trace"/argv.*; do
   if grep -Fxq -- -c "$args"; then
+    if (( !objects )) || grep -q '\.c$' "$args"; then
+      tr '\n' ' ' <"$args"
+      echo
+    fi
     [[ $(grep '^-march=' "$args") == "-march=$cpu" ]]
+    grep -Fxq -- '--target=x86_64-unknown-linux-gnu' "$args"
     objects=$((objects + 1))
   fi
 done

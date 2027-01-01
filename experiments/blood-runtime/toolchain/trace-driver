@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(dirname "$(realpath "$0")")
+llvm=$(readlink "$dir/llvm")
+if [[ ${0##*/} == ld.lld ]]; then
+  # Blood can invoke LLD directly after probing the driver with -###.
+  for arg in "$@"; do
+    if [[ $arg == @* ]]; then cat "${arg#@}"; else printf '%s\n' "$arg"; fi
+  done >"$dir/link.args"
+  exec "$llvm/ld.lld" "$@" "-Map=$dir/link.map"
+fi
+printf '%s\n' "$@" >"$dir/argv.$BASHPID"
+exec "$llvm/clang" "$@"
