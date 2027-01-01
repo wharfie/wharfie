@@ -48,13 +48,16 @@ DRIVER CLIENT PAIRED_HOME HOST TREE_0 TREE_1 WARM_PAIRS OUTPUT
 
 The driver owns its isolated Git repos, dispatcher, fixture plugin, synthetic
 provider and launch limits. Use a fresh grant per service; finish and reconcile
-all sends before exit. The driver gets a scratch HOME, PATH and the timing
-switch. It must propagate the switch to both plan and check, keep private
+all sends before exit. The harness checks the paired HOME's `ssh list`
+for outstanding IDs, including unmeasured grant checks.
+
+The driver gets a scratch HOME, PATH and the timing switch.
+It must propagate the switch to both plan and check, keep private
 state outside the trees, and write one private JSON array of edit rows to
 `OUTPUT`. Exit 0 only on complete success. Keep helpers in the driver's
 process group and join them before returning. On exit or timeout the Linux
-harness stops remaining group members before reaping the driver. It takes no dispatcher
-credentials or source locations, discards driver stdout/stderr, and reads
+harness stops remaining group members before reaping the driver. It takes
+no dispatcher credentials or source locations, discards driver stdout/stderr, and reads
 only the bounded result and sidecars. All processes in the fixture share a
 trusted CI account; this is not reviewer confinement. Use the separate
 [reviewer fixture](../marginal.md#local-loopback-trial) for FIFO, helper,

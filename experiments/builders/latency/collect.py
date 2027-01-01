@@ -69,6 +69,11 @@ def dispatch(driver, root, client, home, host, trees, pairs):
     with session([driver, client, home, host, *trees, str(pairs), output], root, env) as p:
         await_exit(p, time.monotonic() + 3000)
     require(p.returncode == 0, 'private fixture driver failed')
+    # A grant or other unmeasured launch can leave a published ID without
+    # a worker row. Check the whole pairing before crediting the edit list.
+    pending = decode(subprocess.check_output([client, 'ssh', 'list', '--json'], cwd=home,
+                                             env=dict(PATH='', HOME=str(home)), timeout=60))
+    require(pending['jobs'] == [], 'unresolved native sends after private fixture')
     return native.read(output)
 
 

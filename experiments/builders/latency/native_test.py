@@ -280,6 +280,18 @@ class RegisteredTrials(unittest.TestCase):
             self.assertTrue(select.select([pipe], [], [], 5)[0])
             self.assertEqual(os.read(pipe, 1), b'')
 
+    def test_private_fixture_checks_unmeasured_sends_in_the_paired_home(self):
+        root = Path('offline')
+        with patch.object(collect, 'session') as session, patch.object(collect, 'await_exit'), \
+                patch.object(collect.subprocess, 'check_output') as listing, \
+                patch.object(collect.native, 'read', return_value=self.seeded['edits']):
+            session.return_value.__enter__.return_value.returncode = 0
+            listing.return_value = n.encode(dict(jobs=[dict(submission='baseline', attempt=None)]))
+            with self.assertRaisesRegex(ValueError, 'unresolved native sends'):
+                collect.dispatch('driver', root, 'client', root / 'paired', 'seeded', [], 5)
+            self.assertEqual(listing.call_args.args[0], ['client', 'ssh', 'list', '--json'])
+            self.assertEqual(listing.call_args.kwargs['env']['HOME'], str(root / 'paired'))
+
     def test_mismatch_is_not_a_latency_miss(self):
         for section, changes in [
                 ('check', dict(seed=None)), ('check', dict(reused_dependency=False)),
