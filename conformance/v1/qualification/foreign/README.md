@@ -10,7 +10,11 @@ trial, supplies a contender or emits a qualification receipt.
 On Linux glibc x64 use the gate's measured Node executable, checkout with
 `npm ci`, and unchanged `fixture-steady-file` executable (build below). Put
 the checkout's `conformance/v1/qualification` on the trusted Python import
-path. Use a fresh, private 0700 workspace for each call. Supply **absolute
+path. Set umask 077 before creating the READY store. Use a fresh, private
+0700 workspace for each call. Every input tree must have mode 0700 on
+directories and 0600 on single-link regular files, including the SQLite
+database and any separate binding. Reject a mismatch before copying.
+Supply **absolute
 paths**; `out` must be absent under a private parent, outside the admission.
 Never point this at an installed store or a developer's data.
 
