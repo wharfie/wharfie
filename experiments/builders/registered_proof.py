@@ -1,0 +1,251 @@
+"""Hosted-only destructive fault trial on a fresh, installed two-slot v2 kit."""
+
+from contextlib import ExitStack, closing, contextmanager
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+from dispatch import decode, encode, job_path, require
+from ssh_proof import cargo_locks, cargo_of, frozen, listed, live, notes, transport, until
+
+
+HERE = Path(__file__).resolve().parent
+
+
+def interrupt_ssh(process):
+    """Cut the actual SSH channel without killing its native parent."""
+    def connected():
+        require(process.poll() is None, 'native client exited before transport loss')
+        children = Path(f'/proc/{process.pid}/task/{process.pid}/children').read_text().split()
+        if len(children) == 1:
+            pid = int(children[0])
+            if Path(f'/proc/{pid}/exe').resolve() == Path('/usr/bin/ssh').resolve():
+                return pid
+    os.kill(until(connected, 15), signal.SIGKILL)
+
+
+def writable_tree(tree, attempt):
+    pid, _ = cargo_of(tree)[0]
+    info, = decode(subprocess.check_output(['docker', 'inspect', 'wf-' + attempt], timeout=10))
+    env = dict(item.split('=', 1) for item in info['Config']['Env'])
+    paths = dict(HOME='/work/home', TMPDIR='/work/tmp', CARGO_HOME='/work/cargo',
+                 CARGO_TARGET_DIR='/work/target')
+    require(all(env[key] == path for key, path in paths.items())
+            and info['HostConfig']['ReadonlyRootfs']
+            and 'rw' in info['HostConfig']['Tmpfs']['/work'].split(',')
+            and not any(m['RW'] and m['Type'] != 'tmpfs' for m in info['Mounts']),
+            'unexpected writable state')
+    # Use the live Cargo process's mount namespace, not an image/config
+    # prediction. The proof runner needs root to dereference procfs here.
+    stats = subprocess.check_output(['sudo', '-n', 'stat', '-Lc', '%d:%i',
+                                     *(f'/proc/{pid}/root{path}' for path in paths.values())],
+                                    text=True, timeout=10).splitlines()
+    require(len(set(stats)) == len(paths), 'missing or aliased scratch directories')
+    return set(stats)
+
+
+@contextmanager
+def daemon(command, db, root):
+    start = time.time()
+    process = subprocess.Popen([*command, 'serve'], cwd=root,
+                               env=dict(HOME=str(root), PATH='/usr/bin:/bin'))
+    try:
+        def ready():
+            require(process.poll() is None, 'installed daemon died')
+            return db.execute('SELECT heartbeat FROM service').fetchone()[0] >= start
+        until(ready)
+        yield
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+class Clients:
+    def __init__(self, root, binary, fixture, db, stack):
+        self.binary, self.home, self.db, self.stack = binary, root / 'author', db, stack
+        self.home.mkdir(mode=0o700)
+        self.state = self.home / '.wharfie-builder/ssh-v1'
+        self.expected = []
+        for name in ('alpha', 'bravo'):
+            shutil.copytree(fixture, root / name)
+            with (root / name / 'dispatcher/src/plan.rs').open('a') as f:
+                f.write(f'\n// {name}\n')
+        self.run('host', 'import', 'cold', '--profile', root / 'profile', '--identity', root / 'client')
+        cap = self.run('host', 'probe', 'cold')['capabilities']
+        require(cap['protocol'] == cap['slots'] == 2 and cap['seed'] is None,
+                'not a registered two-slot cold worker')
+
+    def start(self, *args, cwd=None):
+        p = subprocess.Popen([self.binary, *args, '--json'], stdout=subprocess.PIPE,
+                             cwd=cwd or self.home, env=dict(PATH='', HOME=str(self.home)))
+        def stop():
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=10)
+        self.stack.callback(stop)
+        return p
+
+    def finish(self, p, status):
+        events = list(map(decode, p.communicate(timeout=1050)[0].splitlines()))
+        require(p.returncode == status and events and events[-1].get('exitCode', status) == status,
+                f'unexpected native exit {p.returncode}, expected {status}')
+        return events[-1]
+
+    def run(self, *args, status=0, cwd=None):
+        return self.finish(self.start(*args, cwd=cwd), status)
+
+    def send(self, key, *, authorized=True):
+        cwd = self.home.parent / ('bravo' if key == 'bravo' else 'alpha')
+        plan = self.run('ssh', 'plan', 'check', '--host', 'cold', cwd=cwd)
+        if authorized:
+            self.expected.append([key, plan['requestDigest']])
+        return self.start('ssh', 'check', '--host', 'cold', '--submission', key,
+                          '--plan', plan['digest'], cwd=cwd)
+
+    def row(self, key):
+        return self.db.execute('SELECT * FROM jobs WHERE submission=?', (key,)).fetchone()
+
+    def control(self, key, state, op='inspect'):
+        value = self.run('ssh', op, '--submission', key)
+        row = self.row(key)
+        require(value['state'] == state and all(value[k] == row[k] for k in row.keys()),
+                'wrong original attempt or state')
+        return value
+
+    def busy(self, key):
+        held = self.db.execute('SELECT count(*) FROM jobs WHERE releases=0').fetchone()[0]
+        require(held == 2, 'premature release')
+        row = self.finish(self.send(key), 1)
+        require(row['state'] == 'busy' and row['releases'] == 1 and row['deadline'] == 0
+                and not row['certified'] and not self.db.execute(
+                    'SELECT 1 FROM payloads WHERE attempt=?', (row['attempt'],)).fetchone(),
+                'full host did not durably refuse')
+        self.control(key, 'busy')
+
+
+def faults(root, tools, service, gates, command, db, clients):
+    # Test-only observation of *every* occupancy transition, including
+    # short-lived overcommit which a polling sampler would miss.
+    db.executescript('''
+        CREATE TABLE occupancy(n INTEGER);
+        CREATE TRIGGER arrivals AFTER INSERT ON jobs BEGIN
+          INSERT INTO occupancy SELECT count(*) FROM jobs WHERE releases=0;
+        END;
+        CREATE TRIGGER departures AFTER UPDATE OF releases ON jobs BEGIN
+          INSERT INTO occupancy SELECT count(*) FROM jobs WHERE releases=0;
+        END;
+    ''')
+    for gate in ('acknowledgement', 'removing', 'removed'):
+        (gates / gate).touch()
+    with daemon(command, db, root), ExitStack() as paused:
+        first = clients.send('alpha')
+        a = until(lambda: clients.row('alpha'))['attempt']
+        with frozen('wf-' + a, require_lock=True) as left:
+            interrupt_ssh(first)
+            lost = clients.finish(first, 3)
+            require(lost['attempt'] is None and not lost['certified'], 'acknowledgement not lost')
+            until(lambda: notes(gates, 'lost') == [a], 30)
+            second = clients.send('bravo')
+            b = until(lambda: clients.row('bravo'))['attempt']
+            right = paused.enter_context(frozen('wf-' + b, require_lock=True))
+            require(a != b and live(left) == left and live(right) == right
+                    and not (left.keys() & right.keys()) and not (cargo_locks(left) & cargo_locks(right))
+                    and not (writable_tree(left, a) & writable_tree(right, b)),
+                    'no independent overlapping compiler trees')
+            require(clients.row('alpha')['digest'] != clients.row('bravo')['digest'], 'identical edits')
+            clients.busy('uncertain')
+            require(clients.control('alpha', 'claimed')['attempt'] == a, 'lost original attempt')
+            # Cut an inspection after the other client has bound its attempt.
+            until(lambda: (job_path(clients.state, 'bravo') / 'attempt').exists())
+            interrupt_ssh(second)
+            require(clients.finish(second, 3)['attempt'] == b, 'lost durable binding')
+            require(clients.control('alpha', 'stopping', 'cancel')['releases'] == 0, 'early release')
+            container, = until(lambda: notes(gates, 'removing'))
+            require(live(left) == left, 'stopped before held removal')
+            clients.busy('stopping')
+        (gates / 'removing').unlink()
+        require(until(lambda: notes(gates, 'removed')) == [container], 'wrong removal')
+        require(not listed('id=' + container) and not live(left)
+                and list(service.glob('source-' + a + '-*')), 'missing post-removal barrier')
+        clients.busy('cleanup')
+        require(live(right) == right, 'peer compiler disappeared')
+        # Crash with one lost rm reply and a second live compiler.
+    (gates / 'removed').unlink()
+    with daemon(command, db, root):
+        clients.control('alpha', 'cancelled')
+        require(clients.control('bravo', 'complete')['outcome'] == 'worker-error'
+                and not live(right), 'restart did not stop original tree')
+        (gates / 'created').touch()
+        pending = clients.send('creation')
+        created, = until(lambda: notes(gates, 'created'))
+        c = clients.row('creation')['attempt']
+        require(db.execute('SELECT container FROM payloads WHERE attempt=?', (c,)).fetchone()[0] is None
+                and listed('id=' + created) == created, 'missed lost-create window')
+    (gates / 'created').unlink()
+    with daemon(command, db, root):
+        require(clients.finish(pending, 1)['outcome'] == 'worker-error'
+                and not listed('id=' + created), 'lost create not recovered')
+        success = clients.finish(clients.send('after'), 0)
+        require(success['certified'] and success['check']['seed'] is None
+                and success['check']['fresh'] is False, 'recovered slot was unusable')
+        replay = clients.run('ssh', 'check', '--host', 'cold', '--submission', 'after', cwd=root / 'alpha')
+        require(replay['check'] == success['check'], 'same-ID check changed the winner')
+        clients.control('cleanup', 'busy')
+        subprocess.check_output([sys.executable, '-B', tools / 'supervisor.py', service, 'revoke'])
+        require(not clients.control('after', 'complete')['certified'], 'revoked receipt certified')
+        clients.finish(clients.send('preflight', authorized=False), 3)
+        require(clients.run('ssh', 'inspect', '--submission', 'preflight', status=3)['state'] == 'unknown',
+                'unexpected preflight admission')
+        require(clients.control('preflight', 'cancelled', 'cancel')['deadline'] == 0, 'missing fence')
+    require(notes(gates, 'submit') == clients.expected, 'duplicate or missing pre-dedup send')
+    require(notes(gates, 'cargo') == [a, b, success['attempt']], 'unexpected Cargo start')
+    require(db.execute('SELECT max(n) FROM occupancy').fetchone()[0] == 2
+            and not db.execute('SELECT 1 FROM jobs WHERE releases!=1').fetchone()
+            and not db.execute('SELECT 1 FROM payloads WHERE packet IS NOT NULL').fetchone()
+            and not list(service.glob('source-*')) and not list(clients.state.rglob('blobs'))
+            and not clients.run('ssh', 'list')['jobs'], 'leaked capacity, source or recovery record')
+    print(encode(dict(kind='wharfie.builder.registered-faults', schemaVersion=1,
+                      peak=2, trees=[a, b], recoveredCreate=c, refusals=3,
+                      sends=len(clients.expected), cargoStarts=3)).decode(), flush=True)
+
+
+def prove(root, tools, binary, image, metadata):
+    require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.getuid() != 0, 'hosted Linux only')
+    root.mkdir(mode=0o700)
+    service, gates = root / 'cold', root / 'gates'
+    gates.mkdir(mode=0o700)
+    installed = root / 'wharfie-builder'
+    shutil.copyfile(binary, installed)
+    installed.chmod(0o755)
+    python = [sys.executable, '-E', '-s', '-B']
+    command = [*python, HERE / 'ssh_fault_host.py', '--kit', tools, gates, service]
+    register = [*python, tools / 'host/register.py']
+    with transport(root, service, root, None, exchange=[*map(str, command), 'exchange']) as pin:
+        endpoint = decode((root / 'host-forge.ssh.json').read_bytes())
+        subprocess.check_output([*register, 'init', 'cold', '--root', service, '--host', endpoint['host'],
+                                 '--port', str(endpoint['port']), '--user', endpoint['user'],
+                                 '--host-key', root / 'host.pub', '--fingerprint', pin,
+                                 '--image', image, '--slots', '2', '--marginal', metadata])
+        subprocess.check_output([*register, 'export', 'cold', '--root', service, '--output', root / 'profile'])
+        with closing(sqlite3.connect(service / 'jobs.sqlite')) as db, ExitStack() as stack:
+            db.row_factory = sqlite3.Row
+            clients = Clients(root, installed, HERE / 'fixtures/marginal', db, stack)
+            try:
+                faults(root, tools, service, gates, command, db, clients)
+                status = decode(subprocess.check_output([*register, 'drained', '--root', service]))
+                require(status['state'] == 'revoked' and status['last_receipt_expiry'] > time.time(),
+                        'revoked drain did not preserve check horizon')
+            finally:
+                leaked = []
+                for (attempt,) in db.execute('SELECT attempt FROM jobs').fetchall():
+                    name = 'wf-' + attempt
+                    if listed('name=' + name):
+                        leaked.append(name)
+                        subprocess.check_call(['docker', 'rm', '-f', name], timeout=30)
+                if sys.exc_info()[0] is None:
+                    require(not leaked, 'worker leaked a container')

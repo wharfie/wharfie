@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 
+import registered_proof
 from controller_proof import bridge, controller
 from dispatch import decode, require
 from ssh_proof import running, transport, until
@@ -148,7 +149,7 @@ def prove(root, dist, registered):
         shutil.move(root / 'client', home / 'key')
         operator('register.py', 'init', 'forge', '--root', service, '--host', gateway,
                  '--user', endpoint['user'], '--port', str(endpoint['port']), '--host-key', root / 'host.pub',
-                 '--fingerprint', pin, '--image', qualified['image'], '--slots', '1', *register)
+                 '--fingerprint', pin, '--image', qualified['image'], '--slots', '2' if registered else '1', *register)
         operator('register.py', 'export', 'forge', '--root', service, '--output', home / 'forge.json')
         with closing(sqlite3.connect(service / 'jobs.sqlite')) as db:
             db.row_factory = sqlite3.Row
@@ -170,6 +171,9 @@ def prove(root, dist, registered):
             finally:
                 process.terminate()
                 process.wait(timeout=10)
+    if registered:
+        registered_proof.prove(root / 'faults', tools, dist / 'wharfie-builder-x86_64-unknown-linux-gnu',
+                               qualified['image'], metadata)
 
 
 if __name__ == '__main__':

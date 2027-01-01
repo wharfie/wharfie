@@ -17,6 +17,12 @@ import subprocess
 import sys
 import time
 
+if __name__ == '__main__' and sys.argv[1] == '--kit':
+    # Substitute only the test hooks. All service imports, including the
+    # worker we instrument, must come from the verified installed kit.
+    del sys.argv[1]
+    sys.path[0] = str(Path(sys.argv.pop(1)).resolve(strict=True))
+
 import worker
 
 
@@ -48,6 +54,8 @@ def install(evidence):
             time.sleep(0.05)
 
     def reserve(ledger, receipt, expires, persist=None, **options):
+        # Count even a replay that the real ledger will deduplicate.
+        note('submit', [receipt['submission'], receipt['digest']])
         try:
             row = admitted(ledger, receipt, expires, persist, **options)
         except ValueError as error:
@@ -97,4 +105,4 @@ def install(evidence):
 
 if __name__ == '__main__':
     install(Path(sys.argv.pop(1)).resolve(strict=True))
-    runpy.run_path(str(Path(__file__).resolve().with_name('supervisor.py')), run_name='__main__')
+    runpy.run_path(str(Path(worker.__file__).with_name('supervisor.py')), run_name='__main__')

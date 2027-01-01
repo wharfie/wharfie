@@ -265,3 +265,18 @@ an edit changed at commit, a missed helper call, bundle checks and transport
 loss during cancellation. The [candidate workflow](../../.github/workflows/builder-client.yml)
 exercises real Cargo in Linux containers on both fixture layouts. Neither
 test measures independent-host latency or cost.
+
+## Installed two-slot acceptance
+
+The candidate workflow also runs [registered_proof.py](registered_proof.py)
+against the installed Linux binary and verified kit. It registers a distinct
+cold service on the image that passed both offline qualifications. It cuts
+SSH before acknowledgement and during inspection, freezes two live Cargo
+trees with rustc children and separate build locks, and compares the actual
+mounted target, home, scratch and Cargo directories. It observes occupancy
+on every ledger transition and counts sends before reservation deduplication.
+A third attempt must be durably busy while the first is uncertain, stopping
+and removed but not cleaned. Restart must reconcile lost remove and create
+replies before reuse. Revocation, a pre-transfer fence, source removal and
+the retention hold are checked on the original IDs. This is a destructive
+hosted fixture with test-only gates; never use its timings for latency.
