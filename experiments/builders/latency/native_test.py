@@ -1,8 +1,12 @@
 """Offline boundary cases. Timings and billing below are synthetic."""
 
 from copy import deepcopy
+import os
 from pathlib import Path
+import select
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -218,6 +222,22 @@ class RegisteredTrials(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, 'control edits differ'):
             collect.compare(root, None, None, None, {}, 5, driver)
         self.assertEqual([call.kwargs['driver'] for call in run.call_args_list], [driver, driver])
+
+    @unittest.skipUnless(hasattr(os, 'pidfd_open'), 'Linux hosted collector')
+    def test_failed_driver_cannot_leave_a_helper_holding_the_pipe(self):
+        # The leader exits immediately. A surviving helper would keep
+        # stdout open well past the cleanup deadline.
+        command = [sys.executable, '-I', '-B', '-c',
+                   'import os, time\nif os.fork(): os._exit(7)\ntime.sleep(20)']
+        with tempfile.TemporaryDirectory() as root:
+            with collect.session(command, root, {}, stream=True) as child:
+                collect.await_exit(child, time.monotonic() + 5)
+                pipe = os.dup(child.stdout.fileno())
+                self.addCleanup(os.close, pipe)
+                self.assertFalse(select.select([pipe], [], [], 0)[0])
+            self.assertEqual(child.returncode, 7)
+            self.assertTrue(select.select([pipe], [], [], 5)[0])
+            self.assertEqual(os.read(pipe, 1), b'')
 
     def test_mismatch_is_not_a_latency_miss(self):
         for section, changes in [

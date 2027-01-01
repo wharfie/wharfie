@@ -1,7 +1,7 @@
 """Hosted fixture driver only. An author uses the installed binary or Marginal."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import selectors
@@ -30,19 +30,45 @@ def clock():
     return time.monotonic_ns() // 1000
 
 
+@contextmanager
+def session(command, cwd, env, *, stream=False):
+    """Keep the Linux group leader unreaped until its whole session is done."""
+    child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE if stream else subprocess.DEVNULL)
+    try:
+        yield child
+    finally:
+        # The driver can die first, leaving helpers or SSH behind. Holding
+        # its PID until after killpg also prevents signalling a reused PGID.
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if child.stdout:
+            child.stdout.close()
+        child.wait(timeout=10)
+
+
+def await_exit(child, deadline):
+    # A pidfd becomes readable on exit without reaping or imposing a poll
+    # interval on the completion measurement. Only used in Linux Actions.
+    fd = os.pidfd_open(child.pid)
+    try:
+        with selectors.DefaultSelector() as ready:
+            ready.register(fd, selectors.EVENT_READ)
+            require(ready.select(max(0, deadline - time.monotonic())), 'fixture process stalled')
+    finally:
+        os.close(fd)
+
+
 def dispatch(driver, root, client, home, host, trees, pairs):
     """Private hosted CI owns this executable and its installed dependencies."""
     output = root / 'edits.json'
-    with subprocess.Popen([driver, client, home, host, *trees, str(pairs), output], cwd=root,
-                          start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, env=dict(PATH=os.environ['PATH'], HOME=str(root),
-                                                             WHARFIE_BUILDER_TIMING='1')) as p:
-        try:
-            require(p.wait(timeout=3000) == 0, 'private fixture driver failed')
-        finally:
-            if p.poll() is None:
-                os.killpg(p.pid, signal.SIGKILL)
-                p.wait(timeout=10)
+    env = dict(PATH=os.environ['PATH'], HOME=str(root), WHARFIE_BUILDER_TIMING='1')
+    with session([driver, client, home, host, *trees, str(pairs), output], root, env) as p:
+        await_exit(p, time.monotonic() + 3000)
+    require(p.returncode == 0, 'private fixture driver failed')
     return native.read(output)
 
 
@@ -62,9 +88,7 @@ def stream(command, cwd, env, start):
     """Observe actual stdout delivery. Do not retain any compiler output on disk."""
     end = time.monotonic() + 1050
     events, feedback, pending, size = [], None, b'', 0
-    p = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
-    try:
+    with session(command, cwd, env, stream=True) as p:
         with selectors.DefaultSelector() as ready:
             ready.register(p.stdout, selectors.EVENT_READ)
             while True:
@@ -81,13 +105,8 @@ def stream(command, cwd, env, start):
                         feedback = clock() - start
                     events.append(event)
             require(not pending, 'truncated native output')
-        status = p.wait(timeout=max(0, end - time.monotonic()))
-        return status, events, feedback, clock() - start
-    finally:
-        if p.poll() is None:
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait(timeout=10)
-        p.stdout.close()
+        await_exit(p, end)
+    return p.returncode, events, feedback, clock() - start
 
 
 def edit(client, env, cwd, tree, index, host, barrier, registration):
