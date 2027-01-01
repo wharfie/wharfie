@@ -263,7 +263,6 @@ def produce(root, destination, origin, index, files):
         bound = bind(directory, origin, index, files, measured)
         for name in REPORTS:
             print("Collecting", name, flush=True)
-            begin = time.monotonic_ns()
             work = directory / name
             work.mkdir(mode=0o700)
             env = dict(PATH=os.environ["PATH"], HOME=str(work), TMPDIR=str(work), LC_ALL="C",
@@ -272,11 +271,15 @@ def produce(root, destination, origin, index, files):
             try:
                 with arguments(name, work, builds, node, root / build_verify.FIXTURE) as (args, stores):
                     argv = [sys.executable, "-E", "-s", "-S", "-B", DRIVER / "run.py", *args]
+                    # Time the driver process alone. Store preparation and the
+                    # report checks are harness work, not a cost of the build.
+                    begin = time.monotonic_ns()
                     raw = invoke(argv, env, 40 * 60)
+                    elapsed = time.monotonic_ns() - begin
                 checked[name] = read_report(name, raw, origin, inputs, measured, bound)
                 reports[name] = raw
                 runs[name] = dict(exit=0, namespace=namespace(origin, name), stores=stores,
-                                  elapsedNs=time.monotonic_ns() - begin)
+                                  elapsedNs=elapsed)
                 print("Validated", name, len(raw), "bytes;", runs[name]["elapsedNs"], "ns", flush=True)
             except Exception as exc:
                 failure(name, exc)

@@ -178,6 +178,55 @@ class Paired(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "driver-deadline"):
             run("import signal; signal.pause()", .1)
 
+    @contextmanager
+    def producer(self, output, rejected=None):
+        """Keep the real collection loop and artifact. Advance a fake clock in each phase."""
+        now = 1
+
+        def spend(ns):
+            nonlocal now
+            now += ns
+
+        @contextmanager
+        def arguments(name, *_):
+            spend(1000)
+            yield [name], None if name == "controls" else stores()
+            spend(1000)
+
+        def invoke(argv, env, timeout):
+            spend(1_000_000)
+            return self.reports[argv[-1]]
+
+        def read_report(name, *_):
+            spend(1000)
+            paired.require(name != rejected, "report-binding")
+            return {}
+
+        with patch.multiple(paired, arguments=arguments, invoke=invoke, read_report=read_report,
+                            measure=lambda *_: ({}, None, {}), context=lambda *_: self.origin,
+                            bind=lambda *_: None, compare_all=lambda *_, **__: 624), \
+                patch.object(paired.shutil, "which", return_value=sys.executable), \
+                patch.object(paired.time, "monotonic_ns", lambda: now), \
+                patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+            yield
+
+    def test_elapsed_time_covers_only_the_driver(self):
+        output = self.path / "output"
+        with self.producer(output):
+            digest = paired.produce(self.path, self.artifact, self.origin, {}, {})
+        self.assertEqual(output.read_text(), f"manifest_sha256={digest}\n")
+        manifest = json.loads((self.artifact / "manifest.json").read_bytes())
+        self.assertEqual({name: run["elapsedNs"] for name, run in manifest["reports"].items()},
+                         dict.fromkeys(provenance.REPORTS, 1_000_000))
+
+    def test_one_rejected_report_publishes_nothing(self):
+        output = self.path / "output"
+        for name in provenance.REPORTS:
+            with self.subTest(name=name), self.producer(output, rejected=name), \
+                    self.assertRaisesRegex(Rejected, "^incomplete-producer$"):
+                paired.produce(self.path, self.artifact, self.origin, {}, {})
+            self.assertFalse(self.artifact.exists() or output.exists())
+
     def test_command_bindings(self):
         import ready
         fixture = self.builder()

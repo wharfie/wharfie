@@ -96,7 +96,8 @@ and first-use race layouts. The legacy Node and Cargo layouts have twelve
 and two members respectively. The producer checks the actual private bytes
 and paths; the verifier can check only the retained counts and digests.
 Use `coldNs.total`, `warmNs.total` and `reports.*.elapsedNs` for cost
-comparisons; runner setup, queueing and upload time are separate.
+comparisons. `elapsedNs` covers the driver process alone: READY and store
+preparation, report checks, runner setup, queueing and upload are separate.
 
 After checking the full pair, the verifier mutates disposable results and
 requires the comparator to reject missing cases, missing engines, duplicate
