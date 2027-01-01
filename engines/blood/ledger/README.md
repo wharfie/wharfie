@@ -40,6 +40,14 @@ single connection per process, scoped to its operation. One start uses:
    activity and canonical selected value. The later claim must recheck that
    head and token under the writer lock.
 
+Use the same verified `Stage` throughout. All 13 public ledger operations
+that accept it call `stage.validate`, directly or through `check_scope`.
+`app_id` and `revision_id` are compatibility labels. A mismatch against
+the private snapshot gives `INTEGRITY` before trusting either label, even
+if the altered revision matches the database. `publish` also checks the
+synced anonymous image against the supplied stage. An invalid handoff to
+`commit` rolls back the pending decision before returning.
+
 The private probe takes mapped JSON directly. [#496](https://github.com/wharfie/wharfie/issues/496)
 owns the mapper process, public operator, worker supervision, attempt and timer
 transitions, completed-store links and qualification. Extend the fold and
@@ -59,14 +67,15 @@ and external driver are test inputs only.
   Death leaves no name or a complete resumable binding, with no authority.
   The host must support `openat2`, anonymous files, `/proc/self/fd`, directory
   sync and local SQLite locks. There is no fallback to a partial live file.
-- Check the rollback-format header and use SQLite `immutable=1` **only**
-  for the never-updated binding and catalog. Require application and schema
-  versions, exact DDL, engine, app, revision, schema ID `blood.m1.1` and
-  phase READY before a recovery-capable open. No filesystem connection
-  requests `CREATE`. Reads are query-only; only a verified existing rollback
-  journal permits recovery on read. Verify DELETE journaling, FULL sync
-  and the 1500 ms busy timeout. These checks assume private storage shared
-  by cooperating processes; they are not authentication against the owner.
+- Identify an existing store with a bounded read-only `pread` before
+  opening it through SQLite. Check the fd and directory entry against the
+  enumerated device and inode. Close the fd before SQLite takes POSIX locks:
+  closing a second fd for that inode could drop the process's locks. No
+  filesystem connection requests `CREATE`. Reads are query-only; only a
+  verified store with an existing rollback journal permits recovery on read.
+  Recheck the binding and DDL through SQLite, DELETE journaling, FULL sync
+  and the 1500 ms busy timeout. This assumes private storage shared by
+  cooperating processes; it does not authenticate against the owner.
 - [Transactions](lib/transactions.blood) recheck root and database identity
   across `BEGIN IMMEDIATE`. Resolve an existing name first: exact canonical
   request replays the current checked projection; a different request conflicts.
@@ -79,8 +88,11 @@ and external driver are test inputs only.
   The bytes compared are the 64 lowercase ASCII hex characters of 32 random
   bytes. The witness hashes precisely that text. The immutable event and
   receipt retain the original admitting bytes separately from the current
-  slot. Ordinary `acquire` requires no held owner. Explicit replacement
-  requires the full observed predecessor and exact expected epoch.
+  slot. Ordinary `acquire` has no expected epoch. Under the writer lock,
+  ACTIVE or DRAINING gives `OWNER_ACTIVE` even to a worker that saw IDLE.
+  A changed IDLE predecessor still gives `STALE_EPOCH`. Explicit replacement
+  requires the full observed predecessor and exact expected epoch; a change
+  from ACTIVE to DRAINING alone makes the observation stale.
   `draining` preserves the session; `release` compares the slot, run,
   revision, head, continuation and invocation before clearing it.
 - [History](lib/history.blood) accepts one event per run. In the same
@@ -94,8 +106,33 @@ and external driver are test inputs only.
 
 SQL, decisions and recovery policy are Blood code. [sqlite.c](lib/sqlite.c)
 adapts SQLite pointer and buffer lifetimes; [linux.c](lib/linux.c) adapts
-Linux calls and structures. [gate.c](probe/gate.c) wraps `poll` for the
-private one-byte rendezvous.
+Linux calls and structures. The test-only [gate.c](probe/gate.c) wraps `poll`
+and forwards the Unix VFS write calls, reporting only fd, offset and counts
+after success. It neither interprets pages nor decides where to stop.
+
+### Why identify the stable prefix?
+
+The hosted cuts below measured a valid new page count before the tail
+existed, and `WRONG_STORE` from the old `immutable=1` path. That path
+collapsed identification errors into one refusal. The precise internal
+SQLite error was not recorded. The fix removes the live pager's view of
+file length from the ownership decision.
+
+For `blood.m1.1` the pinned in-memory publication recipe checks that the
+image is 21 × 4096 bytes, with distinct b-tree roots occupying pages 2–21.
+The catalog and `binding` are table leaves on pages 1 and 2. No pages are
+left for children or overflow. Compare those **actual two pages** with the
+recipe for this stage, including the rollback-format header, schema cookie,
+application and user versions, full catalog (including implicit indexes),
+engine, app, revision, schema ID and READY phase. Skip only header bytes
+24–39 and 92–99: change counter, page count, freelist, version-valid-for
+and last writer version. Check that the final byte of the base image exists.
+No header is rewritten. This is an identity check, not a view of any mutable
+row. The normal locked snapshot still validates the entire history.
+
+The format forbids DDL, VACUUM, auto-vacuum and binding changes after
+publication. A future format must prove its own stable layout. The Python
+observer uses `immutable=1` only on quiescent, journal-free stores.
 
 ## Hosted evidence
 
@@ -126,3 +163,36 @@ independent stale epoch/session/head/cursor controls and damaged rows.
 Completion order never determines the winner. Temporary files and witnesses
 stay on the runner. The cross-engine first-use race and STARTED reporter
 cuts require the integrated two-engine gate.
+
+### Regression evidence on pinned SQLite
+
+- [First failing PR run](https://github.com/wharfie/wharfie/actions/runs/53185635612/job/164699127166)
+  and [push](https://github.com/wharfie/wharfie/actions/runs/53185631041/job/164699112334)
+  at `05f9fa03` used the unchanged `16800eee` library. Two workers observed
+  IDLE 1; the loser returned `STALE_EPOCH` against both held states. On
+  fresh and previously acknowledged stores, concurrent inspect and the
+  first matching inspect after `SIGKILL` all returned `WRONG_STORE`.
+- [Corrected PR run](https://github.com/wharfie/wharfie/actions/runs/53186847498/job/164702965709)
+  and [push](https://github.com/wharfie/wharfie/actions/runs/53186842108/job/164702948106)
+  at `3e7f1491` exercised the same windows. A 4096-byte path grew 21 pages
+  to 25. Immediately after the successful 4096-byte write at offset 0 in
+  COMMIT, the header declared 102400 bytes while the file was 86016 bytes.
+  The change counter matched version-valid-for. The directory was unlocked,
+  and the writer held one main-file fd. Concurrent inspect reached a denied
+  SQLite read lock before release and then observed the committed READY run.
+  The ordinary losers returned `OWNER_ACTIVE`; changed IDLE, explicit
+  takeover and drain remained `STALE_EPOCH`. All refusals preserved the
+  authority, receipts and store bytes.
+- Killing at that offset left a hot journal. Wrong revisions, damaged
+  identity copies and invalid mapping were refused before recovery. The
+  matching reader restored the previous database byte for byte, including
+  a separate trial retaining ACTIVE 2 and its private session. The next
+  admission succeeded once, replayed exactly and rejected changed input.
+  These are process-death tests, not power-loss or torn-sector simulations.
+- [Protected stage PR run](https://github.com/wharfie/wharfie/actions/runs/53187330112/job/164704474469)
+  and [push](https://github.com/wharfie/wharfie/actions/runs/53187323459/job/164704453496)
+  at `80ab4857` repeated those cuts. [The consumer](probe/labels.blood)
+  altered each public label separately with the original descriptor pin.
+  All entry points refused the change, including pending offline and live
+  commits. The same connection could immediately read a new snapshot.
+  The original receipt and session digest still matched on reopen.
