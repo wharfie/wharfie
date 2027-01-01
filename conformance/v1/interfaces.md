@@ -411,10 +411,15 @@ follow a link during cleanup. No escaping the group or leaving a daemon.
    (an incomplete frame or blocked write, not silence while computing),
    terminal to exit 5 s, forced group cleanup/reap 5 s. For the untimed
    M1 witness bound exercise time to 60 s after release (a test watchdog,
-   not a semantic deadline). On watchdog, malformed traffic, leader exit
-   with surviving helpers or failed shutdown, stop the whole group, escalate
-   to SIGKILL within the cleanup bound. Preserve uncertainty when exit or
-   delivery cannot be confirmed. A clean outcome requires valid transcript,
+   not a semantic deadline). On watchdog, invalid traffic, leader exit
+   with surviving helpers or failed shutdown, immediately start bounded
+   whole-group shutdown. Reject invalid traffic as soon as detected; never
+   wait for another frame to decide. Close input, keep draining for physical
+   evidence only and allow a cooperative writer already exiting to close
+   naturally. Stop survivors, escalating to SIGKILL as needed, and reap the
+   entire group **within the same 5 s** from detection. No extra grace or
+   reset on EOF. Preserve uncertainty when exit or delivery cannot be
+   confirmed. A clean outcome requires valid transcript,
    exactly one terminal, leader exit 0, stdout end without trailing bytes,
    and verified complete group exit. Neither kill nor expiry is a terminal.
 4. In interruption probes only, persist any cancellation **before** sending
@@ -507,11 +512,15 @@ uncertainty or a wrong projection fails.
 
 Use `probes["wire-01"]` in [schedules](schedules.json) on **both**
 builds through the actual engine. Stage a separately locked variant per
-trial. Check its actual stdout bytes, final EOF and leader exit independently
-of the engine verdict. Require exactly the named fault, ordinary valid
-inputs and all other fields unchanged. No extra log, delimiter, padding,
-diagnostic on stdout or second fault. Leader exit is **0** unless listed.
-Missing bytes, unobserved exit, wrong variant or harness timeout fail.
+trial. Observe its actual stdout bytes, final EOF, leader status and
+whole-group reaping independently of the engine verdict. Require exactly
+the named recipe, ordinary valid inputs and all other fields unchanged.
+No extra log, delimiter, padding, diagnostic on stdout or unlisted fault.
+Leader exit is **0** unless listed. Fixture writers finish their prescribed
+output and exit immediately without awaiting a response. Apply the
+[shutdown bound](#entry-and-supervision) to both roles. Neither immediate
+rejection nor shutdown excuses truncated bytes, a signal instead of the
+prescribed exit, missing observations, a wrong variant or a harness timeout.
 
 For these trials use `framing`: `frame(body)` is the unsigned **four-byte
 big-endian byte length** of [canonical UTF-8](README.md#codec-01) followed
@@ -523,6 +532,8 @@ Substitute P in `mapper` for the normal processVersion 1 reply. Call the
 two complete frames **C** and **M** respectively. `hex` replaces the
 **entire** stream, including any prefix. Otherwise `frames` is an ordered
 list of shallow overlays, each on a **fresh** base body for its role.
+Use C's body for activity unless `base:"failed"` selects the valid
+`failed` body below (replace `result` with `error` **before** overlay).
 If present, frame `prependBody` as a **complete standalone body** before
 those overlays; it inherits no fields. Substitute `capture.attemptId`
 there too. Recompute each prefix, concatenate the frames, then append
@@ -562,30 +573,50 @@ following distinct decisions at that same live epoch:
 | `wrong-version` | C with `protocolVersion:2`. |
 | `wrong-attempt` | C with `attemptId` set to the syntactically valid [row 11 verify-attempt ID](vectors/ids.json); require it differs from the delivered capture ID. |
 | `effect` | C with `type:"effect"`, retaining `result`. |
-| `effect-request` | `frame(prependBody)` then C with `sequence:2`. The first body is a valid v1 request forbidden in ordinary mode. |
+| `effect-request` | `frame(prependBody)` then C with `sequence:2` and the real `A(P)` result. Pending-completion cross-check. |
+| `effect-request-failed` | Same request recipe, then `failed` with `sequence:2`, exact `failures.error`, no `result`. Single-fault ordinary-mode discriminator. |
 | `sequence-gap` | C with `sequence:2` as the first and only frame. |
 | `two-terminals` | C then another complete C with `sequence:2`, each with its own length. |
 | `trailing-byte` | C then one raw `00` byte outside the frame. |
 | `bad-exit` | C unchanged, then leader exit 1. |
 | `helper` | C unchanged, exit 0 while one acknowledged helper is still alive in the group. |
 
-For `effect-request`, the first frame has prefix `0000010b` hex (267
-body bytes). Its **entire** canonical body, with `ID` replaced by the current
-47-byte capture attempt ID, is:
+For **both** request trials use the identical first frame recipe with the
+current 47-byte capture attempt ID in place of `ID` throughout each pair.
+The first frame has prefix `0000010b` hex (267 body bytes), no `result`:
 
 ```json
 {"attemptId":"ID","capability":"store","effectId":"effect-1","input":{},"operation":"write","protocol":"wharfie.activity","protocolVersion":1,"requestedReplayProperties":["idempotent"],"sequence":1,"type":"effect-request"}
 ```
 
-No `result` on the request. Emit both frames together without waiting
-for a reply. The trial's `expect` adds to `malformed.expect`.
-Independently witness the complete bytes including the
-otherwise valid completed terminal for that attempt and `A(P)`, EOF
-and clean exit. A missing terminal or unknown `effect` type cannot stand
-in for this mode violation. Observe **only** `start` from the host: no
-`effect-result`, even a rejection. Verify zero effect dispatches, records,
-external requests or side effects. Use no external service. A completed
-suffix cannot repair the forbidden request.
+For `effect-request-failed` the second frame has prefix `000000d6` hex
+(214 body bytes):
+
+```json
+{"attemptId":"ID","error":{"code":"probe","details":{},"message":"failed","name":"Probe"},"protocol":"wharfie.activity","protocolVersion":1,"sequence":2,"type":"failed"}
+```
+
+The general [Activity Protocol v1 validator](../../src/contracts/activity-protocol.js#L676-L701)
+forbids completing with an outstanding request but [permits failure to
+abandon it](../../test/contracts/activity-protocol.test.js#L866-L876).
+Thus `effect-request` also checks pending completion. Only
+`effect-request-failed` isolates the ordinary-mode prohibition: with
+effects allowed the entire exchange would be valid. The separate unknown
+`effect` type tests neither condition.
+
+For each pair prepare both complete frames before writing. After the
+synced entry emit the concatenation in **one** stdout write, then close
+and exit 0. Use a short P so the pair fits in a single pipe write. Check
+the accepted byte count and bytes, including both prefixes, EOF, clean
+exit and group cleanup. No wait for a host reply or stdin EOF. The
+supervisor rejects at the request; neither suffix can repair it.
+
+Each trial's `expect` adds to `malformed.expect`: require the same started
+ABANDONED history, null settlement and BLOCKED output even with the
+valid `failed` suffix. Observe **only** `start` from the host through
+shutdown, with no further byte, not even a rejecting `effect-result`.
+Verify zero effect dispatches, records, external requests or side effects.
+Use no external service.
 
 For `helper` require the [helper acknowledgement](observations.md#physical)
 before C. The helper closes protocol handles, ignores SIGTERM and stays

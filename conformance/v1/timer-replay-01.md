@@ -310,15 +310,42 @@ Require one original fire in all branches. Completed outputs and result
 are as in the success case with the actual head. Never require observing
 an intermediate state inside a combined fire/claim/start transaction.
 
-`takeover-first`: pause E **after** observing eligible timer, head and
-authority, **before** acquiring the exclusive writer lock. Hold no lock
-needed by the contender. Let takeover commit, observe the worker receipt
-and confirm ACTIVE E+1 before resuming E. Require a fenced refusal, one
-fire and completion by E+1 only. `fire-first`: pause the takeover after
-observing E but before its writer lock. Let E commit the fire; pause E
-after commit, confirm the winning prefix independently, then resume
-takeover. Require its committed acquisition and receipt before resuming
-E. E must recheck authority before any further mutation or release;
+`takeover-first` must distinguish loss of authority from a changed head.
+Use `probes["stale-owner-01"]` in [schedules](schedules.json) and
+[keyed barriers](observations.md#cuts-and-judge-controls) on both workers:
+
+1. Arm E=2 for the capture's `wait-committed` and the timer's
+   `fire-before-commit`. Run `@waiting` at S. After replacing A with B,
+   `set-due` releases E at D. `pause-before-writer` hits `fire-before-commit`
+   after E observes the eligible timer, WAITING head 4 and ACTIVE authority,
+   **before** its writer lock. E remains live. Neither paused worker may
+   hold a lock needed by the other or the reader.
+2. Arm E+1 at D+1 and take over using E. Require acquisition, then
+   `ack-winner` (the flushed worker receipt for epoch 3). `pause-winner`
+   hits `takeover-acquired` **after** that acknowledgement but **before**
+   the first scheduling pass. Both timer and acquisition keys use this
+   run, occurrence 1, null attempt and the respective acting epoch.
+   Inspect and export ACTIVE 3 with a fresh session and the same WAITING
+   prefix, timer and work as before takeover.
+3. Keep E+1 paused. `resume-loser` at D lets E try its original fire
+   against **unchanged head 4**. Require actual fenced refusal and
+   `stale-exit` (exit 4, `STALE_EPOCH` + LF, only its earlier worker
+   receipt on stdout). Reap E. At `check-wait` repeat inspect and export:
+   identical ACTIVE 3 session, original admission, head 4, WAITING,
+   schedule S, due D, no fire, sole TIMER row, no verify claim, release
+   or entry. Require unchanged snapshots and journals across E's attempt.
+4. Only now `release-winner` at D+1. On its **first** pass E+1 fires
+   and proceeds directly to verify with F=J=D+1. Require the normal
+   success at head 8, one fire, `[A(P),T,V]` and clean drain at E+1.
+   The short pause is only for these observations. No sleep, new delay,
+   watchdog extension or clock reset; measure the dispatch bound from
+   takeover, including the pause.
+
+`fire-first`: pause the takeover after observing E but before its writer
+lock. Let E commit the fire; pause E after commit, confirm the winning
+prefix independently, then resume takeover. Require its committed
+acquisition and receipt before resuming E. E must recheck authority
+before any further mutation or release;
 its prior commit survives. `stale-exit` requires the original worker's
 post-ack `STALE_EPOCH` exit.
 
@@ -329,23 +356,39 @@ removing the gate. Require genuine capture success (`confirm-finish`),
 then E's `stale-exit` and `@blocked` under the replacement. No stale
 publication, private engine barrier or second launch.
 
-Separately, `@stale-binding` is instrumented only. Pause the current
-reporter after physical completion before the writer lock. `submit-stale`
-submits its real commit once with **only** the named comparison changed:
-`stale-attempt` (attempt ID), `stale-generation` (generation), `stale-fence`
-(fence) or `stale-head` (expected run head). For `stale-head` follow
-`probes["stale-owner-01"]["stale-head"]` in [schedules](schedules.json):
-submit `expectedHead:2` instead of 3 against the actual STARTED head **3**.
-Keep epoch and session, revision, cursor, invocation, attempt ID, generation,
-fence and evidence exact. Never rewind the store or change an event to
-produce the mismatch.
+Separately, `@stale-binding` is instrumented only. Fix the workflow clock
+at S from worker acquisition through drain. Arm `reporter-ready`,
+`stale-rejected`, `wait-committed` in order: occurrence 1 each, this run,
+real capture attempt and actual E=2 throughout. After `@held` remove the
+gate; require genuine capture completion for A, EOF, exit 0 and group
+exit. `pause-reporter` hits `reporter-ready` before the writer lock.
+Record the full STARTED snapshot and journals here.
 
-Require a private stale refusal from the fenced write itself, unchanged
-STARTED history 3, RECOVERY row, authority and journals, and a still-serving
-worker. Resume the authentic reporter with the original bindings; require
-exactly one capture commit, WAITING at head 4 and clean drain at E. Hold
-the workflow clock at S through drain. The live takeovers above are
-controlled races; otherwise confirm death before replacement.
+`submit-stale` releases this reporter with `inject` equal to the trial
+name. Submit its real commit once, changing **only** the named comparison:
+
+| Trial | Mismatch in the submitted binding |
+| --- | --- |
+| `stale-attempt`, `stale-generation`, `stale-fence` | Attempt ID, generation or fence respectively. |
+| `stale-head` | `expectedHead:2` instead of 3 against the actual STARTED head **3**. |
+| `stale-epoch` | `expectedEpoch:1` instead of 2. Keep the authentic session and actual ACTIVE epoch 2. |
+| `stale-session` | At epoch 2 substitute distinct, valid opaque bytes of the **same byte length** for the presented session only. Compare the real session, not an exported digest. |
+
+Keep all other authority, revision, head, cursor, invocation, attempt,
+generation, fence and evidence bindings exact. Make the substitution
+inside the instrumented reporter. Never disclose either session, edit
+the store, rotate authority, change a stored digest or damage the proof.
+
+Require `stale-rejected` only after private refusal by the fenced write
+itself. At `inspect-started` compare the full before/after snapshots,
+including ACTIVE 2 and its session digest, and journals. Require unchanged
+STARTED history 3, one RECOVERY row, no settlement, timer, additional
+release or new entry and a still-serving worker. `resume-reporter` resumes
+the **original** reporter with all authentic bindings and the same evidence.
+Require exactly one capture commit, `wait-committed` at WAITING head 4,
+original due S+L, one TIMER row, one capture entry total and clean drain
+at E. The live takeovers above are controlled races; otherwise confirm
+death before replacement.
 
 ### Pre-start-01 and lost-start-01 cuts
 
