@@ -34,11 +34,15 @@ Every failure is `stage.Error { code: str }`, with just the uppercase class.
 3. [File checks](lib/files.blood) use an absolute, link-free path to
    `descriptor.json` (0400) under an owned private directory (0700 or 0500).
    Siblings `engine` and `handler` are 0500. All three must be owned,
-   single-link regular files. Use `O_PATH` to check ownership and type
-   before opening for data; keep the reference until the read fd matches.
-   Check the running inode via `/proc/self/exe`, lengths, exact SHA-256s,
-   EOF and metadata. Bind the directory by owner, device, inode and mode. Its size,
-   link count and ctime may change for unrelated entries. Bind **each**
+   single-link regular files. Look up each name with `O_PATH | O_NOFOLLOW`
+   and check its metadata before opening for data. On the pinned Linux host
+   reopen **only** `/proc/self/fd/<reference>` while holding that reference.
+   If procfs is unavailable, fail `INTEGRITY`. Never retry by leaf name:
+   a replacement FIFO could observe the data open even without a read.
+   Match the read fd to the original stamp, check the running inode via
+   `/proc/self/exe`, verify lengths, SHA-256s, EOF and metadata, then check
+   all three names again. Bind the directory by owner, device, inode and
+   mode. Its size, link count and ctime may change for unrelated entries. Bind **each**
    selected file by its own identity, size, mode, link count and ctime.
    File measurements stream in ≤1 MiB blocks. The
    [C adapter](lib/bridge.c) exposes `getenv`, `geteuid`, `openat2`,
@@ -139,6 +143,24 @@ metadata lookup and refusal before a read could fail on permissions.
 A separate negative build must reject direct snapshot replacement with
 `sealed_field_write`. Runtime controls change the labels independently and
 together, and edit an exported copy.
+
+Two controls run inside `checks.py` on the same host:
+
+- The driver builds [a test-only interposer](swap.c) with Clang 18 and
+  preloads it only in the offline reader. For each leaf, it exchanges a
+  FIFO with the selected name after a real `fstat` on the `O_PATH` fd and
+  before returning the original metadata. Independent `inotify` watches
+  require a move followed by an open of the original inode, no FIFO open
+  and `INTEGRITY`. The driver then opens the FIFO by name without blocking
+  and requires that same watch to report the open.
+- A live consumer signals `ready` after load. The driver releases it with
+  `G` and checks the returned handler digest. A private `strace` compares
+  **all bytes** read on each selected fd against the staged inputs, with a
+  final positive-size read returning zero, separately before and after the
+  gate. A second build in a temporary workspace omits only the descriptor
+  and engine `remeasure` calls. It has its own source and image measurements
+  and the same logical dependencies. Load, final metadata and handler checks
+  still succeed; the trace must identify exactly those two missing reads.
 
 The request probe hashes the definition separately and emits the exact
 selected value and binding. It admits compact `1e15` literals of 56,000

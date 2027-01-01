@@ -5,7 +5,7 @@ pub extern service Files {
     fn uid() -> u32 = "wf_stage_uid"
     fn directory(path: [u8]) -> i32 = "wf_stage_dir"
     fn lookup(dir: i32, leaf: std.ffi.CStr) -> i32 = "wf_stage_lookup"
-    fn open(dir: i32, leaf: std.ffi.CStr) -> i32 = "wf_stage_open"
+    fn open(reference: i32, fd_dir: std.ffi.CStr) -> i32 = "wf_stage_open"
     fn running() -> i32 = "wf_stage_self"
     fn stat(fd: i32, mut dev: u64, mut ino: u64, mut size: u64, mut mode: u32,
         mut uid: u32, mut links: u64, mut seconds: i64, mut nanos: i64) -> i32 = "wf_stage_stat"
@@ -79,7 +79,9 @@ priv fn leaf(dir: i32, name: std.ffi.CStr, executable: bool) -> OpenFile needs {
     // S_IFREG | 0500 or 0400, owned and without writable aliases.
     let required: u32 = if executable { 0x8140 } else { 0x8100 }
     if info.mode != required || info.links != 1 { fail integrity() }
-    let fd = Files.open(dir, name)
+    // Reopen the pinned inode, not a possibly substituted name. A missing
+    // procfs reference fails closed. check_names still verifies the bindings.
+    let fd = Files.open(reference, c"/proc/self/fd")
     if fd < 0 { fail integrity() }
     if (try check_stamp(fd, info)).is_err() {
         let _ = Files.close(fd)
