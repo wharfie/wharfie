@@ -87,12 +87,13 @@ def valid_order(row, trial, schedules, timer):
         require(isinstance(order, list) and all(isinstance(a, dict) for a in order), "race-order")
         wins = [[a.get("winner"), a.get("mapped")] for a in order if a.get("action") == "race-P-Q"]
         require(encode(wins) == encode([[int(trial == "admission-q"), 2]]), "race-order")
+        require(encode(row.get("transactions")) == encode([1]), "writer-order")
         return schedules["cuts"]["admission-01"]["conflict-race"]
     leg, writer = trial.split("-")
-    groups = row.get("transactions")
-    require(isinstance(groups, list) and len(groups) == 8
-            and all(type(n) is int and n > 0 for n in groups)
-            and len(set(groups[4:7])) == (1 if writer == "combined" else 3), "writer-order")
+    # These two synthetic writers have fixed groupings. A real candidate
+    # can also combine just the fire and claim in a single decision.
+    groups = {"separate": [1, 2, 3, 4, 5, 6, 7, 8], "combined": [1, 2, 3, 4, 5, 5, 5, 6]}
+    require(encode(row.get("transactions")) == encode(groups[writer]), "writer-order")
     return recipe("timer-replay-01", leg, True, schedules, timer)
 
 

@@ -99,6 +99,15 @@ with seventeen variants and two additional driver diagnostics (`wrong-cut`
 and `short-capture`). The dispatch controls also retime the two positive
 legs independently. Keep the controls separate from the two engine streams.
 
+The synthetic receipts use an independent action list for every trial and
+build. The test reads the locked cuts and timer sequences directly and
+spells out the other actions, including the separate direct-handler leg.
+It also supplies its own mutant variants. A preparation error therefore
+cannot change the matching synthetic receipt. Each admission peer must
+report transaction `[1]`. The separate timer peer reports ordinals 1–8;
+the combined peer reports `[1,2,3,4,5,5,5,6]`. These fixed histories apply
+only to the judge controls. Real writers can also group fire and claim.
+
 ## Version 1
 
 Objects are closed: all listed keys are required, including nullable ones.

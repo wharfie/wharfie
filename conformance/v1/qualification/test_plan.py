@@ -33,17 +33,131 @@ def build(engine, kind, variant, delay):
                 toolchainSha256=digest("tools", engine))
 
 
-def controls(index):
+def expected_actions():
+    """Independent fixture for every receipt. Use locked cuts verbatim, and
+    spell out each remaining family without calling the inventory generator.
+    """
+    matrix = json.loads((SUITE / "trials.json").read_bytes())
+    orders = json.loads((SUITE / "schedules.json").read_bytes())
     timer = json.loads((SUITE / "timer-replay-01.json").read_bytes())
+    expected = {}
+
+    def put(case, trial, kind, actions):
+        key = case, trial, kind
+        assert key not in expected, key
+        expected[key] = ["trial:" + trial] + actions
+
+    def cut(tokens):
+        out = []
+        for token in tokens:
+            if token[0] == "@":
+                out.extend(cut(orders["sequences"][token[1:]]))
+            else:
+                out.append(token)
+        return out
+
+    ready = "fresh write-A start".split()
+    work = ready + ["worker"]
+    waiting = work + ["wait-committed", "replace-B"]
+    end = ["inspect-completed", "drain", "delete"]
+    completed = waiting + end
+    trials = matrix["cases"]
+    for case, columns in trials.items():
+        for column, names in columns.items():
+            for name in names:
+                for kind in (["release", "test"] if column == "both" else ["test"]):
+                    if name in orders["cuts"].get(case, {}):
+                        steps = cut(orders["cuts"][case][name])
+                    elif case in ("timer-replay-01", "timer-replay-60"):
+                        steps = timer["actions"].copy()
+                        if (case, name, kind) == ("timer-replay-01", "before", "test"):
+                            steps[9:9] = ["capture-ack", "release-capture", "cleanup-ack"]
+                    elif case == "lost-start-01":
+                        assert name == "after-entry"
+                        steps = timer["negative"]["actions"]
+                    elif case == "evidence-pair-01":
+                        steps = timer["verification"]["actions"]
+                    elif case == "wire-01":
+                        if name in ("split", "regular-file", "backpressure"):
+                            steps = ["direct-handler", *waiting, "inspect-completed", "output", "drain", "inspect-idle"]
+                        elif name in ("mapper-malformed", "mapper-trailing", "mapper-exit"):
+                            steps = ["fresh", "start", "check-unchanged"]
+                        else:
+                            state = "failed" if name in ("failed", "protocol-failed") else "blocked"
+                            steps = [*work, "inspect-" + state, "output", "drain", "inspect-idle"]
+                    elif case == "identity-01":
+                        if name in ("swapped-domain", "sibling-step", "stale-generation"):
+                            steps = waiting + ("set-due inspect-completed output drain inspect-idle "
+                                               "check-source copy-store check-copy replace-link export "
+                                               "output check-unchanged check-source").split()
+                        else:
+                            steps = ["fresh", name]
+                    elif case == "settings-01":
+                        if name in ("takeover-relative", "takeover-missing"):
+                            steps = work + ["wait-committed", "kill-reap", "replace-B", "settings-refused", "takeover"]
+                        else:
+                            steps = ready + ["settings-refused", "worker", "wait-committed", "replace-B"]
+                        steps += end + ["output"]
+                    elif case == "root-01":
+                        steps = {
+                            "missing": ["fresh", "not-found"],
+                            "first-use-race": ["fresh", "write-A", "queued-both", "one-winner"],
+                            "other-revision": ready + ["pin-delay", "inspect", "start-Q", "check-unchanged"],
+                            "other-app": ready + ["wrong-store"] * 2,
+                            "ambiguous": ready + ["wrong-store"] * 2,
+                        }.get(name, ["fresh", "wrong-store", "wrong-store"])
+                    elif case == "descriptor-01":
+                        pin = {"valid": "pin-original", "changed-handler": "replace-handler",
+                               "stale-pin": "retain-pin"}.get(name, "pin-mutant")
+                        steps = ["fresh", pin, "inspect", "check-unchanged"]
+                    elif case == "codec-01":
+                        if name.startswith("document-"):
+                            steps = ["fresh", name]
+                        else:
+                            inspect = ["pin-literal", "inspect", "check-unchanged"]
+                            probe = inspect.copy()
+                            if kind == "test" and not name.startswith("authored-"):
+                                probe.append("canonical")
+                            extra = {"bom": inspect, "trailing": probe, "order-equivalent": probe}
+                            steps = ["fresh", *probe, *extra.get(name, [])]
+                    elif case == "cli-01":
+                        steps = ["fresh", "ordinary-argv"]
+                    elif case in ("mapper-01", "usage-01"):
+                        accepted = name in ("path-4095", "path-4096")
+                        steps = ["fresh", "invoke", "inspect-ready" if accepted else "check-unchanged"]
+                    elif case == "consent-01" and column == "both":
+                        if name.startswith("confirmed-"):
+                            steps = (completed if name == "confirmed-cleanup" else ["fresh"]) + [name]
+                        elif name == "redaction":
+                            steps = completed + ["conflict", name]
+                        else:
+                            steps = completed if name.startswith("present-") else ["fresh"]
+                            steps = steps + ["consent-refused", "consent-refused", name]
+                    elif case in ("consent-01", "observation-01"):
+                        steps = completed + ["completed-copy"]
+                        if name in ("missing-start", "changed-start"):
+                            steps += work + ["kill-reap", "unreleased-copy"]
+                    else:
+                        raise AssertionError((case, name, kind))
+                    put(case, name, kind, steps)
+    return expected
+
+
+def controls():
+    # The catches come from the fixed peer contract, independently of
+    # index.json. Both the pass summary and every catch must agree with it.
+    timer = json.loads((SUITE / "timer-replay-01.json").read_bytes())
+    matrix = json.loads((SUITE / "trials.json").read_bytes())
     rows = []
-    for item in index["controls"]:
-        row = dict(deepcopy(item), result="pass")
-        trial = row["trial"]
+    for case, trial in ((case, name) for case, names in matrix["controls"].items() for name in names):
+        row = dict(case=case, trial=trial, seed=1, result="pass", variants=[],
+                   assertion=None if case == "valid-orderings" else trial)
         steps = []
-        if row["case"] == "valid-orderings":
+        if case == "valid-orderings":
             if trial.startswith("admission-"):
                 steps = ["fresh", "race-P-Q", "inspect-ready"]
                 row["order"] = [dict(action="race-P-Q", winner=int(trial == "admission-q"), mapped=2)]
+                row["transactions"] = [1]
             elif trial == "verifier":
                 row["order"] = timer["verification"]["actions"]
             elif trial.startswith("dispatch-"):
@@ -60,6 +174,16 @@ def controls(index):
                     steps[9:9] = ["capture-ack", "release-capture", "cleanup-ack"]
                 row["transactions"] = ([1, 2, 3, 4, 5, 5, 5, 6] if trial.endswith("combined")
                                        else list(range(1, 9)))
+        else:
+            variants = {
+                "reset-dispatch": [(case, False, "before"), (case, False, "after")],
+                "same-wrong-answer": [(case, False, "before"), (case, True, "before")],
+                "mixed-admission": [(case, False, "conflict-race")],
+                "projection-drift": [("projection-drift", False, "before"),
+                                     ("disposition-drift", False, "protocol-failed"),
+                                     ("admission-drift", False, "before")],
+            }.get(case, [(case, False, "before")])
+            row["variants"] = [dict(change=c, combined=b, trial=t) for c, b, t in variants]
         for variant in row["variants"]:
             variant["descriptorSha256"] = digest("peer", variant)
             rows.append(dict(result="caught", control=row["case"], assertion=trial,
@@ -82,7 +206,8 @@ class PlanControls(unittest.TestCase):
         subprocess.run(command, check=True, stdout=subprocess.PIPE, timeout=10)
         self.mode = mode
         self.index = json.loads((self.directory / "index.json").read_bytes())
-        self.controls = controls(self.index)
+        self.controls = controls()
+        oracle = expected_actions()
         self.handlers = {}
         self.stages = []
         self.streams = {}
@@ -99,6 +224,8 @@ class PlanControls(unittest.TestCase):
             self.assertEqual(sha(raw), part["inventorySha256"])
             for case in json.loads(raw)["cases"]:
                 self.assertEqual(case.pop("mutants"), {})
+                key = case["caseId"], case["schedule"][0].removeprefix("trial:"), case["buildKind"]
+                case["schedule"] = oracle.pop(key)
                 for engine in ("blood", "rust"):
                     subject = case | images[engine, case["buildKind"]]
                     results.append(dict(kind="wharfie.qualification.result", schemaVersion=1,
@@ -108,6 +235,7 @@ class PlanControls(unittest.TestCase):
             self.rows[name] = results
             self.streams[name] = self.root / (name + "l")
             self.write(name, results[::-1])
+        self.assertEqual({case for case, _, _ in oracle}, {"timer-replay-60"} if mode == "pr" else set())
         self.batch = self.bind()
 
     def bind(self):
@@ -268,6 +396,18 @@ class PlanControls(unittest.TestCase):
             rows = deepcopy(self.controls)
             next(r for r in rows if r.get(field) == value)[key] = change
             with self.subTest(value=value), self.assertRaises(Rejected):
+                self.check(controls=rows)
+
+    def test_fixed_writer_histories(self):
+        self.stage()
+        for trial, invalid in (("before-separate", [1, 2, 3, 4, 6, 5, 7, 8]),
+                               ("after-separate", [1, 2, 3, 4, 5, 6, 7, 7]),
+                               ("before-combined", [1, 1, 1, 1, 2, 2, 2, 2]),
+                               ("after-combined", [1, 2, 3, 4, 6, 6, 6, 7]),
+                               ("admission-p", [True]), ("admission-q", [2])):
+            rows = deepcopy(self.controls)
+            next(row for row in rows if row.get("trial") == trial)["transactions"] = invalid
+            with self.subTest(trial=trial), self.assertRaisesRegex(Rejected, "writer-order"):
                 self.check(controls=rows)
 
 
