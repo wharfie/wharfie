@@ -1,6 +1,7 @@
 // SQLite out pointers, transient text and copies into Blood-owned buffers.
 #include "sqlite3.h"
 #include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 sqlite3 *wf_db_open(const char *path, size_t n, int flags, int *rc) {

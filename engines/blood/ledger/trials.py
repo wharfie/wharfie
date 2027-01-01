@@ -3,6 +3,7 @@
 from base64 import urlsafe_b64encode
 from contextlib import closing, contextmanager
 from copy import deepcopy
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -223,7 +224,172 @@ def basic(f):
     print("Cold read, immutable request, exact replay and changed-input conflict passed")
 
 
+@contextmanager
+def paused(f, root, mode, boundary, *, path=None, epoch=None, name="check"):
+    """Associate one process and request with one dedicated notification pipe."""
+    argv, env = f.command(root, mode, name=name, path=path or f.p)
+    rd, wr = os.pipe()
+    try:
+        p = subprocess.Popen([*argv, str(wr)], env=env, pass_fds=(wr,),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    finally:
+        os.close(wr)
+    try:
+        assert select.select([rd], [], [], TIMEOUT)[0], mode
+        line = os.read(rd, 256)
+        if not line:
+            result(mode, p.wait(TIMEOUT), *p.communicate(timeout=TIMEOUT))
+        run = ids(f.d, name)[2]
+        assert line == f"{boundary} 1 {run} null {epoch or 'null'}\n".encode(), mode
+        assert p.poll() is None and not select.select([p.stdout, p.stderr], [], [], 0)[0]
+        yield p
+    finally:
+        os.close(rd)
+        if p.poll() is None:
+            p.kill()
+        p.communicate(timeout=TIMEOUT)
+
+
+def go(p):
+    p.stdin.write(b"G")
+    p.stdin.flush()
+
+
+def finish(p, mode, error=None):
+    out, err = p.communicate(timeout=TIMEOUT)
+    return result(mode, p.returncode, out, err, error)
+
+
+def kill(p):
+    p.kill()
+    assert p.communicate(timeout=TIMEOUT) == (b"", b"")
+    assert p.returncode == -signal.SIGKILL
+
+
+def directory_lock(root, *, held):
+    fd = os.open(root, os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        assert held
+    else:
+        assert not held
+    finally:
+        os.close(fd)
+
+
+def races(f):
+    for mode, boundary in (("race", "before-initialization"), ("before-writer", "before-writer")):
+        for kind, other in (("duplicate", f.p), ("conflict", f.q)):
+            root = private(f.base / f"{mode}-{kind}")
+            with paused(f, root, mode, boundary) as p, paused(f, root, mode, boundary, path=other) as q:
+                assert p.pid != q.pid
+                directory_lock(root, held=False)
+                if mode == "race":
+                    assert not contents(root)
+                else:
+                    assert not rows(root)["authority"]
+                go(p)
+                go(q)
+                calls = [(path, proc.wait(TIMEOUT), *proc.communicate(timeout=TIMEOUT))
+                         for proc, path in ((p, f.p), (q, other))]
+            winning = []
+            for path, rc, out, err in calls:
+                result(mode, rc, out, err, "CONFLICT" if rc and kind == "conflict" else None)
+                if not rc:
+                    replay = json.loads(out)["replayed"]
+                    assert isinstance(replay, bool) and (not replay or kind == "duplicate")
+                    f.receipt(out, replay)
+                    if not replay:
+                        winning.append(path)
+            [winner] = winning
+            check(f, root, winner)
+            before = contents(root)
+            f.start(root, winner, True)
+            f.call(root, "start", path=f.p if winner == f.q else f.q, error="CONFLICT")
+            assert contents(root) == before
+            print(f"{mode} / {kind}: two processes, one READY decision, winner bound at all three inputs")
+
+
+def empty_store(f, root):
+    data = rows(root)
+    assert data.pop("binding") == [("blood", *ids(f.d)[:2], SCHEMA, "READY")]
+    assert not any(data.values())
+
+
+def cuts(f):
+    for mode, boundary in (("before-publication", "root-before-publication"),
+                           ("after-publication", "root-published")):
+        root = private(f.base / mode)
+        with paused(f, root, mode, boundary) as p:
+            directory_lock(root, held=True)
+            if mode == "before-publication":
+                assert not contents(root)
+            else:
+                empty_store(f, root)
+            kill(p)
+        directory_lock(root, held=False)
+        before = contents(root)
+        f.call(root, "inspect", error="NOT_FOUND")
+        assert before == contents(root)
+        f.start(root, f.p)
+        check(f, root, f.p)
+        print(f"{boundary}: SIGKILL under exclusive directory lock, inspect absent, restart IDLE 1")
+
+    root = private(f.base / "abort")
+    assert f.call(root, "abort", path=f.p) == b"rolled-back 1\n"
+    empty_store(f, root)
+    f.start(root, f.p)
+    check(f, root, f.p)
+    print("Flushed rollback: no consumed epoch, no partial rows")
+
+    for mode in ("before-commit", "after-commit"):
+        root = private(f.base / mode)
+        with paused(f, root, mode, mode, epoch=1) as p:
+            directory_lock(root, held=False)
+            if mode == "before-commit":
+                assert (root / (DB + "-journal")).read_bytes().startswith(bytes.fromhex("d9d505f920a163d7"))
+            else:
+                check(f, root, f.p)
+            kill(p)
+        before = contents(root)
+        if mode == "before-commit":
+            other_revision(f, root)
+            f.call(root, "start", path="relative", error="MAPPER")
+            assert before == contents(root)
+            f.call(root, "inspect", error="NOT_FOUND")
+            empty_store(f, root)
+            f.start(root, f.q)
+            f.start(root, f.q, True)
+            f.call(root, "start", path=f.p, error="CONFLICT")
+        else:
+            f.start(root, f.p, True)
+            f.call(root, "start", path=f.q, error="CONFLICT")
+            assert before == contents(root)
+        check(f, root, f.q if mode == "before-commit" else f.p)
+        print(f"{mode}: SIGKILL with empty streams; verified recovery, decision and original authority")
+
+
+def other_revision(f, root):
+    changed = deepcopy(f.d)
+    changed["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = 60000
+    a, b = ids(f.d), ids(changed)
+    assert a[2] == b[2] and a[1] != b[1] and a[3] != b[3]
+    f.pin(encode(changed).encode())
+    before = contents(root)
+    f.call(root, "inspect", error="WRONG_STORE")
+    assert before == contents(root)
+    f.call(root, "start", path=f.q, error="WRONG_STORE")
+    assert before == contents(root)
+    f.call(root, "start", raw="{", error="WRONG_STORE")
+    assert before == contents(root)
+    f.pin(encode(f.d).encode())
+
+
 if __name__ == "__main__":
     check_bundle()
     with TemporaryDirectory() as tmp:
-        basic(Fixture(Path(tmp)))
+        fixture = Fixture(Path(tmp))
+        basic(fixture)
+        races(fixture)
+        cuts(fixture)
