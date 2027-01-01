@@ -43,8 +43,8 @@ def revision(descriptor):
 def chain(descriptor, workflow, request, direct=None):
     rows = []
 
-    def add(kind, name, **fields):
-        row, raw = answer(kind, name, fields)
+    def add(family, name, **fields):
+        row, raw = answer(family, name, fields)
         rows.append((row, raw))
         return row["id"]
 
