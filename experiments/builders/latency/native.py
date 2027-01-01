@@ -1,0 +1,359 @@
+"""Offline join and comparison for registered native checks. Never launches a job."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dispatch import decode, encode, job_path, private
+from worker import MARGINAL, TARGET, regular, require, sha, valid_project
+
+
+TRIAL = 'wharfie.builder.native-trial'
+HASHES = ('planDigest', 'registrationDigest', 'sourceDigest', 'requestDigest')
+WASTE = ('idle', 'retention', 'cancelled', 'failed')
+
+
+def read(path):
+    return decode(regular(path, 16 << 20))
+
+
+def integer(n, positive=False):
+    require(type(n) is int and int(positive) <= n < 2**63, 'invalid or missing counter')
+    return n
+
+
+def digest(s):
+    require(isinstance(s, str) and re.fullmatch('[0-9a-f]{64}', s), 'invalid digest')
+    return s
+
+
+def version(value, kind):
+    require(value['kind'] == kind and integer(value['schemaVersion']) == 1, 'wrong evidence version')
+
+
+def optional(path):
+    try:
+        return read(path)
+    except FileNotFoundError:
+        return None
+
+
+def bind(trial, state, worker=None):
+    """On the analysis machine, join only sidecars, never source or raw event logs."""
+    version(trial, TRIAL)
+    for edit in trial['edits']:
+        job = job_path(private(state), edit['submission'])
+        key = digest(edit['planDigest'])
+        edit['native'] = optional(job / 'timing-check.json')
+        edit['plan'] = optional(state / f'timing-plan-{key}.json')
+        attempt = edit['attempt']
+        require(re.fullmatch('[0-9a-f]{32}', attempt), 'bad attempt')
+        for phase in ('admit', 'execute'):
+            edit[phase] = optional(worker / f'{attempt}-{phase}.json') if worker else None
+    return trial
+
+
+def intervals(trace, op, edit):
+    version(trace, 'wharfie.builder.native-timing')
+    require(trace['operation'] == op and all(trace[k] == digest(edit[k]) for k in HASHES),
+            'wrong approval or registration')
+    elapsed = integer(trace['elapsedUs'], True)
+    require(len(trace['spans']) <= 1024 and type(trace['truncated']) is bool, 'bad span count')
+    groups = {}
+    for name, start, end in trace['spans']:
+        require(integer(start) <= integer(end) <= elapsed, 'span outside native operation')
+        groups.setdefault(name, []).append((start, end))
+    return groups
+
+
+def union(spans):
+    total = last = 0
+    for start, end in sorted(spans):
+        total += max(0, end - max(last, start))
+        last = max(end, last)
+    return total
+
+
+def worker_times(edit, broken):
+    if not edit.get('admit') or not edit.get('execute'):
+        return {}
+    points = {}
+    for op in ('admit', 'execute'):
+        trace = edit[op]
+        version(trace, 'wharfie.builder.worker-timing')
+        require(trace['operation'] == op and trace['boot'] and trace['boot'] == edit['admit']['boot']
+                and all(trace[k] == edit[k] for k in ('submission', 'attempt', 'requestDigest', 'sourceDigest')),
+                'wrong worker sample or clock')
+        require(not points.keys() & trace['pointsUs'].keys(), 'repeated worker boundary')
+        points.update(trace['pointsUs'])
+    # The next thread can observe the committed row before the admitting
+    # thread samples its return. Never count that overlap as negative queue.
+    paths = [('admit', 'validated', 'reserved', 'admitted'),
+             ('reserved', 'dispatch', 'snapshot', 'verified', 'claim', 'claimed', 'stage', 'staged',
+              'create', 'created', 'start', 'dependencies', 'cargo', *(['diagnostic'] if broken else []),
+              'cargoFinished', 'detached', 'remove', 'removed', 'cleaned', 'settled')]
+    for path in paths:
+        values = [integer(points[label]) for label in path]
+        require(sorted(values) == values, 'worker timing out of order')
+    cargo = points['cargoFinished'] - points['cargo']
+    queue = max(0, points['dispatch'] - points['admitted'])
+    require(0 < cargo <= points['settled'] - points['admit'] <= edit['completionUs'],
+            'worker interval outside client check')
+    return dict(cargoUs=cargo, workerQueueUs=queue,
+                admissionUs=points['admitted'] - points['admit'],
+                createUs=points['created'] - points['create'],
+                dependenciesUs=points['cargo'] - points['dependencies'],
+                cleanupUs=points['settled'] - points['cargoFinished'],
+                orchestrationUs=edit['completionUs'] - cargo)
+
+
+def sample(edit, mode, header):
+    key = edit['submission']
+    require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9-]{0,79}', key)
+            and re.fullmatch('[0-9a-f]{32}', edit['attempt']), 'bad identity')
+    for field in HASHES:
+        digest(edit[field])
+    broken = integer(edit['edit']) % 2 == 0
+    expected = 2 if broken else 0
+    code = integer(edit['exitCode'])
+    require(code == expected and edit['certified'] is True and edit['stale'] is False
+            and edit['outcome'] == ('compile-error' if broken else 'success')
+            and edit['registrationDigest'] == header['registrationDigest'], 'not a useful certified edit')
+    receipt = edit['check']
+    # Use the same exact registered check contract, with the independently
+    # supplied source hash (the manifest itself stays in the private spool).
+    expected_check = dict(kind='wharfie.builder.check.v2', source=edit['sourceDigest'], recipe=MARGINAL,
+                          project=header['project'], image=header['image'], target=TARGET,
+                          submission=key, digest=edit['requestDigest'], attempt=edit['attempt'],
+                          exit_code=101 if broken else 0, seed=header['seed'],
+                          fresh=None if broken else False, reused_dependency=mode == 'seeded')
+    require(encode_sorted(receipt) == encode_sorted(expected_check)
+            and edit['state'] == 'complete' and integer(edit['releases']) == 1,
+            'wrong receipt, freshness, dependency reuse or release')
+    elapsed = integer(edit['completionUs'], True)
+    integer(edit['startUs'])
+    queue = edit.get('queueUs')
+    if queue is not None:
+        require(integer(queue) < elapsed, 'invalid dispatcher queue')
+    diagnostic = edit.get('diagnosticUs')
+    if broken and diagnostic is not None:
+        require((queue or 0) < integer(diagnostic, True) <= elapsed, 'invalid feedback timing')
+    else:
+        require(diagnostic is None, 'unexpected diagnostic on fix')
+    metrics = dict(completionUs=elapsed, diagnosticUs=diagnostic, queueUs=queue)
+    for label in ('cpuUs', 'maxRssBytes'):
+        if edit.get(label) is not None:
+            metrics[label] = integer(edit[label], True)
+    native, plan = edit.get('native'), edit.get('plan')
+    if plan is not None:
+        intervals(plan, 'plan', edit)
+    if native is not None:
+        spans = intervals(native, 'check', edit)
+        require(native['submission'] == key and native['attempt'] == edit['attempt']
+                and integer(native['exitCode']) == code and native['receiptDigest'] == sha(encode_sorted(receipt))
+                and integer(native['slots']) == 2 and all(native[k] == header[k] for k in
+                                                 ('placement', 'image', 'seed', 'project'))
+                and (native['loopback'] is False or header['environment'] == 'hosted-loopback'),
+                'native result or immutable worker mismatch')
+        require(native['elapsedUs'] + (queue or 0) <= elapsed, 'missing native execution time')
+        if not native['truncated']:
+            require(len(spans.get('submit', [])) == 1 and len(spans.get('delivery', [])) == 1
+                    and len(spans.get('diagnostic', [])) == int(broken)
+                    and len(spans.get('inspect', [])) == integer(native['inspections'], True),
+                    'missing or repeated native operation')
+            metrics['pollDelayUs'] = union(spans.get('poll_delay', []))
+            metrics['sshUs'] = union(spans['submit'] + spans['inspect'])
+            metrics['authGreetingUs'] = union(spans['auth_greeting'])
+            if broken and diagnostic is not None:
+                require(diagnostic >= spans['diagnostic'][0][1], 'feedback predates native diagnostic')
+        metrics['inspections'] = integer(native['inspections'], True)
+        metrics['transferBytes'] = integer(native['sentBytes'], True) + integer(native['receivedBytes'], True)
+        if plan and all(t.get('cpuUs') is not None for t in (native, plan)):
+            metrics['nativeCpuUs'] = integer(native['cpuUs'], True) + integer(plan['cpuUs'], True)
+    metrics.update(worker_times(edit, broken))
+    return metrics
+
+
+def encode_sorted(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+
+
+def validate(trial):
+    version(trial, TRIAL)
+    mode = trial['mode']
+    require(mode in ('cold', 'seeded') and trial['environment'] in ('hosted-loopback', 'independent-host')
+            and trial['driver'] in ('native', 'marginal') and integer(trial['slots']) == 2
+            and valid_project(trial['project']) and re.fullmatch('host-[a-z0-9-]{1,80}', trial['placement']),
+            'invalid registered trial')
+    for field in ('machine', 'client', 'worker', 'registrationDigest', 'image'):
+        digest(trial[field])
+    if mode == 'cold':
+        require(trial['seed'] is None, 'unexpected cold seed')
+    else:
+        digest(trial['seed'])
+    qualification = dict(image=trial['image'], project=trial['project'])
+    if mode == 'seeded':
+        qualification['seed'] = trial['seed']
+    require(trial['qualification'] == qualification, 'missing matching offline qualification')
+    rows = trial['edits']
+    require(0 < len(rows) <= 404, 'invalid trial size')
+    for field in ('attempt', 'submission'):
+        require(len({r[field] for r in rows}) == len(rows), 'duplicate observation')
+    result = {}
+    for row in rows:
+        cell = integer(row['tree']), integer(row['edit'])
+        require(cell not in result and cell[0] < 2 and cell[1] < 202, 'invalid edit sequence')
+        result[cell] = sample(row, mode, trial)
+    return result
+
+
+def paired(trial):
+    rows = trial['edits']
+    if len(rows) % 4 or len(rows) < 24 or trial.get('complete') is not True:
+        return False
+    cells = {(r['tree'], r['edit']): r for r in rows}
+    prior = 0
+    for i in range(len(rows) // 2):
+        if not all((tree, i) in cells for tree in (0, 1)):
+            return False
+        pair = [cells[tree, i] for tree in (0, 1)]
+        finishes = [r['startUs'] + r['completionUs'] for r in pair]
+        require(prior <= min(r['startUs'] for r in pair)
+                and max(r['startUs'] for r in pair) < min(finishes), 'serial or out-of-order edits')
+        prior = max(finishes)
+    return True
+
+
+def stats(values):
+    if not values or None in values:
+        return None
+    ordered = sorted(values)
+    return {f'p{p}': ordered[(p * len(values) - 1) // 100] for p in (50, 90)}
+
+
+def summarize(cells):
+    fields = ('diagnosticUs', 'completionUs', 'queueUs', 'workerQueueUs', 'orchestrationUs',
+              'cargoUs', 'dependenciesUs', 'createUs', 'cleanupUs', 'admissionUs', 'sshUs',
+              'authGreetingUs', 'pollDelayUs', 'inspections', 'transferBytes', 'cpuUs',
+              'nativeCpuUs', 'maxRssBytes')
+    return {field: stats([row.get(field) for (_, i), row in cells.items()
+                          if field != 'diagnosticUs' or i % 2 == 0]) for field in fields}
+
+
+def cost(trial, bill):
+    if bill is None:
+        return None
+    version(bill, 'wharfie.builder.native-billing')
+    require(bill['trial'] == sha(encode_sorted(trial)) and bill['currency'] == 'USD'
+            and bill['evidence'] == 'observed' and digest(bill['invoiceDigest'])
+            and set(bill['wasteMicros']) == set(WASTE)
+            and set(bill['computeMicros']) == {r['submission'] for r in trial['edits']},
+            'incomplete or unrelated bill')
+    total = sum(integer(n) for part in ('computeMicros', 'wasteMicros') for n in bill[part].values())
+    require(total == integer(bill['totalComputeMicros'], True), 'unallocated compute charges')
+    return total
+
+
+def sources(trial):
+    return {(r['tree'], r['edit']): r['sourceDigest'] for r in trial['edits']}
+
+
+def reference(trial, baseline):
+    if baseline is None:
+        return None
+    version(baseline, 'wharfie.builder.limited-local')
+    require(baseline['machine'] == trial['machine'] and baseline['project'] == trial['project']
+            and baseline['jobs'] == 2 and baseline['worktrees'] == 2 and baseline['recipe'] == MARGINAL
+            and baseline['evidence'] == 'observed' and sources(baseline) == sources(trial)
+            and len(baseline['edits']) == len(trial['edits']), 'not a comparable limited-local reference')
+    return sum(integer(r['cpuUs'], True) for r in baseline['edits'] if r['edit'] >= 2)
+
+
+def report(trials, bills=None, baseline=None):
+    require(len(trials) <= 2, 'expected one trial per mode')
+    result = dict(kind='wharfie.builder.native-report', schemaVersion=1, qualification='pending', modes={})
+    ready = len(trials) == 2
+    observed = set()
+    for trial in trials:
+        cells = validate(trial)
+        mode = trial['mode']
+        require(mode not in result['modes'], 'repeated mode')
+        ids = {r[k] for r in trial['edits'] for k in ('attempt', 'submission')}
+        require(not ids & observed, 'reused submission or attempt across modes')
+        observed.update(ids)
+        if trial is not trials[0]:
+            first = trials[0]
+            require(all(trial[k] == first[k] for k in ('machine', 'worker', 'client', 'project',
+                                                        'environment', 'driver'))
+                    and trial['placement'] != first['placement']
+                    and trial['registrationDigest'] != first['registrationDigest'],
+                    'mixed trial or reused registration')
+            if paired(trial) and paired(first):
+                require(sources(first) == sources(trial), 'different edits across modes')
+        warm = {k: row for k, row in cells.items() if k[1] >= 2}
+        detail = dict(trial=sha(encode_sorted(trial)), environment=trial['environment'], driver=trial['driver'],
+                      samples=len(cells), initial=summarize({k: v for k, v in cells.items() if k[1] < 2}),
+                      warm=summarize(warm), targets=None)
+        result['modes'][mode] = detail
+        if (not paired(trial) or trial['environment'] != 'independent-host'
+                or trial['driver'] != 'marginal'):
+            ready = False
+            continue
+        total = cost(trial, (bills or {}).get(mode))
+        local = reference(trial, baseline)
+        remote = (sum(r['cpuUs'] for r in warm.values())
+                  if all(r.get('cpuUs') for r in warm.values()) else None)
+        detail['computeMicrosPerUsefulEdit'] = total / len(cells) if total else None
+        detail['cpuReduction'] = 1 - remote / local if remote and local else None
+        def target(field, limit):
+            data = detail['warm'][field]
+            return data['p90'] <= limit if data else None
+        detail['targets'] = dict(diagnostic=target('diagnosticUs', 5_000_000),
+                                 completion=target('completionUs', 10_000_000),
+                                 stretch=target('orchestrationUs', 2_000_000),
+                                 cpu=remote * 5 <= local if remote and local else None,
+                                 compute=total <= 50_000 * len(cells) if total else None)
+        ready &= all(detail['warm'].values()) and all(v is not None for v in detail['targets'].values())
+    if ready:
+        result['qualification'] = 'met' if all(v for m in result['modes'].values()
+                                                for k, v in m['targets'].items() if k != 'stretch') else 'missed'
+    return result
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    join = commands.add_parser('bind')
+    join.add_argument('trial', type=Path)
+    join.add_argument('--state', type=Path, required=True)
+    join.add_argument('--worker', type=Path)
+    join.add_argument('--output', type=Path, required=True)
+    compare = commands.add_parser('report')
+    compare.add_argument('trials', type=Path, nargs='*')
+    for name in ('baseline', 'cold-bill', 'seeded-bill'):
+        compare.add_argument('--' + name, type=Path)
+    args = parser.parse_args()
+    if args.command == 'bind':
+        trial = bind(read(args.trial), args.state, args.worker)
+        validate(trial)
+        private(args.output.parent)
+        with args.output.open('xb') as out:
+            out.write(encode_sorted(trial))
+        return 0
+    result = report(list(map(read, args.trials)),
+                    {m: read(f) for m, f in [('cold', args.cold_bill), ('seeded', args.seeded_bill)] if f},
+                    read(args.baseline) if args.baseline else None)
+    print(encode(result).decode())
+    return 3 if result['qualification'] == 'pending' else 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        sys.exit('invalid or unreadable private trial evidence')
