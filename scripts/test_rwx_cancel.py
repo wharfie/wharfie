@@ -33,6 +33,7 @@ def gh(path):
 
 
 PR = gh('pulls/517')
+OPEN = gh(f'pulls?state=open&head=wharfie:{BRANCH}&per_page=2')
 REF = gh('git/ref/heads/' + BRANCH)
 TIPS = gh(f'commits/{BEFORE}/branches-where-head')
 STATUSES = [gh(f'commits/{sha}/statuses?per_page=100') for sha in (BEFORE, AFTER)]
@@ -45,7 +46,7 @@ class Supersession(unittest.TestCase):
             GITHUB_EVENT_NAME='pull_request_target', GITHUB_RUN_ATTEMPT='1',
             GITHUB_REF='refs/heads/master', GITHUB_BASE_REF='master', GITHUB_SHA=BASE,
             GITHUB_REPOSITORY='wharfie/wharfie', GITHUB_REPOSITORY_ID='668704142',
-            GITHUB_WORKFLOW_SHA=BASE, GITHUB_EVENT_PATH='synthetic', RUNNER_TEMP='/runner-temp',
+            TRUSTED_WORKFLOW_SHA=BASE, GITHUB_EVENT_PATH='synthetic', RUNNER_TEMP='/runner-temp',
             RWX_CANCEL_MODE='cancel', RWX_CANCEL_ENABLED='true', GH_TOKEN='fake-gh',
             RWX_ACCESS_TOKEN='fake-rwx', GITHUB_OUTPUT='unused'))
         pr = dict(number=517, state='open', merged=False, merged_at=None, closed_at=None,
@@ -55,7 +56,7 @@ class Supersession(unittest.TestCase):
         self.event = dict(action='synchronize', number=517, repository=REPO, pull_request=pr,
                           before=BEFORE, after=AFTER)
         self.responses = {
-            PR: copy.deepcopy(pr), TIPS: [],
+            PR: copy.deepcopy(pr), OPEN: [dict(number=517)], TIPS: [],
             REF: dict(ref='refs/heads/' + BRANCH, object=dict(type='commit', sha=AFTER)),
         }
         for i, (sha, run, at) in enumerate(((BEFORE, OLD, '19:40:00'), (AFTER, NEW, '19:44:08'))):
@@ -71,7 +72,11 @@ class Supersession(unittest.TestCase):
                 MergeRequestUrl=URL + '/pull/517', Trigger='github.push', Tag=None,
                 TargetedTaskKeys=None, StartedAt=f'2027-01-01T{at}.097Z',
                 Status=dict(Execution='in_progress', Result='no_result'), Completed=False,
-                CompletedAt=None, Tasks=[dict(Key='test', AttemptCount=1)], Private=PRIVATE)
+                CompletedAt=None, Tasks=[
+                    dict(Key='lint', AttemptCount=1, Status=dict(Execution='finished', Result='succeeded')),
+                    dict(Key='test', AttemptCount=1, Status=dict(Execution='running', Result='no_result')),
+                    dict(Key='typecheck', AttemptCount=1, Status=dict(Execution='finished', Result='succeeded')),
+                ], Private=PRIVATE)
 
     def invoke(self, changed=None, fail=None, now=NOW):
         self.calls = []
@@ -131,14 +136,13 @@ class Supersession(unittest.TestCase):
         self.assertIn('request-cancel pr=517', log)
         self.assertEqual(self.calls[-3:], [PR, REF, MUTATION])
         self.assertEqual(self.calls.count(MUTATION), 1)
-        for request in [PR, REF, *STATUSES]:
+        for request in [OPEN, PR, REF, *STATUSES, *RESULTS]:
             self.assertEqual(self.calls.count(request), 2)
-        for request in [TIPS, *RESULTS]:
-            self.assertIn(request, self.calls)
+        self.assertIn(TIPS, self.calls)
 
     def test_workflow_and_event_identity_before_any_api(self):
         for change in (dict(GITHUB_RUN_ATTEMPT='2'), dict(GITHUB_EVENT_NAME='workflow_dispatch'),
-                       dict(GITHUB_REF='refs/tags/master'), dict(GITHUB_WORKFLOW_SHA=AFTER),
+                       dict(GITHUB_REF='refs/tags/master'), dict(TRUSTED_WORKFLOW_SHA=AFTER),
                        dict(GITHUB_REPOSITORY_ID='1'), dict(GITHUB_SHA=AFTER), dict(RWX_ACCESS_TOKEN='')):
             with self.subTest(change=change), mock.patch.dict(self.env, change):
                 self.refuse()
@@ -172,6 +176,9 @@ class Supersession(unittest.TestCase):
         self.refuse(changed={REF: dict(self.responses[REF], object=dict(type='commit', sha=BEFORE))})
         for request in STATUSES:
             self.refuse(changed={request: [dict(self.responses[request][0], id=999)]})
+        for request in RESULTS:
+            self.refuse(changed={request: dict(self.responses[request], Completed=True)})
+        self.refuse(changed={OPEN: [dict(number=517), dict(number=518)]})
         self.responses[TIPS] = [{'name': 'main'}]
         self.refuse()
 
@@ -200,6 +207,12 @@ class Supersession(unittest.TestCase):
     def test_reject_bad_evidence_on_either_run(self):
         for request in RESULTS:
             run = self.responses[request]
+            task = run['Tasks'][1]
+            for change in (dict(Status=None), dict(AttemptCount=2),
+                           dict(Status=dict(Execution='running', Result='failed')),
+                           dict(Status=dict(Execution='finished', Result='succeeded'))):
+                with self.subTest(change=change), mock.patch.dict(task, change):
+                    self.refuse()
             for change in (
                     dict(ID='x'), dict(RunID='x'), dict(RepositorySlug='wharfie/other'),
                     dict(RepositoryUrl=URL + '.git'), dict(VcsProvider='other'), dict(Init={}),
@@ -212,8 +225,7 @@ class Supersession(unittest.TestCase):
                     dict(Status=dict(Execution='queued', Result='no_result')), dict(Tasks=[]),
                     dict(Tasks=run['Tasks'] * 2), dict(AttemptCount=2),
                     dict(Tasks=[dict(Key='test', AttemptCount=True)]),
-                    dict(Tasks=run['Tasks'] + [dict(Key='lint', AttemptCount=2)]),
-                    dict(Tasks=[dict(Key='test', AttemptCount=1, Status=dict(Execution='completed', Result='failed'))])):
+                    dict(Tasks=run['Tasks'][1:]), dict(Tasks=run['Tasks'][:-1])):
                 with self.subTest(request=request, change=change), mock.patch.dict(run, change):
                     self.refuse()
             for field in ('Tag', 'CompletedAt', 'TargetedTaskKeys'):

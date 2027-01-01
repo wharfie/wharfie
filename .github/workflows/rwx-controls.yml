@@ -9,6 +9,8 @@ on:
       - 'scripts/ci-overlap.py'
       - 'scripts/ci-superseded.py'
       - 'scripts/test_ci_*.py'
+      - 'scripts/rwx_cancel.py'
+      - 'scripts/test_rwx_cancel.py'
       - 'docs/guides/ci-*.csv'
 
 permissions:
@@ -28,3 +30,5 @@ jobs:
           python3 -I -B -S scripts/test_ci_overlap.py -v
           python3 -I -B -S scripts/test_ci_superseded.py -v
           python3 -I -B -S scripts/ci-superseded.py --input docs/guides/ci-superseded.csv
+      - name: Exercise the exact-run cancellation guard with fake CLIs
+        run: python3 -I -B -S scripts/test_rwx_cancel.py -v

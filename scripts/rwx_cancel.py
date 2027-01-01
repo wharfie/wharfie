@@ -60,7 +60,7 @@ def target(env):
     require(matches(env, GITHUB_EVENT_NAME='pull_request_target', GITHUB_RUN_ATTEMPT='1',
                     GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID=str(REPO_ID),
                     GITHUB_REF='refs/heads/master', GITHUB_BASE_REF='master',
-                    GITHUB_WORKFLOW_SHA=base), 'workflow')
+                    TRUSTED_WORKFLOW_SHA=base), 'workflow')
     event = decode(Path(env['GITHUB_EVENT_PATH']).read_bytes())
     require(event['action'] == 'synchronize' and matches(
         event['repository'], id=REPO_ID, full_name=REPO, default_branch='master', fork=False), 'event')
@@ -101,18 +101,19 @@ def started(run, run_id, sha, branch, number):
             require(matches(run, **{field: 1}), 'run-attempt')
     tasks = run['Tasks']
     require(isinstance(tasks, list) and tasks, 'tasks')
+    active = set()
     keys = set()
     for task in tasks:
         key = task['Key']
         require(isinstance(key, str) and key.strip() and key not in keys
                 and matches(task, AttemptCount=1), 'task-attempt')
-        if 'Status' in task:
-            state = task['Status']
-            require((state['Execution'], state['Result']) in (
-                ('in_progress', 'no_result'), ('completed', 'success'), ('completed', 'succeeded')),
-                'task-status')
+        # The pinned CLI uses different execution values for runs and tasks.
+        if matches(task.get('Status'), Execution='running', Result='no_result'):
+            active.add(key)
+        else:
+            require(matches(task.get('Status'), Execution='finished', Result='succeeded'), 'task-status')
         keys.add(key)
-    require('test' in keys, 'tasks')
+    require({'lint', 'typecheck', 'test'} <= keys and 'test' in active, 'tasks')
     return instant(run['StartedAt'])
 
 
@@ -136,6 +137,9 @@ def decide(env, home, mode):
         return command(['gh', 'api', f'repos/{REPO}/{path}'], 'GH_TOKEN')
 
     def live():
+        pulls = github(f'pulls?state=open&head=wharfie:{branch}&per_page=2')
+        require(isinstance(pulls, list) and len(pulls) == 1
+                and matches(pulls[0], number=number), 'shared-branch')
         check_pr(github(f'pulls/{number}'), number, base, branch, after)
         ref = github(f'git/ref/heads/{branch}')
         require(matches(ref, ref=f'refs/heads/{branch}')
@@ -162,6 +166,7 @@ def decide(env, home, mode):
 
     # Status contexts belong to a SHA, not a PR. Protect other live branch tips.
     require(github(f'commits/{before}/branches-where-head') == [], 'shared-head')
+    require(verify(old_id, before) == first and verify(new_id, after) == second, 'run-changed')
     require(pending(before) == old and pending(after) == new, 'status-changed')
     live()
     now = time.time()

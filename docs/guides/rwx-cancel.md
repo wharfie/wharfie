@@ -1,9 +1,10 @@
 # Cancel one superseded RWX push
 
-**Off by default.** The supplied [CI overlap](ci-overlap.md#decision-and-rollback)
-follow-up met the experiment gate: 14 of 20 pairs overlapped (70% vs 20%),
-with a median of 612.5 seconds (vs 180). Overlap measures elapsed time,
-not billing.
+**Off by default.** The [January sample](ci-overlap.md#measure-superseded-rwx-runs)
+met the experiment gate: 14 of 20 pairs overlapped (70% vs 20%),
+with a median of 612.5 seconds remaining (vs 180). The bill depends on
+actual compute. A branch concurrency pool alone cannot check PR identity,
+SHA freshness or the replacement run.
 This [workflow](../../.github/workflows/rwx-cancel.yml) is independent of
 the required checks. A skip, cancellation or missing result never counts as
 a pass.
@@ -48,18 +49,20 @@ copy them into artifacts, step outputs or debug logs.
 
 The [guard](../../scripts/rwx_cancel.py) takes only the event's `before`
 and `after`. It checks the open same-repository PR and its exact
-`dual/<digits>-<lowercase-hyphenated-slug>` branch twice. Both full commit
+`dual/<digits>-<lowercase-hyphenated-slug>` branch twice, rejecting other
+open PRs from that branch. Both full commit
 status histories must fit below 100 entries and each have a single pending
 `RWX: push.yaml (push)` status from the pinned bot. The distinct run IDs
 must identify two in-progress, untargeted GitHub pushes of `.rwx/push.yaml`
 for this PR, branch and respective commit, including the init SHA. Require
-first-attempt tasks including `test`. The starts must straddle the event
+first-attempt tasks including `lint`, `typecheck` and a running `test`.
+The starts must straddle the event
 PR's `updated_at`, with ordered pending statuses within 60 seconds of their
 starts. The decision expires after five minutes. Missing, delayed, retried,
 ambiguous or unfamiliar evidence can therefore save nothing. No polling.
 
-The old SHA must no longer be a branch tip. After checking both results the
-guard rechecks both statuses, the PR and branch. `skip` gives a fixed reason.
+The old SHA must no longer be a branch tip. The guard rechecks both RWX
+results, both statuses, the PR and branch. `skip` gives a fixed reason.
 `would-cancel` and `request-cancel` give the PR, full SHAs and exact old/new
 IDs. Only the latter precedes one `rwx runs cancel <old-id>` invocation.
 `cancel-command-succeeded` is a CLI acknowledgement; confirm the actual

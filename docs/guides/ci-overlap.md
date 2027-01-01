@@ -217,9 +217,10 @@ RWX usage alone would not shorten this chain.
 ## Decision and rollback
 
 Actions already cancels superseded PR runs. The
-[January sample](#measure-superseded-rwx-runs) supports cancelling only
-that obsolete PR-head work if the current head still has an independent
-check. Keep master, release, manual and unrelated branches intact. A missing
+[January sample](#measure-superseded-rwx-runs) supports testing
+[selective RWX cancellation](rwx-cancel.md). The workflow defaults to off
+and requires an independent check for the new head. Keep master, release,
+manual and unrelated branches intact. A missing
 or cancelled result cannot count as a pass. Roll back if a live head loses
 evidence, checks stall or p90 time to all checks worsens. Without RWX task
 timings and billing, the net cost benefit is unknown.

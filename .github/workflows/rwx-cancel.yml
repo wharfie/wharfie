@@ -32,6 +32,8 @@ jobs:
     timeout-minutes: 4
     # Preconfigure for the master branch only. See docs/guides/rwx-cancel.md.
     environment: rwx-cancel
+    env:
+      TRUSTED_WORKFLOW_SHA: ${{ github.workflow_sha }}
     concurrency:
       group: rwx-cancel-${{ github.event.number }}
       cancel-in-progress: false
@@ -48,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$GITHUB_SHA" = "$TRUSTED_WORKFLOW_SHA"
           cd "$RUNNER_TEMP"
           curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 60 \
             https://github.com/rwx-cloud/rwx/releases/download/v3.41.1/rwx-linux-x86_64 -o rwx
