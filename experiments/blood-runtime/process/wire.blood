@@ -130,12 +130,15 @@ priv fn accept(mut wire: Wire, interrupt: Interruption) -> bool {
     wire.terminal
 }
 
+// Only collect can promote a zero read to EOF, after checking both
+// writer exit and the time at which the read actually finished.
+@derive(Copy, Eq)
+priv enum ReadResult { More, Idle, Zero }
+
 // One bounded read per turn. While parsing, never cross a frame boundary
 // or trust an announced length. After rejection only retain raw bytes.
-// True lets a drain continue after progress or EINTR. EAGAIN and a
-// provisional zero end an available-byte drain without asserting EOF.
-priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) -> bool needs { Os } {
-    if wire.ended || wire.data.len() >= OUTPUT_LIMIT { return false }
+priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt) -> ReadResult needs { Os } {
+    if wire.data.len() >= OUTPUT_LIMIT { return .Idle }
     let want = OUTPUT_LIMIT - wire.data.len()
     if !wire.invalid {
         let used = wire.data.len() - wire.offset
@@ -146,22 +149,18 @@ priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) -> bo
     let chunk = std.bytes.Bytes.zeroed(want)
     let buf = chunk.slice_mut(0, want)
     let n = Os.read(fd, mut buf)
-    if n == -4 { return true }
-    if n == -11 { return false }
-    if n == 0 {
-        // EOF on a regular file is provisional until all writers are gone.
-        if final_read { wire.ended = true }
-        return false
-    }
+    if n == -4 { return .More }
+    if n == -11 { return .Idle }
+    if n == 0 { return .Zero }
     if n < 0 {
         wire.invalid = true
-        return false
+        return .Idle
     }
     wire.reads += 1
     wire.data.push_bytes(chunk.view_range(0, n.to_u64()))
     if wire.invalid || wire.terminal {
         wire.invalid = true
-        return true
+        return .More
     }
     let have = wire.data.len() - wire.offset
     if have == 4 {
@@ -169,9 +168,11 @@ priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) -> bo
         if wire.size == 0 || wire.size > 1048576 { wire.invalid = true }
     } else if have > 4 && have == wire.size + 4 {
         // Re-check at observation, including buffered output after exit.
+        if a.drain_mono >= 0 { stop_at(c"stop-read", mut a) }
         let observed = Os.ms(1)
         interrupt(mut a, false)
-        if observed < 0 || observed >= a.stop || !accept(mut wire, a.interrupt) {
+        if observed < 0 || observed >= a.stop || (a.drain_mono >= 0 && !within_budget(a.drain_mono, observed)) ||
+            !accept(mut wire, a.interrupt) {
             wire.invalid = true
         } else if wire.terminal {
             if a.interrupt == .Cancel && a.delivery != .Sent {
@@ -198,5 +199,5 @@ priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) -> bo
         wire.offset = wire.data.len()
         wire.size = 0
     }
-    true
+    return .More
 }

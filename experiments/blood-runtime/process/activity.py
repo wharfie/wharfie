@@ -55,8 +55,7 @@ def send(kind, seq, **fields):
         while view:
             view = view[os.write(1, view):]
         time.sleep(.003)
-    if case in ("unknown-pipe", "unknown-file", "reap-pipe", "reap-file", "late-pipe", "late-file",
-                "sample-gap", "cancel-epipe"):
+    if queued_reply or case in ("late-file", "sample-gap", "cancel-epipe"):
         mark(f"sent-{seq}", header + data)
 
 
@@ -88,6 +87,7 @@ def start_helper():
 
 root = Path("..")
 case = (root / "case").read_text()
+queued_reply = (root / "hold-log").exists()
 assert sys.flags.isolated and sys.flags.no_site
 assert Path.cwd().name == "scratch" and stat.S_IMODE(Path.cwd().stat().st_mode) == 0o700
 assert os.umask(0o077) == 0o077
@@ -154,12 +154,12 @@ if case not in ("unacknowledged", "full-cancel"):
     still_open()
 mark("entry", str(due).encode())
 
-if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap",
+if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap", "reap-cap",
             "guard-death", "owner-cap", "ignored-chld", "cancel-epipe"):
     if case == "cancel-epipe":
         os.close(0)
     start_helper()
-    if case not in ("leftover", "unknown", "unknown-group", "ignored-chld", "cancel-epipe"):
+    if case not in ("leftover", "unknown", "unknown-group", "ignored-chld", "cancel-epipe", "reap-cap"):
         time.sleep(60)
         sys.exit(1)
 
@@ -232,7 +232,7 @@ elif case in ("deadline", "sample-gap"):
     send("deadline-exceeded", 2, error=dict(code="expired", name="Deadline",
                                           message="expired", details={}))
 else:
-    if case in ("unknown-pipe", "unknown-file", "reap-pipe", "reap-file", "late-pipe", "late"):
+    if queued_reply or case == "late":
         barrier("reply")
     if case == "late":
         assert time.time_ns() // 1_000_000 >= due

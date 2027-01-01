@@ -166,16 +166,18 @@ early = {"queued-s", "queued-eof", "guard-first", "late-file"}
 late_zero = {"late-zero", "late-grace"}
 late_raw = {"late-file", "late-pipe"}
 terminal_stall = {"terminal-hang", "terminal-gap"}
-reap_timeout = {"reap-pipe", "reap-file"}
-queued = {"unknown-pipe", "unknown-file", "late-pipe"} | reap_timeout
+stop_reap = {"reap-pipe", "reap-file", "reap-owner", "reap-cap"}
+reap_timeout = stop_reap | {"late-group"}
+drain_timeout = {"late-read", "late-eof"}
+queued = {"unknown-pipe", "unknown-file", "late-pipe"} | reap_timeout | drain_timeout
 inconclusive = {"unknown-group", "unknown-pipe", "unknown-file"}
 unknown_exit = inconclusive | reap_timeout
 broken_stdin = {"start-epipe", "cancel-epipe"}
 guard_failures = {"guard-death", "owner-cap"}
 helpers = guard_failures | broken_stdin | {
-    "leftover", "ignored-chld", "unknown", "unknown-group", "stuck", "watchdog", "ignore", "cap"}
+    "leftover", "ignored-chld", "unknown", "unknown-group", "stuck", "watchdog", "ignore", "cap", "reap-cap"}
 orphans = {"released", "partial", "unacknowledged", "finish", "between", "cancel",
-           "full-cancel", "after-cancel", "stuck", "ignore", "queued-eof"}
+           "full-cancel", "after-cancel", "stuck", "ignore", "queued-eof", "reap-owner"}
 short = late_raw | {"stuck", "cancel", "deadline", "late", "expired-release", "expired-write", "expired-launch",
                     "no-drain", "late-log", "cleanup-log", "late-grace", "partial-live", "sample-gap", "start-epipe"}
 abandoned = {"expired-write", "partial-live", "start-epipe"}
@@ -256,7 +258,7 @@ def queued_reply(root, case, child, deadline, trace):
 
     # Guard has consumed only the log. Keep waitid parked until the entire
     # terminal is buffered and the kernel independently reports a zombie.
-    trace["beforeWaitMono"] = int(wait_data(root / "before-wait").split()[0])
+    trace["beforeWaitMono"], trace["beforeWaitStopMono"] = map(int, wait_data(root / "before-wait").split())
     assert not (root / "sent-2").exists()
     if case == "sample-gap":
         wait_for(lambda: mono_ms() >= trace["expiryMono"] + 5200)
@@ -270,17 +272,37 @@ def queued_reply(root, case, child, deadline, trace):
     (root / "observe-exit").touch()
 
 
-def exhaust_reap(root, owner, guard, child, trace):
-    # The guard has signalled the group and started its two-second wait.
-    # Time a real stop independently, with the leader still its zombie.
+def exhaust_phase(root, case, owner, guard, child, helper, trace):
+    # Observe a real stop, independently of the guard's clock samples.
+    phase = "reap" if case in reap_timeout else "drain"
     wait_for(lambda: state(guard) == "T")
-    trace["reapPausedMono"] = mono_ms()
-    wait_for(lambda: mono_ms() >= trace["reapPausedMono"] + 2050)
-    assert owner.poll() is None and state(guard) == "T" and zombie(child)
-    assert Path(f"/proc/{guard}/task/{guard}/children").read_text().split() == [str(child)]
-    assert not (root / "terminal").exists() and not (root / "evidence").exists()
-    trace["reapResumedMono"] = mono_ms()
+    trace[f"{phase}PausedMono"] = mono_ms()
+    wait_for(lambda: mono_ms() >= trace[f"{phase}PausedMono"] + 2050)
+    assert owner.poll() is None and state(guard) == "T"
+    children = Path(f"/proc/{guard}/task/{guard}/children").read_text().split()
+    if case in stop_reap:
+        waiting = {child, helper} if helper else {child}
+        assert set(map(int, children)) == waiting and all(zombie(pid) for pid in waiting)
+    else:
+        # Held after ECHILD, or inside the final drain read.
+        assert not children and not Path(f"/proc/{child}").exists()
+    assert (root / "terminal").exists() == (case == "late-eof")
+    assert (root / "scratch").is_dir() and not (root / "evidence").exists()
+    trace[f"{phase}ResumedMono"] = mono_ms()
     os.kill(guard, signal.SIGCONT)
+
+
+def lose_owner_during_drain(root, owner, guard, child, trace):
+    wait_data(root / "capping")
+    trace["pausedMono"] = mono_ms()
+    assert owner.poll() is None and not (root / "terminal").exists()
+    kill_owner(owner)
+    trace["ownerGoneMono"] = mono_ms()
+    # The owner is gone before the guard can finish the queued terminal.
+    assert zombie(child) and Path(f"/proc/{guard}/task/{guard}/children").read_text().split() == [str(child)]
+    assert not (root / "lost").exists() and not (root / "evidence").exists()
+    trace["resumedMono"] = mono_ms()
+    (root / "resume-cap").touch()
 
 
 def cut(root, case, owner, guard, deadline, trace):
@@ -364,7 +386,7 @@ def cut(root, case, owner, guard, deadline, trace):
             accepted = int(wait_data(root / "interruption"))
             wait_for(lambda: time.time_ns() // 1_000_000 >= accepted + 1200)
         assert not (root / "terminal").exists()
-    if case in orphans:
+    if case in orphans and case != "reap-owner":
         if case == "stuck":
             # Re-starting the full timeout at death must be observably too late.
             wait_for(lambda: time.time_ns() // 1_000_000 >= deadline - 1000)
@@ -390,9 +412,11 @@ def cut(root, case, owner, guard, deadline, trace):
         late_exit(root, child)
     if case in queued or case == "sample-gap":
         queued_reply(root, case, child, deadline, trace)
-    if case in reap_timeout:
-        exhaust_reap(root, owner, guard, child, trace)
-    if case == "terminal-hang":
+    if case in reap_timeout | drain_timeout:
+        exhaust_phase(root, case, owner, guard, child, helper, trace)
+    if case == "reap-owner":
+        lose_owner_during_drain(root, owner, guard, child, trace)
+    if case in {"terminal-hang", "reap-file"}:
         scheduling_gap(root, "capping", "resume-cap", trace)
     if case == "terminal-gap":
         scheduling_gap(root, "between-clocks", "resume-sample", trace)
@@ -522,28 +546,76 @@ def check_wire(root, case, facts, start):
     return len(received)
 
 
+def check_collection(root, case, facts, helper, trace):
+    # The final nonblocking sweep reports its own physical statuses. It
+    # cannot substitute for timely reap, group absence or authoritative EOF.
+    swept = case in stop_reap
+    count = 1 + bool(helper)
+    assert int(facts["reaped"]) == (0 if swept else count)
+    assert int(facts["helperStatus"]) == (9 if helper and not swept else -1)
+    assert int(facts["cleanupReaped"]) == (count if swept else 0)
+    assert int(facts["cleanupStatus"]) == (0 if swept else -1)
+    assert int(facts["cleanupHelperStatus"]) == (9 if helper and swept else -1)
+    assert (facts["empty"] == "true") == (case not in unknown_exit)
+
+    reap, drain, drained = (int(facts[key]) for key in ("reapMono", "drainMono", "drainedMono"))
+    for phase, start, end, delayed in (("reap", reap, drain, reap_timeout), ("drain", drain, drained, drain_timeout)):
+        if case in delayed:
+            paused, resumed = trace[f"{phase}PausedMono"], trace[f"{phase}ResumedMono"]
+            assert start <= paused <= resumed - 2050 and resumed <= end <= start + 2800
+        else:
+            assert 0 <= end - start < 2000
+    assert 0 <= trace["finishedMono"] - drained < 1000
+    if case not in unknown_exit | drain_timeout:
+        return
+    rejected = case in {"reap-cap", "late-read"}
+    assert facts["ended"] == facts["valid"] == "false"
+    assert facts["invalid"] == ("true" if rejected else "false")
+    assert facts["terminal"] == ("false" if rejected else "true")
+    if case not in queued:
+        return
+    original = trace["beforeWaitStopMono"]
+    exited, stop, terminal = (int(facts[key]) for key in ("exitMono", "stopMono", "terminalMono"))
+    assert original == int(facts["originMono"]) + (2000 if case == "reap-cap" else 15000)
+    assert trace["beforeWaitMono"] <= trace["replyMono"] <= trace["zombieMono"] <= exited <= reap < original
+    if rejected:
+        assert stop == original and terminal == 0 and not (root / "terminal").exists()
+        if case == "reap-cap":
+            assert stop <= drain  # watchdog expired even before the first drain read
+        else:
+            assert drain + 2000 <= drained < stop  # only the read budget expired
+        return
+    assert drain <= terminal <= drained and terminal < drain + 2000
+    assert terminal < stop == min(original, terminal + 5000)
+    assert int((root / "terminal").read_text()) == int(facts["terminalAt"]) < int(facts["deadline"])
+    if case == "reap-file":
+        assert terminal <= trace["pausedMono"] <= trace["resumedMono"] - 1500
+        assert trace["resumedMono"] <= drained and drained - reap >= 3550
+    if case == "reap-owner":
+        assert terminal <= trace["pausedMono"] <= trace["ownerGoneMono"] <= trace["resumedMono"] <= drained
+        assert int(facts["terminalAt"]) <= int((root / "lost").read_text())
+
+
 def check_evidence(root, case, child, helper, deadline, trace):
     facts = dict(pair.split("=") for pair in (root / "evidence").read_text().split())
     assert int(facts["pid"]) == child and int(facts["deadline"]) == deadline
-    assert (facts["empty"] == "true") == (case not in unknown_exit)
-    assert int(facts["reaped"]) == (0 if case in reap_timeout else 1 + bool(helper))
-    assert int(facts["helperStatus"]) == (9 if helper else -1)
+    check_collection(root, case, facts, helper, trace)
     assert (facts["lost"] == "true") == (case in orphans)
     assert (facts["badRequest"] == "true") == (case == "altered")
     assert int(facts["status"]) == {
         "watchdog": 9, "stuck": 9, "ignore": 9, "oversize": 15, "nonzero": 17 << 8,
         "crossed": 15, "trailing": 15, "late": 15, "cap": 9,
         "after-cancel": 15, "terminal-hang": 15, "terminal-gap": 15, "cancel-gap": 15,
-        "start-epipe": 9, "cancel-epipe": 9, "reap-pipe": -1, "reap-file": -1,
+        "start-epipe": 9, "cancel-epipe": 9,
         "no-drain": 15, "altered": 15, "late-log": 15,
-    }.get(case, 0), facts
+    }.get(case, -1 if case in stop_reap else 0), facts
     at, term, kill = (int(facts[key]) for key in ("at", "term", "kill"))
     origin, stop, exited, forced, accepted = (
         int(facts[key]) for key in ("originMono", "stopMono", "exitMono", "termMono", "interruptMono"))
     assert 0 < origin < stop <= origin + (30000 if case == "watchdog" else 15000)
     assert (forced > 0) == bool(term) == (exited == 0)
-    reap, drain = int(facts["reapMono"]), int(facts["drainMono"])
-    assert origin <= (forced or exited) <= reap <= drain
+    reap = int(facts["reapMono"])
+    assert origin <= (forced or exited) <= reap < (forced or exited) + 1000
     if case in relayed or case in {"no-drain", "cancel-epipe"}:
         assert facts["interruption"].endswith("Cancel") and 0 < at < deadline
         if case != "cap":
@@ -603,8 +675,7 @@ def check_evidence(root, case, child, helper, deadline, trace):
         assert facts["invalid"] == "true" and facts["terminal"] == "false"
         assert not (root / "terminal").exists()
     if term:
-        assert 90 <= kill - term < 1000
-    assert 0 <= time.time_ns() // 1_000_000 - kill < 3000
+        assert 90 <= kill - term < 1000 and 90 <= reap - forced < 1000
     valid = eligible | {"unknown", "finish", "between", "cancel", "full-cancel", "queued-eof"}
     assert (facts["valid"] == "true") == (case in valid)
     if case in valid:
@@ -632,15 +703,7 @@ def check_evidence(root, case, child, helper, deadline, trace):
         if case == "after-cancel":
             assert at <= int((root / "delivered-at").read_text()) <= lost
             assert at + 1200 <= lost < at + 5000
-    if case in reap_timeout:
-        assert reap <= trace["reapPausedMono"] <= trace["reapResumedMono"] - 2050
-        assert reap + 2000 <= trace["reapResumedMono"] <= drain <= int(facts["terminalMono"]) < drain + 2000
-    if case in unknown_exit:
-        assert facts["ended"] == facts["invalid"] == "false"
-        if case in queued:
-            assert trace["beforeWaitMono"] <= trace["replyMono"] <= trace["zombieMono"] <= exited
-            assert exited <= int(facts["terminalMono"]) < stop
-    if case in unknown_exit | terminal_stall | {"after-cancel", "unacknowledged", "guard-first"}:
+    if case in terminal_stall | {"after-cancel", "unacknowledged", "guard-first"}:
         assert facts["terminal"] == "true" and facts["valid"] == "false"
     if case in {"finish", "between", "unacknowledged"}:
         assert facts["terminal"] == "true" and int((root / "lost").read_text()) <= kill
@@ -655,16 +718,17 @@ def trial(root, case):
     shutil.copyfile(Path(__file__).with_name("activity.py"), root / "activity.py")
     (root / "case").write_text(case)
     flags = {
-        "short": short, "file": early | {"file", "unknown-file", "reap-file"},
-        "watchdog": {"watchdog"}, "cap": {"cap", "late-zero"},
+        "short": short, "file": early | {"file", "unknown-file", "reap-file", "late-eof"},
+        "watchdog": {"watchdog"}, "cap": {"cap", "late-zero", "reap-cap"},
         "hold-ack": guard_failures | {"unacknowledged", "guard-first"}, "owner-cap": {"owner-cap"},
         "hold-start": {"released", "expired-write", "expired-release", "expired-launch", "queued-s", "queued-eof",
                        "late-file"},
         "hold-launch": {"expired-launch"}, "hold-wait": {"queued-s", "queued-eof", "late-file"}, "hold-zero": late_zero,
         "withhold-exit": {"unknown"}, "inconclusive": inconclusive, "inject-eintr": {"eintr"},
         "hold-publication": {"publication"}, "hold-accept": {"late", "altered", "sample-gap", "cancel-gap", "cancel-epipe"},
-        "hold-log": queued, "stop-reap": reap_timeout, "sample-gap": {"sample-gap", "cancel-gap"},
-        "hold-cap": {"terminal-hang"}, "hold-terminal-clock": {"terminal-gap"},
+        "hold-log": queued, "stop-reap": stop_reap, "stop-group": {"late-group"},
+        "stop-read": {"late-read"}, "stop-eof": {"late-eof"}, "sample-gap": {"sample-gap", "cancel-gap"},
+        "hold-cap": {"terminal-hang", "reap-owner", "reap-file"}, "hold-terminal-clock": {"terminal-gap"},
         "fail-file-sync": {"fail-file-sync"}, "fail-dir-sync": {"fail-dir-sync"},
     }
     for flag, cases in flags.items():
@@ -744,6 +808,7 @@ def trial(root, case):
     child, helper = cut(root, case, owner, guard, deadline, trace)
     if case in orphans:
         wait_for(lambda: reaped(guard))
+        assert not (root / "observed").exists() and not (root / "owner-evidence").exists()
         trace.update(decision="absent", proof=None)
     elif case in guard_failures:
         trace.update(settlement(root, owner, start="Written", notice=1 if case == "owner-cap" else -32,
@@ -757,9 +822,10 @@ def trial(root, case):
     else:
         trace.update(settlement(root, owner, start="Abandoned" if case in abandoned else "Written",
                                 notice=-32 if case == "guard-first" else 1,
-                                adopted=int(case in reap_timeout), broken=case == "start-epipe",
+                                broken=case == "start-epipe",
                                 decision="ELIGIBLE" if case in eligible else "BLOCKED",
                                 timeout=38 if case == "watchdog" else 15))
+    trace["finishedMono"] = mono_ms()
     assert (root / "init").read_text().splitlines() == [str(child)]
     quiescent(root, owner.pid, guard, child, *([helper] if helper else []),
               retained=case in unknown_exit or case in guard_failures)
@@ -802,7 +868,8 @@ if __name__ == "__main__":
                      "full-cancel", "eintr", "altered",
                      "publication", "between", "finish", "cancel", "crossed", "deadline", "late",
                      "expired-release", "expired-launch", "expired-write", "leftover", "unknown", "unknown-group",
-                     "unknown-pipe", "unknown-file", "reap-pipe", "reap-file", "late-pipe", "late-file",
+                     "unknown-pipe", "unknown-file", "reap-pipe", "reap-file", "reap-owner", "reap-cap",
+                     "late-group", "late-read", "late-eof", "late-pipe", "late-file",
                      "sample-gap", "cancel-gap", "terminal-gap",
                      "oversize", "truncated", "trailing", "nonzero", "cap", "late-zero", "late-grace",
                      "late-log", "cleanup-log", "no-drain", "after-cancel", "terminal-hang", "stuck", "ignore", "watchdog"):

@@ -29,7 +29,7 @@ cd "$root"
 ```
 
 Check the job conclusion and the trace together. Expect the checkout and
-executable hashes, then **60 cases**: 9 `ELIGIBLE`, 37 `BLOCKED`, 11 with the
+executable hashes, then **65 cases**: 9 `ELIGIBLE`, 41 `BLOCKED`, 12 with the
 owner gone after release and 3 killed before release. Each passing case
 records PIDs and counts. `*Mono` times are monotonic milliseconds from
 the runner's clock; other timestamps are Unix milliseconds. `status` and
@@ -87,13 +87,29 @@ physical journals stay in disposable test roots.
   `stopMono` cannot qualify, even with a valid terminal and status zero.
   On a forced stop send TERM, allow 100 ms, then KILL the group. On normal
   exit KILL remaining helpers too. Keep the leader unreaped through the last
-  signal. Allow two seconds from `reapMono` to reap to `ECHILD` and check
-  group absence. Then allow a separate two seconds from `drainMono` to save
-  queued output, even if reaping timed out. Neither budget moves `stopMono`.
+  signal. Sample `reapMono` just after that signal and `drainMono` after
+  reaping and probing the group. `empty` requires the leader status,
+  `ECHILD` and group absence **before** `reapMono + 2000`. A late group
+  observation cannot authorize scratch removal or either proof byte.
+- Give queued output its own two seconds from `drainMono`, even after a
+  reap timeout. Sample `drainedMono` **after** the last read. Only a zero
+  read with confirmed exit and `drainedMono < drainMono + 2000` proves
+  EOF. A late read retains its bytes but cannot validate a late frame or
+  establish EOF. With timely exit but late EOF, only `X` is possible.
+  Neither budget extends `stopMono` or the frame acceptance window.
   With the longest watchdog, the planned bounds total 30 + 0.1 + 2 + 2 =
-  34.1 seconds, inside the live owner's 40-second wait. On unconfirmed exit
-  a zero read or `EAGAIN` ends the drain without declaring EOF. Keep scratch
-  and emit neither proof byte.
+  34.1 seconds, inside the live owner's 40-second wait. The driver brackets
+  injected stops on its own monotonic clock and records `finishedMono`
+  after reaping the owner or orphan guard.
+- On unconfirmed exit a zero read or `EAGAIN` ends the drain without
+  declaring EOF. Before checking the owner channel again, sweep already
+  waitable children with at most 64 nonblocking `waitpid` calls including
+  retries. The fixture has a leader and at most one helper. This adds no
+  timed wait and sends no signals. `cleanupReaped`, `cleanupStatus` and
+  `cleanupHelperStatus` record this sweep separately from `reaped`, `status`
+  and `helperStatus` in the initial phase. Even a complete sweep leaves
+  `empty=false`, preserves scratch and emits neither proof byte. Only
+  actual guard failure exercises the live owner's adoption path.
 - Save evidence before sending observations to the owner. Remove empty scratch
   only after confirming exit. `V` means valid fixture evidence; `X` means
   confirmed exit. Only a live owner with a successful `S`, both observations
@@ -163,7 +179,11 @@ A production external command must reach the exact live owner.
 | `cancel-gap`, `terminal-gap` | Park 1.5 s between monotonic and wall samples on cancellation or terminal observation. Independently bracket the pause. Require TERM at the original monotonic stop through +750 ms, even though less than 4.5 s elapses from the wall sample. |
 | `leftover`, `unknown`, `unknown-group` | Reap a helper after normal exit. Losing `X` blocks settlement. An inconclusive group check also preserves scratch, even when the driver independently confirms cleanup. |
 | `unknown-pipe`, `unknown-file` | Park after the log, queue the terminal, observe a zombie, then release `waitid` with an inconclusive group check. Match both frames byte for byte; no final EOF, `V` or `X`. Keep scratch and report `BLOCKED`. |
-| `reap-pipe`, `reap-file` | Queue the same terminal. After the last group signal, stop the guard with `SIGSTOP` for over two seconds. Verify its unreaped zombie before `SIGCONT`. Require both frames intact, no guard reap, final EOF or proof, retained scratch, exactly one owner adoption and `BLOCKED`. |
+| `reap-pipe`, `reap-file` | Queue the same terminal. After the last group signal, stop the guard for 2.05 s and verify its zombie before `SIGCONT`. On file output also pause 1.5 s at `capping` during the drain. Require both frames byte for byte, one cleanup reap, zero owner adoptions, no EOF or proof, retained scratch and `BLOCKED`. Check the two budgets separately even though the file case takes at least 3.55 s. |
+| `reap-owner` | Repeat the pipe timeout, reach `capping`, kill the owner and verify the zombie still belongs to the parked guard. Release `resume-cap`. Require exact output, one guard cleanup reap, no inherited activity, retained scratch and no owner proof or decision. |
+| `reap-cap` | Repeat with a helper and a two-second watchdog. Confirm both zombies at the stop. Retain both frames but reject the terminal observed after the original cutoff. Require cleanup statuses 0 and 9, no EOF or proof and `BLOCKED`. |
+| `late-group` | Stop after `ECHILD` but before the group probe for 2.05 s. Despite the clean initial reap and absent group, require exact output, no EOF or proof, retained scratch and `BLOCKED`. |
+| `late-read`, `late-eof` | With timely exit, stop for 2.05 s after the last positive pipe read or the zero file read, before accepting the result. Keep both frames exactly; only the second terminal was timely. Require no final EOF, `X` alone and `BLOCKED`. |
 | `late-pipe`, `late-file` | Let a zero-exit reply wait past expiry. Reject the late terminal or log respectively, retain the raw suffix (binary tail or entire terminal), and require `X` alone. |
 | `oversize`, `truncated`, `trailing`, `nonzero` | Reject an impossible size without waiting for its body, a short body, an extra byte or a nonzero exit. |
 | `stuck`, `ignore`, `cap`, `terminal-hang` | Bound cleanup after owner loss, cancellation or a terminal without exit. Count a 1.5 s pause before applying the terminal cap against its budget. A shorter watchdog still wins. |

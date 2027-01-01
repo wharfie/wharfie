@@ -30,10 +30,14 @@ priv struct Attempt {
     term: i64 = 0
     killed: i64 = 0
     reap_mono: i64 = 0
-    drain_mono: i64 = 0
+    drain_mono: i64 = -1
+    drained_mono: i64 = 0
     leader_status: i32 = -1
     helper_status: i32 = -1
     reaped: i32 = 0
+    cleanup_reaped: i32 = 0
+    cleanup_status: i32 = -1
+    cleanup_helper_status: i32 = -1
     empty: bool = false
     failed: bool = false
 }
@@ -141,7 +145,7 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
         }
         let now = Os.ms(1)
         if a.failed || now < 0 || now >= a.stop { break }
-        let _ = receive(output, mut wire, mut a, false)
+        let _ = receive(output, mut wire, mut a)
         // Fault cut: deschedule after the clock/control checks but before
         // observing exit. The activity can finish while the guard is paused.
         let park = exists(c"hold-wait") || (wire.terminal && exists(c"hold-zero")) ||
@@ -171,25 +175,32 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
     }
     a.killed = Os.ms(0)
     let rc = Os.signal(-pid, 9)
+    a.reap_mono = Os.ms(1)
     if rc < 0 && rc != -3 { a.failed = true }
 }
 
+// Fault cuts suspend the guard itself. The driver observes the kernel
+// state and times the gap before SIGCONT; no clock or syscall is mocked.
+priv fn stop_at(path: std.ffi.CStr, mut a: Attempt) needs { Os } {
+    if exists(path) && Os.signal(Os.getpid(), 19) != 0 { a.failed = true }
+}
+
+priv fn within_budget(start: i64, now: i64) -> bool {
+    start >= 0 && now >= start && now - start < 2000
+}
+
 priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { Os } {
-    a.reap_mono = Os.ms(1)
-    let reap_end = a.reap_mono + 2000
-    // Fault cut: deschedule through the real reap deadline. Leave the
-    // WNOWAIT zombie for adoption by the live owner, without faking wait.
-    if exists(c"stop-reap") && Os.signal(Os.getpid(), 19) != 0 { a.failed = true }
-    while Os.ms(1) < reap_end {
+    let absent = false
+    stop_at(c"stop-reap", mut a)
+    while within_budget(a.reap_mono, Os.ms(1)) {
         let status: i32 = -1
         let child = Os.wait(-1, mut status, 1) // WNOHANG, including adopted orphans
         if child > 0 {
             a.reaped += 1
             if child == pid { a.leader_status = status } else { a.helper_status = status }
         } else if child == -10 { // ECHILD
-            // Lose the group observation itself, independently of a lost X.
-            let group: i32 = if exists(c"inconclusive") { -1 } else { Os.signal(-pid, 0) }
-            a.empty = a.leader_status >= 0 && group == -3
+            stop_at(c"stop-group", mut a)
+            absent = !exists(c"inconclusive") && Os.signal(-pid, 0) == -3
             break
         } else if child < 0 && child != -4 {
             break
@@ -197,17 +208,44 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
             pause()
         }
     }
-    // Even a timed-out reap gets an independent, bounded drain. Neither
-    // cleanup budget extends the watchdog or the frame acceptance window.
+    // Sample *after* ECHILD and the group probe. This same observation
+    // starts a separate drain, including when the reap budget ran out.
     a.drain_mono = Os.ms(1)
-    let drain_end = a.drain_mono + 2000
-    let confirmed = a.empty
-    while !wire.ended && Os.ms(1) < drain_end {
+    a.empty = absent && a.leader_status >= 0 && within_budget(a.reap_mono, a.drain_mono)
+    let zero = false
+    while within_budget(a.drain_mono, Os.ms(1)) {
         let count = wire.reads
-        let more = receive(output, mut wire, mut a, confirmed)
-        if !more && (!confirmed || wire.invalid) { break }
-        if wire.reads == count && !wire.ended { pause() }
+        let result = receive(output, mut wire, mut a)
+        if result == .Zero {
+            stop_at(c"stop-eof", mut a)
+            zero = true
+            break
+        }
+        if result == .Idle && (!a.empty || wire.invalid) { break }
+        if wire.reads == count { pause() }
     }
+    a.drained_mono = Os.ms(1)
+    wire.ended = zero && a.empty && within_budget(a.drain_mono, a.drained_mono)
+}
+
+// Never delegate a waitable zombie to an owner that can vanish at any
+// instruction. Bound even EINTR by call count; no waiting, signalling a
+// released group number, or turning a late status into exit proof.
+priv fn cleanup_waitable(pid: i32, mut a: Attempt) needs { Os } {
+    let budget: i32 = 64
+    while budget > 0 {
+        budget -= 1
+        let status: i32 = -1
+        let child = Os.wait(-1, mut status, 1)
+        if child == -10 { return }
+        if child > 0 {
+            a.cleanup_reaped += 1
+            if child == pid { a.cleanup_status = status } else { a.cleanup_helper_status = status }
+        } else if child != -4 {
+            break
+        }
+    }
+    a.failed = true
 }
 
 priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } {
@@ -220,7 +258,8 @@ priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } 
     info.push(" cancelWrites=${a.cancel_writes} cancelResult=${a.cancel_result}")
     info.push(" terminalAt=${wire.terminal_at} terminalMono=${wire.terminal_mono}")
     info.push(" term=${a.term} kill=${a.killed} status=${a.leader_status} reaped=${a.reaped} empty=${a.empty}")
-    info.push(" reapMono=${a.reap_mono} drainMono=${a.drain_mono}")
+    info.push(" reapMono=${a.reap_mono} drainMono=${a.drain_mono} drainedMono=${a.drained_mono}")
+    info.push(" cleanupReaped=${a.cleanup_reaped} cleanupStatus=${a.cleanup_status} cleanupHelperStatus=${a.cleanup_helper_status}")
     info.push(" helperStatus=${a.helper_status} bytes=${wire.data.len()} reads=${wire.reads}")
     info.push(" logged=${wire.logged} terminal=${wire.terminal} ended=${wire.ended} invalid=${wire.invalid} valid=$valid")
     if !save(c"stdout.bin", wire.data) || !save(c"evidence", info) || !sync_root(false) { return 44 }
@@ -260,6 +299,7 @@ priv fn supervise(control: i32, input: i32, writer: i32, proof: i32, deadline: i
     }
     run_group(pid, control, reader, mut a, mut wire)
     collect(pid, reader, mut a, mut wire)
+    if !a.empty { cleanup_waitable(pid, mut a) }
     let _ = Os.close(reader)
     // An entire regular-file reply and exit can race the last control read.
     // Never infer a missing S from the child's transcript or exit code.
