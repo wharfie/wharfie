@@ -99,3 +99,16 @@ direct-guard - cancelled ok CANCELLED U5 S90:0 B91:1 R96:6 G96:6 C97:7 X98:8 W99
 takeover-late-intent 100 cancelled ok intent U9 S90:0 B91:1 V96:6 R97:7 G97:7 C98:8 W99:9 T101:11 A102:12 K200:110
 death-guard-no-abandon 100 cancelled ok anchored-proof S90:0 B91:1 R96:6 G96:6 C97:7 X98:8 W99:9 T101:11 K200:110
 death-tie-write 100 cancelled ok relay U9 S90:0 B91:1 R96:6 C97:7 X98:8 W98:8 T101:11 A102:12 K200:110
+guard-no-request 100 completed ok relay S90:0 B91:1 G96:6 T99:9 K110:20
+guard-before-request 100 completed ok relay S90:0 B91:1 G96:6 R96:6 T99:9 K110:20
+guard-unsent 100 completed ok COMPLETED S90:0 B91:1 R96:6 G96:6 T99:9 K110:20
+guard-unsent-recovered 100 completed ok COMPLETED U9 S90:0 B91:1 R96:6 G96:6 X97:7 T99:9 A101:11 K200:110
+guard-unsent-dead 100 completed ok relay U9 S90:0 B91:1 R96:6 X97:7 G97:7 T99:9 A101:11 K200:110
+guard-unsent-stale 100 completed ok relay U9 S90:0 B91:1 R96:6 V97:7 G97:7 T99:9 A101:11 K200:110
+guard-unsent-abandoned 100 completed ok relay U9 S90:0 B91:1 R96:6 A97:7 G97:7 T99:9 K200:110
+death-owner-restart 100 cancelled ok relay U9 S90:0 B91:1 R96:6 C97:7 G97:7 X98:8 W99:9 T101:11 A102:12 K200:110
+takeover-owner-restart 100 cancelled ok relay U9 S90:0 B91:1 R96:6 C97:7 G97:7 V98:8 W99:9 T101:11 A102:12 K200:110
+abandon-owner-restart 100 cancelled ok relay U9 S90:0 B91:1 R96:6 C97:7 G97:7 A98:8 W99:9 T101:11 K200:110
+replacement-intent 100 completed ok COMPLETED U9 S90:0 B91:1 V96:6 R97:7 T99:9 A101:11 K200:110
+replacement-before-terminal 100 completed ok COMPLETED U9 S90:0 B91:1 V96:6 R97:7 A98:8 T99:9 K200:110
+dead-owner-no-delivery 100 completed ok intent U9 S90:0 B91:1 X96:6 R97:7 T99:9 A101:11 K200:110

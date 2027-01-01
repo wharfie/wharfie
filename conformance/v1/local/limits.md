@@ -18,7 +18,7 @@ or generation fail. No rounding, wrapping, clipping, eviction or splitting.
 | Canonical activity result value | 1,048,576 | Separate space for the workflowOutput wrapper; the actual completed **frame** must also fit. Oversize: invalid attempt. |
 | Canonical log bodies total | 8,388,608 | Nine logs of near equal size, padding in message, then small terminal. Refuse excess append. |
 | Raw stdout bodies total | 9,437,184 | Nine small logs then terminal; spread spaces inside all ten bodies. Count terminal, not length prefixes. Refuse excess traffic. |
-| Logs / stdout frames | 256 / 257 | Consecutive small logs then terminal. 257 logs violate retention, 258 total violate wire even before sequence check. |
+| Logs / stdout frames | 256 / 257 | Consecutive small logs then terminal. Log 257 violates retention immediately. Independently test transport frame 258 before its sequence check. |
 | Canonical selected request | 983,040 | `{input,caller:{metadata}}`, vary either selected value or metadata. Initial `LIMIT`; successor below. |
 | Canonical whole signal output | 983,040 | `{schemaVersion:1,kind:"workflowOutput",value}`. `LIMIT` before retaining **any** delivery. |
 | Confirmed document | 67,108,864 | Render the whole escaped document before LF, including repeated final result. `INTEGRITY`, zero stdout. Other redacted replies ≤65,536 before LF. |
@@ -61,6 +61,17 @@ malformed/budget-violating attempt cannot settle even if a terminal is
 visible. Ordinary stdout and retention budgets are independent of the
 [native transcript cap](../../../sdk/rust/resident/src/transcript.rs) and any
 future managed-effect budget. Preserve **both** host frames in evidence.
+
+Check each complete raw body against the transport totals before decoding.
+For each valid next log, test count and cumulative canonical bytes **before**
+acceptance, append or reading the next header. Refuse log 257 (`log-count`)
+or the ninth log bringing the sum to 8,388,609 (`log-bytes`) immediately.
+Append a short header or continue through frame 258: the earlier fault
+still wins, including with a valid terminal suffix. Independently count
+transport frames on the same bytes without interpreting logs. Also put
+frame 258 after **256** logs and a terminal: `stdout-count`. Use raw
+padding to cross 9,437,184 with small canonical bodies: `stdout-bytes`.
+Never let draining for cleanup replace the first refusal.
 
 Keep three [M1 effect probes](../interfaces.md#failed-and-malformed-wire-trials)
 distinct on both builds. `effect` changes the type of capture success,
@@ -155,7 +166,10 @@ event when it creates the timer, never from subsequent replay time.
   sums before there is a predecessor. Never create a run on initial failure.
 * Two passing neighbors: one new READY request (or a combined form below)
   or WAITING timer with `scheduledAt` equal to the predecessor event's
-  observation; exact row and advanced cursor, no terminal. Failure: one atomic event decision
+  observation. Match the [entire row](profile.md#storage-scheduling-and-cuts)
+  to the advanced cursor and original sum. For timer → timer use `next`'s
+  timer ID and continuation, never `p`'s. Reject a shifted schedule even
+  with a correspondingly shifted row. No terminal. Failure: one atomic event decision
   with exact earlier prefix **plus** successful `p` output; cursor stays at
   `p`, run FAILED. No invocation, timer, wait, row, release or physical
   entry for `next`. Remove old work; preserve accepted receipt, holds as
@@ -184,13 +198,21 @@ or visible partial transaction. Mutate the ordinal, head, target, locator
 kind, generation, hold, start binding or release count separately. Overflow
 materializing the successor at fire permits **only** H+1, no claim.
 
-Repeat kill and live replacement at each [M1 fired prefix](../timer-replay-01.md#timer-consumed-01-and-stale-owner-01).
-At H=4 the middle case is **history 6**. Abandon unstarted at 7, restore
-the same invocation READY, ACTIVITY at 7, generation 1 consumed, no hold.
-Reclaim at generation 2 with fresh attempt, fence and hold; start once,
-finish at 10. Never release generation 1. Contrast history 5 (normal finish
-at 8) and 7 (started, no release; uncertain at 8, keep the hold, no retry).
-`pages` belongs to the local `save` variant; M1 itself declares no holds.
+**Judge controls:** exercise all three synthetic [fired prefixes](../timer-replay-01.md#timer-consumed-01-and-stale-owner-01)
+at H=4. For **history 6** abandon unstarted at 7, restore the same
+invocation READY, ACTIVITY at 7, generation 1 consumed, no hold. Reject
+the old RECOVERY row, attempt as target, previous head, wrong continuation
+or residual hold. Reclaim at generation 2 with fresh attempt, fence and
+hold; start once, finish at 10. Never release generation 1. Contrast
+history 5 (normal finish at 8) and 7 (started, no release; uncertain at
+8, keep the hold, no retry). `pages` is local to `save`; M1 has no holds.
+
+**Runtime:** run both kill and live replacement schedules. Cut just after
+the actual fire transaction and before the next transaction or app release.
+Use its independently observed boundary to select the required postcondition
+above. Require the entire matching prefix and recovery on each run. Never
+split a transaction to expose history 5 or 6, force batching to reach 6
+or 7, or require engines to choose the same grouping.
 
 [successors.raw](successors.raw) gives the fixed rows in order: source,
 settlement path, retained status, attempt or delivery status (`-` for

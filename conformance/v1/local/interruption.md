@@ -33,7 +33,9 @@ manual runs, managed effects or existing 250 ms and 5 s host behavior.
    cancellation for delivery `C`. Retain actor (authenticated local principal),
    request ID, observed time, target, canonical reason
    `{code:"cancelled",name:"Cancelled",message:"Cancelled by operator.",details:{}}`.
-   Only the authorized session or its already entrusted guard may deliver.
+   Only the original authorized session or its already entrusted guard
+   may deliver. The [replacement's intent](operator.md#replacement-intent)
+   never authorizes physical delivery to the fenced attempt.
    Serialize delivery acceptance with observed complete frames. Record C
    before writing, stop sending on ambiguous write, never resend. Require
    the exact host cancel bytes **and** observed complete write W before
@@ -69,7 +71,7 @@ by order even for equal clocks. Repeat refusals with otherwise perfect
 exit evidence; for begun unsafe work **no proof** means no outcome, no
 successor, block as below. The wire and the ledger are separate assertions.
 
-[orders.raw](orders.raw) contains 101 space-delimited fixture trials:
+[orders.raw](orders.raw) contains 114 space-delimited fixture trials:
 `trial D terminal chronologyCheck proofCheck [U<sequence>] orderedMarks…`. Dash means
 untimed (direct `single`) or no possible proof. `ok` passes the interruption
 chronology only. A lowercase error names the fixture refusal (see
@@ -105,14 +107,32 @@ use `blocked` (U7), or `fenced` if R follows A (U7, head 9); prior R uses
 `cancel-recovered` through head 10 (R at 7, rejection at 8, U9, rejection
 at 10). Direct cases use `direct-blocked` (U4) or `direct-requested` (U5).
 Verify both the original sequence **and** the head immediately before
-resolution, plus attempt, original fence, A time and exact host and output
-digests. Mutate each separately; an intact terminal cannot repair a mismatch.
+resolution, plus attempt, original fence, A time, exact host and output
+digests and original observation journal. Mutate each separately.
 
-For a prior R compare the immutable request on the abandoned attempt,
-and separately the record entrusted at G for a relay. The private fixture
-compares request ID `stop`, actor `local`, original R time, attempt, fence
-and reason. Remove either record or change just its fence or reason while
-keeping valid traffic: refuse. A later fence must leave the abandoned
+In the private fixture, bind a capture to SHA-256 of canonical
+`{deadline,terminal,marks,host,output}`. `deadline` is D or null; `terminal`
+is the physical type. `marks` is the ordered array of `[letter,UnixMs,monotonicMs]`
+triples, including ties; `host` and `output` are lowercase SHA-256 hex of
+the respective **entire framed streams**, including lengths. Check the
+bytes against those digests, recompute the binding and require the same
+binding on the retained resolution. This is a comparison recipe, not a
+new wire field. Never reconstruct missing observations at resolution.
+
+`recovered-equal` and `tie-uncertain` (rows 32 and 52) have identical
+frames, U7, A time and per-mark readings. Only `T101:11 A101:11` proves
+the deadline; `A101:11 T101:11` fails `observation`. Swap just their
+resolutions in both directions: `anchored-proof`. Present either order
+with the other intact capture and resolution: `capture-link`. Also change
+one valid wall or monotonic sample alone without changing the verdict,
+or pair fresh frame hashes with the old journal: reject even on direct
+settlement. Neither a new order nor a matching terminal can repair the link.
+
+For R before A compare the immutable request on the abandoned attempt,
+and separately the record entrusted at G for a relay. Compare request ID
+`stop`, actor `local`, original R time, committing epoch, run, invocation,
+attempt, fence and reason. Remove either record or change a single field
+while keeping valid traffic: refuse. A later fence must leave the abandoned
 record untouched. L before loss may be verified by readback after loss.
 A fresh L after **any** of X, V or A cannot be committed even by an
 entrusted guard. Test `X L A` and `V L A` against `L X A` and `L V A`,
@@ -195,10 +215,10 @@ the independent outer watchdog.
   On reporter loss, explicit takeover fences the predecessor; append
   ABANDONED **once** for that exact generation. A delayed stale reporter
   cannot commit. Preserve invocation UNCERTAIN, run BLOCKED, disposition
-   ACTIVITY_UNCERTAIN, no result/error, terminal or work. If no decision
-   exists, a first later cancellation fences future continuation only.
-   [Replay first; a new ID conflicts](operator.md#immutable-decision-vs-present-observation)
-   after either REQUESTED or FENCED. A verified
+  ACTIVITY_UNCERTAIN, no result/error, terminal or work. If no decision
+  exists, a first later cancellation fences future continuation only.
+  [Replay first; a new ID conflicts](operator.md#immutable-decision-vs-present-observation)
+  after either REQUESTED or FENCED. A verified
   failure remains failure, a final success completes, a nonfinal success
   retains its value but cannot continue past that fence.
 * The guard survives owner death, can finish draining and enforce the original
@@ -207,20 +227,24 @@ the independent outer watchdog.
   A**. `A96 R97 C98` cannot settle, even with a later matching write.
   `R96 G96 X97 A97 C98 W99` can: the live owner already entrusted the
   exact request, fence, attempt and reason to this guard before dying.
-   Also test relay between X or V and A. If **W** follows loss, require R
-   then G before the first loss, whether C precedes or follows loss. For
-   each of X and V, reject `R C loss W` and `R loss C W`; accept `R G C
-   loss W` and `R G loss C W` only with exact handoff, unique writer, full
-   write, A and anchored resolution. `R C W loss` needs no relay. Test
-   both orders at a tie. A guard may finish its own already entrusted
-   write, never restart an owner's partial or ambiguous one. G never grants
-   ledger authority.
-  Kill before signal, then again after possible delivery: exactly
-  one complete host frame in the former, no retransmit in the latter. Missing
+  At **every** G, even without C, require exact handoff and `R < G`
+  before the first loss if any. Reject `B G T`, `G R T`, `R loss G T`,
+  missing or unsolicited handoff records. `R G T` can finish without
+  sending a cancel. G never grants ledger authority.
+* If a guard writes, require **G before C**. C fixes a single writer
+  through W. After any of X, V or A only that previously entrusted guard
+  may finish a write. Reject `R C loss W`, `R loss C W` and even
+  `R C G loss W` at equal C/G readings: an owner's partial or ambiguous
+  write cannot be handed off or restarted. Test `R G C loss W` and
+  `R G loss C W` with exact handoff, one writer, full write, A and
+  anchored resolution. `R C W loss` needs no relay. Include relay
+  between X or V and A and both orders at ties.
+  Kill after entrustment before send, then separately after possible delivery:
+  one complete host cancel in the former, no retransmit in the latter. Missing
   delivery proof blocks cancelled settlement. Fresh cancel through a dead
   ACTIVE owner: `OWNER_ACTIVE`, no unfenced fallback. After takeover and
   uncertainty `FENCED` cannot authorize a past or new cancelled outcome.
-  This deliberately differs from the [Cargo relay trial](../../../sdk/rust/apps/tests/native/interruption.rs#L257-L272).
+  See the [planning and Cargo relay differences](register.md#cancellation-and-reconciliation-differences).
   The guard cannot create a request, commit an outcome or release a hold.
 * Before **any** settlement require full verified host-owned start and
   transcript, exact ordered bytes and time evidence through the sole terminal,

@@ -336,10 +336,16 @@ checks [below](#storage-scheduling-and-cuts).
   and first activation together. Admission provenance is **not** request
   identity, a physical attempt fence or execution authority. Work is one
   exact locator: READY → ACTIVITY, CLAIMED/STARTED → RECOVERY, waiting
-  timer → TIMER with original due, otherwise none. Match app, revision, run,
-  head, continuation and target. Signal waits, terminals and uncertainty
-  consume no slot. A stale row cannot dispatch; a missing one cannot be
-  replaced by a history scan to authorize work.
+  timer → TIMER with original due, otherwise none. Under the bound app
+  compare exactly `{runId,revisionId,head,continuationId,kind,targetId,dueAtUnixMs}`
+  with the independent plan and history. Use the current continuation
+  (null for direct), invocation for ACTIVITY, attempt for RECOVERY and
+  timer ID for TIMER. Only TIMER has non-null due. Refresh head even on
+  signal rejection. Returning an unstarted claim to READY restores the
+  same invocation at the **new** head. Reject missing, duplicate or
+  kind-only rows and mutate each coordinate separately. Signal waits,
+  terminals and uncertainty have no work. A stale row cannot dispatch;
+  a missing one cannot be replaced by a history scan to authorize work.
 * Persist `scheduledAt=S` on entering a timer and `dueAt=S+delayMs` once.
   At due−1, due, due+1 observe no fire, one eligible fire, one eligible fire
   in separate trials. Only the exact waiting timer can commit
@@ -372,7 +378,9 @@ checks [below](#storage-scheduling-and-cuts).
   event, reference, receipt, cursor, work and hold write: recover the
   **old** prefix. After commit before reply recover the **entire new** one;
   exact repeat cannot duplicate it. Fire may commit alone, with just the
-  next claim, or with claim and start. A staged payload alone authorizes
+  next claim, or with claim and start. Judge the [actual atomic prefix](limits.md#six-continuation-trials)
+  in each runtime schedule; exercise all three shapes synthetically.
+  A staged payload alone authorizes
   nothing. Cut recovery itself:
   reopen at the actual epoch, take over explicitly if needed, finish only
   unfinished recovery; never abandon a generation twice.

@@ -24,8 +24,10 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    size, role and transport when applicable. `/accept` means a correct
    observation, including a correct refusal. `/reject` changes one fact at a
    time. Require the [mapped assertion](register.md#assertions-and-inventory)
-   for that row; the Python fixture reasons are internal. Run both
-   permitted serializations of each race. No combining fields across them.
+   for that row; the Python fixture reasons are internal. Race both ways.
+   Check the [actual committed fire prefix](limits.md#six-continuation-trials)
+   on each engine. The judge exercises **all three** synthetic histories
+   5/6/7; a runtime need not implement three different transaction layouts.
 3. Build the [sealed inputs and histories](profile.md) and observe the
    [operator](operator.md), [physical evidence](interruption.md) and
    [size boundaries](limits.md). Start fresh per trial and engine. Drive
@@ -35,8 +37,12 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    writes after **every** refusal, crash and lost reply.
 4. The [hosted check](../../../.github/workflows/portable-local-rules.yml)
    runs `python3 -EsB checks.py` here with only the standard library. It
-   checks fixture integrity, 24 run histories, 101 ordered interruption
-   examples, exact projections and generated envelope boundaries.
+   checks fixture integrity, 27 run histories (including [seven losing
+   cancels](operator.md#dispatch-stops)), 114 [ordered interruption
+   examples](interruption.md#concrete-orders) and six fixed frame bodies.
+   Cross-check the sole writer and entrusted request even without delivery,
+   swap tied journals under retained resolutions, check [first log excess](limits.md#ordinary-wire-and-logs)
+   before malformed tails and mutate individual [work coordinates](profile.md#storage-scheduling-and-cuts).
    [Peer observations](peers.py) and [partition examples](matrix.py) are
    synthetic. A fixture pass is not an engine verdict.
    The [independent driver](https://github.com/wharfie/wharfie/issues/494)
@@ -45,7 +51,11 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
 5. Pin Git SHA, M1 digest, local digest, driver, witness and measured build
    inputs separately. The local digest uses [M1 framing](../README.md#qualification-unit)
    over the **union** of the M1 members and all tracked `local/**` (including
-   checks), relative to `conformance/v1/`. This does not add files to M1.
+   checks), relative to `conformance/v1/`. The **63-file local pin** (32 M1
+   + 31 local) lives outside that set in the [focused workflow](../../../.github/workflows/portable-local-rules.yml)
+   as `LOCAL_FIXTURE_SHA256`. Compare its value with `Local SHA-256` from
+   both hosted jobs at the exact head. On changes measure the new union
+   in Actions and review the delta before refreshing the pin.
    Bind [#515](https://github.com/wharfie/wharfie/pull/515) at
    [`db6fcf5b1f06a06fc611e321ef9a23c9c70feb72`](https://github.com/wharfie/wharfie/actions/runs/53179873093/job/164680908646):
    32 members (13 registry files + 19 vectors), SHA-256
@@ -149,7 +159,8 @@ The [charter](../../../PROJECT.md) and accepted ADRs govern existing callers.
 The [first-proof brief](https://github.com/wharfie/wharfie/issues/477#issuecomment-8283957412)
 and [0052](https://github.com/wharfie/wharfie/issues/476#issuecomment-8283938530)
 are planning inputs. See [specific owner decisions](register.md#owner-decisions-still-blocking-implementation),
-including nonfinal cancellation output and timed recovery/disclosure.
+including [0013 and planning differences](register.md#cancellation-and-reconciliation-differences),
+replacement intent, nonfinal cancellation output and timed recovery/disclosure.
 No switch from Node packaging or the supported
 Cargo path; never apply this profile to retained legacy work. Services,
 distribution, deployment and the other [separate profiles](../decisions.md#separately-gated-profiles)

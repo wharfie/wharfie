@@ -92,10 +92,10 @@ if __name__ == "__main__":
         ("descriptor and staged sizes", check_descriptor, ()),
         ("operator replay and disclosure", check_receipts, (ids,)),
         ("operator precedence, history and dispatch stops", check_operations, (ids,)),
-        ("raw stdout vs canonical logs", check_wire, (ids,)),
+        ("first excess log count/bytes before malformed tails; independent stdout limits", check_wire, (ids,)),
         ("selected request, signal, result and time", check_inputs, ()),
-        ("successor failure facts", check_successors, ()),
-        ("interruption order, ordinary request refusal on direct and reconciled evidence, sink outcomes",
+        ("successor failure facts, waiting TIMER and restored READY locators", check_successors, ()),
+        ("guard handoff and sole writer, bound clocks and order, ordinary request refusal, sink outcomes",
          check_proofs, (ids, schedules["probes"]["wire-01"])),
         ("whole rendered snapshot", check_snapshot, (ids,)),
     ]:

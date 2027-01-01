@@ -128,9 +128,12 @@ In the alternate `requested` branch commit REQUESTED at 7 while STARTED,
 reject a fresh late signal at 8, and retain that request on abandonment
 at 9. `cancel-recovered` rejects another late signal at 10 and resolves
 the [verified cancellation](interruption.md#concrete-orders) at 11 using
-U=9. Neither rejection changes the attempt. `retry-unstarted` has two
-distinct claims, one start. `fire-claim` stops before STARTED;
-`claim-takeover` replaces a history-6 owner before starting generation 2.
+U=9. Neither rejection changes the attempt. The [replacement variant](#replacement-intent)
+uses the same event types with **different** committing authority and proof.
+`retry-unstarted` has two distinct claims, one start. `fire-claim` stops
+before STARTED; `claim-takeover` replaces a history-6 owner before starting
+generation 2. These are synthetic prefix controls. At runtime check the
+transaction that actually committed, never an intermediate event in it.
 
 ## Immutable decision vs present observation
 
@@ -251,9 +254,46 @@ don't compare the **new** head to the **old** head on receipt lookup.
   The former returns 0 and the original FENCED or REQUESTED with
   `replayed:true`, current BLOCKED/UNCERTAIN; the latter conflicts in
   **both** histories. Never convert the earlier REQUESTED to a new fence.
-* `reconcile` uses only the immutable
-  host evidence at T and exact uncertainty event U; no outcome, fence or
-  caller-chosen transcript on argv. See [proof requirements](interruption.md).
+* Only the explicit `cancel` command creates an operator request in this
+  proposal. No implicit request ID or host cancel on foreground `SIGINT`
+  or `SIGTERM`. If the owner dies, apply the ordinary loss and recovery
+  rules. Mapping OS signals to requests remains an [open 0013 decision](register.md#cancellation-and-reconciliation-differences).
+* `reconcile` selects the immutable host capture for attempt ID T at
+  uncertainty event U, including the [bound journal](interruption.md#concrete-orders).
+  Verify the named run, pinned app and revision, exact U, current head,
+  evidence and quiescence under exclusive authority. No `--evidence-file`,
+  outcome, fence or caller-chosen transcript. Confirmation is necessary
+  but never proves the runner or helpers stopped.
+
+### Replacement intent
+
+**Proposed, pending owner and ADR review.** Distinguish a dead ACTIVE
+owner (no route: 4 `OWNER_ACTIVE`, no request or delivery) from a live
+replacement at V. For `publish` pause **after** authenticated ACTIVE 3
+acquisition and **before** recovery abandons the epoch-2 STARTED `write`
+at head 6. V fences epoch 2, adds no run event and does not adopt its
+writer. On a fresh `cancel --name print --request-id stop --json` routed
+to 3, compare that live session, head, cursor, generation and original
+attempt fence in one transaction. If the request wins, propose:
+
+1. `CANCEL_DECIDED:REQUESTED` at 7, committing epoch 3, attempt still at
+   2. Exit 0 with `replayed:false`, `REQUESTED`, current STARTED,
+   RUNNING/RUNNING, ACTIVITY_RUNNING. Refresh RECOVERY to 7. Keep the
+   `pages` hold. No new epoch, guard handoff, cancel frame or app release.
+   `V R` cannot satisfy the [prior authority rule](interruption.md#ledger-winner-guard-and-proof).
+2. Use `requested`: late rejection at 8 refreshes RECOVERY again; the
+   replacement commits A at 9 with that exact R retained. Now BLOCKED,
+   no work, still holding. Replay `stop` or send `second` as above.
+   If A instead beat a **bound** request, the stale call conflicts. Only
+   a fresh first request after A can return FENCED, never backfill R.
+3. In `replacement-intent` and `replacement-before-terminal` the original
+   guard captures genuine completion at 99 before D=100, on opposite
+   sides of A. Preserve only the host start. As in `cancel-recovered`,
+   reject a late signal at 10, drain to IDLE 3 and reconcile at 11 under
+   4 with U=9. The old attempt stays ABANDONED. Here the verified final
+   invocation and run **complete** with result 1. No direct late commit
+   or cancelled outcome. For a nonfinal success keep the [proposed
+   cancelled prefix](register.md#owner-decisions-still-blocking-implementation).
 
 ## Dispatch stops
 
@@ -299,23 +339,41 @@ epoch, locator and zero new initializers/entries after restart.
   2 after overflow), never recycle the abandoned attempt. Contrast an
   impossible **initial** request/timer (`publish` at MAX−4): 2 `LIMIT`
   before admission, empty stdout, no head or new epoch.
-* **Stale cancel.** Pause after binding cancellation to the waiting head.
-  Commit timer fire or accepted signal first, including final, successor
-  failure, combined-claim and combined-start variants. The losing conditional cancel rereads
-  the winner and returns 4 `CONFLICT`, empty stdout, **no** receipt, ID
-  consumption, new epoch, host frame or mutation of the winning prefix.
-  Do not retry on the advanced cursor. A separately invoked fresh cancellation
-  can bind that cursor unless terminal. If cancellation wins first, no fire;
-  a fresh delivery for the declared wait is durably late. Race a duplicate
-  request separately: an already committed exact ID replays its decision.
+* **Stale cancel.** Pause an unused key after binding the exact head and
+  activation. Commit the competing transaction first. Recheck the key
+  (an exact concurrent duplicate replays), then require the stale loser
+  to reread the winner and return 4 `CONFLICT`, empty stdout, **no**
+  receipt, ID consumption, new epoch, host frame or mutation. Never retry
+  it on the newer head, even with an identical cursor. A separate fresh
+  invocation may bind an eligible new head. If cancellation wins first,
+  no fire, claim, start or consumption; a fresh declared signal is late.
+
+| Synthetic race | Bound head | Winner and resulting head |
+| --- | --- | --- |
+| `fire-wins` | 1, timer wait | TIMER_FIRED → 2, waiting for `go` |
+| `signal-wins` | 2 after that fire | SIGNAL_ACCEPTED → 3, READY `write`; never a second fire |
+| `claim-wins` | 1, READY | CLAIMED → 2, generation 1 and hold |
+| `start-wins` | 2 after that claim | STARTED → 3, original claim and fence |
+| `rejection-wins` | 1, timer wait | SIGNAL_REJECTED → 2, same wait and due, locator head refreshed |
+| `fire-claim` | 1, timer before activity | TIMER_FIRED + CLAIMED → 3 in one transaction |
+| `fire-start` | 1, timer before activity | TIMER_FIRED + CLAIMED + STARTED → 4 in one transaction |
+
+All start with ADMITTED. Match every event and transaction ordinal,
+including equal-length prefixes. Also race final and successor-failing
+consumptions. Check the runtime's actual [fire boundary](limits.md#six-continuation-trials).
 
 [stops.raw](stops.raw) fixes private cross-checks, one trial then a space
 and JSON. Foreground rows start at IDLE 3. `document` is the exact public
 shape or null for empty stdout, `hold` names the surviving holder or null,
 `releases` counts app releases. `resume-held` uses the `held` history.
-Substitute `@timed` only in the `overflow` scope with the exact revision
-of the one-step variant; the app/name run ID stays fixed. The token never
-appears on the wire. Check the losing cancel at each winning head and
+`retry-unstarted` checks the private READY cut at 3 before direct
+generation 2. Compare the [full locator](profile.md#storage-scheduling-and-cuts)
+on every stop. Only in `overflow`, expand `@timed` in scope and work and
+`@write-continuation` and `@write-invocation` in work from the one-step
+variant. At `resume-overflow` use the original `publish` links at head 5.
+Swap their revisions, continuations or targets one at a time: the same
+app/name run ID cannot conceal the error. No token appears on the wire.
+Check the losing cancel at each winning head and
 the fresh and replayed requests on both blocked histories. The last three
 rows give the output fields for a workflow with nonfinal `p` returning 1,
 no successor. Require actual REQUESTED at 4 on direct `nonfinal` and

@@ -4,7 +4,7 @@ import json
 from hashlib import sha256
 
 from codec import SAFE, Refusal, authored, canonical, decode, rejects, require
-from identities import LOCAL, chain
+from identities import LOCAL, answer, chain
 from values import descriptor, positive, triplet
 from wire import frame, mapper, request_body, result_value
 
@@ -114,6 +114,24 @@ def check_snapshot(ids):
     require(render(decode(b"[1e-06,1e-07]")) == b"[0.000001,1e-7]", "rendered-numbers")
 
 
+def reject_locators(reason, verify, row, other_target, other_continuation):
+    # Preserve the kind for all single-coordinate substitutions. A valid
+    # row on another revision of the same app/name must not authorize work.
+    wrong_kind = "ACTIVITY" if row["kind"] == "RECOVERY" else "RECOVERY"
+    for bad in ([], [row, row], [row["kind"]], [dict(row, kind=wrong_kind)]):
+        rejects(reason, verify, bad)
+    due = row["dueAtUnixMs"]
+    changes = dict(head=row["head"] - 1, continuationId=other_continuation, targetId=other_target,
+                   dueAtUnixMs=0 if due is None else due - 1)
+    for key in ("runId", "revisionId"):
+        prefix, _, digest = row[key].partition("_")
+        changes[key] = prefix + "_" + ("A" if digest[0] != "A" else "B") + digest[1:]
+    for key, value in changes.items():
+        rejects(reason, verify, [dict(row, **{key: value})])
+    if due is not None:
+        rejects(reason, verify, [dict(row, dueAtUnixMs=None)])
+
+
 def verify_activity_cut(source, fact, selected, event, ids):
     head, tx = event["sequence"], event["transaction"]
     status = fact["status"]
@@ -183,8 +201,13 @@ def verify_successor(plan, mode, fact, retained, event, ids=None):
             require(fact["status"] != "FAILED", "no-overflow")
             require(fact["head"] == head and fact["suffix"] == [] and fact["terminal"] is None
                     and fact["step"] == target["id"] and fact["status"] == "WAITING"
-                    and fact["disposition"] == "TIMER_WAITING" and fact["work"] == ["TIMER"]
-                    and fact["created"] == dict(scheduledAt=observed, dueAt=observed + delay), "next-wait")
+                    and fact["disposition"] == "TIMER_WAITING" and fact["runStatus"] == "RUNNING"
+                    and fact["invocationStatus"] is None and fact["created"] == dict(
+                        timerId=ids["next-timer"], scheduledAt=observed, dueAt=observed + delay), "next-wait")
+            row = dict(kind="TIMER", runId=ids["run"], revisionId=ids["revision"], head=head,
+                       continuationId=ids["next-continuation"], targetId=ids["next-timer"],
+                       dueAtUnixMs=observed + delay)
+            require(canonical(fact["work"]) == canonical([row]), "timer-locator")
             return
     else:
         selector = target["input"]
@@ -210,22 +233,65 @@ def verify_successor(plan, mode, fact, retained, event, ids=None):
         message="Cannot materialize successor.", details=dict(stepId="next"))), "failure")
 
 
+def check_claim_recovery(cut, ids):
+    # Synthetic fire+claim at 6. Recovery consumes the generation, drops
+    # the hold, and restores the original invocation, not another attempt.
+    require(cut["status"] == "CLAIMED" and cut["head"] == 6, "combined-claim")
+    head = cut["head"] + 1
+    claimed = cut["created"]
+    row = dict(cut["work"][0], head=head, kind="ACTIVITY", targetId=claimed["invocationId"])
+    restored = dict(head=head, status="READY", invocationStatus="RUNNABLE", disposition="ACTIVITY_RUNNABLE",
+                    generation=claimed["generation"], attemptId=claimed["attemptId"], attempt="ABANDONED",
+                    started=False, hold=None, releases=0, work=[row])
+
+    def verify(fact):
+        expected = dict(kind="ACTIVITY", runId=ids["run"], revisionId=ids["revision"], head=7,
+                        continuationId=ids["next-continuation"], targetId=ids["next-invocation"], dueAtUnixMs=None)
+        require(canonical(fact["work"]) == canonical([expected]), "restored-locator")
+        require(canonical(fact) == canonical(dict(
+            head=7, status="READY", invocationStatus="RUNNABLE", disposition="ACTIVITY_RUNNABLE",
+            generation=1, attemptId=ids["next-attempt"], attempt="ABANDONED", started=False,
+            hold=None, releases=0, work=[expected])), "unstarted")
+
+    verify(restored)
+    reject_locators("restored-locator", lambda work: verify(dict(restored, work=work)), row,
+                    ids["next-attempt"], ids["p-continuation"])
+    rejects("restored-locator", verify, dict(restored, work=cut["work"]))
+    for patch in (dict(generation=0), dict(generation=2), dict(attemptId=None), dict(started=True),
+                  dict(hold=claimed["hold"]), dict(releases=1)):
+        rejects("unstarted", verify, dict(restored, **patch))
+
+
 def passing_neighbors(plan, mode, failure, raw, event, selected):
     head = event["sequence"]
     advanced = dict(failure, step="next", terminal=None)
-    if plan[2]["kind"] == "timer":
-        at = event["observedAtUnixMs"]
-        timer = dict(scheduledAt=at, dueAt=at + plan[2]["delayMs"])
-        wait = dict(advanced, status="WAITING", disposition="TIMER_WAITING", work=["TIMER"], created=timer)
-        verify_successor(plan, mode, wait, raw, event)
-        rejects("next-wait", verify_successor, plan, mode, dict(wait, work=[]), raw, event)
-        return
     doc = decode((LOCAL / "descriptor.raw").read_bytes())
     doc["contract"]["workflows"]["publish"]["steps"] = plan
-    ids = {row["name"]: row["id"] for row, _ in chain(doc, "publish", "print")}
+    ids = {}
+    for row, preimage in chain(doc, "publish", "print"):
+        # p and next can both be timers. Do not alias them by kind.
+        key = decode(preimage)["stepId"] + "-timer" if row["name"] == "timer" else row["name"]
+        ids[key] = row["id"]
 
     def verify(candidate):
         verify_successor(plan, mode, candidate, raw, event, ids)
+
+    if plan[2]["kind"] == "timer":
+        at = event["observedAtUnixMs"]
+        due = instant(at, plan[2]["delayMs"])
+        position = dict(planId=ids["plan"], runId=ids["run"], stepId="next", stepIndex=2)
+        timer_id = answer("timer", "next", position)[0]["id"]
+        timer = dict(timerId=timer_id, scheduledAt=at, dueAt=due)
+        row = dict(runId=ids["run"], revisionId=ids["revision"], head=head, kind="TIMER",
+                   continuationId=ids["next-continuation"], targetId=timer_id, dueAtUnixMs=due)
+        wait = dict(advanced, status="WAITING", runStatus="RUNNING", invocationStatus=None,
+                    disposition="TIMER_WAITING", work=[row], created=timer)
+        verify(wait)
+        reject_locators("timer-locator", lambda work: verify(dict(wait, work=work)), row,
+                        ids.get("p-timer", ids["first-invocation"]), ids["p-continuation"])
+        rejects("next-wait", verify, dict(wait, created=dict(timer, scheduledAt=at - 1, dueAt=due - 1),
+                                         work=[dict(row, dueAtUnixMs=due - 1)]))
+        return
 
     row = dict(runId=ids["run"], revisionId=ids["revision"], head=head, kind="ACTIVITY",
                continuationId=ids["next-continuation"], targetId=ids["next-invocation"], dueAtUnixMs=None)
@@ -235,7 +301,8 @@ def passing_neighbors(plan, mode, failure, raw, event, selected):
                  disposition="ACTIVITY_RUNNABLE", releases=0,
                  work=[row], created=activation)
     verify(ready)
-    rejects("activity-locator", verify, dict(ready, work=[dict(row, kind="RECOVERY")]))
+    reject_locators("activity-locator", lambda work: verify(dict(ready, work=work)), row,
+                    ids["first-invocation"], ids["p-continuation"])
     if plan[1]["kind"] == "timer":
         tx = event["transaction"]
         fire = event["observedAtUnixMs"]
@@ -256,15 +323,16 @@ def passing_neighbors(plan, mode, failure, raw, event, selected):
             for patch in (dict(suffix=suffix[1:n]), dict(head=head), dict(suffix=other),
                           dict(suffix=suffix[:n - 1] + [(head + n, tx + 1, status)])):
                 rejects("fire-prefix", verify, dict(cut, **patch))
-            for patch in (dict(kind="ACTIVITY"), dict(head=head), dict(targetId=ids["next-invocation"]),
-                          dict(continuationId=ids["p-continuation"])):
-                rejects("activity-locator", verify, dict(cut, work=[dict(recovery, **patch)]))
+            reject_locators("activity-locator", lambda work: verify(dict(cut, work=work)), recovery,
+                            ids["next-invocation"], ids["p-continuation"])
+            rejects("activity-locator", verify, dict(cut, work=[dict(recovery, head=head)]))
             for patch in (dict(hold=None), dict(hold=dict(hold, attemptId=ids["first-attempt"])),
                           dict(fence=None), dict(generation=0), dict(generation=2),
                           dict(attemptId=ids["first-attempt"]), dict(attempt=None)):
                 rejects("activation", verify, dict(cut, created=dict(claim, **patch)))
             if status == "CLAIMED":
                 rejects("activation", verify, dict(cut, created=dict(claim, startedAt=fire)))
+                check_claim_recovery(cut, ids)
             else:
                 verify(dict(cut, created=dict(claim, startedAt=fire + 1)))
                 rejects("start-time", verify, dict(cut, created=dict(claim, startedAt=fire - 1)))
