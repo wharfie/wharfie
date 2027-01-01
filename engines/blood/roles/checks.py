@@ -103,7 +103,7 @@ def config(handler, variant=None):
 
 @contextmanager
 def trial(build, case, label):
-    print(case, label)
+    print(f"{case} {label}")
     with fresh(build, case, label) as t:
         before = contents(t.root), contents(t.witness)
         obs = t.observer
@@ -616,7 +616,8 @@ def setup_boundary(build, late):
                     ack = os.readlink(f"/proc/{pid}/fd/0")
                     stamp = os.readlink(f"/proc/{pid}/fd/1")
                 return gate
-            if number == 0 and clock and (pid == clock or pid in obs.commands):
+            if (number == 0 and clock and args[2] in (1, 8) and
+                    (pid == clock or pid in obs.commands)):
                 source = os.readlink(f"/proc/{pid}/fd/{args[0]}")
                 if source == ack:
                     def status(size):
@@ -699,13 +700,31 @@ def setup_boundary(build, late):
         return evidence
 
 
+def setup_check(build, late):
+    # Keep the failing case and source lines across the process boundary.
+    # Never serialize a worker exception (it can contain a private path).
+    try:
+        return setup_boundary(build, late)
+    except Exception as error:
+        trace = error.__traceback__
+        lines = []
+        while trace:
+            name = trace.tb_frame.f_code.co_filename
+            if name in (__file__, str(DRIVER/"processes.py"), str(DRIVER/"trial.py")):
+                lines.append(f"{Path(name).stem}:{trace.tb_lineno}")
+            trace = trace.tb_next
+        reason = errno.errorcode.get(error.errno, "system") if isinstance(error, OSError) else "check"
+        return dict(case=late, failure=reason, lines=lines)
+
+
 def preparation():
     # Isolate each tracer and its waitpid(-1) in its own Linux process.
     build = config(FIXTURE)
     with ProcessPoolExecutor(3, mp_context=get_context("fork")) as pool:
-        trials = [pool.submit(setup_boundary, build, late) for late in ("submitter", "sibling", "expired")]
-        for result in trials:
-            print("setup watchdog", result.result())
+        results = list(pool.map(setup_check, [build] * 3, ("submitter", "sibling", "expired")))
+    for result in results:
+        print("setup watchdog", result)
+    require(all("failure" not in result for result in results), "setup-watchdog")
 
 
 def raw_cli(engine, env, operand="", timeout=10):
