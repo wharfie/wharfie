@@ -124,13 +124,22 @@ pub fn job(job: &Job, action: &str, new: bool, result: &Value) {
     let op = if action == "check" && !new { "retry" } else { action };
     let cfg = &job.record.registration.config;
     let receipt = result.get("check").map(|v| crate::digest(v.to_string().as_bytes()));
+    // Bind a single intended error without collecting paths or compiler text.
+    let diagnostic = match result["diagnostics"].as_array().map(Vec::as_slice) {
+        Some([item]) => {
+            let location = json!([item["code"], item["path"], item["line"]]);
+            Some(crate::digest(location.to_string().as_bytes()))
+        }
+        _ => None,
+    };
     let _ = finish(&job.path.join(format!("timing-{op}.json")), json!({
         "operation":op, "submission":job.record.submission, "attempt":result["attempt"],
         "requestDigest":job.record.digest, "planDigest":job.record.plan_digest,
         "sourceDigest":wire::source(&job.plan).ok(), "registrationDigest":job.record.registration.digest().ok(),
         "placement":cfg.placement, "slots":cfg.slots, "image":cfg.profile.image, "seed":cfg.seed,
         "loopback":cfg.host.starts_with("127.") || cfg.host == "localhost",
-        "project":cfg.project, "receiptDigest":receipt, "exitCode":result["exitCode"]
+        "project":cfg.project, "receiptDigest":receipt, "diagnosticDigest":diagnostic,
+        "exitCode":result["exitCode"]
     }));
 }
 

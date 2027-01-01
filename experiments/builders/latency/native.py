@@ -65,12 +65,14 @@ def exportable(trial):
                       'requestDigest elapsedUs spans truncated inspections sentBytes receivedBytes '
                       'cpuUs childCpuUs maxRssBytes')
             fields(trace, common + ('' if key == 'plan' else
-                   ' submission attempt placement slots image seed project loopback receiptDigest exitCode'))
+                   ' submission attempt placement slots image seed project loopback receiptDigest diagnosticDigest exitCode'))
             for counter in ('cpuUs', 'childCpuUs', 'maxRssBytes', 'inspections', 'sentBytes', 'receivedBytes'):
                 if counter in trace:
                     integer(trace[counter])
             if key == 'native':
                 require(type(trace['loopback']) is bool, 'invalid endpoint observation')
+                if trace.get('diagnosticDigest') is not None:
+                    digest(trace['diagnosticDigest'])
             for name, _, _ in trace['spans']:
                 require(name in ('capture', 'stage', 'submit', 'inspect', 'ssh_spawn', 'auth_greeting',
                                  'verify_greeting', 'packet', 'transfer', 'ack', 'reply', 'ssh_exit',
@@ -98,9 +100,14 @@ def bind(trial, state, worker=None):
     require(0 < len(trial['edits']) <= 404, 'invalid trial size')
     if worker:
         private(worker)
+    # A later preview of the same approval replaces the plan sidecar. A
+    # post-run directory join cannot recover two observations from one file.
+    plans = set()
     for edit in trial['edits']:
         job = job_path(private(state), edit['submission'])
         key = digest(edit['planDigest'])
+        require(key not in plans, 'ambiguous repeated plan observation')
+        plans.add(key)
         try:
             edit['native'] = optional(private(job) / 'timing-check.json')
         except FileNotFoundError:
@@ -158,8 +165,18 @@ def worker_times(edit, broken):
         require(sorted(values) == values, 'worker timing out of order')
     cargo = points['cargoFinished'] - points['cargo']
     queue = max(0, points['dispatch'] - points['admitted'])
-    require(0 < cargo <= points['settled'] - points['admit'] <= edit['completionUs'],
+    # Cleanup precedes the commit visible to the client. The worker can
+    # sample 'settled' a little later, after returning from that commit.
+    check = edit.get('native')
+    budget = check['elapsedUs'] if check else edit['completionUs']
+    require(('diagnostic' in points) == broken
+            and points['admitted'] - points['admit'] <= budget
+            and 0 < cargo <= points['cleaned'] - points['admit'] <= budget
+            and points['settled'] - points['admit'] <= edit['completionUs'],
             'worker interval outside client check')
+    if broken and edit.get('diagnosticUs') is not None:
+        require(points['diagnostic'] - points['admit'] <= edit['diagnosticUs'],
+                'feedback predates worker diagnostic')
     service = points['settled'] - points['admit']
     return dict(cargoUs=cargo, workerQueueUs=queue, serviceUs=service,
                 outsideServiceUs=edit['completionUs'] - service,
@@ -198,9 +215,7 @@ def client_times(edit, plan, native, spans):
                   sentBytes=native['sentBytes'], receivedBytes=native['receivedBytes'])
     if plan and not plan['truncated']:
         result['planUs'] = plan['elapsedUs']
-        outside = edit['completionUs'] - plan['elapsedUs'] - native['elapsedUs']
-        require(outside >= (edit.get('queueUs') or 0), 'missing plan or dispatcher time')
-        result['outsideNativeUs'] = outside
+        result['outsideNativeUs'] = edit['completionUs'] - plan['elapsedUs'] - native['elapsedUs']
     if spans.get('diagnostic'):
         result['nativeDiagnosticUs'] = spans['diagnostic'][0][1]
     return result
@@ -244,8 +259,14 @@ def sample(edit, mode, header):
         if edit.get(label) is not None:
             metrics[label] = integer(edit[label], True)
     native, plan = edit.get('native'), edit.get('plan')
+    # The dispatcher waits for a permit, runs plan, then launches check.
+    # Each native invocation has its own elapsed-time origin.
+    prefix = queue or 0
     if plan is not None:
-        intervals(plan, 'plan', edit)
+        captures = intervals(plan, 'plan', edit)
+        require(not plan['truncated'] and captures.get('capture'), 'missing plan capture')
+        prefix += plan['elapsedUs']
+        require(prefix < elapsed, 'missing time after plan')
     if native is not None:
         spans = intervals(native, 'check', edit)
         require(native['submission'] == key and native['attempt'] == edit['attempt']
@@ -254,22 +275,38 @@ def sample(edit, mode, header):
                                                  ('placement', 'image', 'seed', 'project'))
                 and (native['loopback'] is False or header['environment'] == 'hosted-loopback'),
                 'native result or immutable worker mismatch')
-        require(native['elapsedUs'] + (queue or 0) <= elapsed, 'missing native execution time')
+        require(prefix + native['elapsedUs'] <= elapsed, 'missing native execution time')
         if not native['truncated']:
             require(len(spans.get('submit', [])) == 1 and len(spans.get('delivery', [])) == 1
                     and len(spans.get('diagnostic', [])) == int(broken)
-                    and len(spans.get('inspect', [])) == integer(native['inspections'], True),
+                    and len(spans.get('inspect', [])) == integer(native['inspections'], True)
+                    and len(spans.get('auth_greeting', [])) == native['inspections'] + 1,
                     'missing or repeated native operation')
+            exchanges = spans['submit'] + spans['inspect']
+            previous = 0
+            for (start, end), (auth, greeting) in zip(exchanges, spans['auth_greeting']):
+                require(previous <= start <= auth <= greeting <= end, 'invalid exchange timing')
+                previous = end
+            require(previous <= spans['delivery'][0][0], 'delivery before final inspection')
             metrics['pollDelayUs'] = union(spans.get('poll_delay', []))
-            metrics['sshUs'] = union(spans['submit'] + spans['inspect'])
+            metrics['sshUs'] = union(exchanges)
             metrics['authGreetingUs'] = union(spans['auth_greeting'])
             metrics.update(client_times(edit, plan, native, spans))
             if broken and diagnostic is not None:
-                require(diagnostic >= spans['diagnostic'][0][1], 'feedback predates native diagnostic')
+                emitted, flushed = spans['diagnostic'][0]
+                following = spans['inspect'][1:] + spans['delivery']
+                require(any(end <= emitted <= flushed <= start
+                            for (_, end), (start, _) in zip(spans['inspect'], following))
+                        and diagnostic >= prefix + emitted, 'invalid native feedback time')
         metrics['inspections'] = integer(native['inspections'], True)
         metrics['transferBytes'] = integer(native['sentBytes'], True) + integer(native['receivedBytes'], True)
         if plan and all(t.get('cpuUs') is not None for t in (native, plan)):
             metrics['nativeCpuUs'] = integer(native['cpuUs'], True) + integer(plan['cpuUs'], True)
+            if 'cpuUs' in metrics:
+                require(metrics['cpuUs'] >= metrics['nativeCpuUs'], 'laptop CPU excludes native work')
+            if 'maxRssBytes' in metrics:
+                require(metrics['maxRssBytes'] >= max(integer(t['maxRssBytes'], True) for t in (plan, native)),
+                        'laptop RSS excludes native work')
     metrics.update(worker_times(edit, broken))
     return metrics
 
@@ -287,6 +324,8 @@ def validate(trial):
             'invalid registered trial')
     for field in ('machine', 'client', 'worker', 'registrationDigest', 'image'):
         digest(trial[field])
+    require(trial['environment'] != 'independent-host' or trial['machine'] != trial['worker'],
+            'independent trial on the same machine')
     if mode == 'cold':
         require(trial['seed'] is None, 'unexpected cold seed')
     else:
@@ -299,25 +338,33 @@ def validate(trial):
     require(0 < len(rows) <= 404, 'invalid trial size')
     for field in ('attempt', 'submission'):
         require(len({r[field] for r in rows}) == len(rows), 'duplicate observation')
-    result = {}
+    result, approvals = {}, {}
     for row in rows:
         cell = integer(row['tree']), integer(row['edit'])
         require(cell not in result and cell[0] < 2 and cell[1] < 202, 'invalid edit sequence')
         result[cell] = sample(row, mode, trial)
+        identity = row['requestDigest'], row['sourceDigest']
+        require(approvals.setdefault(row['planDigest'], identity) == identity, 'conflicting plan identity')
     return result
 
 
-def paired(trial):
+def paired(trial, min_pairs=5):
     rows = trial['edits']
-    if len(rows) % 4 or len(rows) < 24 or trial.get('complete') is not True:
+    if len(rows) % 4 or len(rows) < 4 * (min_pairs + 1) or trial.get('complete') is not True:
         return False
+    return concurrent(rows)
+
+
+def concurrent(rows):
     cells = {(r['tree'], r['edit']): r for r in rows}
     prior = 0
     for i in range(len(rows) // 2):
         if not all((tree, i) in cells for tree in (0, 1)):
             return False
         pair = [cells[tree, i] for tree in (0, 1)]
-        finishes = [r['startUs'] + r['completionUs'] for r in pair]
+        if any(r.get('startUs') is None or r.get('completionUs') is None for r in pair):
+            return False
+        finishes = [integer(r['startUs']) + integer(r['completionUs'], True) for r in pair]
         require(prior <= min(r['startUs'] for r in pair)
                 and max(r['startUs'] for r in pair) < min(finishes), 'serial or out-of-order edits')
         prior = max(finishes)
@@ -370,13 +417,28 @@ def sources(trial):
 
 def reference(trial, baseline):
     if baseline is None:
-        return None
+        return None, False
     version(baseline, 'wharfie.builder.limited-local')
     require(baseline['machine'] == trial['machine'] and baseline['project'] == trial['project']
-            and baseline['jobs'] == 2 and baseline['worktrees'] == 2 and baseline['recipe'] == MARGINAL
+            and integer(baseline['jobs']) == integer(baseline['worktrees']) == 2 and baseline['recipe'] == MARGINAL
             and baseline['evidence'] == 'observed' and sources(baseline) == sources(trial)
             and len(baseline['edits']) == len(trial['edits']), 'not a comparable limited-local reference')
-    return sum(integer(r['cpuUs'], True) for r in baseline['edits'] if r['edit'] >= 2)
+    local = {(integer(r['tree']), integer(r['edit'])): r for r in baseline['edits']}
+    cpu, matched = 0, True
+    for row in trial['edits']:
+        ref = local[row['tree'], row['edit']]
+        used = integer(ref['cpuUs'], True)
+        if row['edit'] >= 2:
+            cpu += used
+        expected = ref.get('diagnosticDigest')
+        observed = (row.get('native') or {}).get('diagnosticDigest')
+        if row['edit'] % 2:
+            require(expected is None and observed is None, 'diagnostic on fix')
+        elif expected is None or observed is None:
+            matched = False
+        else:
+            require(digest(expected) == observed, 'not the intended diagnostic')
+    return (cpu if concurrent(baseline['edits']) else None), matched
 
 
 def report(trials, bills=None, baseline=None):
@@ -388,17 +450,17 @@ def report(trials, bills=None, baseline=None):
         cells = validate(trial)
         mode = trial['mode']
         require(mode not in result['modes'], 'repeated mode')
-        ids = {r[k] for r in trial['edits'] for k in ('attempt', 'submission')}
-        require(not ids & observed, 'reused submission or attempt across modes')
+        ids = {r[k] for r in trial['edits'] for k in ('attempt', 'submission', 'planDigest', 'requestDigest')}
+        require(not ids & observed, 'reused observation across modes')
         observed.update(ids)
         if trial is not trials[0]:
             first = trials[0]
-            require(all(trial[k] == first[k] for k in ('machine', 'worker', 'client', 'project',
+            require(all(trial[k] == first[k] for k in ('machine', 'worker', 'client', 'project', 'image',
                                                         'environment', 'driver'))
                     and trial['placement'] != first['placement']
                     and trial['registrationDigest'] != first['registrationDigest'],
                     'mixed trial or reused registration')
-            if paired(trial) and paired(first):
+            if paired(trial, 0) and paired(first, 0):
                 require(sources(first) == sources(trial), 'different edits across modes')
         warm = {k: row for k, row in cells.items() if k[1] >= 2}
         detail = dict(trial=sha(encode_sorted(trial)), environment=trial['environment'], driver=trial['driver'],
@@ -411,7 +473,9 @@ def report(trials, bills=None, baseline=None):
             continue
         bill = (bills or {}).get(mode)
         total = cost(trial, bill)
-        local = reference(trial, baseline)
+        local, matched = reference(trial, baseline)
+        detail['bill'] = sha(encode_sorted(bill)) if bill else None
+        detail['baseline'] = sha(encode_sorted(baseline)) if baseline else None
         remote = (sum(r['cpuUs'] for r in warm.values())
                   if all(r.get('cpuUs') for r in warm.values()) else None)
         detail['computeMicrosPerUsefulEdit'] = total / len(cells) if total else None
@@ -424,12 +488,13 @@ def report(trials, bills=None, baseline=None):
         def target(field, limit):
             data = detail['warm'][field]
             return data['p90'] <= limit if data else None
-        detail['targets'] = dict(diagnostic=target('diagnosticUs', 5_000_000),
+        detail['targets'] = dict(diagnostic=target('diagnosticUs', 5_000_000) if matched else None,
                                  completion=target('completionUs', 10_000_000),
                                  stretch=target('orchestrationUs', 2_000_000),
                                  cpu=remote * 5 <= local if remote and local else None,
                                  compute=total <= 50_000 * len(cells) if total else None)
-        ready &= all(detail['warm'].values()) and all(v is not None for v in detail['targets'].values())
+        ready &= (all(detail['initial'].values()) and all(detail['warm'].values())
+                  and all(v is not None for v in detail['targets'].values()))
     if ready:
         result['qualification'] = 'met' if all(v for m in result['modes'].values()
                                                 for k, v in m['targets'].items() if k != 'stretch') else 'missed'

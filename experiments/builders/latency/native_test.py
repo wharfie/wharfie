@@ -1,9 +1,16 @@
 """Offline boundary cases. Timings and billing below are synthetic."""
 
 from copy import deepcopy
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import native as n
+from latency import collect
+
+
+DIAGNOSTIC = n.sha(b'["E0599","dispatcher/src/plan.rs",3]')
 
 
 def trial(mode):
@@ -26,42 +33,57 @@ def trial(mode):
             source = n.sha(f'{tree}-{i}'.encode())
             ids = dict(submission=key, attempt=attempt, sourceDigest=source,
                        requestDigest=n.sha(key.encode()))
-            approval = dict(planDigest='7' * 64, registrationDigest=registration)
+            approval = dict(planDigest=n.sha(('plan-' + key).encode()), registrationDigest=registration)
             receipt = dict(kind='wharfie.builder.check.v2', source=source, recipe=n.MARGINAL,
                            project=project, image=attrs['image'], target=n.TARGET, submission=key,
                            digest=ids['requestDigest'], attempt=attempt, exit_code=101 if broken else 0,
                            seed=attrs['seed'], fresh=None if broken else False, reused_dependency=seeded)
             elapsed = 10_000_000 if i >= 2 else 20_000_000
             code = 2 if broken else 0
+            check_us = elapsed - 10_000
             spans = [['capture', 0, 1], ['capture', 2, 3], ['stage', 1, 4],
                      ['submit', 4, 24], ['ssh_spawn', 4, 5], ['auth_greeting', 5, 7],
                      ['verify_greeting', 7, 8], ['packet', 8, 10], ['transfer', 10, 13],
                      ['ack', 13, 16], ['ssh_exit', 16, 22], ['validate', 22, 24],
-                     ['remember', 24, 25], ['inspect', 25, 98], ['ssh_spawn', 25, 26],
-                     ['auth_greeting', 26, 29], ['verify_greeting', 29, 30], ['packet', 30, 31],
-                     ['transfer', 31, 32], ['reply', 32, 94], ['ssh_exit', 94, 96],
-                     ['validate', 96, 98], ['remember', 98, 99], ['delivery', elapsed - 5, elapsed - 4]]
+                     ['remember', 24, 25]]
+            def inspect(start, end):
+                spans.extend([['inspect', start, end], ['ssh_spawn', start, start + 1],
+                              ['auth_greeting', start + 1, start + 4],
+                              ['verify_greeting', start + 4, start + 5], ['packet', start + 5, start + 6],
+                              ['transfer', start + 6, start + 7], ['reply', start + 7, end - 4],
+                              ['ssh_exit', end - 4, end - 2], ['validate', end - 2, end],
+                              ['remember', end, end + 1]])
             if broken:
-                spans.append(['diagnostic', 100, 101])
+                inspect(25, 4_000_000)
+                spans.append(['diagnostic', 4_000_010, 4_000_030])
+            inspect(4_000_050 if broken else 25, check_us - 10)
+            spans.append(['delivery', check_us - 5, check_us - 4])
             trace = dict(kind='wharfie.builder.native-timing', schemaVersion=1, **approval, cpuUs=4,
-                         truncated=False, elapsedUs=elapsed - 2, spans=spans)
-            client = dict(**trace, **ids, **attrs, operation='check', exitCode=code,
+                         maxRssBytes=90, truncated=False)
+            client = dict(**trace, **ids, **attrs, operation='check', exitCode=code, elapsedUs=check_us,
                           receiptDigest=n.sha(n.encode_sorted(receipt)), loopback=False,
-                          sentBytes=123, receivedBytes=234, inspections=1)
+                          diagnosticDigest=DIAGNOSTIC if broken else None, spans=spans,
+                          sentBytes=123, receivedBytes=234, inspections=2 if broken else 1)
             worker = dict(kind='wharfie.builder.worker-timing', schemaVersion=1, **ids,
                           boot='00000000-0000-0000-0000-000000000001')
             admit = dict(**worker, operation='admit', pointsUs=dict(admit=0, validated=1, reserved=2, admitted=4))
             execution = dict(**worker, operation='execute', pointsUs=dict(
                 dispatch=3, snapshot=5, verified=6, claim=7, claimed=8, stage=9, staged=10, create=11,
-                created=12, start=13, dependencies=14, cargo=15, diagnostic=16, cargoFinished=8_000_015,
+                created=12, start=13, dependencies=14, cargo=15, cargoFinished=8_000_015,
                 detached=8_000_016, remove=8_000_017, removed=8_000_018, cleaned=8_000_019, settled=8_000_020))
+            if broken:
+                execution['pointsUs']['diagnostic'] = 3_999_000
+            for phase in (admit, execution):
+                for label in phase['pointsUs']:
+                    phase['pointsUs'][label] += (i + 100) * 21_000_000
             result['edits'].append(dict(**ids, **approval, edit=i, tree=tree, startUs=i * 21_000_000,
                                         queueUs=1, completionUs=elapsed, diagnosticUs=5_000_000 if broken else None,
                                         cpuUs=10, maxRssBytes=100, check=receipt, certified=True, stale=False,
                                         outcome='compile-error' if broken else 'success', state='complete',
                                         releases=1, exitCode=code, native=client,
-                                        plan=dict(trace, operation='plan', sourceDigest=source, elapsedUs=1,
-                                                  spans=[['capture', 0, 1]], requestDigest=ids['requestDigest']),
+                                        plan=dict(**trace, operation='plan', sourceDigest=source, elapsedUs=2000,
+                                                  spans=[['capture', 1, 10], ['capture', 20, 30]],
+                                                  requestDigest=ids['requestDigest']),
                                         admit=admit, execute=execution))
     return result
 
@@ -80,7 +102,9 @@ class RegisteredTrials(unittest.TestCase):
         self.local = dict(kind='wharfie.builder.limited-local', schemaVersion=1, evidence='observed',
                           project=self.cold['project'], recipe=n.MARGINAL, machine=self.cold['machine'],
                           jobs=2, worktrees=2, edits=[dict(tree=r['tree'], edit=r['edit'],
-                              sourceDigest=r['sourceDigest'], cpuUs=50) for r in self.cold['edits']])
+                              sourceDigest=r['sourceDigest'], cpuUs=50, startUs=r['edit'] * 1000, completionUs=500,
+                              diagnosticDigest=DIAGNOSTIC if r['edit'] % 2 == 0 else None)
+                              for r in self.cold['edits']])
 
     def report(self):
         return n.report(self.trials, {t['mode']: invoice(t) for t in self.trials}, self.local)
@@ -96,11 +120,11 @@ class RegisteredTrials(unittest.TestCase):
         self.assertEqual(warm['workerQueueUs']['p90'], 0)
         self.assertEqual(warm['orchestrationUs']['p90'], 2_000_000)
         self.assertEqual(warm['completionUs']['p90'], 10_000_000)
-        self.assertEqual(warm['outsideNativeUs']['p90'], 1)
+        self.assertEqual(warm['outsideNativeUs']['p90'], 8000)
         self.assertEqual(warm['captureStageUs']['p90'], 4)
         self.assertEqual(warm['outsideServiceUs']['p90'], 1_999_980)
-        self.assertEqual(warm['cargoDiagnosticUs']['p90'], 1)
-        self.assertEqual(warm['nativeDiagnosticUs']['p90'], 101)
+        self.assertEqual(warm['cargoDiagnosticUs']['p90'], 3_998_985)
+        self.assertEqual(warm['nativeDiagnosticUs']['p90'], 4_000_030)
         self.assertEqual(n.union([(0, 8), (2, 4), (7, 10)]), 10)
         self.assertEqual(n.stats([1] * 8 + [2, 3]), dict(p50=1, p90=2))
         bill = invoice(self.cold)
@@ -115,15 +139,82 @@ class RegisteredTrials(unittest.TestCase):
 
     def test_missing_evidence_and_loopback_cannot_qualify(self):
         self.assertEqual(n.report(self.trials)['qualification'], 'pending')
-        for field in ('execute', 'native', 'plan', 'cpuUs', 'diagnosticUs', 'queueUs'):
-            row = self.cold['edits'][4]
-            value = row.pop(field)
-            self.assertEqual(self.report()['qualification'], 'pending', field)
-            row[field] = value
+        for row in (self.cold['edits'][0], self.cold['edits'][4]):
+            for field in ('execute', 'native', 'plan', 'cpuUs', 'diagnosticUs', 'queueUs'):
+                value = row.pop(field)
+                self.assertEqual(self.report()['qualification'], 'pending', field)
+                row[field] = value
         for trial in self.trials:
             trial['environment'] = 'hosted-loopback'
         self.assertEqual(self.report()['qualification'], 'pending')
         self.assertIsNone(self.report()['modes']['cold']['targets'])
+
+    def test_edit_includes_plan_check_feedback_and_native_resources(self):
+        row = self.cold['edits'][4]
+        for section, key, value in [
+                (row['plan'], 'elapsedUs', 10_000), (row, 'diagnosticUs', 4_000_011),
+                (row, 'cpuUs', 7), (row, 'maxRssBytes', 89),
+                (row['native'], 'inspections', 1)]:
+            with self.subTest(key=key), patch.dict(section, {key: value}), self.assertRaises(ValueError):
+                self.report()
+        # The parent can read stdout while the child is returning from flush.
+        row['diagnosticUs'] = row['queueUs'] + row['plan']['elapsedUs'] + 4_000_020
+        self.assertEqual(self.report()['qualification'], 'met')
+
+    def test_binds_the_intended_diagnostic_and_reference(self):
+        result = self.report()['modes']['cold']
+        self.assertEqual(result['baseline'], n.sha(n.encode_sorted(self.local)))
+        self.assertEqual(result['bill'], n.sha(n.encode_sorted(invoice(self.cold))))
+        row = self.cold['edits'][4]
+        row['native']['diagnosticDigest'] = n.sha(b'["E0308","dispatcher/src/plan.rs",3]')
+        with self.assertRaisesRegex(ValueError, 'intended diagnostic'):
+            self.report()
+        del row['native']['diagnosticDigest']
+        self.assertEqual(self.report()['qualification'], 'pending')
+
+    def test_serial_or_unobserved_local_reference_cannot_qualify(self):
+        row = self.local['edits'][1]
+        row['startUs'] = 500
+        with self.assertRaisesRegex(ValueError, 'serial'):
+            self.report()
+        del row['startUs']
+        self.assertEqual(self.report()['qualification'], 'pending')
+
+    def test_same_machine_and_mixed_qualified_images_are_not_paired(self):
+        with patch.dict(self.cold, worker=self.cold['machine']), self.assertRaisesRegex(ValueError, 'machine'):
+            self.report()
+        image = '9' * 64
+        self.seeded['image'] = self.seeded['qualification']['image'] = image
+        for row in self.seeded['edits']:
+            row['native']['image'] = row['check']['image'] = image
+            row['native']['receiptDigest'] = n.sha(n.encode_sorted(row['check']))
+        with self.assertRaisesRegex(ValueError, 'mixed trial'):
+            self.report()
+
+    def test_one_plan_file_cannot_measure_two_previews(self):
+        first, second = self.cold['edits'][:2]
+        second['planDigest'] = first['planDigest']
+        with tempfile.TemporaryDirectory() as state, self.assertRaisesRegex(ValueError, 'repeated plan'):
+            n.bind(self.cold, Path(state))
+
+    def test_short_hosted_control_requires_concurrent_complete_observations(self):
+        control = dict(self.seeded, environment='hosted-loopback', edits=self.seeded['edits'][:4])
+        for row in control['edits']:
+            row['native']['loopback'] = True
+        self.assertEqual(len(collect.paired_cells(control, 0)), 4)
+        row = control['edits'][1]
+        for change in (dict(startUs=20_000_000), dict(edit=2), dict(plan=None), dict(diagnosticUs=None)):
+            with self.subTest(change=change), patch.dict(row, change), self.assertRaises(ValueError):
+                collect.paired_cells(control, 0)
+
+    def test_private_driver_uses_same_control_and_edit(self):
+        root, driver = Path('offline'), Path('fixture-driver')
+        control = deepcopy(self.seeded)
+        control['edits'][0]['sourceDigest'] = '0' * 64
+        with patch.object(collect, 'run', side_effect=[control, self.seeded]) as run, \
+                self.assertRaisesRegex(ValueError, 'control edits differ'):
+            collect.compare(root, None, None, None, {}, 5, driver)
+        self.assertEqual([call.kwargs['driver'] for call in run.call_args_list], [driver, driver])
 
     def test_mismatch_is_not_a_latency_miss(self):
         for section, changes in [

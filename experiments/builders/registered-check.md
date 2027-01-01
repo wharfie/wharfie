@@ -59,10 +59,18 @@ HOME's `.wharfie-builder/ssh-v1`: `timing-plan-DIGEST.json` beside the
 approval, `timing-check.json` inside the job. Retry, inspect and cancel
 write their own latest file. Files are private, best effort, one per
 operation per record. Copy a plan observation immediately if the same
-approval might recur. There are no extra stdout events or receipt fields.
+approval might recur. A directory join cannot disambiguate repeated approvals.
+There are no extra stdout events or receipt fields.
 Join `wharfie.builder.native-timing` schemaVersion 1 to the real result by
 submission, attempt when known, `planDigest`, `registrationDigest`,
 `requestDigest` and `sourceDigest`. Never treat timings as a result.
+
+The first `diagnostic` span brackets emission, so a reader may see the line
+before the span ends. For exactly one mapped error, `diagnosticDigest` is the
+lowercase SHA-256 of compact UTF-8 JSON `[code,path,line]`, otherwise null.
+Match it to the same field from the intended error in each broken limited-local
+edit. Record monotonic `startUs` and elapsed `completionUs` for each local
+edit too. Missing diagnostic identity or pair timing leaves qualification pending.
 
 `spans` contains at most 1,024 `[label,startUs,endUs]` intervals since
 native entry; `truncated` means partial detail. `elapsedUs` includes result

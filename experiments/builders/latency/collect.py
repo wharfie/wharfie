@@ -23,6 +23,7 @@ from worker import require, sha
 
 HERE = Path(__file__).resolve().parent
 MODULE = 'dispatcher/src/plan.rs'
+ERROR = sha(encode(['E0599', MODULE, 3]))
 
 
 def clock():
@@ -43,6 +44,18 @@ def dispatch(driver, root, client, home, host, trees, pairs):
                 os.killpg(p.pid, signal.SIGKILL)
                 p.wait(timeout=10)
     return native.read(output)
+
+
+def paired_cells(trial, pairs):
+    cells = native.validate(trial)
+    require(len(cells) == 4 * (pairs + 1) and native.paired(trial, pairs),
+            'incomplete paired edits')
+    require(all(native.summarize(cells).values()), 'incomplete measurement')
+    for row in trial['edits']:
+        expected = ERROR if row['edit'] % 2 == 0 else None
+        require(row['native']['loopback'] is True, 'fixture endpoint not marked as loopback')
+        require(row['native']['diagnosticDigest'] == expected, 'wrong fixture diagnostic')
+    return cells
 
 
 def stream(command, cwd, env, start):
@@ -179,7 +192,10 @@ def run(root, tools, binary, metadata, qualification, machine, pairs, *, immedia
                             trial['edits'].extend(j.result() for j in jobs)
                 require(len(trial['edits']) == 4 * (pairs + 1), 'incomplete paired edits')
                 for row in trial['edits']:
-                    until(lambda: (timing / (row['attempt'] + '-execute.json')).is_file(), 10)
+                    path = timing / (row['attempt'] + '-execute.json')
+                    # regular() requires one link. Wait for the publisher
+                    # to drop its temporary name after linking the final file.
+                    until(lambda: path.is_file() and path.stat().st_nlink == 1, 10)
                 native.bind(trial, state, timing)
                 for row in trial['edits']:
                     plan, check = row['plan'], row['native']
@@ -188,9 +204,8 @@ def run(root, tools, binary, metadata, qualification, machine, pairs, *, immedia
                         row['maxRssBytes'] = max(plan['maxRssBytes'], check['maxRssBytes'])
                     job = job_path(state, row['submission'])
                     require((job / 'settled').is_file() and not (job / 'blobs').exists(), 'unpruned edit')
-                cells = native.validate(trial)
-                require(all(c['cargoUs'] > 0 and c['inspections'] > 0 for c in cells.values())
-                        and not db.execute('SELECT 1 FROM jobs WHERE releases!=1').fetchone()
+                cells = paired_cells(trial, pairs)
+                require(not db.execute('SELECT 1 FROM jobs WHERE releases!=1').fetchone()
                         and not db.execute('SELECT 1 FROM payloads WHERE packet IS NOT NULL').fetchone()
                         and not list(service.glob('source-*')), 'incomplete measurement or cleanup')
                 print('hosted-loopback', host, encode(native.summarize(cells)).decode(), flush=True)

@@ -163,9 +163,10 @@ impl Wait {
                     "stale"
                 };
                 for (index, item) in items[seen.len()..].iter().enumerate() {
+                    let delivery = Instant::now();
                     diagnostic(job, item, location, self.json)?;
                     if seen.is_empty() && index == 0 {
-                        timing::span("diagnostic", Instant::now());
+                        timing::span("diagnostic", delivery);
                     }
                 }
                 seen.clone_from(items);

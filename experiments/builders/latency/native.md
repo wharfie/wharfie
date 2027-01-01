@@ -63,7 +63,7 @@ sealed-card and patch behavior.
 1. Independently qualify **two immutable registrations** on the same worker
    and locked project. Save the exact `host/prepare.py` JSON from each
    qualification. Cold has no seed; seeded pins the qualified read-only
-   seed. The same qualified image can support both. Use distinct placements,
+   seed. Use the same image qualified in both modes. Use distinct placements,
    profiles, ledgers, service roots and restricted keys. Never omit the seed
    from a seeded request or reuse a service name with altered policy.
 2. Use the same client bytes and worktree edits in each mode. In each tree
@@ -112,7 +112,9 @@ An edit row contains:
 
 For a private join, copy **only** the timing files after process exit and
 worker publication, preserving the relative `job-…` directories under a
-private state copy. The worker copy contains the two files per attempt.
+private state copy. A directory join requires one distinct approval per
+edit; a repeated preview can replace an observation. The worker copy
+contains the two files per attempt.
 `bind` adds `plan`, `native`, `admit` and `execute`. `receiptDigest` in
 the native trace hashes compact sorted-key JSON of the verified `check`.
 The joined trial hash uses the same encoding (UTF-8, no trailing LF).
@@ -152,7 +154,11 @@ For an independently observed reference and charges, add `--baseline FILE`,
 - `wharfie.builder.limited-local`: `evidence: "observed"`, same `machine`,
   `project`, `recipe: "marginal-intelligence/mi-check-v2"`, `jobs: 2`,
   `worktrees: 2`, and `edits` with matching `tree`, `edit`, `sourceDigest`
-  and descendant-inclusive `cpuUs`. Use the comparable limited-local
+  and descendant-inclusive `cpuUs`. Record `startUs` and `completionUs`
+  on a shared local clock, with overlapping pairs in the same order.
+  For each broken edit, `diagnosticDigest` is the SHA-256 of compact
+  UTF-8 JSON `[code,path,line]` for the intended mapped error; null on
+  fixes. It must match the native trace. Use the comparable limited-local
   workload on the same laptop, not the starter baseline or a runner.
 - `wharfie.builder.native-billing`: `evidence: "observed"`, `currency: "USD"`,
   `trial` (bound trial hash), `invoiceDigest` of the final observed charges,
