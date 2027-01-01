@@ -109,7 +109,11 @@ fn check_start(start: &Value) -> Result<()> {
     check_depth(&start["input"])
 }
 
-pub fn decode(mut bytes: &[u8]) -> Result<Value> {
+pub fn decode(bytes: &[u8]) -> Result<Value> {
+    Ok(records(bytes)?.0)
+}
+
+fn records(mut bytes: &[u8]) -> Result<(Value, transcript::Budget)> {
     ensure!(bytes.len() <= MAX_FILE, "oversized evidence");
     let start = parse(&read(&mut bytes, MAX_BYTES)?)?;
     check_start(&start)?;
@@ -120,9 +124,16 @@ pub fn decode(mut bytes: &[u8]) -> Result<Value> {
         let body = read(&mut bytes, MAX_BYTES)?;
         frames.push(traffic.accept(attempt, &body)?);
     }
-    transcript::verify_evidence(&start, &frames[1..])?;
+    let budget = transcript::Budget::Framed {
+        raw_bytes: traffic.raw,
+        canonical_logs: traffic.logs,
+    };
+    transcript::verify_records(&start, &frames[1..], budget)?;
     let terminal = frames.last().context("missing terminal")?;
-    Ok(json!({"frames":frames,"terminal":terminal,"status":terminal["type"],"start":start}))
+    Ok((
+        json!({"frames":frames,"terminal":terminal,"status":terminal["type"],"start":start}),
+        budget,
+    ))
 }
 
 pub struct Verified {
@@ -136,11 +147,11 @@ pub fn verify(start: &Value, bytes: &[u8], exit: &Value) -> Result<Option<Verifi
         exit == &json!({"leaderExitCode":0,"stdoutEnded":true,"reporterStopped":true,"groupExited":true}),
         "unconfirmed exit"
     );
-    let evidence = decode(bytes)?;
+    let (evidence, budget) = records(bytes)?;
     if !transcript::matches_start(start, &evidence) {
         return Ok(None);
     }
-    let event = transcript::recovered(start, &evidence, &[])?;
+    let event = transcript::recover(start, &evidence, &[], budget)?;
     let terminal = &evidence["terminal"];
     let frames = evidence["frames"].as_array().context("missing frames")?;
     let mut settlement = exit.clone();

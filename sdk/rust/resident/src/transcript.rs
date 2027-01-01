@@ -13,14 +13,36 @@ pub(crate) const MAX_FRAMES: usize = 512;
 /// Nonterminal payloads, one terminal and the array brackets and commas.
 pub const MAX_TRANSCRIPT: u64 = MAX_NONTERMINAL_BYTES as u64 + MAX_FRAME + MAX_FRAMES as u64;
 
-fn check_size(frames: &[Value]) -> Result<()> {
-    // Keep the original aggregate check for retained evidence. Older SDKs
-    // could use part of an undersized terminal's space for the last reply.
+#[derive(Clone, Copy)]
+pub(crate) enum Budget {
+    Embedded,
+    #[cfg(all(feature = "portable", target_os = "linux"))]
+    Framed {
+        raw_bytes: usize,
+        canonical_logs: usize,
+    },
+}
+
+fn check_size(frames: &[Value], budget: Budget) -> Result<()> {
     ensure!(!frames.is_empty(), "missing activity terminal");
-    ensure!(
-        frames.len() < MAX_FRAMES && serde_json::to_vec(frames)?.len() as u64 <= MAX_TRANSCRIPT,
-        "oversized transcript"
-    );
+    match budget {
+        // Keep the original aggregate check for retained evidence. Older SDKs
+        // could use part of an undersized terminal's space for the last reply.
+        Budget::Embedded => ensure!(
+            frames.len() < MAX_FRAMES && serde_json::to_vec(frames)?.len() as u64 <= MAX_TRANSCRIPT,
+            "oversized transcript"
+        ),
+        // Wire lengths and canonical log lengths are independent. Re-encoding
+        // normalized decimals as a JSON array does not measure either one.
+        #[cfg(all(feature = "portable", target_os = "linux"))]
+        Budget::Framed {
+            raw_bytes,
+            canonical_logs,
+        } => ensure!(
+            frames.len() <= 257 && raw_bytes <= 9 * MAX_BYTES && canonical_logs <= 8 * MAX_BYTES,
+            "oversized traffic"
+        ),
+    }
     Ok(())
 }
 
@@ -122,6 +144,10 @@ fn check_effect_input_depth(input: &Value) -> Result<()> {
 }
 
 pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
+    verify_records(start, frames, Budget::Embedded)
+}
+
+pub(crate) fn verify_records(start: &Value, frames: &[Value], budget: Budget) -> Result<()> {
     ensure!(
         start["protocol"] == "wharfie.activity"
             && start["protocolVersion"] == 1
@@ -134,7 +160,7 @@ pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
         .context("missing attempt ID")?;
     let manual = start["invocationId"] == "manual";
     let count = frames.len();
-    check_size(frames)?;
+    check_size(frames, budget)?;
     let rejection = frames
         .last()
         .filter(|terminal| {
@@ -250,6 +276,15 @@ pub fn recovered(
     evidence: &Value,
     exchanges: &[(Delivery, Value)],
 ) -> Result<Event> {
+    recover(start, evidence, exchanges, Budget::Embedded)
+}
+
+pub(crate) fn recover(
+    start: &Value,
+    evidence: &Value,
+    exchanges: &[(Delivery, Value)],
+    budget: Budget,
+) -> Result<Event> {
     let frames = evidence["frames"]
         .as_array()
         .context("missing transcript")?;
@@ -262,7 +297,7 @@ pub fn recovered(
             && evidence["status"] == evidence["terminal"]["type"],
         "mismatched terminal"
     );
-    outcome(start, frames[1..].to_vec(), exchanges)
+    settle(start, frames[1..].to_vec(), exchanges, budget)
 }
 
 pub fn outcome(
@@ -270,9 +305,18 @@ pub fn outcome(
     frames: Vec<Value>,
     exchanges: &[(Delivery, Value)],
 ) -> Result<Event> {
+    settle(start, frames, exchanges, Budget::Embedded)
+}
+
+fn settle(
+    start: &Value,
+    frames: Vec<Value>,
+    exchanges: &[(Delivery, Value)],
+    budget: Budget,
+) -> Result<Event> {
     let attempt_id = start["attemptId"].as_str().context("missing attempt ID")?;
     let count = frames.len();
-    check_size(&frames)?;
+    check_size(&frames, budget)?;
     // The JS adapter checks the catalog and cap on both live and archived
     // transcripts. A refused request has no host exchange. It may explain
     // only the immediately following, correlated protocol failure.

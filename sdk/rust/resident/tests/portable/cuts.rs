@@ -493,6 +493,7 @@ fn preparation_failure_and_substitution_leave_the_acquired_ready_head() -> Resul
             fs::rename(&saved, &handler)?;
         }
         let state = t.read(&root)?;
+        ensure!(t.stage.path().join("witness/init").metadata()?.len() == 0);
         ensure!(state["runs"] == before["runs"] && state["work"] == before["work"]);
         let digest = state["authority"]["sessionDigest"]
             .as_str()
@@ -503,6 +504,27 @@ fn preparation_failure_and_substitution_leave_the_acquired_ready_head() -> Resul
         let inspect = t.ok(&root, &["inspect", "--name", "run", "--json"])?;
         assert_eq!(inspect["authority"], json!({"state":"ACTIVE","epoch":2}));
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn drain_drops_a_prepared_guard_without_loading_the_activity() -> Result<()> {
+    let t = Trial::new()?;
+    let root = t.root("drop-prepared")?;
+    t.start(&root)?;
+    let (owner, mut socket) = paused(&t, &root, "pre-start-01", "prepared")?;
+    let guard = child_of(owner.0.id())?;
+    let active = t.read(&root)?;
+    let mut drainer = request_drain(&t, &root)?;
+    send(&mut socket, &json!({"clockUnixMs":null}))?;
+    exited(owner, 0, "")?;
+    gone(guard)?;
+    ensure!(drainer.0.wait()?.success());
+    let state = t.read(&root)?;
+    ensure!(state["runs"] == active["runs"] && state["work"] == active["work"]);
+    ensure!(state["authority"] == json!({"state":"IDLE","epoch":2,"sessionDigest":null}));
+    ensure!(t.stage.path().join("witness/init").metadata()?.len() == 0);
     Ok(())
 }
 
@@ -823,6 +845,19 @@ fn independent_guard_finishes_but_cannot_publish_after_interrupted_drain() -> Re
     Ok(())
 }
 
+fn request_drain(t: &Trial, root: &Path) -> Result<Owner> {
+    let drainer = Owner(
+        t.engine(root, &["drain", "--epoch", "2", "--json"])
+            .spawn()?,
+    );
+    let start = Instant::now();
+    while t.read(root)?["authority"]["state"] != "DRAINING" {
+        ensure!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(drainer)
+}
+
 fn interrupted_drain(t: Trial) -> Result<()> {
     let root = t.root("interrupt")?;
     t.start(&root)?;
@@ -839,16 +874,7 @@ fn interrupted_drain(t: Trial) -> Result<()> {
         ensure!(inspect["current"]["status"] == "STARTED");
         ensure!(inspect["authority"] == json!({"state":"ACTIVE","epoch":2}));
     }
-    let drainer = Owner(
-        t.engine(&root, &["drain", "--epoch", "2", "--json"])
-            .spawn()?,
-    );
-    let start = Instant::now();
-    while t.read(&root)?["authority"]["state"] != "DRAINING" {
-        ensure!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(20));
-    }
-    drop(drainer);
+    drop(request_drain(&t, &root)?);
     drop(owner);
     input.write_all(b"alpha\n")?;
     drop(input);

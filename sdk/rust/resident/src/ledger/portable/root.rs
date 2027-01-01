@@ -270,3 +270,122 @@ fn connect(
     check(&db, id)?;
     Ok(Some(Ledger(db, id.clone(), None, Default::default())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_store(root: &Path) -> Result<(Descriptor, Ledger, Authority)> {
+        let d = Descriptor::new(include_bytes!(
+            "../../../../../../conformance/v1/descriptor.json"
+        ))?;
+        initialize(root, &d.id, None)?;
+        let db = Connection::open(directory(root).join("ledger"))?;
+        db.busy_timeout(Duration::ZERO)?;
+        let mut store = Ledger(db, d.id.clone(), None, Default::default());
+        let request = d.request("run", "check", json!({"path":"/input"}))?;
+        admit(&mut store, &d, "run", request)?;
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let active = Authority::read(&tx, &d.id)?.acquire(&tx)?;
+        commit(tx, &d.id, None)?;
+        Ok((d, store, active))
+    }
+
+    #[test]
+    fn commit_readback_needs_the_exact_session_and_the_sealed_decision() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        // A second connection holding a shared lock allows the claim write
+        // but not COMMIT. A readback of the same epoch alone would accept it.
+        let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+        let read = peer.transaction()?;
+        let mut lost = checked(&read, &d, "run")?;
+        let claim = |tx: &rusqlite::Transaction<'_>, h: &mut History| {
+            h.publish(
+                tx,
+                Change::Claim { nonce: nonce(tx)? },
+                &[],
+                active.row.epoch,
+                1,
+            )
+        };
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        claim(&tx, &mut lost)?;
+        let error = commit(tx, &d.id, Some(&lost)).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        drop(read);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut winner = checked(&tx, &d, "run")?;
+        assert_eq!(winner.status(), "READY");
+        claim(&tx, &mut winner)?;
+        commit(tx, &d.id, Some(&winner))?;
+        let read = peer.transaction()?;
+        confirm(&read, &d.id, &active, Some(&winner))?;
+        assert!(confirm(&read, &d.id, &active, Some(&lost)).is_err());
+        let mut other = active.clone();
+        other.session = Some(nonce(&read)?);
+        assert!(confirm(&read, &d.id, &other, Some(&winner)).is_err());
+        assert_eq!(checked(&read, &d, "run")?.run.seq, 2);
+        drop(read);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let replacement = active.acquire(&tx)?;
+        commit(tx, &d.id, None)?;
+        let read = peer.transaction()?;
+        confirm(&read, &d.id, &replacement, None)?;
+        let error = confirm(&read, &d.id, &active, Some(&winner)).unwrap_err();
+        let refusal = error.downcast_ref::<Refusal>();
+        assert!(matches!(refusal, Some(Refusal::Stale)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_protocol_failure_cannot_be_relabelled_as_application_failure() -> Result<()> {
+        for (kind, disposition) in [("failed", "FAILED"), ("protocol-failed", "PROTOCOL_FAILED")] {
+            let root = tempfile::tempdir()?;
+            let (d, mut store, active) = active_store(root.path())?;
+            let epoch = active.row.epoch;
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            let mut h = checked(&tx, &d, "run")?;
+            h.publish(&tx, Change::Claim { nonce: nonce(&tx)? }, &[], epoch, 1)?;
+            commit(tx, &d.id, Some(&h))?;
+            let start = h.start()?;
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            let change = Change::Start {
+                start: start.clone(),
+            };
+            h.publish(&tx, change, &[], epoch, 2)?;
+            commit(tx, &d.id, Some(&h))?;
+
+            // Ledger fixture: vary only the terminal tag. The public triple
+            // is identical, so verifying that triple alone loses information.
+            let error = json!({"code":"probe","name":"Probe","message":"failed","details":{}});
+            let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+                "attemptId":start["attemptId"],"type":kind,"error":error});
+            let mut bytes = Vec::new();
+            for frame in [&start, &reply] {
+                codec::write(&mut bytes, &codec::canonical(frame))?;
+            }
+            let exit = json!({"leaderExitCode":0,"groupExited":true,
+                "stdoutEnded":true,"reporterStopped":true});
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            h.publish(&tx, Change::Settle { exit }, &bytes, epoch, 3)?;
+            commit(tx, &d.id, Some(&h))?;
+            let retained = checked(&store.0, &d, "run")?;
+            assert_eq!(retained.data["cursor"]["disposition"], disposition);
+            let output = read(&mut store, &d, "run", true)?;
+            assert_eq!(output["snapshot"]["status"], "FAILED");
+            assert_eq!(output["outputs"], json!([]));
+            assert_eq!(output["terminal"], json!({"type":kind,"error":error}));
+            if kind == "protocol-failed" {
+                store.0.execute(
+                    "UPDATE projections SET data=json_set(data,'$.cursor.disposition','FAILED')",
+                    [],
+                )?;
+                let error = read(&mut store, &d, "run", true).unwrap_err();
+                let refusal = error.downcast_ref::<Refusal>();
+                assert!(matches!(refusal, Some(Refusal::Integrity)));
+            }
+        }
+        Ok(())
+    }
+}

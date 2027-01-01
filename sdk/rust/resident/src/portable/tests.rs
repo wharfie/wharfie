@@ -79,11 +79,9 @@ fn the_body_limit_counts_wire_bytes_before_decimal_normalization() -> Result<()>
     Ok(())
 }
 
-#[test]
-fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
-    use super::evidence::{Traffic, decode};
+fn start_frame() -> Result<Value> {
     let d = Descriptor::new(FIXTURE)?;
-    let request = d.request("check", "check", Value::Null)?;
+    let request = d.request("check", "check", json!({"path":"/input"}))?;
     let Step::Activity {
         invocation_id,
         attempt_id,
@@ -92,10 +90,17 @@ fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
     else {
         panic!()
     };
-    let start = json!({"type":"start","protocol":"wharfie.activity","protocolVersion":1,
+    Ok(json!({"type":"start","protocol":"wharfie.activity","protocolVersion":1,
         "attemptId":attempt_id,"invocationId":invocation_id,"activityId":"capture",
         "runId":request.run_id,"revisionId":request.revision_id,"fencingToken":"one",
-        "caller":{"metadata":{}},"input":null});
+        "caller":{"metadata":{}},"input":request.input}))
+}
+
+#[test]
+fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
+    use super::evidence::{Traffic, decode};
+    let start = start_frame()?;
+    let attempt_id = start["attemptId"].as_str().unwrap();
     let log = json!({"type":"log","protocol":"wharfie.activity","protocolVersion":1,
         "attemptId":attempt_id,"sequence":1,"level":"info","message":"test","fields":{}});
     let done = json!({"type":"completed","protocol":"wharfie.activity","protocolVersion":1,
@@ -109,12 +114,28 @@ fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
         Ok(())
     };
     check(&log)?;
+    let vectors: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../conformance/v1/vectors/ids.json"
+    ))?;
+    let foreign = &vectors["vectors"][10]["id"];
+    assert_ne!(foreign, attempt_id);
+    let mut completed = done.clone();
+    completed["sequence"] = json!(1);
+    completed["result"] = json!({"bytes":6,"path":"/input","sha256":sha(b"alpha\n")});
+    Traffic::default().accept(attempt_id, &canonical(&completed))?;
+    completed["attemptId"] = foreign.clone();
+    let raw = canonical(&completed);
+    assert!(Traffic::default().accept(attempt_id, &raw).is_err());
+    let mut bytes = Vec::new();
+    write(&mut bytes, &canonical(&start))?;
+    write(&mut bytes, &raw)?;
+    assert!(decode(&bytes).is_err());
     for (key, value) in [
         ("level", json!({"info":null})),
         ("level", json!("unknown")),
         ("sequence", json!(2)),
         ("protocolVersion", json!(2)),
-        ("attemptId", json!("other")),
+        ("attemptId", foreign.clone()),
         ("extra", json!(null)),
     ] {
         let mut bad = log.clone();
@@ -126,5 +147,43 @@ fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
         );
         assert!(check(&bad).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn full_wire_budget_is_independent_of_normalized_terminal_size() -> Result<()> {
+    use super::evidence::decode;
+    use wharfie_app::host::MAX_BYTES;
+
+    let start = start_frame()?;
+    let mut bytes = Vec::new();
+    write(&mut bytes, &canonical(&start))?;
+    let header = bytes.len();
+    for sequence in 1..=8 {
+        let mut log = json!({"type":"log","protocol":"wharfie.activity","protocolVersion":1,
+            "attemptId":start["attemptId"],"sequence":sequence,"level":"info","message":"","fields":{}});
+        log["message"] = json!("a".repeat(MAX_BYTES - canonical(&log).len()));
+        write(&mut bytes, &canonical(&log))?;
+    }
+    let terminal = json!({"type":"completed","protocol":"wharfie.activity","protocolVersion":1,
+        "attemptId":start["attemptId"],"sequence":9,"result":null});
+    let result = format!("[{}\"\"]", "1e-5,".repeat(512));
+    let text = terminal.to_string().replace("null", &result);
+    let padding = "x".repeat(MAX_BYTES - text.len());
+    let raw = text.replace("\"\"", &format!("\"{padding}\""));
+    write(&mut bytes, raw.as_bytes())?;
+    assert_eq!(bytes.len(), header + 9 * (MAX_BYTES + 4));
+    let evidence = decode(&bytes)?;
+    assert!(canonical(&evidence["terminal"]).len() > MAX_BYTES);
+    // One additional small log is over the canonical cap, even though
+    // replacing the terminal with it still fits the raw stdout budget.
+    bytes.truncate(bytes.len() - MAX_BYTES - 4);
+    let log = json!({"type":"log","protocol":"wharfie.activity","protocolVersion":1,
+        "attemptId":start["attemptId"],"sequence":9,"level":"info","message":"","fields":{}});
+    write(&mut bytes, &canonical(&log))?;
+    let mut done = terminal;
+    done["sequence"] = json!(10);
+    write(&mut bytes, &canonical(&done))?;
+    assert!(decode(&bytes).is_err());
     Ok(())
 }
