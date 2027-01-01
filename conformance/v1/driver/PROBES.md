@@ -10,6 +10,8 @@ python3 -B conformance/v1/driver/test_probes.py "$RUNNER_TEMP/handler"
 These judge regressions add no qualification cells. Both generators must
 return an empty sequence in release mode.
 
+* Replacement and restoration preserve 0400 on the descriptor and 0500
+  on the handler. A malformed-input trial must reach the declared parser.
 * `identity_checks` sends framed documents at depths 127, 128 and 129,
   then all 11 [identity trials](../README.md#identity-trial-anchors).
   The peer derives 13 rows per supplied descriptor. A wrong final preimage
