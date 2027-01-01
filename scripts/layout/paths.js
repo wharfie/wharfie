@@ -5,6 +5,9 @@ import { roots } from './dependencies.js';
 /** @typedef {import('./dependencies.js').Report} Report */
 /** @typedef {Map<string,string>} Files */
 
+export const portableTree =
+  /^(?:conformance|engines|experiments\/blood-runtime|sdk\/(?:blood|go|python))\//u;
+
 const entries = [
   'src/app.js',
   'src/app.d.ts',
@@ -303,7 +306,7 @@ export function selectors(files, report) {
           report(caller, i + 1, 'npm-script', match[1]);
       }
       for (const match of row.matchAll(
-        /(?:^|[\s'"=])(?:\.\/)?((?:scripts|test|sdk\/rust|experiments\/rust-runtime)\/[\w./-]+\.(?:[cm]?js|py|sh|toml|rs|ts))\b/gu,
+        /(?:^|[\s'"=])(?:\.\/)?((?:scripts|test|sdk|conformance|engines|experiments\/(?:rust|blood)-runtime)\/[\w./-]+\.(?:[cm][jt]s|[jt]sx?|py|sh|toml|rs|blood|go|mod|c|h|cc|cpp|hpp|sql|raw|json))\b/gu,
       )) {
         if (!files.has(match[1]))
           report(caller, i + 1, 'command-path', match[1]);
@@ -404,6 +407,17 @@ function layout(files, report) {
     'sdk/rust/apps/Cargo.toml',
     'sdk/rust/apps/identity.test.mjs',
     'sdk/rust/apps/src/bin/fixture-steady-file/main.rs',
+    'conformance/v1/profiles.json',
+    'conformance/v1/descriptor.schema.json',
+    'conformance/v1/operator.schema.json',
+    'conformance/v1/process.schema.json',
+    'conformance/v1/timer-replay-01.json',
+    'conformance/v1/vectors/canonical.raw',
+    'scripts/layout/node-routing.js',
+    'test/scripts/node-routing.test.js',
+    'test/scripts/portable-contract.test.js',
+    'docs/agents/node-review.md',
+    '.github/workflows/portable-contract.yml',
     '.github/workflows/ci.yml',
     '.rwx/push.yaml',
   ];
@@ -424,6 +438,17 @@ function layout(files, report) {
   }
   for (const file of paths) {
     const [tree, dir] = file.split('/');
+    if (tree === 'conformance' && !/^conformance\/v[1-9]\d*\//u.test(file))
+      report(file, 1, 'conformance-root', file);
+    if (tree === 'engines' && !/^engines\/(?:blood|rust)\//u.test(file))
+      report(file, 1, 'engine-root', file);
+    if (
+      portableTree.test(file) &&
+      /(?:\/(?:target|vendor|node_modules|__pycache__|\.venv|downloads)\/|\/sqlite3\.[ch]$|\.(?:o|a|so|dylib|exe|wasm|whl|zip|tar|gz|xz|zst|pyc)$)/iu.test(
+        file,
+      )
+    )
+      report(file, 1, 'portable-output', file);
     if (
       tree === 'src' &&
       !entries.includes(file) &&
@@ -632,6 +657,7 @@ const domainPath = new RegExp(
   `\\b(?:src|test)/\\s*(?:${roots.join('|')}|recovery)/(?:\\s*[\\w-]+/)*\\s*[\\w.-]+\\.(?:[cm]?js|d\\.ts)\\b`,
   'giu',
 );
+const codeCaller = /\.(?:py|sh|rs|mjs|ya?ml|blood|go|c|h|cc|cpp|hpp)$/u;
 
 /**
  * Include paths in fixture strings, escaped regular expressions, argv arrays,
@@ -648,7 +674,11 @@ export function references(files, report) {
       file === 'test/scripts/check-layout.test.js'
     )
       continue;
-    if (!/(?:src|test|experiments|sdk|scripts|CARGO_BIN_EXE_)/iu.test(text))
+    if (
+      !/(?:src|test|experiments|sdk|scripts|conformance|engines|CARGO_BIN_EXE_)/iu.test(
+        text,
+      )
+    )
       continue;
     const normalized = text
       .replace(/\\+\//gu, '/')
@@ -711,11 +741,13 @@ export function references(files, report) {
         );
       }
     }
-    if (/\.(?:py|sh|rs|mjs|yaml|yml)$/u.test(file)) {
+    const caller = codeCaller.test(file);
+    if (caller || /\.(?:[cm][jt]s|[jt]sx?|json)$/u.test(file)) {
       for (const [i, row] of text.split('\n').entries()) {
         for (const match of row.matchAll(
-          /\b(scripts\/[\w./-]+\.(?:[cm]?js|sh|py))\b/gu,
+          /\b((?:test\/scripts|scripts|engines|conformance)\/[\w./-]+\.(?:[cm][jt]s|[jt]sx?|sh|py|rs|go|blood|c|h|cc|cpp|hpp|sql|raw|json))\b/gu,
         )) {
+          if (!caller && !match[1].endsWith('.json')) continue;
           if (!files.has(match[1]))
             report(file, i + 1, 'caller-path', match[1]);
         }

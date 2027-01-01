@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Portable descriptor 1, staged timer profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "descriptorVersion",
+    "revisionScheme",
+    "engine",
+    "inputs",
+    "contract",
+    "payloads"
+  ],
+  "properties": {
+    "kind": { "const": "wharfie.portable.descriptor" },
+    "descriptorVersion": { "const": 1 },
+    "revisionScheme": { "const": "wharfie:portable-revision:v1" },
+    "engine": { "enum": ["rust", "blood"] },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "source", "dependencies", "runtime", "loader"],
+      "properties": {
+        "algorithm": { "const": "sha256" },
+        "source": { "$ref": "#/$defs/hash" },
+        "dependencies": { "$ref": "#/$defs/hash" },
+        "runtime": { "$ref": "#/$defs/hash" },
+        "loader": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "payloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine", "handler"],
+      "properties": {
+        "engine": { "$ref": "#/$defs/file" },
+        "handler": { "$ref": "#/$defs/file" }
+      }
+    },
+    "contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "appId",
+        "profile",
+        "capabilities",
+        "operatorVersion",
+        "processVersion",
+        "protocolVersion",
+        "roles",
+        "interpreterPrefix",
+        "settings",
+        "activities",
+        "workflows"
+      ],
+      "properties": {
+        "appId": { "$ref": "#/$defs/id" },
+        "profile": { "const": "m1.timer.v1" },
+        "capabilities": { "const": ["linear", "timer", "unsafe-activity"] },
+        "operatorVersion": { "const": 1 },
+        "processVersion": { "const": 1 },
+        "protocolVersion": { "const": 1 },
+        "roles": {
+          "const": {
+            "cli": "handler",
+            "mapper": "handler",
+            "activity": "handler"
+          }
+        },
+        "interpreterPrefix": { "const": [] },
+        "settings": { "const": ["WHARFIE_SETTING_WITNESS"] },
+        "activities": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/id" }
+        },
+        "workflows": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 64,
+          "propertyNames": { "$ref": "#/$defs/id" },
+          "additionalProperties": { "$ref": "#/$defs/plan" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+    },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytes", "sha256"],
+      "properties": {
+        "bytes": { "type": "integer", "minimum": 1, "maximum": 268435456 },
+        "sha256": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["steps"],
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "kind", "delayMs"],
+                "properties": {
+                  "id": { "$ref": "#/$defs/id" },
+                  "kind": { "const": "timer" },
+                  "delayMs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "kind", "activity", "input"],
+                "properties": {
+                  "id": { "$ref": "#/$defs/id" },
+                  "kind": { "const": "activity" },
+                  "activity": { "$ref": "#/$defs/id" },
+                  "input": { "$ref": "#/$defs/selector" }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "selector": {
+      "oneOf": [
+        { "const": { "kind": "workflow-input" } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "step"],
+          "properties": {
+            "kind": { "const": "step-output" },
+            "step": { "$ref": "#/$defs/id" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": { "const": "literal" },
+            "value": true
+          }
+        }
+      ]
+    }
+  }
+}

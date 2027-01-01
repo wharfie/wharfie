@@ -1,0 +1,255 @@
+{
+  "case": "timer-replay-01",
+  "profile": "m1.timer.v1",
+  "descriptor": "descriptor.json",
+  "workflowId": "check",
+  "name": "check",
+  "path": "input",
+  "otherPath": "other",
+  "witness": "witness",
+  "delayMs": 2000,
+  "promotionDelayMs": 60000,
+  "watchdogMs": 10000,
+  "authority": {
+    "public": ["state", "epoch"],
+    "committed": ["state", "epoch", "sessionDigest"],
+    "sessionDigest": {
+      "algorithm": "sha256",
+      "input": "exact-nonempty-session-bytes",
+      "textEncoding": "utf8",
+      "encoding": "lowercase-hex",
+      "present": ["ACTIVE", "DRAINING"],
+      "null": ["IDLE"],
+      "rotate": ["worker", "takeover"]
+    }
+  },
+  "projection": {
+    "compare": "stored-against-folded-history",
+    "cursor": ["continuationId", "current", "disposition"],
+    "disposition": {
+      "READY": "ACTIVITY_RUNNABLE",
+      "CLAIMED": "ACTIVITY_RUNNING",
+      "STARTED": "ACTIVITY_RUNNING",
+      "WAITING": "TIMER_WAITING",
+      "UNCERTAIN": "ACTIVITY_UNCERTAIN",
+      "COMPLETED": "COMPLETED",
+      "FAILED": { "failed": "FAILED", "protocol-failed": "PROTOCOL_FAILED" }
+    },
+    "receipt": [
+      "name",
+      "workflowId",
+      "input",
+      "caller",
+      "admissionEpoch",
+      "admissionSessionDigest"
+    ],
+    "admissionSessionDigest": {
+      "source": "retained-admitting-session",
+      "admissionEpoch": "ADMITTED.epoch",
+      "digestRule": "authority.sessionDigest",
+      "nullable": false,
+      "immutable": true,
+      "offline": "present-at-idle",
+      "live": "equal-at-admission",
+      "replacement": "distinct-from-new-session"
+    },
+    "controls": {
+      "projection-drift": {
+        "assertion": "projection",
+        "subprobes": [
+          {
+            "at": "timer-replay-01/before/wait-committed",
+            "field": "invocations[0].generation",
+            "from": 1,
+            "to": 2
+          },
+          {
+            "at": "wire-01/protocol-failed/inspect-failed",
+            "field": "cursor.disposition",
+            "from": "PROTOCOL_FAILED",
+            "to": "FAILED"
+          },
+          {
+            "at": "timer-replay-01/before/await-terminal",
+            "field": "receipt.admissionSessionDigest",
+            "from": "original-admission",
+            "to": "authority.sessionDigest"
+          }
+        ]
+      }
+    }
+  },
+  "files": {
+    "A": {
+      "utf8": "alpha\n",
+      "bytes": 6,
+      "sha256": "b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060"
+    },
+    "B": {
+      "utf8": "bravo\n",
+      "bytes": 6,
+      "sha256": "5da8f23decf397b13f4f55b6fb8a61936238bfe08ed9d901132974f1beccc45c"
+    }
+  },
+  "commands": {
+    "start": ["wharfie", "start", "check", "--name", "N", "--json", "--", "P"],
+    "inspect": ["wharfie", "inspect", "--name", "N", "--json"],
+    "worker": ["wharfie", "worker", "--slots", "1", "--json"],
+    "takeover": [
+      "wharfie",
+      "worker",
+      "--slots",
+      "1",
+      "--takeover",
+      "E",
+      "--json"
+    ],
+    "drain": ["wharfie", "drain", "--epoch", "E", "--json"],
+    "output": [
+      "wharfie",
+      "output",
+      "--name",
+      "N",
+      "--confirm-sensitive-output",
+      "--json"
+    ]
+  },
+  "trials": ["before", "after", "due-minus-one", "due", "due-plus-one"],
+  "timing": {
+    "before": { "clock": "real", "takeover": "<D" },
+    "after": { "clock": "real", "takeover": ">D" },
+    "due-minus-one": { "clock": "controlled", "passesFromDueMs": [-1, 0] },
+    "due": { "clock": "controlled", "passesFromDueMs": [0] },
+    "due-plus-one": { "clock": "controlled", "passesFromDueMs": [1] }
+  },
+  "dispatch": {
+    "firstEligible": "fire",
+    "real": {
+      "from": "before-takeover-invocation",
+      "to": "verify-exec",
+      "before": { "invokeAtOrAfter": "S+L/2", "ackBy": "D-L/4" },
+      "after": { "invokeAfter": "D" },
+      "earliest": "D",
+      "elapsed": "<L"
+    },
+    "controls": {
+      "offsetsFromS": ["invoke", "ack", "fire", "start", "exec"],
+      "dispatch-before": [1100, 1250, 2020, 2040, 2100],
+      "dispatch-after": [2500, 2650, 2670, 2690, 2750],
+      "reset-dispatch": { "fire": "ack+L", "assertion": "original-dispatch" }
+    }
+  },
+  "actions": [
+    "fresh",
+    "inspect-missing",
+    "invalid-mapper",
+    "write-A",
+    "start-discard",
+    "start-replay",
+    "conflict",
+    "worker",
+    "wait-committed",
+    "kill-reap",
+    "replace-B",
+    "inspect-wait",
+    "wrong-epoch",
+    "reinspect-wait",
+    "owner-active",
+    "reinspect-owner",
+    "takeover",
+    "await-terminal",
+    "output",
+    "drain",
+    "inspect-idle",
+    "delete",
+    "start-replay",
+    "inspect-final",
+    "output",
+    "conflict"
+  ],
+  "history": [
+    "ADMITTED",
+    "CLAIMED",
+    "STARTED",
+    "COMPLETED",
+    "TIMER_FIRED",
+    "CLAIMED",
+    "STARTED",
+    "COMPLETED"
+  ],
+  "entries": ["capture", "verify"],
+  "verification": {
+    "case": "evidence-pair-01",
+    "verificationVersion": 1,
+    "operation": "verify-only",
+    "trial": "before",
+    "boundary": "capture-before-cleanup",
+    "maxTranscriptBytes": 2097160,
+    "maxControlBytes": 65536,
+    "capture": {
+      "armBefore": "worker",
+      "insertBefore": "kill-reap",
+      "actions": ["capture-ack", "release-capture", "cleanup-ack"]
+    },
+    "fenceControl": {
+      "case": "timer-replay-01",
+      "trial": "after",
+      "samePath": true,
+      "distinctRoot": true,
+      "distinctFence": true
+    },
+    "actions": [
+      "matching-proof",
+      "foreign-proof",
+      "fence-proof",
+      "inspect-blocked",
+      "output",
+      "discard-capture"
+    ],
+    "matching-proof": {
+      "status": "VERIFIED",
+      "assertion": "evidence-match",
+      "mutant": "reject-all"
+    },
+    "foreign-proof": {
+      "status": "REJECTED",
+      "reason": "foreign-attempt",
+      "assertion": "evidence-foreign",
+      "mutant": "accept-all"
+    },
+    "fence-proof": {
+      "status": "REJECTED",
+      "reason": "foreign-attempt",
+      "assertion": "evidence-fence",
+      "mutant": "attempt-id-only"
+    }
+  },
+  "negative": {
+    "case": "lost-start-01",
+    "name": "lost-start",
+    "actions": [
+      "fresh",
+      "write-A",
+      "start",
+      "hold-entry",
+      "worker",
+      "await-entry",
+      "kill-reap",
+      "kill-group",
+      "confirm-exit",
+      "inspect-abandoned",
+      "takeover",
+      "inspect-blocked",
+      "remove-gate",
+      "drain",
+      "worker",
+      "start-replay",
+      "watch-no-retry",
+      "drain",
+      "inspect-blocked",
+      "output"
+    ],
+    "history": ["ADMITTED", "CLAIMED", "STARTED", "ABANDONED"],
+    "entries": ["capture"]
+  }
+}

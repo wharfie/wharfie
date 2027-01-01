@@ -37,6 +37,33 @@ snapshot allows 40 MiB of tar bytes, 36 MiB of file content, 2 MiB per
 file and 4,096 entries including directories. The archive and extracted
 files must match the full commit tree in paths, modes and bytes.
 
+## Portable guardrails
+
+Check [Portable contract / guardrails](../../.github/workflows/portable-contract.yml)
+separately from Wharfie CI's `build`. Require a successful result for the
+exact PR head and current description before accepting portable work.
+The job is outside the aggregate; making it a required branch check needs
+a separate decision. Push and dispatch runs lack PR evidence.
+
+On PRs, the workflow loads the [router](../../scripts/layout/node-routing.js)
+and TypeScript version from the event's base SHA outside the candidate's
+module tree. Only when both workflow and router are absent there does the
+introduction use the candidate. The router compares the head with its merge
+base, including deletions. The workflow definition, Node pin and remaining
+checks can themselves change in the PR. Review those diffs, the bootstrap
+and the [routing evidence](../agents/node-review.md) independently.
+
+Keep the oracle and its local helpers in `conformance/`. The layout check
+also covers `test/scripts/portable-contract.test.js`: JS/TS (including
+JSX/TSX) may use Node built-ins, reviewed Jest/Ajv imports and in-tree
+conformance modules. For Python, Go, Rust, Blood and C, it flags imports, includes
+and paths to Wharfie implementations, including tracked Python namespace
+submodules and Go import and require blocks. Review aliases, search paths,
+generated code, dynamic loads, linked libraries and subprocesses yourself.
+Exercise engines through public commands and the wire. Never derive
+expected answers from a host, SDK, serializer or engine. Keep downloaded
+tools and binary outputs outside the checkout, even without an extension.
+
 ## Inspect hosted Jest coverage
 
 Ordinary PRs and master pushes run `--shard=1/2` and `--shard=2/2` with
