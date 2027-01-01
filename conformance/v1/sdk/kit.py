@@ -17,7 +17,7 @@ from scenarios import HERE, declarations, echo
 from wire import Violation, decode, require
 
 
-M1_DIGEST = "269cbbe7623ff30c05ff45f6603a095ec7f6e555c0cc9aa22247301d96653f0f"
+M1_DIGEST = "10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb"
 
 
 def digest(files):
@@ -70,9 +70,13 @@ def controls(root, passed):
                     raise
             else:
                 require(expected is None, "escaped-mutant")
-            verify(candidate, fault, code)
+            try:
+                verify(candidate, fault, code)
+            except Violation as error:
+                print("wrong-evidence", fault, case, error)
+                raise
             print("reject" if expected else "accept", fault, case, expected or "padding",
-                  "status", code)
+                  "status", candidate.last.proc.returncode)
 
 
 def run(options):

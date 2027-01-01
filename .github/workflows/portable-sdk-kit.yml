@@ -30,21 +30,28 @@ jobs:
         run: |
           python3 -ISB conformance/v1/sdk/kit.py self-test \
             --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" | tee "$RUNNER_TEMP/sdk-results"
-          grep -Fx 'ok 124 cases; 65 mutants' "$RUNNER_TEMP/sdk-results"
+          grep -Fx 'ok 142 cases; 92 mutants' "$RUNNER_TEMP/sdk-results"
+          test "$(grep -c '^reject ' "$RUNNER_TEMP/sdk-results")" = 92
+          test "$(grep -c '^accept pad-' "$RUNNER_TEMP/sdk-results")" = 2
           sed 's/^/    /' "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
-      - name: Check the public two-file command and its lock refusals
+      - name: Check the public two-file command, locks and glibc interpreters
         shell: bash
         env:
-          CGO_ENABLED: '0'
+          CGO_ENABLED: '1'
           GOPROXY: 'off'
           GOTOOLCHAIN: local
         run: |
           go version | tee -a "$GITHUB_STEP_SUMMARY"
           src=conformance/v1/sdk/native
-          go build -trimpath -o "$RUNNER_TEMP/compiler" "$src"/compiler/*.go
-          go build -trimpath -o "$RUNNER_TEMP/handler" "$src"/handler/*.go
+          go build -trimpath -o "$RUNNER_TEMP/compiler" \
+            -ldflags='-linkmode=external -extldflags=-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2' \
+            "$src"/compiler/*.go
+          go build -trimpath -o "$RUNNER_TEMP/handler" \
+            -ldflags='-linkmode=external -extldflags=-Wl,--dynamic-linker=/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2' \
+            "$src"/handler/*.go
           python3 -ISB conformance/v1/sdk/external.py "$RUNNER_TEMP/compiler" \
             "$RUNNER_TEMP/handler" "$RUNNER_TEMP/sdk-results" | tee "$RUNNER_TEMP/external-results"
-          grep -Fx 'ok 124 cases; 0 mutants' "$RUNNER_TEMP/external-results"
-          test "$(grep -c '^reject-external ' "$RUNNER_TEMP/external-results")" = 7
+          grep -Fx 'ok 142 cases; 0 mutants' "$RUNNER_TEMP/external-results"
+          test "$(grep -c '^accept-loader ' "$RUNNER_TEMP/external-results")" = 2
+          test "$(grep -c '^reject-external ' "$RUNNER_TEMP/external-results")" = 9
           sed 's/^/    /' "$RUNNER_TEMP/external-results" >> "$GITHUB_STEP_SUMMARY"

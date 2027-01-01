@@ -9,6 +9,8 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
+LOADERS = {"compiler": "/lib64/ld-linux-x86-64.so.2",
+           "handler": "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"}
 
 
 def digest(path):
@@ -16,10 +18,29 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def change_loader(role, source, target):
+    # Locate the actual segment independently of the kit. A static binary
+    # containing the right string is not a positive control for PT_INTERP.
+    headers = subprocess.check_output(["readelf", "-lW", source], text=True)
+    segment, = [line.split() for line in headers.splitlines() if line.lstrip().startswith("INTERP ")]
+    start, size = int(segment[1], 16), int(segment[4], 16)
+    data = source.read_bytes()
+    if data[start:start + size] != LOADERS[role].encode() + b"\0":
+        sys.exit("unexpected fixture interpreter: " + role)
+    # Only change PT_INTERP. Even a broken guard could never resolve a
+    # loader beneath /dev/null. Require refusal before publishing the stage.
+    bad = b"/dev/null/".ljust(size - 1, b"x") + b"\0"
+    target.write_bytes(data[:start] + bad + data[start + size:])
+    target.chmod(0o500)
+
+
 def main(compiler, handler, results):
     suite = (HERE / "suite.sha256").read_text().strip()
     pins = {"suite-sha256": suite, "compiler": compiler, "compiler-sha256": digest(compiler),
             "handler": handler, "handler-sha256": digest(handler)}
+    passed = [line for line in results.read_text().splitlines() if line.startswith("pass ")]
+    declarations = passed[:passed.index("pass cli")]
+    roles = [name + " " + pins[name + "-sha256"] for name in LOADERS]
 
     def check(label, reason=None, **changes):
         args = [sys.executable, "-ISB", HERE / "kit.py", "check", "--sdk", "go"]
@@ -27,17 +48,20 @@ def main(compiler, handler, results):
             args.extend(["--" + key, value])
         run = subprocess.run(args, capture_output=True, text=True, timeout=90)
         lines = run.stdout.splitlines()
+        staged = [line for line in lines if line.startswith(("compiler ", "handler "))]
+        cases = [line for line in lines if line.startswith("pass ")]
         if reason is None:
             print(run.stdout, end="")
-            passed = [line for line in results.read_text().splitlines() if line.startswith("pass ")]
-            if (run.returncode or run.stderr or not passed or not lines
+            if (run.returncode or run.stderr or not declarations or not lines
                     or lines[-1] != f"ok {len(passed)} cases; 0 mutants"
-                    or [line for line in lines if line.startswith("pass ")] != passed):
+                    or staged != roles or cases != passed):
                 sys.exit("external check failed: " + run.stderr)
             return
-        staged = [line.split()[0] for line in lines if line.startswith(("compiler ", "handler "))]
-        expected = ["compiler"] if label in ("handler-pin", "handler-script") else []
-        if run.returncode != 1 or run.stderr != f"FAIL {reason}\n" or staged != expected:
+        # On handler refusal all declarations must have passed. No refused
+        # role can have reached Program.run, even for the first invocation.
+        expected = (roles[:1], declarations) if label.startswith("handler-") else ([], [])
+        if (run.returncode != 1 or run.stderr != f"FAIL {reason}\n"
+                or (staged, cases) != expected):
             sys.exit("unexpected external refusal: " + label)
         print("reject-external", label, reason)
 
@@ -56,6 +80,14 @@ def main(compiler, handler, results):
         script.chmod(0o500)
         for name in ("compiler", "handler"):
             check(name + "-script", "native-program", **{name: script, name + "-sha256": digest(script)})
+            changed = Path(temp) / name
+            change_loader(name, pins[name], changed)
+            lock = digest(changed)
+            if lock in (pins["compiler-sha256"], pins["handler-sha256"]):
+                sys.exit("unchanged loader fixture")
+            print("accept-loader", name, LOADERS[name], pins[name + "-sha256"])
+            print("changed-loader-lock", name, lock)
+            check(name + "-loader", "program-loader", **{name: changed, name + "-sha256": lock})
 
 
 if __name__ == "__main__":

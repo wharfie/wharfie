@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 )
 
 var witness = os.Getenv("WHARFIE_SETTING_WITNESS")
+var inputPipe = bufio.NewReader(os.Stdin)
 
 func check(ok bool) {
 	if !ok {
@@ -83,25 +85,37 @@ func cli(args []string) {
 }
 
 func pending() bool {
-	var set syscall.FdSet
-	set.Bits[0] = 1
+	if inputPipe.Buffered() > 0 {
+		return true
+	}
 	for {
+		var set syscall.FdSet
+		set.Bits[0] = 1
 		n, err := syscall.Select(1, &set, nil, nil, &syscall.Timeval{})
-		if err != syscall.EINTR {
-			check(err == nil)
-			return n != 0
+		if err == syscall.EINTR {
+			continue
 		}
+		check(err == nil)
+		if n == 0 {
+			return false
+		}
+		// select also reports EOF. Preserve even one byte of a real
+		// (possibly truncated) control for the frame reader.
+		first, err := inputPipe.Peek(1)
+		check(err == nil || err == io.EOF)
+		return len(first) != 0
 	}
 }
 
 func frame() object {
 	var size uint32
-	if binary.Read(os.Stdin, binary.BigEndian, &size) != nil || size == 0 || size > 1<<20 {
+	if binary.Read(inputPipe, binary.BigEndian, &size) != nil || size == 0 || size > 1<<20 {
 		return nil
 	}
 	body := make([]byte, size)
-	_, err := io.ReadFull(os.Stdin, body)
-	check(err == nil)
+	if _, err := io.ReadFull(inputPipe, body); err != nil {
+		return nil
+	}
 	return parse(body)
 }
 
@@ -119,9 +133,14 @@ func protocol(m object) bool {
 func validCancel(id string) bool {
 	m := frame()
 	reason, ok := m["reason"].(object)
+	code, _ := reason["code"].(string)
+	valid, _ := regexp.MatchString(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`, code)
+	name, _ := reason["name"].(string)
+	_, message := reason["message"].(string)
+	details, fields := reason["details"].(object)
 	return ok && protocol(m) && len(m) == 5 && m["type"] == "cancel" && m["attemptId"] == id &&
-		len(reason) == 4 && reason["code"] == "stop" && reason["name"] == "Stop" &&
-		reason["message"] == "stop 𐀀" && reason["details"] != nil && !pending()
+		len(reason) == 4 && valid && len(code) <= 63 && len(name) > 0 && len(name) <= 512 &&
+		message && fields && withinDepth(details, 64) && !pending()
 }
 
 func activity() {
@@ -132,7 +151,7 @@ func activity() {
 	fence, _ := m["fencingToken"].(string)
 	input, present := m["input"]
 	check(valid && len(key) <= 63 && len(fence) >= 1 && len(fence) <= 512 && present)
-	checkDepth(input, 64)
+	check(withinDepth(input, 64))
 	for field, prefix := range map[string]string{"revisionId": "wrv1", "runId": "wfr", "invocationId": "wfi", "attemptId": "wla"} {
 		value, _ := m[field].(string)
 		ok, _ := regexp.MatchString("^"+prefix+`_[A-Za-z0-9_-]{43}$`, value)
@@ -149,6 +168,10 @@ func activity() {
 	id := m["attemptId"].(string)
 	seq := 0
 	emit := func(kind string, body object) {
+		if kind == "completed" && !due.IsZero() && !time.Now().Before(due) {
+			kind = "deadline-exceeded"
+			body = object{"error": object{"code": "timeout", "name": "Peer", "message": "expired", "details": object{}}}
+		}
 		seq++
 		body["protocol"], body["protocolVersion"] = "wharfie.activity", 1
 		body["attemptId"], body["sequence"], body["type"] = id, seq, kind
@@ -180,6 +203,11 @@ func activity() {
 	value := input
 	switch key {
 	case "pause":
+		if input == "return" {
+			time.Sleep(time.Until(due.Add(25 * time.Millisecond)))
+			emit("completed", object{"result": "finished"})
+			return
+		}
 		if input == "expire" {
 			time.Sleep(time.Until(due))
 			stop("deadline-exceeded")

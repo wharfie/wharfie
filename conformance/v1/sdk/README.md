@@ -5,7 +5,7 @@ front end **without an engine**. A compiler probe and a fresh handler process
 are the only interfaces. The judge and its [standalone control](peer.py) use
 only Python 3.11+ standard libraries. Neither imports the other. Hosted CI
 also builds [two native process fixtures](native/) with the runner's Go
-standard library and exercises the public command. These test peers qualify
+standard library and external linker and exercises the public command. These test peers qualify
 the kit only. They are independent of production SDKs, engines and the
 [M1 witness](../observations.md).
 
@@ -39,18 +39,26 @@ the union of the [first-proof members](../README.md#qualification-unit)
 and the direct `sdk/` files ending in `.md`, `.py`, `.json`, `.raw` plus
 `sdk/native/**/*.go`, using the same relative paths, byte ordering and
 framing. The second must match the 30-member M1 draft at
-`9446d7a37c611bdd174e8efd54cb01d0179f1e0d`:
-`269cbbe7623ff30c05ff45f6603a095ec7f6e555c0cc9aa22247301d96653f0f`. Review
+`c3c20641cbc13578870dabd8195310a66ab40482`:
+`10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb`. Review
 changes before updating either pin. [CI](../../../.github/workflows/portable-sdk-kit.yml)
-checks out the exact candidate. The [inventory](probes.py) runs before
-the [mutant table](controls.py). Only `self-test` stages private Python
+checks out the exact candidate. All **142** [declaration](scenarios.py) and
+[process](probes.py) cases run before the [92 named mutants](controls.py)
+and two additional valid padding peers. Only `self-test` stages private Python
 scripts with the judge's interpreter. Each mutant needs a passing counterpart,
 the named rejection **and** evidence of the specific fault: actual wait
 status, affected records and accompanying observations. A crash after a
-good echo is distinct from exit 9. Timeouts never count. The
-[external check](external.py) repeats the complete ordered inventory on
-the native fixtures and requires exact refusals for altered pins, duplicate
-roles and scripts. Its locally measured binary hashes exercise plumbing;
+good echo is distinct from exit 9. Timeouts never count.
+
+The [external check](external.py) repeats the same ordered inventory on
+the native fixtures. It checks both allowed glibc paths against actual
+`PT_INTERP` segments using `readelf`, one per role. Nine refusals cover
+three altered pins, a reused path, identical bytes, and a script and
+disallowed loader for each role. For the loader controls replace only the
+interpreter bytes with a non-resolving path beneath `/dev/null`, pin the
+changed bytes and require `program-loader` **before staging completes**.
+No refused role may run. Handler refusals must follow all successful
+compiler cases. Runner-measured binary hashes exercise the command;
 they do not supply consumer provenance. Retain the
 candidate, suite, toolchain, two file digests, case names and verdicts,
 never private paths, frames, journals, fences or process diagnostics.
@@ -65,12 +73,17 @@ never private paths, frames, journals, fences or process diagnostics.
    SDK validation. Pass unknown declarations through to the actual front
    end. The adapter must not filter fields, return canned verdicts or read
    the expected files. Accept a changed `appId`, literal, delay, prior-step
-   selector, timed local plan and generated 63/64-step plans. Reject
+   selector, timed local plan and generated 63/64-step plans. Accept
+   unchanged `roles` and `activities` overlays by JSON value: object key
+   order is immaterial, array order and value types are significant.
+   Exercise a literal nested 63, 64 and 65 levels in an authored activity
+   input: accept the first two, refuse the third. Reject
    unsupported declarations with empty stdout and exit **64**, including
    `workloads.fresh` referring to `capture` or `check`, unknown fields,
    invalid bindings, zero delay/timeout, repeated step IDs, forward/self
    selectors and a 65th step. Local steps extend the M1 shapes only with
    `{id,kind:"signal"}` and optional positive integer activity `timeoutMs`.
+   Each of those additions must independently fail in `m1`.
 2. On success return one unframed strict JSON document (≤1 MiB) on stdout
    and exit 0. For `m1`, return exactly `kind`, `descriptorVersion`,
    `revisionScheme` and `contract` from [descriptor.json](../descriptor.json).
@@ -114,6 +127,9 @@ a real fenced STARTED before process launch requires the engine tests.
    or other invalid argv requires empty stdout and exit **2**. Never normalize,
    stat, read or write. Repeat with changed and deleted files. Check scratch,
    membership, bytes, file identity and metadata including stale access time.
+   The `stat` control must first return both correct mappings, then refuse
+   the deleted path. `mapper-chmod` must change 0600 to 0400 on the first
+   intact file and return its correct mapping.
    This cannot detect every stat/read or reverted write. With null stderr an
    empty Go panic exiting 2 is indistinguishable from a mapper refusal.
    Consumer source and runtime-specific panic checks are also required.
@@ -128,7 +144,10 @@ a real fenced STARTED before process launch requires the engine tests.
    cancel before start) has no registered attempt: the test adapter exits
    **64** with empty stdout. This test-only status also used by the compiler
    distinguishes normal validation from a panic exit of 2. Reject a bad
-   length from the prefix alone. Only truncated inputs require stdin EOF.
+   length from the prefix alone. Normally stdin stays open through exit.
+   In `echo-eof`, the complete start and clean EOF are present at launch:
+   enter once and echo normally. EOF alone is neither a cancel nor a
+   partial frame. EOF within a declared frame is a truncation.
 
 ## Activity answers
 
@@ -143,12 +162,14 @@ empty fields unless specified. Emit consecutive sequences from 1.
 | `canonical` | Return the canonical JSON **text** of input as a string. Compare exact UTF-8, index and UTF-16 order and shortest decimal spelling; ordinary frame property order is immaterial. |
 | `fail` | Send `failed` with `ERROR`, no result or stack. |
 | `burst` | For each integer in `input.logs` log that many ASCII `x` characters. Return `input.tail` copies of `x`. Use compact unpadded UTF-8 to hit exact limits. |
-| `pause` | On `expire`, observe `deadlineUnixMs`, no logs, then `deadline-exceeded`. Otherwise, when entered, log `ready` (append 65,536 `x` for `pressure`), accept one matching cancel, log `cleanup`, then `cancelled`. For `across`, defer cleanup until the deadline. |
+| `pause` | On `expire`, wait for `deadlineUnixMs`, no logs, then `deadline-exceeded`. On `return`, try to return `"finished"` 25 ms after expiry; the SDK must report `deadline-exceeded` instead. Otherwise, when entered, log `ready` (append 65,536 `x` for `pressure`), accept one matching cancel, log `cleanup`, then `cancelled`. For `across`, defer cleanup until the deadline. |
 | `write` | Log `before`; hold while `hold-before` exists. Append and sync one `{"attemptId":T,"value":"post"}` line to `destination`. If `hold-after` exists, start a live same-group helper and sync `{"pid":PID}` to `helper`. Log `after`; hold while gated. Ungated, return `"posted"`. |
 
 Follow [ADR 0010](../../../docs/architecture/decisions/0010-versioned-activity-attempt-protocol.md#cancellation-and-deadlines).
 Interruption and protocol terminals need a valid structured `error` per
 [process schema](../process.schema.json); the SDK chooses its contents.
+Never include the witness setting name or its actual directory, even
+in nested details or keys. Compare decoded strings including JSON escapes.
 `fail` alone checks the exact authored error. Cases in isolation:
 
 * Start and valid cancel in one atomic pipe write: initializer, **no entry
@@ -156,11 +177,24 @@ Interruption and protocol terminals need a valid structured `error` per
   prior cancellation persisted before expiry but delivered after it.
 * Absent activity alone: no entry, `protocol-failed` at 1. A pre-expired
   start alone: no entry, `deadline-exceeded` at 1. Future absolute instants
-  at 600 and 2,200 ms require one entry, no early output and first output
-  within 750 ms of expiry (a test timing tolerance, not a grace policy).
-* After `ready`: one entry. A valid cancel requires cleanup and `cancelled`
-  even across expiry. On malformed, foreign or repeated control, including
-  a distinct second start, require `ready`, then `protocol-failed` at 2.
+  at 600 and 2,200 ms require one entry, no early output and the complete
+  terminal within 750 ms of expiry (a test tolerance). The fixed 1,500 ms
+  `relative` control must be late on the short case; immediate expiry must
+  be early on the long one. `deadline-future` requires a successful echo
+  strictly before expiry; `deadline-return` crosses the deadline in work.
+* Before releasing control, snapshot the four pinned journals at `ready`
+  (while output is blocked for `pressure`). Require one initializer, one
+  matching entry, no other new rows, then identical files through exit.
+  A valid cancel requires cleanup and `cancelled`, including with no
+  deadline, with a decimal `0.1` in details, and across expiry.
+* Invalid control confers no cancellation grace. After `ready`, require
+  `protocol-failed` at sequence 2, exit **0**, no cleanup and the **last
+  terminal byte strictly before expiry**. Exercise duplicate decoded
+  keys, invalid UTF-8, a second JSON value, a rounded decimal, array
+  `details`, and a truncated body (valid JSON missing a declared trailing
+  space, then EOF), as well as foreign, repeated or extra control, zero
+  length, effect traffic and duplicate and distinct second starts. The
+  `late-control` peer sends an on-time header and delays the body.
   These are wire observations; durable acceptance and settlement are separate.
 
 The judge verifies kernel consumption between individual bytes. Withhold
@@ -179,7 +213,9 @@ links, ≤64 KiB total per journal, ≤4 KiB growth per attempt). Compare the
 previous byte prefix and the exact new rows. At each named write cut snapshot
 all four journals with the log, kill the group while the judge lives, and
 compare the same files again. Require no terminal, one entry and zero/one
-new writes respectively. Both are uncertain. Checkpoints cannot attest to
+new writes respectively. Both are uncertain. The `fifo` and `truncate`
+controls independently re-read every pinned descriptor and check the
+other journals, including zero new writes at the before cut. Checkpoints cannot attest to
 transient changes fully hidden between observations.
 
 Generate large inputs only in memory. Exercise frame sizes, log and frame

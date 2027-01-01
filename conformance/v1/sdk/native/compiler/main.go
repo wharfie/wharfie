@@ -28,7 +28,22 @@ func positive(value any) {
 	check(ok && n >= 1 && n == float64(int64(n)))
 }
 
-func validate(plan object, activities []string, local bool) {
+func literalDepth(value any, remaining int) {
+	switch v := value.(type) {
+	case []any:
+		check(remaining > 0)
+		for _, item := range v {
+			literalDepth(item, remaining-1)
+		}
+	case object:
+		check(remaining > 0)
+		for _, item := range v {
+			literalDepth(item, remaining-1)
+		}
+	}
+}
+
+func validate(plan object, activities []any, local bool) {
 	steps, ok := plan["steps"].([]any)
 	check(ok && len(plan) == 1 && len(steps) > 0 && len(steps) <= 64)
 	seen := map[string]bool{}
@@ -43,7 +58,7 @@ func validate(plan object, activities []string, local bool) {
 			check(len(step) == 3)
 			positive(step["delayMs"])
 		case "activity":
-			check(slices.Contains(activities, step["activity"].(string)))
+			check(slices.Contains(activities, step["activity"]))
 			if timeout, timed := step["timeoutMs"]; timed {
 				check(local && len(step) == 5)
 				positive(timeout)
@@ -57,6 +72,7 @@ func validate(plan object, activities []string, local bool) {
 			case "literal":
 				_, present := selector["value"]
 				check(present && len(selector) == 2)
+				literalDepth(selector["value"], 64)
 			case "step-output":
 				check(len(selector) == 2 && seen[selector["step"].(string)])
 			default:
@@ -89,12 +105,13 @@ func main() {
 		"settings": []any{"WHARFIE_SETTING_WITNESS"}, "protocolVersion": 1.0, "processVersion": 1.0,
 	}
 	doc := object{"contract": app}
-	activities := []string{"capture", "verify"}
+	// Use the same JSON value types on both sides of the overlay comparison.
+	activities := []any{"capture", "verify"}
 	if local {
 		doc["kind"], doc["exampleVersion"] = "wharfie.sdk.example", 1
 		app["appId"] = "sdk-example"
 		app["capabilities"] = []any{"cancel", "deadline", "linear", "logs", "signal", "timer", "unsafe-activity"}
-		activities = []string{"burst", "canonical", "echo", "fail", "note", "pause", "write"}
+		activities = []any{"burst", "canonical", "echo", "fail", "note", "pause", "write"}
 		pause := call("pause", "pause", input)
 		pause["timeoutMs"] = 1500.0
 		app["workflows"] = object{

@@ -4,7 +4,7 @@ from functools import partial
 
 from scenarios import (
     HERE, VECTORS, CALLER, CANCEL, DESCRIPTOR, REFUSAL, absent, attempt, cancellation,
-    cli, complete, deadline, echo, exited, failure, linear, log, mapping, result,
+    cli, complete, deadline, echo, exited, failure, future, linear, log, mapping, result,
     start, steady_file, write_cut,
 )
 from wire import (
@@ -108,6 +108,7 @@ def probes(handler):
     yield "linear", partial(linear, handler)
     yield "failure", partial(failure, handler)
     yield "echo", partial(echo, handler, {"num": 0.1, "pair": "𐀀"})
+    yield "echo-eof", partial(echo, handler, "closed", eof=True)
     yield "null", partial(echo, handler, None)
     for name, raw, expected in codec():
         yield name, partial(values, handler, raw, expected)
@@ -119,9 +120,12 @@ def probes(handler):
                                         pressure=not regular)
     for variant in ("split", "file", "pressure", "coalesced", "absent", "prior", "across",
                     "foreign", "extra", "duplicate-start", "second-start", "duplicate",
-                    "zero", "effect"):
+                    "zero", "effect", "untimed", "number", "duplicate-key", "utf8",
+                    "two-values", "rounded", "truncated", "details-array"):
         yield "cancel-" + variant, partial(cancellation, handler, variant)
     yield "absent", partial(absent, handler)
+    yield "deadline-future", partial(future, handler)
+    yield "deadline-return", partial(deadline, handler, 800, "return")
     for name, delay in (("expired", 0), ("short", 600), ("long", 2200)):
         yield "deadline-" + name, partial(deadline, handler, delay)
     for cut in ("", "before", "after"):

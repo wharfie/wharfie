@@ -52,7 +52,7 @@ def append(name, row):
 
 # Real top-level initialization. A wrongly shared import also leaves a
 # marker in the caller or mapper directory, without any activity settings.
-if (MODE == "activity" and FAULT != "no-init") or FAULT == "early-init":
+if (MODE == "activity" and FAULT not in ("no-init", "delayed-init")) or FAULT == "early-init":
     append("init", {"pid": os.getpid()})
 
 
@@ -119,7 +119,7 @@ def number(text):
     real = float(text)
     check(math.isfinite(real))
     check(real != 0 or not text.startswith("-"))
-    check(FAULT == "round" or Decimal(str(real)) == Decimal(text))
+    check(FAULT in ("round", "control-rounded") or Decimal(str(real)) == Decimal(text))
     if real.is_integer():
         check(abs(real) < 2 ** 53)
         return int(real)
@@ -129,7 +129,7 @@ def number(text):
 def unique(pairs):
     obj = {}
     for key, value in pairs:
-        check(FAULT in ("duplicates", "envelope") or key not in obj)
+        check(FAULT in ("duplicates", "envelope", "control-duplicate") or key not in obj)
         obj[key] = value
     return obj
 
@@ -143,8 +143,8 @@ def nesting(value):
 
 
 def parse(data):
-    text = data.decode("utf-8", "replace" if FAULT == "utf8" else "strict")
-    if FAULT == "trailing-value":
+    text = data.decode("utf-8", "replace" if FAULT in ("utf8", "control-utf8") else "strict")
+    if FAULT in ("trailing-value", "control-trailing"):
         text = text.removesuffix(" {}")
     value = json.loads(text, parse_float=number, parse_int=number,
                        object_pairs_hook=unique, parse_constant=number)
@@ -171,11 +171,11 @@ def validate(workflows, activities, local):
                 check(set(step) == {"id", "kind", "delayMs"})
                 positive(step["delayMs"])
             elif kind == "signal":
-                check(local and set(step) == {"id", "kind"})
+                check((local or FAULT == "profile-signal") and set(step) == {"id", "kind"})
             else:
                 check(kind == "activity" and step.get("activity") in activities)
                 fields = {"id", "kind", "activity", "input"}
-                if local and "timeoutMs" in step:
+                if (local or FAULT == "profile-timeout") and "timeoutMs" in step:
                     fields.add("timeoutMs")
                     if FAULT != "timeout":
                         positive(step["timeoutMs"])
@@ -185,7 +185,8 @@ def validate(workflows, activities, local):
                     check(set(choice) == {"kind", "step"})
                     check(FAULT == "forward" or choice["step"] in seen)
                 elif choice.get("kind") == "literal":
-                    check(set(choice) == {"kind", "value"} and nesting(choice["value"]) <= 64)
+                    check(set(choice) == {"kind", "value"})
+                    check(FAULT == "literal-over" or nesting(choice["value"]) <= 64)
                 else:
                     check(choice == {"kind": "workflow-input"})
             seen.add(name)
@@ -242,7 +243,13 @@ def compiler(profile):
     check(overlay.keys() <= baseline.keys())
     for key, value in overlay.items():
         if key not in ("appId", "workflows"):
-            check(encode(value) == encode(baseline[key]))
+            if FAULT == "roles-order":
+                check(encode(value) == encode(baseline[key]))
+            if FAULT == "activities-type":
+                check(not isinstance(value, list))
+            if (key, FAULT) in (("roles", "roles-change"), ("activities", "activities-order")):
+                continue
+            check(canonical_text(value) == canonical_text(baseline[key]))
     contract = baseline | overlay
     check(identifier(contract["appId"]))
     validate(contract["workflows"], contract["activities"], profile == "local")
@@ -282,13 +289,21 @@ def read(count):
     data = bytearray()
     while len(data) < count:
         block = os.read(0, count - len(data))
+        if not block and FAULT == "control-truncated":
+            break
         check(block)
         data.extend(block)
     return bytes(data)
 
 
 def pending():
-    return bool(select.select([0], [], [], 0)[0])
+    # HUP alone is a clean end, not bytes of a control. A partial frame
+    # still sets POLLIN and must be read to its declared size.
+    if FAULT == "eof-protocol":
+        return bool(select.select([0], [], [], 0)[0])
+    events = select.poll()
+    events.register(0, select.POLLIN)
+    return any(flags & select.POLLIN for _, flags in events.poll(0))
 
 
 def read_frame():
@@ -334,16 +349,24 @@ def control(request):
     check(isinstance(error, dict) and set(error) == {"code", "name", "message", "details"})
     check(identifier(error["code"])
           and isinstance(error["name"], str) and 0 < len(error["name"].encode()) <= 512
-          and isinstance(error["message"], str) and isinstance(error["details"], dict))
+          and isinstance(error["message"], str)
+          and (isinstance(error["details"], dict) or FAULT == "control-array")
+          and nesting(error["details"]) <= 64)
     check(not pending())
+    if FAULT in ("delayed-entry", "delayed-pressure"):
+        append("entries", {k: request[k] for k in ("activityId", "attemptId")})
+    if FAULT == "delayed-init":
+        append("init", {"pid": os.getpid()})
 
 
 def shutdown(request, emit, *, early=False):
     try:
         control(request)
     except (Refusal, ValueError, InvalidOperation, RecursionError):
-        if FAULT == "control-refusal":
+        if FAULT in ("control-refusal", "control-json-exit"):
             raise Refusal()
+        if FAULT == "control-panic":
+            sys.exit(2)
         emit("failed" if FAULT == "wrong-control" else "protocol-failed", error=PROTOCOL_ERROR)
         return
     if early:
@@ -351,7 +374,7 @@ def shutdown(request, emit, *, early=False):
     if request["input"] == "across":
         wait_for(request["deadlineUnixMs"])
     emit("log", message="cleanup", level="info", fields={})
-    if FAULT == "crossed":
+    if FAULT == "crossed" or (FAULT == "untimed-success" and "deadlineUnixMs" not in request):
         emit("completed", result=None)
     else:
         emit("cancelled", error={} if FAULT == "bad-error" else STOPPED)
@@ -363,6 +386,10 @@ def wait_for(due):
 
 
 def pause(request, emit):
+    if request["input"] == "return":
+        # The handler returns a value even though its SDK must now report expiry.
+        wait_for(request["deadlineUnixMs"] + 25)
+        return emit("completed", result="finished")
     if request["input"] == "expire":
         if FAULT == "relative":
             wait_for(time.time_ns() // 1_000_000 + 1500)
@@ -421,12 +448,16 @@ def activity():
     request = receive()
     key = request["activityId"]
     arg = request["input"]
+    due = request.get("deadlineUnixMs")
     common = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=request["attemptId"])
     sequence = 0
 
     def emit(kind, **fields):
         nonlocal sequence
         sequence += 1
+        if (kind == "completed" and due and time.time_ns() // 1_000_000 >= due
+                and FAULT != "expired-success"):
+            kind, fields = "deadline-exceeded", {"error": EXPIRED}
         message = dict(common, type=kind, sequence=sequence, **fields)
         if FAULT == "foreign":
             message["attemptId"] = "wla_" + "A" * 43
@@ -438,11 +469,26 @@ def activity():
             message["other"] = 1
         elif FAULT == "leak":
             message["result"] = request["fencingToken"]
+        elif FAULT == "path-leak" and kind == "cancelled":
+            message["error"] = STOPPED | {"details": {"files": [str(WITNESS / "init")]}}
+        elif FAULT == "setting-leak" and kind == "protocol-failed":
+            message["error"] = PROTOCOL_ERROR | {"details": {"WHARFIE_SETTING_WITNESS": True}}
         elif FAULT == "output-over":
             message["result"] += "x"
         elif FAULT == "log-over" and sequence == 9:
             message["message"] += "x"
         data = encode(message)
+        if FAULT == "late-control" and kind == "protocol-failed":
+            sys.stdout.buffer.write(len(data).to_bytes(4, "big"))
+            sys.stdout.buffer.flush()
+            wait_for(due + 25)
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            return
+        if FAULT == "path-leak":
+            data = data.replace(b"/", b"\\u002f")
+        if FAULT == "setting-leak":
+            data = data.replace(b"WHARFIE_", b"\\u0057HARFIE_")
         if FAULT.startswith("pad-") and kind == "log":
             terminal = encode(dict(common, type="completed", sequence=10, result=""))
             delta = {"pad-minus": -1, "pad-exact": 0, "pad-over": 1}[FAULT]
@@ -464,7 +510,6 @@ def activity():
         if FAULT == "trailing":
             sys.stdout.buffer.write(b"!")
 
-    due = request.get("deadlineUnixMs")
     if pending() and FAULT not in ("early-entry", "expiry-wins"):
         return shutdown(request, emit, early=True)
     if due and time.time_ns() // 1_000_000 >= due:
@@ -475,7 +520,14 @@ def activity():
     entry = dict(activityId=key, attemptId=request["attemptId"])
     if FAULT == "truncate" and key == "write":
         (WITNESS / "entries").write_bytes(b"")
-    append("entries", entry)
+    if FAULT not in ("delayed-entry", "delayed-pressure"):
+        append("entries", entry)
+    if FAULT == "ready-write":
+        append("destination", {"value": "early"})
+    if FAULT == "eof-cancel" and select.select([0], [], [], 0)[0]:
+        return emit("cancelled", error=STOPPED)
+    if FAULT == "future-expired" and due:
+        return emit("deadline-exceeded", error=EXPIRED)
     if FAULT in ("double-entry", "double-cut"):
         append("entries", entry)
     if FAULT == "fifo":

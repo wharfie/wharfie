@@ -51,69 +51,98 @@ func unicodeOK(data []byte) bool {
 	return true
 }
 
-func token(d *json.Decoder) any {
+// The caller decides whether a bad frame is an unregistered start or a
+// protocol failure for an existing attempt. Never exit from the decoder.
+func readValue(d *json.Decoder, depth int) (any, bool) {
 	v, err := d.Token()
-	check(err == nil)
-	return v
-}
-
-func readValue(d *json.Decoder, depth int) any {
-	v := token(d)
+	if err != nil {
+		return nil, false
+	}
 	switch t := v.(type) {
 	case json.Delim:
-		check(depth > 0)
+		if depth == 0 {
+			return nil, false
+		}
 		if t == '[' {
 			values := []any{}
 			for d.More() {
-				values = append(values, readValue(d, depth-1))
+				item, ok := readValue(d, depth-1)
+				if !ok {
+					return nil, false
+				}
+				values = append(values, item)
 			}
-			check(token(d) == json.Delim(']'))
-			return values
+			end, err := d.Token()
+			return values, err == nil && end == json.Delim(']')
 		}
-		check(t == '{')
+		if t != '{' {
+			return nil, false
+		}
 		values := object{}
 		for d.More() {
-			key, ok := token(d).(string)
+			token, err := d.Token()
+			key, ok := token.(string)
 			_, duplicate := values[key]
-			check(ok && !duplicate)
-			values[key] = readValue(d, depth-1)
+			if err != nil || !ok || duplicate {
+				return nil, false
+			}
+			item, ok := readValue(d, depth-1)
+			if !ok {
+				return nil, false
+			}
+			values[key] = item
 		}
-		check(token(d) == json.Delim('}'))
-		return values
+		end, err := d.Token()
+		return values, err == nil && end == json.Delim('}')
 	case json.Number:
 		n, err := t.Float64()
-		check(err == nil && math.Abs(n) < 1<<53 && !(n == 0 && math.Signbit(n)))
+		if err != nil || math.Abs(n) >= 1<<53 || (n == 0 && math.Signbit(n)) {
+			return nil, false
+		}
 		a, ok := new(big.Rat).SetString(string(t))
 		b, valid := new(big.Rat).SetString(strconv.FormatFloat(n, 'g', -1, 64))
-		check(ok && valid && a.Cmp(b) == 0)
-		return n
+		return n, ok && valid && a.Cmp(b) == 0
 	}
-	return v
+	return v, true
 }
 
 func parse(data []byte) object {
-	check(unicodeOK(data))
+	if !unicodeOK(data) {
+		return nil
+	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
-	value, ok := readValue(d, 128).(object)
+	body, valid := readValue(d, 128)
+	value, ok := body.(object)
 	_, end := d.Token()
-	check(ok && end == io.EOF)
+	if !valid || !ok || end != io.EOF {
+		return nil
+	}
 	return value
 }
 
-func checkDepth(input any, remaining int) {
+func withinDepth(input any, remaining int) bool {
 	switch v := input.(type) {
 	case []any:
-		check(remaining > 0)
+		if remaining == 0 {
+			return false
+		}
 		for _, item := range v {
-			checkDepth(item, remaining-1)
+			if !withinDepth(item, remaining-1) {
+				return false
+			}
 		}
 	case object:
-		check(remaining > 0)
+		if remaining == 0 {
+			return false
+		}
 		for _, item := range v {
-			checkDepth(item, remaining-1)
+			if !withinDepth(item, remaining-1) {
+				return false
+			}
 		}
 	}
+	return true
 }
 
 func index(key string) uint64 {

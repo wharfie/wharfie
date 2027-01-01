@@ -52,12 +52,16 @@ def _native(fd, size):
     stride, count = struct.unpack_from("<HH", header, 54)
     require(stride == 56 and 0 < count <= 1024 and offset + count * stride <= size,
             "native-program")
+    interpreter = False
     for i in range(count):
         kind, start, length = struct.unpack("<I4xQ16xQ", os.pread(fd, 40, offset + i * stride))
         if kind == 3:  # PT_INTERP
-            require(length <= 128 and os.pread(fd, length, start) in (
+            require(not interpreter and start + length <= size and 2 <= length <= 128,
+                    "program-loader")
+            require(os.pread(fd, length, start) in (
                 b"/lib64/ld-linux-x86-64.so.2\0", b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\0"
             ), "program-loader")
+            interpreter = True
 
 
 @contextmanager
@@ -133,6 +137,21 @@ class Witness:
         return added
 
 
+@contextmanager
+def input_pipe(mode, sealed):
+    if sealed is None:
+        yield subprocess.DEVNULL if mode == "mapper" else subprocess.PIPE
+        return
+    # Make EOF deterministic: when the peer starts, the complete start
+    # is already queued and there are no open writers.
+    require(mode == "activity" and len(sealed) <= select.PIPE_BUF, "sealed-input")
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as pipe:
+        with os.fdopen(writer, "wb", buffering=0) as out:
+            require(out.write(sealed) == len(sealed), "sealed-input")
+        yield pipe
+
+
 class Program:
     def __init__(self, path, digest, witness):
         self.path = path
@@ -151,7 +170,7 @@ class Program:
         return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
 
     @contextmanager
-    def run(self, mode, args=(), *, witness=None, regular=False, caller=None):
+    def run(self, mode, args=(), *, witness=None, regular=False, caller=None, sealed=None):
         env = {} if mode == "compiler" else {MODE: mode}
         if mode == "activity":
             env[SETTING] = str(witness)
@@ -163,10 +182,11 @@ class Program:
                 require(stat.S_IMODE(cwd.stat().st_mode) == 0o700
                         and not any(cwd.iterdir()), "private-scratch")
             require(self._identity() == self.identity, "stage-changed")
-            with tempfile.TemporaryFile(dir=temp) as output, tempfile.TemporaryFile(dir=temp) as err:
+            with (tempfile.TemporaryFile(dir=temp) as output, tempfile.TemporaryFile(dir=temp) as err,
+                  input_pipe(mode, sealed) as source):
                 proc = subprocess.Popen(
                     [str(self.path), *args], cwd=cwd, env=env,
-                    stdin=subprocess.DEVNULL if mode == "mapper" else subprocess.PIPE,
+                    stdin=source,
                     stdout=output if regular else subprocess.PIPE,
                     stderr=err if mode == "cli" else subprocess.DEVNULL,
                     start_new_session=True, close_fds=True, umask=0o077,
@@ -236,6 +256,8 @@ class Job:
         self.data = bytearray()
         self.eof = False
         self.first_ms = None
+        self.first_size = None
+        self.last_ms = None
         self.rewritten = False
         self.survivors = set()
         self.escaped = set()
@@ -325,8 +347,11 @@ class Job:
             self.eof = not block
         self.data.extend(block)
         require(len(self.data) <= self.maximum, "capture-bound")
-        if self.first_ms is None and block:
-            self.first_ms = time.time_ns() // 1_000_000
+        if block:
+            self.last_ms = time.time_ns() // 1_000_000
+            if self.first_ms is None:
+                self.first_ms = self.last_ms
+                self.first_size = len(block)
         return bool(block)
 
     def await_frame(self, offset=0):
@@ -347,7 +372,8 @@ class Job:
             require(self.alive(), "missed-cut")
             os.killpg(self.pid, signal.SIGKILL)
         while self.alive():
-            if not self._read():
+            self._tick()
+            if kill or not self._read():
                 time.sleep(0.001)
         if not kill:
             self.survivors = children() - {self.pid}
@@ -364,7 +390,7 @@ class Job:
                               or os.pread(fd, self.maximum + 1, 0) != self.data)
         else:
             require(self.eof, "stdout-end")
-        if hasattr(self, "capacity"):
+        if hasattr(self, "capacity") and not kill:
             require(len(self.data) > self.capacity, "pressure-size")
         self.stderr = os.pread(self.err.fileno(), 65537, 0)
         return self.proc.returncode, bytes(self.data), self.stderr
