@@ -1,0 +1,62 @@
+namespace roles
+
+priv const DIRECTORY: i32 = 720896 // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+priv const REMOVEDIR: i32 = 512
+
+priv struct Scratch { parent: i32, name: str, fd: i32 }
+
+priv fn scratch(parent: i32) -> Scratch needs { Os } fails { stage.Error } {
+    let nonce: Vec<u8> = Vec.filled(16, 0)
+    if Os.random(mut nonce) != 16 { fail io() }
+    let id = std.enc.hex_str(nonce)
+    let name = "wharfie-map-$id"
+    let previous = Os.mask(63)
+    let created = Os.mkdir(parent, name, 448) // 0700, exclusive
+    let _ = Os.mask(previous)
+    if created != 0 { fail io() }
+    let fd = private_fd(Os.open(parent, name, DIRECTORY))
+    if fd < 0 {
+        let _ = Os.unlink(parent, name, REMOVEDIR)
+        fail io()
+    }
+    Scratch { parent, name: move name, fd }
+}
+
+// Only after confirmed reap. Treat names as bytes; unlink even a dangling
+// symlink itself. Only an opened O_NOFOLLOW directory can be descended into.
+priv fn empty(dir: i32, depth: u64) -> bool needs { Os } {
+    if depth == 0 { return false }
+    let copy = Os.open(dir, ".", DIRECTORY)
+    if copy < 0 { return false }
+    let stream = Os.stream(copy)
+    if stream == 0 {
+        let _ = Os.close(copy)
+        return false
+    }
+    defer { let _ = Os.finish(stream) }
+    let name: Vec<u8> = Vec.filled(256, 0)
+    loop {
+        let n = Os.next(stream, mut name)
+        if n < 0 { return false }
+        if n == 0 { return true }
+        if name[0] == '.' && (n == 1 || (n == 2 && name[1] == '.')) { continue }
+        let leaf = name[0..n.to_u64()]
+        if Os.unlink(dir, leaf, 0) == 0 { continue }
+        let child = Os.open(dir, leaf, DIRECTORY)
+        if child < 0 { return false }
+        let cleared = empty(child, depth - 1)
+        if Os.close(child) != 0 || !cleared || Os.unlink(dir, leaf, REMOVEDIR) != 0 { return false }
+    }
+}
+
+priv fn remove(s: Scratch) -> bool needs { Os } {
+    let dev: u64 = 0
+    let ino: u64 = 0
+    let current_dev: u64 = 0
+    let current_ino: u64 = 0
+    if !empty(s.fd, 64) { return false }
+    // AT_SYMLINK_NOFOLLOW on the final name. Never remove a replacement.
+    Os.stat(s.fd, "", AT_EMPTY_PATH, mut dev, mut ino) == 0 &&
+        Os.stat(s.parent, s.name, 256, mut current_dev, mut current_ino) == 0 &&
+        dev == current_dev && ino == current_ino && Os.unlink(s.parent, s.name, REMOVEDIR) == 0
+}
