@@ -133,10 +133,10 @@ class Fixture:
         self.pin(encode(self.d).encode())
 
     def pin(self, data):
+        self.env = {"WHARFIE_PORTABLE_DESCRIPTOR": str(self.file), PIN: digest(data)}
         self.file.unlink(missing_ok=True)
         self.file.write_bytes(data)
         self.file.chmod(0o400)
-        self.env = {"WHARFIE_PORTABLE_DESCRIPTOR": str(self.file), PIN: digest(data)}
 
     def command(self, root, mode, name="check", path=None, workflow="check", raw=None, replace=None):
         argv = [self.engine, mode, name]
@@ -150,6 +150,26 @@ class Fixture:
         argv, env = self.command(root, mode, **kw)
         proc = subprocess.run(argv, env=env, capture_output=True, timeout=TIMEOUT)
         return result(mode, proc.returncode, proc.stdout, proc.stderr, error)
+
+    def trace(self, root, mode, *, error=None, **kw):
+        # Never print the trace. Verify actual open flags even when a write
+        # would leave no lasting change (SQLite recovery or transient files).
+        argv, env = self.command(root, mode, **kw)
+        target = self.base / "calls"
+        command = [shutil.which("strace"), "-f", "-qq", "-yy", "-s", "512",
+                   "-e", "trace=%file,flock,fsync,fdatasync", "-o", target, *argv]
+        proc = subprocess.run(command, env=env, capture_output=True, timeout=TIMEOUT)
+        out = result(mode, proc.returncode, proc.stdout, proc.stderr, error)
+        lines = target.read_text().splitlines()
+        target.unlink()
+        assert len([s for s in lines if "execve(" in s or "execveat(" in s]) == 1
+        calls = [s for s in lines if str(root) in s]
+        if error in ("INTEGRITY", "DESCRIPTOR", "UNSUPPORTED"):
+            assert not calls, mode
+        elif error or mode == "inspect":
+            for token in ("O_CREAT", "O_WRONLY", "O_RDWR", "O_TMPFILE", " linkat(", " unlink", " rename"):
+                assert not any(token in s for s in calls), (mode, token)
+        return out, calls
 
     def receipt(self, out, replayed=None, *, name="check", epoch=1, state="IDLE", workflow="check"):
         app, rev, run, *_ = ids(self.d, name, workflow)
@@ -214,15 +234,32 @@ def check(f, root, path):
 
 def basic(f):
     root = private(f.base / "basic")
-    f.call(root, "inspect", error="NOT_FOUND")
+    f.trace(root, "inspect", error="NOT_FOUND")
     f.call(root, "start", path="relative", error="MAPPER")
     assert not contents(root)
-    f.start(root, f.p)
+    out, calls = f.trace(root, "start", path=f.p)
+    f.receipt(out, False)
+    # Check physical ordering on the pinned VFS and the publication path.
+    marks = ("O_TMPFILE", "fsync(", " linkat(", f"<{root}>) = 0", f"{DB}-journal>",
+             f"{DB}>)", f'unlink("{root}/{DB}-journal")')
+    pos = 0
+    for i, mark in enumerate(marks):
+        while pos < len(calls):
+            line = calls[pos]
+            pos += 1
+            if mark in line and (i not in (3, 4, 5) or "sync(" in line) and " = -1" not in line:
+                break
+        else:
+            raise AssertionError(("publication or commit order", i))
+    assert any("flock(" in s and "LOCK_EX" in s for s in calls)
     check(f, root, f.p)
     before = contents(root)
+    out, _ = f.trace(root, "inspect")
+    f.receipt(out)
     f.start(root, f.p, True)
     f.call(root, "start", path=f.q, error="CONFLICT")
     assert before == contents(root)
+    print("strace: anonymous image, sync/link/directory sync, journal sync/DB sync/unlink, no dispatch")
     print("Cold read, immutable request, exact replay and changed-input conflict passed")
 
 
@@ -379,13 +416,115 @@ def other_revision(f, root):
     assert a[2] == b[2] and a[1] != b[1] and a[3] != b[3]
     f.pin(encode(changed).encode())
     before = contents(root)
-    f.call(root, "inspect", error="WRONG_STORE")
+    f.trace(root, "inspect", error="WRONG_STORE")
     assert before == contents(root)
-    f.call(root, "start", path=f.q, error="WRONG_STORE")
+    f.trace(root, "start", path=f.q, error="WRONG_STORE")
     assert before == contents(root)
     f.call(root, "start", raw="{", error="WRONG_STORE")
     assert before == contents(root)
     f.pin(encode(f.d).encode())
+
+
+def validation(f):
+    root = private(f.base / "validation")
+    raw = encode(f.d).encode()
+
+    def refuse(data, code="DESCRIPTOR"):
+        f.pin(data)
+        f.trace(root, "inspect", error=code)
+        f.trace(root, "start", path=f.p, error=code)
+        assert not contents(root)
+
+    # The trusted pin and both native payloads are checked on the very
+    # process which would mutate the database. Verify precedence by syscall.
+    handler = f.stage / "handler"
+    handler.chmod(0o700)
+    changed = handler.read_bytes() + b"x"
+    handler.write_bytes(changed)
+    handler.chmod(0o500)
+    refuse(raw, "INTEGRITY")
+    d = deepcopy(f.d)
+    d["payloads"]["handler"] = dict(bytes=len(changed), sha256=digest(changed))
+    f.pin(encode(d).encode())
+    f.env[PIN] = digest(raw)
+    f.trace(root, "start", path=f.p, error="INTEGRITY")
+    handler.unlink()
+    shutil.copyfile(ENGINE.with_name("handler"), handler)
+    handler.chmod(0o500)
+    d = deepcopy(f.d)
+    d["payloads"]["engine"]["sha256"] = "0" * 64
+    refuse(encode(d).encode(), "INTEGRITY")
+    refuse(encode(dict(f.d, engine="rust")).encode(), "INTEGRITY")
+    refuse(encode(dict(f.d, descriptorVersion=2)).encode())
+    refuse(encode(dict(f.d, workloads=[])).encode())
+    for key in ("operatorVersion", "protocolVersion", "processVersion"):
+        d = deepcopy(f.d)
+        d["contract"][key] = 2
+        refuse(encode(d).encode())
+    d = deepcopy(f.d)
+    d["contract"]["roles"]["mapper"] = "engine"
+    refuse(encode(d).encode())
+    d = deepcopy(f.d)
+    d["contract"]["profile"] = "local.v1"
+    refuse(encode(d).encode(), "UNSUPPORTED")
+    refuse(encode(dict(d, workloads=[])).encode())
+    d = deepcopy(f.d)
+    d["contract"]["capabilities"][1] = "signals"
+    refuse(encode(d).encode(), "UNSUPPORTED")
+    d["contract"]["workflows"]["check"]["steps"][1]["id"] = "capture"
+    refuse(encode(d).encode())
+    probes = json.loads((CONTRACT / "schedules.json").read_bytes())["probes"]
+    for replacement in probes["descriptor-01"]["contract"].values():
+        d = deepcopy(f.d)
+        d["contract"].update(replacement)
+        refuse(encode(d).encode())
+    print("Pre-store validation: payloads, stale pin, versions, roles, unknown fields, feature precedence and order")
+
+    d = deepcopy(f.d)
+    d["contract"]["workflows"]["check"]["steps"][0]["input"] = dict(kind="literal", value=None)
+    prefix, tail = encode(d).encode().split(b"null")
+    vectors = CONTRACT / "vectors"
+    rejected = sorted((vectors / "reject").glob("*.raw"))
+    assert len(rejected) == 14
+    for p in rejected:
+        refuse(prefix + p.read_bytes() + tail)
+    refuse((vectors / "reject/duplicate.raw").read_bytes())
+    refuse(b"\xef\xbb\xbf" + raw)
+    refuse(raw + b"[]")
+    answers = (vectors / "canonical.raw").read_bytes().split(b"\n")
+    inputs = [(s, (vectors / f"{s}.raw").read_bytes(), answers[i]) for s, i in
+              (("order", 11), ("order-equivalent", 11), ("escapes", 12))]
+    for label, literal, expected in inputs + [("numbers", b"[1.0,1e2,1.50]", b"[1,100,1.5]")]:
+        store = private(f.base / label)
+        f.pin(prefix + literal + tail)
+        f.call(store, "inspect", error="NOT_FOUND")
+        assert not contents(store)
+        first = json.loads(f.call(store, "start", path=f.p))
+        assert first["replayed"] is False
+        data = rows(store)
+        assert data["invocations"][0][6].encode() == expected
+        assert data["receipts"][0][4] == encode({"path": f.p})
+        assert json.loads(f.call(store, "start", path=f.p)) == dict(first, replayed=True)
+        unchanged(f, store, "start", path=f.q, error="CONFLICT")
+    print("Real admission: 14 raw literal refusals, matched trailing descriptor, four exact selected values")
+
+    f.pin(raw)
+    for bad in ("{}", "null", '{"path":"/a","path":"/b"}', '{"path":"/p","extra":1}',
+                '{"path":"/a\\u0000"}', encode({"path": "/" + "a" * 4096})):
+        f.call(root, "start", raw=bad, error="MAPPER")
+    f.call(root, "start", name="bad/name", path=f.p, error="USAGE")
+    f.call(root, "start", workflow="unknown", path=f.p, error="USAGE")
+    assert not contents(root)
+    d = deepcopy(f.d)
+    d["contract"]["workflows"]["other"] = deepcopy(d["contract"]["workflows"]["check"])
+    f.d = d
+    f.pin(encode(d).encode())
+    f.start(root, f.p)
+    unchanged(f, root, "start", path=f.p, workflow="other", error="CONFLICT")
+    f.receipt(unchanged(f, root, "start", raw=' { "path" : ' + encode(f.p).replace("/", "\\/") + " } "), True)
+    f.d = json.loads(raw)
+    f.pin(raw)
+    print("Invalid mapped values fail before publication; canonical spelling replays, changed workflow conflicts")
 
 
 def unchanged(f, root, mode, **kw):
@@ -482,11 +621,153 @@ def owners(f):
     print("Replacement of DRAINING and ACTIVE: stale process fenced, receipts fixed through IDLE 4 and offline 5")
 
 
+def mutate(root, sql, args=()):
+    # Driver writes only to disposable, cold corruption fixtures.
+    with closing(sqlite3.connect((root / DB).as_uri() + "?mode=rw", uri=True)) as db:
+        with db:
+            db.execute(sql, args)
+
+
+def roots(f):
+    missing = f.base / "absent"
+    f.trace(missing, "inspect", error="NOT_FOUND")
+    assert not missing.exists()
+    source = f.base / "basic"
+    before = contents(source)
+    other_revision(f, source)
+
+    def wrong(root):
+        image = contents(root)
+        f.trace(root, "inspect", error="WRONG_STORE")
+        assert contents(root) == image
+        f.trace(root, "start", path=f.q, error="WRONG_STORE")
+        assert contents(root) == image
+
+    names = ["applications/steady-file/state/control", "applications/steady-file/state/application-state",
+             "rust-demo/control.sqlite3", "unknown", "marker.partial", DB, DB + "-journal"]
+    names += [f"{p}/{kind}-steady-file.sqlite3" for p in ("rust-demo", "wharfie") for kind in ("app", "state")]
+    for i, name in enumerate(names):
+        root = private(f.base / f"legacy-{i}")
+        leaf = root / name
+        leaf.parent.mkdir(parents=True, exist_ok=True)
+        leaf.write_bytes(b"incomplete")
+        leaf.chmod(0o600)
+        wrong(root)
+    for field, value in (("engine", "rust"), ("app", "different"), ("revision", "old"),
+                         ("schema_id", "blood.m1.0"), ("phase", "PENDING")):
+        root = shutil.copytree(source, f.base / f"foreign-{field}")
+        mutate(root, f"UPDATE binding SET {field}=?", (value,))
+        wrong(root)
+    for i, sql in enumerate(("PRAGMA user_version=2", "DROP INDEX eligible",
+                             "INSERT INTO binding SELECT * FROM binding", "CREATE TABLE unknown(x)")):
+        root = shutil.copytree(source, f.base / f"schema-{i}")
+        mutate(root, sql)
+        wrong(root)
+    root = shutil.copytree(source, f.base / "ambiguous")
+    (root / ".foreign").touch()
+    wrong(root)
+    linked = private(f.base / "linked")
+    (linked / DB).symlink_to(source / DB)
+    wrong(linked)
+    (linked / DB).unlink()
+    os.link(source / DB, linked / DB)
+    wrong(linked)
+    (linked / DB).unlink()
+    alias = f.base / "alias"
+    alias.symlink_to(source, target_is_directory=True)
+    wrong(alias)
+    assert contents(source) == before
+    print("Read-only WRONG_STORE: Node and Cargo families, unknown, partial, mixed, links, binding and physical schema")
+
+    # Constrain first-use arrival order only after both live processes have
+    # preflighted the same empty directory under their distinct stage pins.
+    other = Fixture(private(f.base / "revision"))
+    other.d["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = 60000
+    other.pin(encode(other.d).encode())
+    for i, (winner, loser) in enumerate(((f, other), (other, f))):
+        root = private(f.base / f"competing-{i}")
+        with paused(winner, root, "race", "before-initialization") as p, \
+                paused(loser, root, "race", "before-initialization") as q:
+            assert not contents(root)
+            go(p)
+            winner.receipt(finish(p, "race"), False)
+            image = contents(root)
+            go(q)
+            finish(q, "race", "WRONG_STORE")
+            assert image == contents(root)
+        check(winner, root, winner.p)
+    root = private(f.base / "new-member")
+    with paused(f, root, "before-publication", "root-before-publication") as p:
+        (root / "foreign").touch()
+        image = contents(root)
+        go(p)
+        finish(p, "before-publication", "WRONG_STORE")
+        assert image == contents(root)
+    print("Competing Blood revisions: both winner orders; changed pre-publication membership refused")
+
+
+def corruption(f):
+    source = f.base / "basic"
+    before = contents(source)
+    data = rows(source)
+    app, rev, run, plan, cont, inv = ids(f.d)
+    sibling = identity("wharfie:workflow-continuation:v1", "wfc",
+                       dict(planId=plan, runId=run, stepId="verify", stepIndex=0))
+    swapped = identity("wharfie:workflow-timer:v1", "wfi",
+                       dict(runId=run, stepId="capture", stepIndex=0, activityId="capture", continuationId=cont))
+    assert sibling != cont and swapped != inv
+    old = data["acquisitions"][0][1]
+    different = digest(old.encode())
+    assert old != different
+    changes = [
+        ("events", "seq", 2), ("events", "txn", 2), ("events", "kind", "CLAIMED"),
+        ("events", "epoch", 2), ("events", "session", different), ("events", "observed", 0),
+        ("events", "body", "{}"), ("events", "seal", "0" * 64),
+        ("receipts", "input", encode(dict(path=f.q))), ("receipts", "caller", "{}"),
+        ("receipts", "name", "other"), ("receipts", "workflow", "other"), ("receipts", "request", "{}"),
+        ("receipts", "session_digest", different[::-1]), ("receipts", "session", different),
+        ("receipts", "epoch", 2), ("receipts", "event_seal", "0" * 64),
+        ("runs", "head", 2), ("runs", "app", app + "-other"), ("runs", "revision", rev + "\0"),
+        ("plans", "definition", "{}"), ("plans", "plan", plan + "\0"),
+        ("cursors", "continuation", sibling), ("cursors", "disposition", "ACTIVITY_RUNNING"),
+        ("cursors", "ordinal", 1), ("cursors", "invocation_status", None),
+        ("invocations", "invocation", swapped), ("invocations", "input", encode(dict(path=f.q))),
+        ("invocations", "generation", 1), ("invocations", "digest", "0" * 64),
+        ("work", "target", swapped), ("work", "head", 2), ("work", "kind", "RECOVERY"),
+        ("work", "due", 0), ("work", "continuation", sibling),
+        ("authority", "epoch", 2), ("authority", "session", different),
+        ("acquisitions", "session", different),
+    ]
+    mutations = [(f"UPDATE {t} SET {col}=?", (value,)) for t, col, value in changes]
+    mutations += [(f"DELETE FROM {t}", ()) for t in data if t != "binding"]
+    mutations += [
+        ("INSERT INTO work SELECT 'orphan',app,revision,head,continuation,kind,target,due FROM work", ()),
+        ("INSERT INTO events SELECT run,2,txn,kind,observed,epoch,session,step,ordinal,body,seal FROM events", ()),
+        ("INSERT INTO invocations SELECT run,?,activity,step,ordinal,continuation,input,digest,status,generation FROM invocations", (swapped,)),
+    ]
+    for i, (sql, args) in enumerate(mutations):
+        root = shutil.copytree(source, f.base / f"copy-{i}")
+        assert rows(root) == data
+        mutate(root, sql, args)
+        assert rows(root) != data, i
+        image = contents(root)
+        for mode, kw in (("inspect", {}), ("audit", {}), ("start", dict(path=f.p)),
+                         ("start", dict(name="unrelated", path=f.q))):
+            f.call(root, mode, error="INTEGRITY", **kw)
+            assert contents(root) == image, i
+        assert contents(source) == before
+    check(f, source, f.p)
+    print(f"{len(mutations)} isolated corrupt copies: inspect, private audit, replay and unrelated admission refused unchanged")
+
+
 if __name__ == "__main__":
     check_bundle()
     with TemporaryDirectory() as tmp:
         fixture = Fixture(Path(tmp))
         basic(fixture)
+        validation(fixture)
         races(fixture)
         cuts(fixture)
         owners(fixture)
+        roots(fixture)
+        corruption(fixture)

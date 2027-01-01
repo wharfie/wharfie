@@ -7,7 +7,7 @@ on:
       - '.github/workflows/blood-ledger.yml'
       - 'engines/blood/ledger/**'
       - 'engines/blood/stage/lib/**'
-      - 'engines/blood/codec/lib/**'
+      - 'engines/blood/codec/**'
       - 'experiments/blood-runtime/toolchain/**'
       - 'conformance/v1/*'
       - 'conformance/v1/vectors/**'
@@ -16,7 +16,7 @@ on:
       - '.github/workflows/blood-ledger.yml'
       - 'engines/blood/ledger/**'
       - 'engines/blood/stage/lib/**'
-      - 'engines/blood/codec/lib/**'
+      - 'engines/blood/codec/**'
       - 'experiments/blood-runtime/toolchain/**'
       - 'conformance/v1/*'
       - 'conformance/v1/vectors/**'
@@ -55,5 +55,7 @@ jobs:
           fi
       - name: Build Blood and link the verified SQLite amalgamation
         run: bash engines/blood/ledger/build.sh "$RUNNER_TEMP/blood"
+      - name: Check the same codec against the fixed identities and raw bytes
+        run: python3 -I engines/blood/codec/checks.py "$RUNNER_TEMP/blood/vectors" conformance/v1
       - name: Verify ownership, concurrent admission, fences and process death
         run: python3 -I -u engines/blood/ledger/trials.py "$RUNNER_TEMP/blood/engine" conformance/v1
