@@ -257,8 +257,8 @@ def blood_example(t, version=3):
         table("work", "run app revision head continuation kind target due", "run", nullable="due")
         db.execute("CREATE INDEX eligible ON work(app,revision,kind,due,run)")
         if version == 3:
-            table("attempts", "run invocation attempt generation epoch fence fence_digest status start start_digest",
-                  "run,invocation,generation", nullable="start start_digest")
+            table("attempts", "run invocation attempt generation epoch fence fence_digest status start start_digest settlement",
+                  "run,invocation,generation", nullable="start start_digest settlement")
             table("settlements", "run attempt transcript exit start_digest frames_digest terminal_digest raw_digest",
                   "run,attempt", nullable="exit")
             table("timers", "run continuation timer scheduled due fired", "run", nullable="fired")
@@ -516,9 +516,9 @@ def blood_execution(t):
         db.execute("INSERT INTO acquisitions VALUES(2,?,'WORKER','IDLE',NULL,NULL)", (session,))
         db.execute("UPDATE runs SET head=4")
         db.execute("UPDATE invocations SET generation=1,status=?", (call,))
-        db.execute("INSERT INTO attempts VALUES(?,?,?,1,2,?,?,?,?,?)",
+        db.execute("INSERT INTO attempts VALUES(?,?,?,1,2,?,?,?,?,?,?)",
                    (ids.run, ids.inv[0], ids.attempt(0), fence, claim["fenceDigest"],
-                    outcome, json_text(start), masked))
+                    outcome, json_text(start), masked, json_text(proof) if waiting else None))
         seal, = db.execute("SELECT seal FROM events").fetchone()
         for seq, (kind, body, extra) in enumerate([
                 ("CLAIMED", claim, ""), ("STARTED", claim, masked),
@@ -656,6 +656,8 @@ class BloodMembership(unittest.TestCase):
                  "terminal_digest,raw_digest FROM settlements",),
                 ("UPDATE settlements SET transcript=?,raw_digest=?", raw[:-1], sha(raw[:-1])),
                 ("UPDATE settlements SET exit=NULL",),
+                ("UPDATE attempts SET settlement=NULL",),
+                ("UPDATE attempts SET settlement=json_set(settlement,'$.leaderExitCode',1)",),
                 ("UPDATE settlements SET start_digest=terminal_digest",),
                 ("UPDATE settlements SET frames_digest=terminal_digest",),
                 ("UPDATE attempts SET start=start||' '",),
@@ -710,6 +712,7 @@ class BloodMembership(unittest.TestCase):
                     ("UPDATE receipts SET request='effect-request'",),
                     ("UPDATE acquisitions SET drain_id='effect-1' WHERE epoch=2",),
                     ("UPDATE attempts SET start=CAST(? AS TEXT)", raw),
+                    ("UPDATE attempts SET settlement='{}'",),
                     ("INSERT INTO settlements SELECT run,attempt,?,NULL,'','','','' FROM attempts", raw),
                     ("INSERT INTO outputs VALUES('hidden','effect-1',0,'{}','')",),
                     ("UPDATE events SET seal=replace(seal,substr(seal,66),'effect-1') WHERE seq=4",),
@@ -750,7 +753,9 @@ class BloodMembership(unittest.TestCase):
             for withheld in (False, True):
                 facts = guard_receipt(app, raw, withheld=withheld)
                 os.setxattr(path, "user.wharfie.guard", canonical(facts))
-                self.assertTrue(attached_exit(fd, app, raw))
+                self.assertTrue(attached_exit(fd, app, raw, withheld=withheld))
+                with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
+                    attached_exit(fd, app, raw, withheld=not withheld)
             for key, value in (("pid", 315), ("status", False), ("empty", False), ("truncated", True),
                                ("sent", 1), ("received", 0), ("sha256", "0"*64), ("groupExited", False),
                                ("stdoutEnded", False), ("groupAt", "0"), ("eof", 1), ("eligible", True),
@@ -760,11 +765,11 @@ class BloodMembership(unittest.TestCase):
                 with self.subTest(key=key):
                     os.setxattr(path, "user.wharfie.guard", canonical(dict(facts, **{key: value})))
                     with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
-                        attached_exit(fd, app, raw)
+                        attached_exit(fd, app, raw, withheld=True)
             os.setxattr(path, "user.wharfie.guard", canonical(facts))
             path.write_bytes(raw[:-1] + b"!")
             with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
-                attached_exit(fd, app, raw)
+                attached_exit(fd, app, raw, withheld=True)
 
 
 if __name__ == "__main__":

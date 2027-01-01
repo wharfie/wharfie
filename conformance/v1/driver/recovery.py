@@ -210,7 +210,7 @@ def finish_app(t, app, files=None):
     raw = t.history.physical(t.observer, [0])
     if files is not None:
         source = files.match(app, raw, retained="guard-evidence")
-        files.exit_facts(app, source, raw)
+        files.exit_facts(app, source, raw, withheld=t.trial == "owner-exit-unconfirmed")
         t.note("guard-evidence", transcript=True, separateExitFacts=True)
     for child in t.observer.helpers:
         require(t.observer.exits.get(child.pid) == 0 and

@@ -145,12 +145,12 @@ class Transcripts(EntryAudit):
             self.retained(fd, retained)
         return fd
 
-    def exit_facts(self, app, source, raw):
+    def exit_facts(self, app, source, raw, *, withheld):
         # Accept a guard-written receipt or facts attached to the exact
         # guard-written transcript. Neither can be inferred from waitpid.
         receipts = [fd for fd, data in self.candidates(app, 1, 4096)
                     if fd != source and exit_record(data)]
-        if attached_exit(source, app, raw):
+        if attached_exit(source, app, raw, withheld=withheld):
             receipts.append(source)
         require(len(receipts) == 1, "guard-exit-evidence")
         self.retained(receipts[0], "guard-exit-evidence")
