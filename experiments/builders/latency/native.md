@@ -70,8 +70,9 @@ sealed-card and patch behavior.
    from a seeded request or reuse a service name with altered policy.
 2. Use the same client bytes and worktree edits in each mode. In each tree
    introduce the intended `words.lun()` E0599, then fix it. Vary a harmless
-   comment per tree and pair. Start both trees together for each edit; join
-   both before advancing. Edits 0 and 1 are initial. Edits 2–11 are the
+   comment per tree and pair so each edit has a distinct source digest
+   within the trial. Start both trees together for each edit; join both
+   before advancing. Edits 0 and 1 are initial. Edits 2–11 are the
    minimum warm cohort. Warm means repeated **requests**, not persistent
    writable workspaces. Each check gets new writable state.
 3. Enable [private timing](../registered-check.md#optional-private-timing-v1)
@@ -174,6 +175,9 @@ For an independently observed reference and charges, add `--baseline FILE`,
   equal `totalComputeMicros` in millionths of a dollar. Report separately
   observed `storage`, `network` and `logs` in `otherMicros`; omit the object
   when unknown. A rate, quota reservation or estimate is not a bill.
+  The report shows the bill's allocation separately. Cost per useful edit
+  and its target require matching diagnostic identities and delivery times
+  for all broken edits, including the initial pair.
 
 Targets: warm p90 diagnostic ≤5 s, completion ≤10 s, warm CPU reduction
 ≥80%, and total observed compute ≤$0.05 per useful edit including the

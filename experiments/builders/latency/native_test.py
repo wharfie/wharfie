@@ -197,6 +197,27 @@ class RegisteredTrials(unittest.TestCase):
         del row['native']['diagnosticDigest']
         self.assertEqual(self.report()['qualification'], 'pending')
 
+    def test_cost_per_useful_edit_needs_verified_delivery_in_both_cohorts(self):
+        for row in (self.cold['edits'][0], self.cold['edits'][4]):
+            for section, key in ((row, 'diagnosticUs'), (row['native'], 'diagnosticDigest')):
+                with self.subTest(edit=row['edit'], key=key), patch.dict(section, {key: None}):
+                    mode = self.report()['modes']['cold']
+                    self.assertEqual(mode['computeMicros']['total'], 1_200_000)
+                    self.assertIsNone(mode['computeMicrosPerUsefulEdit'])
+                    self.assertIsNone(mode['targets']['compute'])
+
+    def test_matching_controls_cannot_substitute_a_repeat_for_the_second_tree(self):
+        for trial in self.trials:
+            first, second = trial['edits'][:2]
+            source = first['sourceDigest']
+            for record in (second, second['plan'], second['native'], second['admit'], second['execute']):
+                record['sourceDigest'] = source
+            second['check']['source'] = source
+            second['native']['receiptDigest'] = n.sha(n.encode_sorted(second['check']))
+        self.local['edits'][1]['sourceDigest'] = self.local['edits'][0]['sourceDigest']
+        with self.assertRaisesRegex(ValueError, 'repeated source'):
+            self.report()
+
     def test_serial_or_unobserved_local_reference_cannot_qualify(self):
         row = self.local['edits'][1]
         with patch.dict(row, cpuUs=None):

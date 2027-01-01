@@ -380,6 +380,9 @@ def paired(trial, min_pairs=5):
     rows = trial['edits']
     if len(rows) % 4 or len(rows) < 4 * (min_pairs + 1) or trial.get('complete') is not True:
         return False
+    # The tree/pair comment distinguishes real edits even if a driver
+    # mistakenly launches fresh IDs against the same checkout twice.
+    require(len({r['sourceDigest'] for r in rows}) == len(rows), 'repeated source in paired workload')
     return concurrent(rows)
 
 
@@ -509,7 +512,11 @@ def report(trials, bills=None, baseline=None):
         detail['baseline'] = sha(encode_sorted(baseline)) if baseline else None
         remote = (sum(r['cpuUs'] for r in warm.values())
                   if all(r.get('cpuUs') for r in warm.values()) else None)
-        detail['computeMicrosPerUsefulEdit'] = total / len(cells) if total else None
+        # Keep the observed allocation, but do not count an unverified or
+        # undelivered diagnostic as a useful edit, including the initial pair.
+        priced = total is not None and matched and all(
+            detail[cohort]['diagnosticUs'] is not None for cohort in ('initial', 'warm'))
+        detail['computeMicrosPerUsefulEdit'] = total / len(cells) if priced else None
         detail['computeMicros'] = None if total is None else dict(
             total=total, useful=sum(bill['computeMicros'].values()), **bill['wasteMicros'])
         detail['otherMicros'] = bill.get('otherMicros') if bill else None
@@ -523,7 +530,7 @@ def report(trials, bills=None, baseline=None):
                                  completion=target('completionUs', 10_000_000),
                                  stretch=target('orchestrationUs', 2_000_000),
                                  cpu=remote * 5 <= local if remote and local else None,
-                                 compute=total <= 50_000 * len(cells) if total else None)
+                                 compute=total <= 50_000 * len(cells) if priced else None)
         ready &= (all(detail['initial'].values()) and all(detail['warm'].values())
                   and all(v is not None for v in detail['targets'].values()))
     if ready:
