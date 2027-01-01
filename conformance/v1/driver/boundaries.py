@@ -1,10 +1,11 @@
 """Rejections, real admission deaths and whole-decision order controls."""
 from copy import deepcopy
+import fcntl
 import os
 
 from contract import MIB, SCHEDULES, SUITE, TRIALS, WATCHDOG, canonical, measured, require, same, sha
 from oracle import current, document
-from processes import Command, unresolved
+from processes import Command, EntryAudit, thread_group, unresolved
 from trial import HISTORY, auth, contents, create, fresh, layout
 
 
@@ -267,12 +268,45 @@ def race(t, conflict, *, peer_first=None):
     t.mark("inspect-ready")
 
 
+def root_exclusive(info, pid, args):
+    return (args[1] == fcntl.LOCK_EX and
+            os.path.samestat(info, os.stat(f"/proc/{pid}/fd/{args[0]}")))
+
+
+def healthy_layout(t):
+    """Observe publication and admission separately on one unarmed first use."""
+    with fresh(t.build, t.case, t.trial) as reference:
+        root = reference.root
+        info = root.stat()
+        owner = published = None
+        close, flock = 3, 73  # Linux x86_64
+
+        def check(pid, number, args):
+            nonlocal owner, published
+            if published is not None:
+                return
+            if owner is None:
+                if number == flock and root_exclusive(info, pid, args):
+                    owner = thread_group(pid), args[0]
+            elif (args[0] == owner[1] and (number == close or args[1] == fcntl.LOCK_UN)
+                  and thread_group(pid) == owner[0]):
+                # Both engines must finish publishing before releasing the
+                # root lock. Admission itself may legitimately add members.
+                require(os.path.samestat(info, os.stat(f"/proc/{pid}/fd/{args[0]}")), "root-lock")
+                published = layout(contents(root))
+
+        reference.check()
+        reference.write("A")
+        reference.admitted(reference.call("start", audit=EntryAudit((close, flock), check)))
+        reference.inspect()
+        admitted = layout(contents(root))
+        require(published and admitted, "empty-publication")
+        return published, admitted
+
+
 def admission(t, after, root):
     if root:
-        with fresh(t.build, t.case, t.trial) as reference:
-            reference.admit()
-            membership = layout(contents(reference.root))
-            require(membership, "empty-publication")
+        membership, admitted = healthy_layout(t)
     t.write("A", record=False)
     cut = ("root-before-publication", "root-published")[after] if root else (
         "admission-before-commit", "admission-committed")[after]
@@ -282,6 +316,12 @@ def admission(t, after, root):
     same(epoch, None if root else 1, "first-admission-epoch")
     require(not cmd.out and not cmd.err, "premature-reply")
     t.mark("start-to-cut")
+    if root and after:
+        # A reader or the next matching start could hide a second store.
+        # Compare the actual paused publication before either can run.
+        published = contents(t.root)
+        require(layout(published) == membership, "publication-membership")
+        t.note("publication-membership", members=len(published))
     cmd.kill()
     t.finish(cmd, expected=-9)
     t.observer.mapped_by(cmd, t.path)
@@ -297,11 +337,12 @@ def admission(t, after, root):
         t.conflict()
     else:
         files = contents(t.root)
+        if root and after:
+            require(files == published, "publication-changed")
         snapshot = t.snapshot()
         require(snapshot["store"] in (None, t.history.store), "admission-store")
         if root:
             same(snapshot["store"], t.history.store if after else None, "root-published")
-            require(not after or files, "empty-publication")
         same(snapshot, dict(store=snapshot["store"], observationVersion=1, authority=None,
                             runs=[], work=[], holds=[]), "admission-rollback")
         t.call("inspect", expected=3, error="NOT_FOUND")
@@ -313,7 +354,7 @@ def admission(t, after, root):
             t.select_other()
         t.admitted(t.call("start"))
         if root:
-            require(layout(contents(t.root)) == membership, "publication-membership")
+            require(layout(contents(t.root)) == admitted, "publication-membership")
         t.mark("start" if root else "start-Q")
         if not root:
             t.replay("replay-Q")
