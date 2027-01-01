@@ -61,6 +61,7 @@ priv fn drain_control(control: i32, mut a: Attempt) needs { Os } {
         } else if n == 1 && !a.ack && a.writer >= 0 && (byte.to_str() ?? "") == "A" {
             let _ = Os.close(a.writer)
             a.writer = -1
+            if !save(c"abandoned", "1") { a.failed = true }
         } else if n != -4 {
             a.failed = true
             return
@@ -89,14 +90,25 @@ priv fn authorized(mut a: Attempt) -> bool needs { Os } {
 priv fn interrupt(mut a: Attempt, can_cancel: bool) needs { Os } {
     if a.interrupt != .None { return }
     let requested = can_cancel && a.ack && authorized(mut a)
-    // Sample acceptance only after verifying durable intent. Expiry wins ties.
-    let now = Os.ms(0)
+    // Anchor before reading wall time: a deschedule between samples can
+    // shorten grace, never move its end later. Never rearm a latched stop.
+    let gap = can_cancel && exists(c"sample-gap") && exists(c"resume-check") && !exists(c"resume-sample")
     let mono = Os.ms(1)
+    if gap && (!save(c"between-clocks", "1") || !await_file(c"resume-sample")) {
+        a.failed = true
+        return
+    }
+    let now = Os.ms(0)
+    if mono < 0 || now < 0 {
+        a.failed = true
+        return
+    }
     let grace = mono + 5000
     if now >= a.deadline {
         a.interrupt = .Expired
-        // A delayed observation must not grant a fresh grace period.
-        grace -= now - a.deadline
+        // Expiry wins ties. A forward step can consume all remaining grace.
+        let late = now - a.deadline
+        grace = if late >= 5000 { mono } else { grace - late }
     } else if requested {
         a.interrupt = .Cancel
         a.delivery = .Pending
@@ -116,14 +128,22 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
     while !a.failed && !wire.invalid {
         drain_control(control, mut a)
         if !wire.terminal {
+            let staged = a.ack && a.interrupt == .None && exists(c"hold-publication") &&
+                exists(c"published") && exists(c"request") && !exists(c"polled")
             interrupt(mut a, true)
             relay(mut a)
+            // Witness a completed authorization/delivery poll, not just a
+            // paused publisher. The driver checks the actual reader too.
+            if staged && !exists(c"authorized") && !save(c"polled", "${Os.ms(1)}") { a.failed = true }
         }
-        if Os.ms(1) > a.stop { break }
-        receive(output, mut wire, mut a, false)
+        let now = Os.ms(1)
+        if a.failed || now < 0 || now >= a.stop { break }
+        let _ = receive(output, mut wire, mut a, false)
         // Fault cut: deschedule after the clock/control checks but before
         // observing exit. The activity can finish while the guard is paused.
-        if (exists(c"hold-wait") || (wire.terminal && exists(c"hold-zero"))) && !exists(c"observe-exit") {
+        let park = exists(c"hold-wait") || (wire.terminal && exists(c"hold-zero")) ||
+            (wire.logged && exists(c"hold-log")) || (a.interrupt == .Expired && exists(c"sample-gap"))
+        if park && !exists(c"observe-exit") {
             if !save(c"before-wait", "${Os.ms(1)} ${a.stop}") || !await_file(c"observe-exit") {
                 a.failed = true
                 break
@@ -170,20 +190,25 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
             pause()
         }
     }
-    while a.empty && !wire.ended && !wire.invalid && Os.ms(1) < end {
+    // Exit uncertainty does not erase queued evidence. Drain available
+    // bytes within the same budget, but only confirmed exit makes EOF final.
+    let confirmed = a.empty
+    while !wire.ended && !wire.invalid && Os.ms(1) < end {
         let count = wire.reads
-        receive(output, mut wire, mut a, true)
+        let more = receive(output, mut wire, mut a, confirmed)
+        if !confirmed && !more { break }
         if wire.reads == count && !wire.ended { pause() }
     }
 }
 
 priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } {
-    let valid = a.ack && a.empty && !a.failed && a.exit_mono > 0 && a.term == 0 && a.leader_status == 0 &&
-        wire.terminal && wire.ended && !wire.invalid
+    let valid = a.ack && a.empty && !a.failed && a.exit_mono > 0 && a.exit_mono < a.stop &&
+        a.term == 0 && a.leader_status == 0 && wire.terminal && wire.ended && !wire.invalid
     let info = "pid=$pid deadline=${a.deadline} ack=${a.ack} lost=${a.lost} interruption=${a.interrupt} at=${a.interrupted}"
     info.push(" originMono=${a.origin} stopMono=${a.stop} exitMono=${a.exit_mono} termMono=${a.term_mono}")
     info.push(" interruptMono=${a.interrupt_mono} lastDeferredMono=${a.last_deferred}")
-    info.push(" badRequest=${a.bad_request} delivery=${a.delivery} deferred=${a.deferred} terminalAt=${wire.terminal_at}")
+    info.push(" badRequest=${a.bad_request} delivery=${a.delivery} deferred=${a.deferred}")
+    info.push(" terminalAt=${wire.terminal_at} terminalMono=${wire.terminal_mono}")
     info.push(" term=${a.term} kill=${a.killed} status=${a.leader_status} reaped=${a.reaped} empty=${a.empty}")
     info.push(" helperStatus=${a.helper_status} bytes=${wire.data.len()} reads=${wire.reads}")
     info.push(" logged=${wire.logged} terminal=${wire.terminal} ended=${wire.ended} invalid=${wire.invalid} valid=$valid")

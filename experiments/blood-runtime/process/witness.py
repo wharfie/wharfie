@@ -6,10 +6,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def mono_ms():
+    return time.monotonic_ns() // 1_000_000
 
 
 def wait_for(observe, seconds=10):
@@ -38,9 +43,19 @@ def kill_owner(owner):
     assert owner.stdout.read() == b""
 
 
+def state(pid):
+    # Observe the process without taking wait status away from the supervisor.
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+
+
 def zombie(pid):
-    # Observe exit without taking wait status away from the supervisor.
-    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    return state(pid) == "Z"
+
+
+def ignore_children():
+    # Only in the launcher's child, before exec. SIG_IGN survives both execs.
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
 
 
 def settlement(root, owner, *, start="Held", notice=0, status=0, adopted=0, decision="BLOCKED", timeout=5):
@@ -87,6 +102,9 @@ def isolated(owner, guard):
     # OPERATOR_CANARY passed by trial() visible in both processes here.
     for pid in (owner.pid, guard):
         assert Path(f"/proc/{pid}/environ").read_bytes() == b""
+        status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+        mask = int(status["SigIgn"], 16) | int(status["SigCgt"], 16)
+        assert not (mask & (1 << (signal.SIGCHLD - 1)))
     return True
 
 
@@ -104,17 +122,30 @@ def cancel(root, count=2):
         subprocess.run([executable, "cancel"], cwd=root, env={}, check=True, timeout=2)
 
 
-def interrupt_publisher(root):
+def interrupt_publisher(root, trace):
     publisher = subprocess.Popen([executable, "cancel"], cwd=root, env={})
     wait_data(root / "published")
-    publisher.kill()
-    assert publisher.wait(timeout=2) == -9
-    assert not (root / "authorized").exists() and not (root / "relayed").exists()
     request = root / "request"
     original = request.stat().st_ino, request.read_bytes()
+    polled = int(wait_data(root / "polled"))
+    assert publisher.poll() is None
+    publisher.kill()
+    assert publisher.wait(timeout=2) == -9
+    (root / "check-stdin").touch()
+    quiet = int(wait_data(root / "quiet"))
+    for name in ("authorized", "interruption", "relayed", "delivered"):
+        assert not (root / name).exists(), name
     (root / "hold-publication").unlink()
-    cancel(root)
+    retry = mono_ms()
+    assert polled <= quiet <= retry
+    cancel(root, 1)
+    wait_data(root / "delivered-at")
+    assert (root / "authorized").read_bytes() == b"1"
+    assert (root / "delivered").read_bytes() == original[1]
+    cancel(root, 1)  # replay again after the reader has the entire frame
     assert (request.stat().st_ino, request.read_bytes()) == original
+    (root / "replayed").touch()
+    trace.update(pollMono=polled, quietMono=quiet, retryMono=retry)
 
 
 def wait_data(path):
@@ -123,17 +154,21 @@ def wait_data(path):
 
 early = {"queued-s", "queued-eof", "guard-first"}
 late_zero = {"late-zero", "late-grace"}
-helpers = {"leftover", "unknown", "unknown-group", "stuck", "watchdog", "ignore", "cap", "guard-death"}
+queued = {"unknown-pipe", "unknown-file"}
+inconclusive = queued | {"unknown-group"}
+guard_failures = {"guard-death", "owner-cap"}
+helpers = guard_failures | {"leftover", "ignored-chld", "unknown", "unknown-group", "stuck", "watchdog", "ignore", "cap"}
 orphans = {"released", "partial", "unacknowledged", "finish", "between", "cancel",
            "full-cancel", "after-cancel", "stuck", "ignore", "queued-eof"}
 short = {"stuck", "cancel", "deadline", "late", "expired-release", "expired-write", "expired-launch",
-         "no-drain", "late-log", "cleanup-log", "late-grace"}
-no_entry = {"released", "partial", "expired-write", "no-drain"}
-unconfirmed = {"released", "partial", "expired-write", "unacknowledged", "guard-first"}
+         "no-drain", "late-log", "cleanup-log", "late-grace", "partial-live", "sample-gap"}
+abandoned = {"expired-write", "partial-live"}
+no_entry = abandoned | {"released", "partial", "no-drain"}
+unconfirmed = abandoned | {"released", "partial", "unacknowledged", "guard-first"}
 cancelled = {"cancel", "full-cancel", "after-cancel", "publication", "eintr", "cleanup-log", "late-grace"}
 relayed = cancelled | {"crossed", "ignore", "cap"}
-expired = {"stuck", "deadline", "late", "expired-write", "late-log"}
-eligible = {"pipe", "file", "leftover", "deadline", "publication", "queued-s", "eintr", "cleanup-log"}
+expired = abandoned | {"stuck", "deadline", "late", "late-log"}
+eligible = {"pipe", "file", "leftover", "ignored-chld", "deadline", "publication", "queued-s", "eintr", "cleanup-log"}
 
 
 def early_completion(root, case, owner, guard):
@@ -165,24 +200,62 @@ def late_exit(root, child):
     # before the leader exits zero and only then let waitid return.
     before, stop = map(int, wait_data(root / "before-wait").split())
     assert before < stop and (root / "terminal").exists()
-    wait_for(lambda: time.monotonic_ns() // 1_000_000 >= stop + 20)
+    wait_for(lambda: mono_ms() >= stop + 20)
     (root / "exit-zero").touch()
     wait_for(lambda: zombie(child))
     assert int(wait_data(root / "exiting")) >= stop
     (root / "observe-exit").touch()
 
 
-def cut(root, case, owner, guard, deadline):
+def scheduling_gap(root, waiting, resume, trace):
+    wait_data(root / waiting)
+    trace["pausedMono"] = mono_ms()
+    wait_for(lambda: mono_ms() >= trace["pausedMono"] + 1500)
+    trace["resumedMono"] = mono_ms()
+    (root / resume).touch()
+
+
+def queued_reply(root, case, child, deadline, trace):
+    assert int(wait_data(root / "first-response")) < deadline
+    if case == "sample-gap":
+        # The parent's first observation of expiry is an upper bound on
+        # the crossing. Schedule from that clock, never the guard's stop.
+        assert int(wait_data(root / "checking")) < deadline
+        wait_for(lambda: time.time_ns() // 1_000_000 >= deadline)
+        trace["expiryMono"] = mono_ms()
+        (root / "resume-check").touch()
+        scheduling_gap(root, "between-clocks", "resume-sample", trace)
+
+    # Guard has consumed only the log. Keep waitid parked until the entire
+    # terminal is buffered and the kernel independently reports a zombie.
+    trace["beforeWaitMono"] = int(wait_data(root / "before-wait").split()[0])
+    assert not (root / "sent-2").exists()
+    if case == "sample-gap":
+        wait_for(lambda: mono_ms() >= trace["expiryMono"] + 5200)
+    trace["replyMono"] = mono_ms()
+    (root / "reply").touch()
+    wait_for(lambda: zombie(child))
+    trace["zombieMono"] = mono_ms()
+    assert (root / "sent-2").exists() and not (root / "terminal").exists()
+    (root / "observe-exit").touch()
+
+
+def cut(root, case, owner, guard, deadline, trace):
     if case in early:
         return early_completion(root, case, owner, guard), None
     if case == "released":
         wait_data(root / "released")
         kill_owner(owner)
         wait_data(root / "isolated")
-    elif case == "partial":
+    elif case in {"partial", "partial-live"}:
         wait_data(root / "prefix")
         wait_data(root / "pressure")
         assert not (root / "entry").exists()
+        if case == "partial-live":
+            # Withhold reads until the guard consumes A from the live owner.
+            wait_data(root / "abandoned")
+            assert int(wait_data(root / "interruption")) >= deadline
+            assert owner.poll() is None
     elif case == "unacknowledged":
         wait_data(root / "prefix")
         wait_data(root / "hold-point")
@@ -197,7 +270,7 @@ def cut(root, case, owner, guard, deadline):
         assert wait_data(root / "deferred") == "-11"
         assert (root / "authorized").exists()
         assert not (root / "relayed").exists() and not (root / "entry").exists()
-    elif case == "guard-death":
+    elif case in guard_failures:
         wait_data(root / "hold-point")
         assert int(wait_data(root / "entry")) == deadline
     else:
@@ -210,13 +283,18 @@ def cut(root, case, owner, guard, deadline):
         helper, group = map(int, wait_data(root / "helper").split())
         assert os.getpgid(helper) == group == child
         assert owner.poll() is None
-    if case == "guard-death":
+    if case in guard_failures:
         # Both processes ignore TERM. The live owner must reap the guard
         # and its adopted descendants, without fabricating guard proof.
-        os.kill(guard, 9)
-        wait_for(lambda: zombie(guard))
+        if case == "owner-cap":
+            os.kill(guard, signal.SIGSTOP)
+            wait_for(lambda: state(guard) == "T")
+        else:
+            os.kill(guard, 9)
+            wait_for(lambda: zombie(guard))
         assert not (root / "ack").exists()
         assert os.getpgid(child) == os.getpgid(helper) == child
+        trace["resumeOwnerMono"] = mono_ms()
         (root / "resume").touch()
         return child, helper
     if case == "no-drain":
@@ -251,15 +329,19 @@ def cut(root, case, owner, guard, deadline):
         assert not (root / "relayed").exists()
         (root / "drain").write_text(str(time.time_ns() // 1_000_000))
         assert int(wait_data(root / "entry")) == deadline
-    if case == "partial":
+    if case in {"partial", "partial-live"}:
         (root / "read-rest").touch()
     (root / "proceed").touch()
     if case in ("cancel", "crossed", "ignore", "cap", "eintr", "cleanup-log", "late-grace"):
         cancel(root)
     if case in late_zero:
         late_exit(root, child)
+    if case in queued or case == "sample-gap":
+        queued_reply(root, case, child, deadline, trace)
+    if case == "terminal-hang":
+        scheduling_gap(root, "capping", "resume-cap", trace)
     if case == "publication":
-        interrupt_publisher(root)
+        interrupt_publisher(root, trace)
     if case == "altered":
         assert int(wait_data(root / "checking")) < deadline
         cancel(root, 1)
@@ -298,11 +380,15 @@ def check_wire(root, case, facts, start):
         assert not received
     elif case == "no-drain":
         assert received == start[:-4096] and not (root / "drain").exists()
-    elif case == "partial":
+    elif case in {"partial", "partial-live"}:
         assert 16 <= len(received) < len(start) and start.startswith(received)
+        if case == "partial-live":
+            # The reader held the rest of the first page until A.
+            assert len(received) == int(offset)
     else:
         assert received == start
     assert (root / "ack").exists() == (facts["ack"] == "true") == (case not in unconfirmed)
+    assert (root / "abandoned").exists() == (case in abandoned)
     assert (root / "relayed").exists() == (case in relayed)
     expected = "Pending" if case == "no-drain" else "Sent" if case in relayed else "None"
     assert facts["delivery"] == f"Delivery.{expected}"
@@ -314,8 +400,10 @@ def check_wire(root, case, facts, start):
         assert not (root / "delivered").exists()
     output = (root / "stdout.bin").read_bytes()
     assert len(output) == int(facts["bytes"])
-    if case == "file" or case in early:
+    if case in {"file", "unknown-file"} or case in early:
         assert output == (root / "stdout.file").read_bytes()
+    if case in queued or case == "sample-gap":
+        assert output == (root / "sent-1").read_bytes() + (root / "sent-2").read_bytes()
     if case in no_entry | {"stuck", "ignore", "watchdog", "cap"}:
         assert output == b""
     elif case == "truncated":
@@ -338,14 +426,19 @@ def check_wire(root, case, facts, start):
         terminal, = rest
         assert terminal["sequence"] == 2 and terminal["attemptId"] == "attempt-1"
         expected = "cancelled" if case in cancelled else "completed"
-        assert terminal["type"] == ("deadline-exceeded" if case == "deadline" else expected)
+        if case in {"deadline", "sample-gap"}:
+            assert terminal == dict(protocol="wharfie.activity", protocolVersion=1, type="deadline-exceeded",
+                                    attemptId="attempt-1", sequence=2,
+                                    error=dict(code="expired", name="Deadline", message="expired", details={}))
+        else:
+            assert terminal["type"] == expected
     return len(received)
 
 
-def check_evidence(root, case, child, helper, deadline):
+def check_evidence(root, case, child, helper, deadline, trace):
     facts = dict(pair.split("=") for pair in (root / "evidence").read_text().split())
     assert int(facts["pid"]) == child and int(facts["deadline"]) == deadline
-    assert (facts["empty"] == "true") == (case != "unknown-group")
+    assert (facts["empty"] == "true") == (case not in inconclusive)
     assert int(facts["reaped"]) == 1 + bool(helper)
     assert int(facts["helperStatus"]) == (9 if helper else -1)
     assert (facts["lost"] == "true") == (case in orphans)
@@ -365,17 +458,36 @@ def check_evidence(root, case, child, helper, deadline):
         assert facts["interruption"].endswith("Cancel") and 0 < at < deadline
         if case != "cap":
             assert stop == accepted + 5000
+        if case == "publication":
+            assert trace["retryMono"] <= accepted and facts["deferred"] == "0"
     elif case in expired:
         assert facts["interruption"].endswith("Expired") and deadline <= at < deadline + 750
+        assert stop == accepted + 5000 - (at - deadline)
+    elif case == "sample-gap":
+        assert facts["interruption"].endswith("Expired") and at >= deadline + 1400
+        assert trace["expiryMono"] <= accepted <= trace["pausedMono"]
+        assert trace["pausedMono"] + 1500 <= trace["resumedMono"] <= trace["beforeWaitMono"]
+        bound = trace["expiryMono"] + 5000
+        assert trace["beforeWaitMono"] < stop <= bound < trace["replyMono"]
+        assert stop == accepted + 5000 - (at - deadline)
+        assert trace["replyMono"] <= int((root / "exiting").read_text()) <= trace["zombieMono"] <= exited
+        assert exited < trace["resumedMono"] + 5000  # a fresh grace would admit this reply
+        assert facts["invalid"] == "true" and facts["terminal"] == "false"
     else:
         assert at == 0
     if case in {"stuck", "ignore", "after-cancel", "no-drain"}:
-        assert 5000 <= term - (deadline if case == "stuck" else at) <= 5750
+        # The two clocks truncate independently. Enforce the exact monotonic
+        # bound above and allow one millisecond of wall-clock rounding here.
+        assert 4999 <= term - (deadline if case == "stuck" else at) <= 5750
         assert 0 <= forced - stop <= 750
     elif case == "cap":
         assert stop == origin + 2000 and 0 <= forced - stop <= 1000 and forced < accepted + 5000
     elif case == "terminal-hang":
-        assert 5000 <= term - int(facts["terminalAt"]) <= 5750
+        observed = int(facts["terminalMono"])
+        assert origin <= observed <= trace["pausedMono"]
+        assert trace["pausedMono"] + 1500 <= trace["resumedMono"] < stop
+        assert stop == observed + 5000 and 0 <= forced - stop <= 750
+        assert forced <= trace["pausedMono"] + 5750 and 4999 <= term - int(facts["terminalAt"]) <= 5750
     elif case == "watchdog":
         assert stop == origin + 30000 and 0 <= forced - stop <= 2000 and kill < deadline
     elif case in {"crossed", "late", "late-log"}:
@@ -415,14 +527,19 @@ def check_evidence(root, case, child, helper, deadline):
         if case == "after-cancel":
             assert at <= int((root / "delivered-at").read_text()) <= lost
             assert at + 1200 <= lost < at + 5000
-    if case in {"terminal-hang", "after-cancel", "unknown-group", "unacknowledged", "guard-first"}:
+    if case in inconclusive:
+        assert facts["ended"] == facts["invalid"] == "false"
+        if case in queued:
+            assert trace["beforeWaitMono"] <= trace["replyMono"] <= trace["zombieMono"] <= exited
+            assert exited <= int(facts["terminalMono"]) < stop
+    if case in inconclusive or case in {"terminal-hang", "after-cancel", "unacknowledged", "guard-first"}:
         assert facts["terminal"] == "true" and facts["valid"] == "false"
     if case in {"finish", "between", "unacknowledged"}:
         assert facts["terminal"] == "true" and int((root / "lost").read_text()) <= kill
     if case not in orphans:
         proof = (root / "observed").read_text()
-        expected = "VX" if case in eligible else "X"
-        assert proof == {"unknown": "V", "unknown-group": ""}.get(case, expected), (case, proof, facts)
+        expected = "" if case in inconclusive else "VX" if case in eligible else "X"
+        assert proof == ("V" if case == "unknown" else expected), (case, proof, facts)
     return facts
 
 
@@ -430,12 +547,14 @@ def trial(root, case):
     shutil.copyfile(Path(__file__).with_name("activity.py"), root / "activity.py")
     (root / "case").write_text(case)
     flags = {
-        "short": short, "file": early | {"file"}, "watchdog": {"watchdog"}, "cap": {"cap", "late-zero"},
-        "hold-ack": {"unacknowledged", "guard-first", "guard-death"},
+        "short": short, "file": early | {"file", "unknown-file"},
+        "watchdog": {"watchdog"}, "cap": {"cap", "late-zero"},
+        "hold-ack": guard_failures | {"unacknowledged", "guard-first"}, "owner-cap": {"owner-cap"},
         "hold-start": {"released", "expired-write", "expired-release", "expired-launch", "queued-s", "queued-eof"},
         "hold-launch": {"expired-launch"}, "hold-wait": {"queued-s", "queued-eof"}, "hold-zero": late_zero,
-        "withhold-exit": {"unknown"}, "inconclusive": {"unknown-group"}, "inject-eintr": {"eintr"},
-        "hold-publication": {"publication"}, "hold-accept": {"late", "altered"},
+        "withhold-exit": {"unknown"}, "inconclusive": inconclusive, "inject-eintr": {"eintr"},
+        "hold-publication": {"publication"}, "hold-accept": {"late", "altered", "sample-gap"},
+        "hold-log": queued, "sample-gap": {"sample-gap"}, "hold-cap": {"terminal-hang"},
         "fail-file-sync": {"fail-file-sync"}, "fail-dir-sync": {"fail-dir-sync"},
     }
     for flag, cases in flags.items():
@@ -444,10 +563,13 @@ def trial(root, case):
     with (root / "operator-only").open("x+b") as sentinel:
         owner = subprocess.Popen([executable], stdin=sentinel, stdout=subprocess.PIPE, stderr=sentinel,
                                  cwd=root, pass_fds=(sentinel.fileno(),),
+                                 preexec_fn=ignore_children if case == "ignored-chld" else None,
                                  env={"OPERATOR_CANARY": "must-not-cross"})
     guard = int(wait_data(root / "ready"))
     wait_for(lambda: isolated(owner, guard))
     trace = dict(case=case, owner=owner.pid, guard=guard, initializations=0, isolated=True, guardEnvEmpty=True)
+    if case == "ignored-chld":
+        trace.update(launcherSigchld="SIG_IGN", supervisorSigchld="SIG_DFL")
     assert os.getsid(guard) == guard and os.getsid(owner.pid) != guard
     assert (root / "scratch").stat().st_mode & 0o777 == 0o700
     assert not (root / "started").exists() and not (root / "init").exists()
@@ -509,22 +631,27 @@ def trial(root, case):
         assert not trace["proof"] and not (root / "init").exists() and not (root / "pressure").exists()
         quiescent(root, owner.pid, guard)
         return dict(trace, receiptAt=received, originMono=origin)
-    child, helper = cut(root, case, owner, guard, deadline)
+    child, helper = cut(root, case, owner, guard, deadline, trace)
     if case in orphans:
         wait_for(lambda: reaped(guard))
         trace.update(decision="absent", proof=None)
-    elif case == "guard-death":
-        trace.update(settlement(root, owner, start="Written", notice=-32, status=9, adopted=2))
+    elif case in guard_failures:
+        trace.update(settlement(root, owner, start="Written", notice=1 if case == "owner-cap" else -32,
+                                status=9, adopted=2, timeout=7))
+        if case == "owner-cap":
+            trace["settledMono"] = mono_ms()
+            assert 1500 <= trace["settledMono"] - trace["resumeOwnerMono"] < 6000
+        assert not (root / "ack").exists()
         assert not trace["proof"] and not (root / "evidence").exists()
         assert (root / "received").read_bytes() == frame
     else:
-        trace.update(settlement(root, owner, start="Abandoned" if case == "expired-write" else "Written",
+        trace.update(settlement(root, owner, start="Abandoned" if case in abandoned else "Written",
                                 notice=-32 if case == "guard-first" else 1,
                                 decision="ELIGIBLE" if case in eligible else "BLOCKED",
                                 timeout=38 if case == "watchdog" else 15))
     assert (root / "init").read_text().splitlines() == [str(child)]
     quiescent(root, owner.pid, guard, child, *([helper] if helper else []),
-              retained=case in {"unknown-group", "guard-death"})
+              retained=case in inconclusive or case in guard_failures)
     try:
         os.killpg(child, 0)
     except ProcessLookupError:
@@ -533,9 +660,9 @@ def trial(root, case):
         raise AssertionError(("surviving process group", child))
     trace.update(initializations=1, entries=int((root / "entry").exists()), helper=helper,
                  groupGone=True, scratchRetained=(root / "scratch").exists())
-    if case == "guard-death":
+    if case in guard_failures:
         return dict(trace, child=child, received=len(frame))
-    facts = check_evidence(root, case, child, helper, deadline)
+    facts = check_evidence(root, case, child, helper, deadline, trace)
     received = check_wire(root, case, facts, frame)
     if case in {"full-cancel", "no-drain"}:
         trace.update(queuedAtAck=int((root / "full").read_text()))
@@ -559,10 +686,11 @@ if __name__ == "__main__":
     print(json.dumps(dict(source=os.environ["HEAD_SHA"],
                           binary=hashlib.sha256(executable.read_bytes()).hexdigest())))
     for scenario in ("unstarted", "started", "fail-file-sync", "fail-dir-sync", "stale", "guard-before",
-                     "pipe", "file", "guard-first", "guard-death", "queued-s", "queued-eof",
-                     "released", "partial", "unacknowledged", "full-cancel", "eintr", "altered",
+                     "pipe", "file", "ignored-chld", "guard-first", "guard-death", "owner-cap", "queued-s", "queued-eof",
+                     "released", "partial", "partial-live", "unacknowledged", "full-cancel", "eintr", "altered",
                      "publication", "between", "finish", "cancel", "crossed", "deadline", "late",
                      "expired-release", "expired-launch", "expired-write", "leftover", "unknown", "unknown-group",
+                     "unknown-pipe", "unknown-file", "sample-gap",
                      "oversize", "truncated", "trailing", "nonzero", "cap", "late-zero", "late-grace",
                      "late-log", "cleanup-log", "no-drain", "after-cancel", "terminal-hang", "stuck", "ignore", "watchdog"):
         with tempfile.TemporaryDirectory() as tmp:

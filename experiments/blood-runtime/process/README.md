@@ -46,6 +46,8 @@ physical journals stay in disposable test roots.
   contains any environment bytes. The driver supplies a synthetic operator
   canary and checks empty `/proc/<pid>/environ` for **both** owner and guard.
   The activity separately checks its single explicit setting after exec.
+  Restore `SIGCHLD` to `SIG_DFL` before the first fork. An inherited
+  `SIG_IGN` would let Linux auto-reap the guard or leader before observation.
 - After readiness, fsync the start frame, rename it to `started`, fsync the
   directory, then release the guard with the original absolute deadline.
   This file models the start barrier; the fenced transaction belongs to the ledger.
@@ -64,21 +66,26 @@ physical journals stay in disposable test roots.
   before readiness, become a Linux subreaper and create 0700 scratch. Only
   after release, launch the external fixture in a new process group with an
   isolated interpreter, a single setting, protocol streams and discarded
-  stderr. A second Blood invocation stages, syncs and renames a cancel
-  request. Replay checks the actual bytes. A successful request records
-  intent; `Sent` means a complete pipe write, `cancelDeliveredAt` a decoded
-  frame at the reader. The guard verifies authorization before sampling the
-  clock; expiry wins ties. Only zero-byte `EAGAIN` or
-  `EINTR` on a nonblocking write within `PIPE_BUF` leaves delivery pending.
-  Owner loss, pressure and repeated requests never restart five-second
-  grace or extend the independent watchdog.
+  stderr. `Sent` means a complete cancel write; `cancelDeliveredAt` records
+  a decoded frame at the reader. Only zero-byte `EAGAIN` or `EINTR` on a
+  nonblocking write within `PIPE_BUF` leaves delivery pending.
+- After checking authorization, sample monotonic time (`interruptMono`)
+  **before** wall time (`at`). Expiry wins ties. Subtract lateness from the
+  five-second grace, down to zero. A scheduling gap can shorten grace; it
+  cannot grant extra time. The first interruption stays latched across clock
+  changes, retries and owner loss. A terminal caps exit at five seconds from
+  frame observation (`terminalMono`), including validation and logging time.
+  Each cap can only shorten `stopMono`.
 - The watchdog starts at guard receipt (`originMono`). Sample `exitMono`
   immediately after `waitid(WNOWAIT)` observes the leader. Exit at or after
   `stopMono` cannot qualify, even with a valid terminal and status zero.
-  On a forced stop send TERM, allow 100 ms, then KILL the group. On normal exit KILL remaining
-  helpers too. Keep the leader unreaped through the last signal. Allow two
-  seconds to reap to `ECHILD`, check group absence and drain output. Save
-  evidence before sending observations to the owner. Remove empty scratch
+  On a forced stop send TERM, allow 100 ms, then KILL the group. On normal
+  exit KILL remaining helpers too. Keep the leader unreaped through the last
+  signal. Allow two seconds to reap to `ECHILD`, check group absence and
+  drain output. If group absence is inconclusive, still drain available
+  bytes within that budget. A zero read or `EAGAIN` ends that drain without
+  declaring EOF. Keep scratch and emit neither proof byte.
+- Save evidence before sending observations to the owner. Remove empty scratch
   only after confirming exit. `V` means valid fixture evidence; `X` means
   confirmed exit. Only a live owner with a successful `S`, both observations
   and a clean guard exit can report `ELIGIBLE`. This is a precondition for
@@ -100,6 +107,23 @@ physical journals stay in disposable test roots.
   injects cuts, checks actual bytes and reaps orphan **guards**. Any leader
   or helper left for the driver to reap fails the case.
 
+## Cancellation authority
+
+[ADR 0013](../../../docs/architecture/decisions/0013-durable-cancellation-and-evidence-reconciliation.md#durable-intent-precedes-physical-delivery)
+requires the active attempt owner to receive or reread a committed, fenced
+request before signaling the exact attempt with the matching canonical reason.
+A failed, conflicting or ambiguous append authorizes no signal. A request
+alone does not settle begun work; `CANCELLED` requires matching history and
+a complete, revalidated transcript, including the host frame.
+
+Here a second Blood invocation syncs and renames one fixed request, verifies
+its bytes and syncs the directory before exposing `authorized`. The guard
+checks that latch and rereads the exact frame. These files model ordering.
+After owner loss the guard can still relay one authorized frame on this
+attempt's pipe. That physical capability grants no new ledger authority,
+external cancellation route, right to restart work or settlement power.
+A production external command must reach the exact live owner.
+
 ## Read the cases
 
 | Cut or control | Required observation |
@@ -108,19 +132,25 @@ physical journals stay in disposable test roots.
 | `fail-file-sync`, `fail-dir-sync`, `expired-release`, `expired-write` | Inject `EBADF` at either start sync or delay release past expiry: no initialization. Delay only the first write: zero bytes. |
 | `expired-launch`, `guard-first` | Expire between receipt and fork, or finish a file reply before `S`. Observe real `EPIPE` on `A` or `S`, reap, retain no `V` and report `BLOCKED`. |
 | `guard-before`, `guard-death` | Kill the guard before release or with a live leader and helper. Verify blocked settlement, adoption counts, retained scratch and no surviving descendants. |
+| `owner-cap` | Stop the guard with `SIGSTOP` before `S`. With only the owner's wait reduced from 40 s to 1.5 s, require `SIGKILL`, two adopted reaps, retained scratch and `BLOCKED`. |
 | `pipe`, `file` | Exact large start under backpressure; fragmented UTF-8 log and terminal; stdin open; one initialization and entry. |
+| `ignored-chld` | Launch with `SIGCHLD` ignored. Check default dispositions in owner and guard, leader and helper statuses, and `VX`. |
 | `queued-s`, `queued-eof` | Pause before `waitid`. Finish a regular-file reply without waiting for the guard to read `S`. Recover `S` alone or followed by owner EOF; only a live owner may decide. |
 | `released`, `partial`, `unacknowledged` | Kill just after release, during a blocked write or after a whole write before notification. Observe zero bytes, a strict prefix or exactly one full frame followed by EOF. No resend or decision. |
+| `partial-live` | Hold reads through expiry after a positive write. Require the live owner's `A`, the exact prefix through the blocked offset then EOF, no entry and `BLOCKED`. |
 | `finish`, `between`, `cancel` | Kill after entry or after the guard observed the log. Retain completion or cancellation across expiry without a live decision stream. |
 | `full-cancel`, `after-cancel` | Hold 4,096 queued bytes at acknowledgement. Require `EAGAIN`, owner death and one cancel after drain. Separately kill after delivery, repeat the request and require the original grace. |
 | `no-drain`, `eintr` | Keep the page full through cancellation grace with no relay. Separately inject one no-byte `EINTR` before the syscall and verify one real delivery. |
-| `publication`, `stale`, `altered` | Kill the publisher and recover the exact request. Check rejection by the publisher and separately by the guard after changing the authorized attempt ID. |
+| `publication` | Wait for a guard poll while publication is held, kill the publisher and check for no interruption or readable stdin. Retry the same request, then replay after receipt. Require exactly one complete relay. |
+| `stale`, `altered` | Check rejection by the publisher and separately by the guard after changing the authorized attempt ID. |
 | `crossed`, `deadline`, `late` | Reject success after cancellation or expiry as invalid. A cancel pending on the first post-expiry check loses. Accept a matching deadline terminal. |
 | `late-log`, `cleanup-log` | Send the same log after expiry. Reject it unless cancellation already owns grace. |
 | `late-zero`, `late-grace` | Pause after a terminal but before `waitid`. Allow exit zero only after watchdog or cancellation grace expires; require `X` alone. |
+| `sample-gap` | Park 1.5 s between clock samples at expiry. From the driver's own expiry observation wait 5.2 s, then allow a matching deadline reply and zero exit. Require retained bytes, `X` alone and `BLOCKED`. |
 | `leftover`, `unknown`, `unknown-group` | Reap a helper after normal exit. Losing `X` blocks settlement. An inconclusive group check also preserves scratch, even when the driver independently confirms cleanup. |
+| `unknown-pipe`, `unknown-file` | Park after the log, queue the terminal, observe a zombie, then release `waitid` with an inconclusive group check. Match both frames byte for byte; no final EOF, `V` or `X`. Keep scratch and report `BLOCKED`. |
 | `oversize`, `truncated`, `trailing`, `nonzero` | Reject an impossible size without waiting for its body, a short body, an extra byte or a nonzero exit. |
-| `stuck`, `ignore`, `cap`, `terminal-hang` | Bound cleanup after owner loss, cancellation or a terminal without exit. A shorter watchdog still wins. |
+| `stuck`, `ignore`, `cap`, `terminal-hang` | Bound cleanup after owner loss, cancellation or a terminal without exit. Count a 1.5 s pause before applying the terminal cap against its budget. A shorter watchdog still wins. |
 | `watchdog` | [#450](https://github.com/wharfie/wharfie/issues/450) control: owner alive, 30-second watchdog, 60-second same-group helper. Require both exits and a blocked outcome. |
 
 The driver checks `/proc`, process-group absence and no adopted children

@@ -16,6 +16,7 @@ extern service Os {
     fn ms(clock: i32) -> i64 = "probe_ms"
     fn sleep_us(us: u32) -> i32 = "usleep"
     fn ignore(sig: i32) -> i32 = "probe_ignore"
+    fn default_signal(sig: i32) -> i32 = "probe_default_signal"
     fn subreaper(on: i32) -> i32 = "probe_subreaper"
     fn signal(pid: i32, sig: i32) -> i32 = "probe_signal"
     fn wait(pid: i32, mut status: i32, options: i32) -> i32 = "probe_wait"

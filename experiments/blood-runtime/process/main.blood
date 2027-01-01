@@ -126,7 +126,8 @@ priv fn reap_adopted() -> i32 needs { Os } {
 
 priv fn settle(pid: i32, reader: i32, start: Start, notice: i64) -> u8 needs { Os } {
     let status: i32 = -1
-    let done = wait_guard(pid, mut status, 40000)
+    let budget: i64 = if exists(c"owner-cap") { 1500 } else { 40000 }
+    let done = wait_guard(pid, mut status, budget)
     if done == 0 {
         let _ = Os.signal(pid, 9)
         let _ = wait_guard(pid, mut status, 2000)
@@ -163,7 +164,9 @@ priv fn owner() -> u8 needs { Os } {
         let _ = Os.exec_empty(c"/proc/self/exe")
         return 10
     }
-    if Os.subreaper(1) != 0 { return 10 }
+    // SIGCHLD ignored across exec would auto-reap both the guard and
+    // its leader, invalidating waitid(WNOWAIT) as a process-group pin.
+    if Os.default_signal(17) != 0 || Os.subreaper(1) != 0 { return 10 }
     let control: i32 = -1
     let release: i32 = -1
     let input: i32 = -1

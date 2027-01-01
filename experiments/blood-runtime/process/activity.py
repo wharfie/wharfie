@@ -28,7 +28,10 @@ def mark(name, data=b"1"):
 
 
 def barrier(name):
+    end = time.monotonic() + 20
     while not (root / name).exists():
+        if time.monotonic() >= end:
+            raise TimeoutError(name)
         time.sleep(.005)
 
 
@@ -52,6 +55,8 @@ def send(kind, seq, **fields):
         while view:
             view = view[os.write(1, view):]
         time.sleep(.003)
+    if case in ("unknown-pipe", "unknown-file", "sample-gap"):
+        mark(f"sent-{seq}", header + data)
 
 
 def still_open():
@@ -77,6 +82,7 @@ assert os.readlink("/proc/self/fd/2") == "/dev/null"
 assert stat.S_ISFIFO(os.fstat(0).st_mode)
 assert (stat.S_ISREG if (root / "file").exists() else stat.S_ISFIFO)(os.fstat(1).st_mode)
 assert os.getpgrp() == os.getpid() and os.getsid(0) == os.getppid()
+assert signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
 assert (root / "synced").exists()
 mark("isolated")
 
@@ -90,7 +96,7 @@ prefix = read(1) + read(3) + read(12)
 length = int.from_bytes(prefix[:4], "big")
 assert len(prefix) == 16 and 131072 < length <= 1048576
 mark("prefix")
-if case == "partial":
+if case in ("partial", "partial-live"):
     barrier("read-rest")
 if case in ("full-cancel", "no-drain"):
     # Leave the last whole page queued. S acknowledges write, not consumption.
@@ -105,11 +111,11 @@ if case in ("full-cancel", "no-drain"):
     stream += read(4096)
 else:
     stream = prefix + read(length - 12)
-if case in ("partial", "unacknowledged"):
+if case in ("partial", "partial-live", "unacknowledged"):
     # The guard must close the writer, never repair or re-send an ambiguous frame.
     stream += read(1048577 - len(stream))
 mark("received", stream)
-if case == "partial":
+if case in ("partial", "partial-live"):
     assert len(stream) < length + 4
     sys.exit(0)
 assert len(stream) == length + 4
@@ -122,7 +128,8 @@ if case not in ("unacknowledged", "full-cancel"):
     still_open()
 mark("entry", str(due).encode())
 
-if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap", "guard-death"):
+if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap",
+            "guard-death", "owner-cap", "ignored-chld"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if not os.fork():
         mark("helper", f"{os.getpid()} {os.getpgrp()}".encode())
@@ -130,7 +137,7 @@ if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore
         mark("escaped")
         os._exit(1)
     barrier("helper")
-    if case not in ("leftover", "unknown", "unknown-group"):
+    if case not in ("leftover", "unknown", "unknown-group", "ignored-chld"):
         time.sleep(60)
         sys.exit(1)
 
@@ -153,6 +160,12 @@ if case in ("late-log", "cleanup-log"):
 send("log", 1, level="info", message="x" * 65536 + "✓", fields={})
 if case in ("finish", "between", "late-log", "altered"):
     barrier("finish")
+if case == "publication":
+    # The guard has polled a staged, unauthorized request. Observe the
+    # physical pipe before allowing the driver to retry publication.
+    barrier("check-stdin")
+    still_open()
+    mark("quiet", str(time.monotonic_ns() // 1_000_000).encode())
 if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication", "eintr", "cleanup-log", "late-grace"):
     header = read(4)
     size = int.from_bytes(header, "big")
@@ -165,6 +178,9 @@ if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication", "
         "reason": {"code": "stop", "name": "Cancel", "message": "stop", "details": {}},
     }
     mark("delivered-at", str(time.time_ns() // 1_000_000).encode())
+    if case == "publication":
+        assert (root / "authorized").exists()
+        barrier("replayed")
     if case != "crossed":
         # A cancellation accepted before expiry still owns grace across it.
         while case == "cancel" and time.time_ns() // 1_000_000 <= due:
@@ -176,24 +192,26 @@ if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication", "
     else:
         still_open()
         send("completed", 2, result=2)
-elif case == "deadline":
+elif case in ("deadline", "sample-gap"):
     barrier("reply")
     still_open()
     assert time.time_ns() // 1_000_000 >= due
     send("deadline-exceeded", 2, error=dict(code="expired", name="Deadline",
                                           message="expired", details={}))
 else:
-    if case == "late":
+    if case in ("unknown-pipe", "unknown-file", "late"):
         barrier("reply")
+    if case == "late":
         assert time.time_ns() // 1_000_000 >= due
     if case != "unacknowledged":
         still_open()
     send("completed", 2, result=2)
-if case in ("unknown-group", "full-cancel", "eintr"):
+if case in ("unknown-group", "full-cancel", "eintr", "publication"):
     barrier("terminal")
     still_open()
 if case in ("late-zero", "late-grace"):
     barrier("exit-zero")
+if case in ("late-zero", "late-grace", "sample-gap"):
     mark("exiting", str(time.monotonic_ns() // 1_000_000).encode())
     sys.exit(0)
 if case == "after-cancel":
