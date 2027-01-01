@@ -13,6 +13,7 @@ pub extern service Os {
     fn flock(fd: i32, op: i32) -> i32 = "flock"
     fn close(fd: i32) -> i32 = "close"
     fn fsync(fd: i32) -> i32 = "fsync"
+    fn pread(fd: i32, mut bytes: [u8], offset: i64) -> i64 = "pread"
     fn write(fd: i32, data: [u8]) -> i64 = "wf_dir_write"
     fn link(from: i32, src: [u8], to: i32, dst: std.ffi.CStr, flags: i32) -> i32 = "wf_dir_link"
     fn random(mut bytes: [u8]) -> i64 = "wf_dir_random"
@@ -64,21 +65,21 @@ priv fn lock(path: str) -> i32 needs { Os } fails { Error } {
     fd
 }
 
-priv fn regular(dir: i32, path: std.ffi.CStr) -> bool needs { Os } fails { Error } {
+priv fn regular(dir: i32, path: std.ffi.CStr) -> (u64, u64) needs { Os } fails { Error } {
     let dev: u64 = 0
     let ino: u64 = 0
     let mode: u32 = 0
     let uid: u32 = 0
     let links: u64 = 0
     let rc = Os.stat(dir, path, 256, mut dev, mut ino, mut mode, mut uid, mut links)
-    if rc == -2 { return false } // concurrent journal deletion
-    if rc != 0 || uid != Os.uid() || mode != 0x8180 || links != 1 { fail wrong() }
-    true
+    if rc == -2 { return (0, 0) } // concurrent journal deletion
+    if rc != 0 || uid != Os.uid() || mode != 0x8180 || links != 1 || ino == 0 { fail wrong() }
+    (dev, ino)
 }
 
-priv struct Members { present: bool, journal: bool }
+priv struct Members { present: bool, journal: bool, dev: u64, ino: u64 }
 
-priv fn scan(dir: i32, app: stage.Stage) -> Members needs { Os, Sql } fails { Error } {
+priv fn membership(dir: i32) -> Members needs { Os } fails { Error } {
     // A new open file description starts each enumeration at the beginning.
     let fd = Os.open(dir, ".\u{0}", DIRECTORY, 0, NO_LINKS)
     if fd < 0 { fail io() }
@@ -90,6 +91,8 @@ priv fn scan(dir: i32, app: stage.Stage) -> Members needs { Os, Sql } fails { Er
     let d = stream ?? fail io()
     defer { let _ = Os.end(d) }
     let present = false
+    let dev: u64 = 0
+    let ino: u64 = 0
     let journal = false
     let rc: i32 = 0
     loop {
@@ -97,17 +100,35 @@ priv fn scan(dir: i32, app: stage.Stage) -> Members needs { Os, Sql } fails { Er
         let name = p.to_str() ?? fail wrong()
         if name == "." || name == ".." { continue }
         if name == "blood.sqlite3" && !present {
-            if !regular(dir, c"blood.sqlite3")? { fail wrong() }
+            let (device, inode) = regular(dir, c"blood.sqlite3")?
+            if inode == 0 { fail wrong() }
+            dev = device
+            ino = inode
             present = true
         } else if name == "blood.sqlite3-journal" && !journal {
-            journal = regular(dir, c"blood.sqlite3-journal")?
+            let (_, inode) = regular(dir, c"blood.sqlite3-journal")?
+            journal = inode != 0
         } else { fail wrong() }
     }
     if rc != 0 { fail io() }
-    if present {
+    if journal && !present { fail wrong() }
+    Members { present, journal, dev, ino }
+}
+
+priv fn scan(dir: i32, app: stage.Stage) -> Members needs { Os, Sql } fails { Error } {
+    let files = membership(dir)?
+    if files.present {
+        // SQLite's immutable reader can hide persistent WAL mode. Only
+        // rollback-format write/read versions (header bytes 18,19) may
+        // proceed to an open which could otherwise create -wal and -shm.
+        let fd = Os.open(dir, "blood.sqlite3\u{0}", 0xa0000, 0, NO_LINKS)
+        if fd < 0 { fail wrong() }
+        defer { let _ = Os.close(fd) }
+        let versions: Vec<u8> = [0, 0]
+        if Os.pread(fd, mut versions, 18) != 2 || versions[0] != 1 || versions[1] != 1 { fail wrong() }
         if (try identify(dir, app)).is_err() { fail wrong() }
-    } else if journal { fail wrong() }
-    Members { present: present, journal: journal }
+    }
+    files
 }
 
 /// Before letting a mapper run. Even a hot journal is left untouched here.
@@ -174,7 +195,24 @@ pub fn unlock(p: Publication) needs { Os } {
     let _ = Os.close(p.dir)
 }
 
-pub struct Store { priv db: Db }
+pub struct Store {
+    priv db: Db
+    priv path: str
+    priv dev: u64
+    priv ino: u64
+    priv files: Members
+}
+
+// No second database fd while SQLite holds POSIX locks: closing it could
+// release those locks. Recheck names and identities with fstatat only.
+priv fn same_store(store: Store) needs { Os } fails { Error } {
+    let dir = directory(store.path) ?? fail wrong()
+    defer { let _ = Os.close(dir) }
+    let (dev, ino) = identity(dir)?
+    let files = membership(dir)?
+    if store.dev != dev || store.ino != ino || !files.present ||
+        files.dev != store.files.dev || files.ino != store.files.ino { fail wrong() }
+}
 
 /// No CREATE flag on any filesystem SQLite connection. Only a verified
 /// binding with an existing rollback journal can need recovery on a read.
@@ -184,11 +222,14 @@ pub fn open(path: str, app: stage.Stage, writable: bool) -> Store needs { Os, Sq
     let files = scan(dir, app)?
     if !files.present { fail missing() }
     same_root(dir, path)?
+    let (dev, ino) = identity(dir)?
     let flags = if writable || files.journal { WRITE } else { READ }
     let db = database("$path/blood.sqlite3", flags + 0x01000000)? // SQLITE_OPEN_NOFOLLOW
     try {
+        let store = Store { db, path: path.clone(), dev, ino, files }
+        same_store(store)?
         configure(db, app, writable, flags)?
-        Store { db: db }
+        move store
     } catch {
         e => {
             let _ = Sql.close(db)

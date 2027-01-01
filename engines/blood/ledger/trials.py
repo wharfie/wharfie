@@ -163,7 +163,8 @@ class Fixture:
         lines = target.read_text().splitlines()
         target.unlink()
         assert len([s for s in lines if "execve(" in s or "execveat(" in s]) == 1
-        calls = [s for s in lines if str(root) in s]
+        # strace column-aligns return values with a variable number of spaces.
+        calls = [" ".join(s.split()) for s in lines if str(root) in s]
         if error in ("INTEGRITY", "DESCRIPTOR", "UNSUPPORTED"):
             assert not calls, mode
         elif error or mode == "inspect":
@@ -240,13 +241,15 @@ def basic(f):
     out, calls = f.trace(root, "start", path=f.p)
     f.receipt(out, False)
     # Check physical ordering on the pinned VFS and the publication path.
-    marks = ("O_TMPFILE", "fsync(", " linkat(", f"<{root}>) = 0", f"{DB}-journal>",
+    marks = ("O_TMPFILE", "fsync(", " linkat(", f"<{root}>)", f"{DB}-journal>)",
              f"{DB}>)", f'unlink("{root}/{DB}-journal")')
     pos = 0
     for i, mark in enumerate(marks):
         while pos < len(calls):
             line = calls[pos]
             pos += 1
+            if i and not line.endswith(" = 0"):
+                continue
             if mark in line and (i not in (3, 4, 5) or "sync(" in line) and " = -1" not in line:
                 break
         else:
@@ -658,7 +661,7 @@ def roots(f):
         root = shutil.copytree(source, f.base / f"foreign-{field}")
         mutate(root, f"UPDATE binding SET {field}=?", (value,))
         wrong(root)
-    for i, sql in enumerate(("PRAGMA user_version=2", "DROP INDEX eligible",
+    for i, sql in enumerate(("PRAGMA user_version=2", "PRAGMA journal_mode=WAL", "DROP INDEX eligible",
                              "INSERT INTO binding SELECT * FROM binding", "CREATE TABLE unknown(x)")):
         root = shutil.copytree(source, f.base / f"schema-{i}")
         mutate(root, sql)
@@ -703,7 +706,23 @@ def roots(f):
         go(p)
         finish(p, "before-publication", "WRONG_STORE")
         assert image == contents(root)
-    print("Competing Blood revisions: both winner orders; changed pre-publication membership refused")
+    for target in ("root", "database", "membership"):
+        root = private(f.base / f"swap-{target}")
+        with paused(f, root, "before-writer", "before-writer") as p:
+            old = f.base / f"moved-{target}"
+            if target == "root":
+                root.rename(old)
+                shutil.copytree(old, root)
+            elif target == "database":
+                (root / DB).rename(old)
+                shutil.copy2(old, root / DB)
+            else:
+                (root / "foreign").touch()
+            image = contents(f.base)
+            go(p)
+            finish(p, "before-writer", "WRONG_STORE")
+            assert image == contents(f.base)
+    print("Competing Blood revisions: both winner orders; changed membership, directory and DB inodes refused")
 
 
 def corruption(f):

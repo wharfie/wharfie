@@ -41,6 +41,20 @@ priv fn rollback(db: Db) needs { Sql } {
     if Sql.autocommit(db) == 0 { let _ = try exec(db, "ROLLBACK") }
 }
 
+priv fn begin_write(store: Store) needs { Os, Sql } fails { Error } {
+    same_store(store)?
+    exec(store.db, "BEGIN IMMEDIATE")?
+    try {
+        require_writer(store.db)?
+        same_store(store)?
+    } catch {
+        e => {
+            rollback(store.db)
+            fail e
+        }
+    }
+}
+
 pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Sql } fails { Error } {
     let db = store.db
     exec(db, "BEGIN")?
@@ -86,7 +100,7 @@ priv fn decide(db: Db, app: stage.Stage, item: Intent, prior: Owner) -> Decision
 /// Pending until commit. On any error discard the whole proposed prefix.
 pub fn begin_admission(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
     check_scope(app, item)?
-    exec(store.db, "BEGIN IMMEDIATE")?
+    begin_write(store)?
     try {
         decide(store.db, app, item, prior)?
     } catch {
@@ -109,8 +123,10 @@ pub fn abort(store: Store) needs { Sql } fails { Error } {
 
 /// A failed COMMIT is not permission to repeat the mutation. End any
 /// remaining transaction and verify the exact immutable decision afresh.
-pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Sql } fails { Error } {
+pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Os, Sql } fails { Error } {
     require_writer(store.db)?
+    defer { rollback(store.db) }
+    same_store(store)?
     if (try exec(store.db, "COMMIT")).is_err() {
         rollback(store.db)
         let check = inspect(store, app, item.name) ?? fail io()
@@ -118,7 +134,8 @@ pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) 
     }
 }
 
-priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Sql } fails { Error } {
+priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Os, Sql } fails { Error } {
+    same_store(store)?
     if (try exec(store.db, "COMMIT")).is_err() {
         rollback(store.db)
         let actual = observe(store, app)?
@@ -131,7 +148,7 @@ priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Sql 
 /// solely the READY prefix: no attempt or interrupted work can be taken over.
 pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> Owner needs { Sql, Os } fails { Error } {
     let db = store.db
-    exec(db, "BEGIN IMMEDIATE")?
+    begin_write(store)?
     defer { rollback(db) }
     let owner = verify_all(db, app)?
     if !same_owner(prior, owner) { fail stale() }
@@ -147,9 +164,9 @@ pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Opti
 
 /// Preserve the active session while closing admission. No in-flight work
 /// exists in this prefix; the supervisor will own the eventual release.
-pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Sql } fails { Error } {
+pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
     let db = store.db
-    exec(db, "BEGIN IMMEDIATE")?
+    begin_write(store)?
     defer { rollback(db) }
     let _ = verify_all(db, app)?
     if token.state != "ACTIVE" { fail stale() }
@@ -163,9 +180,9 @@ pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs 
 
 /// Conditional release while work is still READY. Shares the real offline
 /// release fence; no takeover, attempt transition or dispatch is implied.
-pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Sql } fails { Error } {
+pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
     let db = store.db
-    exec(db, "BEGIN IMMEDIATE")?
+    begin_write(store)?
     defer { rollback(db) }
     let _ = verify_all(db, app)?
     relinquish(db, app, token, head)?
