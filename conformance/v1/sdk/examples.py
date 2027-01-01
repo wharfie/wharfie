@@ -1,5 +1,6 @@
 """Golden authoring inputs and one-shot process observations, never a scheduler."""
 
+from base64 import urlsafe_b64encode
 from contextlib import contextmanager
 from functools import partial
 from hashlib import sha256
@@ -118,10 +119,13 @@ def mapping(handler):
 def start(activity, value, **overrides):
     # IDs here are opaque wire fixtures, not assertions of durable membership.
     source = "verify" if activity == "verify" else "capture"
+    attempt_id = IDS[source + "-attempt"]
+    if activity not in ("capture", "verify"):
+        attempt_id = "wla_" + urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
     return PROTOCOL | {
         "type": "start", "activityId": activity, "revisionId": IDS["revision"],
         "runId": IDS["run"], "invocationId": IDS[source + "-invocation"],
-        "attemptId": IDS[source + "-attempt"], "fencingToken": secrets.token_hex(24),
+        "attemptId": attempt_id, "fencingToken": secrets.token_hex(24),
         "input": value, "caller": CALLER,
     } | overrides
 
@@ -163,6 +167,8 @@ def attempt(handler, request, *, entered=True, regular=False, gate=None):
                  "entry-count" if entered else "entry-on-invalid")
             if request["activityId"] != "write":
                 require(not journal(witness / "destination"), "unexpected-write")
+        # A link left in scratch must not take the witness with it.
+        require((witness / "init").is_file(), "scratch-followed-link")
 
 
 def complete(handler, request, expected, *, split=False, regular=False,
@@ -284,6 +290,7 @@ def write_cut(handler, cut):
     receipt = {"attemptId": request["attemptId"], "value": "post"}
     gate = "hold-" + cut if cut else None
     expected = [log(request, 1, "before")]
+    helper = None
     with attempt(handler, request, gate=gate) as (job, witness):
         job.write(frame(canonical(request)))
         offset = job.await_frame()
@@ -298,11 +305,12 @@ def write_cut(handler, cut):
                     and os.getpgid(pid) == job.pid
                     and Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1] != b"Z",
                     "helper-group")
+            helper = pid
         if cut:
             same(transcript(job.data, request, interrupted=True), expected, "write-barrier")
             same(journal(witness / "destination"), [] if cut == "before" else [receipt],
                  "write-before-kill")
-        status, data, _ = job.finish(kill=bool(cut))
+        status, data, _ = job.finish(kill=bool(cut), helper=helper)
         same(journal(witness / "destination"), [] if cut == "before" else [receipt],
              "write-count")
         if cut:

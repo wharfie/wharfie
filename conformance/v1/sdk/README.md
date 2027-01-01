@@ -26,7 +26,8 @@ file must run from its own staged bytes; seal any runtime it needs. Use an
 isolated trusted runner. The kit controls process inheritance and reaps
 descendants; it is not an isolation boundary for malicious code.
 
-`digest` reports two lowercase hex digests. Pin the first as `SUITE`: hash
+`digest` reports two lowercase hex digests. Pin the first as `SUITE`
+(CI reads `conformance/v1/sdk/suite.sha256`): hash
 the union of the [first-proof members](../README.md#qualification-unit)
 and the direct `sdk/` files ending in `.md`, `.py`, `.json`, `.raw`, using
 the same relative paths, byte ordering and framing. The second must be the

@@ -124,6 +124,7 @@ def _reap(proc):
         except ProcessLookupError:
             pass
         proc.wait(timeout=5)
+    reaped = {}
     while children():
         require(time.monotonic() < until, "reap-timeout")
         for pid in children():
@@ -132,8 +133,11 @@ def _reap(proc):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            os.waitpid(pid, os.WNOHANG)
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                reaped[waited] = os.waitstatus_to_exitcode(status)
         time.sleep(0.001)
+    return reaped
 
 
 def _pending(stream):
@@ -229,7 +233,7 @@ class Job:
                     require(self._read(), "missed-cut")
                 time.sleep(0.001)
 
-    def finish(self, *, kill=False):
+    def finish(self, *, kill=False, helper=None):
         if kill:
             require(self.alive(), "missed-cut")
             os.killpg(self.pid, signal.SIGKILL)
@@ -238,11 +242,18 @@ class Job:
                 time.sleep(0.001)
         if not kill:
             require(children() == {self.pid}, "group-exit")
-        _reap(self.proc)
+        reaped = _reap(self.proc)
+        if helper is not None:
+            require(reaped.get(helper) == -signal.SIGKILL, "helper-exit")
         # A transient EOF on a regular file is meaningless before group exit.
         while self._read():
             pass
-        require(self.output is not None or self.eof, "stdout-end")
+        if self.output is not None:
+            fd = self.output.fileno()
+            require(os.fstat(fd).st_size == len(self.data)
+                    and os.pread(fd, self.maximum + 1, 0) == self.data, "file-rewritten")
+        else:
+            require(self.eof, "stdout-end")
         if hasattr(self, "capacity"):
             require(len(self.data) > self.capacity, "pressure-size")
         return self.proc.returncode, bytes(self.data), os.pread(self.err.fileno(), 65537, 0)

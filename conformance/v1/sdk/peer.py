@@ -42,7 +42,7 @@ def append(name, row):
 
 # Real top-level initialization. A wrongly shared import also leaves a
 # marker in the caller or mapper directory, without any activity settings.
-if MODE == "activity" or FAULT == "early-init":
+if (MODE == "activity" and FAULT != "no-init") or FAULT == "early-init":
     append("init", {"pid": os.getpid()})
 
 
@@ -253,6 +253,8 @@ def pause(request, emit):
     padding = "x" * 65536 if request["input"] == "pressure" else ""
     emit("log", message="ready" + padding, level="info", fields={})
     cancel = read_frame()
+    if FAULT == "rewrite":
+        os.pwrite(1, b"!", 0)
     check(set(cancel) == set("protocol protocolVersion type attemptId reason".split()))
     check(cancel["type"] == "cancel" and request["attemptId"] == cancel["attemptId"])
     error = cancel["reason"]
@@ -269,6 +271,8 @@ def pause(request, emit):
 
 
 def post(request, emit):
+    Path("private").touch()
+    Path("link").symlink_to(WITNESS)
     emit("log", level="info", message="before", fields={})
     if (WITNESS / "hold-before").exists():
         signal.pause()
@@ -345,8 +349,9 @@ def activity():
     if key == "write":
         return post(request, emit)
     if key == "fail":
+        details = {} if FAULT == "lossy" else {"at": 2}
         return emit("failed", error=dict(code="bad-input", name="InputError",
-                                         message="bad input", details={"at": 2}))
+                                         message="bad input", details=details))
     if key in ("capture", "verify"):
         data = Path(arg["path"]).read_bytes()
         current = dict(path=arg["path"], bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
@@ -354,7 +359,8 @@ def activity():
     elif key == "canonical":
         arg = canonical_text(arg)
     elif key == "note":
-        emit("log", message="approved", level="info", fields=arg)
+        fields = {} if FAULT == "empty-log" else arg
+        emit("log", message="approved", level="info", fields=fields)
     elif key == "burst":
         for size in arg["logs"]:
             emit("log", level="info", message="x" * size, fields={})
