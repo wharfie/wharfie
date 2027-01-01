@@ -140,7 +140,8 @@ class RegisteredTrials(unittest.TestCase):
     def test_missing_evidence_and_loopback_cannot_qualify(self):
         self.assertEqual(n.report(self.trials)['qualification'], 'pending')
         for row in (self.cold['edits'][0], self.cold['edits'][4]):
-            for field in ('execute', 'native', 'plan', 'cpuUs', 'diagnosticUs', 'queueUs'):
+            for field in ('execute', 'admit', 'native', 'plan', 'cpuUs', 'maxRssBytes',
+                          'startUs', 'completionUs', 'diagnosticUs', 'queueUs'):
                 value = row.pop(field)
                 self.assertEqual(self.report()['qualification'], 'pending', field)
                 row[field] = value
@@ -174,6 +175,8 @@ class RegisteredTrials(unittest.TestCase):
 
     def test_serial_or_unobserved_local_reference_cannot_qualify(self):
         row = self.local['edits'][1]
+        with patch.dict(row, cpuUs=None):
+            self.assertEqual(self.report()['qualification'], 'pending')
         row['startUs'] = 500
         with self.assertRaisesRegex(ValueError, 'serial'):
             self.report()

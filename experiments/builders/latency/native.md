@@ -172,5 +172,7 @@ For an independently observed reference and charges, add `--baseline FILE`,
 Targets: warm p90 diagnostic ≤5 s, completion ≤10 s, warm CPU reduction
 ≥80%, and total observed compute ≤$0.05 per useful edit including the
 initial pair. The 2 s orchestration stretch is separate. Missing evidence
-is pending (exit 3); malformed or conflicting evidence is rejected.
+is pending (exit 3), including a lost dispatcher start or completion clock
+or a missing local CPU sample. Never substitute the native elapsed time
+for a missing end-to-end measurement. Malformed or conflicting evidence is rejected.
 Hosted fixtures and native-only timings cannot qualify the dispatcher.

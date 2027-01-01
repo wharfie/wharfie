@@ -168,18 +168,19 @@ def worker_times(edit, broken):
     # Cleanup precedes the commit visible to the client. The worker can
     # sample 'settled' a little later, after returning from that commit.
     check = edit.get('native')
-    budget = check['elapsedUs'] if check else edit['completionUs']
+    elapsed = edit.get('completionUs')
+    budget = check['elapsedUs'] if check else elapsed
+    service = points['settled'] - points['admit']
     require(('diagnostic' in points) == broken
-            and points['admitted'] - points['admit'] <= budget
-            and 0 < cargo <= points['cleaned'] - points['admit'] <= budget
-            and points['settled'] - points['admit'] <= edit['completionUs'],
+            and cargo > 0
+            and (budget is None or max(points['admitted'], points['cleaned']) - points['admit'] <= budget)
+            and (elapsed is None or service <= elapsed),
             'worker interval outside client check')
     if broken and edit.get('diagnosticUs') is not None:
         require(points['diagnostic'] - points['admit'] <= edit['diagnosticUs'],
                 'feedback predates worker diagnostic')
-    service = points['settled'] - points['admit']
     return dict(cargoUs=cargo, workerQueueUs=queue, serviceUs=service,
-                outsideServiceUs=edit['completionUs'] - service,
+                outsideServiceUs=elapsed - service if elapsed is not None else None,
                 admissionUs=points['admitted'] - points['admit'],
                 workerValidationUs=points['validated'] - points['admit'],
                 dispatchToClaimUs=points['claimed'] - points['dispatch'],
@@ -193,7 +194,7 @@ def worker_times(edit, broken):
                 sourceCleanupUs=points['cleaned'] - points['removed'],
                 settlementUs=points['settled'] - points['cleaned'],
                 cleanupUs=points['settled'] - points['cargoFinished'],
-                orchestrationUs=edit['completionUs'] - cargo)
+                orchestrationUs=elapsed - cargo if elapsed is not None else None)
 
 
 def client_times(edit, plan, native, spans):
@@ -215,7 +216,8 @@ def client_times(edit, plan, native, spans):
                   sentBytes=native['sentBytes'], receivedBytes=native['receivedBytes'])
     if plan and not plan['truncated']:
         result['planUs'] = plan['elapsedUs']
-        result['outsideNativeUs'] = edit['completionUs'] - plan['elapsedUs'] - native['elapsedUs']
+        if edit.get('completionUs') is not None:
+            result['outsideNativeUs'] = edit['completionUs'] - plan['elapsedUs'] - native['elapsedUs']
     if spans.get('diagnostic'):
         result['nativeDiagnosticUs'] = spans['diagnostic'][0][1]
     return result
@@ -244,14 +246,21 @@ def sample(edit, mode, header):
     require(encode_sorted(receipt) == encode_sorted(expected_check)
             and edit['state'] == 'complete' and integer(edit['releases']) == 1,
             'wrong receipt, freshness, dependency reuse or release')
-    elapsed = integer(edit['completionUs'], True)
-    integer(edit['startUs'])
+    # A lost dispatcher clock cannot be reconstructed from the native
+    # sidecars. Retain the other evidence, but paired() will not qualify it.
+    elapsed = edit.get('completionUs')
+    if elapsed is not None:
+        integer(elapsed, True)
+    if edit.get('startUs') is not None:
+        integer(edit['startUs'])
     queue = edit.get('queueUs')
     if queue is not None:
-        require(integer(queue) < elapsed, 'invalid dispatcher queue')
+        integer(queue)
+        require(elapsed is None or queue < elapsed, 'invalid dispatcher queue')
     diagnostic = edit.get('diagnosticUs')
     if broken and diagnostic is not None:
-        require((queue or 0) < integer(diagnostic, True) <= elapsed, 'invalid feedback timing')
+        require((queue or 0) < integer(diagnostic, True) and (elapsed is None or diagnostic <= elapsed),
+                'invalid feedback timing')
     else:
         require(diagnostic is None, 'unexpected diagnostic on fix')
     metrics = dict(completionUs=elapsed, diagnosticUs=diagnostic, queueUs=queue)
@@ -266,7 +275,7 @@ def sample(edit, mode, header):
         captures = intervals(plan, 'plan', edit)
         require(not plan['truncated'] and captures.get('capture'), 'missing plan capture')
         prefix += plan['elapsedUs']
-        require(prefix < elapsed, 'missing time after plan')
+        require(elapsed is None or prefix < elapsed, 'missing time after plan')
     if native is not None:
         spans = intervals(native, 'check', edit)
         require(native['submission'] == key and native['attempt'] == edit['attempt']
@@ -275,7 +284,7 @@ def sample(edit, mode, header):
                                                  ('placement', 'image', 'seed', 'project'))
                 and (native['loopback'] is False or header['environment'] == 'hosted-loopback'),
                 'native result or immutable worker mismatch')
-        require(prefix + native['elapsedUs'] <= elapsed, 'missing native execution time')
+        require(elapsed is None or prefix + native['elapsedUs'] <= elapsed, 'missing native execution time')
         if not native['truncated']:
             require(len(spans.get('submit', [])) == 1 and len(spans.get('delivery', [])) == 1
                     and len(spans.get('diagnostic', [])) == int(broken)
@@ -427,9 +436,12 @@ def reference(trial, baseline):
     cpu, matched = 0, True
     for row in trial['edits']:
         ref = local[row['tree'], row['edit']]
-        used = integer(ref['cpuUs'], True)
-        if row['edit'] >= 2:
-            cpu += used
+        if ref.get('cpuUs') is None:
+            cpu = None
+        else:
+            used = integer(ref['cpuUs'], True)
+            if row['edit'] >= 2 and cpu is not None:
+                cpu += used
         expected = ref.get('diagnosticDigest')
         observed = (row.get('native') or {}).get('diagnosticDigest')
         if row['edit'] % 2:
