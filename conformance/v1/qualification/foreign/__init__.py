@@ -9,6 +9,9 @@ from .legacy import legacy
 from .portable import Admission, variants
 
 
+_PINNED = object()
+
+
 class Batch:
     def __init__(self, ready, original, admission, out, roots):
         self._ready = ready
@@ -18,8 +21,12 @@ class Batch:
         self._roots = roots
         self._active = True
 
-    def verify(self):
+    def _paths(self):
+        return {name: str(self._out / name) for name in self._roots}
+
+    def verify(self, fixtures=_PINNED):
         require(self._active, "expired fixture batch")
+        require(fixtures is _PINNED or fixtures == self._paths(), "fixture mapping changed")
         require(capture(self._ready) == self._original, "READY source changed")
         with directory(self._out) as parent:
             require(set(os.listdir(parent)) == self._roots.keys(), "fixture membership changed")
@@ -37,7 +44,7 @@ class Batch:
     @property
     def fixtures(self):
         self.verify()
-        return {name: str(self._out / name) for name in self._roots}
+        return self._paths()
 
 
 @contextmanager

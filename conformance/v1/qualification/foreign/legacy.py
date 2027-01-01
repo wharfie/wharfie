@@ -1,8 +1,8 @@
 """Create ordinary, disposable stores using the existing two legacy openers."""
 
 import json
+import os
 from pathlib import Path
-import secrets
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -10,28 +10,44 @@ from .files import absolute, capture, create, materialize, require
 from .portable import detached, one
 
 
+# The packaged Node controlPath for appId steady-file, relative to dataRoot.
 CONTROL = "applications/steady-file/state/control"
 DATA = f"{CONTROL}/lmdb/data.mdb"
 CARGO_DB = "wharfie/app-steady-file-rs.sqlite3"
+NODE_FIXTURES = Path(__file__).absolute().parents[4] / "test/fixtures"
 
 
-def invoke(work, command):
+def invoke(work, command, *, instruction=None, recorder=None):
     env = {"HOME": str(work), "TMPDIR": str(work), "PATH": str(work / "empty"),
            "WHARFIE_DATA_ROOT": str(work / "store")}
+    if recorder:
+        env["WHARFIE_TEST_LMDB_OPEN_LOG"] = str(recorder)
     result = subprocess.run(command, cwd=work, env=env, umask=0o077, timeout=30,
-                            stdin=subprocess.DEVNULL, capture_output=True)
+                            stdin=subprocess.DEVNULL if instruction is None else None,
+                            input=instruction, capture_output=True)
     require(result.returncode == 0, f"legacy {Path(command[0]).name} exit {result.returncode}")
     return result.stdout
 
 
 def node_store(work, executable, target):
-    token = secrets.token_hex(16)
+    # Drive the unchanged single-holder test programs as separate processes.
+    # A rerouted or failed open cannot establish that this copy is readable.
+    control = work / "store" / CONTROL
+    command = [executable, "--require", NODE_FIXTURES / "lmdb-open-recorder.cjs"]
 
-    def run(operation):
-        raw = invoke(work, [executable, Path(__file__).with_name("node.mjs"), operation, token])
-        require(raw == f"{operation}:closed\n".encode(), "LMDB close")
+    def run(script, argument, instruction, read_only):
+        log = work / (script + ".jsonl")
+        raw = invoke(work, [*command, NODE_FIXTURES / script, control, argument],
+                     instruction=instruction, recorder=log)
+        opened = json.loads(log.read_bytes())
+        require(opened["path"] == str(control / "lmdb") and opened["readOnly"] is read_only,
+                "unexpected native LMDB open")
+        return [json.loads(line) for line in raw.splitlines()], opened["pid"]
 
-    run("seed")
+    writer, pid = run("local-store-host-child.js", "0", b"stop\n", False)
+    require(len(writer) == 2 and writer[0]["ready"] is True and writer[0]["pid"] == pid
+            and writer[1] == {"stopped": True} and not os.path.lexists(writer[0]["endpoint"]),
+            "LMDB writer shutdown")
     original = capture(work / "store")
     expected = {"applications", "applications/steady-file", "applications/steady-file/state",
                 CONTROL, DATA, f"{CONTROL}/lmdb/lock.mdb"}
@@ -42,7 +58,8 @@ def node_store(work, executable, target):
     # A native read can update lock.mdb. Preserve the closed bytes first,
     # then prove the record in a separate process on the disposable original.
     saved = materialize(target, original.files)
-    run("read")
+    reader, _ = run("local-store-host-reader.js", "reroute", b"parallel\n", True)
+    require(reader == [{"ready": True}, {"found": 2}], "LMDB cold read")
     after = capture(work / "store")
     volatile = f"{CONTROL}/lmdb/lock.mdb"
     require(after.files == original.files | {volatile: after.files[volatile]}, "LMDB data drift")

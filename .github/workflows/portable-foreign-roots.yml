@@ -46,6 +46,15 @@ jobs:
           node --version
           npm --version
           npm ci --no-audit --no-fund
+      - name: Confirm the Node control path against the packaged application layout
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createLocalAppStorageLayout } from './src/host/local-app-storage.js';
+          const dataRoot = process.env.RUNNER_TEMP;
+          const layout = createLocalAppStorageLayout({ appId: 'steady-file', dataRoot });
+          assert.equal(layout.controlPath, `${dataRoot}/applications/steady-file/state/control`);
+          NODE
       - name: Build the unchanged resident-apps example
         working-directory: sdk/rust
         run: |

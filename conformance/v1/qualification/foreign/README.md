@@ -32,15 +32,17 @@ with prepare(out, ready=t.root, members=contents(t.root),
              path=t.path, node=node_exe, cargo=fixture_steady_file) as batch:
     before = batch.verify()
     inputs = {"fixtures": batch.fixtures, "contender": real_opposite_build}
-    # Gate: write inputs once as private 0600 JSON outside out, run the
-    # selected #491 driver with that file, and preserve its actual exit.
-    after = batch.verify()
+    # Gate: write inputs once as private 0600 JSON outside out. Decode that
+    # exact file strictly and pass its fixtures to verify before and after
+    # the selected #491 driver invocation. Preserve the actual driver exit.
+    after = batch.verify(inputs["fixtures"])
 ```
 
 `members` maps every relative member name to `(st_mode, sha256)` including
 file type bits; a directory's digest is `None`. `batch.fixtures` rechecks
 the source and all four directories and returns a new name → absolute
-directory string mapping. `verify()` returns the selected store, run, plan,
+directory string mapping. `verify(fixtures)` also rejects relabelled,
+missing, duplicate-path or extra inputs. `verify()` returns the selected store, run, plan,
 wrong schema and complete inventories (relative names, modes, byte lengths
 and SHA-256). Retain this evidence with the candidate. Context exit repeats
 the check even on failure. Any exception invalidates the entire batch;
@@ -58,11 +60,17 @@ four driver executions, candidate provenance and result aggregation in #500.
 
 ## What each directory contains
 
-* `legacy-node`: `createLocalAppStorageLayout` for `steady-file`, using
-  `createControlDBClient('lmdb', {path, readOnly})` on its control path.
-  Write a fresh control record, close and exit. Preserve all closed bytes.
-  A second process reads back that record on the disposable original; only
-  native `lock.mdb` may change there. No deployment or service is started.
+* `legacy-node`: use the `steady-file` control path from
+  [`local-app-storage.js`](../../../../src/host/local-app-storage.js):
+  `applications/steady-file/state/control`. Drive the existing
+  [writer](../../../../test/fixtures/local-store-host-child.js) and
+  [reader](../../../../test/fixtures/local-store-host-reader.js) as separate
+  Node processes. Both use `createControlDBClient('lmdb', {path, ...})`.
+  The writer seeds `records`, closes and removes its temporary local socket
+  before capture. Preserve all closed bytes. The reader finds `item/s-a`
+  and repeats two reads on the disposable original; only native `lock.mdb`
+  may change there. The existing LMDB open recorder must report exactly
+  one native open at the expected path per process, writable then read-only.
 * `legacy-cargo`: `fixture-steady-file wharfie start --name check -- input`
   in an empty environment with private paths. A separate `inspect` must
   agree and leave all members unchanged. Check the retained v4 SQLite

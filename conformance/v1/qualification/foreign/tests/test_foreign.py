@@ -67,7 +67,13 @@ class Producer(unittest.TestCase):
             fragment = json.loads(json.dumps({"fixtures": batch.fixtures}))
             paths = fragment["fixtures"]
             self.assertEqual(paths.keys(), KEYS)
-            evidence = batch.verify()
+            evidence = batch.verify(paths)
+            swapped = dict(paths)
+            swapped["legacy-cargo"], swapped["legacy-node"] = paths["legacy-node"], paths["legacy-cargo"]
+            for bad in (swapped, {}, None, paths | {"extra": paths["legacy-node"]},
+                        paths | {"other-schema": paths["partial-marker"]}):
+                with self.assertRaisesRegex(ValueError, "mapping"):
+                    batch.verify(bad)
             self.assertEqual(evidence["store"]["schema"], schema)
             self.assertNotIn(str(self.base), json.dumps(evidence))
             self.assertEqual(measured(src), args["members"])
