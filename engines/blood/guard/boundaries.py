@@ -1,19 +1,23 @@
-"""Release, scratch and pre-exec refusals at actual Linux process boundaries."""
+"""Release, scratch, shutdown and evidence at Linux process boundaries."""
 import ctypes
 import os
 from pathlib import Path
+import signal
+import stat
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cuts import barrier, finished, hold, killed, parked
-from live import (EntryAudit, Release, canonical, compose, config, decoded, evidence, frame,
-                  guard_image, journal, launch, make_start, ordinary, require, sample, trial)
-from processes import Command, SETTING, until
-from reaping import blocked, wait_past
+from limits import OneWrite
+from live import (EntryAudit, NoRequests, Release, canonical, compose, config, decoded, evidence,
+                  frame, guard_image, journal, launch, make_start, ordinary, require, sample,
+                  trial, wire_bytes)
+from processes import Command, SETTING, guard_signals, until
+from reaping import blocked, child, wait_past
 
 
-def park_read_return(obs, pid):
+def park_return(obs, pid):
     # The entry audit has delivered the real syscall result. Defer only
     # the continuation of this stop, before the next nonblocking attempt.
     # Tracing nanosleep instead also stops unrelated Go threads at exit.
@@ -21,7 +25,7 @@ def park_read_return(obs, pid):
 
     def park(task, sig):
         obs.proceed = resume
-        require(task == pid and sig == 0 and pid not in obs.io_stops, "empty-read-stop")
+        require(task == pid and sig == 0 and pid not in obs.io_stops, "syscall-return-stop")
         obs.parked.add(pid)
 
     obs.proceed = park
@@ -53,7 +57,7 @@ def cutoff(options, queued):
                 def received(n):
                     empty.append(n)
                     if empty == [-11]:
-                        park_read_return(obs, pid)
+                        park_return(obs, pid)
                 return received
 
         audit = compose(barrier(t), files, EntryAudit((0, 8), stop))
@@ -103,7 +107,8 @@ def refused(t, start, delay, signals):
     # binding both ends of the real pipe and requiring zero application execs.
     obs = t.observer
     release = Release(t, True)
-    reads, deadlines, empty = [], [], []
+    reads, deadlines, empty, writes = [], [], [], []
+    host = frame(canonical(start))
 
     def audit(pid, number, args):
         if delay == "late" and obs.parents.get(pid) == cmd.proc.pid and pid in obs.execs:
@@ -118,14 +123,21 @@ def refused(t, start, delay, signals):
                 require(release.entered < end and release.guard in obs.parked, "late-entry")
                 time.sleep(max(0, (end-time.monotonic_ns())/1e9)+.025)
                 release.resumed = time.monotonic_ns()
+        if number == 81 and delay == "refill" and release.guard and obs.parents.get(pid) == release.guard:
+            require(args[0] == 11, "child-scratch-fd")
+            return False  # fchdir(SCRATCH), after fork and before the child's fresh()
         if pid != release.guard:
             return
+        if delay == "refill" and number == 1 and args[0] not in (9, 10):
+            require(args[2] == len(host) and sample(pid, args[1], len(host)) == host
+                    and os.readlink(f"/proc/{pid}/fd/{args[0]}").startswith("pipe:"), "pre-exec-write")
+            return lambda rc: writes.append(rc)
         if number == 0 and args[0] == 8:
             def received(n):
                 if delay == "late" and n == -11:
                     empty.append(n)
                     if len(empty) == 1:
-                        park_read_return(obs, pid)
+                        park_return(obs, pid)
                 if n > 0:
                     require(n == 9 and sample(pid, args[1], n) == release.since.to_bytes(8)+b"\0",
                             "refused-grant")
@@ -137,9 +149,9 @@ def refused(t, start, delay, signals):
             return lambda rc: signals.append((target, args[1], when, rc))
 
     cmd = Command(obs, [t.stage/"engine", "bound"], {**t.env, SETTING: str(t.witness)},
-                  data=canonical(start), audit=compose(barrier(t), release, EntryAudit((0, 1, 62), audit)))
+                  data=canonical(start), audit=compose(barrier(t), release, EntryAudit((0, 1, 62, 81), audit)))
     cmd.on_receipt = lambda c: require(c.out.startswith(b"ready\n"), "refusal-ack")
-    cmd.release, cmd.reads = release, reads
+    cmd.release, cmd.reads, cmd.writes = release, reads, writes
     parked(t, cmd)
     guard_image(t, release.guard)
     if delay == "late":
@@ -179,7 +191,8 @@ def before_exec(options, action):
     with trial(options, action) as (t, files):
         obs = t.observer
         signals = []
-        cmd = refused(t, make_start(t.ids, t.path), action, signals)
+        start = make_start(t.ids, t.path)
+        cmd = refused(t, start, action, signals)
         guard = cmd.release.guard
         path, = t.root.glob("*/scratch")
         source = path.with_name("frames")
@@ -189,12 +202,31 @@ def before_exec(options, action):
             if action == "late":
                 obs.wait(lambda: cmd.release.accepted, until(), "late-grant")
                 obs.unpark(guard)
+            if action == "refill":
+                host = frame(canonical(start))
+                obs.wait(lambda: cmd.writes and any(obs.parents.get(p) == guard for p in obs.parked),
+                         until(), "child-scratch-stop")
+                leader, = [p for p, parent in obs.parents.items() if parent == guard]
+                require(leader in obs.parked and os.getpgid(leader) == leader and cmd.writes == [len(host)]
+                        and path.samefile(f"/proc/{leader}/fd/11") and not any(path.iterdir()),
+                        "postfork-scratch")
+                original = disturb(path, "dirty")
+                obs.unpark(leader)
             code, out, err = cmd.finish()
             read_at, = cmd.reads
             require(cmd.release.accepted and code == 10 and out.startswith(b"ready\n+")
                     and not err and obs.execs == [cmd.proc.pid, guard] and not obs.apps and not obs.adopted
                     and not any(p.stat().st_size for p in t.witness.iterdir()), "no-initializer")
-            if action.startswith("setup"):
+            if action == "refill":
+                facts = evidence(f.fileno(), host, len(host))
+                require(obs.exits[guard] == 0 and obs.exits[leader] == 121 and not Path(f"/proc/{leader}").exists()
+                        and facts["pid"] == leader and facts["status"] == 121 << 8 and facts["empty"]
+                        and facts["groupExited"] and facts["stdoutEnded"] and not facts["eligible"]
+                        and not facts["cleaned"] and os.path.samefile(f.fileno(), source)
+                        and original == disturb(path, None), "child-refusal-retention")
+                print("refilled scratch after fork: child exit 121, no exec, foreign file and frames intact",
+                      flush=True)
+            elif action.startswith("setup"):
                 leader, = [p for p, parent in obs.parents.items() if parent == guard]
                 direct, group = signals
                 failed = action == "setup-error"
@@ -351,6 +383,144 @@ def partial_setup(options, action, replace=False):
         print(f"{action} EBADF: substituted={replace}, owned cleanup or both inodes preserved", flush=True)
 
 
+def restrictive_setup(options, failure):
+    # Provision the fixture first. Only the new process tree should inherit
+    # a mask that would strip even the owner's read/write/search bits.
+    with trial(options, "restrictive-umask") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        masks, errors, final = [], [], []
+
+        def owner_mask(pid):
+            status = Path(f"/proc/{pid}/status").read_text().splitlines()
+            value, = [line.split()[1] for line in status if line.startswith("Umask:")]
+            return int(value, 8)
+
+        def modes():
+            directory, = t.root.iterdir()
+            require(directory.lstat().st_mode == stat.S_IFDIR | 0o700
+                    and (directory/"frames").lstat().st_mode == stat.S_IFREG | 0o600
+                    and (directory/"scratch").lstat().st_mode == stat.S_IFDIR | 0o700, "setup-modes")
+
+        def audit(pid, number, args):
+            if pid not in obs.commands:
+                return
+            if number == 95:  # umask
+                return lambda prior: masks.append((prior, args[0]))
+            if number == 257 and ctypes.c_int(args[0]).value == -1:
+                modes()  # open-scratch fails after publishing both original inodes
+                return lambda rc: errors.append(rc)
+            if number in (60, 231):  # exit / exit_group, after prepare's error unwinds
+                final.append(owner_mask(pid))
+
+        watch = compose(barrier(t), EntryAudit((60, 95, 231, 257), audit))
+        prior = os.umask(0o777)
+        try:
+            cmd = launch(t, start, argv=["prepared"], audit=watch)
+        finally:
+            os.umask(prior)
+        if failure:
+            finished(cmd, 7)
+            require(errors == [-9] and not obs.parents and not cmd.release.entered, "restrictive-rollback")
+        else:
+            parked(t, cmd)
+            modes()
+            require(owner_mask(cmd.proc.pid) == 0o777 and not errors and not cmd.release.entered,
+                    "prepared-umask")
+            obs.unpark(cmd.proc.pid)
+            code, out, err = cmd.finish()
+            require(code == 0 and out.startswith(b"ready\n+0 ") and not err, "restrictive-completion")
+            app, = obs.apps
+            obs.stopped(app, 0)
+            reply = ordinary(t, start)
+            obs.ordinary_output(app, reply)
+            journal(t, start, app, reply)
+        require(masks == [(0o777, 0o077), (0o077, 0o777)] and final == [0o777]
+                and not list(t.root.iterdir()), "restore-umask")
+        print(f"owner umask 0777: exact private modes, restored after "
+              f"{'open-scratch EBADF' if failure else 'prepare'}, no residue", flush=True)
+
+
+def interrupted(options):
+    # The held-open sender ignores TERM. Hold just the injected interruption
+    # past escalation, then demand a successful group KILL before waitpid.
+    with trial(options, "interrupted-peek") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        host = frame(canonical(start))
+        reply = wire_bytes("effect-request", t.path, start["attemptId"])[:271]
+        output = OneWrite(obs, reply)
+        effects = NoRequests(t, guard_only=True)
+        markers, groups, waits = [], [], []
+
+        def observe(pid, number, args):
+            if pid != cmd.release.guard:
+                return
+            if number == 1 and args[0] == 2:
+                require(args[2] == 1 and sample(pid, args[1], 1) == b"!", "interrupt-marker")
+                markers.append(time.monotonic())
+                return False
+            if number == 62 and args[1] in (signal.SIGTERM, signal.SIGKILL):
+                target = ctypes.c_int(args[0]).value
+                at = time.monotonic()
+                return lambda rc: groups.append((target, args[1], rc, at))
+            if number == 61:
+                at = time.monotonic()
+                return lambda rc: waits.append((rc, at))
+
+        cmd = launch(t, start, audit=compose(files, effects, output, guard_signals(obs),
+                                             EntryAudit((1, 61, 62), observe)))
+        obs.wait(lambda: markers and cmd.release.guard in obs.parked, until(), "interrupt-cut")
+        app, = obs.apps
+        marker, = markers
+        wait_past(obs, marker+.45)
+        child(app.pid, app.parent)
+        require(not waits and len(groups) == 1, "early-consuming-wait")
+        obs.unpark(app.parent)
+        finished(cmd, 10)
+        first = output.confirm(app, -9)
+        obs.check_no_reply(app, host)
+        raw = host+reply
+        effects.check_guard(raw)
+        facts = evidence(files.match(app, raw), raw, len(host))
+        term, kill = groups
+        require(term[:3] == (-app.group, 15, 0) and kill[:3] == (-app.group, 9, 0)
+                and first <= term[3] <= marker < marker+.4 <= kill[3] <= waits[0][1]
+                and [rc for rc, _ in waits if rc] == [app.pid, -10]
+                and obs.exit_times[app.parent] <= first+5 and facts["status"] == 9
+                and facts["group"] and facts["ended"] and facts["cleaned"]
+                and not facts["eligible"] and not facts["sweep"] and not list(t.root.iterdir()),
+                "interrupted-escalation")
+        print("interrupted peek after TERM: group KILL before wait, ECHILD, EOF and cleanup", flush=True)
+
+
+def retained(options, stray):
+    name = "stray" if stray else "retain"
+    with trial(options, name) as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        cmd, app = hold(t, start, helper=False, argv=[name], audit=files)
+        if stray:
+            extra, = [p for p, parent in obs.parents.items()
+                      if parent == cmd.proc.pid and p != app.parent]
+            obs.wait(lambda: extra in obs.exits, until(), "stray-exit")
+            child(extra, cmd.proc.pid, zombie=True)
+        (t.witness / "hold-entry").unlink()
+        require(blocked(cmd)[:6] == [0, int(stray), 0, 0, True, True], "owner-join")
+        if stray:
+            require(obs.exits[extra] == 0 and not Path(f"/proc/{extra}").exists(), "stray-reap")
+        obs.stopped(app, 0)
+        reply = ordinary(t, start)
+        obs.ordinary_output(app, reply)
+        raw = journal(t, start, app, reply) + (b"" if stray else b"\0")
+        fd = files.match(app, raw, retained="unverified-cleanup")
+        facts = evidence(fd, raw, len(frame(canonical(start))))
+        cmd.release.confirm(app, facts)
+        require(facts["eligible"] and facts["cleaned"] and facts["status"] == 0
+                and os.fstat(fd).st_nlink == 1 and not app.scratch.exists(), "retained-evidence")
+        print(f"{name}: genuine zero exit, cleanup refused, guard evidence retained", flush=True)
+
+
 def incomplete_join(options):
     with trial(options, "unconfirmed-abort") as (t, files):
         obs = t.observer
@@ -381,6 +551,7 @@ if __name__ == "__main__":
     for action in ["dirty", "mode", "replace"]:
         before_claim(regular, action)
         before_exec(regular, action)
+    before_exec(regular, "refill")
     before_exec(regular, "wide")
     for action in ["setup", "setup-error"]:
         before_exec(config(root, action), action)
@@ -393,4 +564,9 @@ if __name__ == "__main__":
         partial_setup(fault, action)
         if action != "mkdir-scratch":
             partial_setup(fault, action, replace=True)
+    restrictive_setup(regular, False)
+    restrictive_setup(config(root, "open-scratch"), True)
     incomplete_join(config(root, "join"))
+    interrupted(config(root, "interrupt", "request"))
+    retained(config(root, "suffix"), False)
+    retained(regular, True)

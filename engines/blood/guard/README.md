@@ -224,7 +224,7 @@ or private transcripts are checked in or uploaded.
 | [verify.py](verify.py) | Raw readback, missing exit facts, foreign starts, failure shapes, exact log and raw limits. |
 | [live.py](live.py) | Locked external [handler](../../../conformance/v1/driver/witness.go), capture, verify, large start, all 21 linked variants on both builds, including pressure, one-write request pairs and no effects. |
 | [cuts.py](cuts.py) | Preclaim abort and replacement, sealed launch, death at delivery cuts, real capture arm ignored vs consumed, nested scratch cleanup, withheld exit and three real 60 s watchdogs (live, dead, delayed send and fork). |
-| [boundaries.py](boundaries.py) | Queued versus late write and empty pipe at expiry, over-wide bracket, scratch substitutions through actual detachment and removal, partial setup, incomplete abort join, direct vs group signal results on failed setup. |
+| [boundaries.py](boundaries.py) | Queued and late grants, empty pipe at expiry, over-wide bracket, scratch refill between fork and exec, setup under umask `0777`, substitutions through removal, incomplete join, failed group setup, interrupted escalation and evidence retention. |
 | [limits.py](limits.py) | Held-open request alone, terminal hang, blocked start, header write during a parked read, five full-size logs and raw exhaustion, one byte short and exact fit. [Additional senders](fixtures/control.go) are separate from the driver witness. |
 | [reaping.py](reaping.py) | Delayed terminal read and zero exit, queued suffix past shutdown, late waits, missing EOF, changed evidence, guard death, pending helper with live and dead owner, [129 live helpers](fixtures/children.c) through direct waits and `ECHILD`, including a held first exit. |
 
@@ -239,8 +239,12 @@ receipt with the opposite confirmation expectation and require
 trace both token endpoints and require zero handler execs. [Fault copies](fixtures/faults.py)
 change one exercise at a time: a shorter preparation or primary owner wait,
 a delayed read observation, or real invalid syscall arguments during
-directory setup, group setup, shutdown or owner join. Neither production
-consumer includes those sites.
+directory setup, group setup, shutdown or owner join. An interrupted
+`waitid` after TERM must leave time to retry the non-consuming wait
+before group KILL and the first consuming wait. The final second stays
+reserved for the direct sweep. An extra child reaped by the owner or a
+recorder suffix following an otherwise valid terminal must block cleanup
+even with matching counts and digests. These copies run only in the probe.
 
 This requires procfs, `openat2`, `renameat2(RENAME_NOREPLACE)`, executable memfds, seals, `close_range`,
 user xattrs and local filesystem sync. Trusted handlers must stay in their
