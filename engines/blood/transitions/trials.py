@@ -9,6 +9,7 @@ import re
 import select
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,8 @@ S = 1700000000000
 D = S + 2000
 LIMIT = 30
 SCHEMA = "blood.m1.3"
+PAGE = 8192
+RECORD = struct.Struct(f">I{PAGE}sI")
 FILES = json.loads((CONTRACT / "timer-replay-01.json").read_bytes())["files"]
 
 
@@ -295,26 +298,124 @@ def recovery(c):
     assert (c.witness / "synced").read_bytes() == b"\1"
 
 
+def admit_named(c, name):
+    mode = "peer" if name == "peer" else "admit"
+    doc = json.loads(c.call(mode, encode(dict(path=str(c.path)))))
+    assert doc["name"] == name and not doc["replayed"] and doc["current"]["status"] == "READY"
+    assert doc["scope"]["runId"] == ids(c.spec, name)[2]
+    return doc
+
+
+def paired(c, first, second):
+    # Compare both runs in receipt order, including the live admission's
+    # original session even after a different worker takes over.
+    before = contents(c.root)
+    obs = json.loads(c.reader())
+    assert contents(c.root) == before
+    assert obs["observationVersion"] == 1 and obs["holds"] == []
+    [(state, epoch, token)] = c.rows("SELECT state,epoch,session FROM authority")
+    assert obs["authority"] == dict(state=state, epoch=epoch, sessionDigest=digest(token.encode()) if token else None)
+    rows = c.rows("SELECT r.session,c.status,c.head,c.continuation FROM receipts r "
+                  "JOIN cursors c ON c.run=r.run ORDER BY r.rowid")
+    for i, (name, run, row) in enumerate(zip((first, second), obs["runs"], rows, strict=True), 1):
+        session, status, head, cont = row
+        app, revision, key, plan, _, invocation = ids(c.spec, name)
+        assert run["scope"] == dict(appId=app, revisionId=revision, runId=key) and run["planId"] == plan
+        assert run["receipt"] == dict(name=name, workflowId="check", admissionEpoch=i,
+                                      admissionSessionDigest=digest(session.encode()), input=dict(path=str(c.path)),
+                                      caller=dict(metadata={}))
+        assert run["cursor"]["current"]["status"] == status and run["cursor"]["continuationId"] == cont
+        assert run["head"] == head == len(run["events"]) and run["events"][0]["body"]["name"] == name
+        assert run["invocations"][0]["invocationId"] == invocation
+        assert all(a["invocationId"] == invocation for a in run["attempts"])
+    assert obs["work"] == [dict(runId=rid, revisionId=rev, head=head, continuationId=cont, kind=kind,
+                                targetId=target, dueAtUnixMs=due)
+                           for rid, _, rev, head, cont, kind, target, due in c.rows("SELECT * FROM work ORDER BY rowid")]
+    return obs["runs"]
+
+
 def occupied(c, mode):
     c.ready()
     with c.paused(mode) as resume:
-        peer = json.loads(c.call("peer", encode(dict(path=str(c.path)))))
-        assert peer["name"] == "peer" and not peer["replayed"] and peer["current"]["status"] == "READY"
-        assert peer["scope"]["runId"] == ids(c.spec, "peer")[2]
+        prior = c.snapshot()
+        peer = admit_named(c, "peer")
         assert c.rows("SELECT r.name,r.epoch,r.session=a.session,w.kind,w.head FROM receipts r "
                       "JOIN work w ON w.run=r.run CROSS JOIN authority a ORDER BY w.kind") == [
             ("peer", 2, 1, "ACTIVITY", 1), ("check", 1, 0, "RECOVERY", 2 if mode == "claimed" else 3)]
+        current, queued = paired(c, "check", "peer")
+        assert current == prior and queued["head"] == 1 and not queued["attempts"]
         c.refused("work")
         assert not (c.witness / "init").read_bytes()
-        c.call("drain", 2)
-        assert c.call("work") == "DRAINING 0 -1"
-        c.refused("finish")
+        with c.paused("active-drain") as worker:
+            c.call("drain", 2)
+            assert c.call("work") == "DRAINING 0 -1"
+            c.refused("finish")
+            before = contents(c.root)
+            worker("STALE_EPOCH")  # retained ACTIVE can poll, but the slot is occupied
+            assert contents(c.root) == before
         assert resume() == "WAITING 4"
     c.call("finish")
     assert c.call("acquire") == "ACTIVE 3"
     assert c.call("work") == "ACTIVITY 1 -1"
     assert c.rows("SELECT run FROM work WHERE kind='ACTIVITY'") == [(peer["scope"]["runId"],)]
+    with c.paused("active-drain") as worker:
+        c.call("drain", 3)
+        assert worker() == ""  # same ACTIVE capability polls DRAINING and releases
+    assert c.call("inspect") == "WAITING 4 IDLE 3"
+    settled, pending = paired(c, "check", "peer")
+    assert pending == queued and settled["timer"]["dueAtUnixMs"] == D
     assert (c.witness / "synced").read_bytes() == b"\1"
+
+
+def occupied_candidate(c, operation, slot):
+    # Poll while there is just one run. A later admission sorts ahead of
+    # this candidate by run ID for two activities, or by kind for a timer.
+    if operation == "claim":
+        first, second = sorted(("check", "peer"), key=lambda name: ids(c.spec, name)[2], reverse=True)
+        admit_named(c, first)
+        assert c.call("acquire") == "ACTIVE 2"
+        cut, candidate = "prepared", "ACTIVITY 1 -1"
+    else:
+        first, second = "check", "peer"
+        c.waiting()
+        cut, candidate = "eligible", f"TIMER 4 {D}"
+    assert c.call("work") == candidate
+    [original] = json.loads(c.reader())["runs"]
+    [work] = c.rows("SELECT * FROM work")
+    owner = c.rows("SELECT * FROM authority")
+    witness = contents(c.witness)
+    with c.paused(cut, D) as retained:
+        admit_named(c, second)
+        with c.paused(slot, D) as displaced:
+            waiting, busy = paired(c, first, second)
+            assert waiting == original and busy["cursor"]["current"]["status"] == slot.upper()
+            assert c.rows("SELECT r.name,w.kind FROM receipts r JOIN work w ON w.run=r.run ORDER BY r.rowid") == [
+                (first, "ACTIVITY" if operation == "claim" else "TIMER"), (second, "RECOVERY")]
+            # The token, target, head and eligibility are all still valid.
+            # Only the other run's RECOVERY row can fence this mutation.
+            assert c.rows("SELECT * FROM authority") == owner and work in c.rows("SELECT * FROM work")
+            before = contents(c.root)[DB]
+            retained("STALE_EPOCH")
+            assert contents(c.root)[DB] == before and not (c.root / (DB + "-journal")).exists()
+            assert c.call("replace", D) == "ACTIVE 3"
+            before = contents(c.root)[DB]
+            displaced("STALE_EPOCH")
+            assert contents(c.root)[DB] == before and not (c.root / (DB + "-journal")).exists()
+    unchanged, recovered = paired(c, first, second)
+    assert unchanged == original and work in c.rows("SELECT * FROM work")
+    assert recovered["events"][:-1] == busy["events"]
+    event = recovered["events"][-1]
+    assert event["type"] == "ABANDONED" and event["epoch"] == 3 and event["body"]["started"] == (slot == "started")
+    assert contents(c.witness) == witness and not list((c.root / "guard").iterdir())
+    if slot == "claimed":
+        assert recovered["cursor"]["current"]["status"] == "READY" and c.call("work") == "ACTIVITY 3 -1"
+    else:
+        assert recovered["cursor"]["current"]["status"] == "UNCERTAIN" and c.call("work") == candidate
+        if operation == "claim":
+            assert c.call("run", D) == "WAITING 4"
+        else:
+            c.call("fire", D)
+            assert c.rows("SELECT fired FROM timers") == [(D,)]
 
 
 def published(c):
@@ -433,19 +534,132 @@ def backward(c):
     assert c.snapshot()["timer"]["firedAtUnixMs"] == D + 1
 
 
-def overflow(c):
+def overflow_boundary(c, delta):
+    due = 2**53 - 1 + delta
+    observed = due - (D - S)
     c.ready()
-    with c.paused("reported", (2**53 - 1) - 1999) as resume:
-        assert c.call("inspect") == "STARTED 3 ACTIVE 2"
-        before = c.db.read_bytes()
-        resume("INTEGRITY")  # settlement is in range, original due would exceed MAX_SAFE
-        assert c.db.read_bytes() == before
-    assert not c.rows("SELECT * FROM settlements")
-    assert c.call("replace") == "ACTIVE 3"
+    assert c.call("run", observed) == "WAITING 4"
     run = c.snapshot()
-    assert run["cursor"]["current"]["status"] == "UNCERTAIN"
-    assert not run["outputs"] and run["timer"] is None and run["attempts"][0]["settlement"] is None
+    [(timer,)] = c.rows("SELECT timer FROM timers")
+    assert run["timer"] == dict(timerId=timer, scheduledAtUnixMs=observed, dueAtUnixMs=due, firedAtUnixMs=None)
+    assert run["events"][-1]["body"]["timer"] == run["timer"]
+    assert run["cursor"]["disposition"] == "TIMER_WAITING"
+    assert run["cursor"]["current"] == dict(stepId="wait", stepIndex=1, status="WAITING",
+                                            runStatus="RUNNING", invocationStatus=None)
+    assert json.loads(c.call("output"))["terminal"] is None
+    assert c.rows("SELECT head,continuation,kind,target,due FROM work") == [
+        (4, run["cursor"]["continuationId"], "TIMER", timer, due)]
+    c.refused("fire", due - 1)
+    # A fresh interval at takeover would overflow in both passing cases.
+    assert c.call("replace", due) == "ACTIVE 3"
+    assert c.admit() == "true WAITING" and c.snapshot() == run
+    assert c.call("work") == f"TIMER 4 {due}"
+    c.write("B")
+    c.call("fire", due)
+    assert c.call("run", due) == "COMPLETED 8"
+    assert c.snapshot()["outputs"][1]["value"] == dict(scheduledAt=observed, dueAt=due, firedAt=due)
+
+
+def overflow_damage(c, observed, wire):
+    # Keep the seal consistent with each changed observation. Only folding
+    # the verified completion against the plan can rule out the earlier cut.
+    [(previous,)] = c.rows("SELECT seal FROM events WHERE seq=3")
+    [(session, body, seal)] = c.rows("SELECT session,body,seal FROM events WHERE seq=4")
+    operation = seal.split(":")[0]
+
+    def reseal(at):
+        fields = (previous, operation, "4", "COMPLETED", str(at), "2", session, "capture", "0", body, digest(wire))
+        return operation + ":" + digest("\0".join(fields).encode())
+
+    assert reseal(observed) == seal
+    change_time = "UPDATE events SET observed=?,seal=? WHERE seq=4"
+    damage(c, [
+        ("sum-fits", change_time, (observed - 1, reseal(observed - 1))),
+        ("unsafe-observation", change_time, (2**53, reseal(2**53))),
+        ("lost-prefix", "DELETE FROM outputs", ()),
+        ("changed-prefix", "UPDATE outputs SET value='null',digest=?", (digest(b"null"),)),
+        ("truncated-proof", "UPDATE settlements SET transcript=?", (wire[:-1],)),
+        ("missing-exit", "UPDATE settlements SET exit=NULL", ()),
+        ("missing-settlement", "UPDATE attempts SET settlement=NULL", ()),
+        ("failed-invocation", "UPDATE invocations SET status='FAILED'", ()),
+        ("failed-projection", "UPDATE cursors SET invocation_status='FAILED'", ()),
+        ("ordinary-failure", "UPDATE cursors SET disposition='FAILED'", ()),
+        ("advanced", "UPDATE cursors SET step='wait',ordinal=1", ()),
+        ("extra-timer", "INSERT INTO timers SELECT run,'x','y',?,?,NULL FROM runs", (S, D)),
+        ("extra-work", "INSERT INTO work SELECT run,app,revision,head,'x','TIMER','y',? FROM runs", (D,)),
+    ])
+
+
+def overflow(c, mode="reported"):
+    observed = 2**53 - (D - S)  # valid completion, due one above MAX_SAFE
+    c.ready()
+    with c.paused(mode, observed) as resume:
+        # In the stale and mismatches variants the probe has already
+        # rejected every altered submission at this same instant.
+        before = c.snapshot()
+        assert before["head"] == 3 and before["cursor"]["current"]["status"] == "STARTED"
+        assert not before["outputs"] and before["timer"] is None
+        assert not c.rows("SELECT * FROM settlements")
+        assert c.rows("SELECT kind,head FROM work") == [("RECOVERY", 3)]
+        assert resume() == "FAILED 4"
+
+    [attempt] = before["attempts"]
+    [call] = before["invocations"]
+    assert attempt["status"] == "STARTED" and attempt["settlement"] is None
+    value = dict(path=str(c.path), bytes=6, sha256=FILES["A"]["sha256"])
+    wire = (c.witness / "wire").read_bytes()
+    assert c.rows("SELECT transcript FROM settlements") == [(wire,)]
+    frame = json.loads(wire[8 + int.from_bytes(wire[:4], "big"):])
+    assert frame == dict(protocol="wharfie.activity", protocolVersion=1, type="completed",
+                         attemptId=attempt["attemptId"], sequence=1, result=value)
+    proof = dict(startDigest=attempt["startDigest"], framesDigest=digest(encode([frame]).encode()),
+                 terminalDigest=digest(encode(frame).encode()), leaderExitCode=0, stdoutEnded=True,
+                 groupExited=True, reporterStopped=True)
+    assert not list((c.root / "guard").iterdir())
+    run = c.snapshot()
+    assert run["head"] == 4 and run["events"][:-1] == before["events"]
+    assert run["events"][-1] == dict(sequence=4, transaction=4, type="COMPLETED", observedAtUnixMs=observed,
+                                     epoch=2, stepId="capture", stepIndex=0, body=dict(
+                                         invocationId=call["invocationId"], attemptId=attempt["attemptId"],
+                                         value=value, timer=None))
+    assert run["attempts"] == [dict(attempt, status="COMPLETED", settlement=proof)]
+    assert run["invocations"] == [dict(call, status="COMPLETED")]
+    assert run["cursor"] == dict(continuationId=ids(c.spec)[4], disposition="ACTIVITY_SUCCESSOR_FAILED",
+                                 current=dict(stepId="capture", stepIndex=0, status="FAILED",
+                                              runStatus="FAILED", invocationStatus="COMPLETED"))
+    assert run["outputs"] == [dict(stepId="capture", stepIndex=0, value=value)]
+    assert run["timer"] is None and not c.rows("SELECT * FROM timers") and not c.rows("SELECT * FROM work")
+    output = c.call("output")
+    assert json.loads(output)["terminal"] == dict(type="failed", error=dict(
+        name="WorkflowError", code="workflow-activity-successor-failed",
+        message="Cannot materialize successor.", details=dict(stepId="wait")))
+
+    c.path.unlink()
+    sync_parent(c.path)
+    assert c.call("replace", S) == "ACTIVE 3"  # an interval at this sample would fit
+    assert c.call("work") == "EMPTY 0 -1"
+    c.refused("fire", 2**53 - 1)
+    c.call("drain", 3)
+    c.call("finish")
+    assert c.admit() == "true FAILED" and c.call("inspect") == "FAILED 4 IDLE 3"
+    assert c.snapshot() == run and c.call("output") == output
+    assert c.rows("SELECT transcript FROM settlements") == [(wire,)]
+    assert len((c.witness / "init").read_text().splitlines()) == 1
+    assert json.loads((c.witness / "entries").read_bytes()) == dict(activityId="capture", attemptId=attempt["attemptId"])
     assert (c.witness / "synced").read_bytes() == b"\1"
+    if mode == "reported":
+        overflow_damage(c, observed, wire)
+
+
+def overflow_unverified(c):
+    c.ready()
+    assert c.call("withhold-exit", 2**53 - 1) == "UNCERTAIN 4"
+    wire = (c.witness / "wire").read_bytes()
+    assert json.loads(wire[8 + int.from_bytes(wire[:4], "big"):])["type"] == "completed"
+    run = c.snapshot()
+    assert run["cursor"]["disposition"] == "ACTIVITY_UNCERTAIN"
+    assert run["events"][-1]["type"] == "ABANDONED" and run["attempts"][0]["settlement"] is None
+    assert run["timer"] is None and not run["outputs"] and json.loads(c.call("output"))["terminal"] is None
 
 
 def drain(c):
@@ -511,35 +725,100 @@ def layout(c):
     assert list(c.root.iterdir()) == [c.db]
 
 
-def wrong_profile(c, standalone, version):
-    # Trace the foreign reader. Only the raw, read-only identity check may
-    # open the main file. Even opening the journal would be too late.
-    before = contents(c.root)
-    if version == 2:
-        argv, env = c.command(c.root, "inspect", arg=S)
-        prefix, tail, found = 2 * 8192, 29 * 8192 - 1, 0
+def profile_trace(c, mode, arg=S, *, standalone=None, error=None, inject=None):
+    if standalone is None:
+        argv, env = c.command(c.root, mode, arg=arg)
     else:
-        argv, env = standalone.command(c.root, "inspect")
-        prefix, tail, found = 2 * 4096, 21 * 4096 - 1, 1
+        argv, env = standalone.command(c.root, mode, raw=arg if mode == "start" else None)
     trace = c.base / "profile.trace"
     cmd = [shutil.which("strace"), "-qq", "-yy", "-s", "512", "-o", trace,
-           "-e", "trace=openat,openat2,pread64,fcntl", *argv]
-    p = subprocess.run(cmd, env=env, capture_output=True, timeout=LIMIT)
-    if version == 2:
-        checked("inspect", p, p.stdout, p.stderr, "WRONG_STORE")
+           "-e", "trace=openat,openat2,pread64,fcntl,mkdirat,fsync,fdatasync,linkat,unlink,unlinkat,ftruncate,pwrite64",
+           "-e", "raw=pwrite64"]
+    if inject:
+        cmd.extend(["-e", "inject=" + inject])
+    p = subprocess.run([*cmd, *argv], env=env, capture_output=True, timeout=LIMIT)
+    if standalone is None:
+        checked(mode, p, p.stdout, p.stderr, error)
     else:
-        result("inspect", p.returncode, p.stdout, p.stderr, "WRONG_STORE")
-    calls = [" ".join(s.split()) for s in trace.read_text().splitlines() if str(c.root) in s]
+        result(mode, p.returncode, p.stdout, p.stderr, error)
+    calls = [" ".join(s.split()) for s in trace.read_text().splitlines()]
     trace.unlink()
-    [opened] = [s for s in calls if s.startswith("open") and f"<{c.db}>" in s]
-    assert "O_RDONLY" in opened and "openat2(" in opened
-    assert not any("F_SETLK" in s or "-journal" in s or "O_RDWR" in s for s in calls)
-    first, last = [s for s in calls if s.startswith("pread64(") and f"<{c.db}>" in s]
-    assert first.endswith(f"{prefix}, 0) = {prefix}") and last.endswith(f"1, {tail}) = {found}")
-    assert before == contents(c.root)
+    return calls
 
 
-def cross_profile(base, version):
+def no_mutation(c, calls):
+    assert not any(s.startswith(("pwrite64(", "mkdirat(", "fsync(", "fdatasync(", "linkat(",
+                                 "unlink(", "unlinkat(", "ftruncate(")) for s in calls)
+    root = [s for s in calls if str(c.root) in s]
+    assert root and not any("F_SETLK" in s and "F_WRLCK" in s for s in root)
+    assert not any("O_CREAT" in s or "O_TMPFILE" in s or "O_WRONLY" in s for s in root)
+    return root
+
+
+def spool(c):
+    c.ready()
+    guard = c.root / "guard"
+    # A writer can die after the logical reader is open. Refuse spool
+    # before entry could trigger even a legitimate pager recovery.
+    original = contents(c.root)
+    with c.paused("warm-spool") as resume:
+        with c.stopped("spill", S) as writer:
+            kill(writer)
+        hot = contents(c.root)
+        assert hot[DB][-1] != original[DB][-1]
+        assert hot[DB + "-journal"][-1][:8] == bytes.fromhex("d9d505f920a163d7")
+        resume("IO")
+        assert contents(c.root) == hot
+    assert c.call("inspect") == "READY 1 ACTIVE 2" and c.db.read_bytes() == original[DB][-1]
+    for existing in (False, True):
+        assert guard.exists() == existing
+        before = contents(c.root)
+        calls = no_mutation(c, profile_trace(c, "reader-spool", error="IO"))
+        assert any("F_RDLCK" in s and f"<{c.db}>" in s for s in calls)
+        assert contents(c.root) == before
+        # Same ACTIVE session and root, now with a writable connection.
+        calls = profile_trace(c, "spool")
+        assert guard.stat().st_mode == 0o40700 and not list(guard.iterdir())
+        assert contents(c.root)[DB] == before[DB]
+        assert any(s.startswith("fsync(") and f"<{c.root}>" in s for s in calls) == (not existing)
+
+    # Discover the child open *after* mkdirat on the existing directory.
+    # Earlier membership opens would exercise a different error path.
+    [mkdir] = [i for i, s in enumerate(calls) if s.startswith("mkdirat(") and '"guard"' in s]
+    nth = 1 + sum(s.startswith("openat2(") for s in calls[:mkdir])
+    for errno, error in (("ELOOP", "WRONG_STORE"), ("ENOTDIR", "WRONG_STORE"), ("EIO", "IO")):
+        before = contents(c.root)
+        calls = profile_trace(c, "spool", error=error, inject=f"openat2:error={errno}:when={nth}")
+        [failed] = [i for i, s in enumerate(calls) if s.startswith("openat2(") and f"= -1 {errno} " in s]
+        assert '"guard"' in calls[failed] and any(s.startswith("mkdirat(") for s in calls[:failed])
+        assert contents(c.root) == before
+
+
+def wrong_profile(c, standalone, version, guarded):
+    # Cover a reader, the preflight before mapping and a direct writable
+    # open. None may reach a recovery-capable connection or the journal.
+    if version == 2:
+        start, prefix, tail, found = "admit", 2 * 8192, 29 * 8192 - 1, 0
+    else:
+        start, prefix, tail, found = "start", 2 * 4096, 21 * 4096 - 1, 1
+    for mode in ("inspect", start, "acquire"):
+        arg = encode(dict(path=str(c.base / "other"))) if mode == start else S
+        before = contents(c.root)
+        calls = no_mutation(c, profile_trace(c, mode, arg, standalone=standalone if version == 3 else None,
+                                             error="WRONG_STORE"))
+        assert before == contents(c.root)
+        assert not any("F_SETLK" in s or "-journal" in s or "O_RDWR" in s for s in calls)
+        if guarded:
+            # Standalone membership rejects guard/ before the raw prefix.
+            assert not any(f"<{c.db}>" in s for s in calls)
+            continue
+        [opened] = [s for s in calls if s.startswith("open") and f"<{c.db}>" in s]
+        assert "O_RDONLY" in opened and "openat2(" in opened
+        first, last = [s for s in calls if s.startswith("pread64(") and f"<{c.db}>" in s]
+        assert first.endswith(f"{prefix}, 0) = {prefix}") and last.endswith(f"1, {tail}) = {found}")
+
+
+def cross_profile(base, version, guarded=False):
     # Pin the union of sources for this pair. Each executable has its own
     # measured payload, with identical application and revision identities.
     c = Case(base, extra_runtime=(HERE.parent / "ledger/probe", HERE.parent / "ledger/workspace.blood"))
@@ -553,25 +832,37 @@ def cross_profile(base, version):
         pages, size = 21, 4096
     else:
         assert c.admit() == "false READY"
+        if guarded:
+            assert c.call("acquire") == "ACTIVE 2"
+            c.call("spool")
+            assert not list((c.root / "guard").iterdir())
         writer = c.stopped("spill", S)
         pages, size = 29, 8192
     original = c.db.read_bytes()
     assert len(original) == pages * size and c.rows("PRAGMA page_size") == [(size,)]
     assert c.rows("PRAGMA user_version") == [(version,)]
     assert c.rows("SELECT * FROM binding") == [("blood", *ids(c.spec)[:2], f"blood.m1.{version}", "READY")]
-    wrong_profile(c, standalone, version)
+    wrong_profile(c, standalone, version, guarded)
     with writer as p:
         kill(p)
     journal = c.root / (DB + "-journal")
     assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7") and c.db.read_bytes() != original
-    wrong_profile(c, standalone, version)
+    wrong_profile(c, standalone, version, guarded)
     # The rightful reader must still recover the exact original admission.
     if version == 2:
         standalone.receipt(standalone.call(c.root, "inspect"))
     else:
-        assert c.call("inspect") == "READY 1 IDLE 1"
+        assert c.call("inspect") == ("READY 1 ACTIVE 2" if guarded else "READY 1 IDLE 1")
     assert not journal.exists() and c.db.read_bytes() == original
     assert c.rows("SELECT name FROM receipts") == [("check",)]
+    if version == 2:
+        # The admission-only build still exposes its indexed selector.
+        assert standalone.call(c.root, "acquire") == b"acquired 2\n"
+        before = contents(c.root)
+        _, _, run, plan, cont, invocation = ids(c.spec)
+        selected = digest(encode(dict(path=str(c.path))).encode())
+        expected = f"{run} 1 {cont} {invocation} {plan} capture capture {selected}\n"
+        assert standalone.call(c.root, "ready") == expected.encode() and contents(c.root) == before
 
 
 def handoff(c):
@@ -635,6 +926,90 @@ def interrupted(c, mode, damage):
         assert mode == "started" and out == "WAITING 4"
         assert (c.witness / "synced").read_bytes() == b"\1"
     assert not journal.exists() and c.rows("SELECT name FROM receipts") == [("check",)]
+
+
+def rollback_records(raw, prior):
+    # Independently locate the synced 8192-byte before-images. The spill
+    # must put both identity pages beyond the first segment.
+    header, records = 0, {}
+    while raw[header:header + 8] == bytes.fromhex("d9d505f920a163d7"):
+        count, seed, original, sector, page = struct.unpack_from(">5I", raw, header + 8)
+        assert page == PAGE and original * page == len(prior) and sector in (512, 4096)
+        at = header + sector
+        for _ in range(count):
+            number, data, checksum = RECORD.unpack_from(raw, at)
+            assert number not in records and data == prior[(number - 1) * page:number * page]
+            assert checksum == (seed + sum(data[page - 200:0:-200])) % (1 << 32)
+            records[number] = (header, at, seed)
+            at += RECORD.size
+        header = (at + sector - 1) // sector * sector
+    assert records[1][0] > 0 and records[2][0] > 0
+    return records
+
+
+def rollback_identity(c, damage):
+    c.waiting()
+    original = c.db.read_bytes()
+    witness = contents(c.witness)
+    journal = c.root / (DB + "-journal")
+    with c.paused("reader") as read, c.paused("eligible", D) as fire:
+        # The #526 wrapper spills authority, then writes v2 markers with
+        # the pinned SQLite and stops after DB sync, before journal DELETE.
+        with fault(c, c.root, "rewrite-spill", "inspect", arg=S) as (p, expect):
+            expect(b"K")
+            kill(p)
+        hot = journal.read_bytes()
+        records = rollback_records(hot, original)
+        # Give the main file its exact v3 prefix. Leave the dirty authority
+        # page in place so SQLite must actually play back the journal.
+        assert c.db.read_bytes()[63] == 2
+        with c.db.open("r+b") as db:
+            db.write(original[:2 * PAGE])
+        main = c.db.read_bytes()
+        assert main[:2 * PAGE] == original[:2 * PAGE] and main != original
+
+        raw = bytearray(hot)
+        number = 2 if damage == "binding" else 1
+        header, at, seed = records[number]
+        if damage == "checksum":
+            raw[at + RECORD.size - 1] ^= 1  # only the checksum of an otherwise matching record
+        elif damage == "count":
+            count, _, _, sector = struct.unpack_from(">4I", raw, header + 8)
+            struct.pack_into(">I", raw, header + 8, count - 1)
+            at = header + sector + (count - 1) * RECORD.size  # first uncounted record
+        else:
+            restored = bytearray(original)
+            if damage == "version":
+                restored[63] = 2
+            else:
+                pos = restored.index(SCHEMA.encode(), PAGE, 2 * PAGE)
+                restored[pos:pos + len(SCHEMA)] = b"blood.m1.2"
+            data = bytes(restored[(number - 1) * PAGE:number * PAGE])
+            checksum = (seed + sum(data[PAGE - 200:0:-200])) % (1 << 32)
+            RECORD.pack_into(raw, at, number, data, checksum)
+        journal.write_bytes(raw)
+        dirty = contents(c.root)
+        if damage in ("version", "binding"):
+            # Demonstrate the foreign committed identity on a disposable
+            # copy. Only the Blood processes may recover the evidence root.
+            copy = shutil.copytree(c.root, c.base / "rollback-copy")
+            with closing(sqlite3.connect(copy / DB)) as db:
+                assert db.execute("PRAGMA user_version").fetchone() == (restored[63],)
+                schema = "blood.m1.2" if damage == "binding" else SCHEMA
+                assert db.execute("SELECT schema_id FROM binding").fetchone() == (schema,)
+            assert not (copy / journal.name).exists() and (copy / DB).read_bytes() == restored
+        for resume in (read, fire):
+            resume("WRONG_STORE")
+            assert contents(c.root) == dirty
+        for mode, arg in (("inspect", S), ("admit", "{"), ("admit", encode(dict(path=str(c.path))))):
+            calls = no_mutation(c, profile_trace(c, mode, arg, error="WRONG_STORE"))
+            assert not any("O_RDWR" in s for s in calls)
+            end = f"{RECORD.size}, {at}) = {RECORD.size}"
+            assert any(s.startswith("pread64(") and f"<{journal}>" in s and s.endswith(end) for s in calls)
+            assert contents(c.root) == dirty
+    journal.write_bytes(hot)  # repair only the injected difference
+    assert c.call("inspect") == "WAITING 4 ACTIVE 2"
+    assert not journal.exists() and c.db.read_bytes() == original and contents(c.witness) == witness
 
 
 def permission(c):
@@ -841,7 +1216,10 @@ def attempt_link(base):
                 path = base / f"attempt-{i}.o"
                 path.write_bytes(archive.extractfile(objects[arg]).read())
                 args[i] = str(path)
-    subprocess.run([llvm / "ld.lld", *args, obj, "--wrap=sqlite3_step", "-o", out], check=True)
+    wraps = ("sqlite3_step", "wf_db_file", "wf_db_prepare", "wf_db_reset", "wf_db_moved",
+             "sqlite3_changes", "sqlite3_get_autocommit", "sqlite3_close", "sqlite3_busy_timeout",
+             "sqlite3_txn_state")
+    subprocess.run([llvm / "ld.lld", *args, obj, *("--wrap=" + fn for fn in wraps), "-o", out], check=True)
     print("Attempt-only wrapped link SHA-256:", digest(out.read_bytes()))
     return out
 
@@ -894,6 +1272,164 @@ def attempt_commit(c, operation, outcome):
             assert c.call("work") == "EMPTY 0 -1"
         assert not c.rows("SELECT * FROM settlements")
         assert c.snapshot()["attempts"][0]["settlement"] is None
+
+
+def attempt_race(c, operation, advance, lost=False):
+    # The rival gets the exact claim (or the one collected report). Both
+    # processes enter the actual Blood writer with the same clock sample.
+    start = operation == "start"
+    mode, previous, winner = (("claimed", "CLAIMED 2", "STARTED 3") if start else
+                              ("reported", "STARTED 3", "WAITING 4"))
+    trial = operation + ("-lost" if lost else "-veto-peer")
+    c.ready()
+    with fault(c, c.root, trial, mode, arg=S) as (p, expect):
+        assert select.select([p.stdout], [], [], LIMIT)[0] and p.stdout.read(1) == b"+", trial
+        assert c.call("inspect") == previous + " ACTIVE 2"
+        before = c.db.read_bytes()
+        go(p)
+        if lost:
+            expect(b"L")
+        else:
+            expect(b"V")
+            assert c.db.read_bytes() == before and c.call("inspect") == previous + " ACTIVE 2"
+            go(p)  # permit the peer to write; the original remains inside sqlite3_step
+            expect(b"C")
+        assert c.call("inspect") == winner + " ACTIVE 2"
+        seq, kind = (3, "STARTED") if start else (4, "COMPLETED")
+        assert c.rows("SELECT txn,kind,observed,epoch,session=(SELECT session FROM authority) "
+                      f"FROM events WHERE seq={seq}") == [(seq, kind, S, 2, 1)]
+        prefix = c.rows("SELECT * FROM events ORDER BY rowid")
+        if advance:
+            if start:
+                assert c.call("replace") == "ACTIVE 3"
+                assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
+            else:
+                c.call("fire", D)
+                assert c.call("inspect") == "READY 5 ACTIVE 2"
+        image = c.db.read_bytes()
+        # A genuine STARTED survives readback, then loses the launch fence.
+        # D proves the vetoed event was replaced, with only its seal changed.
+        checked(trial, p, *p.communicate(b"G", timeout=LIMIT), "STALE_EPOCH" if lost else "IO")
+        expect(b"1" if lost else b"D0")
+        assert c.db.read_bytes() == image and not (c.root / (DB + "-journal")).exists()
+    assert c.rows("SELECT * FROM events ORDER BY rowid")[:seq] == prefix
+    run = c.snapshot()
+    assert run["head"] == seq + int(advance) and len(run["attempts"]) == 1
+    assert (run["attempts"][0]["settlement"] is None) == start
+    assert not list((c.root / "guard").iterdir())
+    for name in ("init", "entries"):
+        assert len((c.witness / name).read_bytes().splitlines()) == int(not start)
+    assert (c.witness / "synced").read_bytes() == (b"" if start else b"\1")
+    wire = (c.witness / "wire").read_bytes()
+    assert bool(wire) == (not start)
+    assert c.rows("SELECT transcript FROM settlements") == ([] if start else [(wire,)])
+
+
+def abandon_commit(c, outcome):
+    c.ready()
+    with fault(c, c.root, "abandon-" + outcome, "abandon", arg=S) as (p, expect):
+        veto = outcome == "veto"
+        expect(b"V" if veto else b"L")
+        assert c.call("inspect") == ("STARTED 3 ACTIVE 2" if veto else "UNCERTAIN 4 ACTIVE 2")
+        # Same final disposition in either ordering. A takeover writes its
+        # own abandonment at sequence four only if the original rolled back.
+        assert c.call("replace") == "ACTIVE 3"
+        assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
+        assert c.rows("SELECT seq,epoch FROM events WHERE kind='ABANDONED'") == [(4, 3 if veto else 2)]
+        image = c.db.read_bytes()
+        assert checked("abandon", p, *p.communicate(b"G", timeout=LIMIT), None if outcome == "lost" else "IO") == ""
+        expect({"lost": b"1", "veto": b"0", "unreadable": b"E"}[outcome])
+        assert c.db.read_bytes() == image
+    assert not list((c.root / "guard").iterdir()) and not (c.witness / "init").read_bytes()
+    assert not c.rows("SELECT * FROM settlements") and c.call("work") == "EMPTY 0 -1"
+
+
+def admission_commit(c, status, veto):
+    request = encode(dict(path=str(c.path)))
+    assert c.call("publish", request) == ""
+    assert c.rows("SELECT schema_id FROM binding") == [(SCHEMA,)]
+    empty = c.db.read_bytes()
+    with fault(c, c.root, "blind-veto" if veto else "lost-pause", "admit", arg=request) as (p, expect):
+        expect(b"V" if veto else b"L")
+        if veto:
+            assert c.db.read_bytes() == empty
+            assert c.admit() == "false READY"
+        assert c.call("inspect") == "READY 1 IDLE 1"
+        receipts = c.rows("SELECT * FROM receipts")
+        admitted = c.rows("SELECT * FROM events")
+        assert len(receipts) == len(admitted) == 1
+        assert c.rows("SELECT r.name,r.workflow,r.epoch,r.event_seal=e.seal,r.session=e.session "
+                      "FROM receipts r JOIN events e USING(run) WHERE e.kind='ADMITTED' AND e.seq=1") == [
+            ("check", "check", 1, 1, 1)]
+        # A real worker consumes the single admitted run, crossing the NULL
+        # invocation at the timer cursor before the creator can read back.
+        assert c.call("acquire") == "ACTIVE 2"
+        assert c.call("run") == "WAITING 4"
+        current = dict(stepId="wait", stepIndex=1, status="WAITING", runStatus="RUNNING", invocationStatus=None)
+        if status == "COMPLETED":
+            c.write("B")
+            c.call("fire", D)
+            assert c.call("run", D) == "COMPLETED 8"
+            current = dict(stepId="verify", stepIndex=2, status=status, runStatus=status, invocationStatus=status)
+        assert json.loads(c.call("show"))["current"] == current
+        assert p.poll() is None and not select.select([p.stdout, p.stderr], [], [], 0)[0]
+        stable = contents(c.root)
+        reply = checked("admit", p, *p.communicate(b"G", timeout=LIMIT), "IO" if veto else None)
+        expect(b"SIAD")  # fresh BEGIN, integrity, authority and joined receipt/cursor
+        assert contents(c.root) == stable
+    app, revision, key, plan, *_ = ids(c.spec)
+    scope = dict(appId=app, revisionId=revision, runId=key)
+    document = dict(kind="wharfie.portable.start", schemaVersion=1, scope=scope, name="check",
+                    workflowId="check", replayed=False, current=current)
+    if not veto:
+        created = json.loads(reply)
+        assert created == document and created["replayed"] is False
+    replay = json.loads(c.call("admit", request))
+    assert replay == dict(document, replayed=True) and replay["replayed"] is True
+    assert c.rows("SELECT * FROM receipts") == receipts
+    assert c.rows("SELECT * FROM events WHERE kind='ADMITTED'") == admitted
+    assert c.rows("SELECT run,plan FROM receipts") == [(key, plan)]
+    assert c.rows("SELECT epoch,origin FROM acquisitions ORDER BY epoch") == [(1, "OFFLINE"), (2, "WORKER")]
+    run = c.snapshot()
+    assert run["head"] == (4 if status == "WAITING" else 8) and run["cursor"]["current"] == current
+    assert contents(c.root) == stable
+
+
+def worker_commit(c, mode, outcome):
+    def race(epoch, expected):
+        before = contents(c.root)
+        with fault(c, c.root, outcome, mode, arg=S) as (p, expect):
+            if outcome == "lost-read-error":
+                checked(mode, p, *p.communicate(timeout=LIMIT), "IO")
+                expect(b"LSE")
+                state = "ACTIVE"
+            else:
+                veto = outcome == "blind-veto"
+                expect(b"V" if veto else b"L")
+                if veto:
+                    assert contents(c.root) == before
+                    assert c.call(mode) == f"ACTIVE {epoch}"
+                c.call("drain", epoch)
+                stable = contents(c.root)
+                reply = checked(mode, p, *p.communicate(b"G", timeout=LIMIT), "STALE_EPOCH" if veto else None)
+                expect(b"SIA" if veto else b"SIASIA")
+                if not veto:
+                    assert reply == f"DRAINING {epoch}"
+                assert contents(c.root) == stable
+                state = "DRAINING"
+        assert c.call("inspect") == f"{expected} {state} {epoch}"
+        assert c.rows("SELECT count(*) FROM acquisitions") == [(epoch,)]
+
+    if mode == "acquire":
+        assert c.admit() == "false READY"
+        race(2, "READY 1")
+    else:
+        c.ready()
+        with c.paused("claimed") as resume:
+            race(3, "READY 3")
+            resume("STALE_EPOCH")
+        assert c.rows("SELECT seq,epoch FROM events WHERE kind='ABANDONED'") == [(3, 3)]
+    assert not (c.witness / "init").read_bytes()
 
 
 def commit_race(c, trial):
@@ -1151,14 +1687,22 @@ if __name__ == "__main__":
     exercise("published READY without admission or authority", published)
     exercise("worker, drain and release refusals with unchanged store", authority_refusals)
     for mode in ("claimed", "started"):
-        exercise(f"live admission behind occupied slot at {mode}", occupied, mode)
+        exercise(f"live admission and retained ACTIVE drain at {mode}", occupied, mode)
+        for operation in ("claim", "fire"):
+            exercise(f"fence pre-polled {operation} and preserve its run on takeover at {mode}",
+                     occupied_candidate, operation, mode)
     exercise("death before start", recovery)
     for mode in ("started", "reported"):
         exercise(f"drain and replace at {mode}", replaced, mode)
     exercise("eight stale comparisons then exact settlement", stale)
     exercise("seven inconsistent reports then exact settlement", mismatches)
     exercise("backward STARTED sample after late fire", backward)
-    exercise("timer due overflow rolls back evidence and settlement", overflow)
+    for delta in (-1, 0):
+        exercise(f"timer due at MAX_SAFE{delta:+d} survives takeover and fires", overflow_boundary, delta)
+    for mode in ("reported", "stale", "mismatches"):
+        exercise(f"timer overflow retains verified capture ({mode})", overflow, mode)
+    exercise("unconfirmed capture stays uncertain at timer overflow", overflow_unverified,
+             engine=ENGINE.with_name("observer"))
     exercise("drain at preparation, claim and eligibility; lost drain receipt", drain)
     exercise("no repeat permission for another prepared guard", duplicate)
     exercise("no permission on reopen with the original ticket and guard", reopened)
@@ -1173,6 +1717,7 @@ if __name__ == "__main__":
     for variant in ("failed", "protocol-failed", "effect-request-failed", "request", "logs"):
         exercise(variant, terminal, variant, variant=variant)
     exercise("guard membership and changed prepared image", ownership)
+    exercise("read-only spool refusal, writable provisioning and guard open errors", spool)
     for mode, sent in (("released", 0), ("mid-header", 2)):
         exercise(f"armed {mode}: {sent} bytes, no settlement", launch_cut, mode, sent,
                  engine=ENGINE.with_name("observer"))
@@ -1188,18 +1733,44 @@ if __name__ == "__main__":
                     continue  # no durable readback can establish a TEMP-only spend
                 exercise(f"ambiguous {operation} COMMIT: {outcome}", attempt_commit, operation, outcome,
                          engine=attempts)
+        for operation in ("start", "settle"):
+            for advance in (False, True):
+                when = "after advancement" if advance else "at the same head"
+                exercise(f"hidden {operation} rollback: competing seal {when}", attempt_race,
+                         operation, advance, engine=attempts)
+        exercise("lost STARTED reply before takeover and launch", attempt_race, "start", True, True,
+                 engine=attempts)
+        for outcome in ("lost", "veto", "unreadable"):
+            exercise(f"ambiguous abandonment before replacement: {outcome}", abandon_commit, outcome,
+                     engine=attempts)
         wrapped = instrument(Path(directory))
+        for status in ("WAITING", "COMPLETED"):
+            exercise(f"lost admission reply after execution to {status}", admission_commit, status, False,
+                     engine=wrapped)
+        exercise("hidden admission rollback before competing admission and execution", admission_commit,
+                 "WAITING", True, engine=wrapped)
+        for mode in ("acquire", "replace"):
+            for outcome in ("lost-pause", "blind-veto", "lost-read-error"):
+                if mode == "replace" and outcome == "lost-pause":
+                    continue  # late-drain below already interposes after successful replacement
+                exercise(f"ambiguous {mode} COMMIT: {outcome}", worker_commit, mode, outcome, engine=wrapped)
         for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain", "lost-claim"):
             exercise("ambiguous commit: " + trial, commit_race, trial, engine=wrapped)
         for mode in ("drain", "finish"):
             for lost in (True, False):
                 outcome = "lost reply" if lost else "hidden rollback"
                 exercise(f"{mode} after reacquisition: {outcome}", drain_race, mode, lost, engine=wrapped)
+        for change in ("version", "binding", "checksum", "count"):
+            exercise(f"8192-byte page rollback: refuse {change} then recover original", rollback_identity,
+                     change, engine=wrapped)
     exercise("m1.3 initial layout and admission counts", layout)
     for version in (2, 3):
         with TemporaryDirectory() as directory:
             cross_profile(Path(directory), version)
-        print(f"passed: reject clean and hot blood.m1.{version} before recovery by blood.m1.{5-version}")
+        print(f"passed: blood.m1.{5-version} refuses reads and writes on clean and hot blood.m1.{version}")
+    with TemporaryDirectory() as directory:
+        cross_profile(Path(directory), 3, guarded=True)
+    print("passed: standalone refuses clean and hot execution roots with guard/")
     exercise("timer replay savepoint and refused overlapping calls", handoff)
     exercise("two starts on one connection with separate one-use permissions", retained)
     for mode in ("claimed", "started", "reported", "eligible", "reader"):

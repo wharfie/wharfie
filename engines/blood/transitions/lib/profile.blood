@@ -38,6 +38,10 @@ priv fn verify_members(db: Db, count: i64) needs { Sql } fails { Error } {
 /// Existing guard evidence is never authority or an input to the fold.
 pub fn spool(store: Store, app: stage.Stage, token: Owner) -> str needs { Os, Sql, guard.Os } fails { Error } {
     validate_stage(app)?
+    // Logical readers also open main for recovery. Check the connection
+    // flag before taking a writer: SQLite cannot enforce it on mkdirat.
+    owned(store)?
+    if Sql.autocommit(store.db) != 1 || scalar(store.db, "PRAGMA query_only", [])? != 0 { fail io() }
     begin_write(store)?
     defer { rollback(store.db) }
     if token.state != "ACTIVE" || !same_owner(verify_all(store.db, app)?, token) { fail stale() }
@@ -51,7 +55,7 @@ pub fn spool(store: Store, app: stage.Stage, token: Owner) -> str needs { Os, Sq
     let created = guard.Os.mkdir(dir, "guard\u{0}", 448) == 0
     let _ = guard.Os.umask(mask)
     let child = Os.open(dir, "guard\u{0}", DIRECTORY, 0, NO_LINKS)
-    if child < 0 { fail io() }
+    if child < 0 { fail open_error(child) }
     defer { let _ = Os.close(child) }
     let _ = identity(child)?
     if created && Os.fsync(dir) != 0 { fail io() }

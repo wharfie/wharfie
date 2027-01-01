@@ -60,30 +60,6 @@ pub fn inspect(store: Store, app: stage.Stage, name: str) -> View needs { Os, Sq
     lookup(db, name, owner)?
 }
 
-/// A candidate for later preparation, never permission to run. A claim
-/// must compare the original token and head again under the writer lock.
-pub struct Ready {
-    pub head: Head
-    pub plan_id: str
-    pub step_id: str
-    pub activity_id: str
-    pub selected_json: str
-}
-
-pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Os, Sql } fails { Error } {
-    begin_read(store, app)?
-    let db = store.db
-    defer { rollback(db) }
-    let owner = verify_all(db, app)?
-    if owner.state != "ACTIVE" || !same_owner(owner, token) { fail stale() }
-    let s = query(db, "SELECT w.run,w.head,w.continuation,w.target,c.plan,c.step,i.activity,i.input FROM work AS w INDEXED BY eligible JOIN cursors c ON c.run=w.run AND c.head=w.head AND c.continuation=w.continuation JOIN invocations i ON i.run=w.run AND i.invocation=w.target WHERE w.app=?1 AND w.revision=?2 AND w.kind='ACTIVITY' AND w.due IS NULL ORDER BY w.run LIMIT 1",
-        [t(app.app_id), t(app.revision_id)])?
-    defer { let _ = Sql.finish(s) }
-    if !row(s)? { fail missing() }
-    let head = Head { run_id: text(s, 0)?, sequence: integer(s, 1)?, continuation_id: text(s, 2)?, invocation_id: text(s, 3)? }
-    Ready { head: move head, plan_id: text(s, 4)?, step_id: text(s, 5)?, activity_id: text(s, 6)?, selected_json: text(s, 7)? }
-}
-
 priv fn decide(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
     let db = store.db
     let owner = verify_all(db, app)?
@@ -188,8 +164,9 @@ priv fn commit_result_lost(db: Db) -> bool needs { Sql } fails { Error } {
     true
 }
 
-/// Resolve an ambiguous COMMIT only through the exact immutable decision.
-pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Os, Sql } fails { Error } {
+/// Reply from the confirmed snapshot. A later execution can advance its
+/// cursor without changing which admission this call created or replayed.
+pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) -> Decision needs { Os, Sql } fails { Error } {
     owned(store)?
     // On this live handle, a rejected handoff aborts the pending writer.
     // RELEASE of an inner savepoint does not commit the outer transaction.
@@ -210,7 +187,9 @@ pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) 
             }
         }
         if check.seal != decision.view.seal { fail io() }
+        return Decision { replayed: decision.replayed, view: move check }
     }
+    decision.clone()
 }
 
 priv fn predecessor(db: Db, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> bool needs { Sql } fails { Error } {
