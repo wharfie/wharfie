@@ -66,12 +66,15 @@ jobs:
           mkdir -p "$root/guard"/{codec,stage}
           git archive HEAD:engines/blood/codec/lib | tar -x -C "$root/guard/codec"
           git archive HEAD:engines/blood/stage/lib | tar -x -C "$root/guard/stage"
-          git archive HEAD:engines/blood/guard workspace.blood lib probe plain | tar -x -C "$root/guard"
+          git archive HEAD:engines/blood/guard workspace.blood lib probe/package.blood plain | tar -x -C "$root/guard"
           cd "$root/guard/probe"
-          bash "$tools/build.sh" "$root" probe.main "$root/probe"
-          rm main.blood verify.blood
           cp ../plain/main.blood .
           bash "$tools/build.sh" "$root" probe.main "$root/plain"
+          cd "$GITHUB_WORKSPACE"
+          git archive HEAD:engines/blood/guard probe observe | tar -x -C "$root/guard"
+          cd "$root/guard/probe"
+          cp ../observe/direct.blood ../lib/direct.blood
+          bash "$tools/build.sh" "$root" probe.main "$root/probe"
           sha256sum "$root/probe" "$root/plain"
       - name: Verify original frames and exit bindings
         run: python3 -I -B engines/blood/guard/verify.py "$RUNNER_TEMP/blood/probe"

@@ -133,7 +133,11 @@ def wire(options, name):
             for part in range(3):
                 (t.witness / f"pause-{part}").touch()
         effects = NoRequests(obs, t.root) if name.startswith("effect-request") else None
-        obs.expect_stdout("activity", expected)
+        # Only the linked variants lock Go's exec thread. Ordinary capture
+        # and verify use the driver's all-thread channel observation.
+        variant_run = getattr(options, "handler_variant", None)
+        if variant_run:
+            obs.expect_stdout("activity", expected)
         cmd = launch(t, start, audit=compose(files, effects), offer=name == "capture")
         if fragmented:
             for part in range(3):
@@ -146,8 +150,12 @@ def wire(options, name):
         require(code == (10 if malformed else 0) and out == b"ready\n" and not err,
                 f"{name}: owner={code}, children={sorted(obs.exits.values())}, stderr={len(err)}")
         app, = obs.apps
-        exit_code = 1 if name == "bad-exit" else 0
-        obs.check_stdout(app, exit_code)
+        exit_code = WIRE["malformed"]["trials"][name]["exit"] if malformed else 0
+        if variant_run:
+            obs.check_stdout(app, exit_code)
+        else:
+            obs.stopped(app, exit_code)
+            obs.ordinary_output(app, expected)
         obs.check_no_reply(app, frame(canonical(start)))
         require(not app.scratch.exists() and not list(t.root.iterdir()), "ordinary-cleanup")
         raw = journal(t, start, app, expected)
@@ -172,7 +180,7 @@ def wire(options, name):
             require(pressure(obs), "short-write")
         print(f"{name}: eligible={facts['eligible']} exit={exit_code} "
               f"sent={facts['sent']} accepted={facts['received']} "
-              f"writes={len(obs.writes)} EOF, reaped, cleaned", flush=True)
+              f"writes={len(obs.writes) if variant_run else 'all-threads'} EOF, reaped, cleaned", flush=True)
 
 
 def wire_cases(root):
