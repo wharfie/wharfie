@@ -20,6 +20,10 @@ classifies malformed behavior as `protocol-failed`, never an application
 `failed`. That physical diagnosis alone supplies **no** terminal frame.
 Ordinary M1 activity mode grants no effects: even a well-formed v1
 `effect-request` violates this mode and invalidates the exchange.
+In general v1 a pending request precludes `completed` but a `failed`
+terminal may abandon it. Require both suffixes: `effect-request-failed`
+isolates the mode violation, while `effect-request` also crosses the
+pending-completion rule. Neither permits an effect, reply or settlement.
 
 Under [ADR 0004](../../docs/architecture/decisions/0004-logical-outcomes-and-effects.md)
 and [ADR 0019](../../docs/architecture/decisions/0019-persisted-linear-workflow-continuations.md#recovery-distinguishes-an-unstarted-claim-from-begun-work),

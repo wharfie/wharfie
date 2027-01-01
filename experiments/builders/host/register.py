@@ -45,7 +45,7 @@ def write_new(path, data):
 
 
 def drained(root):
-    """Drain is irreversible, so once the last slot settles no new work can enter."""
+    """Both retirement states bar new work. Never demote a revocation."""
     # A successor must never run its own schema initialization on an old ledger.
     ledger = private(root) / 'jobs.sqlite'
     require(not ledger.is_symlink() and ledger.is_file(), 'missing service ledger')
@@ -54,21 +54,23 @@ def drained(root):
         db.execute('BEGIN')
         stored = db.execute('SELECT config, state FROM service, policy').fetchone()
         require(stored and stored[0] == encode(config), 'wrong service policy')
-        require(stored[1] == 'draining', 'drain the original service first')
-        require(not db.execute('SELECT 1 FROM jobs WHERE releases!=1 LIMIT 1').fetchone()
+        require(stored[1] in ('draining', 'revoked'), 'drain the original service first')
+        require(not db.execute("""SELECT 1 FROM jobs WHERE releases!=1 OR
+                    state NOT IN ('complete','cancelled','expired','busy') LIMIT 1""").fetchone()
                 and not db.execute('SELECT 1 FROM payloads WHERE packet IS NOT NULL LIMIT 1').fetchone()
                 and not any(p.name.startswith('source-') for p in root.iterdir()),
                 'unsettled work or retained source; keep the original service and investigate')
         until = db.execute('SELECT max(expires) FROM payloads WHERE receipt IS NOT NULL').fetchone()[0]
-        if 'project' in config:
-            # All successful or mapped-error v2 settlements publish a check
-            # in the same transaction. Losing a payload (including due to
-            # clock skew during pruning) must not shorten the lease hold.
+        if config['builds'] is False:
+            # Both installed check-only protocols publish these receipts
+            # at settlement. Revocation or pruning can erase the payload,
+            # but not the hold. A legacy build ledger also has executables
+            # with a different expiry and no recipe column on jobs.
             deadline = db.execute("""SELECT max(deadline) FROM jobs WHERE state='complete'
                                      AND outcome IN ('success','compile-error')""").fetchone()[0]
             if deadline is not None:
                 until = max(until or 0, deadline + 86400)
-        return dict(placement=config['placement'], state='draining', outstanding=0,
+        return dict(placement=config['placement'], state=stored[1], outstanding=0,
                     last_receipt_expiry=until)
 
 
@@ -131,7 +133,7 @@ def main():
     init = commands.add_parser('init', help='create a new private directory and ledger once')
     init.add_argument('name')
     init.add_argument('--root', type=Path, required=True)
-    init.add_argument('--after', type=Path, help='require a settled, draining predecessor')
+    init.add_argument('--after', type=Path, help='require a settled, draining or revoked predecessor')
     init.add_argument('--host', required=True)
     init.add_argument('--port', type=int, default=22)
     init.add_argument('--user', required=True)

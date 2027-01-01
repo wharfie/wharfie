@@ -2,14 +2,19 @@
   "builds": ["instrumented", "release"],
   "seeds": [1],
   "counts": {
-    "required": { "cases": 20, "release": 127, "instrumented": 179 },
-    "withPromotion": { "cases": 21, "release": 129, "instrumented": 184 },
+    "required": { "cases": 20, "release": 129, "instrumented": 183 },
+    "withPromotion": { "cases": 21, "release": 131, "instrumented": 188 },
     "controls": 22
   },
   "qualification": {
     "buildKind": { "instrumented": "test", "release": "release" },
     "trialPrefix": "trial:",
     "partitionBy": ["stagedVariant", "handlerSha256", "delayMs"],
+    "stagedVariant": {
+      "default": "ordinary",
+      "wire-01": "trial",
+      "mapper-01/timeout": "mapper-timeout"
+    },
     "common": ["candidateSha", "suiteSha256", "platform", "runId"],
     "uniquePerPartition": "inventorySha256",
     "buildKey": ["engine", "buildKind"],
@@ -74,6 +79,7 @@
     "codec-01": {
       "both": [
         "order",
+        "order-equivalent",
         "escapes",
         "bom",
         "duplicate",
@@ -161,6 +167,7 @@
         "wrong-attempt",
         "effect",
         "effect-request",
+        "effect-request-failed",
         "sequence-gap",
         "two-terminals",
         "trailing-byte",
@@ -216,7 +223,9 @@
         "stale-attempt",
         "stale-generation",
         "stale-fence",
-        "stale-head"
+        "stale-head",
+        "stale-epoch",
+        "stale-session"
       ]
     },
     "pre-start-01": {
