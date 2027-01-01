@@ -8,6 +8,7 @@ and the private socket: never wait on a child while its guard is stopped.
 from contextlib import suppress
 import ctypes
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -17,7 +18,7 @@ import subprocess
 import time
 
 from contract import (VERIFICATION, WATCHDOG, Violation, decoded, integer,
-                      packed, require, same)
+                      packed, require, same, sha)
 
 libc = ctypes.CDLL(None, use_errno=True)
 TRACEME, CONT, SETOPTIONS, GETEVENTMSG = 0, 7, 0x4200, 0x4201
@@ -54,10 +55,11 @@ class Launch:
 
 
 class Observer:
-    def __init__(self, handler, witness):
+    def __init__(self, handler, witness, digest):
         require(libc.prctl(36, 1, 0, 0, 0) == 0, "subreaper")
         self.handler = handler
         self.witness = witness
+        self.digest = digest
         self.live = set()
         self.commands = {}
         self.initial = set()
@@ -71,11 +73,14 @@ class Observer:
         now, ms = time.monotonic(), wall()
         proc = Path("/proc") / str(pid)
         self.execs.append(pid)
-        if not (proc / "exe").samefile(self.handler):
-            return
         env = (proc / "environ").read_bytes().split(b"\0")[:-1]
         settings = dict(pair.decode().split("=", 1) for pair in env)
         argv = (proc / "cmdline").read_bytes().decode().split("\0")[:-1]
+        if MODE not in settings and argv[:1] != [str(self.handler)] and not (proc / "exe").samefile(self.handler):
+            return
+        # The resident may execute a sealed memfd instead of the staged inode.
+        with (proc / "exe").open("rb") as image:
+            require(hashlib.file_digest(image, "sha256").hexdigest() == self.digest, "executed-bytes")
         status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
         mode = settings[MODE]
         scratch = (proc / "cwd").resolve(strict=True)
@@ -202,6 +207,8 @@ class Command:
         self.argv = argv
         self.limit = limit
         self.cuts = list(cuts)
+        self.capture_key = None
+        self.pass_count = 0
         self.control = None
         self.pending = bytearray()
         self.out, self.err = bytearray(), bytearray()
@@ -269,18 +276,28 @@ class Command:
         if expected_clock is not None:
             require(now == expected_clock, "clock-sample")
         n = 0
-        if key["boundary"] == VERIFICATION["boundary"]:
+        boundary = key["boundary"]
+        if boundary == VERIFICATION["boundary"]:
             n = integer(header["bytes"], "capture-length", high=VERIFICATION["maxTranscriptBytes"])
-        same(header, dict(hit=key, nowUnixMs=now, bytes=n), "cut-key")
         available(4 + size + n)
         require(len(self.pending) == 4 + size + n, "extra-hit")
         body = bytes(self.pending[4+size:])
+        expected = dict(hit=key, nowUnixMs=now, bytes=n)
+        if n:
+            expected["sha256"] = sha(body)
+            self.capture_key = key
+        if boundary == "wait-committed" and self.capture_key:
+            expected["cleaned"] = self.capture_key
+        if key["case"].startswith("timer-replay-") and boundary in ("poll-empty", "fire-committed"):
+            self.pass_count += 1
+            expected["pass"] = self.pass_count
+        same(header, expected, "cut-key")
         self.pending.clear()
         self.cuts.pop(0)
         return header, body
 
-    def resume(self, clock=None):
-        self.control.sendall(packed(dict(clockUnixMs=clock)))
+    def resume(self, clock=None, **fields):
+        self.control.sendall(packed(dict(clockUnixMs=clock, **fields)))
 
     def kill(self):
         require(self.proc.returncode is None, "premature-exit")

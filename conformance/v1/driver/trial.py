@@ -91,12 +91,13 @@ class Trial:
                     "WHARFIE_DATA_ROOT": str(self.root)}
         self.ids = IDs(build.descriptor, name)
         self.history = History(self.ids, self.path, build.engine, build.schema)
-        self.observer = Observer(self.stage / "handler", self.witness)
+        self.observer = Observer(self.stage / "handler", self.witness, build.locks["handler"]["sha256"])
         self.case, self.trial = case, trial
         self.log = []
         self.archive = []  # exact private calls; only `log` is exported
         self.actions = []
         self.mapper_count = 0
+        self.interruption = None
         self.begin = time.monotonic()
         self.mark("fresh")
 
@@ -185,7 +186,8 @@ class Trial:
               killed=False, snapshot=None):
         snap = self.snapshot() if snapshot is None else snapshot
         self.history.check(snap, authority, history, epochs)
-        self.history.physical(self.observer, indices, held=held, killed=killed)
+        self.history.physical(self.observer, indices, held=held, killed=killed,
+                              interruption=self.interruption)
         require(self.mapper_count == len(self.observer.mappers), "unexpected-mapper")
         self.note("checkpoint", head=len(history), entries=len(indices),
                   epoch=authority["epoch"] if authority else None)
@@ -210,7 +212,7 @@ class Trial:
 
     def admitted(self, response):
         snapshot = self.snapshot()
-        self.admission = integer(snapshot["authority"]["epoch"], "offline-epoch")
+        self.admission = integer(snapshot["authority"]["epoch"], "offline-epoch", high=1)
         self.epoch = self.admission
         self.authority = auth(self.epoch, "IDLE")
         self.check(self.authority, HISTORY[:1], [self.admission], snapshot=snapshot)
@@ -228,7 +230,7 @@ class Trial:
         self.mark("conflict")
 
     def stable(self, **kwargs):
-        if self.history.current["status"] == "UNCERTAIN":
+        if self.history.current["status"] == "UNCERTAIN" and not kwargs.get("held"):
             kwargs["killed"] = True
         starts = [e["stepIndex"] for e in self.history.prefix if e["type"] == "STARTED"]
         return self.check(self.authority, [e["type"] for e in self.history.prefix],
@@ -237,6 +239,9 @@ class Trial:
     def acquire(self, *, takeover=False, cuts=(), clock=None):
         op = "takeover" if takeover else "worker"
         worker = self.command(op, epoch=self.epoch, cuts=cuts, clock=clock)
+        return self.receipt(worker, op)
+
+    def receipt(self, worker, op):
         self.observer.wait(lambda: b"\n" in worker.out or worker.out_end, worker.begin+WATCHDOG)
         worker.receipt_ms = wall()
         require(worker.proc.returncode is None, "acquisition-alive")
@@ -248,10 +253,11 @@ class Trial:
         self.mark(op, epoch=self.epoch, bracket=[worker.unix_ms, worker.receipt_ms])
         return worker
 
-    def stop(self, worker, code):
+    def stop(self, worker, code, error=None):
         result = worker.finish()
         self.archive.append((worker.argv, *result))
-        require(result == (code, worker.line, b""), "worker-exit")
+        err = (error + "\n").encode() if error else b""
+        require(result == (code, worker.line, err), "worker-exit")
 
     def kill(self, worker):
         worker.kill()
@@ -299,7 +305,7 @@ class Trial:
     def output(self):
         response = self.call("output")
         if self.history.current["status"] == "COMPLETED":
-            same(response["terminal"]["result"], self.history.verified, "B-fingerprint")
+            same(response["terminal"]["result"], self.history.verified, "fingerprint-b")
         same(response, self.history.output(), "output")
         self.stable()
         self.mark("output")

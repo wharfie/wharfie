@@ -79,9 +79,24 @@ watchdog per exchange. Missing, extra, repeated or mismatched hits fail.
 3. The driver either kills the process or replies `{clockUnixMs}`. Install
    this clock before the next poll. Continue normal cleanup, including
    on capture error. Close the channel at command exit or after the last
-   release. An aborted exchange is not authority to publish anything. For
-   capture the release acknowledges validated bytes. The subsequent
-   `wait-committed` hit acknowledges completed cleanup before owner death.
+   release. An aborted exchange is not authority to publish anything.
+
+The following are the only extensions to that closed exchange:
+
+* `capture-ack`: add `sha256` (lowercase hex over B) to the
+  `capture-before-cleanup` hit before the raw bytes. The driver inspects
+  WAITING, validates B, then responds `{clockUnixMs:null,release:key}`
+  (`release-capture`). On failure/EOF still clean up. `cleanup-ack` is
+  the following `wait-committed` hit with `cleaned:key` added, repeating
+  the **capture** key. Send it after removing the transient transcript
+  and scratch. Only the 2 s instrumented `before` trial arms capture.
+* On the controlled `timer-replay-01` or `timer-replay-60` takeover
+  `poll-empty` and `fire-committed` hits add `pass` (one-based eligibility
+  poll number since takeover, including empty observations). This is 1 at
+  D−1 then 2 at D, or 1 on either directly eligible trial.
+* `prepared` may receive `{clockUnixMs:null,inject:"IO"}` instead of
+  normal release. Fail preparation before claim. After either post-ack
+  failure leave ACTIVE at the acquired epoch, unchanged READY.
 
 | Case | Boundary | Observation at pause |
 | --- | --- | --- |
@@ -91,8 +106,11 @@ watchdog per exchange. Missing, extra, repeated or mismatched hits fail.
 | `timer-replay-01` | `fire-committed` | Null attempt (timer boundary), replacement epoch. First eligible pass has committed the fire; before releasing verify. `nowUnixMs` is the sampled eligibility time. Keep clock fixed through dispatch. |
 | `admission-01` | `admission-before-commit`, `admission-committed` | Null attempt. Before durable decision / after durable decision before reply. Offline admission epoch is bound at acquisition (see below). |
 | `timer-consumed-01`, `stale-owner-01` | `fire-before-commit`, `fire-committed` | Null attempt, acting worker epoch. Before the fenced decision, outside any lock that would exclude takeover / after commit before any release. |
+| `stale-owner-01` | `takeover-observed` | Null attempt, **predecessor** epoch. Pause the contender after observation but before the writer lock, then recheck the predecessor under lock. |
+| `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation` or `stale-fence`. Change only that field in a one-shot commit submission. Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
 | `pre-start-01` | `prepared`, `claimed` | Before claim with trusted guard ready (null attempt) / after claim before STARTED (capture attempt). Acting worker epoch. |
 | `lost-start-01` | `started`, `released`, `mid-header` | Capture attempt, acting epoch. After fenced commit before release / after release before delivery / after two header bytes. Serialize the delivery cut with the supervisor. |
+| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Withhold the guard's exit confirmation even if the real group exits. Keep supervision running. |
 
 For the first offline admission only, the arm has `epoch:null` because no
 authority has yet been assigned. Return a positive acquired epoch in the

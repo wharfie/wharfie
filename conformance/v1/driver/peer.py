@@ -72,6 +72,7 @@ caller = {"metadata": {}}
 control = None
 clock = None
 cuts = []
+capture_key = None
 
 
 def encode(value):
@@ -112,17 +113,29 @@ def arm():
         clock, cuts = config["clockUnixMs"], config["cuts"]
 
 
-def barrier(name, run, epoch, attempt=None, raw=b""):
-    global clock
+def barrier(name, run, epoch, attempt=None, raw=b"", poll=None):
+    global clock, capture_key
     if not cuts or cuts[0]["boundary"] != name:
         return
     key = dict(case=cuts.pop(0)["case"], boundary=name, occurrence=1,
                runId=run["scope"]["runId"], epoch=epoch, attemptId=attempt)
     if FAULT == "wrong-cut":
         key["occurrence"] += 1
-    control.write(pack(dict(hit=key, nowUnixMs=observe(), bytes=len(raw))) + raw)
+    hit = dict(hit=key, nowUnixMs=observe(), bytes=len(raw))
+    if raw:
+        hit["sha256"] = sha(raw)
+        capture_key = key
+    if name == "wait-committed" and capture_key:
+        hit["cleaned"] = capture_key
+    if poll is not None and key["case"].startswith("timer-replay-"):
+        hit["pass"] = poll
+    control.write(pack(hit) + raw)
     control.flush()
-    clock = unpack(control, 65536)["clockUnixMs"]
+    release = unpack(control, 65536)
+    if raw and release["release"] != key:
+        sys.exit(1)
+    clock = release["clockUnixMs"]
+    return release.get("inject")
 
 
 def typed(prefix, domain, **args):
@@ -248,16 +261,16 @@ def start(args):
             rid = workflow("r", "run", appId="steady-file", idempotencyKey=name)
             db["store"] = dict(appId="steady-file", revisionId=revision,
                                engine=spec["engine"], schema="peer-1")
-            db["authority"] = dict(epoch=11, state="IDLE")
+            db["authority"] = dict(epoch=1, state="IDLE")
             admission = dict(input=value, name=name, workflowId="check", caller=caller)
             run = dict(scope=dict(appId="steady-file", revisionId=revision, runId=rid),
-                       definition=definition, planId=plan, receipt=dict(**admission, admissionEpoch=11),
+                       definition=definition, planId=plan, receipt=dict(**admission, admissionEpoch=1),
                        head=0, events=[], invocations=[], attempts=[], outputs=[], timer=None)
             db["runs"].append(run)
             append(db, 0, "ADMITTED", dict(**admission, planId=plan))
             ready(db, 0, value)
-            barrier("admission-before-commit", run, 11)
-    barrier("admission-committed", run, 11)
+            barrier("admission-before-commit", run, 1)
+    barrier("admission-committed", run, 1)
     emit("start", name=name, workflowId="check", scope=run["scope"],
          replayed=False if FAULT == "forged-replay" else replay,
          current=run["cursor"]["current"])
@@ -277,7 +290,7 @@ def show(args):
             timer = {k: run["timer"][k] for k in ("timerId", "dueAtUnixMs")}
         extra = {}
         if FAULT == "leaked-fence" and run["attempts"]:
-            extra["fence"] = (root / "start").read_text()
+            extra["fence"] = json.loads((root / "start").read_bytes())["fencingToken"]
         emit("inspect", scope=run["scope"], current=current, authority=db["authority"],
              timer=timer, **extra)
     else:
@@ -307,13 +320,22 @@ def guard():
                          stdout=sp.PIPE, stderr=sp.DEVNULL)
         sys.stdout.buffer.write(b"R")
         sys.stdout.flush()
-        header = stream.read(4)
-        child.stdin.write(header)
-        child.stdin.flush()
-        if len(header) < 4:
-            child.stdin.close()
-            child.wait(timeout=5)
-            return
+        header = b""
+        for _ in range(2):
+            piece = stream.read(2)
+            if len(piece) < 2:
+                try:
+                    child.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                return
+            header += piece
+            child.stdin.write(piece)
+            child.stdin.flush()
+            if len(header) == 2:
+                sys.stdout.buffer.write(b"H")
+                sys.stdout.flush()
         body = stream.read(int.from_bytes(header))
         with (root / "positive.frames").open("xb") as out:
             out.write(header + body)
@@ -332,7 +354,7 @@ def guard():
 
 def owner(db, epoch):
     if db["authority"] != dict(epoch=epoch, state="ACTIVE"):
-        sys.exit(0)
+        fail(4, "STALE_EPOCH")
     return db["runs"][0]
 
 
@@ -346,17 +368,17 @@ def fire(db, epoch, at):
     ready(db, 2, run["outputs"][0]["value"])
 
 
-def perform(epoch, i, firing=None):
+def perform(epoch, i, firing=None, poll=None):
     guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
                              start_new_session=True, stderr=sp.DEVNULL)
     pipe = guard_process.stdin
     if guard_process.stdout.read(1) != b"P":
         sys.exit(1)
-    barrier("prepared", load()["runs"][0], epoch)
-    if sha(Path(handler).read_bytes()) != spec["payloads"]["handler"]["sha256"]:
+    fault = barrier("prepared", load()["runs"][0], epoch)
+    if fault == "IO" or sha(Path(handler).read_bytes()) != spec["payloads"]["handler"]["sha256"]:
         pipe.close()
         guard_process.wait(timeout=5)
-        sys.exit(1)
+        fail(6, fault or "INTEGRITY")
     token = secrets.token_hex(32)
     with writer() as db:
         run = owner(db, epoch)
@@ -394,7 +416,8 @@ def perform(epoch, i, firing=None):
     if i == 0:
         (root / "start").write_bytes(encode(start_body))
     if firing is not None:
-        barrier("fire-committed", run, epoch)
+        barrier("fire-committed", run, epoch, poll=poll)
+        owner(load(), epoch)
     barrier("started", run, epoch, aid)
     pipe.write(b"R")
     pipe.flush()
@@ -404,6 +427,8 @@ def perform(epoch, i, firing=None):
     request = pack(start_body)
     pipe.write(request[:2])
     pipe.flush()
+    if guard_process.stdout.read(1) != b"H":
+        sys.exit(1)
     barrier("mid-header", run, epoch, aid)
     pipe.write(request[2:])
     pipe.close()
@@ -453,10 +478,14 @@ def perform(epoch, i, firing=None):
 
 
 def worker(args):
+    if "--takeover" in args:
+        previous = load()
+        barrier("takeover-observed", previous["runs"][0], previous["authority"]["epoch"])
     with writer() as db:
         auth = db["authority"]
         if "--takeover" in args:
-            if auth["state"] not in ("ACTIVE", "DRAINING") or int(args[args.index("--takeover")+1]) != auth["epoch"]:
+            if (auth != previous["authority"] or auth["state"] not in ("ACTIVE", "DRAINING")
+                    or int(args[args.index("--takeover")+1]) != auth["epoch"]):
                 fail(4, "STALE_EPOCH")
         elif auth["state"] != "IDLE":
             fail(4, "OWNER_ACTIVE")
@@ -475,6 +504,7 @@ def worker(args):
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
     emit("worker", epoch=epoch)
+    poll = 0
     while True:
         db = load()
         if db["authority"] == dict(epoch=epoch, state="DRAINING"):
@@ -487,17 +517,18 @@ def worker(args):
         if cur["status"] == "READY":
             perform(epoch, cur["stepIndex"])
         elif cur["status"] == "WAITING":
+            poll += 1
             now = observe()
             if now >= run["timer"]["dueAtUnixMs"]:
                 barrier("fire-before-commit", run, epoch)
                 if COMBINE:
-                    perform(epoch, 2, now)
+                    perform(epoch, 2, now, poll)
                 else:
                     with writer() as data:
                         fire(data, epoch, now)
-                    barrier("fire-committed", run, epoch)
+                    barrier("fire-committed", run, epoch, poll=poll)
             else:
-                barrier("poll-empty", run, epoch)
+                barrier("poll-empty", run, epoch, poll=poll)
         time.sleep(.005)
 
 
@@ -541,8 +572,9 @@ def main():
             events = db["runs"][0]["events"]
             if FAULT == "swapped-history" and len(events) >= 3:
                 events[1], events[2] = events[2], events[1]
-            if FAULT == "projection-drift":
-                db["runs"][0]["head"] += 1
+            invocation = db["runs"][0]["invocations"][0]
+            if FAULT == "projection-drift" and invocation["generation"] == 1:
+                invocation["generation"] = 2
         sys.stdout.buffer.write(encode(db))
     elif role == "verifier":
         verify()

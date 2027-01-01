@@ -10,17 +10,18 @@ import sys
 import tempfile
 import traceback
 
-from contract import (HERE, MANIFEST, PROFILE, Violation, canonical, inventory,
-                      measured, require, validate_inputs)
+from contract import (HERE, MANIFEST, PROFILE, VERIFICATION, Violation, canonical,
+                      inventory, measured, require, same, validate_inputs)
 from boundaries import admission_checks, stage_checks
 from schedules import blocked, lose, success, verify
+from recovery import recovery_checks
 from trial import build, fresh
 
 MUTANTS = {
     "duplicate-entry": "entry-bijection",
     "reset-timer": "original-due",
     "forged-replay": "creation-replay",
-    "same-wrong-answer": "B-fingerprint",
+    "same-wrong-answer": "fingerprint-b",
     "leaked-fence": "redaction",
     "swapped-history": "history-order",
     "projection-drift": "projection",
@@ -61,21 +62,25 @@ def paired(config):
     with fresh(config, "timer-replay-01", "before") as good:
         evidence = success(good, collect=not config.release)
         emit(result="pass", **good.trace())
-        name = MANIFEST["negative"]["name"]
-        with fresh(config, "lost-start-01", "after-entry", name=name) as lost:
-            lose(lost)
-            if not config.release:
-                # New root and execution. A same-ID-only verifier would otherwise
-                # reject the mismatched attempt and appear to be correct.
-                with fresh(config, "timer-replay-01", "before", path=good.path) as other:
-                    success(other)
-                    emit(result="pass", purpose="fence-target", **other.trace())
+        path = None if config.release else good.path
+        with fresh(config, "timer-replay-01", "after", path=path) as other:
+            success(other)
+            emit(result="pass", **other.trace())
+            with fresh(config, "lost-start-01", "after-entry", name=MANIFEST["negative"]["name"]) as lost:
+                lose(lost)
+                blocked(lost)
+                same(lost.actions, MANIFEST["negative"]["actions"], "negative-order")
+                emit(result="pass", **lost.trace())
+                if not config.release:
+                    split = len(lost.actions)
                     verify(good, lost, other, evidence)
+                    blocked(lost)
                     evidence = None
+                    lost.mark("discard-capture")
+                    same(lost.actions[split:], VERIFICATION["actions"], "proof-order")
                     emit(result="pass", case="evidence-pair-01",
-                         controls=["evidence-match", "evidence-foreign", "evidence-fence"])
-            blocked(lost)
-            emit(result="pass", **lost.trace())
+                         controls=["evidence-match", "evidence-foreign", "evidence-fence"],
+                         order=lost.actions[split:])
 
 
 def one(config, trial):
@@ -90,7 +95,7 @@ def identify(config, subject):
 
 
 def probes(config):
-    for checks in (stage_checks, admission_checks):
+    for checks in (stage_checks, admission_checks, recovery_checks):
         for row in checks(config):
             emit(result="pass", **row)
 
@@ -105,7 +110,7 @@ def controls(args):
                 paired(valid)
             else:
                 one(valid, "before")
-            for trial in MANIFEST["trials"][1:]:
+            for trial in MANIFEST["trials"][1 if combined else 2:]:
                 one(valid, trial)
     emit(control="valid-orderings", result="pass")
     for fault, expected in MUTANTS.items():
@@ -164,8 +169,8 @@ def main():
         identify(cfg, args.engine)
         probes(cfg)
         paired(cfg)
-        for trial in MANIFEST["trials"][1:]:
-            if not cfg.release or trial == "after":
+        for trial in MANIFEST["trials"][2:]:
+            if not cfg.release:
                 one(cfg, trial)
     emit(result="complete", command=args.command, **info)
 

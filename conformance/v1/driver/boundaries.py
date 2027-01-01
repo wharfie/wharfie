@@ -116,7 +116,7 @@ def race(t, conflict):
         if reply["replayed"] is False:
             creates.append(i)
         else:
-            require(not conflict, "race-replay")
+            require(not conflict and reply["replayed"] is True, "race-replay")
         same(reply, document("start", scope=t.ids.scope, current=current("READY", 0),
                              name=t.ids.name, workflowId="check", replayed=reply["replayed"]),
              "race-creation")
@@ -140,6 +140,7 @@ def admission(t, after, other):
     cmd = t.command("start", cuts=[t.cut(cut, None)])
     header, _ = t.hit(cmd)
     epoch = header["hit"]["epoch"]
+    require(epoch == 1, "first-admission-epoch")
     require(not cmd.out and not cmd.err, "premature-reply")
     cmd.kill()
     t.finish(cmd, expected=-9)
@@ -150,8 +151,13 @@ def admission(t, after, other):
         t.authority = auth(epoch, "IDLE")
         t.check(t.authority, HISTORY[:1], [epoch])
     else:
+        snapshot = t.snapshot()
+        require(snapshot["store"] in (None, t.history.store), "admission-store")
+        same(snapshot, dict(store=snapshot["store"], observationVersion=1, authority=None,
+                            runs=[], work=[], holds=[]), "admission-rollback")
         t.call("inspect", expected=3, error="NOT_FOUND")
-        t.check()
+        same(t.snapshot(), snapshot, "admission-read")
+        t.history.physical(t.observer, [])
         if other:
             t.path, t.other = t.other, t.path
             t.history.path = t.path

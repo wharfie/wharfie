@@ -142,7 +142,7 @@ class History:
                 attempts[-1]["settlement"] = dict(startDigest=attempts[-1]["startDigest"],
                     framesDigest=sha(canonical([reply])), terminalDigest=sha(canonical(reply)),
                     leaderExitCode=0, stdoutEnded=True, reporterStopped=True, groupExited=True)
-                same(reported["value"], value, "A-fingerprint" if index == 0 else "B-fingerprint")
+                same(reported["value"], value, "fingerprint-a" if index == 0 else "fingerprint-b")
                 outputs.append(dict(**coordinates(index), value=value))
                 body = dict(invocationId=ids.inv[index], attemptId=attempts[-1]["attemptId"],
                             value=value, timer=None)
@@ -222,7 +222,7 @@ class History:
                                       lastSequence=len(self.prefix)),
                         outputs=self.outputs, terminal=terminal)
 
-    def physical(self, observer, indices, *, held=False, killed=False):
+    def physical(self, observer, indices, *, held=False, killed=False, interruption=None):
         """Bind each actual app start to the independent journal AND ledger."""
         root = observer.witness
         ids = self.ids
@@ -243,13 +243,28 @@ class History:
 
         entries = rows("entries")
         starts = [event for event in self.prefix if event["type"] == "STARTED"]
-        require(len(indices) == len(entries) == len(observer.apps) == len(starts), "entry-bijection")
-        same(rows("init"), [{"pid": app.pid} for app in observer.apps], "initializer")
+        apps = observer.apps
+        inits = rows("init")
+        if interruption in ("started", "released", "mid-header"):
+            require(len(indices) == len(starts) and len(starts) > 0, "interrupted-start")
+            indices, starts = indices[:-1], starts[:-1]
+            if interruption != "started":
+                require(len(apps) == len(starts) + 1, "interrupted-release")
+                last, apps = apps[-1], apps[:-1]
+                require(last.pid in observer.exits and last.parent in observer.exits, "guard-exit")
+                observer.stopped(last, observer.exits[last.pid])
+                if len(inits) == len(starts) + 1:
+                    same(inits.pop(), dict(pid=last.pid), "interrupted-init")
+            killed = False
+        if interruption == "guard-finished":
+            killed = False
+        require(len(indices) == len(entries) == len(apps) == len(starts), "entry-bijection")
+        same(inits, [{"pid": app.pid} for app in apps], "initializer")
         require(journal("synced") == b"\x01" * len(indices), "entry-sync")
         raw = journal("wire", 4 * (MIB + 4))
         traffic = list(frames(raw))
         require(len(traffic) == 2 * len(indices) - int(held or killed), "wire-count")
-        for n, (app, index, row) in enumerate(zip(observer.apps, indices, starts)):
+        for n, (app, index, row) in enumerate(zip(apps, indices, starts)):
             attempt = row["body"]["attemptId"]
             same(entries[n], dict(activityId=STEPS[index], attemptId=attempt), "entry-bijection")
             start = traffic[n*2]

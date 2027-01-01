@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import stat
@@ -11,10 +12,10 @@ import subprocess
 
 
 HERE = Path(__file__).resolve().parent
-SUITE = HERE.parent
+SUITE = Path(os.environ.get("DRIVER_DRAFT_SUITE", HERE.parent))
 SAFE = 9007199254740991
 MIB = 1 << 20
-SUITE_SHA = "6a0805deaf1f0540e936b463c61d83d472dbe21f16ff9bd0b71c2629cd154846"
+SUITE_SHA = "269cbbe7623ff30c05ff45f6603a095ec7f6e555c0cc9aa22247301d96653f0f"
 
 
 class Violation(Exception):
@@ -134,17 +135,18 @@ def bundle(base, files):
 
 
 def inventory():
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=SUITE, timeout=10)
+    def git(base, *args):
+        return subprocess.check_output(["git", *args], cwd=base, timeout=10)
 
-    def tracked(path):
-        return git("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", path).decode().split("\0")[:-1]
+    def tracked(base, path):
+        return git(base, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", path).decode().split("\0")[:-1]
 
-    files = REGISTRY["suiteFiles"] + tracked("vectors")
+    files = REGISTRY["suiteFiles"] + tracked(SUITE, "vectors")
     suite = bundle(SUITE, files)
     require(suite == SUITE_SHA and len(files) == len(set(files)), "suite-lock")
-    driver = bundle(HERE, [n.removeprefix("driver/") for n in tracked("driver")])
-    return dict(commit=git("rev-parse", "HEAD").decode().strip(),
+    driver = bundle(HERE, tracked(HERE, "."))
+    return dict(commit=git(HERE, "rev-parse", "HEAD").decode().strip(),
+                suiteCommit=git(SUITE, "rev-parse", "HEAD").decode().strip(),
                 suiteSha256=suite, driverSha256=driver, suiteFiles=len(files))
 
 
@@ -156,6 +158,8 @@ REGISTRY = read("profiles.json")
 MANIFEST = read("timer-replay-01.json")
 VERIFICATION = MANIFEST["verification"]
 PROFILE = REGISTRY["profiles"][MANIFEST["profile"]]
+TRIALS = read(PROFILE["trialMatrix"])
+SCHEDULES = read(PROFILE["schedules"])
 VECTORS = read("vectors/ids.json")["vectors"]
 WATCHDOG = MANIFEST["watchdogMs"] / 1000
 CALLER = {"metadata": {}}
@@ -215,8 +219,9 @@ def validate_inputs():
     ids = IDs(read("descriptor.json"), "check")
     same([ids.revision, ids.plan, ids.run, ids.cont[0], ids.inv[0], ids.attempt(0),
           ids.cont[1], ids.timer, ids.cont[2], ids.inv[2], ids.attempt(2)],
-         [v["id"] for v in VECTORS[:-1]], "identity-01")
-    require(canonical(read("vectors/order.raw")) == lines[-1], "codec-order")
+         [v["id"] for v in VECTORS[:11]], "identity-01")
+    require(canonical(read("vectors/order.raw")) == lines[11], "codec-order")
+    require(canonical(read("vectors/escapes.raw")) == lines[12], "codec-escapes")
     for bad in (SUITE / "vectors/reject").glob("*.raw"):
         try:
             decoded(bad.read_bytes())
