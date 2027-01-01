@@ -99,6 +99,42 @@ priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, repo
     }
 }
 
+// The original transcript and ticket remain available for one exact
+// settlement after each independently inconsistent report is refused.
+priv fn mismatches(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    let original = report.verified ?? fail bad()
+    for i in 0..7 {
+        let copy = report.clone()
+        let proof = original.clone()
+        match i {
+            0 => { proof.start_digest = codec.sha256_hex(proof.start_digest) }
+            1 => { proof.frames_digest = codec.sha256_hex(proof.frames_digest) }
+            2 => { proof.terminal_digest = codec.sha256_hex(proof.terminal_digest) }
+            3 => { proof.terminal = codec.Value.Null }
+            4 => {
+                if report.facts is .Object(fields) {
+                    let changed = fields.clone()
+                    for j in 0..changed.len() {
+                        if changed[j].key == "sha256" {
+                            changed[j].value = codec.Value.String(proof.frames_digest.clone())
+                        }
+                    }
+                    copy.facts = codec.Value.Object(move changed)
+                } else { fail bad() }
+            }
+            5 => { copy.observed.group_exited = false }
+            _ => { copy.bytes.push(0) }
+        }
+        copy.verified = .Some(move proof)
+        try {
+            let _ = ledger.settle(store, app, ticket, copy, now)?
+            fail bad()
+        } catch {
+            e => { if e.code != "INTEGRITY" { fail e } }
+        }
+    }
+}
+
 // Try a fresh guard with a copy after reaping the original, while every
 // durable field still matches STARTED. The new guard must never run the app.
 priv fn duplicate(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error, stage.Error } {
@@ -158,14 +194,15 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
     pause(mode, "prepared")?
     let claim = ledger.claim(store, app, token, work, h, now)?
     pause(mode, "claimed")?
-    let start = ledger.start_attempt(store, app, claim, now)?
+    pause(mode, "backward")?
+    let sample = if mode == "backward" { now - 1 } else { now }
+    let start = ledger.start_attempt(store, app, claim, sample)?
     pause(mode, "started")?
     if mode == "abandon" {
         let _ = ledger.abandon(store, app, start, now)?
         return
     }
-    if !permission(store, app, start, mut h, mode)? { fail bad() }
-    let report = guard.collect(mut h)
+    let report = launch_and_collect(store, app, start, mut h, mode)?
     if mode == "duplicate" { duplicate(store, app, start.clone())? }
     if mode == "delayed" {
         if report.verified is .None { fail bad() }
@@ -174,6 +211,10 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
     if mode == "stale" {
         stale(store, app, start, report, now)?
         pause(mode, "stale")?
+    }
+    if mode == "mismatches" {
+        mismatches(store, app, start, report, now)?
+        pause(mode, "mismatches")?
     }
     let result = ledger.settle(store, app, start, report, now)?
     if !guard.cleanup(mut h) { fail bad() }

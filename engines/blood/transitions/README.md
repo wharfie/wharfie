@@ -247,6 +247,16 @@ sync the synthetic input and its replacement, and check real handler bytes
 against SQLite after cleanup. They exercise owner death, a delayed reporter,
 interposed drains and takeovers, isolated damaged copies and a separate
 link with [#526 fault wrappers](../ledger/probe/faults.c).
+The [attempt wrapper](fixtures/attempt.c) relinks the same probe objects
+and selects the transaction by its write. It checks SQLite's `main` and
+`temp` transaction states, then hides a successful COMMIT or an actual
+veto rollback. STARTED and settlement require exact event readback. An
+unreadable proof returns `IO`. Either lost spend outcome forbids delivery.
+The armed probe checks the original frames and receipt at zero and two
+bytes before settling the incomplete reports as started abandonments.
+Other controls vary each reported digest, terminal, exit and transcript,
+move the start clock behind a late fire, and overflow the original due time.
+
 An owner-only `strace` follows the actual nonblocking pipe descriptors,
 SQLite's reserved byte and journal deletions. Require one successful
 eight-byte send after the two commits with the reservation still held,

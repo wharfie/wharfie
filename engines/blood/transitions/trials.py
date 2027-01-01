@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -66,6 +67,8 @@ class Case:
             runtime.extend([HERE.parent / "guard/observe", HERE / "observe", HERE / "armed"])
         elif engine.name == "instrumented":
             runtime.append(HERE.parent / "ledger/probe/faults.c")
+        elif engine.name == "attempts":
+            runtime.append(HERE / "fixtures/attempt.c")
         spec["inputs"].update(
             source=digest(encode([variant, digest(source.read_bytes())]).encode()),
             runtime=lock(*runtime),
@@ -403,6 +406,47 @@ def stale(c):
         assert resume() == "WAITING 4"
 
 
+def mismatches(c):
+    c.ready()
+    with c.paused("mismatches") as resume:
+        assert c.call("inspect") == "STARTED 3 ACTIVE 2"
+        assert c.rows("SELECT settlement FROM attempts") == [(None,)]
+        assert not c.rows("SELECT * FROM settlements")
+        assert resume() == "WAITING 4"
+    assert c.rows("SELECT transcript FROM settlements") == [((c.witness / "wire").read_bytes(),)]
+    assert c.snapshot()["attempts"][0]["settlement"] and (c.witness / "synced").read_bytes() == b"\1"
+
+
+def backward(c):
+    c.waiting()
+    c.call("fire", D + 1)
+    with c.paused("backward", D + 1) as resume:
+        assert c.call("inspect") == "CLAIMED 6 ACTIVE 2"
+        before = c.db.read_bytes()
+        resume("INTEGRITY")  # STARTED sample at D, one ms before the late fire
+        assert c.db.read_bytes() == before
+    assert c.rows("SELECT status,start FROM attempts WHERE rowid=2") == [("CLAIMED", None)]
+    assert len((c.witness / "init").read_text().splitlines()) == 1
+    assert c.call("replace", D + 1) == "ACTIVE 3"
+    assert c.call("inspect") == "READY 7 ACTIVE 3"
+    assert c.snapshot()["timer"]["firedAtUnixMs"] == D + 1
+
+
+def overflow(c):
+    c.ready()
+    with c.paused("reported", (2**53 - 1) - 1999) as resume:
+        assert c.call("inspect") == "STARTED 3 ACTIVE 2"
+        before = c.db.read_bytes()
+        resume("INTEGRITY")  # settlement is in range, original due would exceed MAX_SAFE
+        assert c.db.read_bytes() == before
+    assert not c.rows("SELECT * FROM settlements")
+    assert c.call("replace") == "ACTIVE 3"
+    run = c.snapshot()
+    assert run["cursor"]["current"]["status"] == "UNCERTAIN"
+    assert not run["outputs"] and run["timer"] is None and run["attempts"][0]["settlement"] is None
+    assert (c.witness / "synced").read_bytes() == b"\1"
+
+
 def drain(c):
     c.ready()
     with c.paused("prepared") as resume:
@@ -715,6 +759,79 @@ def terminal(c, variant):
         assert (c.witness / "wire").stat().st_size > 5 * 1048576
 
 
+def attempt_link(base):
+    # Like #526's instrument(), relink the primary objects. Its wrapper
+    # requires a main writer and always targets the first file COMMIT.
+    llvm = Path("/usr/lib/llvm-18/bin")
+    trace = ENGINE.with_name("engine.trace")
+    obj, out = base / "attempt.o", base / "attempts"
+    subprocess.run([llvm / "clang", "-Wall", "-Werror", "-O2", "-fPIC", "-c", HERE / "fixtures/attempt.c",
+                    "-I", ENGINE.parent / "ledger/lib", "-o", obj], check=True)
+    args = (trace / "link.args").read_text().splitlines()
+    assert args[-4] == "-o" and args[-1].endswith("/link.tar")
+    args = [a for a in args[:-4] if not a.startswith("--symbol-ordering-file=")]
+    with tarfile.open(trace / "link.tar") as archive:
+        objects = {"/" + m.name.partition("/")[2]: m for m in archive if m.isfile() and m.name.endswith(".o")}
+        for i, arg in enumerate(args):
+            if arg.endswith(".o"):
+                path = base / f"attempt-{i}.o"
+                path.write_bytes(archive.extractfile(objects[arg]).read())
+                args[i] = str(path)
+    subprocess.run([llvm / "ld.lld", *args, obj, "--wrap=sqlite3_step", "-o", out], check=True)
+    print("Attempt-only wrapped link SHA-256:", digest(out.read_bytes()))
+    return out
+
+
+def attempt_commit(c, operation, outcome):
+    c.ready()
+    mode = {"start": "claimed", "spend": "started", "settle": "reported"}[operation]
+    trial = f"{operation}-{outcome}"
+    committed = outcome != "veto"
+    delivered = operation == "settle" or (operation == "start" and outcome == "lost")
+    with fault(c, c.root, trial, mode, arg=S) as (p, expect):
+        # First stop at the preceding durable head, then in the return
+        # from the selected SQLite step, after all locks have been released.
+        assert select.select([p.stdout], [], [], LIMIT)[0] and p.stdout.read(1) == b"+", trial
+        before = c.db.read_bytes()
+        go(p)
+        expect(b"L" if committed else b"V")
+        assert (c.db.read_bytes() == before) == (not committed or operation == "spend")
+        if operation == "start" and not committed:
+            assert c.call("inspect") == "CLAIMED 2 ACTIVE 2"
+        elif operation == "settle" and committed:
+            assert c.call("inspect") == "WAITING 4 ACTIVE 2"
+            if outcome == "lost":
+                c.call("fire", D)  # advance beyond the exact event under readback
+        else:
+            assert c.call("inspect") == "STARTED 3 ACTIVE 2"
+        if operation != "settle":
+            assert not (c.witness / "init").read_bytes()
+        accepted = operation != "spend" and outcome == "lost"
+        result = checked(trial, p, *p.communicate(b"G", timeout=LIMIT), None if accepted else "IO")
+        if accepted:
+            assert result == "WAITING 4"
+        if operation != "spend":
+            expect({"lost": b"1", "veto": b"0", "unreadable": b"E"}[outcome])
+    assert not list((c.root / "guard").iterdir())
+    assert len((c.witness / "init").read_text().splitlines()) == int(delivered)
+    assert (c.witness / "synced").read_bytes() == b"\1" * delivered
+    if accepted or (operation == "settle" and committed):
+        run = c.snapshot()
+        assert run["head"] == (5 if operation == "settle" and accepted else 4)
+        assert run["attempts"][0]["settlement"] and run["timer"]["dueAtUnixMs"] == D
+        assert c.rows("SELECT transcript FROM settlements") == [((c.witness / "wire").read_bytes(),)]
+    else:
+        assert c.call("replace") == "ACTIVE 3"
+        if operation == "start" and not committed:
+            assert c.call("inspect") == "READY 3 ACTIVE 3"
+            assert c.call("work") == "ACTIVITY 3 -1"
+        else:
+            assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
+            assert c.call("work") == "EMPTY 0 -1"
+        assert not c.rows("SELECT * FROM settlements")
+        assert c.snapshot()["attempts"][0]["settlement"] is None
+
+
 def commit_race(c, trial):
     # The original operation pauses *after* SQLite COMMIT or ROLLBACK has
     # completed but before the status reaches Blood. A peer acts in the gap.
@@ -926,6 +1043,27 @@ def ownership(c):
     assert not (c.witness / "init").read_bytes()
 
 
+def launch_cut(c, mode, sent):
+    c.ready()
+    with c.paused(mode) as resume:
+        assert c.call("inspect") == "STARTED 3 ACTIVE 2"
+        [(start,)] = c.rows("SELECT start FROM attempts")
+        [path] = (c.root / "guard").glob("*/frames")
+        raw = path.read_bytes()
+        facts = json.loads(os.getxattr(path, "user.wharfie.guard"))
+        assert raw == len(start.encode()).to_bytes(4, "big")[:sent]
+        assert facts["sent"] == sent and not facts["received"] and not facts["eligible"]
+        assert facts["sha256"] == digest(raw)
+        assert resume() == "UNCERTAIN 4"
+    assert len((c.witness / "init").read_text().splitlines()) == 1
+    assert all(not (c.witness / name).read_bytes() for name in ("entries", "synced", "wire"))
+    assert not list((c.root / "guard").iterdir())
+    run = c.snapshot()
+    assert run["events"][-1]["type"] == "ABANDONED" and run["events"][-1]["body"]["started"]
+    assert run["attempts"][0]["settlement"] is None and not run["outputs"]
+    assert c.call("work") == "EMPTY 0 -1"
+
+
 def withhold(c):
     c.ready()
     assert c.call("withhold-exit") == "UNCERTAIN 4"
@@ -954,6 +1092,9 @@ if __name__ == "__main__":
     for mode in ("started", "reported"):
         exercise(f"drain and replace at {mode}", replaced, mode)
     exercise("eight stale comparisons then exact settlement", stale)
+    exercise("seven inconsistent reports then exact settlement", mismatches)
+    exercise("backward STARTED sample after late fire", backward)
+    exercise("timer due overflow rolls back evidence and settlement", overflow)
     exercise("drain at preparation, claim and eligibility; lost drain receipt", drain)
     exercise("no repeat permission for another prepared guard", duplicate)
     exercise("no permission on reopen with the original ticket and guard", reopened)
@@ -968,11 +1109,21 @@ if __name__ == "__main__":
     for variant in ("failed", "protocol-failed", "effect-request-failed", "request", "logs"):
         exercise(variant, terminal, variant, variant=variant)
     exercise("guard membership and changed prepared image", ownership)
+    for mode, sent in (("released", 0), ("mid-header", 2)):
+        exercise(f"armed {mode}: {sent} bytes, no settlement", launch_cut, mode, sent,
+                 engine=ENGINE.with_name("observer"))
     exercise("withheld group confirmation", withhold, engine=ENGINE.with_name("observer"))
     exercise("separate verifier and foreign fences", proof)
     exercise("isolated prefix, retained evidence and projection damage", corruption)
     exercise("reserved lock at permission write, unlocked at wait", permission)
     with TemporaryDirectory() as directory:
+        attempts = attempt_link(Path(directory))
+        for operation in ("start", "spend", "settle"):
+            for outcome in ("lost", "veto", "unreadable"):
+                if operation == "spend" and outcome == "unreadable":
+                    continue  # no durable readback can establish a TEMP-only spend
+                exercise(f"ambiguous {operation} COMMIT: {outcome}", attempt_commit, operation, outcome,
+                         engine=attempts)
         wrapped = instrument(Path(directory))
         for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain", "lost-claim"):
             exercise("ambiguous commit: " + trial, commit_race, trial, engine=wrapped)
