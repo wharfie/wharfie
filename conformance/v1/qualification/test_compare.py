@@ -137,6 +137,21 @@ class ComparatorControls(unittest.TestCase):
                 changed = rows[0] | {name: builds[2][name]}
                 self.check("wrong-" + name, candidate=candidate, rows=[changed] + rows[1:])
 
+    def test_digests_reused_across_roles_even_with_matching_results(self):
+        for key, other in (("suiteSha256", SCOPE["inventorySha256"]),
+                           ("suiteSha256", SCOPE["handlerSha256"]),
+                           ("handlerSha256", SCOPE["inventorySha256"]),
+                           ("suiteSha256", RUST["toolchainSha256"]),
+                           ("suiteSha256", BUILDS[3]["artifactSha256"])):
+            with self.subTest(key=key, other=other):
+                self.check("digest-role", candidate=CANDIDATE | {key: other},
+                           rows=[row | {key: other} for row in ROWS])
+        for pin in (SCOPE["handlerSha256"], SCOPE["inventorySha256"], BUILDS[3]["artifactSha256"]):
+            builds = [BUILDS[0] | {"toolchainSha256": pin}, *BUILDS[1:]]
+            with self.subTest(pin=pin):
+                self.check("digest-role", candidate=CANDIDATE | {"builds": builds},
+                           rows=receipts(builds[0], builds[2]) + RIGHT)
+
     def test_wrong_profile_seed_schedule_or_mutant(self):
         for change in ({"profile": "third"}, {"seed": None}, {"seed": 1},
                        {"schedule": None}, {"schedule": ["x", "z"]}, {"mutantId": "third"}):

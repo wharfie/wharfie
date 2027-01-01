@@ -76,6 +76,12 @@ changed STARTED cases retain both the completed and unreleased copies.
    names to a distinct compiled handler digest in `handlers`. Both delays
    use the same `ordinary` handler. For each partition supply a stage with
    `file`, `stagedVariant`, `delayMs` and four [build records](#version-1).
+   Keep each `(engine, buildKind)` artifact and toolchain fixed for all
+   partitions. The staged handler and authored delay can vary. Keep the
+   case bundle, complete suite, index, inventories, compiled handlers,
+   engine images and toolchain digests separate. Reuse within one role
+   (for example a compiler shared by two builds of Rust) is permitted
+   subject to the build rules below.
    Compute the primary revisions from independently checked descriptor
    inputs including the variant source lock and authored delay. A probe's
    changed descriptor, store or payload stays inside that trial.
@@ -106,8 +112,10 @@ It assigns each trial to its handler and authored delay before reading
 the index, then checks the full partition membership and each filename,
 variant and delay. Swapping variant or delay labels while retaining the
 original inventories must fail. The test also supplies its own mutant
-variants. Each admission peer must
-report transaction `[1]`. The separate timer peer reports ordinals 1–8;
+variants. Each admission peer must report transaction `[1]`: fresh
+root, two mapper barriers, the single P/Q race with its appointed winner,
+three head-1 checkpoints (admission and both sides of the read), then
+`inspect-ready`. The separate timer peer reports ordinals 1–8;
 the combined peer reports `[1,2,3,4,5,5,5,6]`. These fixed histories apply
 only to the judge controls. Real writers can also group fire and claim.
 
@@ -153,7 +161,8 @@ across engines.
   in unpadded base64url), `artifactSha256` and `toolchainSha256` (digest of
   the pinned toolchain record). Artifacts must be distinct from each other
   and the handler. Only builds of the same engine may share revisions or
-  toolchain digests.
+  toolchain digests. The comparator rejects reuse across suite, handler,
+  inventory, artifact and toolchain roles even when all receipts agree.
 
 **Results** (`wharfie.qualification.result`): one flat object per line,
 up to 8 KiB including any line ending. Include the six shared fields, the

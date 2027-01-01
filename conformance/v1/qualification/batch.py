@@ -4,9 +4,9 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from compare import (ENGINES, candidate_inputs, compare, fields, matches, read_input,
+from compare import (ENGINES, candidate_inputs, compare, distinct_roles, fields, matches, read_input,
                      require, requirements)
-from plan import CASE_SHA, bundle, encode, prepare, recipe
+from plan import CASE_SHA, bundle, encode, prepare, recipe, sha
 
 
 def workflow(commit, suite, run, attempt):
@@ -25,7 +25,8 @@ def bind(mode, directory, scope, handlers, stages):
     """
     index, files = prepare(mode)
     fields(scope, ("candidateSha", "suiteSha256", "platform", "runId"))
-    require(scope["platform"] == index["platform"] and scope["suiteSha256"] != CASE_SHA
+    require(scope["platform"] == index["platform"] and matches(scope["suiteSha256"], "[0-9a-f]{64}")
+            and scope["suiteSha256"] != CASE_SHA
             and matches(scope["runId"], r"[1-9][0-9]*\.[1-9][0-9]*"), "workflow-scope")
     expected = {p["file"]: p for p in index["partitions"]}
     require({p.name for p in directory.iterdir()} == {*files, "index.json"}, "plan-members")
@@ -33,6 +34,10 @@ def bind(mode, directory, scope, handlers, stages):
     fields(handlers, {p["stagedVariant"] for p in expected.values()})
     require(all(matches(h, "[0-9a-f]{64}") for h in handlers.values())
             and len(set(handlers.values())) == len(handlers), "variant-handlers")
+    roles = ({CASE_SHA}, {sha(encode(index))}, {scope["suiteSha256"]},
+             {p["inventorySha256"] for p in expected.values()}, set(handlers.values()))
+    distinct_roles(*roles)
+    images = {}
     subjects = {}
     revisions = set()
     for stage in stages:
@@ -58,8 +63,15 @@ def bind(mode, directory, scope, handlers, stages):
         revisions.update(current)
         require(all(b["artifactSha256"] not in handlers.values() for b in builds.values()),
                 "handler-as-engine")
+        # The driver changes the staged handler or authored delay. The same
+        # four engine executables and toolchain records serve every partition.
+        for key, build in builds.items():
+            pins = build["artifactSha256"], build["toolchainSha256"]
+            require(images.setdefault(key, pins) == pins, "cross-partition-build")
         subjects[name] = (raw, candidate)
     require(subjects.keys() == files.keys(), "missing-partition")
+    distinct_roles(*roles, {artifact for artifact, _ in images.values()},
+                   {tools for _, tools in images.values()})
     return Batch(dict(scope), subjects, index["controls"])
 
 
@@ -85,8 +97,15 @@ def valid_order(row, trial, schedules, timer):
     if trial.startswith("admission-"):
         order = row.get("order")
         require(isinstance(order, list) and all(isinstance(a, dict) for a in order), "race-order")
-        wins = [[a.get("winner"), a.get("mapped")] for a in order if a.get("action") == "race-P-Q"]
-        require(encode(wins) == encode([[int(trial == "admission-q"), 2]]), "race-order")
+        # Two barriers precede the only decision. Admission and the reads
+        # bracketing inspect all see the same head without an activity entry.
+        expected = ([dict(action="fresh")] +
+                    [dict(action="peer-mapped", epoch=None, occurrence=1)] * 2 +
+                    [dict(action="race-P-Q", winner=int(trial == "admission-q"), mapped=2)] +
+                    [dict(action="checkpoint", head=1, epoch=1, entries=0)] * 3 +
+                    [dict(action="inspect-ready")])
+        actual = [{k: v for k, v in a.items() if k not in ("ms", "clock")} for a in order]
+        require(encode(actual) == encode(expected), "race-order")
         require(encode(row.get("transactions")) == encode([1]), "writer-order")
         return schedules["cuts"]["admission-01"]["conflict-race"]
     leg, writer = trial.split("-")

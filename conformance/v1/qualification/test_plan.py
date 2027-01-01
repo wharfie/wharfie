@@ -173,7 +173,16 @@ def controls():
         if case == "valid-orderings":
             if trial.startswith("admission-"):
                 steps = ["fresh", "race-P-Q", "inspect-ready"]
-                row["order"] = [dict(action="race-P-Q", winner=int(trial == "admission-q"), mapped=2)]
+                row["order"] = [
+                    dict(action="fresh", ms=0),
+                    dict(action="peer-mapped", epoch=None, occurrence=1, clock=100, ms=10),
+                    dict(action="peer-mapped", epoch=None, occurrence=1, clock=99, ms=11),
+                    dict(action="race-P-Q", winner=0 if trial == "admission-p" else 1, mapped=2, ms=25),
+                    dict(action="checkpoint", head=1, epoch=1, entries=0, ms=30),
+                    dict(action="checkpoint", head=1, epoch=1, entries=0, ms=40),
+                    dict(action="checkpoint", head=1, epoch=1, entries=0, ms=50),
+                    dict(action="inspect-ready", ms=51),
+                ]
                 row["transactions"] = [1]
             elif trial == "verifier":
                 row["order"] = timer["verification"]["actions"]
@@ -215,8 +224,15 @@ def controls():
 
 class PlanControls(unittest.TestCase):
     def check_index(self, index, groups):
+        self.assertEqual(index["mode"], self.mode)
+        self.assertEqual(index["profile"], "m1.timer.v1")
+        self.assertEqual(index["platform"], "linux-glibc-x64")
+        self.assertEqual(index["caseBundleSha256"], CASE_SHA)
         actual = [(p["file"], p["stagedVariant"], p["delayMs"]) for p in index["partitions"]]
         self.assertCountEqual(actual, [(f"{v}-{d}.json", v, d) for v, d in groups])
+        for p in index["partitions"]:
+            entries = groups[p["stagedVariant"], p["delayMs"]]
+            self.assertEqual(encode(p["counts"]), encode(Counter(c["buildKind"] for c in entries)))
 
     def stage(self, mode="pr"):
         groups = expected_partitions(mode)
@@ -304,14 +320,25 @@ class PlanControls(unittest.TestCase):
 
     def test_swapped_index_metadata_preserves_files_and_digests(self):
         groups = expected_partitions("promotion")
+        self.stage("promotion")
+        path = self.directory / "index.json"
         for field, a, b in (("stagedVariant", "effect-request-2000.json", "effect-request-failed-2000.json"),
                             ("delayMs", "ordinary-2000.json", "ordinary-60000.json")):
-            index, _ = prepare("promotion")
+            index = deepcopy(self.index)
             by_file = {p["file"]: p for p in index["partitions"]}
             left, right = by_file[a], by_file[b]
             left[field], right[field] = right[field], left[field]
             with self.subTest(field=field), self.assertRaises(AssertionError):
                 self.check_index(index, groups)
+            path.write_bytes(encode(index))
+            with self.subTest(index=field), self.assertRaisesRegex(Rejected, "^plan-index$"):
+                self.bind()
+            path.write_bytes(encode(self.index))
+            stages = deepcopy(self.stages)
+            for stage in stages:
+                stage[field] = by_file[stage["file"]][field]
+            with self.subTest(stages=field), self.assertRaisesRegex(Rejected, "^misplaced-stage$"):
+                bind(self.mode, self.directory, SCOPE, self.handlers, stages)
 
     def test_concrete_recipes(self):
         _, files = prepare("promotion")
@@ -338,6 +365,17 @@ class PlanControls(unittest.TestCase):
 
     def test_plan_replacement(self):
         self.stage()
+        extra = self.directory / "unexpected"
+        extra.write_bytes(b"sentinel")
+        with self.assertRaisesRegex(Rejected, "^plan-members$"):
+            self.bind()
+        result = subprocess.run([sys.executable, "-I", "-B", "-S", HERE / "plan.py",
+                                 "promotion", self.directory], capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, b"", b"preparation: input-output\n"))
+        self.assertEqual(extra.read_bytes(), b"sentinel")
+        extra.unlink()
+        self.bind()
         path = self.directory / "ordinary-2000.json"
         raw = json.loads(path.read_bytes())
         raw["cases"][0]["schedule"] = raw["cases"][0]["schedule"][::-1]
@@ -351,6 +389,9 @@ class PlanControls(unittest.TestCase):
 
     def test_staged_inputs(self):
         self.stage("promotion")
+        for scope in (dict(runId="101"), dict(platform="other"), dict(suiteSha256=CASE_SHA)):
+            with self.subTest(scope=scope), self.assertRaisesRegex(Rejected, "^workflow-scope$"):
+                bind(self.mode, self.directory, SCOPE | scope, self.handlers, self.stages)
         last = self.stages.pop()
         with self.assertRaisesRegex(Rejected, "missing-partition"):
             self.bind()
@@ -358,7 +399,8 @@ class PlanControls(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "duplicate-partition"):
             self.bind()
         self.stages[-1] = last
-        for change, reason in ((dict(stagedVariant="other"), "misplaced-stage"),
+        for change, reason in ((dict(file="unknown"), "unknown-partition"),
+                               (dict(stagedVariant="other"), "misplaced-stage"),
                                (dict(delayMs=60000), "misplaced-stage"),
                                (dict(builds=last["builds"][:-1]), "missing-build"),
                                (dict(builds=self.stages[0]["builds"]), "cross-partition-revision")):
@@ -373,6 +415,60 @@ class PlanControls(unittest.TestCase):
             workflow("1" * 40, CASE_SHA, 101, 2)
         with self.assertRaisesRegex(Rejected, "workflow-attempt"):
             workflow("1" * 40, "2" * 64, 101, 0)
+
+    def test_inputs_frozen_before_collection(self):
+        self.stage()
+        scope = SCOPE.copy()
+        self.batch = bind(self.mode, self.directory, scope, self.handlers, self.stages)
+        scope["candidateSha"] = "0" * 40
+        self.handlers.clear()
+        self.stages[0]["builds"][0].clear()
+        for path in self.directory.iterdir():
+            path.unlink()
+        self.assertEqual(self.check(), 624)
+
+    def test_fixed_builds_across_partitions(self):
+        self.stage("promotion")
+        for target in ("ordinary-60000.json", "split-2000.json"):
+            for field in ("toolchainSha256", "artifactSha256"):
+                for swap in (True, False):
+                    stages = deepcopy(self.stages)
+                    builds = next(s["builds"] for s in stages if s["file"] == target)
+                    if swap:
+                        # Both engines' local invariants still hold in this file.
+                        for a, b in ((0, 2), (1, 3)):
+                            builds[a][field], builds[b][field] = builds[b][field], builds[a][field]
+                    else:
+                        builds[1][field] = digest("recompiled", field)
+                    with self.subTest(target=target, field=field, swap=swap), \
+                            self.assertRaisesRegex(Rejected, "^cross-partition-build$"):
+                        bind(self.mode, self.directory, SCOPE, self.handlers, stages)
+        # Array order is irrelevant, even when every partition differs.
+        self.stages[-1]["builds"].reverse()
+        self.bind()
+
+    def test_unrelated_digest_roles(self):
+        self.stage()
+        index = sha(encode(self.index))
+        inventory = self.index["partitions"][-1]["inventorySha256"]
+        image = self.stages[0]["builds"][0]
+        for digest_pin in (index, inventory, self.handlers["ordinary"],
+                           image["artifactSha256"], image["toolchainSha256"]):
+            with self.subTest(suite=digest_pin), self.assertRaisesRegex(Rejected, "^digest-role$"):
+                bind(self.mode, self.directory, SCOPE | dict(suiteSha256=digest_pin),
+                     self.handlers, self.stages)
+        for digest_pin in (CASE_SHA, index, inventory, image["toolchainSha256"]):
+            with self.subTest(handler=digest_pin), self.assertRaisesRegex(Rejected, "^digest-role$"):
+                bind(self.mode, self.directory, SCOPE, self.handlers | dict(ordinary=digest_pin),
+                     self.stages)
+        # A different handler's pin must be rejected in the very first stage.
+        image["artifactSha256"] = self.handlers["ordinary"]
+        with self.assertRaisesRegex(Rejected, "^handler-as-engine$"):
+            self.bind()
+        for stage in self.stages:
+            stage["builds"][0]["artifactSha256"] = index
+        with self.assertRaisesRegex(Rejected, "^digest-role$"):
+            self.bind()
 
     def test_partition_union(self):
         self.stage()
@@ -416,20 +512,79 @@ class PlanControls(unittest.TestCase):
         for i, row in enumerate(self.controls):
             with self.subTest(row=i), self.assertRaisesRegex(Rejected, "control-coverage"):
                 self.check(controls=self.controls[:i] + self.controls[i+1:])
-            with self.subTest(extra=i), self.assertRaises(Rejected):
+            reason = {"pass": "control-key", "exercise": "reset-control",
+                      "caught": "control-coverage"}[row["result"]]
+            with self.subTest(extra=i), self.assertRaisesRegex(Rejected, f"^{reason}$"):
                 self.check(controls=self.controls + [row])
-        for field, value, key, change in (
-                ("trial", "admission-p", "order", [dict(action="race-P-Q", winner=1, mapped=2)]),
-                ("trial", "after-combined", "transactions", list(range(1, 9))),
-                ("trial", "verifier", "order", []),
-                ("trial", "projection", "variants", []),
-                ("change", "admission-drift", "assertion", "authority-session"),
-                ("change", "same-wrong-answer", "combined", 0),
-                ("timing", "dispatch-after", "offsets", [1, 2, 3, 4, 5])):
+        for field, value, key, change, reason in (
+                ("trial", "after-combined", "transactions", list(range(1, 9)), "writer-order"),
+                ("trial", "verifier", "order", [], "verifier-order"),
+                ("trial", "verifier", "seed", True, "control-key"),
+                ("trial", "projection", "variants", [], "control-variants"),
+                ("trial", "projection", "assertion", "other", "control-assertion"),
+                ("change", "admission-drift", "assertion", "authority-session", "control-coverage"),
+                ("change", "same-wrong-answer", "combined", 0, "control-coverage"),
+                ("timing", "dispatch-after", "assertion", "other", "reset-control")):
             rows = deepcopy(self.controls)
             next(r for r in rows if r.get(field) == value)[key] = change
-            with self.subTest(value=value), self.assertRaises(Rejected):
+            with self.subTest(value=value, key=key), self.assertRaisesRegex(Rejected, f"^{reason}$"):
                 self.check(controls=rows)
+        # Preserve the total and both exercise records, but count one catch twice.
+        rows = deepcopy(self.controls)
+        resets = [r for r in rows if r.get("change") == "reset-dispatch"]
+        self.assertCountEqual([r["timing"] for r in resets], ["before", "after"])
+        next(r for r in resets if r["timing"] == "after")["timing"] = "before"
+        with self.assertRaisesRegex(Rejected, "^control-coverage$"):
+            self.check(controls=rows)
+
+    def test_conflicting_admission_observations(self):
+        self.stage()
+        for name in ("admission-p", "admission-q"):
+            for mutation in ("race-P-P", "race-P-Q", "wrong-winner", "unmapped", "extra-entry"):
+                rows = deepcopy(self.controls)
+                order = next(r["order"] for r in rows if r.get("trial") == name)
+                if mutation.startswith("race-"):
+                    order.insert(0, dict(action=mutation, winner=0, mapped=2))
+                elif mutation == "wrong-winner":
+                    order[3]["winner"] = 1 - order[3]["winner"]
+                elif mutation == "unmapped":
+                    order[3]["mapped"] = 1
+                else:
+                    order[4]["entries"] = False
+                with self.subTest(name=name, mutation=mutation), self.assertRaisesRegex(Rejected, "^race-order$"):
+                    self.check(controls=rows)
+
+    def test_positive_schedules_and_control_observations(self):
+        self.stage()
+        for i, row in enumerate(self.controls):
+            if row["result"] == "pass":
+                for key in ("actions", "schedule", "both"):
+                    rows = deepcopy(self.controls)
+                    fields = ("actions", "schedule") if key == "both" else (key,)
+                    for field in fields:
+                        values = rows[i][field]
+                        if "cleanup-ack" in values:
+                            values.remove("cleanup-ack")
+                        else:
+                            values.append("extra-action")
+                    with self.subTest(row=i, key=key), self.assertRaisesRegex(Rejected, "^control-schedule$"):
+                        self.check(controls=rows)
+            if "offsets" in row:
+                for field in ("offsets", "samples"):
+                    rows = deepcopy(self.controls)
+                    rows[i][field].pop(0)
+                    with self.subTest(row=i, field=field), self.assertRaisesRegex(Rejected, "^dispatch-control$"):
+                        self.check(controls=rows)
+            if len(row.get("variants", [])) > 1:
+                for reason in ("control-descriptor", "control-variants"):
+                    rows = deepcopy(self.controls)
+                    variants = rows[i]["variants"]
+                    if reason == "control-variants":
+                        variants.reverse()
+                    else:
+                        variants[0]["descriptorSha256"] = "invalid"
+                    with self.subTest(row=i, reason=reason), self.assertRaisesRegex(Rejected, f"^{reason}$"):
+                        self.check(controls=rows)
 
     def test_fixed_writer_histories(self):
         self.stage()
