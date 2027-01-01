@@ -244,6 +244,42 @@ class Judge(unittest.TestCase):
                     worker.resume()
                     t.progress("WAITING", until())
 
+    def test_watchdog_keeps_the_clock_sampled_before_the_grant_send(self):
+        with peer(options, "socket-early-watchdog") as cfg:
+            with self.assertRaisesRegex(Violation, "^exercise-watchdog$"):
+                with fresh(cfg, "guard-01", "owner-stuck") as t:
+                    worker, app = held(t, helper=True)
+                    t.kill(worker)
+                    obs = t.observer
+                    child, = obs.helpers
+                    obs.watchdog(worker, app, child, t.note)
+
+            # Replay the observed one-second exercise at sixty seconds.
+            # Model two seconds descheduled between sampling and sending:
+            # the grant must still expire 58 seconds after the actual send.
+            release, = worker.releases
+            self.assertLessEqual(release.ready_ns, release.grant_ns)
+            self.assertLessEqual(release.grant_ns/1e9, release.at)
+            worker.ack -= 2
+            obs.fork_times[app.parent] -= 2
+            release.ready_ns -= 2_000_000_000
+            release.grant_ns -= 2_000_000_000
+            for member in (app, child):
+                for stamps in (obs.signals[member.pid], obs.signal_returns[member.pid]):
+                    for sig in stamps:
+                        stamps[sig] += 57
+                obs.exit_times[member.pid] += 57
+            obs.guard_reaped_at[app.pid] += 57
+            obs.exit_times[app.parent] += 57
+            obs.watchdog(worker, app, child, t.note)
+            self.assertEqual(t.log[-1]["clockSource"], "grant")
+            self.assertGreaterEqual(t.log[-1]["releaseSendUs"], 2_000_000)
+            # A reap one second before send + 65 is already one second late.
+            obs.guard_reaped_at[app.pid] = release.at+64
+            obs.exit_times[app.parent] = release.at+64.01
+            with self.assertRaisesRegex(Violation, "^group-watchdog$"):
+                obs.watchdog(worker, app, child, t.note)
+
     def test_private_inputs_must_be_read_through_eof(self):
         for fault, rule in [("skip-input", "input-unconsumed"), ("skip-eof", "input-eof")]:
             with self.subTest(fault=fault), peer(options, fault) as cfg:
@@ -384,6 +420,12 @@ class Judge(unittest.TestCase):
                             ("queued-before-ack", "dispatch-before-ack"),
                             ("queued-twice", "duplicate-release"),
                             ("socket-early", "dispatch-start"),
+                            ("socket-before-ack", "dispatch-before-ack"),
+                            ("socket-no-ready", "guard-ready"),
+                            ("socket-no-grant", "dispatch-unobserved"),
+                            ("socket-partial", "partial-release"),
+                            ("socket-stale-clock", "grant-clock"),
+                            ("socket-future-clock", "grant-clock"),
                             ("socket-wrong-attempt", "guard-start")]:
             with self.subTest(fault=fault), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, f"^{rule}$"):
@@ -394,7 +436,7 @@ class Judge(unittest.TestCase):
                 self.assertFalse(t.observer.apps)
 
     def test_accept_and_receive_the_prepared_guards_release_before_creation(self):
-        for fault in ("none", "socket-launch"):
+        for fault in ("none", "socket-launch", "socket-staged"):
             with self.subTest(fault=fault), peer(options, fault) as cfg, \
                     fresh(cfg, "timer-replay-01", "due") as t:
                 t.admit()
@@ -404,20 +446,58 @@ class Judge(unittest.TestCase):
                 t.hit(worker)
                 guard = obs.prepared(worker)
                 self.assertEqual(worker.releases, [])
+                if fault == "socket-staged":
+                    # Both endpoints have the complete start and the worker
+                    # has received the guard's final ready byte. Still held.
+                    gate = obs.launchers[worker.proc.pid].channels[guard]
+                    self.assertIsNotNone(gate.ready_ns)
+                    self.assertEqual(gate.complete, {False, True})
                 worker.resume()
                 t.hit(worker)
                 obs.wait(lambda: len(obs.apps) == 1, until())
                 app, = obs.apps
                 handoff, = worker.releases
                 self.assertEqual((handoff.guard, handoff.app, handoff.attempt), (guard, app.pid, attempt))
-                self.assertEqual(handoff.digest is not None, fault == "socket-launch")
+                self.assertEqual(handoff.digest is not None, fault != "none")
                 self.assertEqual(obs.releases[app.pid], handoff.at)
                 self.assertTrue(worker.ack <= handoff.begin <= handoff.at <= handoff.upper
                                 <= handoff.received <= obs.creations[app.pid]
                                 <= obs.fork_times[app.pid] <= app.at)
+                if fault != "none":
+                    body = (t.root/"start").read_bytes()
+                    self.assertEqual(handoff.digest, sha(len(body).to_bytes(4) + body))
+                    self.assertTrue(worker.ack <= handoff.ready_ns/1e9 <= handoff.grant_ns/1e9
+                                    <= handoff.at <= handoff.received <= handoff.spawn_ack)
+                    self.assertIsNone(handoff.delivery)
                 worker.resume()
                 t.progress("WAITING", until())
+                if fault != "none":
+                    self.assertLessEqual(handoff.spawn_ack, handoff.delivery)
+                    self.assertEqual(worker.releases, [handoff])
                 t.drain(worker)
+
+    def test_rust_spawn_ack_and_delivery_are_separate_from_the_grant(self):
+        with peer(options, "socket-plain") as cfg, fresh(cfg, "timer-replay-01", "due") as t:
+            t.admit()
+            worker = t.acquire()
+            t.progress("WAITING", until())
+            grant, = worker.releases
+            self.assertTrue(grant.received <= grant.spawn_ack <= grant.delivery)
+            waiting(t, worker.epoch)
+            t.drain(worker)
+        for fault, rule in [("socket-duplicate", "duplicate-release"),
+                            ("socket-early-delivery", "guard-spawn-ack")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg, \
+                    self.assertRaisesRegex(Violation, f"^{rule}$"), \
+                    fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                t.acquire()
+                t.progress("WAITING", until())
+        for name, cut in [("before-release", "started"), ("before-delivery", "released"),
+                          ("mid-header", "mid-header")]:
+            with self.subTest(cut=cut), peer(options, "socket-staged") as cfg, \
+                    fresh(cfg, "lost-start-01", name, name="lost-start") as t:
+                lost_delivery(t, cut)
 
     def test_interrupted_delivery_is_exact(self):
         for name, cut in [("before-delivery", "released"), ("mid-header", "mid-header")]:

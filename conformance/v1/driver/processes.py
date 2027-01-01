@@ -176,13 +176,17 @@ def accepted_bytes(pid, vectors, size, maximum):
 @dataclass
 class Release:
     guard: int
-    begin: float  # first authorization write, including a fragmented header
+    begin: float  # first authorization write, excluding any staged start
     at: float = None  # entry of the send that made launch irreversible
     accepted: float = None
     received: float = None
     attempt: str = None
     digest: str = None
     app: int = None
+    ready_ns: int = None
+    grant_ns: int = None
+    spawn_ack: float = None
+    delivery: float = None
 
     @property
     def upper(self):
@@ -191,69 +195,71 @@ class Release:
         return min(self.accepted, self.received)
 
 
-class GuardChannel:
-    """An observed worker endpoint and the prepared child's actual stdin."""
+def channel_buffers(pid, number, args):
+    flags = args[3] if number == 45 else args[2] if number == 47 else 0
+    require(not flags & socket.MSG_PEEK, "guard-peek")
+    return buffers(pid, number, args)
 
-    def __init__(self, worker, guard, source, deadline):
+
+class GuardChannel:
+    """One irreversible write, matched against the prepared guard's reads."""
+
+    def __init__(self, worker, guard, source):
         self.worker, self.guard, self.source = worker, guard, source
-        # Rust queues a deadline before spawn, then issues one handshake
-        # and two pre-commit challenges. Only the ensuing frame releases.
-        self.prefix = deadline + b"\x01"*3 if deadline else b""
-        self.sent = bytearray(deadline)
+        self.frame = self.ready_ns = None
+        self.sent = None
         self.read = bytearray()
         self.release = None
-        self.writing = False
         self.verified = False
 
-    def complete(self, data):
-        n = len(self.prefix)
-        require(data[:n] == self.prefix[:len(data)], "guard-preparation")
-        if len(data) <= n:
-            return False
-        require(self.release is not None, "dispatch-unobserved")
-        if not n:
-            require(data == b"R", "guard-release")
-            return True
-        if len(data) < n+4:
-            return False
-        total = n+4+integer(int.from_bytes(data[n:n+4]), "guard-frame", high=MIB)
-        require(len(data) <= total, "guard-frame")
-        return len(data) == total
+    def prepare(self, size):
+        require(size == 1, "guard-release")
+
+    def token(self, payload, entered):
+        require(payload == b"R", "guard-release")
+
+    def clock(self, payload, entered):
+        # The process cannot have sampled the clock until we resume it
+        # after readiness. Bound the sample again at the grant syscall.
+        stamp = int.from_bytes(payload[:8])
+        require(self.ready_ns <= stamp <= entered, "grant-clock")
+        self.release.ready_ns, self.release.grant_ns = self.ready_ns, stamp
 
     def transfer(self, audit, pid, number, args, sending):
-        if self.verified:
-            return  # post-launch acknowledgements and host delivery
-        vectors = buffers(pid, number, args)
+        vectors = channel_buffers(pid, number, args)
         if not any(length for _, length in vectors):
             return
+        if self.verified:
+            return self.deliver(pid, vectors, sending)
+        return self.grant(audit, pid, vectors, sending)
+
+    def deliver(self, pid, vectors, sending):
+        pass  # the simple pipe peer carries the actual host frame here
+
+    def grant(self, audit, pid, vectors, sending):
         if sending:
-            require(not self.release or self.release.at is None, "duplicate-release")
-            require(not self.writing, "concurrent-release")
-            self.writing = True
-            if len(self.sent) == len(self.prefix):
-                self.release = audit.begin(self.worker, self.guard)
-            at = time.monotonic()
-        else:
-            flags = args[3] if number == 45 else args[2] if number == 47 else 0
-            require(not flags & socket.MSG_PEEK, "guard-peek")
+            require(self.release is None, "duplicate-release")
+            self.size = sum(length for _, length in vectors)
+            self.prepare(self.size)
+            self.release = audit.begin(self.worker, self.guard)
+            entered = time.monotonic_ns()
+            payload = accepted_bytes(pid, vectors, self.size, self.size)
+            self.token(payload, entered)
 
         def returned(size):
             now = time.monotonic()
             if not sending and size <= 0:
                 return  # no authorization, e.g. owner death before release
-            data = self.sent if sending else self.read
-            data.extend(accepted_bytes(pid, vectors, size, len(self.prefix)+4+MIB-len(data)))
-            complete = self.complete(data)
+            require(self.release is not None, "dispatch-unobserved")
             if sending:
-                self.writing = False
-                if complete:
-                    self.release.at, self.release.accepted = at, now
-            elif complete:
-                self.release.received = now
-            # waitpid may return either stopped task first. Check the entire
-            # common prefix now, and both complete streams before creation.
-            n = min(len(self.sent), len(self.read))
-            require(self.sent[:n] == self.read[:n], "guard-transfer")
+                require(size == self.size, "partial-release")
+                self.sent = accepted_bytes(pid, vectors, size, self.size)
+                require(self.sent == payload, "guard-transfer")
+                self.release.at, self.release.accepted = entered/1e9, now
+            else:
+                self.read.extend(accepted_bytes(pid, vectors, size, self.size-len(self.read)))
+                if len(self.read) == self.size:
+                    self.release.received = now
 
         return returned
 
@@ -263,15 +269,113 @@ class GuardChannel:
         release = self.release
         require(release and release.received and release.at and self.sent == self.read,
                 "dispatch-unobserved")
-        if self.prefix:
-            frame = self.sent[len(self.prefix):]
-            start = decoded(frame[4:])
+        if self.frame is not None:
+            start = decoded(self.frame[4:])
             require(type(start) is dict and start.get("type") == "start" and
                     start.get("attemptId") == release.attempt, "guard-start")
-            release.digest = sha(frame)
-        self.sent.clear()
-        self.read.clear()
+            release.digest = sha(self.frame)
+            self.frame = None
         self.verified = True
+
+
+class RustChannel(GuardChannel):
+    """The canonical start is staged. Only the later clock grant releases."""
+
+    def __init__(self, worker, guard, source, deadline):
+        super().__init__(worker, guard, source)
+        self.prefix = deadline + b"\x01"*3  # handshake, CLAIMED and STARTED challenges
+        self.staging = {True: bytearray(deadline), False: bytearray()}
+        self.complete = set()
+        self.busy = set()
+        self.replies = bytearray()
+        self.ready_sent = False
+        self.permissions = 0
+        self.header_ack = False
+
+    def grant(self, audit, pid, vectors, sending):
+        if sending in self.complete:
+            return super().grant(audit, pid, vectors, sending)
+        require(sending not in self.busy, "concurrent-release")
+        self.busy.add(sending)
+
+        def staged(size):
+            self.busy.remove(sending)
+            if size <= 0:
+                return
+            data = self.staging[sending]
+            n = len(self.prefix)
+            data.extend(accepted_bytes(pid, vectors, size, n+4+MIB-len(data)))
+            require(data[:n] == self.prefix[:len(data)], "guard-preparation")
+            if len(data) < n+4:
+                return
+            end = n+4+integer(int.from_bytes(data[n:n+4]), "guard-frame", high=MIB)
+            require(len(data) <= end, "guard-frame")
+            if len(data) == end:
+                self.complete.add(sending)
+
+        return staged
+
+    def replying(self):
+        if not self.release and False in self.complete:
+            self.ready_sent = True
+
+    def response(self, pid, number, args):
+        # Read the guard's actual replies at the worker. The launch ACK
+        # can be pending while the guard is parked at process creation.
+        if self.permissions == 2:
+            return
+        vectors = channel_buffers(pid, number, args)
+
+        def received(size):
+            if size <= 0:
+                return
+            now = time.monotonic_ns()
+            if self.release is None:
+                self.replies.extend(accepted_bytes(pid, vectors, size, 6+512+3-len(self.replies)))
+                if self.ready_sent:
+                    self.ready_ns = now
+            elif self.permissions == 0:
+                require(self.verified and self.release.spawn_ack is None
+                        and accepted_bytes(pid, vectors, size, 1) == b"\x01", "guard-spawn-ack")
+                self.release.spawn_ack = now/1e9
+            else:
+                # Instrumented builds acknowledge exactly two delivered
+                # bytes. A plain build next reads its final 32-byte seal.
+                self.header_ack = size == 1 and accepted_bytes(pid, vectors, size, 1) == b"\x01"
+
+        return received
+
+    def prepare(self, size):
+        # Initial hello, stage ACK, framed cleanup names, two challenge
+        # ACKs and the final recheck. No private read under a writer lock.
+        replies = self.replies
+        paths = int.from_bytes(replies[2:6])
+        require(self.ready_ns and replies[:2] == b"\x01\x01" and 1 <= paths <= 512
+                and replies[6+paths:] == b"\x01"*3, "guard-ready")
+        require(self.staging[True] == self.staging[False], "guard-transfer")
+        require(size == 8, "partial-release")
+        self.frame = self.staging[True][len(self.prefix):]
+        self.staging.clear()
+
+    def token(self, payload, entered):
+        self.clock(payload, entered)
+
+    def deliver(self, pid, vectors, sending):
+        if not sending:
+            return
+        require(sum(length for _, length in vectors) == 1 and self.permissions < 2,
+                "duplicate-release")
+        require(self.release.spawn_ack and (not self.permissions or self.header_ack), "guard-spawn-ack")
+        require(accepted_bytes(pid, vectors, 1, 1) == b"\x01", "guard-delivery")
+        at = time.monotonic()
+        self.permissions += 1
+
+        def delivered(size):
+            require(size == 1 and accepted_bytes(pid, vectors, size, 1) == b"\x01", "guard-delivery")
+            if self.release.delivery is None:
+                self.release.delivery = at
+
+        return delivered
 
 
 class LaunchAudit(EntryAudit):
@@ -288,6 +392,8 @@ class LaunchAudit(EntryAudit):
         self.pairs = {}
         self.queued = {}
         self.destinations = {}
+        self.responses = {}
+        self.responders = {}
         self.channels = {}
         self.mutating = set()
         super().__init__((*self.CREATE, *self.READ, *self.SEND, *self.COPY, *self.MUTATE,
@@ -308,16 +414,18 @@ class LaunchAudit(EntryAudit):
     def bind(self, worker, guard):
         source = os.readlink(f"/proc/{guard}/fd/0")
         if source.startswith("pipe:"):
-            destination, deadline = source, b""
+            destination = source
             require(destination not in self.queued, "guard-preloaded")
+            gate = GuardChannel(worker, guard, source)
         elif source in self.pairs:
             destination = self.pairs[source]
             deadline = self.queued.get(destination)
-            require(deadline and len(deadline) == 8, "guard-preparation")
+            require(deadline and len(deadline) == 8 and source not in self.queued, "guard-preparation")
+            gate = RustChannel(worker, guard, source, deadline)
+            self.responses[destination] = self.responders[source] = gate
         else:
             return  # cannot qualify as a prepared guard
         require(destination not in self.destinations and guard not in self.channels, "guard-channel")
-        gate = GuardChannel(worker, guard, source, deadline)
         self.destinations[destination] = self.channels[guard] = gate
 
     def begin(self, worker, guard):
@@ -371,7 +479,12 @@ class LaunchAudit(EntryAudit):
         if number in self.READ:
             if not self.channels:
                 return
-            gate = self.channels.get(thread_group(pid))
+            leader = thread_group(pid)
+            if leader == owner and self.responses:
+                gate = self.responses.get(os.readlink(f"/proc/{pid}/fd/{args[0]}"))
+                if gate:
+                    return gate.response(pid, number, args)
+            gate = self.channels.get(leader)
             if gate and not gate.verified and os.readlink(f"/proc/{pid}/fd/{args[0]}") == gate.source:
                 return gate.transfer(self, pid, number, args, False)
             return
@@ -388,6 +501,10 @@ class LaunchAudit(EntryAudit):
             if name in self.destinations:
                 require(leader == owner, "dispatch-owner")
                 return self.destinations[name].transfer(self, pid, number, args, True)
+            if name in self.responders:
+                gate = self.responders[name]
+                require(leader == gate.guard, "guard-responder")
+                return gate.replying()
             if (leader == owner and name in self.pairs and name not in self.queued
                     and number in self.SEND):
                 self.queued[name] = None
@@ -1191,14 +1308,20 @@ class Observer:
         return guards[0]
 
     def watchdog(self, worker, app, child, note):
-        """Charge the full exercise and all cleanup to the same accepted send."""
+        """Charge exercise and cleanup to the same verified release clock."""
         release = self.release_info[app.pid]
         guard = self.fork_times[app.parent]
-        first, last = release.at, release.upper
         create = self.creations[app.pid]
-        require(worker.ack <= guard <= release.begin <= first <= last <= release.received
-                <= create <= self.fork_times[app.pid] <= app.at and first-guard < 60,
+        require(worker.ack <= guard <= release.begin <= release.at <= release.upper <= release.received
+                <= create <= self.fork_times[app.pid] <= app.at and release.at-guard < 60,
                 "release-bracket")
+        bracket = int((release.upper-release.at)*1e6)+1
+        first, last = release.at, release.upper
+        if release.grant_ns is not None:
+            # The worker sampled CLOCK_MONOTONIC before the send. Neither
+            # tracing the send nor delaying its receipt can restart exercise.
+            first = last = release.grant_ns/1e9
+            require(guard <= release.ready_ns/1e9 <= first <= release.at, "grant-clock")
         deadline = first+60
         cleanup = deadline+5
         members = (app, child)
@@ -1227,7 +1350,9 @@ class Observer:
         finally:
             end = self.exit_times.get(app.parent)
             reap = self.guard_reaped_at.get(app.pid)
-            note("guard-deadline", releaseBracketUs=int((last-first)*1e6)+1,
+            note("guard-deadline", releaseBracketUs=bracket,
+                 clockSource="grant" if release.grant_ns is not None else "send",
+                 releaseSendUs=offset(release.at), releaseUpperUs=offset(release.upper),
                  guardUs=offset(guard), releaseBeginUs=offset(release.begin),
                  releaseAcceptedUs=offset(release.accepted), releaseReceivedUs=offset(release.received),
                  exerciseUs=60_000_000, signalBoundUs=int((60+SIGNAL_WINDOW)*1e6),
@@ -1250,7 +1375,7 @@ class Observer:
             require(min(accepted, died) <= deadline+SIGNAL_WINDOW, "watchdog-signal-late")
             self.stopped(p, -signal.SIGKILL)
         return dict(elapsedMs=int((self.exit_times[app.pid]-last)*1000),
-                    releaseBracketUs=int((last-first)*1e6)+1,
+                    releaseBracketUs=bracket,
                     reapedByMs=int((reap-first)*1000)+1)
 
     def launch(self, pid):

@@ -606,16 +606,28 @@ def show(args):
 
 FILE_INPUT = ("file-input", "file-repair", "file-repair-before-exec", "file-overwrite",
               "file-repair-path", "file-open-writer", "file-late-write", "file-prefix")
-SOCKET_LAUNCH = ("socket-launch", "socket-early", "socket-wrong-attempt", *FILE_INPUT)
+SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early", "socket-wrong-attempt",
+                 "socket-no-grant", "socket-no-ready", "socket-before-ack", "socket-partial",
+                 "socket-duplicate", "socket-stale-clock", "socket-future-clock",
+                 "socket-early-delivery", "socket-early-watchdog", *FILE_INPUT)
 EARLY_LAUNCH = ("queued-early", "queued-before-ack", "socket-early")
 
 
 def guard():
-    # No dispatcher or commit authority. Prepare before claim. A private
-    # pipe releases the real app; owner death never implies success.
+    # No dispatcher or commit authority. Prepare before claim. The socket
+    # variant independently implements the resident's full duplex exchange.
     if FAULT != "orphan-helper" and ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
         sys.exit(1)
     stream = sys.stdin.buffer
+    duplex = FAULT in SOCKET_LAUNCH
+
+    def ack(pipe_byte):
+        if duplex:
+            if os.write(0, b"\x01") != 1:
+                sys.exit(1)
+        else:
+            sys.stdout.buffer.write(pipe_byte)
+            sys.stdout.flush()
 
     def collect():
         if FAULT != "orphan-helper":
@@ -625,18 +637,36 @@ def guard():
             except ChildProcessError:
                 pass
     with tempfile.TemporaryDirectory() as cwd:
-        if FAULT in SOCKET_LAUNCH and len(stream.read(8)) != 8:
-            sys.exit(1)
-        sys.stdout.buffer.write(b"P")
-        sys.stdout.flush()
-        if FAULT in SOCKET_LAUNCH:
-            if stream.read(3) != b"\x01"*3:
+        released = None
+        if duplex:
+            if int.from_bytes(stream.read(8)) <= time.monotonic_ns():
                 sys.exit(1)
-            authorization = unpack(stream)
-            if authorization["type"] != "start":
+            ack(None)
+            if stream.read(1) != b"\x01":
+                return
+            ack(None)
+            names = pack(["wharfie-scratch", "unclaimed-transcript"])
+            os.write(0, names[:4])
+            os.write(0, names[4:])
+            for _ in range(2):
+                if stream.read(1) != b"\x01":
+                    return
+                ack(None)
+            staged = unpack(stream)
+            if staged["type"] != "start":
                 sys.exit(1)
-        elif stream.read(1) != b"R":
-            return
+            request = pack(staged)
+            if FAULT != "socket-no-ready":
+                ack(None)
+            if FAULT != "socket-no-grant":
+                grant = stream.read(8)
+                if len(grant) != 8:
+                    return
+                released = int.from_bytes(grant)/1e9
+        else:
+            ack(b"P")
+            if stream.read(1) != b"R":
+                return
         if FAULT == "queued-twice" and stream.read(1) != b"R":
             sys.exit(1)
         if FAULT in EARLY_LAUNCH:
@@ -670,7 +700,6 @@ def guard():
         source = sp.PIPE
         storage = None
         if FAULT in FILE_INPUT:
-            request = pack(authorization)
             storage = ((root / "host").open("x+b", buffering=0)
                        if FAULT in ("file-open-writer", "file-late-write")
                        else tempfile.TemporaryFile(buffering=0))
@@ -679,7 +708,8 @@ def guard():
             if FAULT == "file-repair-before-exec":
                 repair()
             source = open(f"/proc/self/fd/{storage.fileno()}", "rb", buffering=0)
-        deadline = time.monotonic() + (1 if FAULT == "early-watchdog" else 60)
+        exercise = 1 if FAULT in ("early-watchdog", "socket-early-watchdog") else 60
+        deadline = (released if released is not None else time.monotonic()) + exercise
         child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=source,
                           stdout=sp.PIPE, stderr=sp.DEVNULL)
         if storage:
@@ -687,11 +717,14 @@ def guard():
         if FAULT == "extra-header":
             child.stdin.write(b"\0")
             child.stdin.flush()
-        sys.stdout.buffer.write(b"R")
-        sys.stdout.flush()
+        ack(b"R")
         header = b""
-        for _ in range(2):
-            piece = stream.read(2)
+        for part in range(2):
+            if duplex:
+                permit = b"\x01" if part and FAULT == "socket-plain" else stream.read(1)
+                piece = request[len(header):len(header)+2] if permit == b"\x01" else b""
+            else:
+                piece = stream.read(2)
             if len(piece) < 2:
                 try:
                     child.wait(timeout=5)
@@ -705,10 +738,9 @@ def guard():
             elif not storage:
                 child.stdin.write(piece)
                 child.stdin.flush()
-            if len(header) == 2:
-                sys.stdout.buffer.write(b"H")
-                sys.stdout.flush()
-        body = stream.read(int.from_bytes(header))
+            if len(header) == 2 and FAULT != "socket-plain":
+                ack(b"H")
+        body = request[4:] if duplex else stream.read(int.from_bytes(header))
         evidence = root / "positive.frames"
         with evidence.open("xb") as out:
             out.write(header + body)
@@ -720,6 +752,8 @@ def guard():
                 if FAULT == "duplicate-start":
                     child.stdin.write(header + body)
                 child.stdin.flush()
+            if duplex and FAULT != "socket-plain":
+                ack(None)
             try:
                 try:
                     terminal = bytearray()
@@ -798,6 +832,9 @@ def guard():
                 abandon(db, 0)
         if FAULT == "drop-evidence":
             evidence.unlink()
+        if FAULT == "socket-plain":
+            facts = encode(dict(leaderExitCode=0, stdoutEnded=True, groupExited=True))
+            os.write(0, hashlib.sha256(request + terminal + facts).digest())
 
 
 def owner(db, epoch):
@@ -838,24 +875,40 @@ def abandon(db, index):
 def perform(epoch, session, i, firing=None, poll=None):
     if FAULT == "no-guard":
         barrier("prepared", load()["runs"][0], epoch)
-    if FAULT in SOCKET_LAUNCH:
+    duplex = FAULT in SOCKET_LAUNCH
+    if duplex:
         sender, receiver = socket.socketpair()
         sender.sendall((time.monotonic_ns()+60_000_000_000).to_bytes(8))
-        guard_process = sp.Popen([sys.argv[0], "guard"], stdin=receiver, stdout=sp.PIPE,
+        guard_process = sp.Popen([sys.argv[0], "guard"], stdin=receiver, stdout=sp.DEVNULL,
                                  start_new_session=True, stderr=sp.DEVNULL)
         receiver.close()
-        pipe = sender.makefile("wb")
+        pipe = sender.makefile("rwb")
         sender.close()
     else:
         guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
                                  start_new_session=True, stderr=sp.DEVNULL)
         pipe = guard_process.stdin
-    if guard_process.stdout.read(1) != b"P":
-        sys.exit(1)
-    if FAULT in SOCKET_LAUNCH:
-        for _ in range(3):
-            pipe.write(b"\x01")
-            pipe.flush()
+
+    def send(data):
+        pipe.write(data)
+        pipe.flush()
+
+    def confirm(pipe_byte):
+        if duplex:
+            if pipe.read(1) != b"\x01":
+                sys.exit(1)
+        elif guard_process.stdout.read(1) != pipe_byte:
+            sys.exit(1)
+
+    def challenge():
+        send(b"\x01")
+        confirm(None)
+
+    confirm(b"P")
+    if duplex:
+        challenge()
+        if unpack(pipe, 512) != ["wharfie-scratch", "unclaimed-transcript"]:
+            sys.exit(1)
     fault = None if FAULT == "early-claim" else barrier("prepared", load()["runs"][0], epoch)
     if FAULT == "switch-guard":
         pipe.close()
@@ -893,24 +946,40 @@ def perform(epoch, session, i, firing=None, poll=None):
         masked = start_body.copy()
         masked["fenceDigest"] = sha(masked.pop("fencingToken").encode())
         digest = sha(encode(masked))
+        if duplex:
+            challenge()
         if firing is not None:
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
             append(db, i, "STARTED", claim, merge=True)
             cursor(db, i, "STARTED")
-    def authorize():
-        if FAULT in SOCKET_LAUNCH:
-            body = dict(start_body, attemptId="foreign") if FAULT == "socket-wrong-attempt" else start_body
-            frame = pack(body)
-            for part in (frame[:4], frame[4:20], frame[20:]):
-                pipe.write(part)
-                pipe.flush()
-        else:
-            pipe.write(b"R")
-            pipe.flush()
+            if duplex:
+                challenge()
 
-    def confirm():
-        if guard_process.stdout.read(1) != b"R":
-            sys.exit(1)
+    def stage_start():
+        body = dict(start_body, attemptId="foreign") if FAULT == "socket-wrong-attempt" else start_body
+        frame = pack(body)
+        for part in (frame[:2], frame[2:4], frame[4:20], frame[20:]):
+            send(part)
+        if FAULT != "socket-no-ready":
+            confirm(None)
+
+    def authorize():
+        if not duplex:
+            return send(b"R")
+        before_ready = time.monotonic_ns()
+        if FAULT != "socket-staged":
+            stage_start()
+        if FAULT == "socket-no-grant":
+            return
+        stamp = before_ready if FAULT == "socket-stale-clock" else time.monotonic_ns()
+        if FAULT == "socket-future-clock":
+            stamp += 60_000_000_000
+        grant = stamp.to_bytes(8)
+        if FAULT == "socket-partial":
+            send(grant[:4])
+            send(grant[4:])
+        else:
+            send(grant)
 
     early = FAULT == "late-start" and i == 0
     queued = FAULT in EARLY_LAUNCH and i == 0
@@ -922,6 +991,8 @@ def perform(epoch, session, i, firing=None, poll=None):
             fail(6, fault or "INTEGRITY")
         barrier("claimed", run, epoch, aid)
         if queued:
+            if duplex:
+                challenge()
             authorize()
             if FAULT == "queued-before-ack":
                 emit("worker", epoch=epoch)
@@ -929,7 +1000,7 @@ def perform(epoch, session, i, firing=None, poll=None):
             # The guard acknowledges only after Popen returns. Continue
             # immediately to a real durable commit while the app awaits input.
             authorize()
-            confirm()
+            confirm(b"R")
         if FAULT == "early-verify" and i == 2:
             # Let the app execute after CLAIMED but before durable STARTED.
             pipe.write(b"R")
@@ -942,28 +1013,42 @@ def perform(epoch, session, i, firing=None, poll=None):
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
             append(db, i, "STARTED", claim)
             cursor(db, i, "STARTED")
+            if duplex and not queued:
+                challenge()
     if i == 0:
         (root / "start").write_bytes(encode(start_body))
     if firing is not None:
         barrier("fire-committed", run, epoch, poll=poll)
         owner(load(), epoch)
+    if FAULT == "socket-staged":
+        stage_start()
     barrier("started", run, epoch, aid)
     if not early:
         if not queued:
             authorize()
             if FAULT == "queued-twice":
                 authorize()
-        confirm()
+        if FAULT == "socket-early-delivery":
+            while not (Path(os.environ[setting]) / "init").stat().st_size:
+                time.sleep(.001)
+        else:
+            confirm(b"R")
+        if FAULT == "socket-duplicate":
+            send(time.monotonic_ns().to_bytes(8))
     if FAULT == "late-ack" and i == 0:
         emit("worker", epoch=epoch)
     barrier("released", run, epoch, aid)
     request = pack(start_body)
-    pipe.write(request[:2])
-    pipe.flush()
-    if guard_process.stdout.read(1) != b"H":
-        sys.exit(1)
-    barrier("mid-header", run, epoch, aid)
-    pipe.write(request[2:])
+    send(b"\x01" if duplex else request[:2])
+    if FAULT == "socket-plain":
+        if len(pipe.read(32)) != 32 or pipe.read(1):
+            sys.exit(1)
+    else:
+        confirm(b"H")
+        barrier("mid-header", run, epoch, aid)
+        send(b"\x01" if duplex else request[2:])
+        if duplex:
+            confirm(None)
     pipe.close()
     withhold = bool(cuts and cuts[0]["boundary"] == "withhold-exit")
     if withhold:
@@ -1100,7 +1185,7 @@ def worker(args):
             abandon(db, current["stepIndex"])
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
-    if FAULT not in ("no-receipt", "late-ack", "queued-before-ack"):
+    if FAULT not in ("no-receipt", "late-ack", "queued-before-ack", "socket-before-ack"):
         emit("worker", epoch=epoch)
     poll = 0
     paused = bool(cuts and cuts[0]["boundary"] == "takeover-acquired")
