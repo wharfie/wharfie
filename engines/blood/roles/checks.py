@@ -1,0 +1,248 @@
+"""Independent Linux role checks. Only this external consumer imports the judge."""
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+DRIVER = HERE.parents[2] / "conformance/v1/driver"
+sys.path.insert(0, str(DRIVER))
+from contract import (MANIFEST, MIB, SCHEDULES, TRIALS, canonical, inventory, measured,
+                      packed, read, require, sha)
+from oracle import wire_bytes
+from processes import EntryAudit, MapperTimeout, compose, group_gone, sample
+from trial import contents, fresh
+
+PROBE, WITNESS, FIXTURE = map(Path, sys.argv[1:])
+SPEC = SCHEDULES["probes"]["mapper-01"]
+FAULTS = SCHEDULES["probes"]["wire-01"]["mapperFaults"]["trials"]
+PREFIX = ["check" if a == "N" else a for a in MANIFEST["commands"]["start"][:-1]]
+CONTROLS = {"WHARFIE_SETTING_OTHER": "secret", "WHARFIE_NATIVE_UNUSED": "secret",
+            "WHARFIE_TEST_PRIVATE": "secret", "WHARFIE_DATA_ROOT_EXTRA": "ordinary"}
+
+
+def locks():
+    # Compare source inputs with the isolated compiler workspace. No judge,
+    # test driver, SDK, fixture or build tools linked into the engine.
+    dest = PROBE.parent / "roles"
+    files = {}
+    for directory, src in (("codec", HERE.parent/"codec/lib"), ("stage", HERE.parent/"stage/lib"),
+                           ("lib", HERE/"lib"), ("probe", HERE/"probe"), ("", HERE)):
+        for p in src.iterdir() if directory else [src/"workspace.blood"]:
+            key = Path(directory) / p.name
+            require(p.is_file() and p.read_bytes() == (dest/key).read_bytes(), "archived-input")
+            files[str(key)] = measured(p)
+    runtime = sha(canonical(dict(files=files, blood="c28f09053cb2fdabfd3bd6ee6aa8222ad3614309")))
+    loader = sha(canonical({k: v for k, v in files.items() if k.startswith(("lib/", "stage/"))}))
+    print("Blood", measured(PROBE)["sha256"], "runtime", runtime, "loader", loader)
+    return dict(runtime=runtime, loader=loader)
+
+
+def config(handler, variant=None):
+    # Same source and payload locks as trial.build / wire.variant. This
+    # process-only proof has no reader, verifier, store or worker executable.
+    d = read(MANIFEST["descriptor"])
+    d["engine"] = "blood"
+    if handler == FIXTURE:
+        source = measured(HERE/"fixture.c")["sha256"]
+        deps = sha(canonical({"compiler": "clang-18", "libc": "glibc"}))
+    else:
+        version = sp.check_output(["go", "version", "-m", handler], text=True).splitlines()[0].split()[-1]
+        require(version == GO and GO.startswith("go"), "witness-toolchain")
+        deps = sha(canonical(dict(stdlib=version, cgo=False, modules=[])))
+        witness = measured(DRIVER/"witness.go")
+        source = sha(canonical(dict(witness=witness, variant=variant))) if variant else witness["sha256"]
+    d["inputs"].update(source=source, dependencies=deps, **LOCKS)
+    d["payloads"] = dict(engine=measured(PROBE), handler=measured(handler))
+    print("handler", variant or handler.name, d["payloads"]["handler"]["sha256"])
+    return SimpleNamespace(program=PROBE, handler=handler, engine="blood", schema="roles-probe",
+                           descriptor=d, locks=d["payloads"], descriptor_hash=sha(canonical(d)))
+
+
+@contextmanager
+def trial(build, case, label):
+    print(case, label)
+    with fresh(build, case, label) as t:
+        before = contents(t.root), contents(t.witness)
+        obs = t.observer
+        original = obs.launch
+
+        def launch(pid):
+            original(pid)  # The real driver's digest, cwd, umask, env, fd and group checks.
+            if len(obs.execs) == 1:
+                return
+            proc = Path(f"/proc/{pid}")
+            with (proc/"exe").open("rb") as image:
+                require(fcntl.fcntl(image, fcntl.F_GET_SEALS) & 15 == 15, "unsealed-image")
+            require(sorted(p.name for p in (proc/"fd").iterdir()) == ["0", "1", "2"], "extra-fd")
+            if obs.cli:
+                env = (proc/"environ").read_bytes().split(b"\0")[:-1]
+                require(sorted(env) == sorted([b"WHARFIE_NATIVE_MODE=cli", b"WHARFIE_DATA_ROOT_EXTRA=ordinary",
+                                              b"OPERATOR_SENTINEL=private-witness-sentinel"]), "cli-controls")
+
+        obs.launch = launch
+        yield t
+        require(before == (contents(t.root), contents(t.witness)), "private-mutation")
+        require(not obs.apps and not obs.helpers, "activity-launch")
+
+
+def no_lookup(t):
+    # Observe the caller at path-taking syscalls. A read-only open or stat
+    # would otherwise be invisible in a before/after directory comparison.
+    zero = (2, 4, 6, 21, 80, 89)
+    one = (257, 262, 267, 269, 332, 437, 439)
+
+    def check(pid, number, args):
+        address = args[0 if number in zero else 1]
+        if address:
+            data = sample(pid, address, 256).split(b"\0", 1)[0]
+            for path in (t.root, t.path):
+                require(not data.startswith(os.fsencode(path)), "unexpected-root-or-input-lookup")
+
+    return EntryAudit((*zero, *one), check)
+
+
+def cli(build, label, argv, expected):
+    with trial(build, "cli-01", label) as t:
+        cmd = t.command("cli", argv=argv, data=b"ping\n" if label == "passthrough" else b"",
+                        overrides=CONTROLS, offer=[{"version": 1}], audit=no_lookup(t))
+        require(cmd.finish() == expected, "cli-streams-status")
+        obs = t.observer
+        require(obs.execs == [cmd.proc.pid, cmd.proc.pid] and not obs.mappers, "cli-in-place")
+        app, = obs.cli
+        require(app.argv == [str(t.stage/"handler"), *argv], "cli-argv")
+
+
+def expanded(t, items):
+    for token in items:
+        if token.startswith("path:"):
+            yield "/" + "x" * (int(token[5:])-3) + "é"
+        elif token.startswith("hex:"):
+            yield os.fsdecode(bytes.fromhex(token[4:]))
+        else:
+            yield {"P": str(t.path), "Q": str(t.other)}.get(token, token)
+
+
+def mapper(build, label, items, *, good=False, status=0, extra=False):
+    with trial(build, "wire-01" if label in FAULTS else "mapper-01", label) as t:
+        obs = t.observer
+        suffix = list(expanded(t, items))
+        if not extra:
+            expected = packed(dict(input=dict(path=suffix[0]), processVersion=1)) if good else b""
+            if label in FAULTS:
+                expected = wire_bytes(label, t.path, None)
+            obs.expect_stdout("mapper", expected)
+        timeout = MapperTimeout(obs) if label == "timeout" else None
+        removed = []
+
+        def check(pid, number, args):
+            if number == 322:  # execveat entry, deliberately widen fork → exec
+                if timeout:
+                    time.sleep(.4)
+                return
+            if not obs.mappers or pid not in obs.commands:
+                return
+            app, = obs.mappers
+            if number == 263 and args[2] == 512:  # unlinkat(AT_REMOVEDIR)
+                require(app.pid in obs.exits and group_gone(app.group) and
+                        not Path(f"/proc/{app.pid}").exists(), "scratch-before-reap")
+                removed.append(time.monotonic())
+            if number == 1 and args[0] in (1, 2):
+                require(removed and not app.scratch.exists(), "reply-before-cleanup")
+
+        audit = compose(EntryAudit((1, 263, 322), check), timeout, no_lookup(t))
+        cmd = t.command("start", argv=PREFIX + suffix, overrides=CONTROLS, audit=audit)
+        result = cmd.finish()
+        app, = obs.mappers
+        require(obs.execs == [cmd.proc.pid, app.pid] and app.parent == cmd.proc.pid, "one-mapper")
+        require(app.argv == [str(t.stage/"handler"), *suffix], "raw-argv")
+        require(removed and not app.scratch.exists() and not obs.live, "group-cleanup")
+        if timeout:
+            timeout.verify(t, cmd, app, SPEC["timeoutMs"]/1000)
+            require(app.at - obs.fork_times[app.pid] >= .4, "exec-delay")
+            print(t.log[-1])
+            status = obs.exits[app.pid]
+        if extra:
+            obs.stopped(app, status)
+        else:
+            obs.check_stdout(app, status)
+        if good:
+            require(result == (0, canonical(dict(path=suffix[0])), b""), "mapped-input")
+        else:
+            require(result == (2, b"", b"MAPPER\n"), "mapper-refusal")
+        elapsed = obs.exit_times[app.pid] - app.at
+        if label in ("stall", "closed-hang"):
+            require(5 <= elapsed < 5.55, "fixed-timeout")
+        elif label in ("oversize-live", "trailing-live"):
+            require(elapsed < 2 and signal.SIGKILL == -status, "delayed-rejection")
+        elif label == "helper":
+            helper, = [pid for pid, parent in obs.parents.items() if parent == app.pid]
+            require(obs.exits[helper] == -signal.SIGKILL and not Path(f"/proc/{helper}").exists()
+                    and not obs.adopted and removed[0] - app.at < 2, "helper-reap")
+        elif not timeout:
+            require(elapsed < 5, "slow-exit")
+
+
+def locked():
+    ordinary = config(WITNESS)
+    cli(ordinary, "passthrough", ["ctl", "", "--"], (7, b'["ctl","","--"]\nping\n', b"cli\n"))
+    cli(ordinary, "zero-cli", [], (7, b"[]\n", b"cli\n"))
+    cli(ordinary, "raw-cli", [os.fsdecode(b"\xff"), ""], (7, b'["\\ufffd",""]\n', b"cli\n"))
+    mapper(ordinary, "deleted", ["P"], good=True)
+    mapper(ordinary, "unmodified", ["/a//.././b"], good=True)
+    mapper(ordinary, "flags", ["--json", "--"], status=2)
+    require(set(SPEC["suffix"]) == set(TRIALS["cases"]["mapper-01"]["both"]), "mapper-recipe")
+    with TemporaryDirectory() as work:
+        hashes = {ordinary.locks["handler"]["sha256"]}
+        for name in [*SPEC["suffix"], *FAULTS]:
+            selected = ordinary
+            if name in FAULTS or name == "timeout":
+                variant = "mapper-timeout" if name == "timeout" else name
+                target = Path(work)/variant
+                sp.run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags", "-X main.variant="+variant,
+                        "-o", target, DRIVER/"witness.go"], check=True, timeout=60,
+                       env={**os.environ, "CGO_ENABLED": "0", "GOTOOLCHAIN": "local"})
+                selected = config(target, variant)
+                digest = selected.locks["handler"]["sha256"]
+                require(digest not in hashes, "distinct-variants")
+                hashes.add(digest)
+            if name in FAULTS:
+                mapper(selected, name, ["P"], status=FAULTS[name]["exit"])
+            else:
+                accept = name in SPEC["accept"]
+                mapper(selected, name, SPEC["suffix"][name], good=accept, status=0 if accept else 2)
+
+
+def adversaries():
+    build = config(FIXTURE)
+    cli(build, "signal", ["signal"], (-signal.SIGTERM, b"", b""))
+    with fresh(build, "private", "raw-environment") as t:
+        raw = os.fsdecode(b"\xfe")
+        cmd = sp.run([t.stage/"engine", b"\xff", ""], env={**t.env, "RAW": raw, "WHARFIE_SETTING_RAW": raw,
+                     "WHARFIE_NATIVE_MODE": "activity"}, capture_output=True, timeout=10)
+        require((cmd.returncode, cmd.stdout, cmd.stderr) == (17, b"", b""), "raw-environment")
+    for name in ("zero", "oversize", "short-header", "short-body", "duplicate", "extra", "nested",
+                 "version", "wrong", "invalid", "nul", "changed", "second", "late", "helper",
+                 "cleanup", "split-max", "stall", "closed-hang", "oversize-live", "trailing-live", "signalled"):
+        killed = name in ("stall", "closed-hang", "oversize-live", "trailing-live")
+        code = -signal.SIGKILL if killed else -signal.SIGTERM if name == "signalled" else 0
+        mapper(build, name, ["/"+name], good=name in ("split-max", "cleanup"), status=code, extra=True)
+    for i, p in enumerate(["", "relative", "path:4097"]):
+        mapper(build, f"forged-path-{i}", [p], extra=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    info = inventory()
+    require(info["commit"] == os.environ["CANDIDATE_SHA"], "candidate")
+    print(info)
+    GO = sp.check_output(["go", "version", "-m", WITNESS], text=True).splitlines()[0].split()[-1]
+    LOCKS = locks()
+    locked()
+    adversaries()

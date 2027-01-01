@@ -68,3 +68,7 @@ jobs:
           go version
           go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
           sha256sum "$RUNNER_TEMP/handler"
+      - name: Observe sealed exec, physical wire, monotonic limits, cleanup and reap
+        run: |
+          clang-18 -Wall -Wextra -Werror engines/blood/roles/fixture.c -o "$RUNNER_TEMP/fixture"
+          python3 -IBu engines/blood/roles/checks.py "$RUNNER_TEMP/blood/probe" "$RUNNER_TEMP/handler" "$RUNNER_TEMP/fixture"
