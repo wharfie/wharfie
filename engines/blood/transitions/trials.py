@@ -1216,7 +1216,10 @@ def attempt_link(base):
                 path = base / f"attempt-{i}.o"
                 path.write_bytes(archive.extractfile(objects[arg]).read())
                 args[i] = str(path)
-    subprocess.run([llvm / "ld.lld", *args, obj, "--wrap=sqlite3_step", "-o", out], check=True)
+    wraps = ("sqlite3_step", "wf_db_file", "wf_db_prepare", "wf_db_reset", "wf_db_moved",
+             "sqlite3_changes", "sqlite3_get_autocommit", "sqlite3_close", "sqlite3_busy_timeout",
+             "sqlite3_txn_state")
+    subprocess.run([llvm / "ld.lld", *args, obj, *("--wrap=" + fn for fn in wraps), "-o", out], check=True)
     print("Attempt-only wrapped link SHA-256:", digest(out.read_bytes()))
     return out
 
@@ -1269,6 +1272,164 @@ def attempt_commit(c, operation, outcome):
             assert c.call("work") == "EMPTY 0 -1"
         assert not c.rows("SELECT * FROM settlements")
         assert c.snapshot()["attempts"][0]["settlement"] is None
+
+
+def attempt_race(c, operation, advance, lost=False):
+    # The rival gets the exact claim (or the one collected report). Both
+    # processes enter the actual Blood writer with the same clock sample.
+    start = operation == "start"
+    mode, previous, winner = (("claimed", "CLAIMED 2", "STARTED 3") if start else
+                              ("reported", "STARTED 3", "WAITING 4"))
+    trial = operation + ("-lost" if lost else "-veto-peer")
+    c.ready()
+    with fault(c, c.root, trial, mode, arg=S) as (p, expect):
+        assert select.select([p.stdout], [], [], LIMIT)[0] and p.stdout.read(1) == b"+", trial
+        assert c.call("inspect") == previous + " ACTIVE 2"
+        before = c.db.read_bytes()
+        go(p)
+        if lost:
+            expect(b"L")
+        else:
+            expect(b"V")
+            assert c.db.read_bytes() == before and c.call("inspect") == previous + " ACTIVE 2"
+            go(p)  # permit the peer to write; the original remains inside sqlite3_step
+            expect(b"C")
+        assert c.call("inspect") == winner + " ACTIVE 2"
+        seq, kind = (3, "STARTED") if start else (4, "COMPLETED")
+        assert c.rows("SELECT txn,kind,observed,epoch,session=(SELECT session FROM authority) "
+                      f"FROM events WHERE seq={seq}") == [(seq, kind, S, 2, 1)]
+        prefix = c.rows("SELECT * FROM events ORDER BY rowid")
+        if advance:
+            if start:
+                assert c.call("replace") == "ACTIVE 3"
+                assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
+            else:
+                c.call("fire", D)
+                assert c.call("inspect") == "READY 5 ACTIVE 2"
+        image = c.db.read_bytes()
+        # A genuine STARTED survives readback, then loses the launch fence.
+        # D proves the vetoed event was replaced, with only its seal changed.
+        checked(trial, p, *p.communicate(b"G", timeout=LIMIT), "STALE_EPOCH" if lost else "IO")
+        expect(b"1" if lost else b"D0")
+        assert c.db.read_bytes() == image and not (c.root / (DB + "-journal")).exists()
+    assert c.rows("SELECT * FROM events ORDER BY rowid")[:seq] == prefix
+    run = c.snapshot()
+    assert run["head"] == seq + int(advance) and len(run["attempts"]) == 1
+    assert (run["attempts"][0]["settlement"] is None) == start
+    assert not list((c.root / "guard").iterdir())
+    for name in ("init", "entries"):
+        assert len((c.witness / name).read_bytes().splitlines()) == int(not start)
+    assert (c.witness / "synced").read_bytes() == (b"" if start else b"\1")
+    wire = (c.witness / "wire").read_bytes()
+    assert bool(wire) == (not start)
+    assert c.rows("SELECT transcript FROM settlements") == ([] if start else [(wire,)])
+
+
+def abandon_commit(c, outcome):
+    c.ready()
+    with fault(c, c.root, "abandon-" + outcome, "abandon", arg=S) as (p, expect):
+        veto = outcome == "veto"
+        expect(b"V" if veto else b"L")
+        assert c.call("inspect") == ("STARTED 3 ACTIVE 2" if veto else "UNCERTAIN 4 ACTIVE 2")
+        # Same final disposition in either ordering. A takeover writes its
+        # own abandonment at sequence four only if the original rolled back.
+        assert c.call("replace") == "ACTIVE 3"
+        assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
+        assert c.rows("SELECT seq,epoch FROM events WHERE kind='ABANDONED'") == [(4, 3 if veto else 2)]
+        image = c.db.read_bytes()
+        assert checked("abandon", p, *p.communicate(b"G", timeout=LIMIT), None if outcome == "lost" else "IO") == ""
+        expect({"lost": b"1", "veto": b"0", "unreadable": b"E"}[outcome])
+        assert c.db.read_bytes() == image
+    assert not list((c.root / "guard").iterdir()) and not (c.witness / "init").read_bytes()
+    assert not c.rows("SELECT * FROM settlements") and c.call("work") == "EMPTY 0 -1"
+
+
+def admission_commit(c, status, veto):
+    request = encode(dict(path=str(c.path)))
+    assert c.call("publish", request) == ""
+    assert c.rows("SELECT schema_id FROM binding") == [(SCHEMA,)]
+    empty = c.db.read_bytes()
+    with fault(c, c.root, "blind-veto" if veto else "lost-pause", "admit", arg=request) as (p, expect):
+        expect(b"V" if veto else b"L")
+        if veto:
+            assert c.db.read_bytes() == empty
+            assert c.admit() == "false READY"
+        assert c.call("inspect") == "READY 1 IDLE 1"
+        receipts = c.rows("SELECT * FROM receipts")
+        admitted = c.rows("SELECT * FROM events")
+        assert len(receipts) == len(admitted) == 1
+        assert c.rows("SELECT r.name,r.workflow,r.epoch,r.event_seal=e.seal,r.session=e.session "
+                      "FROM receipts r JOIN events e USING(run) WHERE e.kind='ADMITTED' AND e.seq=1") == [
+            ("check", "check", 1, 1, 1)]
+        # A real worker consumes the single admitted run, crossing the NULL
+        # invocation at the timer cursor before the creator can read back.
+        assert c.call("acquire") == "ACTIVE 2"
+        assert c.call("run") == "WAITING 4"
+        current = dict(stepId="wait", stepIndex=1, status="WAITING", runStatus="RUNNING", invocationStatus=None)
+        if status == "COMPLETED":
+            c.write("B")
+            c.call("fire", D)
+            assert c.call("run", D) == "COMPLETED 8"
+            current = dict(stepId="verify", stepIndex=2, status=status, runStatus=status, invocationStatus=status)
+        assert json.loads(c.call("show"))["current"] == current
+        assert p.poll() is None and not select.select([p.stdout, p.stderr], [], [], 0)[0]
+        stable = contents(c.root)
+        reply = checked("admit", p, *p.communicate(b"G", timeout=LIMIT), "IO" if veto else None)
+        expect(b"SIAD")  # fresh BEGIN, integrity, authority and joined receipt/cursor
+        assert contents(c.root) == stable
+    app, revision, key, plan, *_ = ids(c.spec)
+    scope = dict(appId=app, revisionId=revision, runId=key)
+    document = dict(kind="wharfie.portable.start", schemaVersion=1, scope=scope, name="check",
+                    workflowId="check", replayed=False, current=current)
+    if not veto:
+        created = json.loads(reply)
+        assert created == document and created["replayed"] is False
+    replay = json.loads(c.call("admit", request))
+    assert replay == dict(document, replayed=True) and replay["replayed"] is True
+    assert c.rows("SELECT * FROM receipts") == receipts
+    assert c.rows("SELECT * FROM events WHERE kind='ADMITTED'") == admitted
+    assert c.rows("SELECT run,plan FROM receipts") == [(key, plan)]
+    assert c.rows("SELECT epoch,origin FROM acquisitions ORDER BY epoch") == [(1, "OFFLINE"), (2, "WORKER")]
+    run = c.snapshot()
+    assert run["head"] == (4 if status == "WAITING" else 8) and run["cursor"]["current"] == current
+    assert contents(c.root) == stable
+
+
+def worker_commit(c, mode, outcome):
+    def race(epoch, expected):
+        before = contents(c.root)
+        with fault(c, c.root, outcome, mode, arg=S) as (p, expect):
+            if outcome == "lost-read-error":
+                checked(mode, p, *p.communicate(timeout=LIMIT), "IO")
+                expect(b"LSE")
+                state = "ACTIVE"
+            else:
+                veto = outcome == "blind-veto"
+                expect(b"V" if veto else b"L")
+                if veto:
+                    assert contents(c.root) == before
+                    assert c.call(mode) == f"ACTIVE {epoch}"
+                c.call("drain", epoch)
+                stable = contents(c.root)
+                reply = checked(mode, p, *p.communicate(b"G", timeout=LIMIT), "STALE_EPOCH" if veto else None)
+                expect(b"SIA" if veto else b"SIASIA")
+                if not veto:
+                    assert reply == f"DRAINING {epoch}"
+                assert contents(c.root) == stable
+                state = "DRAINING"
+        assert c.call("inspect") == f"{expected} {state} {epoch}"
+        assert c.rows("SELECT count(*) FROM acquisitions") == [(epoch,)]
+
+    if mode == "acquire":
+        assert c.admit() == "false READY"
+        race(2, "READY 1")
+    else:
+        c.ready()
+        with c.paused("claimed") as resume:
+            race(3, "READY 3")
+            resume("STALE_EPOCH")
+        assert c.rows("SELECT seq,epoch FROM events WHERE kind='ABANDONED'") == [(3, 3)]
+    assert not (c.witness / "init").read_bytes()
 
 
 def commit_race(c, trial):
@@ -1572,7 +1733,27 @@ if __name__ == "__main__":
                     continue  # no durable readback can establish a TEMP-only spend
                 exercise(f"ambiguous {operation} COMMIT: {outcome}", attempt_commit, operation, outcome,
                          engine=attempts)
+        for operation in ("start", "settle"):
+            for advance in (False, True):
+                when = "after advancement" if advance else "at the same head"
+                exercise(f"hidden {operation} rollback: competing seal {when}", attempt_race,
+                         operation, advance, engine=attempts)
+        exercise("lost STARTED reply before takeover and launch", attempt_race, "start", True, True,
+                 engine=attempts)
+        for outcome in ("lost", "veto", "unreadable"):
+            exercise(f"ambiguous abandonment before replacement: {outcome}", abandon_commit, outcome,
+                     engine=attempts)
         wrapped = instrument(Path(directory))
+        for status in ("WAITING", "COMPLETED"):
+            exercise(f"lost admission reply after execution to {status}", admission_commit, status, False,
+                     engine=wrapped)
+        exercise("hidden admission rollback before competing admission and execution", admission_commit,
+                 "WAITING", True, engine=wrapped)
+        for mode in ("acquire", "replace"):
+            for outcome in ("lost-pause", "blind-veto", "lost-read-error"):
+                if mode == "replace" and outcome == "lost-pause":
+                    continue  # late-drain below already interposes after successful replacement
+                exercise(f"ambiguous {mode} COMMIT: {outcome}", worker_commit, mode, outcome, engine=wrapped)
         for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain", "lost-claim"):
             exercise("ambiguous commit: " + trial, commit_race, trial, engine=wrapped)
         for mode in ("drain", "finish"):
