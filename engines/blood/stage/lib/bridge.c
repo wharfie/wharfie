@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <linux/openat2.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -31,8 +32,13 @@ int wf_stage_lookup(int dir, const char *leaf) {
     return openat(dir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC);
 }
 
-int wf_stage_open(int dir, const char *leaf) {
-    return openat(dir, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+int wf_stage_open(int reference, const char *fd_dir) {
+    // Follow only the kernel's fd link. Never resolve the stage name again
+    // for data, including when the reference no longer has a directory entry.
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%d", fd_dir, reference);
+    if (reference < 0 || n < 0 || (size_t)n >= sizeof(path)) return -1;
+    return open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
 }
 
 int wf_stage_self(void) { return open("/proc/self/exe", O_PATH | O_CLOEXEC); }

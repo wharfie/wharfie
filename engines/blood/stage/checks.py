@@ -3,12 +3,16 @@
 from base64 import urlsafe_b64encode
 from contextlib import contextmanager
 from copy import deepcopy
+import ctypes
 from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+import re
 from select import select
+import shutil
 import stat
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -64,19 +68,29 @@ def measure(data):
     return dict(bytes=len(data), sha256=sha256(data).hexdigest())
 
 
-def source_locks():
+def omit_remeasure(raw):
+    # Build a separate negative consumer with just these calls removed.
+    for call in (b'    remeasure(dir, c"descriptor.json", false, s.descriptor, s.pin)?\n',
+                 b'    remeasure(dir, c"engine", true, s.program, s.snapshot.program.digest)?\n'):
+        assert raw.count(call) == 1
+        raw = raw.replace(call, b"")
+    return raw
+
+
+def source_locks(workspace=PROBE.parent / "stage", *, omitted=False):
     # Bind logical sources to the files actually archived for the build.
     # The verified compiler, host, build flags and two ELFs are physical
     # evidence, not inputs to the portable revision.
     stage = Path("engines/blood/stage")
     codec = stage.parent / "codec/lib"
-    workspace = PROBE.parent / "stage"
 
     def lock(files, **logical):
         records = {}
         for p in files:
             name = Path("codec") / p.relative_to(codec) if p.is_relative_to(codec) else p.relative_to(stage)
             raw = p.read_bytes()
+            if omitted and name == Path("lib/files.blood"):
+                raw = omit_remeasure(raw)
             assert (workspace / name).read_bytes() == raw
             records[name.as_posix()] = measure(raw)
         assert records
@@ -98,16 +112,18 @@ def put(path, data, mode):
 
 
 @contextmanager
-def verified_program(path):
+def verified_program(path, *, image=None):
     # Compare against the build captured BEFORE staging, never against the
     # descriptor under test. Execute this exact open inode via the driver's
     # fd, not a second lookup of the name. No fd inherited by the consumer.
+    if image is None:
+        image = PROGRAM
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as src:
         info = os.fstat(fd)
         if (info.st_mode != (stat.S_IFREG | 0o500) or info.st_uid != os.geteuid() or
-                info.st_nlink != 1 or info.st_size != len(PROGRAM) or
-                src.read(len(PROGRAM) + 1) != PROGRAM or
+                info.st_nlink != 1 or info.st_size != len(image) or
+                src.read(len(image) + 1) != image or
                 os.fstat(fd).st_ctime_ns != info.st_ctime_ns or
                 not os.path.samestat(path.lstat(), info)):
             raise ValueError("untrusted probe image")
@@ -137,8 +153,10 @@ def invoke(label, program, args, env, data=b"", error=None, trace=False, foreign
             directory = foreign == Path(env[PATH]).parent
             quoted = b'"' + os.fsencode(foreign if directory else foreign.name) + b'"'
             opens = [line for line in calls.splitlines()
-                     if quoted in line and (b"openat(" in line or b"openat2(" in line)]
-            assert len(opens) == 1 and b"O_PATH" in opens[0] and opens[0].split()[-1].isdigit(), label
+                     if b"openat(" in line or b"openat2(" in line or b"open(" in line]
+            # The data open would now use a procfs name, not the leaf.
+            assert [line for line in opens if quoted in line] == [opens[-1]], label
+            assert b"O_PATH" in opens[-1] and opens[-1].split()[-1].isdigit(), label
             assert not directory or b'"descriptor.json"' not in calls, label
         log.unlink()
     return p.stdout
@@ -635,9 +653,63 @@ def owners(f):
           "each restored stage accepted", flush=True)
 
 
+def interpose(f):
+    # Only the offline reader loads the interposer. The driver watches the
+    # two inodes independently of both the reader's result and the shim.
+    env = f.stage(f.raw)
+    shim = f.folder.parent / "swap.so"
+    subprocess.run(["/usr/lib/llvm-18/bin/clang", "-shared", "-fPIC", "-Wall", "-Werror",
+                    Path(__file__).with_name("swap.c"), "-o", shim], check=True, timeout=30)
+    libc = ctypes.CDLL(None)
+    IN_OPEN, IN_MOVE_SELF = 0x20, 0x800
+    for target in (f.file, f.engine, f.handler):
+        original = target.lstat()
+        spare = f.folder.parent / "spare"
+        os.mkfifo(spare, stat.S_IMODE(original.st_mode))
+        fifo = spare.lstat()
+        watch = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        assert watch >= 0
+        try:
+            def events():
+                # Individual inode watches have no trailing name.
+                return list(struct.iter_unpack("=iIII", os.read(watch, 4096)))
+
+            old = libc.inotify_add_watch(watch, os.fsencode(target), IN_OPEN | IN_MOVE_SELF)
+            new = libc.inotify_add_watch(watch, os.fsencode(spare), IN_OPEN)
+            assert min(old, new) >= 0 and old != new
+            controls = dict(env, LD_PRELOAD=str(shim), SWAP_TARGET=str(target), SWAP_FIFO=str(spare))
+            invoke("interpose " + target.name, PROBE, ["inspect"], controls, error="INTEGRITY")
+            assert os.path.samestat(original, spare.lstat()) and os.path.samestat(fifo, target.lstat())
+            observed = events()
+            assert observed == [(old, IN_MOVE_SELF, 0, 0), (old, IN_OPEN, 0, 0)], (target.name, observed)
+            # Calibrate the same watch with the former name-based data open.
+            # A nonblocking FIFO reader is visible even without a writer.
+            os.close(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY))
+            assert events() == [(new, IN_OPEN, 0, 0)], target.name
+        finally:
+            os.close(watch)
+        spare.replace(target)
+        assert os.path.samestat(original, target.lstat())
+        print(f"interpose {target.name}: exchanged after O_PATH stat; only moved inode opened, "
+              "INTEGRITY; name-based control observed FIFO open", flush=True)
+    f.check("interposition restored", f.raw)
+
+
+@contextmanager
+def after_load(f, env, *, image=None, tracer=()):
+    # The gate is after load and before recheck in one live consumer.
+    with verified_program(f.engine, image=image) as executable, subprocess.Popen(
+            [*tracer, executable, "recheck"], env=env, bufsize=0,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        try:
+            assert select([p.stdout], [], [], 10)[0] and p.stdout.read(6) == b"ready\n"
+            yield p
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+
 def recheck(f):
-    # Real pre-claim handoff in one live process. The gate is after load and
-    # before recheck; the consumer does not invoke the file it hashes.
     def replace(path, data):
         # Keep the old inode alive until rename so the number cannot be reused.
         before = path.lstat()
@@ -663,11 +735,8 @@ def recheck(f):
     for fault in (*positives, "directory-mode", "same-handler", "same-engine", "same-descriptor",
                   "handler", "descriptor", "in-place-handler", "in-place-descriptor"):
         env = f.stage(f.raw)
-        with verified_program(f.engine) as executable, subprocess.Popen(
-                [executable, "recheck"], env=env, bufsize=0,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        with after_load(f, env) as p:
             try:
-                assert select([p.stdout], [], [], 10)[0] and p.stdout.read(6) == b"ready\n"
                 assert set(os.listdir(f"/proc/{p.pid}/fd")) == {"0", "1", "2"}
                 root = f.folder.stat()
                 if fault == "unselected":
@@ -695,8 +764,6 @@ def recheck(f):
                     assert root.st_ctime_ns == f.folder.stat().st_ctime_ns
                 out, err = p.communicate(b"G", timeout=10)
             finally:
-                if p.poll() is None:
-                    p.kill()
                 if fault == "directory-mode":
                     f.folder.chmod(0o700)
         if fault in positives:
@@ -708,6 +775,81 @@ def recheck(f):
     (f.folder / "other").rmdir()
     print("live recheck: only stdio retained, unselected sibling allowed; mode, three identical-byte "
           "replacements, changed descriptor/handler and both in-place changes refused", flush=True)
+
+
+def missing_reads(f, raw, image):
+    # Observe the kernel's read results, including every byte, in a private
+    # trace. File names come from the traced fds, not from the open arguments.
+    expected = {os.fsencode(f.file): raw, os.fsencode(f.engine): image, os.fsencode(f.handler): f.app}
+    log = f.folder.parent / "reads"
+    tracer = ["/usr/bin/strace", "-qq", "-y", "-xx", "-s", str(max(map(len, expected.values())) + 1),
+              "-e", "trace=read", "-o", log]
+    with after_load(f, f.stage(raw), image=image, tracer=tracer) as p:
+        out, err = p.communicate(b"G", timeout=30)
+    assert (p.returncode, out, err) == (0, sha256(f.app).hexdigest().encode(), b"")
+
+    def unhex(value):
+        return bytes.fromhex(value.replace(b"\\x", b"").decode("ascii"))
+
+    load, live = {}, {}
+    phase = load
+    for line in log.read_bytes().splitlines():
+        record = re.fullmatch(rb'read\((\d+)<([^>]+)>, "([^"]*)", (\d+)\)\s+= (\d+)', line)
+        assert record, "unrecognized or truncated read"
+        fd, path, data, requested, returned = record.groups()
+        chunk = unhex(data)
+        assert len(chunk) == int(returned) <= int(requested)
+        if fd == b"0":
+            if chunk:
+                assert phase is load and chunk == b"G"
+                phase = live
+            continue
+        if path.startswith(b"\\x"):
+            path = unhex(path)
+        if path not in expected:
+            assert phase is load  # dynamic loader
+            continue
+        assert int(requested) > 0  # a zero-size read cannot witness EOF
+        phase.setdefault(path, []).append((fd, chunk))
+    log.unlink()
+    assert phase is live and load.keys() == expected.keys()
+    for streams in (load, live):
+        for path, calls in streams.items():
+            fds, chunks = zip(*calls)
+            assert len(set(fds)) == 1 and all(chunks[:-1]) and chunks[-1] == b"", path
+            assert b"".join(chunks) == expected[path], path
+    return {os.path.basename(name).decode() for name in expected.keys() - live.keys()}
+
+
+def recheck_reads(f):
+    missing = missing_reads(f, f.raw, f.program)
+    assert not missing, missing
+    print(f"post-gate reads: exact descriptor ({len(f.raw)}), engine ({len(f.program)}), "
+          f"handler ({len(f.app)}) bytes and nonzero-request EOF on each", flush=True)
+    # Same successful load, gate, final name checks and handler digest. A
+    # witness that only looked at any of those would accept this build too.
+    with TemporaryDirectory() as temp:
+        root = PROBE.parent
+        workspace = shutil.copytree(root / "stage", Path(temp) / "stage")
+        source = workspace / "lib/files.blood"
+        source.write_bytes(omit_remeasure(source.read_bytes()))
+        build = Path("experiments/blood-runtime/toolchain/build.sh").resolve()
+        control = Path(temp) / "omitted"
+        subprocess.run(["/bin/bash", build, root, "probe.main", control],
+                       cwd=workspace / "probe", check=True, timeout=90)
+        image = control.read_bytes()
+        assert image.startswith(b"\x7fELF") and image != PROGRAM
+        inputs = source_locks(workspace, omitted=True)
+        assert inputs["dependencies"] == f.descriptor["inputs"]["dependencies"]
+        raw = encode(mutate(f.descriptor, ("inputs", inputs), ("payloads.engine", measure(image))))
+        put(f.engine, image, 0o500)
+        try:
+            missing = missing_reads(f, raw, image)
+            assert missing == {"descriptor.json", "engine"}, missing
+        finally:
+            put(f.engine, f.program, 0o500)
+        print("omitted both remeasure calls: load and handler pass, witness caught exactly "
+              "descriptor.json and engine missing after gate", flush=True)
 
 
 def payload_limits(f):
@@ -864,6 +1006,8 @@ if __name__ == "__main__":
         pins(fixture)
         paths(fixture)
         owners(fixture)
+        interpose(fixture)
         recheck(fixture)
+        recheck_reads(fixture)
         payload_limits(fixture)
         assert not any(fixture.store.iterdir())
