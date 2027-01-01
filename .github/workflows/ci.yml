@@ -264,9 +264,160 @@ jobs:
       - name: verify preview release contract
         run: npm run verify:release:preview
 
+  paired-producer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      EVIDENCE_NAME: wharfie-m1-${{ github.run_id }}.${{ github.run_attempt }}
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+      GOENV: 'off'
+      GOWORK: 'off'
+    outputs:
+      manifest_sha256: ${{ steps.produce.outputs.manifest_sha256 }}
+      artifact_name: ${{ env.EVIDENCE_NAME }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate and driver prerequisites
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(uname -sm)" = 'Linux x86_64'
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.39'
+          test -r /proc/locks
+          test -r conformance/v1/driver/run.py
+          go version
+          python3 -I -B -S - <<'PY'
+          import sqlite3, sys
+          print(sys.version, sqlite3.sqlite_version)
+          if sys.version_info < (3, 11):
+              raise SystemExit("Python 3.11 or newer required")
+          db = sqlite3.connect(":memory:")
+          db.execute("PRAGMA trusted_schema = OFF")
+          db.execute("CREATE TABLE fixture (value TEXT) STRICT")
+          db.execute("CREATE INDEX probe ON fixture(json_extract(value, '$.id'))")
+          db.deserialize(db.serialize())
+          PY
+      - name: Install pinned Rust and provision LLVM 18
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          if [[ ! -x /usr/lib/llvm-18/bin/clang || ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - name: Install and load the native LMDB adapter for foreign roots
+        run: |
+          node --version
+          npm --version
+          npm ci --no-audit --no-fund
+          node --input-type=module -e "import 'lmdb'"
+      - run: python3 -I -B -S conformance/v1/qualification/test_build_verify.py -v
+      - run: python3 -I -B -S conformance/v1/qualification/test_ready.py -v
+      - run: python3 -I -B -S conformance/v1/qualification/test_subjects.py -v
+      - run: python3 -I -B -S conformance/v1/qualification/test_receipts.py -v
+      - run: python3 -I -B -S conformance/v1/qualification/test_paired.py -v
+      - name: Build both engines and their shared witnesses
+        run: |
+          [[ ! -e "$RUNNER_TEMP/paired" && ! -L "$RUNNER_TEMP/paired" ]]
+          [[ ! -e "$RUNNER_TEMP/m1-evidence" && ! -L "$RUNNER_TEMP/m1-evidence" ]]
+          bash conformance/v1/qualification/build.sh "$RUNNER_TEMP/paired"
+      - name: Run the judge controls and four engine builds serially
+        id: produce
+        run: python3 -I -B -S conformance/v1/qualification/paired.py produce pr "$RUNNER_TEMP/paired" "$RUNNER_TEMP/m1-evidence"
+      - name: Retain only the qualification evidence
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ env.EVIDENCE_NAME }}
+          path: ${{ runner.temp }}/m1-evidence/
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+
+  paired-qualification:
+    needs: paired-producer
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      MANIFEST_SHA256: ${{ needs.paired-producer.outputs.manifest_sha256 }}
+      ARTIFACT_DIGEST: ${{ needs.paired-producer.outputs.artifact_digest }}
+    steps:
+      - name: Require a successful producer and one artifact from this attempt
+        if: ${{ always() }}
+        env:
+          PRODUCER_RESULT: ${{ needs.paired-producer.result }}
+          ARTIFACT_NAME: ${{ needs.paired-producer.outputs.artifact_name }}
+          ARTIFACT_ID: ${{ needs.paired-producer.outputs.artifact_id }}
+        shell: bash
+        run: |
+          export LC_ALL=C
+          test "$PRODUCER_RESULT" = success
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          test "$ARTIFACT_NAME" = "wharfie-m1-$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          # The download action parses comma-separated IDs as JavaScript numbers.
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,15}$ ]]
+          (( ARTIFACT_ID <= 9007199254740991 ))
+          [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate and reserve an empty download directory
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(uname -sm)" = 'Linux x86_64'
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.39'
+          mkdir -m 700 -- "$RUNNER_TEMP/download"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          artifact-ids: ${{ needs.paired-producer.outputs.artifact_id }}
+          path: ${{ runner.temp }}/download
+          digest-mismatch: error
+          skip-decompress: true
+      - name: Check the producer's ZIP digest and unpack flat data files only
+        run: |
+          umask 077
+          python3 -I -B -S - "$RUNNER_TEMP/download" <<'PY'
+          import hashlib, os, re, shutil, stat, sys, zipfile
+          from pathlib import Path
+          target = Path(sys.argv[1])
+          archive, = target.iterdir()
+          with archive.open("rb") as raw:
+              archive.unlink()
+              if hashlib.file_digest(raw, "sha256").hexdigest() != os.environ["ARTIFACT_DIGEST"]:
+                  raise SystemExit("Unexpected evidence archive digest")
+              raw.seek(0)
+              with zipfile.ZipFile(raw) as bundle:
+                  for item in bundle.infolist():
+                      if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item.orig_filename)
+                              or stat.S_ISLNK(item.external_attr >> 16)):
+                          raise SystemExit("Expected flat evidence files")
+                      with bundle.open(item) as src, (target / item.filename).open("xb") as dst:
+                          shutil.copyfileobj(src, dst)
+          PY
+      - name: Verify the manifest and compare the complete PR inventory
+        run: python3 -I -B -S conformance/v1/qualification/paired.py aggregate pr "$RUNNER_TEMP/download" "$MANIFEST_SHA256"
+
   # Run the aggregate build check even if a prerequisite fails, is skipped or is cancelled.
   build:
-    needs: [test-ci, jest, coverage, package-sea, soak-controller, preview-dry-run]
+    needs: [test-ci, jest, coverage, package-sea, soak-controller, preview-dry-run, node-free, rust-runtime, paired-producer, paired-qualification]
     if: ${{ always() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -280,13 +431,23 @@ jobs:
           PACKAGE_SEA: ${{ needs.package-sea.result }}
           SOAK_CONTROLLER: ${{ needs.soak-controller.result }}
           PREVIEW_DRY_RUN: ${{ needs.preview-dry-run.result }}
+          NODE_FREE: ${{ needs.node-free.result }}
+          RUST_RUNTIME: ${{ needs.rust-runtime.result }}
+          PAIRED_PRODUCER: ${{ needs.paired-producer.result }}
+          PAIRED_QUALIFICATION: ${{ needs.paired-qualification.result }}
+          PAIRED_ARTIFACT: ${{ needs.paired-producer.outputs.artifact_name }}
         run: |
           test "$TEST_CI" = success &&
             test "$JEST" = success &&
             test "$COVERAGE" = success &&
             test "$PACKAGE_SEA" = success &&
             test "$SOAK_CONTROLLER" = success &&
-            test "$PREVIEW_DRY_RUN" = success
+            test "$PREVIEW_DRY_RUN" = success &&
+            test "$NODE_FREE" = success &&
+            test "$RUST_RUNTIME" = success &&
+            test "$PAIRED_PRODUCER" = success &&
+            test "$PAIRED_QUALIFICATION" = success &&
+            test "$PAIRED_ARTIFACT" = "wharfie-m1-$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
 
   node-free:
     strategy:
