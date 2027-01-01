@@ -366,17 +366,24 @@ def ready(db, i, value):
 
 
 def map_input(suffix):
-    try:
-        with tempfile.TemporaryDirectory() as cwd:
-            result = sp.run([handler, *suffix], cwd=cwd, timeout=5,
-                            env={"WHARFIE_NATIVE_MODE": "mapper"}, start_new_session=True,
-                            stdin=sp.DEVNULL, stderr=sp.DEVNULL, stdout=sp.PIPE)
-    except sp.TimeoutExpired:
+    with tempfile.TemporaryDirectory() as cwd, sp.Popen(
+            [handler, *suffix], cwd=cwd, env={"WHARFIE_NATIVE_MODE": "mapper"},
+            start_new_session=True, stdin=sp.DEVNULL, stderr=sp.DEVNULL, stdout=sp.PIPE) as child:
+        limit = {"early-timeout": .5, "late-timeout": 6.1}.get(FAULT, 5)
+        try:
+            reply, _ = child.communicate(timeout=limit)
+        except sp.TimeoutExpired:
+            if FAULT == "refuse-before-reap":
+                print("MAPPER", file=sys.stderr, flush=True)
+            child.kill()
+            child.wait()
+            if FAULT == "refuse-before-reap":
+                sys.exit(2)
+            fail(2, "MAPPER")
+    if child.returncode or len(reply) != 4 + int.from_bytes(reply[:4]):
         fail(2, "MAPPER")
-    if result.returncode or len(result.stdout) != 4 + int.from_bytes(result.stdout[:4]):
-        fail(2, "MAPPER")
     try:
-        return json.loads(result.stdout[4:])["input"]
+        return json.loads(reply[4:])["input"]
     except ValueError:
         fail(2, "MAPPER")
 

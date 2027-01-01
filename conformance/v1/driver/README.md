@@ -112,6 +112,15 @@ The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.
 The controlled clock cannot advance the monotonic watchdog.
 
+For `mapper-01/timeout`, `mapper-deadline` records the fork-to-exec interval,
+then offsets in microseconds from the observed exec stop to the first engine
+signal, leader exit, first refusal write and operator exit. Check the silent
+mapper is live at the signal syscall, at least five seconds after exec.
+Before the refusal reaches stderr, require the leader reaped and the group
+gone. Early termination, late exit, wrong exit class, unobserved signals and
+incorrect reap order have separate failure IDs. Neither command duration
+nor a late delivery of the exit notification establishes liveness.
+
 `schedules.py` brackets both real takeover orders, the completed empty
 poll at D−1 and the first eligible pass at D or D+1. Verification uses
 the original bounded engine transcript from `before` after a validated

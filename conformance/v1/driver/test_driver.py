@@ -22,7 +22,7 @@ from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
 from schedules import first_worker, success, verdict
 from trial import fresh
-from wire import hostile, variant
+from wire import hostile, mapper_checks, variant
 
 
 class Judge(unittest.TestCase):
@@ -142,6 +142,18 @@ class Judge(unittest.TestCase):
             with self.assertRaisesRegex(Violation, "^stdout-open$"):
                 pipe_end(handle)
         pipe_end(handle)
+
+    def test_live_mapper_deadline_and_refusal_order(self):
+        for fault, rule in [("early-timeout", "early"), ("late-timeout", "late"),
+                            ("refuse-before-reap", "reap-order")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^mapper-timeout-{rule}$") as caught:
+                    list(mapper_checks(cfg))
+                observation = caught.exception.replay["order"][-1]
+                self.assertEqual(observation["action"], "mapper-deadline")
+                self.assertEqual(observation["exit"], -9)
+                self.assertEqual(observation["reapedBeforeRefusal"], rule != "reap-order")
+                self.assertLessEqual(observation["signalUs"], observation["exitUs"])
 
     def test_early_resolution_despite_consent_refusal(self):
         with peer(options, "premature-resolution") as cfg:

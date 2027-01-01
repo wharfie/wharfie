@@ -11,7 +11,7 @@ import time
 from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, actions, canonical, fingerprint, frames,
                       measured, packed, require, same, sha)
 from oracle import History, wire_bytes
-from processes import MODE, SETTING, no_requests, traced_child, until, wall
+from processes import MODE, SETTING, MapperTimeout, no_requests, traced_child, until, wall
 from schedules import completion, waiting
 from trial import HISTORY, NEGATIVE, build, contents, fresh
 
@@ -287,7 +287,8 @@ def mapper_checks(config):
                 accepted = name in spec["accept"]
                 response = packed(dict(processVersion=1, input=dict(path=suffix[0]))) if accepted else b""
                 t.observer.expect_stdout("mapper", response)
-                cmd = t.command("start", argv=argv)
+                timeout = MapperTimeout(t.observer) if name == "timeout" else None
+                cmd = t.command("start", argv=argv, audit=timeout)
                 t.mapper_count = 1
                 t.mark("invoke")
                 if accepted:
@@ -304,15 +305,13 @@ def mapper_checks(config):
                 same(t.actions, spec["acceptActions" if accepted else "refuseActions"], "mapper-order")
                 mapper, = t.observer.mappers
                 require(mapper.argv[1:] == suffix, "mapper-argv")
+                if timeout:
+                    timeout.verify(t, cmd, mapper, spec["timeoutMs"] / 1000)
                 elapsed = t.observer.exit_times[mapper.pid] - mapper.at
                 code = t.observer.exits[mapper.pid]
-                if name == "timeout":
-                    limit = spec["timeoutMs"] / 1000
-                    require(code < 0 and mapper.at+limit <= t.observer.exit_times[mapper.pid]
-                            <= t.observer.exit_times[cmd.proc.pid] and elapsed < limit+1,
-                            "mapper-timeout")
-                else:
-                    require(code == (0 if t.history.prefix else 2) and elapsed < 5, "mapper-exit")
+                if not timeout:
+                    require(code == (0 if t.history.prefix else 2) and elapsed < spec["timeoutMs"]/1000,
+                            "mapper-exit")
                 t.observer.check_stdout(mapper, code)
                 require(not mapper.scratch.exists() and not t.observer.live, "mapper-cleanup")
                 t.note(name, exit=code, elapsedMs=int(elapsed*1000))

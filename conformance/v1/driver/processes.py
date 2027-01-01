@@ -201,6 +201,83 @@ def no_requests(observer):
     return EntryAudit((41, 42, 44, 46, 307, 425, 426, 427), check)
 
 
+class MapperTimeout(EntryAudit):
+    """Observe termination while the sender is stopped, before it can signal.
+
+    A delayed waitpid alone cannot establish five seconds of live silence.
+    Likewise, command exit after mapper death doesn't order the refusal.
+    """
+
+    def __init__(self, observer):
+        self.observer = observer
+        self.signals = {}
+        self.refusal = None
+        self.reaped = False
+        super().__init__((1, 20, 62, 200, 234, 424), self.observe)
+
+    def observe(self, pid, number, args):
+        now = time.monotonic()
+        obs = self.observer
+        if number in (1, 20):  # write, writev; match the actual stderr pipe
+            if self.refusal is not None or not args[2]:
+                return
+            command = obs.commands.get(obs.caller(pid))
+            require(command is not None, "mapper-timeout-reap-order")
+            output = os.stat(f"/proc/{pid}/fd/{ctypes.c_int(args[0]).value}")
+            if not os.path.samestat(output, os.fstat(command.proc.stderr.fileno())):
+                return
+            self.refusal = now
+            if len(obs.mappers) == 1:
+                mapper, = obs.mappers
+                self.reaped = (mapper.pid in obs.exits and not Path(f"/proc/{mapper.pid}").exists()
+                               and group_gone(mapper.group))
+            return
+        if len(obs.mappers) != 1:
+            return
+        mapper, = obs.mappers
+        if mapper.pid in obs.exits or os.getpgid(pid) == mapper.group:
+            return  # not an engine signal to the live mapper
+        if number == 424:  # pidfd_send_signal
+            fields = Path(f"/proc/{pid}/fdinfo/{args[0]}").read_text().splitlines()
+            if f"Pid:\t{mapper.pid}" not in fields:
+                return
+            sig = args[1]
+        else:  # kill (including killpg), tkill, tgkill
+            target = ctypes.c_int(args[0]).value
+            if target != mapper.pid and not (number == 62 and target == -mapper.group):
+                return
+            sig = args[2 if number == 234 else 1]
+        if sig and not self.signals:
+            state = Path(f"/proc/{mapper.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
+            require(state in (b"R", b"S", b"D"), "mapper-timeout-not-live")
+        if sig:
+            self.signals.setdefault(sig, now)
+
+    def verify(self, trial, command, mapper, limit):
+        obs = self.observer
+        code = obs.exits.get(mapper.pid)
+        end = obs.exit_times.get(mapper.pid)
+        first = min(self.signals.values(), default=None)
+
+        def offset(at):
+            return None if at is None else int((at - mapper.at)*1e6)
+
+        # Log before judging so an inconclusive run still identifies the
+        # actual bound, signal class and order without disclosing process IDs.
+        trial.note("mapper-deadline", limitMs=int(limit*1000), exit=code,
+                   forkToExecUs=-offset(obs.fork_times[mapper.pid]), signalUs=offset(first),
+                   exitUs=offset(end), refusalUs=offset(self.refusal), reapedBeforeRefusal=self.reaped,
+                   operatorExitUs=offset(obs.exit_times[command.proc.pid]))
+        require(code is not None, "mapper-timeout-reap-order")
+        require(code < 0, "mapper-timeout-exit")
+        require(-code in self.signals, "mapper-timeout-signal")
+        require(mapper.at+limit <= first <= end, "mapper-timeout-early")
+        require(end < mapper.at+limit+1, "mapper-timeout-late")
+        require(self.refusal is not None, "mapper-timeout-refusal")
+        require(self.reaped and end <= self.refusal <= obs.exit_times[command.proc.pid],
+                "mapper-timeout-reap-order")
+
+
 @dataclass
 class Launch:
     pid: int
@@ -212,6 +289,14 @@ class Launch:
     unix_ms: int
     scratch: Path
     transport: str
+
+
+def group_gone(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def pipe_end(handle):
@@ -555,11 +640,7 @@ class Observer:
         require(self.exits.get(app.pid) == code and (self.direct or app.parent in self.exits),
                 "app-and-reporter-exit")
         require(not Path(f"/proc/{app.pid}").exists(), "app-reap")
-        try:
-            os.killpg(app.group, 0)
-        except ProcessLookupError:
-            return
-        raise Violation("group-exit")
+        require(group_gone(app.group), "group-exit")
 
     def close(self):
         # Cleanup after a failed assertion never counts as an observed exit.
