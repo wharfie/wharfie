@@ -1,0 +1,277 @@
+namespace stage
+
+pub struct Error { pub code: str }
+
+priv fn invalid() -> Error { Error { code: "DESCRIPTOR" } }
+priv fn integrity() -> Error { Error { code: "INTEGRITY" } }
+
+priv const MAX_FILE: u64 = 268435456
+priv const SAFE: u64 = 9007199254740991
+
+priv struct Lock {
+    size: u64
+    digest: str
+}
+
+/// Data only. Even a valid declaration is not an authenticated stage.
+pub struct Declaration {
+    pub app_id: str
+    pub engine: str
+    pub revision: Projection
+    priv revision_id: str
+    priv workflows: codec.Value
+    priv program: Lock
+    priv handler: Lock
+}
+
+// decode has already rejected duplicate decoded keys. Check arity AND
+// require every named field, so no unknown field can take a missing one's place.
+priv fn arity(v: codec.Value, n: u64) fails { Error } {
+    if v is .Object(fields) {
+        if fields.len() == n { return }
+    }
+    fail invalid()
+}
+
+priv fn field(v: codec.Value, key: str) -> codec.Value fails { Error } {
+    if v is .Object(fields) {
+        for i in 0..fields.len() {
+            if fields[i].key == key { return fields[i].value.clone() }
+        }
+    }
+    fail invalid()
+}
+
+priv fn text(v: codec.Value) -> str fails { Error } {
+    if v is .String(s) { return s.clone() }
+    fail invalid()
+}
+
+priv fn string(v: codec.Value, key: str) -> str fails { Error } {
+    text(field(v, key)?)?
+}
+
+priv fn exact(v: codec.Value, key: str, expected: str) fails { Error } {
+    if string(v, key)? != expected { fail invalid() }
+}
+
+priv fn positive(v: codec.Value, key: str, limit: u64) -> u64 fails { Error } {
+    let value = field(v, key)?
+    if value is .Number(n) {
+        if n >= 1.0 && n <= limit.to_f64() && n.to_u64().to_f64() == n {
+            return n.to_u64()
+        }
+    }
+    fail invalid()
+}
+
+priv fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn valid_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 || !letter(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if c == '-' {
+            if i + 1 == s.len() || s.byte(i - 1) == '-' { return false }
+        } else if !letter(c) && !digit(c) { return false }
+    }
+    true
+}
+
+priv fn id(v: codec.Value, key: str) -> str fails { Error } {
+    let s = string(v, key)?
+    if !valid_id(s) { fail invalid() }
+    s
+}
+
+priv fn hash_text(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let c = s.byte(i)
+        if !digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn digest(v: codec.Value, key: str) -> str fails { Error } {
+    let s = string(v, key)?
+    if !hash_text(s) { fail invalid() }
+    s
+}
+
+priv fn file_lock(v: codec.Value) -> Lock fails { Error } {
+    arity(v, 2)?
+    Lock { size: positive(v, "bytes", MAX_FILE)?, digest: digest(v, "sha256")? }
+}
+
+priv fn contains(names: Vec<str>, s: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == s { return true }
+    }
+    false
+}
+
+priv fn compare(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) { return std.Ord.cmp(a.byte(i), b.byte(i)) }
+    }
+    std.Ord.cmp(a.len(), b.len())
+}
+
+priv fn activities(v: codec.Value) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    if v is .Array(items) {
+        if items.len() == 0 || items.len() > 64 { fail invalid() }
+        for i in 0..items.len() {
+            let name = text(items[i])?
+            if !valid_id(name) { fail invalid() }
+            if i > 0 && !(compare(names[i - 1], name) is .Less) { fail invalid() }
+            names.push(move name)
+        }
+    } else { fail invalid() }
+    names
+}
+
+priv fn selector(v: codec.Value, prior: Vec<str>) fails { Error } {
+    match string(v, "kind")? {
+        "workflow-input" => arity(v, 1)?
+        "step-output" => {
+            arity(v, 2)?
+            if !contains(prior, id(v, "step")?) { fail invalid() }
+        }
+        "literal" => {
+            arity(v, 2)?
+            let literal = field(v, "value")?
+            if (try codec.check_authored(literal)).is_err() { fail invalid() }
+        }
+        _ => fail invalid()
+    }
+}
+
+priv fn validate_plan(v: codec.Value, names: Vec<str>) fails { Error } {
+    arity(v, 1)?
+    let steps = field(v, "steps")?
+    if steps is .Array(items) {
+        if items.len() == 0 || items.len() > 64 { fail invalid() }
+        let prior: Vec<str> = []
+        for i in 0..items.len() {
+            let step = items[i]
+            let key = id(step, "id")?
+            if contains(prior, key) { fail invalid() }
+            match string(step, "kind")? {
+                "activity" => {
+                    arity(step, 4)?
+                    if !contains(names, id(step, "activity")?) { fail invalid() }
+                    selector(field(step, "input")?, prior)?
+                }
+                "timer" => {
+                    arity(step, 3)?
+                    let _ = positive(step, "delayMs", SAFE)?
+                }
+                _ => fail invalid()
+            }
+            prior.push(move key)
+        }
+    } else { fail invalid() }
+}
+
+priv fn validate_contract(v: codec.Value) fails { Error } {
+    arity(v, 11)?
+    let _ = id(v, "appId")?
+    let _ = positive(v, "operatorVersion", 1)?
+    let _ = positive(v, "processVersion", 1)?
+    let _ = positive(v, "protocolVersion", 1)?
+    let roles = field(v, "roles")?
+    arity(roles, 3)?
+    exact(roles, "cli", "handler")?
+    exact(roles, "mapper", "handler")?
+    exact(roles, "activity", "handler")?
+    let prefix = field(v, "interpreterPrefix")?
+    if prefix is .Array(args) {
+        if args.len() != 0 { fail invalid() }
+    } else { fail invalid() }
+    let settings = field(v, "settings")?
+    if settings is .Array(keys) {
+        if keys.len() != 1 || text(keys[0])? != "WHARFIE_SETTING_WITNESS" { fail invalid() }
+    } else { fail invalid() }
+    let names = activities(field(v, "activities")?)?
+    let workflows = field(v, "workflows")?
+    if workflows is .Object(fields) {
+        if fields.len() == 0 || fields.len() > 64 { fail invalid() }
+        for i in 0..fields.len() {
+            if !valid_id(fields[i].key) { fail invalid() }
+            validate_plan(fields[i].value, names)?
+        }
+    } else { fail invalid() }
+}
+
+// This runs last. An otherwise unsupported request must not mask ANY
+// declaration fault, including invalid profile words and duplicate features.
+priv fn support(contract: codec.Value) fails { Error } {
+    let profile = string(contract, "profile")?
+    let start: u64 = 0
+    for i in 0..profile.len() {
+        if profile.byte(i) == '.' {
+            if !valid_id(profile[start..i]) { fail invalid() }
+            start = i + 1
+        }
+    }
+    if !valid_id(profile[start..profile.len()]) { fail invalid() }
+    let caps = field(contract, "capabilities")?
+    let unknown = false
+    if caps is .Array(values) {
+        if values.len() == 0 { fail invalid() }
+        let names: Vec<str> = []
+        for i in 0..values.len() {
+            let s = text(values[i])?
+            if !valid_id(s) { fail invalid() }
+            if s != "linear" && s != "timer" && s != "unsafe-activity" { unknown = true }
+            names.push(move s)
+        }
+        if unknown {
+            // Unknown lists are byte-bounded only. Sort a scratch copy for
+            // duplicate detection, never the declaration or a supported list.
+            names.sort_by { a, b => compare(a, b) }
+            for i in 1..names.len() {
+                if names[i - 1] == names[i] { fail invalid() }
+            }
+        } else if names.len() != 3 || names[0] != "linear" || names[1] != "timer" || names[2] != "unsafe-activity" {
+            fail invalid()
+        }
+    } else { fail invalid() }
+    if unknown || profile != "m1.timer.v1" { fail Error { code: "UNSUPPORTED" } }
+}
+
+/// Pure descriptor validation for offline identity computations. load()
+/// independently pins exact file bytes before calling this same parser.
+pub fn declare(raw: [u8]) -> Declaration fails { Error } {
+    let v = codec.decode(raw) ?? fail invalid()
+    arity(v, 7)?
+    exact(v, "kind", "wharfie.portable.descriptor")?
+    let _ = positive(v, "descriptorVersion", 1)?
+    exact(v, "revisionScheme", "wharfie:portable-revision:v1")?
+    let engine = string(v, "engine")?
+    if engine != "blood" && engine != "rust" { fail invalid() }
+    let inputs = field(v, "inputs")?
+    arity(inputs, 5)?
+    exact(inputs, "algorithm", "sha256")?
+    let _ = digest(inputs, "source")?
+    let _ = digest(inputs, "dependencies")?
+    let _ = digest(inputs, "runtime")?
+    let _ = digest(inputs, "loader")?
+    let payloads = field(v, "payloads")?
+    arity(payloads, 2)?
+    let program = file_lock(field(payloads, "engine")?)?
+    let handler = file_lock(field(payloads, "handler")?)?
+    let contract = field(v, "contract")?
+    validate_contract(contract)?
+    support(contract)?
+    let verified = revision(v)?
+    Declaration {
+        app_id: string(contract, "appId")?, engine: move engine,
+        revision_id: verified.id.clone(), revision: move verified,
+        workflows: field(contract, "workflows")?,
+        program: move program, handler: move handler
+    }
+}

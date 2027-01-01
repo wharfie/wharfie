@@ -1,0 +1,285 @@
+namespace stage
+
+pub extern service Files {
+    fn env(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "wf_stage_env"
+    fn uid() -> u32 = "wf_stage_uid"
+    fn directory(path: [u8]) -> i32 = "wf_stage_dir"
+    fn lookup(dir: i32, leaf: std.ffi.CStr) -> i32 = "wf_stage_lookup"
+    fn open(reference: i32, fd_dir: std.ffi.CStr) -> i32 = "wf_stage_open"
+    fn running() -> i32 = "wf_stage_self"
+    fn stat(fd: i32, mut dev: u64, mut ino: u64, mut size: u64, mut mode: u32,
+        mut uid: u32, mut links: u64, mut seconds: i64, mut nanos: i64) -> i32 = "wf_stage_stat"
+    fn read(fd: i32, mut dst: [u8], offset: u64) -> i64 = "wf_stage_read"
+    fn close(fd: i32) -> i32 = "wf_stage_close"
+}
+
+priv struct Stamp {
+    dev: u64
+    ino: u64
+    size: u64
+    mode: u32
+    links: u64
+    seconds: i64
+    nanos: i64
+}
+
+priv fn stamp(fd: i32) -> Stamp needs { Files } fails { Error } {
+    let dev: u64 = 0
+    let ino: u64 = 0
+    let size: u64 = 0
+    let mode: u32 = 0
+    let uid: u32 = 0
+    let links: u64 = 0
+    let seconds: i64 = 0
+    let nanos: i64 = 0
+    let rc = Files.stat(fd, mut dev, mut ino, mut size, mut mode, mut uid, mut links, mut seconds, mut nanos)
+    if rc != 0 || uid != Files.uid() { fail integrity() }
+    Stamp { dev, ino, size, mode, links, seconds, nanos }
+}
+
+priv fn unchanged(a: Stamp, b: Stamp) fails { Error } {
+    if a.dev != b.dev || a.ino != b.ino || a.mode != b.mode || a.links != b.links ||
+        a.size != b.size || a.seconds != b.seconds || a.nanos != b.nanos { fail integrity() }
+}
+
+// stamp() also checks ownership. Directory size, links and ctime can change
+// for an unrelated entry; authenticate the three selected names separately.
+priv fn same_directory(expected: Stamp, current: Stamp) fails { Error } {
+    if expected.dev != current.dev || expected.ino != current.ino ||
+        expected.mode != current.mode { fail integrity() }
+}
+
+priv fn directory(path: str) -> i32 needs { Files } fails { Error } {
+    let fd = Files.directory(path)
+    if fd < 0 { fail integrity() }
+    fd
+}
+
+priv fn lookup(dir: i32, name: std.ffi.CStr) -> i32 needs { Files } fails { Error } {
+    let fd = Files.lookup(dir, name)
+    if fd < 0 { fail integrity() }
+    fd
+}
+
+priv struct OpenFile {
+    fd: i32
+    info: Stamp
+}
+
+priv fn check_stamp(fd: i32, expected: Stamp) needs { Files } fails { Error } {
+    unchanged(expected, stamp(fd)?)?
+}
+
+// O_PATH lets us check the owner and reject links and special files before
+// any data open. Hold the reference until the read fd names that same inode.
+priv fn leaf(dir: i32, name: std.ffi.CStr, executable: bool) -> OpenFile needs { Files } fails { Error } {
+    let reference = lookup(dir, name)?
+    defer { let _ = Files.close(reference) }
+    let info = stamp(reference)?
+    // S_IFREG | 0500 or 0400, owned and without writable aliases.
+    let required: u32 = if executable { 0x8140 } else { 0x8100 }
+    if info.mode != required || info.links != 1 { fail integrity() }
+    // Reopen the pinned inode, not a possibly substituted name. A missing
+    // procfs reference fails closed. check_names still verifies the bindings.
+    let fd = Files.open(reference, c"/proc/self/fd")
+    if fd < 0 { fail integrity() }
+    if (try check_stamp(fd, info)).is_err() {
+        let _ = Files.close(fd)
+        fail integrity()
+    }
+    OpenFile { fd, info }
+}
+
+priv fn read_exact(fd: i32, size: u64) -> Vec<u8> needs { Files } fails { Error } {
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    let offset: u64 = 0
+    while offset < size {
+        let n = Files.read(fd, mut bytes, offset)
+        if n <= 0 || n.to_u64() > size - offset { fail integrity() }
+        offset += n.to_u64()
+    }
+    bytes
+}
+
+priv fn eof(fd: i32, before: Stamp) needs { Files } fails { Error } {
+    let extra: Vec<u8> = [0]
+    if Files.read(fd, mut extra, 0) != 0 { fail integrity() }
+    check_stamp(fd, before)?
+}
+
+// Admission needs a measurement, not an in-memory executable. Keep even
+// the largest native file check within a single MiB of read buffers.
+priv fn check_digest(fd: i32, info: Stamp, expected: str) needs { Files } fails { Error } {
+    let hash = std.crypto.Sha256.new()
+    let left = info.size
+    while left > 0 {
+        let count = std.num.min(left, codec.MAX_BYTES)
+        let block = read_exact(fd, count)?
+        hash.update(block)
+        left -= count
+    }
+    eof(fd, info)?
+    if std.enc.hex_str(hash.finish()) != expected { fail integrity() }
+}
+
+priv fn pinned(fd: i32, info: Stamp, pin: str) -> Declaration needs { Files } fails { Error } {
+    if info.size > codec.MAX_BYTES {
+        // A mismatched pin wins even over an oversized descriptor. Never
+        // allocate a descriptor of this size or send it to the decoder.
+        check_digest(fd, info, pin)?
+        fail invalid()
+    }
+    let raw = read_exact(fd, info.size)?
+    eof(fd, info)?
+    if codec.sha256_hex(raw) != pin { fail integrity() }
+    declare(raw)?
+}
+
+priv fn payload(fd: i32, info: Stamp, lock: Lock) needs { Files } fails { Error } {
+    if info.size != lock.size { fail integrity() }
+    check_digest(fd, info, lock.digest)?
+}
+
+priv fn verify_engine(dir: i32, lock: Lock, executing: bool) -> Stamp needs { Files } fails { Error } {
+    let file = leaf(dir, c"engine", true)?
+    defer { let _ = Files.close(file.fd) }
+    if executing {
+        // Neither argv[0] nor another copy with identical bytes is the
+        // staged executable. Compare the actual running inode.
+        let current = Files.running()
+        if current < 0 { fail integrity() }
+        defer { let _ = Files.close(current) }
+        check_stamp(current, file.info)?
+    }
+    payload(file.fd, file.info, lock)?
+    file.info
+}
+
+priv fn verify_handler(dir: i32, lock: Lock) -> Stamp needs { Files } fails { Error } {
+    let file = leaf(dir, c"handler", true)?
+    defer { let _ = Files.close(file.fd) }
+    payload(file.fd, file.info, lock)?
+    file.info
+}
+
+priv fn check_leaf(dir: i32, name: std.ffi.CStr, info: Stamp) needs { Files } fails { Error } {
+    let fd = lookup(dir, name)?
+    defer { let _ = Files.close(fd) }
+    check_stamp(fd, info)?
+}
+
+priv fn control(key: std.ffi.CStr) -> str needs { Files } fails { Error } {
+    let value = Files.env(key) ?? fail integrity()
+    value.to_str() ?? fail integrity()
+}
+
+priv fn stage_path() -> str needs { Files } fails { Error } {
+    let path = control(c"WHARFIE_PORTABLE_DESCRIPTOR")?
+    let suffix = "/descriptor.json"
+    if path.len() <= suffix.len() || path.byte(0) != '/' { fail integrity() }
+    let end = path.len() - suffix.len()
+    if path.byte(end) != '/' || path[end..path.len()] != suffix { fail integrity() }
+    let start: u64 = 1
+    for i in 1..path.len() {
+        if path.byte(i) == '/' {
+            if i == start || path[start..i] == "." || path[start..i] == ".." { fail integrity() }
+            start = i + 1
+        }
+    }
+    path[0..end].clone()
+}
+
+pub struct Stage {
+    // Compatibility labels for the ledger. Neither supplies the identity
+    // used for a request. Only verify() installs the trusted snapshot.
+    pub app_id: str
+    pub revision_id: str
+    priv snapshot: Declaration
+    priv pin: str
+    priv path: str
+    priv dir: Stamp
+    priv descriptor: Stamp
+    priv program: Stamp
+    priv handler: Stamp
+}
+
+/// Check the labels before using a Stage passed across a consumer boundary.
+pub fn validate(s: Stage) fails { Error } {
+    if s.app_id != s.snapshot.app_id || s.revision_id != s.snapshot.revision.id { fail integrity() }
+}
+
+/// Only a detached copy can leave this package.
+pub fn declaration(s: Stage) -> Declaration fails { Error } {
+    validate(s)?
+    s.snapshot.clone()
+}
+
+priv fn check_names(dir: i32, s: Stage) needs { Files } fails { Error } {
+    check_leaf(dir, c"handler", s.handler)?
+    check_leaf(dir, c"engine", s.program)?
+    check_leaf(dir, c"descriptor.json", s.descriptor)?
+    let current = directory(s.path)?
+    defer { let _ = Files.close(current) }
+    same_directory(s.dir, stamp(current)?)?
+}
+
+priv fn verify(executing: bool) -> Stage needs { Files } fails { Error } {
+    let pin = control(c"WHARFIE_PORTABLE_DESCRIPTOR_SHA256")?
+    if !hash_text(pin) { fail integrity() }
+    let path = stage_path()?
+    let dir = directory(path)?
+    defer { let _ = Files.close(dir) }
+    let root = stamp(dir)?
+    // Private directory, 0700 or read-only 0500.
+    if root.mode != 0x41c0 && root.mode != 0x4140 { fail integrity() }
+    let file = leaf(dir, c"descriptor.json", false)?
+    defer { let _ = Files.close(file.fd) }
+    let d = pinned(file.fd, file.info, pin)?
+    if d.engine != "blood" { fail integrity() }
+    let program = verify_engine(dir, d.program, executing)?
+    let handler = verify_handler(dir, d.handler)?
+    let s = Stage {
+        app_id: d.app_id.clone(), revision_id: d.revision.id.clone(), snapshot: move d,
+        pin: move pin, path: move path, dir: root, descriptor: file.info, program, handler
+    }
+    check_names(dir, s)?
+    s
+}
+
+/// Admission and operator path. All handles are scoped to this call.
+pub fn load() -> Stage needs { Files } fails { Error } {
+    verify(true)?
+}
+
+/// Separate offline test reader. It measures the staged engine, not itself,
+/// and cannot construct a Stage for request() or recheck().
+pub fn inspect() -> Declaration needs { Files } fails { Error } {
+    let s = verify(false)?
+    declaration(s)?
+}
+
+priv fn remeasure(dir: i32, name: std.ffi.CStr, executable: bool, info: Stamp, digest: str) needs { Files } fails { Error } {
+    let file = leaf(dir, name, executable)?
+    defer { let _ = Files.close(file.fd) }
+    unchanged(info, file.info)?
+    check_digest(file.fd, info, digest)?
+}
+
+/// Pre-claim handoff: check against the original binding, never a fresh
+/// environment. The caller can seal these owned bytes; no launch by path.
+pub fn recheck(s: Stage) -> Vec<u8> needs { Files } fails { Error } {
+    validate(s)?
+    let dir = directory(s.path)?
+    defer { let _ = Files.close(dir) }
+    same_directory(s.dir, stamp(dir)?)?
+    remeasure(dir, c"descriptor.json", false, s.descriptor, s.pin)?
+    remeasure(dir, c"engine", true, s.program, s.snapshot.program.digest)?
+    let file = leaf(dir, c"handler", true)?
+    defer { let _ = Files.close(file.fd) }
+    unchanged(s.handler, file.info)?
+    let bytes = read_exact(file.fd, s.handler.size)?
+    if codec.sha256_hex(bytes) != s.snapshot.handler.digest { fail integrity() }
+    eof(file.fd, s.handler)?
+    check_names(dir, s)?
+    bytes
+}

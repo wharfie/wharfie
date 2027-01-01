@@ -1,0 +1,34 @@
+name: Offline RWX controls
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/rwx-*.yml'
+      - '.rwx/push.yaml'
+      - 'scripts/ci-overlap.py'
+      - 'scripts/ci-superseded.py'
+      - 'scripts/test_ci_*.py'
+      - 'scripts/rwx_cancel.py'
+      - 'scripts/test_rwx_cancel.py'
+      - 'docs/guides/ci-*.csv'
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check historical and superseded PR reports offline
+        run: |
+          python3 -I -B -S scripts/test_ci_overlap.py -v
+          python3 -I -B -S scripts/test_ci_superseded.py -v
+          python3 -I -B -S scripts/ci-superseded.py --input docs/guides/ci-superseded.csv
+      - name: Exercise the exact-run cancellation guard with fake CLIs
+        run: python3 -I -B -S scripts/test_rwx_cancel.py -v
