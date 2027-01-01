@@ -1,6 +1,6 @@
 """Private Linux operator regressions. No changes to the v1 cases or judge."""
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
 from copy import deepcopy
 import fcntl
 import os
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 
@@ -16,10 +17,11 @@ sys.path.insert(0, str(DRIVER))
 from contract import (IDs, MANIFEST, SAFE, SCHEDULES, Violation, canonical, inventory, require,
                       same, sha, validate_inputs)
 from oracle import current, document
+from private_facts import attached_exit
 from processes import EntryAudit, SETTING, unresolved, until
 from probes import corruption_checks, identity_checks, invoke, link_source, probe_reply
 from recovery import finish_app, held, observe_blocked, remove_gate
-from schedules import waiting
+from schedules import completion, waiting
 from trial import HISTORY, auth, build, contents, fresh
 
 
@@ -199,6 +201,64 @@ def active_admission(cfg):
             else:
                 created = after
         t.kill(worker)
+
+
+def worker_umask(cfg):
+    with fresh(cfg, "private", "worker-umask") as t, ExitStack() as pins:
+        # Stage and admit normally. Only the worker inherits the restrictive mask.
+        t.admit()
+        spool = t.root.resolve(strict=True) / "guard"
+        require(not os.path.lexists(spool), "umask-early-spool")
+        previous = os.umask(0o777)
+        try:
+            worker = t.command("worker")
+        finally:
+            os.umask(previous)
+
+        # The observer has not resumed the worker from its initial exec yet.
+        status = Path(f"/proc/{worker.proc.pid}/status")
+        require("Umask:\t0777" in status.read_text().splitlines(), "umask-inheritance")
+        dispatch = t.observer.dispatch
+        transcripts = []
+
+        def at_exec(app, owner):
+            # Keep the driver's STARTED proof. The activity is still stopped
+            # at exec, so its actual cwd and the guard's source are both live.
+            dispatch(app, owner)
+            require("Umask:\t0777" in status.read_text().splitlines(), "umask-restore")
+            attempt = app.scratch.parent
+            require(app.scratch == spool / attempt.name / "scratch", "umask-scratch")
+            for directory in (spool, attempt, app.scratch):
+                info = directory.lstat()
+                require(info.st_mode == stat.S_IFDIR | 0o700 and info.st_uid == os.geteuid(),
+                        "umask-directory")
+            fd = os.open(attempt / "frames", os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            pins.callback(os.close, fd)
+            info = os.fstat(fd)
+            require(info.st_mode == stat.S_IFREG | 0o600 and info.st_uid == os.geteuid()
+                    and info.st_nlink == 1, "umask-frames")
+            transcripts.append(fd)
+
+        t.observer.dispatch = at_exec
+        t.receipt(worker, "worker")
+        view = t.progress("WAITING", until())
+        waiting(t, t.epoch)
+        same(view, t.history.inspect(t.authority), "umask-wait")
+        capture = t.history.physical(t.observer, [0])
+        t.write("B")
+        view = t.progress("COMPLETED", until() + t.ids.delay / 1000)
+        completion(t, t.epoch)
+        same(view, t.history.inspect(t.authority), "umask-completed")
+        wire = t.history.physical(t.observer, [0, 2])
+        t.drain(worker)
+        require(not any(spool.iterdir()), "umask-spool-cleanup")
+        require(wire.startswith(capture), "umask-capture")
+        for app, fd, raw in zip(t.observer.apps, transcripts, (capture, wire[len(capture):]), strict=True):
+            require(os.fstat(fd).st_nlink == 0, "umask-frames-cleanup")
+            require(attached_exit(fd, app, raw), "umask-evidence")
+        t.inspect()
+        t.output()
+    print("verified private worker umask 0777", "release" if cfg.release else "instrumented")
 
 
 def damaged_copy(t):
@@ -393,6 +453,7 @@ def main():
     syntax(cfg)
     declarations(cfg)
     offline(cfg)
+    worker_umask(cfg)
     if not cfg.release:
         for boundary in ("root-before-publication", "root-published",
                          "admission-before-commit", "admission-committed"):
