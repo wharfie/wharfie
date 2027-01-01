@@ -20,6 +20,12 @@ Allow FFI on each dependency edge to `stage`, `guard` and `ledger`.
 The execution build omits the standalone worker's `acquire`, `draining`
 and `release` operations. There is no runtime choice of layout.
 
+The [#526 merge](https://github.com/wharfie/wharfie/commit/8326c5615f7d9721fc8f0e97f3b7f04ca7244909)
+includes `entry.blood` and the stage tree `235c2d88` from `64024ee3`.
+Both manifests allow the SQLite VFS and process-slot symbols. Use the
+execution manifest for all three consumers below. The guard library
+remains `dd4bad64`. Worker signatures and the persistent layout are unchanged.
+
 | Consumer | Additional staged files |
 | --- | --- |
 | Ordinary worker and operator | None. Use `guard/lib/direct.blood`. |
@@ -43,6 +49,15 @@ and one `ledger.open(root, app, true)` connection. Defer `ledger.close`.
 `now` is a checked Unix millisecond sample. Guard deadlines use their own
 monotonic clock. Treat `Owner`, `Work`, `Ticket`, `View`, `Decision` and
 `guard.Report` as private.
+
+The [ledger's process slot](../ledger/README.md#calling-the-library)
+covers **all** roots on every thread. Finish `preflight`, and pair
+`initialize` with `unlock` before `open`. Keep the store on its opening
+thread until `close`, including between transactions. A second open,
+preflight or initialization returns `IO`. Use separate processes for
+concurrent operator, worker and reader calls. Never open another file
+descriptor for the main inode in the worker: closing it can release the
+worker's POSIX locks. The guard child drops the database descriptor before exec.
 
 1. Observe the predecessor outside the writer. Pass it to
    `acquire_worker(store, app, prior, replace_epoch, now)`. Ordinary
@@ -70,9 +85,12 @@ monotonic clock. Treat `Owner`, `Work`, `Ticket`, `View`, `Decision` and
 4. **Keep that connection open** through `launch(store, app, ticket, mut h)`.
    Supply the original unbound handle once. STARTED also installs a
    connection-local in-memory permission keyed by the event seal.
-   `launch` spends it in autocommit before `guard.bind`, so even a copied
-   ticket and a fresh guard cannot repeat the launch. A reopened connection
-   has no permission. The short `BEGIN IMMEDIATE` rechecks the full owner,
+   `launch` spends it before `guard.bind` in a checked transaction with
+   `main` in READ and only `temp` in WRITE. Require a confirmed commit of
+   that deletion. On any error stop before binding or sending. The deletion
+   adds no durable event or main-file write. A copied ticket and a fresh
+   guard cannot repeat the launch. A reopened connection has no permission.
+   The short `BEGIN IMMEDIATE` rechecks the full owner,
    revision, head, continuation, invocation, generation, attempt, fence,
    seal and start through the nonblocking `guard.release` write, then rolls
    back before supervision. For the three delivery cuts only, use
@@ -107,14 +125,27 @@ survive takeover unchanged. The recovery path never reads loose frames.
 
 ## Reads and evidence
 
-For creation and replay use [the original admission calls](../ledger/README.md#calling-the-library)
-then `start_json(app, name, decision)` after `commit`. Open logical readers
-with `writable=false`. `inspect_json(store, app, name)` and, after operator
-consent, `output_json(store, app, name)` return complete compact
+For creation and replay use [the original admission calls](../ledger/README.md#calling-the-library).
+Pass the exact pending decision and request to `commit` on that same
+connection. Even an identical replay has a fresh inner savepoint. The
+handoff covers the full current view, including the two empty invocation
+fields for a WAITING cursor. A rejected commit handoff rolls back its
+pending writer. Only after success call `start_json(app, name, decision)`.
+
+Open logical readers with `writable=false`. `inspect_json(store, app, name)`
+and, after operator consent, `output_json(store, app, name)` return compact
 [operator documents](../../../conformance/v1/interfaces.md#operator)
 without the final LF. Output escapes control and format characters and
 checks the 64 MiB bound before returning. Only application values appear
 in the sensitive fields.
+
+Each new transaction uses [checked entry](../ledger/lib/entry.blood),
+including ambiguous readback, private snapshots, STARTED and the permission
+spend. On a preopened handle this discards cached pages, obtains SHARED
+on SQLite's own main file, then checks current membership, inode, both
+identity pages and the base tail before pager recovery. A denied lock
+restarts the entry checks. Only a successful entry installs its rollback
+cleanup, so a refused nested read leaves a pending admission intact.
 
 Every read and decision checks the catalog, SQLite integrity, authority
 history and the entire store. [The fold](lib/sequence.blood) re-derives
@@ -232,3 +263,29 @@ from firing. An already claimed slot finished at the same epoch. Deleting
 the drain receipt from that released epoch failed verification on a copy.
 The [admission run](https://github.com/wharfie/wharfie/actions/runs/53200483312/job/164746250665)
 also passed its original suite and all 73 review controls.
+
+After merging `64024ee3`, the [push](https://github.com/wharfie/wharfie/actions/runs/53202117403/job/164751427942)
+and [PR](https://github.com/wharfie/wharfie/actions/runs/53202124674/job/164751451314)
+at `8326c561` passed the original 30 execution controls. The unchanged
+[admission suite](https://github.com/wharfie/wharfie/actions/runs/53202124839/job/164751451416)
+passed all **112** review controls.
+
+At `4f5e61ee` the [push](https://github.com/wharfie/wharfie/actions/runs/53202719689/job/164753317067)
+and [PR](https://github.com/wharfie/wharfie/actions/runs/53202725550/job/164753335791)
+passed **43** execution controls, including 13 additions. The
+[admission run](https://github.com/wharfie/wharfie/actions/runs/53202725594/job/164753335864)
+again passed all 112 review controls.
+
+- The first offline admission matched the layout and counts above.
+  The timer replay refused a stale savepoint and two altered views.
+  Denied overlapping calls left the original handoff usable. One open
+  connection performed both launches with separate permissions.
+- With another worker already active, a lost reply to drain or release
+  was recoverable by its original ID. A hidden rollback followed by an
+  identical operation from a peer gave `IO` to the first caller.
+- A peer spilled uncommitted pages while a handle waited after claim,
+  STARTED, report, timer selection or private observation. After a traced
+  SHARED denial the test changed the version byte and killed the writer.
+  All five handles returned `WRONG_STORE` and preserved both SQLite files.
+  Restoring that byte permitted exact recovery. The clean case recovered
+  at STARTED and launched the handler once.
