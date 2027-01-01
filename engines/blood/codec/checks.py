@@ -12,7 +12,7 @@ import sys
 PROBE, CONTRACT = map(Path, sys.argv[1:])
 VECTORS = CONTRACT / "vectors"
 LIMIT = 1_048_576
-CASE_BUNDLE_SHA256 = "b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f"
+CASE_BUNDLE_SHA256 = "fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf"
 
 
 def check_case_bundle():
@@ -24,7 +24,7 @@ def check_case_bundle():
         data = path.read_bytes()
         digest.update(path.relative_to(CONTRACT).as_posix().encode() + b"\0")
         digest.update(str(len(data)).encode() + b"\0" + data)
-    assert len(members) == 31 and digest.hexdigest() == CASE_BUNDLE_SHA256
+    assert len(members) == 32 and digest.hexdigest() == CASE_BUNDLE_SHA256
     print(f"Case bundle SHA-256 ({len(members)} files): {digest.hexdigest()}", flush=True)
 
 
@@ -61,19 +61,22 @@ def vectors():
         expected = (row["sha256"], row["id"], line)
         assert identity(row, line) == expected, name
         print(f"identity-01 {name}: {len(line)} canonical bytes, hex + id match")
-    for file, name in [("order", "codec"), ("escapes", "escapes")]:
+    for file, name in [("order", "codec"), ("order-equivalent", "codec"), ("escapes", "escapes")]:
         row, line = rows[name]
         data = (VECTORS / f"{file}.raw").read_bytes()
         assert identity(row, data) == (row["sha256"], row["id"], line), file
+        assert run(file, data) == line
         wrapped = b'{"value":' + data + b"}"
         assert run(file, wrapped, "select") == b'{"value":' + line + b"}"
+    assert run("safe spellings", b"[1.0,1e2,1.50]") == b"[1,100,1.5]"
     rejects = sorted((VECTORS / "reject").iterdir())
     assert len(rejects) == 14
     for path in rejects:
         raw = path.read_bytes()
         run(path.name, raw, status=2)
         run(path.name, b'{"value":' + raw + b"}", "select", status=2)
-    print("codec-01 raw + nested: order, escapes; decode refusals:", *(p.stem for p in rejects))
+    print("codec-01 raw + nested: order, order-equivalent, escapes; safe spellings; decode refusals:",
+          *(p.stem for p in rejects))
     return rows
 
 
@@ -147,7 +150,11 @@ def identity_controls(rows):
     raw = (CONTRACT / "descriptor.json").read_bytes()
     descriptor = json.loads(raw)
     recipe = json.loads((CONTRACT / "schedules.json").read_bytes())["probes"]["identity-01"]
-    assert run("descriptor", raw) == projection(descriptor)
+    canonical = projection(descriptor)
+    assert run("descriptor", raw) == canonical
+    assert run("canonical descriptor", canonical) == canonical
+    run("second document", canonical + b"[]", status=2)
+    print("codec-01: canonical descriptor accepted; trailing [] rejected in decode")
     raw_hash("descriptor", raw)
     for n in (0, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, LIMIT):
         raw_hash(f"bytes-{n}", (bytes(range(256)) * (n // 256 + 1))[:n])
