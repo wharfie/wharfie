@@ -83,12 +83,14 @@ pub fn poll_work(store: Store, app: stage.Stage, token: Owner) -> Work needs { O
     serving(owner, token)?
     let none = Head { run_id: "", sequence: 0, continuation_id: "", invocation_id: "" }
     if owner.state == "DRAINING" { return Work { kind: "DRAINING", head: move none } }
+    // A live admission can sort ahead of another run's RECOVERY row.
+    // The single in-flight slot fences selection across the whole store.
+    if recovery_run(store.db)? != "" { fail stale() }
     let q = query(store.db, "SELECT run,head,continuation,kind,target,due FROM work INDEXED BY eligible WHERE app=?1 AND revision=?2 ORDER BY kind,due,run LIMIT 1",
         [t(app.app_id), t(app.revision_id)])?
     defer { let _ = Sql.finish(q) }
     if !row(q)? { return Work { kind: "EMPTY", head: move none } }
     let kind = text(q, 3)?
-    if kind == "RECOVERY" { fail stale() }
     let id = text(q, 4)?
     let invocation = if kind == "ACTIVITY" { id.clone() } else { "" }
     let head = Head {

@@ -67,7 +67,10 @@ worker's POSIX locks. The guard child drops the database descriptor before exec.
    Acknowledge the returned epoch before dispatch. Even on lost-result
    readback, honor a returned DRAINING state.
 2. `poll_work(store, app, token)` returns `EMPTY`, `DRAINING`, `TIMER` or
-   `ACTIVITY` in `work.kind`. The indexed selection includes the exact
+   `ACTIVITY` in `work.kind`. A draining owner observes `DRAINING` even
+   with an occupied slot. For an active owner, any `RECOVERY` row returns
+   `STALE_EPOCH` before selection, including when a live admission has
+   queued an activity on another run. The indexed selection includes the exact
    `head`, `target_id` and `due` (−1 outside a timer). Wait outside SQLite.
    On the first eligible sample call `fire(store, app, token, work, now)`.
    The original due time, head, continuation and timer must still match.
@@ -232,8 +235,9 @@ codec, stage, guard, instrumented guard and Go fixtures, and records source
 trees and binary hashes. The 32-file case digest must be
 `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
 The link map must contain the pinned SQLite implementation and guard.
-The workflow builds the private [consumer](probe), [armed variant](armed)
-and [offline reader](offline), then runs:
+The workflow builds the private [consumer](probe), [armed variant](armed),
+[offline reader](offline) and unmodified [admission probe](../ledger/probe),
+then runs:
 
 ```sh
 python3 -I -B -u engines/blood/transitions/trials.py "$RUNNER_TEMP/blood/engine" conformance/v1
@@ -244,6 +248,22 @@ sync the synthetic input and its replacement, and check real handler bytes
 against SQLite after cleanup. They exercise owner death, a delayed reporter,
 interposed drains and takeovers, isolated damaged copies and a separate
 link with [#526 fault wrappers](../ledger/probe/faults.c).
+The [attempt wrapper](fixtures/attempt.c) relinks the same probe objects
+and selects the transaction by its write. It checks SQLite's `main` and
+`temp` transaction states, then hides a successful COMMIT or an actual
+veto rollback. STARTED and settlement require exact event readback. An
+unreadable proof returns `IO`. Either lost spend outcome forbids delivery.
+The armed probe checks the original frames and receipt at zero and two
+bytes before settling the incomplete reports as started abandonments.
+Other controls vary each reported digest, terminal, exit and transcript,
+move the start clock behind a late fire, and overflow the original due time.
+
+The two profiles use the same app and revision for the cross-read controls.
+Each publishes and admits into its own root, then spills a second admission
+and dies before commit. On clean and hot roots, `strace` must show only
+read-only identity checks by the other profile, with `WRONG_STORE` and
+unchanged files. The matching reader then recovers the original bytes.
+
 An owner-only `strace` follows the actual nonblocking pipe descriptors,
 SQLite's reserved byte and journal deletions. Require one successful
 eight-byte send after the two commits with the reservation still held,

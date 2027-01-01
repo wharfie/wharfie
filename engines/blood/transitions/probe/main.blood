@@ -16,16 +16,18 @@ priv fn publish(root: str, app: stage.Stage, item: ledger.Intent) needs { ledger
     ledger.publish(p, app)?
 }
 
-priv fn admit(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger.Sql, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+priv fn admit(root: str, app: stage.Stage, mode: str, raw: str) needs { ledger.Os, ledger.Sql, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     let _ = ledger.preflight(root, app)?
-    let item = ledger.prepare(app, "check", "check", codec.decode(raw) ?? fail bad())?
+    let name = if mode == "peer" { "peer" } else { "check" }
+    let item = ledger.prepare(app, "check", name, codec.decode(raw) ?? fail bad())?
     publish(root, app, item)?
+    if mode == "publish" { return }
     let store = ledger.open(root, app, true)?
     defer { ledger.close(store) }
     let prior = ledger.observe(store, app)?
     let result = ledger.begin_admission(store, app, item, prior)?
     ledger.commit(store, app, item, result)?
-    let document = ledger.start_json(app, "check", result)?
+    let document = ledger.start_json(app, name, result)?
     std.sys.Stdio.write_out("$document\n")?
 }
 
@@ -97,6 +99,42 @@ priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, repo
     }
 }
 
+// The original transcript and ticket remain available for one exact
+// settlement after each independently inconsistent report is refused.
+priv fn mismatches(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    let original = report.verified ?? fail bad()
+    for i in 0..7 {
+        let copy = report.clone()
+        let proof = original.clone()
+        match i {
+            0 => { proof.start_digest = codec.sha256_hex(proof.start_digest) }
+            1 => { proof.frames_digest = codec.sha256_hex(proof.frames_digest) }
+            2 => { proof.terminal_digest = codec.sha256_hex(proof.terminal_digest) }
+            3 => { proof.terminal = codec.Value.Null }
+            4 => {
+                if report.facts is .Object(fields) {
+                    let changed = fields.clone()
+                    for j in 0..changed.len() {
+                        if changed[j].key == "sha256" {
+                            changed[j].value = codec.Value.String(proof.frames_digest.clone())
+                        }
+                    }
+                    copy.facts = codec.Value.Object(move changed)
+                } else { fail bad() }
+            }
+            5 => { copy.observed.group_exited = false }
+            _ => { copy.bytes.push(0) }
+        }
+        copy.verified = .Some(move proof)
+        try {
+            let _ = ledger.settle(store, app, ticket, copy, now)?
+            fail bad()
+        } catch {
+            e => { if e.code != "INTEGRITY" { fail e } }
+        }
+    }
+}
+
 // Try a fresh guard with a copy after reaping the original, while every
 // durable field still matches STARTED. The new guard must never run the app.
 priv fn duplicate(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error, stage.Error } {
@@ -156,14 +194,15 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
     pause(mode, "prepared")?
     let claim = ledger.claim(store, app, token, work, h, now)?
     pause(mode, "claimed")?
-    let start = ledger.start_attempt(store, app, claim, now)?
+    pause(mode, "backward")?
+    let sample = if mode == "backward" { now - 1 } else { now }
+    let start = ledger.start_attempt(store, app, claim, sample)?
     pause(mode, "started")?
     if mode == "abandon" {
         let _ = ledger.abandon(store, app, start, now)?
         return
     }
-    if !permission(store, app, start, mut h, mode)? { fail bad() }
-    let report = guard.collect(mut h)
+    let report = launch_and_collect(store, app, start, mut h, mode)?
     if mode == "duplicate" { duplicate(store, app, start.clone())? }
     if mode == "delayed" {
         if report.verified is .None { fail bad() }
@@ -172,6 +211,10 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
     if mode == "stale" {
         stale(store, app, start, report, now)?
         pause(mode, "stale")?
+    }
+    if mode == "mismatches" {
+        mismatches(store, app, start, report, now)?
+        pause(mode, "mismatches")?
     }
     let result = ledger.settle(store, app, start, report, now)?
     if !guard.cleanup(mut h) { fail bad() }
@@ -184,7 +227,7 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
     let root = path.to_str() ?? fail bad()
     if args.len() != 2 { fail bad() }
     let mode = args[0]
-    if mode == "admit" { return admit(root, app, args[1])? }
+    if mode == "admit" || mode == "peer" || mode == "publish" { return admit(root, app, mode, args[1])? }
     if mode == "handoff" { return handoff(root, app, args[1])? }
     let value = std.num.parse_u64(args[1]) ?? fail bad()
     let now = value.to_i64()
@@ -206,6 +249,15 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         return
     }
     let token = ledger.observe(store, app)?
+    // Keep the observation across a peer's transaction, or change only
+    // the presented session while retaining the real state and epoch.
+    match mode {
+        "observed" | "observed-acquire" | "observed-drain" | "observed-finish" => { pause(mode, mode)? }
+        "replace-session" | "drain-session" | "finish-session" => {
+            token.session = codec.sha256_hex(token.session)
+        }
+        _ => ()
+    }
     if mode == "spill" {
         // Another process will kill this uncommitted writer after a
         // preopened execution handle actually contends for SHARED.
@@ -220,9 +272,13 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         let timer = ledger.poll_work(store, app, token)?
         ledger.fire(store, app, token, timer, timer.due)?
         once(store, app, token, "duplicate", timer.due)?
-    } else if mode == "acquire" || mode == "replace" || mode == "observed" {
-        pause(mode, "observed")?
-        let epoch: Option<i64> = if mode == "acquire" { .None } else { .Some(token.epoch) }
+    } else if mode == "acquire" || mode == "observed-acquire" || mode == "replace" ||
+        mode == "observed" || mode == "replace-session" || mode == "replace-at" {
+        let epoch: Option<i64> = match mode {
+            "acquire" | "observed-acquire" => .None
+            "replace-at" => .Some(now)
+            _ => .Some(token.epoch)
+        }
         let owner = ledger.acquire_worker(store, app, token, epoch, now)?
         std.sys.Stdio.write_out("${owner.state} ${owner.epoch}\n")?
         if owner.state == "DRAINING" {
@@ -230,9 +286,10 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
             // call keeps this fault probe to exactly one COMMIT.
             if ledger.poll_work(store, app, owner)?.kind != "DRAINING" { fail bad() }
         }
-    } else if mode == "drain" {
+    } else if mode == "drain" || mode == "observed-drain" || mode == "drain-session" {
         ledger.request_drain(store, app, token, now)?
-    } else if mode == "finish" {
+    } else if mode == "finish" || mode == "observed-finish" || mode == "finish-session" || mode == "finish-at" {
+        if mode == "finish-at" { token.epoch = now }
         ledger.finish_drain(store, app, token)?
     } else {
         once(store, app, token, mode, now)?
