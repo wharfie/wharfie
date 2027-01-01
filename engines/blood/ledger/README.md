@@ -30,7 +30,8 @@ single connection per process, scoped to its operation. One start uses:
    before the writer lock. `decision = ledger.begin_admission(store, app, item, prior)?`
    is **pending**. Pass the same arguments and decision to
    `ledger.commit(store, app, item, decision)?` before replying. `abort`
-   discards a pending transaction. `flush` forces pager spill for crash tests.
+   discards a pending transaction. Never commit an aborted decision or
+   resend a write on a lost result. `flush` forces pager spill for crash tests.
 5. For inspect, use `open(root, app, false)` then `ledger.inspect(store, app, name)`.
    Redact `View` explicitly: `Owner.session` is a private capability and
    `admission_digest` a private equality witness. Neither belongs in public
@@ -61,9 +62,16 @@ and external driver are test inputs only.
   inode under the lock. Enumerate from a new file description; accept only
   empty or one owned, single-link 0600 `blood.sqlite3` with its optional
   rollback journal. Unknown members, links and partial bindings fail closed.
+  DELETE can unlink the journal between lookup and `getattr`. On a zero
+  link count from an otherwise valid journal, look up that name again.
+  Only `ENOENT` confirms absence. Check a replacement independently. Four
+  consecutive zero-link observations give `IO`. The main DB always needs
+  exactly one link.
 - [Schema](lib/schema.blood) creates the complete empty database in memory.
-  On first use, write the serialized image to `O_TMPFILE`, sync it, recheck
-  the directory, link once without replacement and sync the directory.
+  On first use, set the `O_TMPFILE` inode to 0600 with `fchmod`, verify
+  owner, type, mode and zero links, write the image and sync it. Recheck
+  the directory and anonymous file, link once without replacement and sync
+  the directory. Leave the caller's umask unchanged.
   Death leaves no name or a complete resumable binding, with no authority.
   The host must support `openat2`, anonymous files, `/proc/self/fd`, directory
   sync and local SQLite locks. There is no fallback to a partial live file.
@@ -71,8 +79,11 @@ and external driver are test inputs only.
   opening it through SQLite. Check the fd and directory entry against the
   enumerated device and inode. Close the fd before SQLite takes POSIX locks:
   closing a second fd for that inode could drop the process's locks. No
-  filesystem connection requests `CREATE`. Reads are query-only; only a
-  verified store with an existing rollback journal permits recovery on read.
+  filesystem connection requests `CREATE`. Only a verified binding permits
+  `SQLITE_OPEN_READWRITE`. Even a reader opened without a journal needs
+  pager recovery if a writer dies before a later snapshot. Set and verify
+  `PRAGMA query_only=ON` for those readers. Preflight never opens a SQLite
+  connection to the file, including when a journal is hot.
   Recheck the binding and DDL through SQLite, DELETE journaling, FULL sync
   and the 1500 ms busy timeout. This assumes private storage shared by
   cooperating processes; it does not authenticate against the owner.
@@ -82,14 +93,17 @@ and external driver are test inputs only.
   New work requires the observed predecessor under the writer lock. Offline
   admission installs the next epoch, inserts all rows and clears the session
   to IDLE in one commit. Live admission keeps the exact ACTIVE session.
-  DRAINING refuses new work. A failed commit ends any remaining transaction
-  and checks durable state in a new snapshot; no blind resend.
+  DRAINING refuses new work. See [commit outcomes](#commit-outcomes).
 - [Authority](lib/authority.blood) retains a unique private session per epoch.
   The bytes compared are the 64 lowercase ASCII hex characters of 32 random
   bytes. The witness hashes precisely that text. The immutable event and
   receipt retain the original admitting bytes separately from the current
-  slot. Ordinary `acquire` has no expected epoch. Under the writer lock,
-  ACTIVE or DRAINING gives `OWNER_ACTIVE` even to a worker that saw IDLE.
+  slot. Ordinary `acquire` has no expected epoch. On a published empty
+  binding, ABSENT has no head against which a worker could release.
+  Return `NOT_FOUND` and preserve epoch 1 for the first offline admission.
+  A retained worker acquisition at epoch 1 gives `INTEGRITY`. Under the
+  writer lock, ACTIVE or DRAINING gives `OWNER_ACTIVE` even to a worker
+  that saw IDLE.
   A changed IDLE predecessor still gives `STALE_EPOCH`. Explicit replacement
   requires the full observed predecessor and exact expected epoch; a change
   from ACTIVE to DRAINING alone makes the observation stale.
@@ -105,10 +119,27 @@ and external driver are test inputs only.
   This deliberately checks the entire small proof store.
 
 SQL, decisions and recovery policy are Blood code. [sqlite.c](lib/sqlite.c)
-adapts SQLite pointer and buffer lifetimes; [linux.c](lib/linux.c) adapts
-Linux calls and structures. The test-only [gate.c](probe/gate.c) wraps `poll`
-and forwards the Unix VFS write calls, reporting only fd, offset and counts
-after success. It neither interprets pages nor decides where to stop.
+adapts SQLite pointers, buffers and a scoped rollback notification;
+[linux.c](lib/linux.c) adapts Linux calls and structures. The test-only
+[gate.c](probe/gate.c) wraps `poll` and forwards the Unix VFS write calls,
+reporting only fd, offset and counts after success. The driver interprets
+the pages and decides where to stop.
+
+### Commit outcomes
+
+The ledger owns its SQLite connection and rollback hook exclusively.
+Around the file-backed `COMMIT` step, the C adapter reports the step result
+and whether SQLite invoked its rollback hook. Blood checks both, the
+transaction state, autocommit and statement finalization.
+
+- A pending writer after `SQLITE_BUSY` is rolled back. An automatic rollback
+  can already have restored autocommit. Either abort forbids acknowledgement,
+  even when a second caller immediately drains the same session.
+- An I/O result with no remaining transaction and no observed rollback
+  requires a fresh verified snapshot. Recheck the store, then the precise
+  immutable event seal for admission or the complete expected owner for
+  an authority change. If readback fails, return an error. Never reapply
+  the transition. An explicit `abort` leaves no writer for `commit`.
 
 ### Why identify the stable prefix?
 
@@ -127,8 +158,12 @@ application and user versions, full catalog (including implicit indexes),
 engine, app, revision, schema ID and READY phase. Skip only header bytes
 24–39 and 92–99: change counter, page count, freelist, version-valid-for
 and last writer version. Check that the final byte of the base image exists.
-No header is rewritten. This is an identity check, not a view of any mutable
-row. The normal locked snapshot still validates the entire history.
+No header is rewritten. The normal locked snapshot validates the entire
+history. An unprovable partial marker or a binding mismatch gives
+`WRONG_STORE`. Once both identity pages match, a missing base tail gives
+`INTEGRITY`. The transient 25/21 growth window still has its entire base.
+Storage errors on open, stat or `pread` give `IO`. SQLite `CORRUPT` (11)
+and `NOTADB` (26) give `INTEGRITY` at prepare as well as step.
 
 The format forbids DDL, VACUUM, auto-vacuum and binding changes after
 publication. A future format must prove its own stable layout. The Python
@@ -150,6 +185,7 @@ On a fresh GitHub-hosted Ubuntu 24.04 x64 runner with Clang/LLD 18 and
 bash engines/blood/ledger/build.sh "$RUNNER_TEMP/blood"
 python3 -I engines/blood/codec/checks.py "$RUNNER_TEMP/blood/vectors" conformance/v1
 python3 -I -u engines/blood/ledger/trials.py "$RUNNER_TEMP/blood/engine" conformance/v1
+python3 -I -B -u engines/blood/ledger/holds.py "$RUNNER_TEMP/blood/engine" conformance/v1
 ```
 
 [trials.py](trials.py) stages real native files, independently computes the
@@ -163,6 +199,23 @@ independent stale epoch/session/head/cursor controls and damaged rows.
 Completion order never determines the winner. Temporary files and witnesses
 stay on the runner. The cross-engine first-use race and STARTED reporter
 cuts require the integrated two-engine gate.
+
+[The focused controls](holds.py) use the ordinary probe for reader lifetime,
+publication, absent acquisition, truncation, explicit abort and index damage.
+For index damage, two consumers capture ACTIVE 2 and its head, then close
+their connections. Change one byte on the `eligible` leaf and compare every
+table by a full scan. `quick_check` still passes. On fresh connections call
+`ready` and `release` directly so a preliminary `inspect` cannot mask either
+result. Require `INTEGRITY` and an unchanged store.
+
+Only a second test executable links [the fault wrappers](probe/faults.c).
+It reuses the compiled objects recorded by LLD and has its own measured
+payload. The driver checks ordinary admission and readback before injecting
+faults. Its private pipe carries only boundary markers. A real SHARED lock
+holds off COMMIT until SQLite reports BUSY. A separate commit hook veto
+forces SQLite's own rollback. Exercise both the native constraint result and
+a simulated lost result. For comparison, suppress the return from a successful
+COMMIT and require a new snapshot, integrity check and decision lookup.
 
 ### Regression evidence on pinned SQLite
 
@@ -196,3 +249,23 @@ cuts require the integrated two-engine gate.
   All entry points refused the change, including pending offline and live
   commits. The same connection could immediately read a new snapshot.
   The original receipt and session digest still matched on reopen.
+- [Review hold](https://github.com/wharfie/wharfie/pull/526#issuecomment-8289284544):
+  at `1e880006`, [push](https://github.com/wharfie/wharfie/actions/runs/53190537843/job/164714636774)
+  and [PR](https://github.com/wharfie/wharfie/actions/runs/53190543577/job/164714654141)
+  reproduced 16 failures against unchanged library `c2b82a18`. Readers
+  opened before journal creation returned `IO` after writer death. A real
+  unlink gave `WRONG_STORE`; restrictive masks left the anonymous file
+  0400 or 0000. Ordinary acquisition from ABSENT succeeded. Storage,
+  truncation and prepare failures had incorrect error codes. After rollback
+  and a competing drain of the same session, both drainers reported success.
+  Index-only damage and successful COMMIT with lost status already passed.
+- [Corrected push](https://github.com/wharfie/wharfie/actions/runs/53191251598/job/164716906835)
+  and [PR](https://github.com/wharfie/wharfie/actions/runs/53191259871/job/164716935473)
+  at `feb7756e` passed the original suite and 29 focused controls with
+  library `d24e87b4` and stage `64fc7ae2`. The same IDLE 1 and ACTIVE 2
+  handles recovered the exact prior image. The DB and later hot journal
+  were 0600 under masks 0277, 0777 and 0000. Only the second drainer
+  acknowledged. Successful commits with lost status on start, acquisition
+  and drain required verified readback; a second I/O failure returned `IO`
+  without repeating the write. The current suite also runs the direct
+  index calls and retains the native veto result in both rollback races.
