@@ -15,10 +15,10 @@ use std::{
 
 const VERSION: &str = "rust-portable-1";
 const WAIT: Duration = Duration::from_secs(5);
-// Earlier draft databases cannot prove which drainer won. Reject them
-// during the read-only ownership check rather than inventing receipts.
+// Earlier drafts lack private admission nonces. Reject them during
+// the read-only ownership check; never synthesize receipts.
 const SCHEMA_EXTENSION: &str = "
-    PRAGMA user_version=102;
+    PRAGMA user_version=103;
     PRAGMA application_id=1464881744;
     CREATE TABLE binding(
         slot INTEGER PRIMARY KEY CHECK(slot=1), identity TEXT NOT NULL
@@ -337,7 +337,7 @@ fn preview_rollback(dir: &Path, id: &Identity, record: &Value) -> Result<bool> {
 fn bound(db: &Connection, id: &Identity) -> Result<()> {
     let matches: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM binding, pragma_application_id, pragma_user_version
-         WHERE application_id=1464881744 AND user_version=102 AND identity=?1 AND slot=1
+         WHERE application_id=1464881744 AND user_version=103 AND identity=?1 AND slot=1
          AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='drain_requests')
          AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_releases'))",
         [identity(id).to_string()],
@@ -564,6 +564,139 @@ mod tests {
     }
 
     #[test]
+    fn an_older_store_cannot_prove_which_admission_committed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, store, _) = active_store(root.path())?;
+        store.0.execute_batch("PRAGMA user_version=102")?;
+        let error = check(&store.0, &d.id).unwrap_err();
+        let refusal = error.downcast_ref::<Refusal>();
+        assert!(matches!(refusal, Some(Refusal::Store)));
+        Ok(())
+    }
+
+    #[test]
+    fn offline_epoch_exhaustion_is_not_a_stale_start() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, _) = active_store(root.path())?;
+        store.0.execute(
+            "UPDATE authority SET epoch=?1,mode='IDLE',session=NULL",
+            [codec::MAX],
+        )?;
+        let request = d.request("new", "check", Value::Null)?;
+        let error = admit(&mut store, &d, "new", request).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        assert!(History::load(&store.0, &d, "new")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn same_millisecond_admissions_cannot_confirm_each_others_commit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+        let stage = |tx: &rusqlite::Transaction<'_>| -> Result<History> {
+            let request = d.request("live", "check", json!({"path":"/input"}))?;
+            let mut h = History::new("live", request, &d)?;
+            save_request(tx, &h.run)?;
+            h.publish(tx, active.admission(tx, &d.id)?, &[], active.row.epoch, 7)?;
+            Ok(h)
+        };
+        // A shared reader forces an explicit BUSY rollback. No readback
+        // may convert that failure to a successful creation.
+        let read = peer.transaction()?;
+        assert!(Authority::read(&read, &d.id)? == active);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut lost = stage(&tx)?;
+        assert_busy_abort(commit_admission(tx, &d, &mut lost).unwrap_err());
+        assert!(store.0.is_autocommit());
+        assert!(History::load(&read, &d, "live")?.is_none());
+        drop(read);
+
+        // Complete the transactions behind the handles so COMMIT reports
+        // an error in autocommit mode. Another writer wins before readback.
+        let first = store.0.transaction_with_behavior(Immediate)?;
+        let mut rolled_back = stage(&first)?;
+        first.execute_batch("ROLLBACK")?;
+        let second = peer.transaction_with_behavior(Immediate)?;
+        let mut winner = stage(&second)?;
+        second.execute_batch("COMMIT")?;
+        assert_eq!(rolled_back.data, winner.data);
+        assert_ne!(rolled_back.chain, winner.chain);
+        let error = commit_admission(first, &d, &mut rolled_back).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        active.acquire(&tx)?;
+        commit(tx, &d.id, None)?;
+        commit_admission(second, &d, &mut winner)?;
+        let actual = checked(&store.0, &d, "live")?;
+        assert_eq!(actual.chain, winner.chain);
+        assert_ne!(actual.chain, lost.chain);
+        let reply = admit(&mut store, &d, "live", winner.run.request)?;
+        assert_eq!(reply["replayed"], true);
+        let receipt: String = store.0.query_row(
+            "SELECT json_extract(private,'$.nonce') FROM events WHERE name='live' AND seq=1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(receipt.len(), 32);
+        assert!(!actual.data.to_string().contains(&receipt));
+        assert!(!reply.to_string().contains(&receipt));
+        // Matching seal columns alone cannot validate damaged private bytes.
+        store.0.execute(
+            "UPDATE events SET private=json_remove(private,'$.nonce') WHERE name='live'",
+            [],
+        )?;
+        let read = store.0.transaction()?;
+        assert!(confirm_admission(&read, &d, &actual).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admission_readback_preserves_the_creator_after_drain_and_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let offline = checked(&store.0, &d, "run")?;
+        assert_eq!(offline.data["receipt"]["admissionEpoch"], 1);
+        let request = d.request("live", "check", json!({"path":"/input"}))?;
+        assert_eq!(admit(&mut store, &d, "live", request)?["replayed"], false);
+        let live = checked(&store.0, &d, "live")?;
+        assert_eq!(live.data["receipt"]["admissionEpoch"], active.row.epoch);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        active.transition(&tx, "DRAINING")?;
+        let draining = Authority::read(&tx, &d.id)?;
+        commit_checked(tx, &d.id, None, Some(&active))?;
+        let read = store.0.transaction()?;
+        for h in [&offline, &live] {
+            assert_eq!(confirm_admission(&read, &d, h)?.chain, h.chain);
+        }
+        drop(read);
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        stage_release(&tx, &draining)?;
+        commit_checked(tx, &d.id, None, Some(&draining))?;
+        let read = store.0.transaction()?;
+        let idle = Authority::read(&read, &d.id)?;
+        assert!(idle.row.is_idle());
+        assert_eq!(confirm_admission(&read, &d, &live)?.chain, live.chain);
+        drop(read);
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let next = idle.acquire(&tx)?;
+        commit(tx, &d.id, None)?;
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut current = checked(&tx, &d, "run")?;
+        let claim = Change::Claim { nonce: nonce(&tx)? };
+        current.publish(&tx, claim, &[], next.row.epoch, 10)?;
+        commit(tx, &d.id, Some(&current))?;
+        let read = store.0.transaction()?;
+        let confirmed = confirm_admission(&read, &d, &offline)?;
+        assert_eq!(confirmed.status(), "CLAIMED");
+        assert_eq!(confirmed.data["receipt"], offline.data["receipt"]);
+        assert_eq!(confirm_admission(&read, &d, &live)?.chain, live.chain);
+        Ok(())
+    }
+
+    #[test]
     fn a_busy_drain_cannot_borrow_a_competitors_transition_or_release() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (d, mut store, active) = active_store(root.path())?;
@@ -710,8 +843,22 @@ mod tests {
         assert!(confirm(&read, &d.id, &other, Some(&winner)).is_err());
         assert_eq!(checked(&read, &d, "run")?.run.seq, 2);
         drop(read);
+
         let tx = store.0.transaction_with_behavior(Immediate)?;
-        let replacement = active.acquire(&tx)?;
+        active.transition(&tx, "DRAINING")?;
+        let draining = Authority::read(&tx, &d.id)?;
+        commit_checked(tx, &d.id, None, Some(&active))?;
+        let read = peer.transaction()?;
+        confirm(&read, &d.id, &active, None)?;
+        confirm(&read, &d.id, &active, Some(&winner))?;
+        assert!(confirm(&read, &d.id, &active, Some(&lost)).is_err());
+        assert!(confirm(&read, &d.id, &other, Some(&winner)).is_err());
+        drop(read);
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let replacement = draining.acquire(&tx)?;
+        let mut claim = checked_for(&tx, &d, "run", &draining)?;
+        claim.publish(&tx, Change::Abandon, &[], replacement.row.epoch, 2)?;
         commit(tx, &d.id, None)?;
         let read = peer.transaction()?;
         confirm(&read, &d.id, &replacement, None)?;
@@ -721,38 +868,89 @@ mod tests {
         Ok(())
     }
 
+    fn start_attempt(store: &mut Ledger, d: &Descriptor, epoch: i64) -> Result<(History, Value)> {
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut h = checked(&tx, d, "run")?;
+        h.publish(&tx, Change::Claim { nonce: nonce(&tx)? }, &[], epoch, 1)?;
+        commit(tx, &d.id, Some(&h))?;
+        let start = h.start()?;
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let change = Change::Start {
+            start: start.clone(),
+        };
+        h.publish(&tx, change, &[], epoch, 2)?;
+        commit(tx, &d.id, Some(&h))?;
+        Ok((h, start))
+    }
+
+    fn settle_attempt(
+        store: &mut Ledger,
+        h: &mut History,
+        start: &Value,
+        reply: &Value,
+    ) -> Result<()> {
+        let mut bytes = Vec::new();
+        for frame in [start, reply] {
+            codec::write(&mut bytes, &codec::canonical(frame))?;
+        }
+        let exit = json!({"leaderExitCode":0,"groupExited":true,
+            "stdoutEnded":true,"reporterStopped":true});
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        h.publish(&tx, Change::Settle { exit }, &bytes, h.run.epoch, 3)?;
+        commit(tx, &store.1, Some(h))
+    }
+
+    #[test]
+    fn drain_after_start_or_settlement_still_allows_the_worker_to_release() -> Result<()> {
+        for outstanding in [true, false] {
+            let root = tempfile::tempdir()?;
+            let (d, mut store, active) = active_store(root.path())?;
+            let (mut h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
+            let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+                "attemptId":start["attemptId"],"type":"completed","result":"ok"});
+            if !outstanding {
+                settle_attempt(&mut store, &mut h, &start, &reply)?;
+            }
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            active.transition(&tx, "DRAINING")?;
+            let draining = Authority::read(&tx, &d.id)?;
+            commit_checked(tx, &d.id, None, Some(&active))?;
+
+            let read = store.0.transaction()?;
+            confirm(&read, &d.id, &active, Some(&h))?;
+            if outstanding {
+                require_current(&read, &h.run, &d.id.revision_id)?;
+                assert_eq!(checked(&read, &d, "run")?.run.start_frame()?, start);
+            }
+            drop(read);
+            if outstanding {
+                settle_attempt(&mut store, &mut h, &start, &reply)?;
+            }
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            assert_eq!(checked(&tx, &d, "run")?.status(), "WAITING");
+            stage_release(&tx, &draining)?;
+            commit_checked(tx, &d.id, None, Some(&draining))?;
+            let read = store.0.transaction()?;
+            let idle = Authority::read(&read, &d.id)?;
+            assert!(idle.row.is_idle() && active.released(&read, &idle)?);
+            assert!(confirm(&read, &d.id, &active, Some(&h)).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_verified_protocol_failure_cannot_be_relabelled_as_application_failure() -> Result<()> {
         for (kind, disposition) in [("failed", "FAILED"), ("protocol-failed", "PROTOCOL_FAILED")] {
             let root = tempfile::tempdir()?;
             let (d, mut store, active) = active_store(root.path())?;
-            let epoch = active.row.epoch;
-            let tx = store.0.transaction_with_behavior(Immediate)?;
-            let mut h = checked(&tx, &d, "run")?;
-            h.publish(&tx, Change::Claim { nonce: nonce(&tx)? }, &[], epoch, 1)?;
-            commit(tx, &d.id, Some(&h))?;
-            let start = h.start()?;
-            let tx = store.0.transaction_with_behavior(Immediate)?;
-            let change = Change::Start {
-                start: start.clone(),
-            };
-            h.publish(&tx, change, &[], epoch, 2)?;
-            commit(tx, &d.id, Some(&h))?;
+            let (mut h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
 
             // Ledger fixture: vary only the terminal tag. The public triple
             // is identical, so verifying that triple alone loses information.
             let error = json!({"code":"probe","name":"Probe","message":"failed","details":{}});
             let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
                 "attemptId":start["attemptId"],"type":kind,"error":error});
-            let mut bytes = Vec::new();
-            for frame in [&start, &reply] {
-                codec::write(&mut bytes, &codec::canonical(frame))?;
-            }
-            let exit = json!({"leaderExitCode":0,"groupExited":true,
-                "stdoutEnded":true,"reporterStopped":true});
-            let tx = store.0.transaction_with_behavior(Immediate)?;
-            h.publish(&tx, Change::Settle { exit }, &bytes, epoch, 3)?;
-            commit(tx, &d.id, Some(&h))?;
+            settle_attempt(&mut store, &mut h, &start, &reply)?;
             let retained = checked(&store.0, &d, "run")?;
             assert_eq!(retained.data["cursor"]["disposition"], disposition);
             let output = read(&mut store, &d, "run", true)?;

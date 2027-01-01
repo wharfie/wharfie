@@ -113,12 +113,20 @@ admission retains the original store, epoch and session; the current
 session clears on IDLE. Fresh admission under ACTIVE uses that epoch and
 session; DRAINING refuses new admissions. Worker release records the exact
 epoch and session digest in `worker_releases` in the IDLE transaction.
-Use fresh roots for private SQLite `user_version` 102 (`rust-portable-1`).
+Use fresh roots for private SQLite `user_version` 103 (`rust-portable-1`).
 Revision 101 lacks `drain_requests`. A known rollback fails; readback of
 an ambiguous drain also checks the exact request nonce and predecessor.
 A paused drainer can therefore confirm its own release even after later
 acquisitions. Direct takeover of DRAINING returns `4 STALE_EPOCH` to that
 drainer. Offline admission never writes a worker release.
+
+Revision 102 lacks the private nonce sealed into each new `Admit` event.
+For an ambiguous `start`, verify the seal of event 1 and replay the current
+cursor in one snapshot, even after drain or takeover. Competing transactions
+for the same request in the same millisecond have different nonces. Worker
+readback still requires the same epoch and session. A move from RUNNING to
+DRAINING preserves both so the worker can finish supervision and release to
+IDLE.
 
 `ledger/portable/root.rs` checks the whole binding and takes a locked
 read-only SQLite snapshot. Recheck a deleted and republished journal;

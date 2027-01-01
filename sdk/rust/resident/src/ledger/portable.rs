@@ -89,6 +89,17 @@ impl Authority {
         })
     }
 
+    fn admission(&self, db: &Connection, id: &Identity) -> Result<Change> {
+        ensure!(self.row.mode == "RUNNING", Refusal::Active);
+        // Concurrent starts may share the entire request, session and
+        // clock sample. Seal a fresh identity in event one's private bytes.
+        Ok(Change::Admit {
+            store: root::identity(id),
+            session: self.session.clone().context(Refusal::Integrity)?,
+            nonce: nonce(db)?,
+        })
+    }
+
     fn transition(&self, db: &Connection, mode: &str) -> Result<()> {
         let session = if mode == "IDLE" {
             None
@@ -126,6 +137,7 @@ impl Authority {
 
     fn draining(&self, state: &Self) -> bool {
         state.row.epoch == self.row.epoch
+            && state.row.revision == self.row.revision
             && state.session == self.session
             && state.row.mode == "DRAINING"
     }
@@ -169,9 +181,8 @@ impl Authority {
     }
 }
 
-// On an ambiguous COMMIT never repeat a mutation or release an application
-// on the strength of an in-memory claim. Compare the durable session and
-// the exact sealed decision in one fresh snapshot.
+// A worker still needs its session after an ambiguous commit. A submitter
+// only needs proof that its own immutable admission won.
 fn commit(tx: rusqlite::Transaction<'_>, id: &Identity, head: Option<&History>) -> Result<()> {
     commit_checked(tx, id, head, None)
 }
@@ -200,6 +211,18 @@ fn commit_checked(
         }
         None => None,
     };
+    commit_or_confirm(tx, |read| {
+        if let Some(owner) = draining {
+            return confirm_drain(read, id, owner, request.as_deref());
+        }
+        confirm(read, id, &expected, head)
+    })
+}
+
+fn commit_or_confirm(
+    tx: rusqlite::Transaction<'_>,
+    confirm: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
     if let Err(error) = tx.execute_batch("COMMIT") {
         if !tx.is_autocommit() {
             // BUSY can leave the transaction open. Once we abort it, no
@@ -208,12 +231,38 @@ fn commit_checked(
             return Err(error).context(Refusal::Io);
         }
         let read = tx.unchecked_transaction()?;
-        if let Some(owner) = draining {
-            return confirm_drain(&read, id, owner, request.as_deref());
-        }
-        confirm(&read, id, &expected, head)?;
+        return confirm(&read);
     }
     Ok(())
+}
+
+fn require_seal(db: &Connection, h: &History) -> Result<()> {
+    let present = db
+        .prepare("SELECT 1 FROM events WHERE name=?1 AND seq=?2 AND chain=?3")?
+        .exists(params![h.run.name(), h.run.seq, h.chain])?;
+    ensure!(present, Refusal::Io);
+    Ok(())
+}
+
+fn confirm_admission(db: &Connection, d: &Descriptor, original: &History) -> Result<History> {
+    let current = Authority::read(db, &d.id)?;
+    ensure!(original.run.seq == 1, Refusal::Integrity);
+    require_seal(db, original)?;
+    // Replay verifies the private nonce under the original seal. Return
+    // the cursor from this same snapshot even if work has advanced.
+    checked_for(db, d, original.run.name(), &current).context(Refusal::Integrity)
+}
+
+fn commit_admission(
+    tx: rusqlite::Transaction<'_>,
+    d: &Descriptor,
+    admitted: &mut History,
+) -> Result<()> {
+    Authority::read(&tx, &d.id)?.check_history(admitted)?;
+    commit_or_confirm(tx, |read| {
+        *admitted = confirm_admission(read, d, admitted)?;
+        Ok(())
+    })
 }
 
 // A drainer needs its own request receipt; a releasing worker needs the
@@ -256,14 +305,14 @@ fn confirm(
     if actual.row.epoch > owner.row.epoch {
         bail!(Refusal::Stale);
     }
-    ensure!(&actual == owner, Refusal::Io);
+    // A drain can win just after COMMIT. The same worker must finish
+    // an outstanding guard or abandon a claim before releasing to IDLE.
+    ensure!(
+        &actual == owner || (owner.row.mode == "RUNNING" && owner.draining(&actual)),
+        Refusal::Io
+    );
     if let Some(h) = head {
-        let present: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE name=?1 AND seq=?2 AND chain=?3)",
-            params![h.run.name(), h.run.seq, h.chain],
-            |r| r.get(0),
-        )?;
-        ensure!(present, Refusal::Io);
+        require_seal(db, h)?;
     }
     Ok(())
 }
@@ -316,19 +365,21 @@ pub(crate) fn admit(
         h
     } else {
         let offline = prior.row.is_idle();
-        let acting = if offline { prior.acquire(&tx)? } else { prior };
-        ensure!(acting.row.mode == "RUNNING", Refusal::Active);
+        // Start supplies no expected epoch. Failure to reserve or close
+        // its offline epoch under the writer lock is a storage failure.
+        let acting = if offline {
+            prior.acquire(&tx).context(Refusal::Io)?
+        } else {
+            prior
+        };
+        let admission = acting.admission(&tx, &d.id)?;
         let epoch = acting.row.epoch;
         let mut h = History::new(name, request, d)?;
         save_request(&tx, &h.run)?;
         let time = now()?;
-        let admission = Change::Admit {
-            store: root::identity(&d.id),
-            session: acting.session.clone().context(Refusal::Integrity)?,
-        };
         h.publish(&tx, admission, &[], epoch, time)?;
         if offline {
-            acting.transition(&tx, "IDLE")?;
+            acting.transition(&tx, "IDLE").context(Refusal::Io)?;
         }
         #[cfg(all(feature = "portable-test", debug_assertions))]
         control::hit(
@@ -339,7 +390,7 @@ pub(crate) fn admit(
             time,
             &[],
         )?;
-        commit(tx, &d.id, Some(&h))?;
+        commit_admission(tx, d, &mut h)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         control::hit(
             "admission-committed",
