@@ -64,7 +64,8 @@
         "swapped-history",
         "projection-drift",
         "session-drift",
-        "reset-dispatch"
+        "reset-dispatch",
+        "mixed-admission"
       ]
     },
     "local.v1": {
