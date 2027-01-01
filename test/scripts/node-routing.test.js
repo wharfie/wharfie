@@ -149,6 +149,7 @@ describe('Node orchestration review', () => {
       JSON.stringify(source),
       source.replace('it(', 'test.skip('),
       `describe.skip('group', () => { ${source} });`,
+      `describe.each(rows)('group', () => { ${source} });`,
       `${source}\ntest.only('other', () => run());`,
       `${source}\ndescribe.each(rows)('suite', () => { test.only('other', run); });`,
       `${source}\ndescribe('suite', () => { it.concurrent.only('other', run); });`,
@@ -190,7 +191,20 @@ describe('Node orchestration review', () => {
     expect(() => check(`describe('new', () => { ${source} });`)).toThrow(
       /regression/,
     );
+    base.set(old, `describe.each(rows)('suite', (a) => { ${source} });`);
+    expect(() => check(source)).toThrow(/regression/);
+    base.set(old, source.replace('it(', 'test.each(rows)('));
+    expect(() => check(source)).toThrow(/regression/);
     expect(check(source.replace('stale', 'olderEpoch'))).toBe('maintenance');
+  });
+
+  it('ignores reflow commas without dropping sparse array elements', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    const before = source.replace('stale', '\n  { keys: [stale,], },\n');
+    const head = source.replace('stale', '{ keys: [stale] }');
+    expect(() => route(paths, maintenance, head, before)).toThrow(/regression/);
+    const sparse = head.replace('[stale]', '[stale,,]');
+    expect(route(paths, maintenance, sparse, before)).toBe('maintenance');
   });
 
   it('preserves meaningful whitespace in regression inputs', () => {
@@ -219,6 +233,8 @@ describe('Node orchestration review', () => {
 
   it('includes code outside src and leaves documentation alone', () => {
     expect(() => route(['sdk/js/index.ts'], '')).toThrow(/Behavior/);
+    for (const ext of ['jsx', 'tsx'])
+      expect(() => route([`examples/adapter.${ext}`], '')).toThrow(/Behavior/);
     expect(() =>
       route(['scripts/helper.js'], 'Node-Behavior: feature'),
     ).toThrow(/engines/);

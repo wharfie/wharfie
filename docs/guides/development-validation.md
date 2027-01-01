@@ -54,10 +54,11 @@ checks can themselves change in the PR. Review those diffs, the bootstrap
 and the [routing evidence](../agents/node-review.md) independently.
 
 Keep the oracle and its local helpers in `conformance/`. The layout check
-also covers `test/scripts/portable-contract.test.js`: JS/TS may use Node
-built-ins, reviewed Jest/Ajv imports and in-tree conformance modules. For
-Python, Go, Rust, Blood and C, it flags common literal imports, includes
-and paths to Wharfie implementations. Review aliases, search paths,
+also covers `test/scripts/portable-contract.test.js`: JS/TS (including
+JSX/TSX) may use Node built-ins, reviewed Jest/Ajv imports and in-tree
+conformance modules. For Python, Go, Rust, Blood and C, it flags imports, includes
+and paths to Wharfie implementations, including tracked Python namespace
+submodules and Go import and require blocks. Review aliases, search paths,
 generated code, dynamic loads, linked libraries and subprocesses yourself.
 Exercise engines through public commands and the wire. Never derive
 expected answers from a host, SDK, serializer or engine. Keep downloaded
