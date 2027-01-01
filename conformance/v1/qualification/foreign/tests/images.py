@@ -45,7 +45,7 @@ def rust(db, a, body):
     db.executescript("""
         PRAGMA page_size=4096;
         PRAGMA application_id=1464881744;
-        PRAGMA user_version=102;
+        PRAGMA user_version=103;
         CREATE TABLE destination(slot,store_id);
         CREATE TABLE runs(name TEXT PRIMARY KEY,request);
         CREATE TABLE authority(slot INTEGER PRIMARY KEY,revision,epoch,mode,owner,session);
@@ -75,7 +75,7 @@ def rust(db, a, body):
     db.execute("INSERT INTO runs VALUES('check',?)", (encode(request),))
     event = dict(sequence=1, transaction=1, type="ADMITTED", observedAtUnixMs=123,
                  epoch=1, stepId="capture", stepIndex=0, body=body)
-    private = dict(action="Admit", session="a"*32, store=store)
+    private = dict(action="Admit", session="a"*32, nonce="b"*32, store=store)
     db.execute("INSERT INTO events VALUES('check',1,1,0,123,?,?,X'','sample')",
                (encode(event), encode(private)))
     current = dict(status="READY", runStatus="RUNNING", invocationStatus="RUNNABLE",

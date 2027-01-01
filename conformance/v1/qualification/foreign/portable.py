@@ -98,7 +98,7 @@ def catalog(db, occupied, empty, indexes):
 
 def rust(db, marker, a, schema):
     require(one(db, "PRAGMA application_id") == (1464881744,)
-            and one(db, "PRAGMA user_version") == (102,), "Rust version")
+            and one(db, "PRAGMA user_version") == (103,), "Rust version")
     digest = catalog(db, {"binding", "authority", "runs", "events", "pending", "projections"},
                      {"destination", "deliveries", "writers", "cancellations",
                       "drain_requests", "worker_releases"},
@@ -122,8 +122,11 @@ def rust(db, marker, a, schema):
     require(row[:4] == ("check", 1, 1, 0) and row[7] == b""
             and event == dict(sequence=1, transaction=1, type="ADMITTED", observedAtUnixMs=row[4],
                               stepId="capture", stepIndex=0, epoch=1, body=a.body)
+            and set(private) == {"action", "store", "session", "nonce"}
             and private["action"] == "Admit" and private["store"] == a.store
-            and re.fullmatch("[0-9a-f]{32}", private["session"]), "Rust admission")
+            and all(type(private[k]) is str and re.fullmatch("[0-9a-f]{32}", private[k])
+                    for k in ("session", "nonce"))
+            and private["session"] != private["nonce"], "Rust admission")
     name, raw, chain = one(db, "SELECT name,data,chain FROM projections")
     data = decode(raw)
     receipt = dict(a.body, admissionEpoch=1, admissionSessionDigest=sha(private["session"].encode()))

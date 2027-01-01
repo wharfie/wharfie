@@ -155,7 +155,9 @@ class Producer(unittest.TestCase):
             a = Admission(**values)
             bad = ["UPDATE authority SET epoch=2", "DELETE FROM events", "PRAGMA user_version=1"]
             if a.engine == "rust":
-                bad += ["UPDATE pending SET phase='STARTED'", "UPDATE binding SET identity='{}'",
+                bad += ["PRAGMA user_version=102", "UPDATE events SET private=json_remove(private,'$.nonce')",
+                        "UPDATE events SET private=json_set(private,'$.nonce',json_extract(private,'$.session'))",
+                        "UPDATE pending SET phase='STARTED'", "UPDATE binding SET identity='{}'",
                         "UPDATE events SET private='{}'", "UPDATE runs SET name='other'",
                         "INSERT INTO worker_releases VALUES(1)"]
             else:
