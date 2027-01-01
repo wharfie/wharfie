@@ -75,8 +75,9 @@ def attached_exit(fd, app, raw, *, rejected=False):
     expected = dict(pid=app.pid, status=0, sent=start, received=len(raw)-start,
                     empty=True, truncated=False, sha256=sha(raw),
                     groupExited=True, stdoutEnded=True, adopted=0, killed=0,
-                    signalled=0, cleaned=True, sweep=False)
-    times = ("released", "exit", "eof", "rejected", "term", "kill", "groupAt", "shutdownBy")
+                    signalled=0, cleaned=True, sweep=False, direct="0", directResult=0)
+    times = ("released", "grantUpper", "exit", "eof", "rejected", "detected",
+             "terminalFrom", "terminalSeen", "term", "kill", "groupAt", "shutdownBy")
     flags = ("group", "ended", "eligible", "forced")
     results = ("termResult", "killResult")
     require(facts.keys() == expected.keys() | set(times + flags + results), rule)
@@ -90,8 +91,18 @@ def attached_exit(fd, app, raw, *, rejected=False):
         require(type(value) is str and re.fullmatch("0|[1-9][0-9]{0,18}", value)
                 and int(value) < 1 << 63, rule)
     release = int(facts["released"])
-    require(0 < release <= int(facts["exit"]) <= int(facts["groupAt"])
-            and release <= int(facts["eof"]) and (facts["rejected"] != "0") == rejected, rule)
+    upper, end = int(facts["grantUpper"]), int(facts["shutdownBy"])
+    require(0 < release <= upper < release + 500_000_000
+            and upper <= int(facts["exit"]) <= int(facts["groupAt"]) < end
+            and upper <= int(facts["eof"]) < end, rule)
+    # In the effect trials parsing stops at the first rejected request.
+    # The second frame remains part of the physical record only.
+    if rejected:
+        require(upper <= int(facts["rejected"]) <= int(facts["detected"]) < end
+                and facts["terminalFrom"] == facts["terminalSeen"] == "0", rule)
+    else:
+        require(facts["rejected"] == facts["detected"] == "0"
+                and upper <= int(facts["terminalFrom"]) <= int(facts["terminalSeen"]) < end, rule)
     # group and ended are confirmations for settlement. Withholding group
     # confirmation leaves the physical groupExited observation intact.
     require(not facts["eligible"] or (facts["group"] and facts["ended"]
