@@ -67,8 +67,12 @@ func main() {
 		request["effectId"], request["capability"], request["operation"] = "effect-1", "store", "write"
 		request["input"], request["requestedReplayProperties"] = map[string]any{}, []string{"idempotent"}
 		send(encode(request))
-	case "terminal":
+	case "late", "terminal":
 		send(encode(terminal))
+		if variant == "late" {
+			time.Sleep(5150 * time.Millisecond)
+			return
+		}
 	case "logs":
 		for i := 1; i <= 5; i++ {
 			log := base("log", i)
