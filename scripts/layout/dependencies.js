@@ -326,7 +326,10 @@ function checkPortableImports(file, text, files, report) {
         .map((part) => part.trim().split(/\s/u)[0])
         .filter(Boolean);
       for (const part of (m[1] ?? m[3]).split(',')) {
-        const name = part.trim().replace(/\s*\.\s*/gu, '.').split(/\s/u)[0];
+        const name = part
+          .trim()
+          .replace(/\s*\.\s*/gu, '.')
+          .split(/\s/u)[0];
         const dots = /^\.+/u.exec(name)?.[0].length ?? 0;
         const base = dots ? '../'.repeat(dots - 1) + './' : '';
         check(base + name.slice(dots), m.index, false, members);
