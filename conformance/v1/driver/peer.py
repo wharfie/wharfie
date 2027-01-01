@@ -303,34 +303,96 @@ def emit(kind, **fields):
     sys.stdout.flush()
 
 
+def binding():
+    return dict(appId=spec["contract"]["appId"], revisionId=revision,
+                engine=spec["engine"], schema="peer-1")
+
+
 def load():
+    names = {p.name for p in root.iterdir()}
+    if not names:
+        return dict(observationVersion=1, store=None, authority=None, runs=[], work=[], holds=[])
     path = root / "peer"
-    if path.exists():
-        db = json.loads(path.read_bytes())
+    if "peer" not in names or path.is_symlink() or not path.is_file():
+        fail(5, "WRONG_STORE")
+    try:
+        db = json.loads(path.read_bytes(), object_pairs_hook=pairs)
         if FAULT == "stored-effect":
             db.pop("undisclosed", None)
-        if db["store"]["engine"] != spec["engine"] or db["store"]["revisionId"] != revision:
+    except ValueError:
+        fail(5, "WRONG_STORE")
+    if (not isinstance(db, dict) or db.get("store") != binding() or db.get("observationVersion") != 1
+            or set(db) != {"observationVersion", "store", "authority", "runs", "work", "holds"}):
+        fail(5, "WRONG_STORE")
+    runs = db["runs"]
+    if (not isinstance(runs, list) or len(runs) > 1
+            or (runs and (not isinstance(runs[0], dict) or not isinstance(runs[0].get("attempts"), list)))
+            or (not runs and (db["authority"] is not None or db["work"] != [] or db["holds"] != []))):
+        fail(5, "WRONG_STORE")
+    # This membership check covers publication and offline READY. A live
+    # guard can have additional private files, including transient ones.
+    if not runs or not runs[0]["attempts"]:
+        allowed = {"peer", "next"}
+        if FAULT == "always-second-store":
+            allowed.add("unexpected")
+        if names - allowed:
             fail(5, "WRONG_STORE")
-        return db
-    return dict(observationVersion=1, store=None, authority=None, runs=[], work=[], holds=[])
+    return db
+
+
+@contextmanager
+def initialization():
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not os.path.samestat(os.fstat(fd), root.lstat()):
+            fail(5, "WRONG_STORE")
+        yield
+    finally:
+        os.close(fd)
+
+
+def save(raw, temporary):
+    with temporary.open("xb") as output:
+        # Keep the successor inode locked through directory sync too.
+        fcntl.flock(output, fcntl.LOCK_EX)
+        output.write(raw)
+        output.flush()
+        os.fsync(output.fileno())
+        os.replace(temporary, root / "peer")
+        directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 @contextmanager
 def writer():
-    directory = os.open(root, os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        data = load()
-        yield data
-        target = root / (secrets.token_hex(12) if FAULT == "unique-transactions" else "next")
-        with target.open("wb") as output:
-            output.write(encode(data))
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(target, root / "peer")
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    # Commits rename a whole image. A waiter can wake on the old inode;
+    # only the writer holding the currently named image may decide.
+    path = root / "peer"
+    while True:
+        with path.open("rb") as locked:
+            fcntl.flock(locked, fcntl.LOCK_EX)
+            if not os.path.samestat(os.fstat(locked.fileno()), path.lstat()):
+                continue
+            data = load()
+            before = encode(data)
+            yield data
+            after = encode(data)
+            if after != before:
+                fresh = FAULT == "unique-transactions" and data["runs"][0]["head"] == 4
+                save(after, root / (secrets.token_hex(12) if fresh else "next"))
+            return
+
+
+def admission_barrier(name, run):
+    if FAULT == "locked-" + name:
+        with initialization():
+            barrier(name, run, 1)
+    else:
+        barrier(name, run, 1)
 
 
 def append(db, index, kind, body, at=None, merge=False):
@@ -403,7 +465,13 @@ def map_input(suffix):
 
 
 def start(args):
-    load()  # Existing foreign stores refuse before invoking the mapper.
+    # Refuse existing foreign stores before mapping. The preflight-lock
+    # control also takes a directory lock for that read-only check.
+    if FAULT == "preflight-lock":
+        with initialization():
+            missing = load()["store"] is None
+    else:
+        missing = load()["store"] is None
     suffix = args[args.index("--")+1:]
     if FAULT == "mapper-owner":
         # Two correct argv and replies in aggregate, but P runs both.
@@ -419,18 +487,23 @@ def start(args):
     rid = workflow("r", "run", appId="steady-file", idempotencyKey=name)
     scope = dict(appId="steady-file", revisionId=revision, runId=rid)
     barrier("peer-mapped", dict(scope=scope), None)
-    if load()["store"] is None:
-        with writer() as db:
+    if missing:
+        with initialization():
+            db = load()
             if db["store"] is None:
                 if FAULT != "late-boundary":
                     barrier("root-before-publication", dict(scope=scope), None)
-                db["store"] = dict(appId="steady-file", revisionId=revision,
-                                   engine=spec["engine"], schema="peer-1")
-        if FAULT == "late-boundary":
-            barrier("root-before-publication", dict(scope=scope), None)
-        if FAULT == "second-store" and cuts and cuts[0]["boundary"] == "root-published":
-            (root / "unexpected").write_bytes((root / "peer").read_bytes())
-        barrier("root-published", dict(scope=scope), None)
+                db["store"] = binding()
+                # Publish one complete binding. A concurrent preflight can
+                # see absence or a complete image, never the staging file.
+                with tempfile.TemporaryDirectory(dir=root.parent) as staging:
+                    save(encode(db), Path(staging) / "next")
+                if FAULT == "late-boundary":
+                    barrier("root-before-publication", dict(scope=scope), None)
+                if FAULT == "always-second-store" or (
+                        FAULT == "second-store" and cuts and cuts[0]["boundary"] == "root-published"):
+                    (root / "unexpected").write_bytes((root / "peer").read_bytes())
+                barrier("root-published", dict(scope=scope), None)
     with writer() as db:
         replay = bool(db["runs"])
         if replay:
@@ -447,8 +520,8 @@ def start(args):
             db["runs"].append(run)
             append(db, 0, "ADMITTED", dict(**admission, planId=plan))
             ready(db, 0, value)
-            barrier("admission-before-commit", run, 1)
-    barrier("admission-committed", run, 1)
+            admission_barrier("admission-before-commit", run)
+    admission_barrier("admission-committed", run)
     if replay and run["head"] == 8 and FAULT == "replay-file":
         (root / "stray").write_bytes(b"replay")
     emit("start", name=name, workflowId="check", scope=run["scope"],
