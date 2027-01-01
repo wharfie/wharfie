@@ -63,7 +63,7 @@ priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate
     std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.start\",\"schemaVersion\":1,\"scope\":$run,\"name\":\"${args[1]}\",\"workflowId\":\"${result.view.workflow}\",\"replayed\":${result.replayed},\"current\":$now}\n")?
 }
 
-priv fn control(root: str, app: stage.Stage, mode: str, name: str) needs { ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Option<i64>) needs { ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     let store = ledger.open(root, app, mode != "inspect" && mode != "audit")?
     defer { ledger.close(store) }
     let view = ledger.inspect(store, app, name)?
@@ -76,7 +76,7 @@ priv fn control(root: str, app: stage.Stage, mode: str, name: str) needs { ledge
         let digest = if view.owner.state == "IDLE" { "null" } else { codec.sha256_hex(view.owner.session) }
         std.sys.Stdio.write_out("${view.admission_epoch} ${view.admission_digest} $digest\n")?
     } else if mode == "acquire" {
-        let token = ledger.acquire(store, app, view.owner)?
+        let token = ledger.acquire(store, app, view.owner, expected)?
         std.sys.Stdio.write_out("acquired ${token.epoch}\n")?
     } else if mode == "draining" {
         ledger.draining(store, app, view.owner, view.head)?
@@ -104,7 +104,11 @@ priv fn run(args: Vec<str>) needs { Gate, stage.Files, ledger.Os, ledger.Sql, st
     let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail fault()
     let root = path.to_str() ?? fail fault()
     if args.len() == 2 {
-        control(root, app, args[0], args[1])?
+        control(root, app, args[0], args[1], .None)?
+    } else if args.len() == 3 && args[0] == "acquire" {
+        let number = std.num.parse_u64(args[2]) ?? fail ledger.Error { code: "USAGE" }
+        if number == 0 || number > 9007199254740991 || "$number" != args[2] { fail ledger.Error { code: "USAGE" } }
+        control(root, app, args[0], args[1], .Some(number.to_i64()))?
     } else if args.len() == 4 || args.len() == 5 {
         let fd: i32 = if args.len() == 5 {
             let number = std.num.parse_u64(args[4]) ?? fail fault()

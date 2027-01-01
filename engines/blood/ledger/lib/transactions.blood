@@ -70,7 +70,7 @@ priv fn decide(db: Db, app: stage.Stage, item: Intent, prior: Owner) -> Decision
     if !same_owner(owner, prior) { fail stale() }
     if owner.state == "DRAINING" { fail Error { code: "OWNER_ACTIVE" } }
     let offline = prior.state != "ACTIVE"
-    let token = if offline { install(db, prior, "OFFLINE")? } else { prior.clone() }
+    let token = if offline { install(db, prior, "OFFLINE", false)? } else { prior.clone() }
     let observed = std.sys.Clock.wall().ns / 1000000
     if observed < 0 || observed > MAX_SAFE { fail io() }
     let head = append(db, app, item, token, observed)?
@@ -126,15 +126,20 @@ priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Sql 
     }
 }
 
-/// Dispatch-disabled acquisition from the exact observed IDLE predecessor.
-pub fn acquire(store: Store, app: stage.Stage, prior: Owner) -> Owner needs { Sql, Os } fails { Error } {
+/// Dispatch-disabled acquisition from an exact observed predecessor.
+/// Only an explicit matching epoch permits replacement. verify_all accepts
+/// solely the READY prefix: no attempt or interrupted work can be taken over.
+pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> Owner needs { Sql, Os } fails { Error } {
     let db = store.db
     exec(db, "BEGIN IMMEDIATE")?
     defer { rollback(db) }
     let owner = verify_all(db, app)?
     if !same_owner(prior, owner) { fail stale() }
-    if owner.state == "ACTIVE" || owner.state == "DRAINING" { fail Error { code: "OWNER_ACTIVE" } }
-    let token = install(db, prior, "WORKER")?
+    let held = owner.state == "ACTIVE" || owner.state == "DRAINING"
+    if replace_epoch is .Some(expected) {
+        if !held || expected != owner.epoch { fail stale() }
+    } else if held { fail Error { code: "OWNER_ACTIVE" } }
+    let token = install(db, prior, "WORKER", held)?
     if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
     commit_owner(store, app, token)?
     move token

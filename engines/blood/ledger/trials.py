@@ -138,8 +138,10 @@ class Fixture:
         self.file.chmod(0o400)
         self.env = {"WHARFIE_PORTABLE_DESCRIPTOR": str(self.file), PIN: digest(data)}
 
-    def command(self, root, mode, name="check", path=None, workflow="check", raw=None):
+    def command(self, root, mode, name="check", path=None, workflow="check", raw=None, replace=None):
         argv = [self.engine, mode, name]
+        if replace is not None:
+            argv.append(str(replace))
         if path is not None or raw is not None:
             argv.extend([workflow, raw if raw is not None else encode(dict(path=path))])
         return argv, dict(self.env, WHARFIE_DATA_ROOT=str(root))
@@ -386,6 +388,100 @@ def other_revision(f, root):
     f.pin(encode(f.d).encode())
 
 
+def unchanged(f, root, mode, **kw):
+    before, image = rows(root), contents(root)
+    out = f.call(root, mode, **kw)
+    after = rows(root)
+    assert after["authority"] == before["authority"], mode
+    assert after["receipts"] == before["receipts"], mode
+    assert before == after and image == contents(root), mode
+    return out
+
+
+def owners(f):
+    root = private(f.base / "fences")
+    f.start(root, f.p)
+    original = rows(root)
+    unchanged(f, root, "acquire", replace=1, error="STALE_EPOCH")
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    active = rows(root)
+    [(_, state, epoch, session)] = active["authority"]
+    assert (state, epoch) == ("ACTIVE", 2)
+    assert active["acquisitions"] == original["acquisitions"] + [(2, session, "WORKER")]
+    assert session != original["acquisitions"][0][1]
+    for field in ("epoch", "session", "head", "cursor"):
+        unchanged(f, root, "stale-" + field, error="STALE_EPOCH")
+    unchanged(f, root, "acquire", error="OWNER_ACTIVE")
+    unchanged(f, root, "acquire", replace=1, error="STALE_EPOCH")
+    print("READY 1 / ACTIVE 2: separate old epoch, wrong session, head and cursor failed unchanged")
+
+    # This is a distinct, new run. Compare the admitting session immediately
+    # after the live commit, before any worker or submitter can replace it.
+    name = "live"
+    f.start(root, f.q, name=name)
+    admitted = rows(root)
+    assert admitted["authority"] == active["authority"]
+    assert admitted["acquisitions"] == active["acquisitions"]
+    first, live = admitted["receipts"]
+    assert [first] == original["receipts"]
+    current = digest(session.encode())
+    assert live[:2] == (ids(f.d, name)[2], name)
+    assert live[6:9] == (2, session, current)
+    assert admitted["events"][1][5:7] == (2, session)
+    assert len(admitted["work"]) == 2
+
+    def retained(state, epoch, expected):
+        data = rows(root)
+        assert data["authority"] == [(1, state, epoch, expected)]
+        for t in set(data) - {"authority", "acquisitions"}:
+            assert data[t] == admitted[t], t
+        witness = digest(expected.encode()) if expected else "null"
+        assert unchanged(f, root, "audit", name=name) == f"2 {current} {witness}\n".encode()
+        f.receipt(unchanged(f, root, "inspect", name=name), name=name, epoch=epoch, state=state)
+        f.receipt(unchanged(f, root, "start", name=name, path=f.q), True, name=name)
+        unchanged(f, root, "start", name=name, path=f.p, error="CONFLICT")
+
+    retained("ACTIVE", 2, session)
+    print("Fresh live commit: exact private receipt/ADMITTED/session equality, unchanged ACTIVE 2")
+    with paused(f, root, "before-writer", "before-writer", epoch=2, name="late") as p:
+        directory_lock(root, held=False)
+        assert f.call(root, "draining") == b"draining 2\n"
+        retained("DRAINING", 2, session)
+        unchanged(f, root, "acquire", error="OWNER_ACTIVE")
+        unchanged(f, root, "acquire", replace=3, error="STALE_EPOCH")
+        unchanged(f, root, "draining", error="STALE_EPOCH")
+        unchanged(f, root, "start", name="new", path=f.p, error="OWNER_ACTIVE")
+        before = contents(root)
+        go(p)
+        finish(p, "before-writer", "STALE_EPOCH")
+        assert before == contents(root)
+    print("DRAINING 2: same session; ordinary acquisition, new work and paused ACTIVE submission refused")
+
+    assert f.call(root, "acquire", replace=2) == b"acquired 3\n"
+    replacement = rows(root)["authority"][0][3]
+    assert digest(replacement.encode()) != current
+    retained("ACTIVE", 3, replacement)
+    with paused(f, root, "before-writer", "before-writer", epoch=3, name="late") as p:
+        assert f.call(root, "acquire", replace=3) == b"acquired 4\n"
+        installed = rows(root)["authority"][0][3]
+        assert len({t[1] for t in rows(root)["acquisitions"]}) == 4
+        before = contents(root)
+        go(p)
+        finish(p, "before-writer", "STALE_EPOCH")
+        assert before == contents(root)
+        retained("ACTIVE", 4, installed)
+    assert f.call(root, "draining") == b"draining 4\n"
+    retained("DRAINING", 4, installed)
+    assert f.call(root, "release") == b"released 4\n"
+    retained("IDLE", 4, None)
+    f.start(root, f.p, name="late")
+    after = rows(root)
+    assert after["authority"] == [(1, "IDLE", 5, None)]
+    assert after["receipts"][:2] == admitted["receipts"]
+    assert len({t[1] for t in after["acquisitions"]}) == 5
+    print("Replacement of DRAINING and ACTIVE: stale process fenced, receipts fixed through IDLE 4 and offline 5")
+
+
 if __name__ == "__main__":
     check_bundle()
     with TemporaryDirectory() as tmp:
@@ -393,3 +489,4 @@ if __name__ == "__main__":
         basic(fixture)
         races(fixture)
         cuts(fixture)
+        owners(fixture)
