@@ -172,7 +172,7 @@ describe('Node orchestration review', () => {
   });
 
   it('requires a changed case even when moving it to another suite', () => {
-    const old = 'test/ledger/previous.test.js';
+    const old = 'test/ledger/execution-ledger-coordinator-authority.test.js';
     const paths = ['src/ledger/execution-ledger.js', old, suite];
     const base = new Map([
       [old, source],
