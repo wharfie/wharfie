@@ -39,32 +39,54 @@ For [the first proof](../../conformance/v1/driver/ENGINE.md) use
 `WHARFIE_PORTABLE_DESCRIPTOR_SHA256` must come from the trusted build
 before staging. The private directory contains `descriptor.json`, `engine`
 and `handler`; give `WHARFIE_DATA_ROOT` its own empty 0700 directory.
+For first use the parent must allow the operator to create, rename and
+sync a private sibling on **the same filesystem**. Use a directory below
+the mount point. Under the root directory flock, initialization checks
+the devices, creates the sibling and publishes the complete image by one
+rename. An unavailable parent or cross-device publication returns `6 IO`.
+An existing bound store needs no sibling. Never stage inside a foreign root.
 Only the worker needs `WHARFIE_SETTING_WITNESS`. Never use an installed
 application root or run a handler to check whether it is executable.
 
 `scheduler::coordinate` prepares a trusted guard before claim. The owner
 checks the live control channel and private settings directory before
-claim and again before STARTED. Follow
+claim and again before STARTED. A changed stage during guard resolution
+returns `6 INTEGRITY` even before path exchange; losing the guard itself
+returns `6 IO`. Both leave the acquired epoch ACTIVE and work READY. Follow
 `ledger/portable/worker.rs` for epoch/session fencing, then
 `native/guard/portable.rs` for the single release after STARTED. A dead
 owner stays ACTIVE or DRAINING. Inspect first; after confirming owner
 death use an explicit takeover with that epoch. A lost claim requeues
 with a new generation. A lost start blocks, even if the independent
-guard finishes. The guard sends a digest of the delivered start, ordered
-response bytes and exit facts over its private socket. Only the matching
+guard finishes. On malformed traffic the guard closes input immediately.
+It drains output for evidence only, allowing natural exit and reserving
+time for forced group cleanup and reap in the same five-second interval.
+EOF does not restart the interval. The guard sends a digest of the delivered
+start, ordered response bytes and exit facts over its private socket. A late
+wait cannot accept queued success. After guard loss the owner's bounded
+orphan sweep grants no settlement authority. Only the matching
 bytes go to the ledger and pre-cleanup capture. A live claim or start
 must belong to the current non-IDLE epoch; takeover checks it against
 the predecessor in the replacement transaction.
 `ledger/portable/history.rs` verifies the retained start,
 physical transcript, exit facts and projected rows on readback. The private
 admission retains the original store, epoch and session; the current
-session clears on IDLE. `ledger/portable/root.rs` checks the whole binding
-and takes a locked read-only SQLite snapshot. If rollback is necessary,
-the operator first checks schema, binding and committed authority revision
-on a private copy of the database and journal. The external reader
-refuses a hot journal. Never
-recover a result from a loose file. Confirmed output contains application
-data; keep it and private observations out of logs and artifacts.
+session clears on IDLE. Fresh admission under ACTIVE uses that epoch and
+session; DRAINING refuses new admissions. Worker release records the exact
+epoch and session digest in `worker_releases` in the IDLE transaction.
+A paused drainer can therefore confirm its own release even after later
+acquisitions. Direct takeover of DRAINING returns `4 STALE_EPOCH` to that
+drainer. Offline admission never writes a worker release.
+
+`ledger/portable/root.rs` checks the whole binding and takes a locked
+read-only SQLite snapshot. Recheck a deleted and republished journal;
+refuse links, bad modes and incompatible stores with `5 WRONG_STORE`.
+Exhausted SQLite waits and unavailable rollback storage return `6 IO`.
+If rollback is necessary, the operator first checks schema, binding and
+committed authority revision on a private copy of the database and journal.
+The external reader refuses a hot journal. Never recover a result from a
+loose file. Confirmed output contains application data; keep it and private
+observations out of logs and artifacts.
 
 Use [Rust portable](../../.github/workflows/rust-portable.yml) on the
 exact candidate. From `sdk/rust/`, the build inputs for the driver are:

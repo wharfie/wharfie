@@ -28,6 +28,7 @@ const READER: &str = env!("CARGO_BIN_EXE_portable-reader");
 const VERIFIER: &str = env!("CARGO_BIN_EXE_portable-verifier");
 const PROBE: &str = env!("CARGO_BIN_EXE_portable-probe");
 const CONFIRM: &str = "--confirm-sensitive-output";
+const EQUIVALENT: &[u8] = include_bytes!("../../../../conformance/v1/vectors/order-equivalent.raw");
 
 #[path = "portable/cuts.rs"]
 mod cuts;
@@ -181,6 +182,16 @@ impl Trial {
         epoch: Option<i64>,
         control: Option<&UnixStream>,
     ) -> Result<Owner> {
+        self.worker_at(root, epoch, control, epoch.unwrap_or(1) + 1)
+    }
+
+    fn worker_at(
+        &self,
+        root: &Path,
+        epoch: Option<i64>,
+        control: Option<&UnixStream>,
+        expected: i64,
+    ) -> Result<Owner> {
         let mut cmd = self.engine(root, &["worker", "--slots", "1"]);
         if let Some(epoch) = epoch {
             cmd.arg("--takeover").arg(epoch.to_string());
@@ -204,7 +215,7 @@ impl Trial {
         let receipt: Value = serde_json::from_str(&line)?;
         assert_eq!(
             receipt,
-            json!({"schemaVersion":1,"kind":"wharfie.portable.worker","epoch":epoch.unwrap_or(1)+1})
+            json!({"schemaVersion":1,"kind":"wharfie.portable.worker","epoch":expected})
         );
         Ok(owner)
     }
@@ -368,6 +379,7 @@ fn canonical_probe_reports_exact_bytes_for_equivalent_lexemes() -> Result<()> {
     let order = rows.lines().nth(11).unwrap().as_bytes();
     let raw = include_bytes!("../../../../conformance/v1/vectors/order.raw");
     check(raw, order)?;
+    check(EQUIVALENT, order)?;
     let equivalent = br#"{"2":false,"01":9007199254740991,"10":true,
         "4294967294":"a\u000a\"b","4294967295":null,"\ue000":1e-1,
         "\ud800\udc00":[0.0000001,1e-6]}"#;
@@ -419,6 +431,7 @@ fn pinned_literal_probes_use_the_original_bytes_on_both_builds() -> Result<()> {
             inspect(raw, false)?;
         }
         inspect(b"1e-6\n", true)?;
+        inspect(EQUIVALENT, true)?;
         inspect(b"[1.0,1e2,1.50]", true)?;
         for depth in [63, 64, 65] {
             let raw = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));

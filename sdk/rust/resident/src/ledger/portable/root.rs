@@ -25,6 +25,10 @@ const SCHEMA_EXTENSION: &str = "
         (mode='IDLE' AND session IS NULL) OR
         (mode!='IDLE' AND session IS NOT NULL AND length(session)=32
          AND session NOT GLOB '*[^0-9a-f]*'));
+    CREATE TABLE worker_releases(
+        epoch INTEGER PRIMARY KEY CHECK(epoch>0),
+        session_digest TEXT NOT NULL CHECK(length(session_digest)=64)
+    ) STRICT;
     CREATE TABLE projections(
         name TEXT PRIMARY KEY REFERENCES runs(name), data TEXT NOT NULL,
         chain TEXT NOT NULL
@@ -42,14 +46,26 @@ pub(super) fn identity(id: &Identity) -> Value {
     json!({"engine":"rust","appId":id.app_id,"revisionId":id.revision_id,"schema":VERSION})
 }
 
+fn publication_parent(root: &Path) -> Result<&Path> {
+    let parent = root.parent().context(Refusal::Store)?;
+    ensure!(
+        parent.metadata()?.dev() == root.metadata()?.dev(),
+        Refusal::Io
+    );
+    Ok(parent)
+}
+
 fn initialize(root: &Path, id: &Identity, _admission: Option<&str>) -> Result<()> {
     // Build a *complete* image before its only publication. Even a kill in
     // sqlite3_initialize leaves the locked root empty. A sibling staging
     // directory is never a candidate for discovery or crash recovery.
-    let parent = root.parent().context(Refusal::Store)?;
+    let parent = publication_parent(root)?;
+    // Test sibling creation with the actual operation, under the root
+    // lock. Never fall back to building in the root or copying across mounts.
     let temp = tempfile::Builder::new()
         .prefix(".wharfie-init-")
-        .tempdir_in(parent)?;
+        .tempdir_in(parent)
+        .context(Refusal::Io)?;
     let dir = temp.path();
     let mut db = Connection::open(dir.join("ledger"))?;
     configure_writer(&db)?;
@@ -98,14 +114,95 @@ fn schema(db: &Connection) -> Result<String> {
     Ok(codec::sha(sql.as_bytes()))
 }
 
-fn regular(path: &Path) -> Result<File> {
-    let file = stage::open(path)?;
-    let meta = file.metadata()?;
+fn check_file(meta: &fs::Metadata) -> Result<()> {
     ensure!(
-        meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o077 == 0,
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0,
         Refusal::Store
     );
+    Ok(())
+}
+
+fn regular(path: &Path) -> Result<File> {
+    let file = stage::open(path)?;
+    check_file(&file.metadata()?)?;
     Ok(file)
+}
+
+// Only deletion (including a now-unlinked open file) permits another
+// observation. Never reinterpret an observed link or bad mode as churn.
+fn journal(path: &Path) -> Result<Option<File>> {
+    fresh_journal(path, stage::open(path))
+}
+
+fn fresh_journal(path: &Path, mut opened: Result<File>) -> Result<Option<File>> {
+    let start = Instant::now();
+    loop {
+        match opened {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                if meta.nlink() != 0 {
+                    check_file(&meta)?;
+                    return Ok(Some(file));
+                }
+                ensure!(meta.is_file() && meta.mode() & 0o077 == 0, Refusal::Store);
+            }
+            Err(e) if missing(&e) => {}
+            Err(e) => return Err(e),
+        }
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => check_file(&meta)?,
+        }
+        ensure!(start.elapsed() < WAIT, Refusal::Io);
+        opened = stage::open(path);
+    }
+}
+
+fn missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+// The probe is both an ownership check and a real read of a potentially
+// busy database. A lock timeout or failed copy is not evidence of a
+// different owner. Missing mandatory members and invalid bytes are.
+fn probe_error(error: anyhow::Error) -> anyhow::Error {
+    use rusqlite::ErrorCode;
+    if error.is::<Refusal>() {
+        return error;
+    }
+    let unavailable = if let Some(e) = error.downcast_ref::<io::Error>() {
+        !matches!(
+            e.raw_os_error(),
+            Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::EACCES)
+        ) && e.kind() != io::ErrorKind::UnexpectedEof
+    } else {
+        matches!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(
+                ErrorCode::DatabaseBusy
+                    | ErrorCode::DatabaseLocked
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::DiskFull
+                    | ErrorCode::CannotOpen
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::PermissionDenied
+                    | ErrorCode::OutOfMemory
+            )
+        )
+    };
+    error.context(if unavailable {
+        Refusal::Io
+    } else {
+        Refusal::Store
+    })
 }
 
 fn probe(dir: &Path, id: &Identity, access: &Access) -> Result<()> {
@@ -113,18 +210,11 @@ fn probe(dir: &Path, id: &Identity, access: &Access) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         match entry.file_name().to_str() {
-            Some("ledger-journal") => {
-                // A concurrent commit may have removed the rollback journal.
-                if let Err(e) = regular(&entry.path())
-                    && !matches!(fs::symlink_metadata(entry.path()), Err(ref err) if err.kind() == io::ErrorKind::NotFound)
-                {
-                    return Err(e);
-                }
-            }
-            Some("attempts" | "binding" | "ledger") => {}
+            Some("attempts" | "binding" | "ledger" | "ledger-journal") => {}
             _ => bail!(Refusal::Store),
         }
     }
+    drop(journal(&dir.join("ledger-journal"))?);
     stage::private(&dir.join("attempts"))?;
     let mut marker = Vec::new();
     regular(&dir.join("binding"))?
@@ -193,24 +283,26 @@ fn verify_owner(db: &Connection, id: &Identity, record: &Value) -> Result<()> {
 // a private copy, checking both source file identities across the copy.
 fn preview_rollback(dir: &Path, id: &Identity, record: &Value) -> Result<bool> {
     let ledger = dir.join("ledger");
-    let journal = dir.join("ledger-journal");
+    let log_path = dir.join("ledger-journal");
     let mut db = regular(&ledger)?;
-    let mut rollback = match regular(&journal) {
-        Ok(file) => file,
-        Err(_) if !journal.try_exists()? => return Ok(false),
-        Err(error) => return Err(error),
+    let Some(mut rollback) = journal(&log_path)? else {
+        return Ok(false);
     };
     let before = (file_id(&db.metadata()?), file_id(&rollback.metadata()?));
     let copy = tempfile::Builder::new()
         .prefix("wharfie-recovery-")
-        .tempdir_in("/tmp")?;
+        .tempdir_in("/tmp")
+        .context(Refusal::Io)?;
     let path = copy.path().join("ledger");
-    io::copy(&mut db, &mut File::create_new(&path)?)?;
-    let mut log = File::create_new(copy.path().join("ledger-journal"))?;
-    io::copy(&mut rollback, &mut log)?;
-    drop(log);
-    if !fs::symlink_metadata(&ledger).is_ok_and(|m| file_id(&m) == before.0)
-        || !fs::symlink_metadata(&journal).is_ok_and(|m| file_id(&m) == before.1)
+    for (source, name) in [(&mut db, "ledger"), (&mut rollback, "ledger-journal")] {
+        let mut target = File::create_new(copy.path().join(name)).context(Refusal::Io)?;
+        io::copy(source, &mut target).context(Refusal::Io)?;
+    }
+    if file_id(&regular(&ledger)?.metadata()?) != before.0
+        || journal(&log_path)?
+            .map(|f| f.metadata().map(|m| file_id(&m)))
+            .transpose()?
+            != Some(before.1)
     {
         return Ok(false);
     }
@@ -222,7 +314,8 @@ fn preview_rollback(dir: &Path, id: &Identity, record: &Value) -> Result<bool> {
 fn bound(db: &Connection, id: &Identity) -> Result<()> {
     let matches: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM binding, pragma_application_id, pragma_user_version
-         WHERE application_id=1464881744 AND user_version=101 AND identity=?1 AND slot=1)",
+         WHERE application_id=1464881744 AND user_version=101 AND identity=?1 AND slot=1
+         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_releases'))",
         [identity(id).to_string()],
         |r| r.get(0),
     )?;
@@ -277,14 +370,14 @@ fn connect(
         }
         return Err(e.into());
     }
-    let guard = stage::private(root).context(Refusal::Store)?;
+    let guard = stage::private(root).map_err(probe_error)?;
     if create {
         // Join the kernel's queue with every other first-use contender.
         // The lock covers publication only, never an admission decision.
         retry_on_intr(|| flock(&guard, FlockOperation::LockExclusive))?;
     }
     let meta = guard.metadata()?;
-    let current = stage::private(root).context(Refusal::Store)?.metadata()?;
+    let current = stage::private(root).map_err(probe_error)?.metadata()?;
     ensure!(
         (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
         Refusal::Store
@@ -301,7 +394,7 @@ fn connect(
         return Ok(None);
     }
     let dir = directory(root);
-    probe(&dir, id, &access).context(Refusal::Store)?;
+    probe(&dir, id, &access).map_err(probe_error)?;
     drop(guard);
     let path = dir.join("ledger");
     // Only the already-proven owner's operator can recover a hot journal.
@@ -328,6 +421,43 @@ fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_republished_journal_must_be_opened_and_checked_afresh() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let (_, store, _) = active_store(root.path())?;
+        let path = directory(root.path()).join("ledger-journal");
+        let ledger = path.with_file_name("ledger");
+        fs::set_permissions(ledger, fs::Permissions::from_mode(0o600))?;
+        let begin = "BEGIN IMMEDIATE; UPDATE authority SET epoch=epoch+1";
+        store.0.execute_batch(begin)?;
+        let old = stage::open(&path)?;
+        store.0.execute_batch("ROLLBACK")?;
+        assert_eq!(old.metadata()?.nlink(), 0);
+        let absent = stage::open(&path);
+        assert!(absent.as_ref().is_err_and(missing));
+        store.0.execute_batch(begin)?;
+        let current = path.metadata()?.ino();
+        assert_ne!(current, old.metadata()?.ino());
+        for observed in [Ok(old), absent] {
+            let reopened = fresh_journal(&path, observed)?.unwrap();
+            assert_eq!(reopened.metadata()?.ino(), current);
+        }
+        store.0.execute_batch("ROLLBACK")?;
+        assert!(journal(&path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_requires_a_same_device_parent() -> Result<()> {
+        let mount = Path::new("/dev/shm");
+        if mount.metadata()?.dev() != Path::new("/dev").metadata()?.dev() {
+            let error = publication_parent(mount).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        }
+        Ok(())
+    }
 
     fn active_store(root: &Path) -> Result<(Descriptor, Ledger, Authority)> {
         let d = Descriptor::new(include_bytes!(

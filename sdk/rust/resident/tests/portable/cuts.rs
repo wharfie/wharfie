@@ -92,6 +92,16 @@ fn signal(pid: u32, signal: rustix::process::Signal) -> Result<()> {
     Ok(())
 }
 
+fn stop(pid: u32) -> Result<()> {
+    signal(pid, rustix::process::Signal::STOP)?;
+    let start = Instant::now();
+    while !fs::read_to_string(format!("/proc/{pid}/stat"))?.contains(") T ") {
+        ensure!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 fn gone(pid: u32) -> Result<()> {
     let start = Instant::now();
     while Path::new(&format!("/proc/{pid}")).try_exists()? {
@@ -189,7 +199,7 @@ fn a_stopped_guard_cannot_hold_the_worker_or_leave_a_live_group() -> Result<()> 
 #[ignore = "requires the hosted native witness"]
 fn a_real_helper_is_adopted_and_reaped_on_leader_or_guard_death() -> Result<()> {
     use rustix::process::{Pid, Signal, getpgid};
-    for kill_guard in [false, true] {
+    for target in ["leader", "guard", "forced"] {
         let t = Trial::new()?;
         let root = t.root("helper")?;
         let witness = t.stage.path().join("witness");
@@ -197,7 +207,10 @@ fn a_real_helper_is_adopted_and_reaped_on_leader_or_guard_death() -> Result<()> 
             File::create_new(witness.join(name))?;
         }
         t.start(&root)?;
-        let owner = t.worker(&root, None, None)?;
+        let cut = key(&Value::Null, "guard-01", "guard-before-sweep", 0);
+        let (mut socket, peer) = arm(None, std::slice::from_ref(&cut))?;
+        let owner = t.worker(&root, None, (target == "forced").then_some(&peer))?;
+        drop(peer);
         let begin = Instant::now();
         while fs::metadata(witness.join("helper-ready"))?.len() == 0 {
             ensure!(begin.elapsed() < Duration::from_secs(5));
@@ -216,12 +229,31 @@ fn a_real_helper_is_adopted_and_reaped_on_leader_or_guard_death() -> Result<()> 
         ensure!(Some(getpgid(Some(pid))?) == Pid::from_raw(leader.try_into()?));
         let scratch = fs::read_link(format!("/proc/{leader}/cwd"))?;
         ensure!(t.read(&root)?["runs"][0]["head"] == 3);
-        signal(if kill_guard { guard } else { leader }, Signal::KILL)?;
+        if target == "forced" {
+            signal(guard, Signal::STOP)?;
+            ensure!(receive(&mut socket)?["hit"] == cut);
+            gone(guard)?;
+            // Let the entire guard-kill budget pass before the first
+            // adoption sweep. The two live descendants still need reaping.
+            stop(owner.0.id())?;
+            send(&mut socket, &json!({"clockUnixMs":null}))?;
+            thread::sleep(Duration::from_millis(5200));
+            ensure!(Some(getpgid(Some(pid))?) == Pid::from_raw(leader.try_into()?));
+            let status = fs::read_to_string(format!("/proc/{leader}/status"))?;
+            let parent = format!("PPid:\t{}", owner.0.id());
+            ensure!(status.lines().any(|line| line == parent.as_str()));
+            ensure!(t.read(&root)? == started && scratch.exists());
+            signal(owner.0.id(), Signal::CONT)?;
+        } else {
+            signal(if target == "guard" { guard } else { leader }, Signal::KILL)?;
+        }
+        let cleanup = Instant::now();
         wait_for(&t, &root, "UNCERTAIN")?;
         for pid in [helper, leader, guard] {
             gone(pid)?;
         }
         ensure!(!scratch.try_exists()?);
+        ensure!(cleanup.elapsed() < Duration::from_secs(5));
         t.drain(&root, owner, 2)?;
         let run = &t.read(&root)?["runs"][0];
         ensure!(run["head"] == 4 && run["attempts"][0]["settlement"].is_null());
@@ -316,14 +348,29 @@ fn ordinary_worker_contention_has_one_acquisition_and_one_active_refusal() -> Re
 #[test]
 #[ignore = "requires the hosted native witness"]
 fn admission_binds_the_original_active_session_through_replacement_and_replay() -> Result<()> {
-    let t = Trial::new()?;
+    for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
+        active_admission(Trial::stage(program)?, program == ENGINE)?;
+    }
+    Ok(())
+}
+
+fn active_admission(t: Trial, instrumented: bool) -> Result<()> {
     let root = t.root("provenance")?;
     let (owner, hold) = hold_input(&t, &root)?;
+    let before = t.read(&root)?;
+    ensure!(before["runs"].as_array().unwrap().len() == 1);
+    ensure!(before["authority"]["state"] == "ACTIVE" && before["authority"]["epoch"] == 2);
+    let token = session(&root)?.context("missing worker session")?;
     let created = doc(&mut t.submit(&root, "additional"))?;
+    ensure!(created["replayed"] == false && created["current"]["status"] == "READY");
     let first = t.read(&root)?;
+    ensure!(first["authority"] == before["authority"] && first["runs"][0] == before["runs"][0]);
+    ensure!(first["runs"].as_array().unwrap().len() == 2);
+    ensure!(first["runs"][1]["head"] == 1 && first["runs"][1]["events"][0]["epoch"] == 2);
     let receipt = &first["runs"][1]["receipt"];
     let digest = &receipt["admissionSessionDigest"];
     ensure!(receipt["admissionEpoch"] == 2 && *digest == first["authority"]["sessionDigest"]);
+    ensure!(*digest == sha(token.as_bytes()) && receipt["name"] == "additional");
     ensure!(first["runs"][0]["receipt"]["admissionSessionDigest"] != *digest);
     ensure!(
         !created
@@ -338,24 +385,43 @@ fn admission_binds_the_original_active_session_through_replacement_and_replay() 
         [],
         |r| r.get(0),
     )?;
-    ensure!(session(&root)?.as_ref() == Some(&admitting));
+    ensure!(admitting == token && session(&root)?.as_ref() == Some(&admitting));
     drop(db);
+    let drainer = request_drain(&t, &root)?;
+    let draining = t.read(&root)?;
+    let mut expected = first.clone();
+    expected["authority"]["state"] = json!("DRAINING");
+    ensure!(draining == expected);
+    let held = fs::read(&ledger)?;
+    refused(&mut t.submit(&root, "too-late"), 4, "OWNER_ACTIVE")?;
+    ensure!(fs::read(&ledger)? == held);
+    ensure!(t.read(&root)? == draining && session(&root)? == Some(token));
+    let guard = child_of(owner.0.id())?;
     drop(owner);
     drop(hold);
-    let (new, mut socket) = {
-        let cut = key(&first["runs"][1], "pre-start-01", "prepared", 3);
-        let (mut socket, peer) = arm(None, std::slice::from_ref(&cut))?;
-        let new = t.worker(&root, Some(2), Some(&peer))?;
+    gone(guard)?;
+    fs::remove_file(&t.input)?;
+    fs::write(&t.input, b"bravo\n")?;
+    let cut = key(&first["runs"][1], "pre-start-01", "prepared", 3);
+    let (mut socket, peer) = arm(None, std::slice::from_ref(&cut))?;
+    let new = t.worker(&root, Some(2), instrumented.then_some(&peer))?;
+    if instrumented {
         ensure!(receive(&mut socket)?["hit"] == cut);
-        (new, socket)
-    };
+    }
+    exited(drainer, 4, "STALE_EPOCH\n")?;
     ensure!(doc(&mut t.submit(&root, "additional"))?["replayed"] == true);
     let next = t.read(&root)?;
     ensure!(
         next["runs"][1]["receipt"] == *receipt && next["authority"]["sessionDigest"] != *digest
     );
-    send(&mut socket, &json!({"clockUnixMs":null,"inject":"IO"}))?;
-    exited(new, 6, "IO\n")?;
+    ensure!(next["authority"]["epoch"] == 3 && next["authority"]["state"] == "ACTIVE");
+    if instrumented {
+        send(&mut socket, &json!({"clockUnixMs":null,"inject":"IO"}))?;
+        exited(new, 6, "IO\n")?;
+    } else {
+        t.drain(&root, new, 3)?;
+        ensure!(t.read(&root)?["runs"][1]["receipt"] == *receipt);
+    }
     let db = rusqlite::Connection::open(ledger)?;
     db.execute(
         "UPDATE projections SET data=json_set(data,'$.receipt.admissionSessionDigest',?1)
@@ -533,6 +599,52 @@ fn queued_first_use_contenders_publish_only_one_revision() -> Result<()> {
 
 #[test]
 #[ignore = "requires the hosted native witness"]
+fn a_substitution_in_guard_resolution_is_distinct_from_a_lost_guard() -> Result<()> {
+    for substitute in [true, false] {
+        let t = Trial::new()?;
+        let root = t.root("before-paths")?;
+        t.start(&root)?;
+        let cut = key(&Value::Null, "pre-start-01", "guard-before-paths", 0);
+        let (mut socket, peer) = arm(None, std::slice::from_ref(&cut))?;
+        let owner = t.worker(&root, None, Some(&peer))?;
+        drop(peer);
+        ensure!(receive(&mut socket)?["hit"] == cut);
+        let guard = child_of(owner.0.id())?;
+        let before = t.read(&root)?;
+        let handler = t.stage.path().join("handler");
+        let saved = t.stage.path().join("saved");
+        if substitute {
+            fs::rename(&handler, &saved)?;
+            let mut bytes = fs::read(&saved)?;
+            bytes[0] ^= 1;
+            fs::write(&handler, bytes)?;
+            fs::set_permissions(&handler, fs::Permissions::from_mode(0o700))?;
+        } else {
+            signal(guard, rustix::process::Signal::KILL)?;
+        }
+        send(&mut socket, &json!({"clockUnixMs":null}))?;
+        exited(owner, 6, if substitute { "INTEGRITY\n" } else { "IO\n" })?;
+        gone(guard)?;
+        if substitute {
+            fs::rename(saved, handler)?;
+        }
+        ensure!(t.read(&root)? == before);
+        ensure!(before["authority"]["state"] == "ACTIVE" && before["authority"]["epoch"] == 2);
+        let run = &before["runs"][0];
+        ensure!(run["head"] == 1 && run["cursor"]["current"]["status"] == "READY");
+        ensure!(run["attempts"] == json!([]) && before["work"].as_array().unwrap().len() == 1);
+        ensure!(
+            fs::read_dir(root.join("portable-rust/attempts"))?
+                .next()
+                .is_none()
+        );
+        ensure!(fs::read(t.stage.path().join("witness/init"))?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
 fn preparation_failure_and_substitution_leave_the_acquired_ready_head() -> Result<()> {
     let t = Trial::new()?;
     let handler = t.stage.path().join("handler");
@@ -626,6 +738,82 @@ fn drain_drops_a_prepared_guard_without_loading_the_activity() -> Result<()> {
 
 #[test]
 #[ignore = "requires the hosted native witness"]
+fn a_paused_drainer_needs_its_own_release_even_after_later_releases() -> Result<()> {
+    for takeover in [false, true] {
+        for later in [false, true] {
+            let t = Trial::new()?;
+            let root = t.root("drain-order")?;
+            t.start(&root)?;
+            let (old, mut ready) = paused(&t, &root, "pre-start-01", "prepared")?;
+            let digest = sha(session(&root)?.unwrap().as_bytes());
+            let cut = key(&Value::Null, "drain-01", "drain-committed", 2);
+            let (mut socket, peer) = arm(None, std::slice::from_ref(&cut))?;
+            let mut cmd = t.engine(&root, &["drain", "--epoch", "2", "--json"]);
+            inherit(&mut cmd, &peer);
+            let mut drainer = Owner(cmd.spawn()?);
+            drop(peer);
+            ensure!(receive(&mut socket)?["hit"] == cut);
+            let draining = t.read(&root)?;
+            ensure!(draining["authority"]["state"] == "DRAINING");
+            ensure!(draining["authority"]["sessionDigest"] == digest);
+            let prepared = key(&draining["runs"][0], "pre-start-01", "prepared", 3);
+            let (mut next, peer) = arm(None, std::slice::from_ref(&prepared))?;
+            let successor = if takeover {
+                let winner = t.worker(&root, Some(2), Some(&peer))?;
+                send(&mut ready, &json!({"clockUnixMs":null}))?;
+                exited(old, 4, "STALE_EPOCH\n")?;
+                winner
+            } else {
+                send(&mut ready, &json!({"clockUnixMs":null}))?;
+                exited(old, 0, "")?;
+                ensure!(t.read(&root)?["authority"]["state"] == "IDLE");
+                t.worker_at(&root, None, Some(&peer), 3)?
+            };
+            drop(peer);
+            ensure!(receive(&mut next)?["hit"] == prepared);
+            let active = t.read(&root)?;
+            ensure!(active["authority"]["state"] == "ACTIVE" && active["authority"]["epoch"] == 3);
+            ensure!(active["runs"] == draining["runs"] && active["work"] == draining["work"]);
+            let finish_successor = || -> Result<()> {
+                send(&mut next, &json!({"clockUnixMs":null}))?;
+                t.drain(&root, successor, 3)?;
+                doc(&mut t.submit(&root, "offline"))?;
+                let idle = t.read(&root)?;
+                ensure!(idle["authority"]["state"] == "IDLE" && idle["authority"]["epoch"] == 4);
+                let db = rusqlite::Connection::open(root.join("portable-rust/ledger"))?;
+                let mut read = db.prepare("SELECT epoch FROM worker_releases ORDER BY epoch")?;
+                let rows = read.query_map([], |r| r.get::<_, i64>(0))?;
+                let epochs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                ensure!(epochs == if takeover { vec![3] } else { vec![2, 3] });
+                Ok(())
+            };
+            let mut finish = Some(finish_successor);
+            if later {
+                finish.take().unwrap()()?;
+            }
+            let before = t.read(&root)?;
+            send(&mut socket, &json!({"clockUnixMs":null}))?;
+            if takeover {
+                exited(drainer, 4, "STALE_EPOCH\n")?;
+            } else {
+                let mut line = String::new();
+                drainer.0.stdout.take().unwrap().read_to_string(&mut line)?;
+                let receipt = json!({"kind":"wharfie.portable.drain","schemaVersion":1,"epoch":2});
+                ensure!(line.ends_with('\n') && serde_json::from_str::<Value>(&line)? == receipt);
+                ensure!(drainer.0.wait()?.success());
+                ensure!(drainer.0.stderr.take().unwrap().read(&mut [0])? == 0);
+            }
+            ensure!(t.read(&root)? == before);
+            if let Some(finish) = finish {
+                finish()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
 fn unstarted_claim_advances_generation_but_every_lost_start_blocks() -> Result<()> {
     for boundary in ["claimed", "started", "released", "mid-header"] {
         let t = Trial::new()?;
@@ -638,7 +826,9 @@ fn unstarted_claim_advances_generation_but_every_lost_start_blocks() -> Result<(
             "lost-start-01"
         };
         let witness = t.stage.path().join("witness");
-        File::create_new(witness.join("observe-header"))?;
+        if matches!(boundary, "released" | "mid-header") {
+            File::create_new(witness.join("observe-header"))?;
+        }
         let (owner, _socket) = paused(&t, &root, case, boundary)?;
         if matches!(boundary, "released" | "mid-header") {
             kill_interrupted(owner, &root, &witness, boundary == "mid-header")?;
@@ -686,7 +876,7 @@ fn kill_interrupted(owner: Owner, root: &Path, witness: &Path, partial: bool) ->
     let pid = Pid::from_raw(app.try_into()?).context("missing PID")?;
     let start = Instant::now();
     while fs::metadata(witness.join("init"))?.len() == 0
-        || (partial && fs::metadata(witness.join("header"))?.len() < 2)
+        || fs::metadata(witness.join("header"))?.len() == 0
     {
         ensure!(start.elapsed() < Duration::from_secs(3));
         thread::sleep(Duration::from_millis(5));
@@ -696,15 +886,27 @@ fn kill_interrupted(owner: Owner, root: &Path, witness: &Path, partial: bool) ->
         .context("no transcript")??
         .path();
     let expected = vec![0; if partial { 2 } else { 0 }];
+    let mut pipe = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/{app}/fd/0"))?;
     let check = || -> Result<()> {
         ensure!(getpgid(Some(pid))? == pid && child_of(guard)? == app);
-        ensure!(fs::read(witness.join("header"))? == expected && fs::read(&frames)? == expected);
-        // A second reader must see neither a queued extra byte nor EOF.
-        let mut pipe = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(format!("/proc/{app}/fd/0"))?;
-        ensure!(pipe.read(&mut [0]).unwrap_err().kind() == io::ErrorKind::WouldBlock);
+        ensure!(fs::read(witness.join("header"))? == [1] && fs::read(&frames)? == expected);
+        // The witness never reads stdin. Inspect the original queue
+        // without consuming a byte, including after loss of the owner.
+        let mut queued: libc::c_int = 0;
+        // SAFETY: FIONREAD stores a single int on this live pipe fd.
+        let rc = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut queued) };
+        ensure!(rc == 0 && queued as usize == expected.len());
+        let mut event = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll borrows this single pollfd only for the call.
+        ensure!(unsafe { libc::poll(&mut event, 1, 0) } >= 0);
+        ensure!(event.revents == if partial { libc::POLLIN } else { 0 });
         Ok(())
     };
     check()?;
@@ -715,6 +917,9 @@ fn kill_interrupted(owner: Owner, root: &Path, witness: &Path, partial: bool) ->
     gone(app)?;
     gone(guard)?;
     ensure!(kill.elapsed() < Duration::from_secs(5));
+    let mut residual = Vec::new();
+    pipe.read_to_end(&mut residual)?;
+    ensure!(residual == expected && pipe.read(&mut [0])? == 0);
     ensure!(fs::read(frames)? == expected);
     Ok(())
 }
@@ -878,6 +1083,59 @@ fn each_wrong_writer_binding_is_refused_before_the_live_delivery_settles() -> Re
         assert_eq!(t.read(&root)?["runs"][0]["head"], 4);
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn takeover_first_fences_the_scheduling_owner_at_unchanged_waiting_four() -> Result<()> {
+    let t = Trial::new()?;
+    let root = t.root("takeover-first")?;
+    t.start(&root)?;
+    let ready = t.read(&root)?;
+    let cut = |s, epoch| key(&ready["runs"][0], "stale-owner-01", s, epoch);
+    let wait = cut("wait-committed", 2);
+    let fire = cut("fire-before-commit", 2);
+    let (mut clock, peer) = arm(Some(1000), &[wait.clone(), fire.clone()])?;
+    let old = t.worker(&root, None, Some(&peer))?;
+    drop(peer);
+    ensure!(receive(&mut clock)? == json!({"hit":wait,"bytes":0,"nowUnixMs":1000}));
+    let waiting = t.read(&root)?;
+    let run = &waiting["runs"][0];
+    let due = run["timer"]["dueAtUnixMs"].as_u64().unwrap();
+    ensure!(run["head"] == 4 && run["cursor"]["current"]["status"] == "WAITING");
+    ensure!(run["timer"]["firedAtUnixMs"].is_null() && due == 3000);
+    ensure!(waiting["work"][0]["kind"] == "TIMER" && waiting["work"][0]["dueAtUnixMs"] == due);
+    let journal = t.stage.path().join("witness/synced");
+    ensure!(fs::read(&journal)? == [1]);
+    fs::write(&t.input, b"bravo\n")?;
+    send(&mut clock, &json!({"clockUnixMs":due}))?;
+    ensure!(receive(&mut clock)? == json!({"hit":fire,"bytes":0,"nowUnixMs":due}));
+    ensure!(t.read(&root)? == waiting);
+
+    let acquired = cut("takeover-acquired", 3);
+    let (mut gate, peer) = arm(Some(due + 1), std::slice::from_ref(&acquired))?;
+    let winner = t.worker(&root, Some(2), Some(&peer))?;
+    drop(peer);
+    ensure!(receive(&mut gate)? == json!({"hit":acquired,"bytes":0,"nowUnixMs":due+1}));
+    let held = t.read(&root)?;
+    ensure!(held["authority"]["state"] == "ACTIVE" && held["authority"]["epoch"] == 3);
+    ensure!(held["authority"]["sessionDigest"] != waiting["authority"]["sessionDigest"]);
+    ensure!(held["runs"] == waiting["runs"] && held["work"] == waiting["work"]);
+    send(&mut clock, &json!({"clockUnixMs":due}))?;
+    exited(old, 4, "STALE_EPOCH\n")?;
+    ensure!(t.read(&root)? == held && fs::read(&journal)? == [1]);
+
+    send(&mut gate, &json!({"clockUnixMs":due+1}))?;
+    wait_for(&t, &root, "COMPLETED")?;
+    let done = t.read(&root)?;
+    let events = done["runs"][0]["events"].as_array().unwrap();
+    ensure!(events.len() == 8 && fs::read(journal)? == [1, 1]);
+    ensure!(events[4]["type"] == "TIMER_FIRED" && events[6]["type"] == "STARTED");
+    for event in &events[4..] {
+        ensure!(event["epoch"] == 3 && event["observedAtUnixMs"] == due + 1);
+    }
+    ensure!(t.output(&root)?["terminal"]["result"]["stable"] == false);
+    t.drain(&root, winner, 3)
 }
 
 #[test]
@@ -1167,16 +1425,8 @@ fn changing_a_valid_result_after_guard_exit_cannot_settle_or_capture() -> Result
         drop(peer);
         let mut input = writer(&t)?;
         let guard = child_of(owner.0.id())?;
-        signal(owner.0.id(), Signal::STOP)?;
+        stop(owner.0.id())?;
         let start = Instant::now();
-        loop {
-            let status = fs::read_to_string(format!("/proc/{}/stat", owner.0.id()))?;
-            if status.contains(") T ") {
-                break;
-            }
-            ensure!(start.elapsed() < Duration::from_secs(2));
-            thread::sleep(Duration::from_millis(5));
-        }
         input.write_all(b"alpha\n")?;
         drop(input);
         let path = guard_receipt(&root)?.with_extension("frames");
@@ -1209,6 +1459,39 @@ fn changing_a_valid_result_after_guard_exit_cannot_settle_or_capture() -> Result
         ensure!(socket.read(&mut [0])? == 0, "captured untrusted bytes");
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "crosses the real release-to-guard-exit budget on the hosted runner"]
+fn already_queued_clean_proof_is_late_after_an_owner_scheduling_gap() -> Result<()> {
+    use rustix::process::Signal;
+    let t = Trial::stage(&env::var("PORTABLE_RELEASE")?)?;
+    let root = t.root("late-wait")?;
+    let (owner, mut input) = hold_input(&t, &root)?;
+    let guard = child_of(owner.0.id())?;
+    let started = t.read(&root)?;
+    ensure!(started["runs"][0]["head"] == 3);
+    stop(owner.0.id())?;
+    let resume = Instant::now() + Duration::from_secs(66);
+    input.write_all(b"alpha\n")?;
+    drop(input);
+    let path = guard_receipt(&root)?.with_extension("frames");
+    let bytes = fs::read(&path)?;
+    ensure!(bytes == fs::read(t.stage.path().join("witness/wire"))?);
+    let mut frames = bytes.as_slice();
+    ensure!(receive(&mut frames)?["type"] == "start");
+    ensure!(receive(&mut frames)?["type"] == "completed" && frames.is_empty());
+    thread::sleep(resume.saturating_duration_since(Instant::now()));
+    let status = fs::read_to_string(format!("/proc/{guard}/stat"))?;
+    ensure!(status.contains(") Z ") && status.split_whitespace().next_back() == Some("0"));
+    ensure!(t.read(&root)? == started && fs::read(path)? == bytes);
+    signal(owner.0.id(), Signal::CONT)?;
+    wait_for(&t, &root, "UNCERTAIN")?;
+    gone(guard)?;
+    let run = &t.read(&root)?["runs"][0];
+    ensure!(run["head"] == 4 && run["attempts"][0]["settlement"].is_null());
+    ensure!(run["outputs"] == json!([]) && t.output(&root)?["terminal"].is_null());
+    t.drain(&root, owner, 2)
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use super::guard::tests::{Sender, rejected_exchange};
 use super::{codec::*, descriptor::Descriptor};
 use crate::ledger::Step;
 use anyhow::Result;
@@ -152,15 +153,28 @@ fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
     Ok(())
 }
 
+fn effect_request(attempt: &Value) -> Value {
+    json!({"protocol":"wharfie.activity","protocolVersion":1,
+        "type":"effect-request","attemptId":attempt,"sequence":1,
+        "effectId":"effect-1","capability":"store","operation":"write","input":{},
+        "requestedReplayProperties":["idempotent"]})
+}
+
+#[test]
+fn an_effect_request_alone_starts_shutdown_while_stdout_is_still_open() -> Result<()> {
+    let start = start_frame()?;
+    let mut bytes = Vec::new();
+    write(&mut bytes, &canonical(&effect_request(&start["attemptId"])))?;
+    assert_eq!(bytes.len(), 271);
+    rejected_exchange(&start, &bytes, Sender::HoldOpen)
+}
+
 #[test]
 fn ordinary_traffic_cannot_request_an_effect_then_complete_or_fail() -> Result<()> {
     use super::evidence::{Traffic, decode};
     let start = start_frame()?;
     let attempt = start["attemptId"].as_str().unwrap();
-    let request = json!({"protocol":"wharfie.activity","protocolVersion":1,
-        "type":"effect-request","attemptId":attempt,"sequence":1,
-        "effectId":"effect-1","capability":"store","operation":"write","input":{},
-        "requestedReplayProperties":["idempotent"]});
+    let request = effect_request(&start["attemptId"]);
     assert_eq!(canonical(&request).len(), 267);
     let result = json!({"bytes":6,"path":"/input","sha256":sha(b"alpha\n")});
     let completed = json!({"protocol":"wharfie.activity","protocolVersion":1,
@@ -168,6 +182,7 @@ fn ordinary_traffic_cannot_request_an_effect_then_complete_or_fail() -> Result<(
     let failed = json!({"protocol":"wharfie.activity","protocolVersion":1,
         "type":"failed","attemptId":attempt,"sequence":2,
         "error":{"code":"probe","name":"Probe","message":"failed","details":{}}});
+    assert_eq!(canonical(&failed).len(), 214);
     assert!(
         Traffic::default()
             .accept(attempt, &canonical(&request))
@@ -179,13 +194,20 @@ fn ordinary_traffic_cannot_request_an_effect_then_complete_or_fail() -> Result<(
         let offset = bytes.len();
         write(&mut bytes, &canonical(&request))?;
         write(&mut bytes, &canonical(&terminal))?;
-        super::guard::tests::rejected_exchange(&start, &bytes[offset..])?;
+        rejected_exchange(&start, &bytes[offset..], Sender::Orderly)?;
         assert!(decode(&bytes).is_err());
         let mut alone = terminal;
         alone["sequence"] = json!(1);
         Traffic::default().accept(attempt, &canonical(&alone))?;
     }
     Ok(())
+}
+
+#[test]
+fn rejection_closes_input_and_drains_a_blocked_sender_without_resetting_grace() -> Result<()> {
+    // A zero-length header is immediately fatal. This sender checks stdin
+    // for EOF before writing more than a pipe can hold and exiting normally.
+    rejected_exchange(&start_frame()?, &[0; 4], Sender::AfterEof(1 << 20))
 }
 
 #[test]

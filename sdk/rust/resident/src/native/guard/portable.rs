@@ -12,7 +12,7 @@ use crate::{
         watch::PATIENCE,
     },
     portable::{
-        codec,
+        Refusal, codec,
         descriptor::SETTING,
         evidence,
         stage::{self, DESCRIPTOR, PIN, Stage},
@@ -34,7 +34,7 @@ use std::{
         unix::{net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -102,11 +102,13 @@ impl Pipes {
             mut command,
             scratch,
         } = self;
+        // Launch can release the app before the guard runs again. A
+        // scheduling gap during spawn must count against the exercise.
+        let started = Instant::now();
         let mut child = command.spawn()?;
         drop(command);
-        let result = exchange(&child, input, &mut output, delivery);
-        let (status, alone) = match reap_group(&mut child, GRACE) {
-            Ok(group) => group,
+        let report = match exchange(&mut child, input, &mut output, delivery, started) {
+            Ok(report) => report,
             Err(error) => {
                 // Scratch may still be live. Never remove it under a helper.
                 let _ = scratch.keep();
@@ -114,12 +116,14 @@ impl Pipes {
             }
         };
         scratch.close()?;
-        let (bytes, eof) = result?;
-        ensure!(alone && status.success() && eof, "unclean activity exit");
-        Ok((
-            bytes,
-            json!({"leaderExitCode":status.code(),"stdoutEnded":eof,"groupExited":alone}),
-        ))
+        let (bytes, eof) = report.response?;
+        ensure!(
+            report.alone && report.status.success() && eof,
+            "unclean activity exit"
+        );
+        let code = report.status.code();
+        let exit = json!({"leaderExitCode":code,"stdoutEnded":eof,"groupExited":report.alone});
+        Ok((bytes, exit))
     }
 }
 
@@ -177,31 +181,104 @@ impl Response {
 // Keep the leader waitable. A rejected reply is not permission to kill
 // an already exiting sender mid-shutdown. Bound the remaining grace, then
 // reap_group will stop and account for the entire group in either case.
-fn await_shutdown(child: &Child, remaining: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < remaining.min(GRACE) && running(Pid::from_child(child)) {
+fn await_shutdown(child: &Child, until: Instant) {
+    while Instant::now() < until && running(Pid::from_child(child)) {
         thread::sleep(TICK);
     }
 }
 
-// Drain concurrently with delivery. Enforce separate bounds on stalled
-// transfers, handler time, and exit after the last frame. End input on
-// *any* delivery error. No reconnect or retransmission.
-fn exchange(
+struct Report {
+    response: Result<(Vec<u8>, bool)>,
+    status: ExitStatus,
+    alone: bool,
+}
+
+// After rejection the writer may still be finishing a write. Never parse
+// any more frames or let a late terminal turn the rejection into success.
+// The pipe is nonblocking; bound even the private copy of discarded output.
+fn drain_rejected_output(
     child: &Child,
+    output: &mut File,
+    delivery: Option<Delivery<'_>>,
+    until: Instant,
+) {
+    let mut evidence = delivery.and_then(|d| {
+        let n = d.transcript.metadata().ok()?.len() as usize;
+        Some((d.transcript, evidence::MAX_FILE.saturating_sub(n)))
+    });
+    let mut buffer = [0; 16384];
+    while Instant::now() < until {
+        match output.read(&mut buffer) {
+            Ok(0) => {
+                await_shutdown(child, until);
+                break;
+            }
+            Ok(n) => {
+                if let Some((file, left)) = &mut evidence {
+                    let keep = n.min(*left);
+                    if file.write_all(&buffer[..keep]).is_err() {
+                        evidence = None;
+                    } else {
+                        *left -= keep;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !running(Pid::from_child(child)) {
+                    break;
+                }
+                thread::sleep(TICK);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn exchange(
+    child: &mut Child,
     input: Option<File>,
     output: &mut File,
     mut delivery: Option<Delivery<'_>>,
+    started: Instant,
+) -> Result<Report> {
+    let limit = if delivery.is_some() { PATIENCE } else { GRACE };
+    let end = started + limit;
+    let mut rejected = None;
+    // Returning from transfer closes *both* forms of the input writer,
+    // including the one held by Watch after delivery.
+    let response = transfer(child, input, output, delivery.as_mut(), end, &mut rejected);
+    let deadline = rejected.unwrap_or_else(Instant::now) + GRACE;
+    if rejected.is_some() {
+        // Reserve part of this same grace period for SIGKILL and reap.
+        let until = end.min(deadline - Duration::from_secs(1));
+        drain_rejected_output(child, output, delivery, until);
+    }
+    let (status, alone) = reap_group(child, deadline)?;
+    ensure!(response.is_err() || Instant::now() < end, "late exchange");
+    Ok(Report {
+        response,
+        status,
+        alone,
+    })
+}
+
+// Drain concurrently with delivery. Enforce separate bounds on stalled
+// transfers, handler time, and exit after the last frame. No retransmission.
+fn transfer(
+    child: &Child,
+    input: Option<File>,
+    output: &mut File,
+    mut delivery: Option<&mut Delivery<'_>>,
+    end: Instant,
+    rejected: &mut Option<Instant>,
 ) -> Result<(Vec<u8>, bool)> {
-    let started = Instant::now();
     let attempt = delivery.as_ref().map(|d| d.attempt);
-    let limit = if attempt.is_some() { PATIENCE } else { GRACE };
     let pipe = Input::new();
     let mut input = input;
     let mut sent = 0;
     let mut response = Response::default();
     let mut eof = false;
-    let mut progress = started;
+    let mut progress = Instant::now();
     let mut leader_exited = false;
     let mut watch = if let Some(d) = &mut delivery {
         synchronize(d.channel, child)?;
@@ -211,8 +288,10 @@ fn exchange(
     };
     let mut buffer = [0; 16384];
     loop {
+        let incomplete = input.is_some() || response.end != response.bytes.len();
+        ensure!(!incomplete || progress.elapsed() < GRACE, "stalled transfer");
         ensure!(
-            started.elapsed() < limit && response.terminal.is_none_or(|at| at.elapsed() < GRACE),
+            Instant::now() < end && response.terminal.is_none_or(|at| at.elapsed() < GRACE),
             "supervision timeout"
         );
         if let Some(watch) = &mut watch {
@@ -249,7 +328,7 @@ fn exchange(
         let read = match output.read(&mut buffer) {
             Ok(0) => {
                 if response.terminal.is_none() {
-                    await_shutdown(child, limit.saturating_sub(started.elapsed()));
+                    *rejected = Some(Instant::now());
                     bail!("premature stdout end");
                 }
                 eof = true;
@@ -260,21 +339,24 @@ fn exchange(
             Err(e) => return Err(e.into()),
         };
         if read != 0 {
-            ensure!(input.is_none(), "unexpected bytes");
+            if input.is_some() {
+                *rejected = Some(Instant::now());
+                bail!("unexpected bytes");
+            }
             if let Some(d) = &mut delivery {
                 d.transcript.write_all(&buffer[..read])?;
             }
             progress = Instant::now();
             if let Err(error) = response.append(&buffer[..read], attempt) {
-                let since = response.terminal.unwrap_or(progress);
-                let grace = GRACE.saturating_sub(since.elapsed());
-                await_shutdown(child, grace.min(limit.saturating_sub(started.elapsed())));
+                *rejected = Some(response.terminal.unwrap_or(progress));
                 return Err(error);
             }
             continue;
         }
         if !running(Pid::from_child(child)) {
             if eof {
+                let timely = response.terminal.is_some_and(|at| at.elapsed() < GRACE);
+                ensure!(Instant::now() < end && timely, "late exit");
                 break;
             }
             // Drain once more after observing exit: the writer can close
@@ -283,10 +365,6 @@ fn exchange(
             leader_exited = true;
             continue;
         }
-        ensure!(
-            (input.is_none() && response.end == response.bytes.len()) || progress.elapsed() < GRACE,
-            "stalled transfer"
-        );
         thread::sleep(TICK);
     }
     ensure!(
@@ -327,16 +405,36 @@ fn synchronize(channel: &mut UnixStream, child: &Child) -> Result<()> {
         // The owner disappeared while the delivery barrier was closed.
         // Keep it closed through shutdown: neither more input nor an EOF
         // can be mistaken for a release. A lost owner cannot disable reap.
-        await_shutdown(child, GRACE.saturating_sub(since.elapsed()));
+        await_shutdown(child, since + GRACE);
     }
+    ensure!(since.elapsed() < GRACE, "late release acknowledgement");
     result
 }
 
 fn acknowledge(mut channel: &UnixStream) -> Result<()> {
     let mut reply = [0];
     channel.read_exact(&mut reply)?;
+    ensure!(reply != [2], Refusal::Integrity);
     ensure!(reply == [1], "guard refused");
     Ok(())
+}
+
+// Preserve a stage refusal even when no paths exist yet, or when a
+// substituted file is put back before the owner sees the guard exit.
+// Host and transport failures instead close the channel without an ACK.
+fn ready<T>(channel: &mut UnixStream, result: Result<T>) -> Result<T> {
+    match result {
+        Ok(value) => {
+            channel.write_all(&[1])?;
+            Ok(value)
+        }
+        Err(error) => {
+            if matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Integrity)) {
+                let _ = channel.write_all(&[2]);
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(all(feature = "portable-test", debug_assertions))]
@@ -353,8 +451,14 @@ pub(crate) fn guard() -> Result<()> {
     let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     channel.set_read_timeout(Some(PATIENCE))?;
     channel.set_write_timeout(Some(GRACE))?;
-    let stage = Stage::resolve(true)?;
-    let mut cmd = stage.command("activity")?;
+    acknowledge(&channel)?;
+    let (stage, mut cmd) = ready(
+        &mut channel,
+        Stage::resolve(true).and_then(|stage| {
+            let cmd = stage.command("activity").context(Refusal::Integrity)?;
+            Ok((stage, cmd))
+        }),
+    )?;
     cmd.env(SETTING, env::var(SETTING)?);
     let pipes = Pipes::new(cmd, true)?;
     let transcript = tempfile::Builder::new()
@@ -374,8 +478,7 @@ pub(crate) fn guard() -> Result<()> {
     codec::write(&mut channel, &serde_json::to_vec(&paths)?)?;
     for _ in 0..2 {
         acknowledge(&channel)?;
-        stage.recheck()?;
-        channel.write_all(&[1])?;
+        ready(&mut channel, stage.recheck().context(Refusal::Integrity))?;
     }
     channel.set_read_timeout(Some(GRACE))?;
     let body = codec::read(&mut channel, MAX_BYTES)?;
@@ -450,7 +553,11 @@ struct Prepared<'a> {
 // guard and before starting another. If the guard died mid-spawn, the
 // kernel reparents its children here even before any PID could be sent.
 // Never signal a numeric PID retained from an earlier delivery.
-fn reap_adopted(start: Instant) -> Result<bool> {
+fn reap_adopted() -> Result<bool> {
+    // Start a bounded, cleanup-only sweep even if waiting for the guard
+    // already exhausted the settlement budget. Adoption can happen in
+    // waves as the leader and then a helper are reparented here.
+    let start = Instant::now();
     let mut alone = true;
     loop {
         // SAFETY: no status pointer; this process has a single reaper.
@@ -467,7 +574,10 @@ fn reap_adopted(start: Instant) -> Result<bool> {
         ensure!(start.elapsed() < GRACE, "unreaped application");
         if pid == 0 {
             for task in fs::read_dir("/proc/self/task")? {
-                let children = fs::read_to_string(task?.path().join("children"))?;
+                let children = match fs::read_to_string(task?.path().join("children")) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    other => other?,
+                };
                 for child in children.split_whitespace() {
                     let pid = Pid::from_raw(child.parse()?).context("invalid child")?;
                     // We hold this child waitable throughout signalling.
@@ -483,8 +593,7 @@ fn reap_adopted(start: Instant) -> Result<bool> {
 }
 
 impl Prepared<'_> {
-    fn finish(&mut self, limit: Duration) -> Result<()> {
-        let started = Instant::now();
+    fn finish(&mut self, deadline: Instant) -> Result<()> {
         let mut forced = None;
         let status = loop {
             if let Some(status) = self.child.try_wait()? {
@@ -492,15 +601,23 @@ impl Prepared<'_> {
             }
             if let Some(at) = forced {
                 ensure!(Instant::now().duration_since(at) < GRACE, "guard stuck");
-            } else if started.elapsed() >= limit || self.stopped() {
+            } else if Instant::now() >= deadline || self.stopped() {
                 forced = Some(Instant::now());
                 self.child.kill()?;
             }
             thread::sleep(Duration::from_millis(10));
         };
         self.reaped = true;
-        let alone = reap_adopted(forced.unwrap_or_else(Instant::now))?;
-        if forced.is_some() || !status.success() || !alone {
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        if forced.is_some() {
+            // No barrier error can bypass orphan cleanup. This launch is
+            // already ineligible for settlement.
+            let _ = crate::portable::control::process("guard-before-sweep", 0);
+        }
+        let alone = reap_adopted()?;
+        // A queued success is not timely proof after a scheduling gap,
+        // even when the first try_wait finds the guard already dead.
+        if forced.is_some() || !status.success() || !alone || Instant::now() >= deadline {
             if let Some((scratch, unused)) = self.cleanup.take() {
                 let _ = fs::remove_dir_all(scratch);
                 let _ = fs::remove_file(unused);
@@ -523,16 +640,14 @@ impl Drop for Prepared<'_> {
     fn drop(&mut self) {
         let _ = self.channel.shutdown(std::net::Shutdown::Both);
         if !self.reaped {
-            let _ = self.finish(GRACE);
+            let _ = self.finish(Instant::now() + GRACE);
         }
     }
 }
 
 impl Runner for External {
     fn launch(&self) -> Result<Box<dyn Launch + '_>> {
-        self.stage
-            .recheck()
-            .context(crate::portable::Refusal::Integrity)?;
+        self.stage.recheck().context(Refusal::Integrity)?;
         stage::private(Path::new(&self.setting))?;
         stage::private(&self.directory)?;
         Attempts::check_space(&self.directory)?;
@@ -564,6 +679,10 @@ impl Runner for External {
             cleanup: None,
             reaped: false,
         };
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        crate::portable::control::process("guard-before-paths", 0)?;
+        launch.channel.write_all(&[1])?;
+        acknowledge(&launch.channel)?;
         let [scratch, unused]: [String; 2] =
             serde_json::from_slice(&codec::read(&mut launch.channel, 512)?)?;
         ensure!(
@@ -616,10 +735,7 @@ fn finished(directory: &Path, fence: &str, channel: &mut UnixStream) -> Result<(
 
 impl Launch for Prepared<'_> {
     fn check_ready(&self) -> Result<()> {
-        self.host
-            .stage
-            .recheck()
-            .context(crate::portable::Refusal::Integrity)?;
+        self.host.stage.recheck().context(Refusal::Integrity)?;
         stage::private(Path::new(&self.host.setting))?;
         (&self.channel).write_all(&[1])?;
         acknowledge(&self.channel)
@@ -627,6 +743,7 @@ impl Launch for Prepared<'_> {
 
     fn attempt(mut self: Box<Self>, start: &Value, _: Effects) -> Result<Event> {
         self.host.stage.recheck()?;
+        let deadline = Instant::now() + PATIENCE + GRACE;
         codec::write(&mut self.channel, &codec::canonical(start))?;
         acknowledge(&self.channel)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
@@ -641,11 +758,12 @@ impl Launch for Prepared<'_> {
         }
         #[cfg(all(feature = "portable-test", debug_assertions))]
         let withheld = crate::portable::control::withhold(start)?;
-        self.finish(PATIENCE + GRACE)?;
+        self.finish(deadline)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         ensure!(!withheld, "unconfirmed exit");
         let fence = start["fencingToken"].as_str().context("missing fence")?;
         let (bytes, exit) = finished(&self.host.directory, fence, &mut self.channel)?;
+        ensure!(Instant::now() < deadline, "late guard proof");
         let event = evidence::verify(start, &bytes, &exit)?
             .context("foreign evidence")?
             .event;
@@ -660,11 +778,22 @@ impl Launch for Prepared<'_> {
 pub(crate) mod tests {
     use super::*;
 
+    pub(crate) enum Sender {
+        Orderly,
+        HoldOpen,
+        AfterEof(usize),
+    }
+
     /// Give a sender time to finish its own shutdown after writing a
     /// forbidden component. Observe the exit, not just a rejected decoder.
-    pub(crate) fn rejected_exchange(start: &Value, traffic: &[u8]) -> Result<()> {
-        use std::io::Seek;
+    pub(crate) fn rejected_exchange(start: &Value, traffic: &[u8], sender: Sender) -> Result<()> {
+        use std::{io::Seek, os::unix::process::ExitStatusExt};
 
+        let tail = match sender {
+            Sender::AfterEof(n) => n,
+            _ => 0,
+        };
+        let held = matches!(sender, Sender::HoldOpen);
         let mut reply = tempfile::NamedTempFile::new()?;
         reply.write_all(traffic)?;
         let mut frame = Vec::new();
@@ -680,12 +809,19 @@ pub(crate) mod tests {
         cmd.arg("-ec")
             .arg(
                 r#"dd bs="$1" count=1 iflag=fullblock of=/dev/null status=none
-                   cat "$2"
+                   dd if="$2" bs=4096 count=1 status=none
+                   if test "$4" = hold; then exec sleep 30; fi
+                   if test "$3" -gt 0; then
+                       test "$(wc -c)" -eq 0
+                       head -c "$3" /dev/zero
+                   fi
                    sleep 0.1"#,
             )
             .arg("orderly-sender")
             .arg(frame.len().to_string())
             .arg(reply.path())
+            .arg(tail.to_string())
+            .arg(if held { "hold" } else { "exit" })
             .stdin(reader)
             .stdout(writer)
             .process_group(0);
@@ -693,8 +829,8 @@ pub(crate) mod tests {
         let started = Instant::now();
         let mut child = cmd.spawn()?;
         drop(cmd);
-        let result = exchange(
-            &child,
+        let report = exchange(
+            &mut child,
             Some(File::from(OwnedFd::from(input))),
             &mut File::from(OwnedFd::from(out)),
             Some(Delivery {
@@ -703,16 +839,21 @@ pub(crate) mod tests {
                 transcript: &mut transcript,
                 attempt: start["attemptId"].as_str().unwrap(),
             }),
-        );
-        let (status, alone) = reap_group(&mut child, GRACE)?;
-        ensure!(result.is_err() && alone && status.code() == Some(0));
+            started,
+        )?;
+        ensure!(report.response.is_err() && report.alone);
+        if held {
+            ensure!(report.status.signal() == Some(libc::SIGKILL));
+        } else {
+            ensure!(report.status.code() == Some(0));
+        }
         ensure!(started.elapsed() < GRACE && remaining.read(&mut [0])? == 0);
         transcript.rewind()?;
         let mut observed = Vec::new();
         transcript.read_to_end(&mut observed)?;
         let mut raw = observed.as_slice();
         ensure!(codec::read(&mut raw, MAX_BYTES)? == codec::canonical(start));
-        ensure!(raw == traffic);
+        ensure!(raw.strip_prefix(traffic) == Some(vec![0; tail].as_slice()));
         Ok(())
     }
 
@@ -762,8 +903,8 @@ pub(crate) mod tests {
                 Ok(start.elapsed())
             });
             let start = Instant::now();
-            let result = exchange(
-                &child,
+            let report = exchange(
+                &mut child,
                 Some(File::from(OwnedFd::from(input))),
                 &mut File::from(OwnedFd::from(out)),
                 Some(Delivery {
@@ -772,18 +913,18 @@ pub(crate) mod tests {
                     transcript: &mut tempfile::tempfile()?,
                     attempt: "a",
                 }),
-            );
+                start,
+            )?;
             drop(channel);
-            let (status, alone) = reap_group(&mut child, GRACE)?;
             let elapsed = ack.join().unwrap();
-            ensure!(alone);
+            ensure!(report.alone);
             if stall {
-                ensure!(result.unwrap_err().to_string() == "stalled transfer");
-                ensure!(!status.success() && elapsed.is_err());
+                ensure!(report.response.unwrap_err().to_string() == "stalled transfer");
+                ensure!(!report.status.success() && elapsed.is_err());
                 ensure!((GRACE..GRACE + Duration::from_secs(2)).contains(&start.elapsed()));
             } else {
-                ensure!(status.success() && elapsed? > GRACE);
-                ensure!(result? == (fs::read(reply.path())?, true));
+                ensure!(report.status.success() && elapsed? > GRACE);
+                ensure!(report.response? == (fs::read(reply.path())?, true));
             }
         }
         Ok(())
@@ -816,8 +957,8 @@ pub(crate) mod tests {
             let mut child = cmd.spawn()?;
             drop(cmd);
             let start = Instant::now();
-            let result = exchange(
-                &child,
+            let report = exchange(
+                &mut child,
                 Some(File::from(OwnedFd::from(input))),
                 &mut File::from(OwnedFd::from(out)),
                 Some(Delivery {
@@ -826,10 +967,10 @@ pub(crate) mod tests {
                     transcript: &mut transcript,
                     attempt: "a",
                 }),
-            );
-            let (status, alone) = reap_group(&mut child, GRACE)?;
-            ensure!(alone && !status.success() && result.is_err());
-            ensure!(start.elapsed() < GRACE + Duration::from_secs(2));
+                start,
+            )?;
+            ensure!(report.alone && !report.status.success() && report.response.is_err());
+            ensure!(start.elapsed() < GRACE);
         }
         Ok(())
     }

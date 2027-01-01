@@ -133,7 +133,13 @@ impl Worker {
             Refusal::Integrity
         );
         actual.transition(&tx, "IDLE")?;
-        commit(tx, &db.1, None)?;
+        // Only a worker finishing DRAINING writes this fact. Neither an
+        // offline admission nor a direct takeover acknowledges a drain.
+        tx.execute(
+            "INSERT INTO worker_releases(epoch,session_digest) VALUES(?1,?2)",
+            actual.release_key()?,
+        )?;
+        commit_checked(tx, &db.1, None, Some(&actual))?;
         Ok(())
     }
 

@@ -173,7 +173,7 @@ pub fn decision(wait: &Value, epoch: i64, sampled: u64, outcome: Decision) -> Re
     }
     exchange(
         boundary,
-        wait["scope"]["runId"].as_str().context("missing run")?,
+        Some(wait["scope"]["runId"].as_str().context("missing run")?),
         None,
         epoch,
         sampled,
@@ -201,12 +201,18 @@ pub fn hit(
     now: u64,
     bytes: &[u8],
 ) -> Result<()> {
-    exchange(boundary, run, attempt, epoch, now, bytes, None).map(drop)
+    exchange(boundary, Some(run), attempt, epoch, now, bytes, None).map(drop)
+}
+
+// Process-local regressions outside any run: guard preparation precedes
+// work selection, and drain observes an authority, not an attempt.
+pub fn process(boundary: &str, epoch: i64) -> Result<()> {
+    exchange(boundary, None, None, epoch, now()?, &[], None).map(drop)
 }
 
 fn exchange(
     boundary: &str,
-    run: &str,
+    run: Option<&str>,
     attempt: Option<&str>,
     epoch: i64,
     now: u64,
@@ -284,7 +290,7 @@ pub fn delivery(boundary: &str, start: &Value) -> Result<bool> {
         .context("invalid fence")?;
     exchange(
         boundary,
-        start["runId"].as_str().context("missing run")?,
+        Some(start["runId"].as_str().context("missing run")?),
         start["attemptId"].as_str(),
         epoch.parse()?,
         now()?,

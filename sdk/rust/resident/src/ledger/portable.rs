@@ -98,6 +98,17 @@ impl Authority {
         self.replace(db, mode, session, false)
     }
 
+    fn release_key(&self) -> Result<(i64, String)> {
+        let session = self.session.as_ref().context(Refusal::Integrity)?;
+        Ok((self.row.epoch, codec::sha(session.as_bytes())))
+    }
+
+    fn released(&self, db: &Connection) -> Result<bool> {
+        Ok(db
+            .prepare("SELECT 1 FROM worker_releases WHERE epoch=?1 AND session_digest=?2")?
+            .exists(self.release_key()?)?)
+    }
+
     fn replace(
         &self,
         db: &Connection,
@@ -128,12 +139,28 @@ impl Authority {
 // then compare the durable session and the exact sealed decision. Acquisition
 // and drain are themselves CAS decisions on the authority row.
 fn commit(tx: rusqlite::Transaction<'_>, id: &Identity, head: Option<&History>) -> Result<()> {
+    commit_checked(tx, id, head, None)
+}
+
+fn commit_checked(
+    tx: rusqlite::Transaction<'_>,
+    id: &Identity,
+    head: Option<&History>,
+    draining: Option<&Authority>,
+) -> Result<()> {
     let expected = Authority::read(&tx, id)?;
     if tx.execute_batch("COMMIT").is_err() {
         if !tx.is_autocommit() {
             tx.execute_batch("ROLLBACK")?;
         }
         let read = tx.unchecked_transaction()?;
+        if let Some(owner) = draining {
+            root::check(&read, id)?;
+            if owner.released(&read)? {
+                return Ok(());
+            }
+            ensure!(!expected.row.is_idle(), Refusal::Io);
+        }
         confirm(&read, id, &expected, head)?;
     }
     Ok(())
@@ -281,17 +308,26 @@ pub(crate) fn drain(db: &mut Ledger, epoch: i64) -> Result<()> {
         Refusal::Stale
     );
     owner.transition(&tx, "DRAINING")?;
-    commit(tx, &db.1, None)?;
+    commit_checked(tx, &db.1, None, Some(&owner))?;
     let start = Instant::now();
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    control::process("drain-committed", epoch)?;
     loop {
         let tx = db.0.transaction()?;
         let state = Authority::read(&tx, &db.1)?;
-        ensure!(state.row.epoch == epoch, Refusal::Stale);
-        if state.row.is_idle() {
+        // The IDLE interval can be shorter than one poll. The matching
+        // worker's release survives any number of subsequent acquisitions.
+        if owner.released(&tx)? {
+            ensure!(
+                state.row.epoch > epoch || (state.row.epoch == epoch && state.row.is_idle()),
+                Refusal::Integrity
+            );
             return Ok(());
         }
         ensure!(
-            state.session == owner.session && state.row.mode == "DRAINING",
+            state.row.epoch == epoch
+                && state.session == owner.session
+                && state.row.mode == "DRAINING",
             Refusal::Stale
         );
         drop(tx);

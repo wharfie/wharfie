@@ -40,7 +40,8 @@ fn open_with(path: &Path, flags: OFlags) -> Result<File> {
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
-    )?;
+    )
+    .map_err(io::Error::from)?;
     let file = File::from(fd);
     ensure!(
         file.metadata()?.uid() == geteuid().as_raw(),

@@ -196,16 +196,15 @@ pub fn confirm_exit(group: Pid, patience: Duration) -> Result<()> {
 /// waitable until group signalling is over, so its PID cannot be recycled.
 /// Here even an adopted zombie must actually be accounted for.
 #[cfg(all(feature = "portable", target_os = "linux"))]
-pub(super) fn reap_group(child: &mut Child, patience: Duration) -> Result<(ExitStatus, bool)> {
+pub(super) fn reap_group(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, bool)> {
     let group = Pid::from_child(child);
-    let started = Instant::now();
     let _ = kill_process_group(group, Signal::KILL);
     let _ = child.kill();
     let leader = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        ensure!(started.elapsed() < patience, "leader did not exit");
+        ensure!(Instant::now() < deadline, "leader did not exit");
         thread::sleep(Duration::from_millis(2));
     };
     let mut alone = true;
@@ -216,8 +215,9 @@ pub(super) fn reap_group(child: &mut Child, patience: Duration) -> Result<(ExitS
             Err(error) => return Err(error.into()),
             Ok(Some(_)) => alone = false,
         }
-        ensure!(started.elapsed() < patience, "group did not exit");
+        ensure!(Instant::now() < deadline, "group did not exit");
     }
+    ensure!(Instant::now() < deadline, "late group exit");
     Ok((leader, alone))
 }
 
@@ -274,7 +274,7 @@ mod tests {
             .arg("30")
             .process_group(leader.id().try_into()?)
             .spawn()?;
-        let (_, alone) = reap_group(&mut leader, Duration::from_secs(5))?;
+        let (_, alone) = reap_group(&mut leader, Instant::now() + Duration::from_secs(5))?;
         assert!(!alone);
         assert_eq!(test_kill_process_group(group), Err(Errno::SRCH));
         // waitpgid consumed this child's actual exit, not just its leader's.
