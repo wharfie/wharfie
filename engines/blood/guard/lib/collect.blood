@@ -79,35 +79,40 @@ pub fn collect(mut h: Handle) -> Report needs { Os, stage.Files } {
     report
 }
 
+// Setup can stop with just the pinned directory, or with frames but no
+// scratch. Never infer ownership of a missing pin from a matching name.
+priv fn remove_files(spool: i32, name: str, dir: i32, frames: i32) -> bool needs { Os, stage.Files } {
+    if frames >= 0 && (!linked(spool, name, dir, frames) ||
+        Os.unlink(dir, "frames\u{0}", 0) != 0 || !unlinked(frames)) { return false }
+    directory_matches(spool, name, dir) && Os.unlink(spool, "$name\u{0}", 512) == 0 &&
+        unlinked(dir) && absent(spool, name)
+}
+
+priv fn remove_owned(h: Handle) -> bool needs { Os, stage.Files } {
+    if !h.removable || h.dir < 0 { return false }
+    if h.scratch >= 0 {
+        if !linked(h.spool, h.name, h.dir, h.frames) { return false }
+        if h.released > 0 {
+            if !scratch_gone(h.dir, h.scratch) { return false }
+        } else if !remove_scratch(h.dir, h.scratch, 0, Os.now() + CLEANUP) { return false }
+    }
+    remove_files(h.spool, h.name, h.dir, h.frames)
+}
+
 /// Abort an unreleased preparation, or remove a confirmed attempt's transient
 /// transcript after commit and capture. Unconfirmed cleanup preserves files.
 pub fn cleanup(mut h: Handle) -> bool needs { Os, stage.Files } {
     if h.owner != Os.getpid() { return false }
     if h.pid > 1 && !h.joined { let _ = collect(mut h) }
-    let ok = true
-    if h.removable {
-        let current = Os.open(h.spool, "${h.name}\u{0}", DIRECTORY, 0)
-        if current == -2 {
-            // A clean pre-grant EOF normally removes the entire directory.
-            ok = h.released == 0 && unlinked(h.dir) && unlinked(h.frames) && unlinked(h.scratch)
-        } else {
-            ok = same_inode(current, h.dir, 0x41c0)
-            if h.frames >= 0 {
-                ok = ok && linked(h.spool, h.name, h.dir, h.frames) &&
-                    (scratch_gone(h.dir, h.scratch) || (h.released == 0 && remove_scratch(h.dir, h.scratch))) &&
-                    Os.unlink(h.dir, "frames\u{0}", 0) == 0 && unlinked(h.frames)
-            }
-            ok = ok && Os.unlink(h.spool, "${h.name}\u{0}", 512) == 0 && unlinked(h.dir)
-        }
-        close(current)
-    } else if h.released > 0 { ok = false }
     close(h.writer)
     close(h.reader)
+    close(h.launch)
+    close(h.start)
+    let ok = remove_owned(h)
     close(h.frames)
     close(h.scratch)
     close(h.dir)
     close(h.spool)
-    close(h.start)
     h.owner = -1
     ok
 }

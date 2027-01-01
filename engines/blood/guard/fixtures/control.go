@@ -73,8 +73,10 @@ func main() {
 			time.Sleep(5150 * time.Millisecond)
 			return
 		}
-	case "raw":
+	case "raw", "shy", "exact":
+		terminal["sequence"], terminal["result"] = 10, 0
 		for i := 1; i <= 9; i++ {
+			size := 1 << 20
 			if i == 9 {
 				// Let the observer pin frames before the last physical write.
 				path := filepath.Join(os.Getenv("WHARFIE_SETTING_WITNESS"), "last")
@@ -84,11 +86,21 @@ func main() {
 					}
 					time.Sleep(time.Millisecond)
 				}
+				if variant != "raw" {
+					size -= len(encode(terminal))
+					if variant == "shy" {
+						size++
+					}
+				}
 			}
 			log := base("log", i)
 			log["fields"], log["level"], log["message"] = map[string]any{}, "info", ""
 			body := encode(log)
-			send(append(body, strings.Repeat(" ", 1<<20-len(body))...))
+			send(append(body, strings.Repeat(" ", size-len(body))...))
+		}
+		if variant == "exact" {
+			send(encode(terminal))
+			return
 		}
 	case "logs":
 		for i := 1; i <= 5; i++ {

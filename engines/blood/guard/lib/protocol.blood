@@ -121,6 +121,13 @@ priv fn allowed(q: Sequence, size: u64) -> bool {
         size <= 9437184 - q.raw
 }
 
+// IDs are validated ASCII, and the next sequence is in 2..257. Zero is
+// a one-byte JSON value. Both failure terminals require a larger error.
+priv fn terminal_minimum(q: Sequence) -> u64 {
+    let body = "{\"attemptId\":\"${q.attempt}\",\"protocol\":\"wharfie.activity\",\"protocolVersion\":1,\"result\":0,\"sequence\":${q.count + 2},\"type\":\"completed\"}"
+    body.len()
+}
+
 // Called on each complete physical body, both live and on readback. Valid
 // wire failures have their own terminals. No effects, cancel or deadlines.
 priv fn accept(mut q: Sequence, v: codec.Value, raw: u64, size: u64) fails { stage.Error } {
@@ -129,9 +136,9 @@ priv fn accept(mut q: Sequence, v: codec.Value, raw: u64, size: u64) fails { sta
     number(v, "sequence", q.count + 1)?
     match text(v, "type")? {
         "log" => {
-            // A log cannot consume the last byte needed for a terminal.
+            // Subtract only after allowed() has ruled out underflow.
             if object(v)? != 8 || q.count >= 256 || size > 8388608 - q.logs ||
-                raw == 9437184 - q.raw { fail invalid() }
+                9437184 - q.raw - raw < terminal_minimum(q) { fail invalid() }
             match text(v, "level")? {
                 "trace" | "debug" | "info" | "warn" | "error" => ()
                 _ => fail invalid()

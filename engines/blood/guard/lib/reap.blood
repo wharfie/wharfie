@@ -1,23 +1,7 @@
 namespace guard
 
-// Each supervisor is a subreaper with a single child tree. A fresh direct
-// child can appear after each signal. Never reuse a reaped PID or PGID.
-priv fn first_child() -> i32 needs { Os } {
-    let file = Os.open(-100, "/proc/thread-self/children\u{0}", 0x80000, 0)
-    if file < 0 { return -1 }
-    defer { close(file) }
-    let data: Vec<u8> = Vec.filled(8, 0)
-    let n = Os.read(file, mut data)
-    if n <= 0 { return -1 }
-    let pid: i32 = 0
-    for i in 0..n.to_u64() {
-        let c = data[i].to_i32()
-        if c == 32 { return pid }
-        if c < 48 || c > 57 { return -1 }
-        pid = pid * 10 + c - 48
-    }
-    -1
-}
+// Each supervisor is a subreaper with a single child tree and sole waiter.
+// A fresh direct child can appear after each signal.
 
 pub struct Reaps {
     pub pid: i32
@@ -30,11 +14,13 @@ pub struct Reaps {
     pub secondary: bool = false
     pub fallback: bool = false
     pub extra: bool = false
-    priv pending: i32 = -1
+    priv pending: Vec<i32> = []
 }
 
 priv fn remember(mut result: Reaps, child: i32, status: i32) {
-    if child == result.pending { result.pending = -1 }
+    for i in 0..result.pending.len() {
+        if result.pending[i] == child { result.pending[i] = -1 }
+    }
     if child == result.pid && result.status < 0 {
         result.status = status
     } else {
@@ -46,26 +32,63 @@ priv fn remember(mut result: Reaps, child: i32, status: i32) {
 priv fn stop_direct(mut result: Reaps, pid: i32) needs { Os } {
     // A dying thread group may still be visible in children with a zero
     // waitid result. One accepted KILL is enough until its wait completes.
-    if pid > 1 && pid != result.pending && Os.peek(pid, PEEK) == 0 && Os.signal(pid, 9) == 0 {
-        result.pending = pid
+    let slot = result.pending.len()
+    for i in 0..result.pending.len() {
+        if result.pending[i] == pid { return }
+        if result.pending[i] == -1 { slot = i }
+    }
+    if pid > 1 && Os.peek(pid, PEEK) == 0 && Os.signal(pid, 9) == 0 {
+        if slot == result.pending.len() { result.pending.push(pid) }
+        else { result.pending[slot] = pid }
         result.signalled += 1
+    }
+}
+
+priv fn turn(end: i64, mut late: i32) -> bool needs { Os } {
+    if before(end) { return true }
+    if late == 0 { return false }
+    late -= 1
+    true
+}
+
+// Walk the whole live set before waiting again. No PID can be recycled
+// under us: check direct parentage with waitid, and never wait mid-scan.
+// A split decimal PID continues across reads. Reopen on the next idle turn
+// for new adoptions; only waitpid(-1) can prove the tree is empty.
+priv fn stop_children(mut result: Reaps, end: i64, mut late: i32) needs { Os } {
+    let file = Os.open(-100, "/proc/thread-self/children\u{0}", 0x80000, 0)
+    if file < 0 { return }
+    defer { close(file) }
+    let data: Vec<u8> = Vec.filled(4096, 0)
+    let pid: i32 = 0
+    while turn(end, mut late) {
+        let n = Os.read(file, mut data)
+        if n <= 0 { return }
+        for i in 0..n.to_u64() {
+            let c = data[i].to_i32()
+            if c == 32 {
+                if !turn(end, mut late) { return }
+                stop_direct(mut result, pid)
+                pid = 0
+            } else {
+                if c < 48 || c > 57 || pid > 999999 { return }
+                pid = pid * 10 + c - 48
+            }
+        }
     }
 }
 
 // The final bounded sweep is available even after a missed clock deadline.
 // It records the physical facts, but can never restore a missed proof.
 priv fn sweep(mut result: Reaps, end: i64, extra: bool) needs { Os } {
-    let late: i32 = 256
-    loop {
-        // Use all remaining time for signals, reaps and the confirming
-        // ECHILD. Only a sweep already past its deadline spends late turns.
-        if !before(end) {
-            if !extra || late == 0 { break }
-            late -= 1
-        }
+    let late: i32 = if extra { 256 } else { 0 }
+    while turn(end, mut late) {
         let status: i32 = -1
         let child = Os.wait(-1, mut status, 1)
         if child == -10 {
+            for i in 0..result.pending.len() {
+                if result.pending[i] > 0 { return }
+            }
             result.complete = true
             return
         }
@@ -73,7 +96,7 @@ priv fn sweep(mut result: Reaps, end: i64, extra: bool) needs { Os } {
             if child == result.pid && result.status < 0 { result.fallback = true }
             remember(mut result, child, status)
         } else if child == 0 {
-            stop_direct(mut result, first_child())
+            stop_children(mut result, end, mut late)
             pause()
         } else if child != -4 { break }
     }
@@ -92,7 +115,12 @@ priv fn dedicated(mut result: Reaps, end: i64) needs { Os } {
     }
 }
 
+priv const OWNER_ABORT: i64 = 1
+
 priv fn join_guard(mut h: Handle) -> Reaps needs { Os } {
+    // Distinguish a deliberate close from owner death. In the former case
+    // the owner retains cleanup responsibility until a confirmed join.
+    if h.released == 0 && Os.seek(h.launch, OWNER_ABORT, 0) != OWNER_ABORT { h.removable = false }
     close(h.writer)
     h.writer = -1
     let r = Reaps { pid: h.pid }
@@ -111,6 +139,7 @@ priv fn join_guard(mut h: Handle) -> Reaps needs { Os } {
         r.extra = true
         sweep(mut r, end, true)
     }
+    if r.status < 0 || !r.complete || r.adopted != 0 { h.removable = false }
     h.joined = true
     r
 }
