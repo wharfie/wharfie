@@ -131,20 +131,24 @@ The [external checks](checks.py) pin the exact raw inputs and compare all
 13 byte/digest/ID triples for the anchor, six changed chains and signing
 control. Each wrong link is checked in isolation on synthetic and real
 parents. No expected answer enters Blood. The test compares the logical
-inputs to the archived build workspace. Dependencies bind the workspace,
-package manifests and pinned upstream Blood source commit. Tool installation,
-host, target flags and executable hashes stay outside that lock.
+inputs to the archived build workspace. The dependencies lock covers
+`workspace.blood`, the fixture, probe and codec package manifests, and the
+pinned upstream Blood source commit. Both runtime and loader bind the stage
+library manifest `lib/package.blood`. Tool installation, host, target flags
+and executable hashes stay outside the dependencies lock.
 
 The driver compares each launch inode byte-for-byte with the separately
 built probe before execution via its open fd. Deliberate engine substitutions
 are inspected by the trusted external reader. Only temporary owner changes
-use `sudo chown`; the probe runs as the ordinary runner. Require successful
-metadata lookup and refusal before a read could fail on permissions.
+use `sudo chown`; the probe runs as the ordinary runner. For wrong owners
+and readable wrong modes, require the successful `O_PATH` lookup to be the
+last open of any name. The driver separately confirms that each wrong-mode
+leaf is readable through `/proc/self/fd`.
 A separate negative build must reject direct snapshot replacement with
 `sealed_field_write`. Runtime controls change the labels independently and
 together, and edit an exported copy.
 
-Two controls run inside `checks.py` on the same host:
+The file controls run inside `checks.py` on the same host:
 
 - The driver builds [a test-only interposer](swap.c) with Clang 18 and
   preloads it only in the offline reader. For each leaf, it exchanges a
@@ -161,6 +165,18 @@ Two controls run inside `checks.py` on the same host:
   and engine `remeasure` calls. It has its own source and image measurements
   and the same logical dependencies. Load, final metadata and handler checks
   still succeed; the trace must identify exactly those two missing reads.
+- During both load and live recheck, a [test-only read interposer](read.c)
+  exchanges a measured descriptor during the engine read, or a measured
+  engine during the handler read. Each replacement has identical bytes and
+  mode. The trace must show EOF, the next read, the exchange and a final
+  lookup of the swapped name. Require `INTEGRITY` for each selected name
+  and success for an unrelated sibling exchanged at the same point.
+- After `ready`, the same interposer mirrors the bytes returned for just
+  one file into a private test fd. Require success with the original bytes
+  and `INTEGRITY` with only the final byte changed in memory, for each of
+  the three files. The descriptor change replaces a newline with a tab.
+  The driver compares the complete mirrored stream and verifies that the
+  staged bytes and all three file stamps remain unchanged.
 
 The request probe hashes the definition separately and emits the exact
 selected value and binding. It admits compact `1e15` literals of 56,000
