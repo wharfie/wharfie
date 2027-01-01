@@ -44,7 +44,9 @@ the admission-only ledger and the independent reader and verifier.
    `ledger.begin_admission` compares the receipt and captured authority.
    For a new decision, `admission-before-commit` and `admission-committed`
    bracket `ledger.commit` with the actual positive admission epoch and a
-   null attempt. The ledger owns ambiguous commit readback. A failed
+   null attempt. Use the `Decision` returned by `commit` for the reply.
+   [Ambiguous commit readback](../transitions/AMBIGUITY.md) can see a
+   worker advance the cursor while the original call remains its creator. A failed
    exchange before commit closes the pending transaction. No command
    retries a mutation or writes a start receipt before commit.
 

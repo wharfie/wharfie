@@ -37,7 +37,7 @@ priv fn start_command(mut c: Control, root: str, app: stage.Stage, name: str) ->
     if !decision.replayed { hit(mut c, "admission-before-commit", item.run_id, epoch, "")? }
     // Commit owns rollback and ambiguous-result readback. Never remap or
     // repeat a decision on contention, a lost commit result or a lost reply.
-    ledger.commit(store, app, item, decision)?
-    if !decision.replayed { hit(mut c, "admission-committed", item.run_id, epoch, "")? }
-    ledger.start_json(app, name, decision)?
+    let confirmed = ledger.commit(store, app, item, decision)?
+    if !confirmed.replayed { hit(mut c, "admission-committed", item.run_id, epoch, "")? }
+    ledger.start_json(app, name, confirmed)?
 }
