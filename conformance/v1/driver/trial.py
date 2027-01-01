@@ -241,6 +241,10 @@ class Trial:
     def snapshot(self, env=None):
         self.observer.release_dispatch()
         require(not self.observer.reading, "overlapping-read")
+        if self.observer.pending_release:
+            # An independent poll between pump batches must also leave
+            # the grant's first return stop clear of reader startup.
+            self.observer.wait(lambda: self.observer.pending_release is None, until(), "release-bracket")
         self.observer.reading = True
         try:
             cmd = Command(self.observer, [self.build.reader], env or self.env, limit=16*MIB)

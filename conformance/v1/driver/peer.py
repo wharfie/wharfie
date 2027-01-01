@@ -650,7 +650,7 @@ SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early
                  "socket-early-spawn-ack", "socket-late-spawn-ack",
                  "socket-late-header-ack", "socket-no-header-ack",
                  "socket-early-permission", "socket-no-permission", "socket-second-permission",
-                 "socket-early-delivery", "socket-early-watchdog", *FILE_INPUT)
+                 "socket-early-delivery", "socket-early-watchdog", "socket-paused-grant", *FILE_INPUT)
 BLOOD_LAUNCH = ("blood-plain", "blood-observed", "blood-early", "blood-before-ack",
                 "blood-wrong-attempt", "blood-skip-start", "blood-swap-start", "blood-no-grant",
                 "blood-unsealed", "blood-duplicate", "blood-short", "blood-stale-clock",
@@ -1182,6 +1182,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         stamp = before_ready if FAULT == "socket-stale-clock" else time.monotonic_ns()
         if FAULT == "socket-future-clock":
             stamp += 60_000_000_000
+        if FAULT == "socket-paused-grant":
+            time.sleep(1)  # spend part of the real grant clock before authorizing launch
         grant = stamp.to_bytes(8)
         if FAULT == "socket-partial":
             send(grant[:4])
