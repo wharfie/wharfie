@@ -38,11 +38,10 @@ of trusted programs, not a sandbox.
 the union of the [first-proof members](../README.md#qualification-unit)
 and the direct `sdk/` files ending in `.md`, `.py`, `.json`, `.raw` plus
 `sdk/native/**/*.go`, using the same relative paths, byte ordering and
-framing. The second must match the 30-member M1 draft at
-`c3c20641cbc13578870dabd8195310a66ab40482`:
-`10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb`. Review
+framing. The second must match the 31-member M1 case bundle:
+`b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f`. Review
 changes before updating either pin. [CI](../../../.github/workflows/portable-sdk-kit.yml)
-checks out the exact candidate. All **142** [declaration](scenarios.py) and
+checks out the exact candidate. All **143** [declaration](scenarios.py) and
 [process](probes.py) cases run before the [94 named mutants](controls.py)
 and two additional valid padding peers. Only `self-test` stages private Python
 scripts with the judge's interpreter. Each mutant needs a passing counterpart,
