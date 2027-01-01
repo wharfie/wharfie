@@ -28,7 +28,7 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
     } else if args.len() == 1 && args[0] == "recheck" {
         std.sys.Stdio.write_out("ready\n")?
         let gate = std.sys.Stdio.read_all_bytes(2)?
-        if gate.len() != 1 || gate[0] != 'G' { fail stage.Error { code: "USAGE" } }
+        if gate.len() != 1 || gate.byte(0) != 'G' { fail stage.Error { code: "USAGE" } }
         let bytes = stage.recheck(s)?
         std.sys.Stdio.write_out(codec.sha256_hex(bytes))?
     } else if args.len() == 3 && args[0] == "request" {
