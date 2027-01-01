@@ -78,7 +78,7 @@ def retirement(host, drained, rows):
     preserve(root / name, select(drained, 'state placement outstanding last_receipt_expiry'))
 
 
-def handoff(host, machine):
+def handoff(host, machine, save):
     lease, state = host.lease, host.state
     require(state.get('proof') == 'passed', 'need separate approved proof for this mode')
     plan, registration = host.plan, state['registration']
@@ -105,6 +105,10 @@ def handoff(host, machine):
                   image=registration['profile']['image'], seed=registration.get('seed'),
                   qualification=lease['qualifications'][host.mode], complete=False, edits=[])
     native.validate(header)
+    # Journal the controller before the first header can survive a lost reply.
+    if 'machine' not in lease:
+        lease['machine'] = machine
+        save()
     preserve(root / 'service.json', service)
     preserve(host.store / 'crew.json', dict(astra='fixture/tree0', opus='fixture/tree1'))
     preserve(root / 'qualification.json', header['qualification'])

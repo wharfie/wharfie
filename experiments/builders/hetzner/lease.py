@@ -304,10 +304,8 @@ def execute(args):
                 host.registration_digest()
                 if args.command == 'handoff':
                     require(state.get('machine', args.machine) == args.machine, 'changed controller')
-                    result = evidence.handoff(host, args.machine)
+                    result = evidence.handoff(host, args.machine, save)
                     comparison.window(state)
-                    state['machine'] = args.machine
-                    save()
                     return result
                 if args.command == 'prove':
                     return prove(args, state, host, save)

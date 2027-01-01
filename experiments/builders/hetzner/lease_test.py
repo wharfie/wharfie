@@ -751,14 +751,19 @@ class ComparisonTests(unittest.TestCase):
     def client(self, host, action, name, *args):
         self.assertEqual(name, host.mode)
         self.observe(host, action)
+        registration = encode(dict(config=self.profiles[host.mode], identity=str(host.directory / 'controller')))
         if action == 'import':
             state = evidence.directory(evidence.directory(host.paired / '.wharfie-builder') / 'ssh-v1')
             self.assertEqual(args[-1], host.directory / 'controller')
-            evidence.preserve(state / f'host-{name}.json',
-                              dict(config=self.profiles[host.mode], identity=str(args[-1])))
+            path = state / f'host-{name}.json'
+            if path.exists():
+                self.assertEqual(path.read_bytes(), registration)
+            else:
+                path.write_bytes(registration)
+                path.chmod(0o600)
             return {}
         if action == 'describe':
-            return dict(host=self.profiles[host.mode], registrationDigest=host.registration_digest())
+            return dict(host=self.profiles[host.mode], registrationDigest=sha(registration))
         self.assertEqual(action, 'probe')
         return dict(capabilities=dict(state='accepting'), sourceTransferred=False)
 
@@ -886,6 +891,27 @@ class ComparisonTests(unittest.TestCase):
             self.command('pair', 'cold')
         with self.assertRaisesRegex(ValueError, 'controller'):
             self.command('handoff', 'seeded', machine='2' * 64)
+
+    def test_interrupted_handoff_pins_controller_before_publishing_header(self):
+        self.proven('cold')
+        preserve = evidence.preserve
+
+        def interrupted(path, value):
+            preserve(path, value)
+            if path.name == 'header.json':
+                raise OSError('lost handoff')
+
+        machine = '1' * 64
+        with patch.object(evidence, 'preserve', side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, 'lost handoff'):
+                self.command('handoff', 'cold', machine=machine)
+        self.assertEqual(self.state['machine'], machine)
+        self.command('handoff', 'cold', machine=machine)
+        self.command('finish', 'cold')
+        self.proven('seeded')
+        with self.assertRaisesRegex(ValueError, 'changed controller'):
+            self.command('handoff', 'seeded', machine='2' * 64)
+        self.assertFalse((self.directory / 'seeded/evidence/header.json').exists())
 
     def test_idle_between_modes_cannot_be_reset_by_switch(self):
         self.proven('cold')
