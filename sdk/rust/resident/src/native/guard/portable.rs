@@ -203,12 +203,7 @@ struct Report {
 // After shutdown begins a writer may still be finishing a write. Never parse
 // any more frames or let a late terminal turn the rejection into success.
 // The pipe is nonblocking; bound even the private copy of discarded output.
-fn drain_output(
-    child: &Child,
-    output: &mut File,
-    delivery: Option<Delivery<'_>>,
-    until: Instant,
-) {
+fn drain_output(child: &Child, output: &mut File, delivery: Option<Delivery<'_>>, until: Instant) {
     let mut evidence = delivery.and_then(|d| {
         let n = d.transcript.metadata().ok()?.len() as usize;
         Some((d.transcript, evidence::MAX_FILE.saturating_sub(n)))
