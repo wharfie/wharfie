@@ -74,9 +74,14 @@ python3 -I engines/blood/codec/checks.py "$root/probe" conformance/v1
 
 The driver sends raw bytes on stdin. It compares canonical bytes, digest and
 ID against every fixed row and both raw positives, and requires each raw
-negative to fail **decoding** with empty output. Separate cases exercise
-identity substitutions, embedded NUL in each label, decimal ties in both
-directions, UTF-8, key order, generated depth and byte limits, and constructed
-values at the 4 MiB encoder boundary. Only the small check log,
+negative to fail **decoding** with empty output. For each changed input in
+[identity-01](../../../conformance/v1/README.md#identity-trial-anchors) the
+driver rebuilds the entire chain using independently calculated parent IDs.
+It checks all 13 triples, signing-only stability and the three exact
+retained-link substitutions. A different ID alone cannot pass. Raw hash
+checks include the original descriptor and padding and block boundaries.
+Other cases exercise NUL in each label, decimal ties and asymmetric rounding,
+UTF-8, key order, depth at later siblings, byte limits and constructed values
+at the 4 MiB encoder boundary. Only the small check log,
 including the verified revisions and executable digest, stays in Actions.
 This checks the library; it does not qualify a staged engine.

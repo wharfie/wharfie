@@ -1,5 +1,7 @@
 """Hosted external checks. Only the Blood process decodes test inputs."""
 
+from base64 import urlsafe_b64encode
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -75,38 +77,127 @@ def vectors():
     return rows
 
 
+def raw_hash(name, data):
+    expected = hashlib.sha256(data).hexdigest()
+    assert run(name, data, "hash") == expected.encode(), name
+    return expected
+
+
+def projection(value):
+    # Only the fixture's ASCII, non-index keys and small integer fields.
+    # Never round-trip the raw number, escape or ordering vectors in Python.
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def exact(row, data, domain=None, prefix=None):
+    domain = domain if domain is not None else row["domain"]
+    prefix = prefix if prefix is not None else row["id"].partition("_")[0]
+    digest = hashlib.sha256(domain.encode() + b"\0" + data).digest()
+    token = prefix + "_" + urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    expected = (digest.hex(), token, data)
+    assert identity(row, data, domain, prefix) == expected, row["name"]
+    return expected
+
+
+def chain(rows, descriptor, changed):
+    # Construct every downstream preimage from independently computed IDs.
+    # No probe output becomes an input, even on the signing-only control.
+    checked = []
+
+    def emit(name, value):
+        row, original = rows[name]
+        data = projection(value) if value is not None else original
+        sha, token, _ = exact(row, data)
+        checked.append(name)
+        different = len(checked) in changed
+        assert (data != original) == different, name
+        assert (sha != row["sha256"]) == (token != row["id"]) == different, name
+        return token
+
+    contract = descriptor["contract"]
+    app = contract["appId"]
+    definition = contract["workflows"]["check"]
+    assert descriptor["revisionScheme"] == rows["revision"][0]["domain"]
+    revision = emit("revision", dict(
+        kind="portableRevision", schemaVersion=1, contract=contract,
+        descriptorVersion=descriptor["descriptorVersion"],
+        engine=descriptor["engine"], inputs=descriptor["inputs"],
+    ))
+    plan = emit("plan", dict(kind="workflowPlan", schemaVersion=1, appId=app,
+                             definition=definition, revisionId=revision, workflowId="check"))
+    run_id = emit("run", dict(appId=app, idempotencyKey="check"))
+    for index, step in enumerate(definition["steps"]):
+        name = step["id"]
+        key = dict(runId=run_id, stepId=name, stepIndex=index)
+        activation = dict(key, planId=plan)
+        continuation = emit(f"{name}-continuation", activation)
+        if step["kind"] == "timer":
+            emit("timer", activation)
+        else:
+            invocation = emit(f"{name}-invocation", dict(
+                key, activityId=step["activity"], continuationId=continuation,
+            ))
+            emit(f"{name}-attempt", dict(runId=run_id, invocationId=invocation, generation=1))
+    emit("codec", None)
+    emit("escapes", None)
+    assert checked == list(rows)
+
+
 def identity_controls(rows):
-    descriptor = json.loads((CONTRACT / "descriptor.json").read_bytes())
+    raw = (CONTRACT / "descriptor.json").read_bytes()
+    descriptor = json.loads(raw)
+    recipe = json.loads((CONTRACT / "schedules.json").read_bytes())["probes"]["identity-01"]
+    assert run("descriptor", raw) == projection(descriptor)
+    raw_hash("descriptor", raw)
+    for n in (0, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, LIMIT):
+        raw_hash(f"bytes-{n}", (bytes(range(256)) * (n // 256 + 1))[:n])
     locks = {k: v for k, v in descriptor["inputs"].items() if k != "algorithm"}
     locks.update({k: v["sha256"] for k, v in descriptor["payloads"].items()})
     assert len(locks) == 6
     for key, expected in locks.items():
-        assert run(key, (key + "\n").encode(), "hash") == expected.encode(), key
+        assert raw_hash(key, (key + "\n").encode()) == expected, key
+    print("hash: six locks, descriptor, padding and block boundaries, 1 MiB")
 
-    # Re-use the locked preimages. Check links before testing substitutions;
-    # the consumer never supplies a projection or an expected result.
-    def link(child, field, parent):
-        _, data = rows[child]
-        parent_id = rows[parent][0]["id"].encode()
-        assert data.count(b'"' + field.encode() + b'":"' + parent_id + b'"') == 1
+    chain(rows, descriptor, [])
+    assert recipe["changedRows"] == [1, 2, *range(4, 12)] and recipe["sameRows"] == [3, 12, 13]
+    for key, change in recipe["changes"].items():
+        subject = deepcopy(descriptor)
+        if key == "engine":
+            subject["engine"] = change["engine"]
+        elif key == "delay":
+            steps = subject["contract"]["workflows"]["check"]["steps"]
+            steps[change["stepIndex"]]["delayMs"] = change["delayMs"]
+        else:
+            subject["inputs"][key] = raw_hash(key, change["lockUtf8"].encode())
+        chain(rows, subject, recipe["changedRows"])
+        print(f"identity-01 {key}: 13 exact triples, 10 changed")
 
-    link("plan", "revisionId", "revision")
-    for step in ("capture", "wait", "verify"):
-        activation = f"{step}-continuation"
-        link(activation, "runId", "run")
-        link(activation, "planId", "plan")
-        if step != "wait":
-            link(f"{step}-invocation", "continuationId", activation)
-            link(f"{step}-attempt", "invocationId", f"{step}-invocation")
-            for kind in ("invocation", "attempt"):
-                link(f"{step}-{kind}", "runId", "run")
+    signing = recipe["signing"]
+    signed = deepcopy(descriptor)
+    payload = signed["payloads"][signing["payload"]]
+    for field in ("beforeUtf8", "afterUtf8"):
+        data = signing[field].encode()
+        measured = dict(bytes=len(data), sha256=raw_hash(field, data))
+        if field == "beforeUtf8":
+            assert measured == payload
+        else:
+            assert measured["sha256"] != payload["sha256"] and measured["bytes"] > payload["bytes"]
+            payload.update(measured)
+    chain(rows, signed, [])
+    print("identity-01 signing: changed engine payload, 13 unchanged triples")
 
-    wait, data = rows["wait-continuation"]
-    timer, timer_data = rows["timer"]
-    assert data == timer_data and timer["sha256"] != wait["sha256"]
-    sha, token, _ = identity(timer, data, domain=wait["domain"])
-    assert sha == wait["sha256"] and token != timer["id"]
-    sha, token, _ = identity(timer, data, prefix="other")
+    for name, link in recipe["links"].items():
+        row, line = list(rows.values())[link["row"] - 1]
+        data = projection(dict(json.loads(line), **link["replace"]))
+        sha, token, _ = exact(row, data, link["domain"], link["prefix"])
+        assert sha != row["sha256"] and token != row["id"], name
+        if name == "swapped-domain":
+            wait, original = rows["wait-continuation"]
+            assert data == original and sha == wait["sha256"] and token.startswith("wft_")
+        print(f"identity-01 {name}: exact {row['name']} substitution {token}")
+
+    timer, data = rows["timer"]
+    sha, token, _ = exact(timer, data, prefix="other")
     assert sha == timer["sha256"] and token == "other_" + timer["id"].partition("_")[2]
     for domain, prefix in [("", "wft"), ("test", ""), ("test", "a_b")]:
         run("bad label", data, "identity", domain, prefix, status=4)
@@ -114,28 +205,22 @@ def identity_controls(rows):
         run(label, b'"ab"', label)
         run(f"NUL in {label}", br'"a\u0000b"', label, status=4)
 
-    def changed(name, original, replacement):
-        row, before = rows[name]
-        assert before.count(original) == 1
-        after = before.replace(original, replacement)
-        sha, token, canonical = identity(row, after)
-        assert canonical == after and sha != row["sha256"] and token != row["id"], name
-        return token.encode()
-
-    revision = changed("revision", b'"engine":"rust"', b'"engine":"blood"')
-    changed("plan", rows["revision"][0]["id"].encode(), revision)
+    # Additional wrong-role locks and cross-step parents, outside the recipe.
+    revision, line = rows["revision"]
     for key in ("source", "dependencies", "runtime", "loader"):
-        changed("revision", locks[key].encode(), locks["handler"].encode())
-    changed("revision", b'"delayMs":2000', b'"delayMs":60000')
-    changed("capture-continuation", b'"stepId":"capture"', b'"stepId":"verify"')
-    changed("capture-attempt", b'"generation":1', b'"generation":2')
-    for child, parent in [("invocation", "continuation"), ("attempt", "invocation")]:
-        changed(
-            f"capture-{child}",
-            rows[f"capture-{parent}"][0]["id"].encode(),
-            rows[f"verify-{parent}"][0]["id"].encode(),
-        )
-    print("identity-01 six raw locks; links, domain/prefix, revision, sibling and generation controls")
+        value = json.loads(line)
+        value["inputs"][key] = locks["handler"]
+        sha, token, _ = exact(revision, projection(value))
+        assert sha != revision["sha256"] and token != revision["id"], key
+    for child, field, replacement in [
+        ("continuation", "stepId", "verify"),
+        ("invocation", "continuationId", rows["verify-continuation"][0]["id"]),
+        ("attempt", "invocationId", rows["verify-invocation"][0]["id"]),
+    ]:
+        row, line = rows[f"capture-{child}"]
+        sha, token, _ = exact(row, projection({**json.loads(line), field: replacement}))
+        assert sha != row["sha256"] and token != row["id"], child
+    print("identity-01 label refusals and exact cross-step controls")
 
 
 def grammar():
@@ -202,6 +287,8 @@ def numbers():
         ("2.2250738585072014e-308", "2.2250738585072014e-308"),
         ("1.0000000000000002", "1.0000000000000002"),
         ("1.23456789012345670", "1.2345678901234567"),
+        # At 2^-24 only the upper 16-digit candidate rounds back.
+        ("5.960464477539063e-8", "5.960464477539063e-8"),
         ("1e15", "1000000000000000"),
         # Shortest-decimal ties: even is lower for .25 and higher for .75.
         ("1000000000000000.2", "1000000000000000.2"),
@@ -219,6 +306,7 @@ def numbers():
         "1e20", "1e21", "-1e21", "1e9999999999999999999", "1e-9999999999999999",
         "1e-324", "4e-324", "4.9406564584124654e-324", "0.10000000000000001",
         "0.1000000000000000055511151231257827021181583404541015625",
+        "5.9604644775390625e-8",
         "1000000000000000.25", "1000000000000000.3",
         "1000000000000000.75", "1000000000000000.7",
         "333333333.33333329", "4503599627370495.25", "9007199254740991.1",
@@ -250,6 +338,11 @@ def boundaries():
                 assert run(f"select-{n}", envelope, "select", status=status) == (
                     b"" if status else envelope
                 )
+                for prefix, suffix in [(b"[0,", b"]"), (b'{"a":0,"b":', b"}")]:
+                    later = prefix + data[1:-1] + suffix
+                    assert run(f"sibling-{n}", later, mode, status=status) == (
+                        b"" if status else later
+                    )
     for n in (LIMIT - 1, LIMIT, LIMIT + 1):
         data = b'"' + b"x" * (n - 2) + b'"'
         assert run(f"bytes-{n}", data, status=2 if n > LIMIT else 0) == (
@@ -284,6 +377,7 @@ def construction():
     full = b"[" * 128 + b"0" + b"]" * 128
     run("built over-depth", full, "wrap", "z", "a", status=5)
     assert run("built subnormal", b"0", "bits", "1") == b"5e-324"
+    assert run("built 2^-24", b"0", "bits", str(0x3E70000000000000)) == b"5.960464477539063e-8"
     for name, bits in [
         ("negative zero", 0x8000000000000000),
         ("positive infinity", 0x7FF0000000000000),
