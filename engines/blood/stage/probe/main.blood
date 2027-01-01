@@ -25,6 +25,28 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
     let s = stage.load()?
     if args.len() == 1 && args[0] == "load" {
         std.sys.Stdio.write_out("${s.revision_id}\n")?
+    } else if args.len() == 2 && args[0] == "stage-rows" {
+        let result = rows(s.declaration, args[1])?
+        let bytes = codec.canonical(result) ?? fail stage.Error { code: "INTEGRITY" }
+        framed(bytes)?
+    } else if args.len() == 3 && args[0] == "attempt" {
+        let w = stage.workflow(s.declaration, "check", "check")?
+        let index = std.num.parse_u64(args[1]) ?? fail stage.Error { code: "USAGE" }
+        let generation = std.num.parse_u64(args[2]) ?? fail stage.Error { code: "USAGE" }
+        let a = stage.activate(w, index)?
+        let value = row(stage.attempt(a, generation)?)?
+        let bytes = codec.canonical(value) ?? fail stage.Error { code: "INTEGRITY" }
+        std.sys.Stdio.write_out(bytes)?
+    } else if args.len() == 2 && args[0] == "select" {
+        let w = stage.workflow(s.declaration, "check", "check")?
+        let index = std.num.parse_u64(args[1]) ?? fail stage.Error { code: "USAGE" }
+        let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+        let prefix = codec.decode(bytes) ?? fail stage.Error { code: "USAGE" }
+        if prefix is .Array(outputs) {
+            let v = stage.select_input(w, index, .Null, outputs)?
+            let out = codec.canonical(v) ?? fail stage.Error { code: "INTEGRITY" }
+            std.sys.Stdio.write_out(out)?
+        } else { fail stage.Error { code: "USAGE" } }
     } else if args.len() == 1 && args[0] == "recheck" {
         std.sys.Stdio.write_out("ready\n")?
         let gate = std.sys.Stdio.read_all_bytes(2)?
@@ -42,6 +64,9 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() > 0 && (args[0] == "canonical" || args[0] == "decode" || args[0] == "identity-rows") {
+        return offline(args)?
+    }
     provide { stage.Files } {
         try {
             run(args)?

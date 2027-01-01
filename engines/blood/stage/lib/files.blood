@@ -155,7 +155,7 @@ priv fn stage_path() -> str needs { Files } fails { Error } {
     let suffix = "/descriptor.json"
     if path.len() <= suffix.len() || path.byte(0) != '/' { fail integrity() }
     let end = path.len() - suffix.len()
-    if path[end..path.len()] != suffix { fail integrity() }
+    if path.byte(end) != '/' || path[end..path.len()] != suffix { fail integrity() }
     let start: u64 = 1
     for i in 1..path.len() {
         if path.byte(i) == '/' {

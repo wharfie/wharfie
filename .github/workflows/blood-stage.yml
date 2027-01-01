@@ -46,9 +46,9 @@ jobs:
           echo "source=$HEAD_SHA tools=$tools codec=$codec runner=$ImageVersion"
           test "$tools" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$codec" = cec2615884e20bc58e9066a48e589bec00a8219d
-          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
+          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld || ! -x /usr/bin/strace ]]; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends lld-18
+            sudo apt-get install -y --no-install-recommends lld-18 strace
           fi
       - name: Build isolated stage consumer on verified Blood
         shell: bash
@@ -58,9 +58,11 @@ jobs:
           bash "$tools/install.sh" "$root"
           mkdir -p "$root/stage/codec"
           git archive HEAD:engines/blood/codec/lib | tar -x -C "$root/stage/codec"
-          git archive HEAD:engines/blood/stage workspace.blood lib probe | tar -x -C "$root/stage"
+          git archive HEAD:engines/blood/stage workspace.blood lib probe fixture | tar -x -C "$root/stage"
+          cd "$root/stage/fixture"
+          bash "$tools/build.sh" "$root" fixture.main "$root/fixture"
           cd "$root/stage/probe"
           bash "$tools/build.sh" "$root" probe.main "$root/probe"
-          sha256sum "$root/probe"
+          sha256sum "$root/probe" "$root/fixture"
       - name: Check exact file bindings, refusals and portable identities
         run: python3 -I engines/blood/stage/checks.py "$RUNNER_TEMP/blood/probe" conformance/v1
