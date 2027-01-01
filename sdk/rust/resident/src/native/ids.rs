@@ -22,7 +22,7 @@ fn javascript_order(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn canonical(value: &Value, out: &mut Vec<u8>) {
+pub(crate) fn canonical(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Array(items) => {
             out.push(b'[');
@@ -54,7 +54,7 @@ fn canonical(value: &Value, out: &mut Vec<u8>) {
 }
 
 /// `domain` contains no NUL, so it can't run into the value.
-fn id(prefix: &str, domain: &str, value: Value) -> String {
+pub(crate) fn id(prefix: &str, domain: &str, value: Value) -> String {
     let mut bytes = format!("{domain}\0").into_bytes();
     canonical(&value, &mut bytes);
     let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(bytes));
@@ -184,6 +184,10 @@ pub struct Activation<'a> {
 }
 
 impl Activation<'_> {
+    pub(crate) fn continuation(&self) -> String {
+        self.id("wfc", "wharfie:workflow-continuation:v1")
+    }
+
     fn id(&self, prefix: &str, domain: &str) -> String {
         id(
             prefix,
@@ -211,7 +215,7 @@ impl Activation<'_> {
             "wharfie:workflow-invocation:v1",
             json!({
                 "runId": self.run_id,
-                "continuationId": self.id("wfc", "wharfie:workflow-continuation:v1"),
+                "continuationId": self.continuation(),
                 "stepId": self.step_id,
                 "stepIndex": self.step_index,
                 "activityId": activity_id,

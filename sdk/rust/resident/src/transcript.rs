@@ -236,6 +236,10 @@ pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
     bail!("missing activity terminal")
 }
 
+pub(crate) fn matches_start(start: &Value, evidence: &Value) -> bool {
+    evidence["frames"].get(0) == Some(start) && &evidence["start"] == start
+}
+
 pub fn recovered(
     start: &Value,
     evidence: &Value,
@@ -245,7 +249,7 @@ pub fn recovered(
         .as_array()
         .context("missing transcript")?;
     ensure!(
-        frames.first() == Some(start) && &evidence["start"] == start,
+        matches_start(start, evidence),
         "evidence does not match original start"
     );
     ensure!(

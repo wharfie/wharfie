@@ -192,6 +192,35 @@ pub fn confirm_exit(group: Pid, patience: Duration) -> Result<()> {
     }
 }
 
+/// The portable guard is a subreaper outside the group. The leader stays
+/// waitable until group signalling is over, so its PID cannot be recycled.
+/// Here even an adopted zombie must actually be accounted for.
+#[cfg(all(feature = "portable", target_os = "linux"))]
+pub(super) fn reap_group(child: &mut Child, patience: Duration) -> Result<(ExitStatus, bool)> {
+    let group = Pid::from_child(child);
+    let started = Instant::now();
+    let _ = kill_process_group(group, Signal::KILL);
+    let _ = child.kill();
+    let leader = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        ensure!(started.elapsed() < patience, "leader did not exit");
+        thread::sleep(Duration::from_millis(2));
+    };
+    let mut alone = true;
+    loop {
+        match retry_on_intr(|| waitpgid(group, WaitOptions::NOHANG)) {
+            Err(Errno::CHILD) if test_kill_process_group(group) == Err(Errno::SRCH) => break,
+            Err(Errno::CHILD) | Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(error) => return Err(error.into()),
+            Ok(Some(_)) => alone = false,
+        }
+        ensure!(started.elapsed() < patience, "group did not exit");
+    }
+    Ok((leader, alone))
+}
+
 /// Whether Linux lists only zombies in this group. They can't do anything any
 /// more, but a container's first process may never wait for them.
 fn only_zombies(group: Pid) -> bool {
