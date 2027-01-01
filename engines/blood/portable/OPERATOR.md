@@ -12,8 +12,11 @@ Build the files in [operator](operator) in namespace `portable` alongside
 the worker and the selected control implementation. Use the
 [execution profile](../transitions/lib/profile.blood) of `ledger`
 (`blood.m1.3`), [roles](../roles/README.md), `stage` and `guard` with
-their FFI dependencies. The external driver, reader and tests stay outside
-the operator binary.
+their FFI dependencies. For both operator builds, overlay
+[operator-ledger/drain.blood](operator-ledger/drain.blood) into the
+execution `ledger` package after `transitions/lib`. It uses private
+transaction and ownership helpers. Keep it out of the `portable` namespace,
+the admission-only ledger and the independent reader and verifier.
 
 1. [Bootstrap](operator/main.blood) the trusted guard first. Only a literal
    leading `wharfie` selects the operator. Otherwise the verified CLI takes
@@ -50,14 +53,23 @@ the [verified document renderers](../transitions/lib/documents.blood).
 Build the entire result before writing one line. Pre-ack refusals expose
 only the public error class. A failed stdout write loses the reply.
 
+## Drain and reacquisition
+
 [Drain](operator/drain.blood) submits one request against the observed
-ACTIVE session and exact epoch. Only the worker releases. Between verified
-observations `sleep_ms` runs without a transaction. Success requires IDLE
-at the requested epoch; a superseding epoch gives `STALE_EPOCH`. The
-current `ledger.observe` exposes only the current owner. If the worker
-released and a new owner acquired between observations, the drainer also
-returns `STALE_EPOCH`. Distinguishing that race from direct takeover
-requires a verified ledger read of the prior session's release record.
+ACTIVE worker at epoch E. Only that worker can release its session. Each
+`ledger.drain_released` poll opens a read transaction with `begin_read`,
+verifies the store and acquisition chain with `verify_all`, then reads the
+WORKER row for E and the original private session in the same snapshot.
+
+- A durable `drain_id` and `release_id` on that row prove release. Return
+  the receipt for E even if another worker already acquired from IDLE.
+- With only `drain_id`, wait while that same session is DRAINING. End the
+  read transaction before sleeping so the worker or a replacement can write.
+- Direct takeover leaves the old session without a release. Return
+  `STALE_EPOCH` (exit 4). A successor's release cannot satisfy the request.
+
+The session and both IDs stay private. Store verification errors propagate
+before the drainer classifies the outcome.
 
 ## Hosted private checks
 
@@ -85,13 +97,16 @@ during drain and after input deletion, and refusal on a damaged settlement
 copy. Two trials hold the real activity at entry. One reads the store at the
 drainer's first stdout write. The other replaces the worker while the
 drainer is still alive.
+
+Two more trials use the 60-second timer to keep the same WAITING head. The
+driver pauses the worker at a sleep, observes DRAINING, then pauses the
+drainer between reads. In one order the worker resumes, releases and exits
+before ordinary acquisition. In the other a takeover occurs while the old
+worker stays paused. Both resume the drainer with an ACTIVE successor at
+E+1. The checks compare the original session and durable IDs, require
+success for E or `STALE_EPOCH` respectively, and verify the successor can
+still drain. These pauses use the Linux process observer in both builds.
+
 The instrumented run also kills submitters at all four boundaries and
 checks a second admission under an active worker. `trial.build` measures
 the verifier in this mode; these checks do not exercise its transport.
-
-These private checks use the driver's staging, process observer and
-history checks. Two separate integration gaps affect the locked matrix:
-[publication.py](../../../conformance/v1/driver/publication.py) recognizes
-`blood.m1.1`, and [boundaries.replace](../../../conformance/v1/driver/boundaries.py)
-sets replacement descriptors to `0500` while the
-[stage reader](../stage/lib/files.blood) requires `0400`.

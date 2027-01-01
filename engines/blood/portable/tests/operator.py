@@ -214,6 +214,17 @@ def damaged_copy(t):
         require(contents(clone) == before, "corruption-repaired")
 
 
+def wait_draining(t):
+    end = until()
+    while True:
+        view = t.call("inspect", caller_observes=True, end=end)
+        if view["authority"]["state"] == "DRAINING":
+            break
+        same(view, t.history.inspect(t.authority), "drain-predecessor")
+    t.authority = auth(t.epoch, "DRAINING")
+    same(view, t.history.inspect(t.authority), "drain-projection")
+
+
 def drain(cfg, replace):
     with fresh(cfg, "private", "drain-takeover" if replace else "drain-release") as t:
         worker, app = held(t)
@@ -229,14 +240,7 @@ def drain(cfg, replace):
 
         cmd = t.command("drain", epoch=epoch, overrides={SETTING: None},
                         offer=[t.key("root-published", None)], audit=EntryAudit((1, 20), before_write))
-        end = until()
-        while True:
-            view = t.call("inspect", caller_observes=True, end=end)
-            if view["authority"]["state"] == "DRAINING":
-                break
-            same(view, t.history.inspect(t.authority), "drain-predecessor")
-        t.authority = auth(epoch, "DRAINING")
-        same(view, t.history.inspect(t.authority), "drain-projection")
+        wait_draining(t)
         before = t.stable(stable=False, held=True)
         t.call("drain", epoch=epoch, expected=4, error="STALE_EPOCH")
         same(t.call("start"), t.history.start(True), "draining-replay")
@@ -265,6 +269,76 @@ def drain(cfg, replace):
         t.inspect()
         same(t.call("output", overrides={SETTING: None}), t.history.output(), "retained-output")
         t.replay()
+
+
+def drain_ids(t, original):
+    # Bind the private row to the reader's original ACTIVE observation.
+    uri = (t.root / "blood.sqlite3").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        rows = db.execute("SELECT session, drain_id, release_id FROM acquisitions "
+                          "WHERE epoch=? AND origin='WORKER'", (original["epoch"],)).fetchall()
+    require(len(rows) == 1, "drain-acquisition")
+    session, request, release = rows[0]
+    require(sha(session.encode()) == original["sessionDigest"], "drain-session")
+    require(request and request != session, "drain-id")
+    return request, release
+
+
+def drain_race(cfg, *, takeover):
+    # Both orders leave the same WAITING head and an ACTIVE successor.
+    with fresh(cfg, "private", "drain-direct-takeover" if takeover else "drain-reacquire") as t:
+        target = None
+
+        def at_sleep(pid, number, args):
+            if pid == target:
+                return False
+
+        def pause(command):
+            nonlocal target
+            target = command.proc.pid
+            t.observer.wait(lambda: target in t.observer.parked, until(), "drain-sleep")
+            target = None
+
+        # Linux x64 nanosleep / clock_nanosleep. Arm only the chosen process
+        # after its public checkpoint, outside its ledger transaction.
+        sleeps = EntryAudit((35, 230), at_sleep)
+        t.admit()
+        worker = t.acquire(audit=sleeps)
+        epoch = t.epoch
+        view = t.progress("WAITING", until())
+        pause(worker)
+        before = waiting(t, epoch)
+        same(view, t.history.inspect(t.authority), "drain-waiting")
+
+        cmd = t.command("drain", epoch=epoch, overrides={SETTING: None}, audit=sleeps)
+        wait_draining(t)
+        pause(cmd)
+        waiting(t, epoch)
+        request, release = drain_ids(t, before["authority"])
+        require(release is None and not cmd.out and not cmd.err, "early-release")
+        if not takeover:
+            t.observer.unpark(worker.proc.pid)
+            t.stop(worker, 0)
+            t.authority = auth(epoch, "IDLE")
+            waiting(t, epoch)
+
+        successor = t.acquire(takeover=takeover)
+        active = waiting(t, epoch)
+        same(active, dict(before, authority=active["authority"]), "drain-race-history")
+        saved, release = drain_ids(t, before["authority"])
+        require(saved == request, "changed-drain-id")
+        t.observer.unpark(cmd.proc.pid)
+        if takeover:
+            require(release is None, "takeover-release")
+            t.finish(cmd, expected=4, error="STALE_EPOCH")
+            t.observer.unpark(worker.proc.pid)
+            t.stop(worker, 4, "STALE_EPOCH")
+        else:
+            require(release and release != request, "missing-release")
+            same(t.finish(cmd), document("drain", epoch=epoch), "drain-after-reacquire")
+        same(t.stable(), active, "drain-successor-mutation")
+        require(drain_ids(t, before["authority"]) == (request, release), "drain-record-mutation")
+        t.drain(successor)
 
 
 def main():
@@ -296,6 +370,12 @@ def main():
         active_admission(cfg)
     drain(cfg, False)
     drain(cfg, True)
+    # Keep the timer ineligible throughout the two real-clock races.
+    long_timer = deepcopy(cfg)
+    long_timer.long_delay = True
+    build(long_timer)
+    drain_race(long_timer, takeover=False)
+    drain_race(long_timer, takeover=True)
     print("Blood private operator checks complete")
 
 
