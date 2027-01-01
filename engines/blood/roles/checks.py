@@ -1,7 +1,9 @@
 """Independent Linux role checks. Only this external consumer imports the judge."""
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 import errno
 import fcntl
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import signal
@@ -40,7 +42,7 @@ from contract import (MANIFEST, SCHEDULES, TRIALS, Violation, canonical, invento
                       packed, read, require, sha)
 from oracle import wire_bytes
 from processes import (PATH_AT, PATH_FD, EntryAudit, MapperTimeout, compose, group_gone,
-                       sample, unresolved)
+                       sample, signal_target, unresolved)
 from trial import SENTINEL, contents, fresh
 
 PROBE, WITNESS, FIXTURE = map(Path, sys.argv[1:4])
@@ -215,6 +217,22 @@ def fixture_bytes(label, path):
     return frame + {"late": b"\0", "trailing-live": b"!", "second": frame}.get(label, b"")
 
 
+def hold_stop(obs, task):
+    """Extend this real syscall-return or exec stop until obs.unpark.
+
+    EntryAudit can park on entry directly. At a return we defer just the
+    driver's next continuation, after it has captured the kernel result.
+    """
+    proceed = obs.proceed
+
+    def hold(pid, sig):
+        obs.proceed = proceed
+        require(pid == task and sig == 0 and pid not in obs.parked, "return-cut")
+        obs.parked.add(pid)
+
+    obs.proceed = hold
+
+
 class ExecPause(EntryAudit):
     """Hold execveat, then let exactly one observer run across exec."""
 
@@ -222,6 +240,7 @@ class ExecPause(EntryAudit):
         super().__init__((0, 1, 61, 322), self.stop)
         self.obs, self.target = obs, target
         self.clock = self.held = self.pending = None
+        self.published = self.consumed = None
 
     def stop(self, pid, number, args):
         if number == 322:  # execveat, still in the engine image
@@ -234,9 +253,25 @@ class ExecPause(EntryAudit):
                 require(size == 1 and self.clock is None, "gate-write")
                 self.clock = pid
             return released
+        if self.target == "published":
+            if number == 1 and pid == self.clock and args[0] == 1:
+                def written(size):
+                    require(size == args[2] == 8, "stamp-write")
+                    self.record = sample(pid, args[1], size)
+                    self.pipe = os.readlink(f"/proc/{pid}/fd/1")
+                    self.published = time.monotonic()
+                    hold_stop(self.obs, pid)
+                return written
+            if (number == 0 and pid in self.obs.commands and self.published and args[2] == 8
+                    and os.readlink(f"/proc/{pid}/fd/{args[0]}") == self.pipe):
+                def read_back(size):
+                    require(size == 8 and sample(pid, args[1], size) == self.record and
+                            self.clock in self.obs.parked, "live-stamp")
+                    self.consumed = time.monotonic()
+                return read_back
         if self.held is not None:
             return
-        if self.target == "submitter":
+        if self.target in ("submitter", "published"):
             if number != 61 or pid not in self.obs.commands:  # first wait4, before local read
                 return
         elif number != 0 or pid != self.clock or args[0] != 0:  # first read after G
@@ -248,7 +283,7 @@ class ExecPause(EntryAudit):
         obs = self.obs
         obs.wait(lambda: self.held and self.clock and self.pending and
                  time.monotonic() >= obs.fork_times[self.pending] + .4, cmd.begin + 2, "exec-pause")
-        expected = cmd.proc.pid if self.target == "submitter" else self.clock
+        expected = cmd.proc.pid if self.target in ("submitter", "published") else self.clock
         require(self.held == expected and self.clock != self.pending and not obs.mappers and
                 obs.parents[self.clock] == obs.parents[self.pending] == cmd.proc.pid and
                 obs.parked == {self.held, self.pending}, "exec-cut")
@@ -257,14 +292,23 @@ class ExecPause(EntryAudit):
             return  # the submitter must retire and reap the parked sibling itself
         obs.wait(lambda: obs.mappers and time.monotonic() >= obs.mappers[0].at + 1.2,
                  cmd.begin + 4, "observer-pause")
-        require(obs.parked == {self.held}, "observer-cut")
+        parked = {self.held}
+        if self.target == "published":
+            parked.add(self.clock)
+            require(self.published and self.published < obs.mappers[0].at + .25, "prompt-publication")
+        require(obs.parked == parked, "observer-cut")
         print(self.target, "held through exec +", int((time.monotonic()-obs.mappers[0].at)*1000), "ms")
         obs.unpark(self.held)
+        if self.target == "published":
+            at = obs.mappers[0].at
+            obs.wait(lambda: self.consumed, at + 1.7, "prompt-stamp-read")
+            print("stamp written/read while sibling unreaped, us from exec",
+                  int((self.published-at)*1e6), int((self.consumed-at)*1e6))
 
     def verify(self, app):
         obs = self.obs
         require(self.pending == app.pid and app.at - obs.fork_times[app.pid] >= .4, "exec-delay")
-        expected = -signal.SIGKILL if self.target == "stuck" else 0
+        expected = -signal.SIGKILL if self.target in ("stuck", "published") else 0
         require(obs.exits[self.clock] == expected and self.clock not in obs.adopted, "clock-reap")
         print("observer", self.target, "clock exit", expected, "both reaped before removal")
 
@@ -385,7 +429,7 @@ def locked():
             if name in FAULTS:
                 mapper(selected, name, ["P"], status=FAULTS[name]["exit"])
             elif name == "timeout":
-                for target in ("submitter", "sibling", "stuck"):
+                for target in ("submitter", "sibling", "stuck", "published"):
                     mapper(selected, name, SPEC["suffix"][name], pause=target)
             else:
                 accept = name in SPEC["accept"]
@@ -489,6 +533,179 @@ def failed_exec():
             require(cmd.finish() == (6, b"", b"IO\n"), "failed-exec")
             require(obs.execs == removed == [cmd.proc.pid] and attempted == reported
                     and obs.exits[attempted[0]] == 127, "failed-exec-cleanup")
+            print("returned ENOEXEC, two failure bytes, IO, both reaped")
+
+
+def abrupt_death(build, after):
+    # The external tracer can distinguish these stops. The engine sees
+    # status EOF, empty stdout and SIGKILL in both cases.
+    label = "death-at-exec-stop" if after else "death-at-exec-entry"
+    with trial(build, "private", label) as t:
+        obs = t.observer
+        original = obs.launch
+        attempts, removed = [], []
+        ack, eof = None, False
+        obs.expect_stdout("mapper", b"")
+
+        def launch(pid):
+            original(pid)
+            if obs.mappers:
+                require(after and obs.mappers[0].pid == pid, "unexpected-handler")
+                hold_stop(obs, pid)  # successful exec, still before the first instruction
+
+        def check(pid, number, args):
+            nonlocal ack
+            if number == 322:
+                attempts.append(pid)
+                if not after:
+                    return False
+            if number == 1:
+                require(pid not in attempts, "unexpected-child-write")
+                if args[0] == 2 and args[2] == 1 and sample(pid, args[1], 1) == b"G":
+                    ack = os.readlink(f"/proc/{pid}/fd/0")
+            if (number == 0 and pid in obs.commands and ack and args[2] == 1 and
+                    os.readlink(f"/proc/{pid}/fd/{args[0]}") == ack):
+                def status(size):
+                    nonlocal eof
+                    require(size <= 0, "unexpected-failure-byte")
+                    eof = size == 0
+                return status
+            if number == 263 and args[2] == 512:
+                leader, = attempts
+                reaped_children(obs, pid, leader)
+                removed.append(pid)
+
+        obs.launch = launch
+        cmd = t.command("start", argv=PREFIX + [str(t.path)], overrides=CONTROLS,
+                        audit=compose(no_lookup(t), EntryAudit((0, 1, 263, 322), check)))
+        obs.wait(lambda: attempts and attempts[0] in obs.parked, cmd.begin + 3, "death-cut")
+        leader, = attempts
+        require(obs.execs == [cmd.proc.pid] + ([leader] if after else []), "death-side")
+        scratch = Path(f"/proc/{leader}/cwd").resolve(strict=True)
+        os.kill(leader, signal.SIGKILL)
+        require(cmd.finish() == (2, b"", b"MAPPER\n"), "signal-refusal")
+        require(eof and obs.exits[leader] == -signal.SIGKILL and removed == [cmd.proc.pid] and
+                not scratch.exists() and len(obs.mappers) == int(after), "signal-cleanup")
+        if after:
+            obs.check_stdout(obs.mappers[0], -signal.SIGKILL)
+        print(label, "handler execs", len(obs.mappers), "status EOF, SIGKILL, MAPPER, both reaped")
+
+
+def setup_boundary(build, late):
+    """Cross the actual 60 s watchdog with a stale ack read in either process."""
+    with trial(build, "private", "setup-" + late) as t:
+        obs = t.observer
+        path = "/setup"
+        if late != "expired":
+            obs.expect_stdout("mapper", fixture_bytes("setup", path))
+        leader = clock = ack = stamp = None
+        empty, eof, signals = set(), {}, {}
+        published, consumed, removed = [], [], []
+
+        def check(pid, number, args):
+            nonlocal leader, clock, ack, stamp
+            if number == 322:
+                require(leader is None, "setup-exec-count")
+                leader = pid
+                return False
+            if number == 1 and args[0] == 2 and args[2] == 1 and sample(pid, args[1], 1) == b"G":
+                def gate(size):
+                    nonlocal clock, ack, stamp
+                    require(size == 1 and clock is None, "setup-gate")
+                    clock = pid
+                    ack = os.readlink(f"/proc/{pid}/fd/0")
+                    stamp = os.readlink(f"/proc/{pid}/fd/1")
+                return gate
+            if number == 0 and clock and (pid == clock or pid in obs.commands):
+                source = os.readlink(f"/proc/{pid}/fd/{args[0]}")
+                if source == ack:
+                    def status(size):
+                        if pid not in empty:
+                            require(size == -errno.EAGAIN, "setup-ack")
+                            empty.add(pid)
+                            hold_stop(obs, pid)
+                        elif size == 0:
+                            eof[pid] = time.monotonic()
+                    return status
+                if source == stamp:
+                    def received(size):
+                        if size == 8:
+                            consumed.append(time.monotonic())
+                    return received
+            if number == 1 and pid == clock and args[0] == 1:
+                def sent(size):
+                    require(size == 8, "setup-stamp")
+                    published.append(time.monotonic())
+                return sent
+            if number == 1 and pid == leader and args[0] == 1 and not consumed:
+                # Keep the successful mapper live until the late observer
+                # has run, so retirement cannot hide a stale setup failure.
+                return False
+            if number == 62 and pid in obs.commands and leader:
+                target, sig = signal_target(pid, number, args)
+                if target in (leader, -leader) and sig:
+                    at = time.monotonic()
+                    def signalled(rc):
+                        require(rc == 0, "setup-signal")
+                        signals.setdefault(sig, at)
+                    return signalled
+            if number == 263 and args[2] == 512:
+                reaped_children(obs, pid, leader)
+                removed.append(pid)
+
+        audit = compose(no_lookup(t, [path]), EntryAudit((0, 1, 62, 263, 322), check))
+        cmd = t.command("start", argv=PREFIX + [path], overrides=CONTROLS, audit=audit)
+        parent = cmd.proc.pid
+        obs.wait(lambda: leader and clock and empty == {parent, clock}, cmd.begin + 3, "setup-cuts")
+        require(obs.parked == {parent, clock, leader} and not obs.mappers, "setup-stops")
+        scratch = Path(f"/proc/{leader}/cwd").resolve(strict=True)
+        fork = obs.fork_times[leader]
+        # All three tasks are stopped. Leave the real clock and production
+        # limits intact. The setup origin lies between cmd.begin and fork.
+        time.sleep(max(0, fork + 58.75 - time.monotonic()))
+        if late == "expired":
+            obs.unpark(clock)
+            obs.unpark(parent)
+            require(cmd.finish(fork + 63) == (6, b"", b"IO\n"), "setup-expiry")
+            require(obs.execs == [parent] and not obs.mappers and not published and
+                    obs.exits[leader] == -signal.SIGKILL and
+                    cmd.begin + 60 <= min(signals.values()) <= signals[signal.SIGKILL] < fork + 60.5,
+                    "setup-bound")
+            evidence = dict(case=late, firstSignalMs=int((min(signals.values())-fork)*1000),
+                            killMs=int((signals[signal.SIGKILL]-fork)*1000), handlerExecs=0, refusal="IO")
+        else:
+            first, second = (clock, parent) if late == "submitter" else (parent, clock)
+            obs.unpark(first)
+            obs.unpark(leader)
+            obs.wait(lambda: first in eof and leader in obs.parked and time.monotonic() >= fork + 60.25,
+                     fork + 61, "setup-crossing")
+            app, = obs.mappers
+            require(fork + 58.75 <= app.at < cmd.begin + 60 and eof[first] < cmd.begin + 60
+                    and obs.parked == {second, leader}, "setup-timely")
+            obs.unpark(second)
+            obs.wait(lambda: consumed and clock in obs.exits, fork + 62, "setup-reconcile")
+            written, = published
+            seen, = consumed
+            require(obs.exits[clock] == 0 and seen >= fork + 60 and
+                    (written < cmd.begin + 60 if first == clock else written >= fork + 60), "setup-order")
+            obs.unpark(leader)
+            require(cmd.finish(fork + 63) == (0, canonical(dict(path=path)), b""), "setup-reply")
+            obs.check_stdout(app, 0)
+            require(app.pid == leader and app.argv[1:] == [path] and not signals, "setup-handler")
+            evidence = dict(late=late, forkToExecMs=int((app.at-fork)*1000),
+                            firstEofMs=int((eof[first]-fork)*1000), stampWriteMs=int((written-fork)*1000),
+                            stampReadMs=int((seen-fork)*1000), accepted=True)
+        require(removed == [parent] and not scratch.exists(), "setup-cleanup")
+        return evidence
+
+
+def preparation():
+    # Isolate each tracer and its waitpid(-1) in its own Linux process.
+    build = config(FIXTURE)
+    with ProcessPoolExecutor(3, mp_context=get_context("fork")) as pool:
+        trials = [pool.submit(setup_boundary, build, late) for late in ("submitter", "sibling", "expired")]
+        for result in trials:
+            print("setup watchdog", result.result())
 
 
 def raw_cli(engine, env, operand="", timeout=10):
@@ -555,4 +772,7 @@ if __name__ == "__main__":
     locked()
     changes()
     failed_exec()
+    for after in (False, True):
+        abrupt_death(config(WITNESS), after)
     adversaries()
+    preparation()

@@ -37,8 +37,9 @@ and do not fail.
    before initialization or admission. Only its exact `{path}` value leaves
    this role. No framework output or logging. A mapper refusal, invalid wire,
    nonzero exit, surviving helper or expired deadline gives `MAPPER` (2).
-   Changed stage or sealed bytes give `INTEGRITY` (6). Host setup, exec,
-   watchdog or cleanup failures give `IO` (6). Never retry inside the command.
+   Changed stage or sealed bytes give `INTEGRITY` (6). Reported setup or
+   exec errors, watchdog failures and cleanup failures give `IO` (6).
+   Never retry inside the command.
 
 Use a single-threaded, single-use operator with stable argv and environment.
 The mapper requires exclusive child ownership: it restores default SIGCHLD
@@ -77,20 +78,37 @@ varargs. Blood selects every suffix, environment entry and launch policy.
 ## Timing and cleanup
 
 The submitter and a short-lived trusted [sibling](lib/clock.blood) both
-observe exec. The submitter closes its copies of the mapper's output and
-exec-status writers before forking the sibling. The sibling switches to
-three private pipe ends, closes all other descriptors and releases the
-mapper's exec gate. Setup or exec failure writes two bytes atomically;
-each reader consumes at most one. Successful exec closes the last status
-writer, leaving persistent EOF for both readers.
+observe the exec-status pipe. The submitter closes its copies of the
+mapper's output and exec-status writers before forking the sibling. The
+sibling switches to three private pipe ends, closes all other descriptors and releases the
+mapper's exec gate. On a setup error or a return from `execveat`, the
+child writes two failure bytes atomically; each reader consumes at most
+one. Successful exec closes the last status writer, leaving persistent
+EOF for both readers.
+
+EOF alone cannot prove a launch. A fatal signal at `execveat` entry can
+close the writer before the child reports anything. A handler killed
+immediately after successful exec can produce the same observations:
+status EOF, empty output and a signal exit. In both cases the supervisor
+refuses with `MAPPER`. The [process contract](../../../conformance/v1/interfaces.md#process)
+requires a valid reply, EOF and clean exit for success. Only the external
+tracer in these tests sees which side of exec the signal reached. This
+does not establish a separate v1 error class for an unreported death.
 
 Each observer samples `CLOCK_MONOTONIC` at EOF. The sibling publishes an
-eight-byte timestamp and exits. The submitter starts draining output on its
-own observation and keeps the earlier deadline when it collects the sibling.
-A delay at fork or before exec uses the separate 60-second setup watchdog.
-Pausing either observer across exec cannot restart the five seconds. This
-assumes one observer can run; polling and scheduler latency still apply.
-The submitter performs enforcement and must be runnable to send signals.
+eight-byte timestamp in one write. On each turn the submitter checks for
+that record before polling the sibling's exit. It can start draining output
+on either observation, and the earlier observation sets the five-second
+deadline even if the sibling stops immediately after publishing.
+
+The separate 60-second setup watchdog starts just before fork. A stale
+`EAGAIN` can outlive both exec and this bound. The sibling uses the time
+before the read to decide whether a still-open pipe proves expiry. The
+submitter checks for a published timestamp again at the bound. It requires
+at least one EOF observation strictly before expiry; a late observation
+alone cannot extend setup. This assumes one observer can sample EOF and
+make that sample available in time. Polling and scheduler latency apply.
+The submitter must be runnable to send signals.
 
 On leader exit or refusal the submitter kills a still-pending sibling by
 its pinned PID. It requires that child's own `waitpid` result and checks
@@ -114,8 +132,8 @@ Unconfirmed reap leaves scratch in place and fails closed.
 
 [Blood roles](../../../.github/workflows/blood-roles.yml) builds one exact
 push or PR head on Ubuntu 24.04 x64. It verifies the compiler tooling,
-codec, stage and witness pins before compiling an isolated workspace. The
-[external tests](checks.py) verify the 32-member case bundle, compare
+codec, stage, driver and witness pins before compiling an isolated workspace.
+The [external tests](checks.py) verify the 32-member case bundle, compare
 archived inputs and measure the actual probe, native handler and each variant.
 The [probe](probe/main.blood) emits canonical input on success to let the
 external check compare every returned byte. These are process checks;
@@ -128,10 +146,22 @@ bytes, EOF, status and group disappearance. Cases include `cli-01`, all
 separately locked Go builds. For each silent trial hold `execveat` until
 at least 400 ms after fork. Park the submitter at its first wait or the
 sibling at its first read after a confirmed gate write, separately, through
-exec +1.2 s. A third run never resumes the sibling. Require five seconds of
-live silence from the observed exec, termination initiated by +5.5 s,
+exec +1.2 s. A third run never resumes the sibling. A fourth holds the
+submitter through +1.2 s and stops the sibling at the return from its
+timestamp write. Require the submitter to read the same eight bytes from
+that pipe by +1.7 s while the sibling is still stopped. Require five seconds
+of live silence from the observed exec, termination initiated by +5.5 s,
 mapper death before +6 s, both children reaped before scratch removal and
 the first refusal write after cleanup.
+
+Three independent tracers exercise the real setup bound in parallel. Stop
+both observers at pre-exec `EAGAIN` returns and hold the mapper at exec
+entry. Allow exec at fork +58.75 s with either observer running. Resume
+the other after +60.25 s and require a valid reply and clean exit. Keeping
+the mapper stopped at entry instead must yield `IO` at the setup bound,
+with no handler exec. Separately, kill the child at entry and at the
+successful exec stop, before the handler runs its first instruction.
+Verify both refusals and compare them with a real `ENOEXEC` return.
 
 The tests compare raw absolute suffix bytes at pathname syscalls before
 the driver's directory and fd checks. Both accepted sizes must pass without
