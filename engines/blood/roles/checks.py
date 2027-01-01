@@ -129,15 +129,43 @@ def expanded(t, items):
             yield {"P": str(t.path), "Q": str(t.other)}.get(token, token)
 
 
+def fixture_bytes(label, path):
+    # Independently check the accepted bytes even when the test executable
+    # exits abnormally or is killed while holding a partial frame open.
+    raw = {"zero": "00000000", "oversize": "00100001", "short-header": "0000",
+           "short-body": "000000027b", "oversize-live": "ffffffff",
+           "invalid-live": "000000017b", "stall": "000000207b"}
+    if label in raw:
+        return bytes.fromhex(raw[label])
+    version = {"version": True, "wrong": 2}.get(label, 1)
+    value = dict(path="/different" if label == "changed" else path)
+    if label == "nested":
+        value["x"] = 0
+    body = canonical(dict(input=value, processVersion=version))
+    if label == "duplicate":
+        body = body.replace(b'"}', b'","p\\u0061th":"/duplicate"}')
+    if label == "extra":
+        body = body.replace(b'},', b'},"x":0,')
+    if label in ("invalid", "nul"):
+        body = body.replace(b'"}', (b"\xff" if label == "invalid" else b"\\u0000") + b'"}')
+    if label == "split-max":
+        body = b"{" + b" " * (1048576 - len(body)) + body[1:]
+    frame = len(body).to_bytes(4, "big") + body
+    return frame + {"late": b"\0", "trailing-live": b"!", "second": frame}.get(label, b"")
+
+
 def mapper(build, label, items, *, good=False, status=0, extra=False):
-    with trial(build, "wire-01" if label in FAULTS else "mapper-01", label) as t:
+    case = "wire-01" if label in FAULTS else "mapper-01" if not extra and label in SPEC["suffix"] else "private"
+    with trial(build, case, label) as t:
         obs = t.observer
         suffix = list(expanded(t, items))
-        if not extra:
+        if extra:
+            expected = fixture_bytes(label, suffix[0])
+        elif label in FAULTS:
+            expected = wire_bytes(label, t.path, None)
+        else:
             expected = packed(dict(input=dict(path=suffix[0]), processVersion=1)) if good else b""
-            if label in FAULTS:
-                expected = wire_bytes(label, t.path, None)
-            obs.expect_stdout("mapper", expected)
+        obs.expect_stdout("mapper", expected)
         timeout = MapperTimeout(obs) if label == "timeout" else None
         removed = []
         held = []
@@ -158,14 +186,23 @@ def mapper(build, label, items, *, good=False, status=0, extra=False):
                 return
             app, = obs.mappers
             if number == 263 and args[2] == 512:  # unlinkat(AT_REMOVEDIR)
-                require(app.pid in obs.exits and group_gone(app.group) and
-                        not Path(f"/proc/{app.pid}").exists(), "scratch-before-reap")
+                owned = [child for child, parent in obs.parents.items() if parent == pid]
+                require(len(owned) == 2 and app.pid in owned and group_gone(app.group) and
+                        all(child in obs.exits and not Path(f"/proc/{child}").exists() for child in owned),
+                        "scratch-before-reap")
                 removed.append(time.monotonic())
             if number == 1 and args[0] in (1, 2):
                 require(removed and not app.scratch.exists(), "reply-before-cleanup")
 
         audit = compose(EntryAudit((1, 61, 263, 322), check), timeout, no_lookup(t))
-        cmd = t.command("start", argv=PREFIX + suffix, overrides=CONTROLS, audit=audit)
+        # Exercise the mapper's own umask and closure of a real inherited
+        # control fd. The driver normally starts with umask 077 already.
+        previous = os.umask(0o027)
+        try:
+            offer = [{"version": 1}] if label == "deleted" else []
+            cmd = t.command("start", argv=PREFIX + suffix, overrides=CONTROLS, offer=offer, audit=audit)
+        finally:
+            os.umask(previous)
         if timeout:
             obs.wait(lambda: held and pending and time.monotonic() >= obs.fork_times[pending[0]] + .4,
                      cmd.begin + 2, "exec-pause")
@@ -185,10 +222,7 @@ def mapper(build, label, items, *, good=False, status=0, extra=False):
             require(app.at - obs.fork_times[app.pid] >= .4, "exec-delay")
             print(t.log[-1])
             status = obs.exits[app.pid]
-        if extra:
-            obs.stopped(app, status)
-        else:
-            obs.check_stdout(app, status)
+        obs.check_stdout(app, status)
         if good:
             require(result == (0, canonical(dict(path=suffix[0])), b""), "mapped-input")
         else:
@@ -196,7 +230,7 @@ def mapper(build, label, items, *, good=False, status=0, extra=False):
         elapsed = obs.exit_times[app.pid] - app.at
         if label in ("stall", "closed-hang"):
             require(5 <= elapsed < 5.55, "fixed-timeout")
-        elif label in ("oversize-live", "trailing-live"):
+        elif label in ("oversize-live", "trailing-live", "invalid-live"):
             require(elapsed < 2 and signal.SIGKILL == -status, "delayed-rejection")
         elif label == "helper":
             helper, = [pid for pid, parent in obs.parents.items() if parent == app.pid]
@@ -311,8 +345,9 @@ def adversaries():
         require((cmd.returncode, cmd.stdout, cmd.stderr) == (17, b"", b""), "raw-environment")
     for name in ("zero", "oversize", "short-header", "short-body", "duplicate", "extra", "nested",
                  "version", "wrong", "invalid", "nul", "changed", "second", "late", "helper",
-                 "cleanup", "split-max", "stall", "closed-hang", "oversize-live", "trailing-live", "signalled"):
-        killed = name in ("stall", "closed-hang", "oversize-live", "trailing-live")
+                 "cleanup", "split-max", "stall", "closed-hang", "oversize-live", "trailing-live",
+                 "invalid-live", "signalled"):
+        killed = name in ("stall", "closed-hang", "oversize-live", "trailing-live", "invalid-live")
         code = -signal.SIGKILL if killed else -signal.SIGTERM if name == "signalled" else 0
         mapper(build, name, ["/"+name], good=name in ("split-max", "cleanup"), status=code, extra=True)
     for i, p in enumerate(["", "relative", "path:4097"]):

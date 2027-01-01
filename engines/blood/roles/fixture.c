@@ -62,6 +62,9 @@ int main(int argc, char **argv) {
     else if (IS("oversize-live")) {
         send_bytes("\xff\xff\xff\xff", 4);
         stay();
+    } else if (IS("invalid-live")) {
+        send_bytes("\0\0\0\1{", 5);
+        stay();
     } else if (IS("stall")) {
         send_bytes("\0", 1);
         usleep(600000);
