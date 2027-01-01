@@ -33,8 +33,14 @@ def trial(mode):
                            seed=attrs['seed'], fresh=None if broken else False, reused_dependency=seeded)
             elapsed = 10_000_000 if i >= 2 else 20_000_000
             code = 2 if broken else 0
-            spans = [['submit', 1, 10], ['auth_greeting', 2, 4], ['inspect', 11, elapsed - 10],
-                     ['delivery', elapsed - 5, elapsed - 4]]
+            spans = [['capture', 0, 1], ['capture', 2, 3], ['stage', 1, 4],
+                     ['submit', 4, 24], ['ssh_spawn', 4, 5], ['auth_greeting', 5, 7],
+                     ['verify_greeting', 7, 8], ['packet', 8, 10], ['transfer', 10, 13],
+                     ['ack', 13, 16], ['ssh_exit', 16, 22], ['validate', 22, 24],
+                     ['remember', 24, 25], ['inspect', 25, 98], ['ssh_spawn', 25, 26],
+                     ['auth_greeting', 26, 29], ['verify_greeting', 29, 30], ['packet', 30, 31],
+                     ['transfer', 31, 32], ['reply', 32, 94], ['ssh_exit', 94, 96],
+                     ['validate', 96, 98], ['remember', 98, 99], ['delivery', elapsed - 5, elapsed - 4]]
             if broken:
                 spans.append(['diagnostic', 100, 101])
             trace = dict(kind='wharfie.builder.native-timing', schemaVersion=1, **approval, cpuUs=4,
@@ -53,8 +59,8 @@ def trial(mode):
                                         cpuUs=10, maxRssBytes=100, check=receipt, certified=True, stale=False,
                                         outcome='compile-error' if broken else 'success', state='complete',
                                         releases=1, exitCode=code, native=client,
-                                        plan=dict(**trace, operation='plan', sourceDigest=source,
-                                                  requestDigest=ids['requestDigest']),
+                                        plan=dict(trace, operation='plan', sourceDigest=source, elapsedUs=1,
+                                                  spans=[['capture', 0, 1]], requestDigest=ids['requestDigest']),
                                         admit=admit, execute=execution))
     return result
 
@@ -85,6 +91,11 @@ class RegisteredTrials(unittest.TestCase):
         self.assertEqual(warm['workerQueueUs']['p90'], 0)
         self.assertEqual(warm['orchestrationUs']['p90'], 2_000_000)
         self.assertEqual(warm['completionUs']['p90'], 10_000_000)
+        self.assertEqual(warm['outsideNativeUs']['p90'], 1)
+        self.assertEqual(warm['captureStageUs']['p90'], 4)
+        self.assertEqual(warm['outsideServiceUs']['p90'], 1_999_980)
+        self.assertEqual(warm['cargoDiagnosticUs']['p90'], 1)
+        self.assertEqual(warm['nativeDiagnosticUs']['p90'], 101)
         self.assertEqual(n.union([(0, 8), (2, 4), (7, 10)]), 10)
         self.assertEqual(n.stats([1] * 8 + [2, 3]), dict(p50=1, p90=2))
         bill = invoice(self.cold)

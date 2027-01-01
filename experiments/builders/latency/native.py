@@ -103,12 +103,50 @@ def worker_times(edit, broken):
     queue = max(0, points['dispatch'] - points['admitted'])
     require(0 < cargo <= points['settled'] - points['admit'] <= edit['completionUs'],
             'worker interval outside client check')
-    return dict(cargoUs=cargo, workerQueueUs=queue,
+    service = points['settled'] - points['admit']
+    return dict(cargoUs=cargo, workerQueueUs=queue, serviceUs=service,
+                outsideServiceUs=edit['completionUs'] - service,
                 admissionUs=points['admitted'] - points['admit'],
+                workerValidationUs=points['validated'] - points['admit'],
+                dispatchToClaimUs=points['claimed'] - points['dispatch'],
+                workerStageUs=points['staged'] - points['stage'],
                 createUs=points['created'] - points['create'],
+                launchUs=points['dependencies'] - points['created'],
                 dependenciesUs=points['cargo'] - points['dependencies'],
+                cargoDiagnosticUs=points['diagnostic'] - points['cargo'] if broken else None,
+                terminationUs=points['detached'] - points['cargoFinished'],
+                removeUs=points['removed'] - points['remove'],
+                sourceCleanupUs=points['cleaned'] - points['removed'],
+                settlementUs=points['settled'] - points['cleaned'],
                 cleanupUs=points['settled'] - points['cargoFinished'],
                 orchestrationUs=edit['completionUs'] - cargo)
+
+
+def client_times(edit, plan, native, spans):
+    # Operations run serially on one thread. Recapture is nested in staging,
+    # and exchange subphases are nested in submit/inspect. Report both views
+    # without charging a nested interval twice.
+    def duration(*labels):
+        if all(spans.get(label) for label in labels):
+            return union(s for label in labels for s in spans[label])
+        return None
+
+    result = dict(checkUs=native['elapsedUs'], captureStageUs=duration('capture', 'stage'),
+                  submitUs=duration('submit'), inspectUs=duration('inspect'),
+                  sshSpawnUs=duration('ssh_spawn'), greetingValidationUs=duration('verify_greeting'),
+                  packetUs=duration('packet'), transferUs=duration('transfer'),
+                  ackUs=duration('ack'), inspectionReplyUs=duration('reply'),
+                  sshExitUs=duration('ssh_exit'), validationUs=duration('validate'),
+                  reconciliationUs=duration('remember'), deliveryUs=duration('delivery'),
+                  sentBytes=native['sentBytes'], receivedBytes=native['receivedBytes'])
+    if plan and not plan['truncated']:
+        result['planUs'] = plan['elapsedUs']
+        outside = edit['completionUs'] - plan['elapsedUs'] - native['elapsedUs']
+        require(outside >= (edit.get('queueUs') or 0), 'missing plan or dispatcher time')
+        result['outsideNativeUs'] = outside
+    if spans.get('diagnostic'):
+        result['nativeDiagnosticUs'] = spans['diagnostic'][0][1]
+    return result
 
 
 def sample(edit, mode, header):
@@ -168,6 +206,7 @@ def sample(edit, mode, header):
             metrics['pollDelayUs'] = union(spans.get('poll_delay', []))
             metrics['sshUs'] = union(spans['submit'] + spans['inspect'])
             metrics['authGreetingUs'] = union(spans['auth_greeting'])
+            metrics.update(client_times(edit, plan, native, spans))
             if broken and diagnostic is not None:
                 require(diagnostic >= spans['diagnostic'][0][1], 'feedback predates native diagnostic')
         metrics['inspections'] = integer(native['inspections'], True)
@@ -239,9 +278,15 @@ def summarize(cells):
     fields = ('diagnosticUs', 'completionUs', 'queueUs', 'workerQueueUs', 'orchestrationUs',
               'cargoUs', 'dependenciesUs', 'createUs', 'cleanupUs', 'admissionUs', 'sshUs',
               'authGreetingUs', 'pollDelayUs', 'inspections', 'transferBytes', 'cpuUs',
-              'nativeCpuUs', 'maxRssBytes')
+              'nativeCpuUs', 'maxRssBytes', 'planUs', 'checkUs', 'outsideNativeUs', 'captureStageUs',
+              'submitUs', 'inspectUs', 'sshSpawnUs', 'greetingValidationUs', 'packetUs', 'transferUs',
+              'ackUs', 'inspectionReplyUs', 'sshExitUs', 'validationUs', 'reconciliationUs', 'deliveryUs',
+              'sentBytes', 'receivedBytes', 'nativeDiagnosticUs', 'serviceUs', 'outsideServiceUs',
+              'workerValidationUs', 'dispatchToClaimUs', 'workerStageUs', 'launchUs', 'cargoDiagnosticUs',
+              'terminationUs', 'removeUs', 'sourceCleanupUs', 'settlementUs')
+    broken_only = ('diagnosticUs', 'nativeDiagnosticUs', 'cargoDiagnosticUs')
     return {field: stats([row.get(field) for (_, i), row in cells.items()
-                          if field != 'diagnosticUs' or i % 2 == 0]) for field in fields}
+                          if field not in broken_only or i % 2 == 0]) for field in fields}
 
 
 def cost(trial, bill):
