@@ -36,7 +36,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -562,14 +562,39 @@ pub(crate) fn guard() -> Result<()> {
     Ok(())
 }
 
-/// One in-process slot, consumed exactly once after joining the launch.
-/// The ledger and any capture use the very bytes checked against the guard.
+// The scheduler releases this exact prepared guard. A weak reference cannot
+// keep an unclaimed guard alive. Only the supervision thread can continue
+// delivery after the scheduler has dropped its release transaction.
+struct Gate {
+    channel: UnixStream,
+    launched: Mutex<Option<Result<Instant>>>,
+}
+
+/// One in-process slot in each direction, each consumed once.
 #[derive(Default)]
-pub(crate) struct Handoff(Mutex<Option<(Vec<u8>, Value)>>);
+pub(crate) struct Handoff {
+    pending: Mutex<Weak<Gate>>,
+    proof: Mutex<Option<(Vec<u8>, Value)>>,
+}
 
 impl Handoff {
+    pub fn release(&self, start: &Value) -> Result<()> {
+        let gate = std::mem::take(&mut *self.pending.lock().unwrap())
+            .upgrade()
+            .context("missing prepared guard")?;
+        let mut channel = &gate.channel;
+        let deadline = Instant::now() + PATIENCE + GRACE;
+        // A failed or ambiguous send still goes through supervision and
+        // fenced abandonment. Never retry the release.
+        let sent = codec::write(&mut channel, &codec::canonical(start))
+            .and_then(|()| acknowledge(channel))
+            .map(|()| deadline);
+        *gate.launched.lock().unwrap() = Some(sent);
+        Ok(())
+    }
+
     pub fn take(&self) -> Result<(Vec<u8>, Value)> {
-        self.0.lock().unwrap().take().context("missing guard proof")
+        self.proof.lock().unwrap().take().context("missing proof")
     }
 }
 
@@ -583,7 +608,7 @@ pub(crate) struct External {
 struct Prepared<'a> {
     host: &'a External,
     child: Child,
-    channel: UnixStream,
+    gate: Arc<Gate>,
     cleanup: Option<(PathBuf, PathBuf)>,
     reaped: bool,
 }
@@ -677,7 +702,7 @@ impl Prepared<'_> {
 
 impl Drop for Prepared<'_> {
     fn drop(&mut self) {
-        let _ = self.channel.shutdown(std::net::Shutdown::Both);
+        let _ = self.gate.channel.shutdown(std::net::Shutdown::Both);
         if !self.reaped {
             let _ = self.finish(Instant::now() + GRACE);
         }
@@ -714,16 +739,20 @@ impl Runner for External {
         let mut launch = Prepared {
             host: self,
             child,
-            channel,
+            gate: Arc::new(Gate {
+                channel,
+                launched: Mutex::new(None),
+            }),
             cleanup: None,
             reaped: false,
         };
         #[cfg(all(feature = "portable-test", debug_assertions))]
         crate::portable::control::process("guard-before-paths", 0)?;
-        launch.channel.write_all(&[1])?;
-        acknowledge(&launch.channel)?;
+        let mut channel = &launch.gate.channel;
+        channel.write_all(&[1])?;
+        acknowledge(channel)?;
         let [scratch, unused]: [String; 2] =
-            serde_json::from_slice(&codec::read(&mut launch.channel, 512)?)?;
+            serde_json::from_slice(&codec::read(&mut channel, 512)?)?;
         ensure!(
             scratch.starts_with("wharfie-")
                 && unused.starts_with("unclaimed-")
@@ -732,7 +761,8 @@ impl Runner for External {
             "invalid guard paths"
         );
         launch.cleanup = Some((Path::new("/tmp").join(scratch), self.directory.join(unused)));
-        launch.channel.set_read_timeout(Some(GRACE))?;
+        channel.set_read_timeout(Some(GRACE))?;
+        *self.handoff.pending.lock().unwrap() = Arc::downgrade(&launch.gate);
         Ok(Box::new(launch))
     }
 
@@ -743,7 +773,7 @@ impl Runner for External {
     }
 }
 
-fn finished(directory: &Path, fence: &str, channel: &mut UnixStream) -> Result<(Vec<u8>, Value)> {
+fn finished(directory: &Path, fence: &str, mut channel: &UnixStream) -> Result<(Vec<u8>, Value)> {
     let mut seal = [0; 32];
     channel.read_exact(&mut seal)?;
     ensure!(channel.read(&mut [0])? == 0, "extra guard traffic");
@@ -776,24 +806,28 @@ impl Launch for Prepared<'_> {
     fn check_ready(&self) -> Result<()> {
         self.host.stage.recheck().context(Refusal::Integrity)?;
         stage::private(Path::new(&self.host.setting))?;
-        (&self.channel).write_all(&[1])?;
-        acknowledge(&self.channel)
+        (&self.gate.channel).write_all(&[1])?;
+        acknowledge(&self.gate.channel)
     }
 
     fn attempt(mut self: Box<Self>, start: &Value, _: Effects) -> Result<Event> {
-        self.host.stage.recheck()?;
-        let deadline = Instant::now() + PATIENCE + GRACE;
-        codec::write(&mut self.channel, &codec::canonical(start))?;
-        acknowledge(&self.channel)?;
+        let deadline = self
+            .gate
+            .launched
+            .lock()
+            .unwrap()
+            .take()
+            .context("guard not released")??;
+        let mut channel = &self.gate.channel;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         crate::portable::control::delivery("released", start)?;
-        self.channel.write_all(&[1])?;
+        channel.write_all(&[1])?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         {
-            acknowledge(&self.channel)?;
+            acknowledge(channel)?;
             crate::portable::control::delivery("mid-header", start)?;
-            self.channel.write_all(&[1])?;
-            delivered(&self.channel)?;
+            channel.write_all(&[1])?;
+            delivered(channel)?;
         }
         #[cfg(all(feature = "portable-test", debug_assertions))]
         let withheld = crate::portable::control::withhold(start)?;
@@ -801,12 +835,12 @@ impl Launch for Prepared<'_> {
         #[cfg(all(feature = "portable-test", debug_assertions))]
         ensure!(!withheld, "unconfirmed exit");
         let fence = start["fencingToken"].as_str().context("missing fence")?;
-        let (bytes, exit) = finished(&self.host.directory, fence, &mut self.channel)?;
+        let (bytes, exit) = finished(&self.host.directory, fence, &self.gate.channel)?;
         ensure!(Instant::now() < deadline, "late guard proof");
         let event = evidence::verify(start, &bytes, &exit)?
             .context("foreign evidence")?
             .event;
-        let mut slot = self.host.handoff.0.lock().unwrap();
+        let mut slot = self.host.handoff.proof.lock().unwrap();
         ensure!(slot.is_none(), "unconsumed guard proof");
         *slot = Some((bytes, exit));
         Ok(event)

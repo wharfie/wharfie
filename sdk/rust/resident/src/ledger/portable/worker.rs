@@ -279,6 +279,27 @@ impl Worker {
         commit(tx, &d.id, Some(&claim))?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         control::delivery("started", &start)?;
+
+        // STARTED is durable, but an explicit takeover may already have
+        // abandoned it. Hold a fresh rollback-journal *reader* through the
+        // guard's launch ACK. A replacement can commit before this read or
+        // after release, never between the authority check and release.
+        // The guard is still waiting for permission to deliver any input.
+        let tx = db.0.transaction()?;
+        let current = self.require(&tx)?;
+        let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        ensure!(mode == "delete", Refusal::Store);
+        require_current(&tx, &claim.run, &d.id.revision_id).context(Refusal::Stale)?;
+        let live = checked_for(&tx, d, name, &current)?;
+        ensure!(
+            matches!(live.run.phase, Phase::Started)
+                && live.data == claim.data
+                && live.run.start_frame()? == start,
+            Refusal::Stale
+        );
+        self.stage.recheck()?;
+        self.handoff.release(&start)?;
+        drop(tx);
         Ok(Work::Attempt(Box::new(Session { run: claim.run }), start))
     }
 

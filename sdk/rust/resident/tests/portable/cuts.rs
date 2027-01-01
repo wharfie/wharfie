@@ -814,6 +814,42 @@ fn a_paused_drainer_needs_its_own_release_even_after_later_releases() -> Result<
 
 #[test]
 #[ignore = "requires the hosted native witness"]
+fn a_winning_takeover_prevents_the_live_old_owner_releasing_started_work() -> Result<()> {
+    let t = Trial::new()?;
+    let root = t.root("superseded-start")?;
+    t.start(&root)?;
+    let (mut old, mut socket) = paused(&t, &root, "lost-start-01", "started")?;
+    let guard = child_of(old.0.id())?;
+    let started = t.read(&root)?;
+    ensure!(started["runs"][0]["head"] == 3);
+    ensure!(started["runs"][0]["events"][2]["type"] == "STARTED");
+    let winner = t.worker(&root, Some(2), None)?;
+    ensure!(old.0.try_wait()?.is_none());
+    let blocked = t.read(&root)?;
+    ensure!(blocked["authority"]["epoch"] == 3 && blocked["authority"]["state"] == "ACTIVE");
+    ensure!(blocked["authority"]["sessionDigest"] != started["authority"]["sessionDigest"]);
+    let run = &blocked["runs"][0];
+    ensure!(run["head"] == 4 && run["events"][3]["body"]["started"] == true);
+    ensure!(run["attempts"][0]["status"] == "ABANDONED" && blocked["work"] == json!([]));
+    send(&mut socket, &json!({"clockUnixMs":null}))?;
+    exited(old, 4, "STALE_EPOCH\n")?;
+    gone(guard)?;
+    ensure!(t.read(&root)? == blocked);
+    ensure!(t.output(&root)?["terminal"].is_null());
+    for journal in ["init", "entries", "wire", "synced"] {
+        let path = t.stage.path().join("witness").join(journal);
+        ensure!(!path.try_exists()? || fs::read(path)?.is_empty());
+    }
+    ensure!(
+        fs::read_dir(root.join("portable-rust/attempts"))?
+            .next()
+            .is_none()
+    );
+    t.drain(&root, winner, 3)
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
 fn unstarted_claim_advances_generation_but_every_lost_start_blocks() -> Result<()> {
     for boundary in ["claimed", "started", "released", "mid-header"] {
         let t = Trial::new()?;

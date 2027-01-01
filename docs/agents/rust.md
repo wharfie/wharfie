@@ -58,7 +58,12 @@ claim and again before STARTED. A changed stage during guard resolution
 returns `6 INTEGRITY` even before path exchange; losing the guard itself
 returns `6 IO`. Both leave the acquired epoch ACTIVE and work READY. Follow
 `ledger/portable/worker.rs` for epoch/session fencing, then
-`native/guard/portable.rs` for the single release after STARTED. A dead
+`native/guard/portable.rs` for the single release after STARTED. After the
+commit and any pause, the worker rechecks the session, head and complete
+start under a fresh SQLite rollback-journal read transaction. It keeps
+that read lock through the guard's launch acknowledgement, then drops it
+before delivering input. Takeover winning before release prevents even
+initialization. Takeover after release cannot disable supervision. A dead
 owner stays ACTIVE or DRAINING. Inspect first; after confirming owner
 death use an explicit takeover with that epoch. A lost claim requeues
 with a new generation. A lost start blocks, even if the independent
