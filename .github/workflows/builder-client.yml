@@ -38,6 +38,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Exercise lease recovery and upload accounting offline
+        if: runner.os == 'Linux'
+        working-directory: experiments/builders
+        run: python3 -B -m unittest hetzner.lease_test hetzner.ingress_test
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - name: Test the native client and stage the release binary
         working-directory: experiments/builders/client
@@ -83,7 +87,6 @@ jobs:
       - name: Package both clients, the host kit and the locked starter
         run: |
           python3 -B experiments/builders/worker_test.py
-          (cd experiments/builders && python3 -B -m unittest hetzner.lease_test)
           python3 -B experiments/builders/latency/native_test.py
           python3 -B experiments/builders/host/kit_test.py
           python3 -B experiments/builders/host/bundle.py --output "$RUNNER_TEMP/host"

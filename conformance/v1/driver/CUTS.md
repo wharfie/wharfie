@@ -31,12 +31,20 @@ through the blocked inspection.
 
 ## Private files
 
-`Transcripts` observes regular-file writes under the private root using
-Linux x86-64 syscall entry and exit stops. It pins candidate inodes with
-`O_PATH`, accounts for accepted writes by process, and matches the actual
-activity parent's complete file to the physical start and stdout including
-length prefixes. The witness journal, a worker's settlement copy, a suffix
-or an acknowledgement alone cannot establish that source.
+`Transcripts` pins private candidate inodes with `O_PATH` in the judge.
+At Linux x86-64 syscall entry it records the writer's thread group and
+buffers. At return it hashes only the accepted prefix, up to the transcript
+limit. Each write must grow the file by that count, including vectored
+and positional writes. Require a single writer (the activity's guard),
+from the empty file through observation. Track aliases by device and inode.
+Overlaps, gaps, concurrent writes, truncation, unobserved transfers and
+even an identical worker rewrite invalidate the source. Keep the matched
+inode under observation through cleanup.
+
+Match the digest and length to the pinned file and its complete bytes to
+the physical start and stdout, including both length prefixes. A guard
+that writes a placeholder and exits fails even if the worker subsequently
+repairs the file and supplies the correct hook bytes.
 
 * At [capture](../observations.md#verification-only-v1) require the linked,
   private source while paused. Only the hook bytes go to the verifier.
@@ -68,6 +76,16 @@ or an acknowledgement alone cannot establish that source.
   attempts, including nonfatal sends that leave no journal change.
 
 ## Eligibility and fencing
+
+For a real clock, bound capture COMPLETED time S before accepting the wait.
+At the guard's exit stop the judge has observed the leader exit and checked
+that the guard reaped the group. Convert that monotonic observation to the
+latest plausible Unix millisecond using clock samples bracketing capture.
+Require S at or after that bound and no later than the first observed byte
+of any WAITING private read, public inspect or armed post-commit hit.
+`schedule-bracket` records those bounds and the clock uncertainty, including
+millisecond precision. Neither cleanup nor a later inspect can extend the
+interval. A fixed workflow clock still requires the exact supplied S.
 
 For real `before`, bracket each progress inspect by whole private reads
 until D or a transition. A reply may cross D. Bind visibility to the

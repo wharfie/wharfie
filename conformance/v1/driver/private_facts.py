@@ -48,7 +48,7 @@ def exit_record(data):
         return False
 
 
-def attached_exit(fd, app, raw, *, rejected=False):
+def attached_exit(fd, app, raw, *, rejected=False, withheld=False):
     """The Blood guard attaches its own receipt to the original frames."""
     rule = "guard-exit-evidence"
     path = f"/proc/self/fd/{fd}"
@@ -105,8 +105,9 @@ def attached_exit(fd, app, raw, *, rejected=False):
                 and upper <= int(facts["terminalFrom"]) <= int(facts["terminalSeen"]) < end, rule)
     # group and ended are confirmations for settlement. Withholding group
     # confirmation leaves the physical groupExited observation intact.
-    require(not facts["eligible"] or (facts["group"] and facts["ended"]
-                                      and not rejected and not facts["forced"]), rule)
+    require(facts["group"] == (not withheld) and facts["ended"]
+            and facts["eligible"] == (not withheld and not rejected)
+            and (rejected or not facts["forced"]), rule)
     return True
 
 
@@ -123,7 +124,7 @@ def blood_members(store, waiting, idle, wire, guard_files, rule):
     app, = t.observer.apps
     attempt = app.scratch.parent.name
     require(re.fullmatch("[0-9a-f]{32}", attempt)
-            and app.scratch == t.root / "guard" / attempt / "scratch", rule)
+            and app.scratch == t.root.resolve(strict=True) / "guard" / attempt / "scratch", rule)
     directory = "guard/" + attempt
     # A guard file is never an additional store role. Its source must be
     # a descriptor retained at the actual guard write, even after unlink.
