@@ -2,6 +2,7 @@
 from contextlib import closing
 import fcntl
 import os
+import re
 import sqlite3
 import stat
 
@@ -14,6 +15,7 @@ from trial import HISTORY, auth, contents, layout
 
 MEMBERS = "publication-membership"
 RUST = "rust-portable-1"
+RUST_VERSION = 103
 PEER = "peer-1"
 
 # Exact roles for these private versions. No attempts, open transactions
@@ -38,6 +40,17 @@ def supported(build):
     if build.schema == BLOOD:
         require(sqlite3.sqlite_version_info >= (3, 37, 0) and hasattr(sqlite3.Connection, "serialize")
                 and hasattr(sqlite3.Connection, "setlimit"), "publication-unqualified")
+
+
+def rust_admission(raw, store, rule):
+    private = decoded(raw.encode())
+    require(type(private) is dict and set(private) == {"action", "session", "nonce", "store"}
+            and private["action"] == "Admit"
+            and all(type(private[k]) is str and re.fullmatch("[0-9a-f]{32}", private[k])
+                    for k in ("session", "nonce"))
+            and private["session"] != private["nonce"], rule)
+    same(private["store"], store, rule)
+    return sha(private["session"].encode())
 
 
 def sqlite_binding(image, marker, trial, ready):
@@ -67,7 +80,7 @@ def sqlite_binding(image, marker, trial, ready):
         for name in TABLES:
             count, = db.execute(f"SELECT count(*) FROM {name}").fetchone()
             require(count == int(name in populated), MEMBERS)
-        require(versions == (1464881744, 102), MEMBERS)
+        require(versions == (1464881744, RUST_VERSION), MEMBERS)
         digest = sha(b"\0".join(sql.encode() for _, _, sql in catalog))
         same(decoded(marker), dict(identity=store, schemaDigest=digest, state="ready"), MEMBERS)
         slot, identity = db.execute("SELECT slot,identity FROM binding").fetchone()
@@ -77,7 +90,8 @@ def sqlite_binding(image, marker, trial, ready):
                 == (1, ids.revision, int(ready), "IDLE", None, None), MEMBERS)
         if ready:
             require(db.execute("SELECT name FROM runs").fetchone() == (ids.name,), MEMBERS)
-            row = db.execute("SELECT name,seq,epoch,event FROM events").fetchone()
+            row = db.execute("SELECT name,seq,epoch,event,private FROM events").fetchone()
+            rust_admission(row[4], store, MEMBERS)
             event = decoded(row[3].encode())
             require(row[:3] == (ids.name, 1, 1) and event["type"] == "ADMITTED", MEMBERS)
             same(event["body"], dict(name=ids.name, workflowId="check", planId=ids.plan, caller=CALLER,

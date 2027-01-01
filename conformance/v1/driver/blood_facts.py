@@ -13,7 +13,7 @@ DATABASE = "blood.sqlite3"
 PAGE = 8192
 PAGES = 29
 
-# Reviewed at d2faf42b: ledger/lib/schema.blood followed by the execution
+# Reviewed at 4514b935: ledger/lib/schema.blood followed by the execution
 # extension in transitions/lib/profile.blood. The judge never loads a build's
 # schema, even to construct the reference catalog and its implicit indexes.
 DDL = (
@@ -47,7 +47,7 @@ DDL = (
     "CREATE INDEX eligible ON work(app,revision,kind,due,run)",
     "CREATE TABLE attempts(run TEXT NOT NULL, invocation TEXT NOT NULL, attempt TEXT NOT NULL, "
     "generation INTEGER NOT NULL, epoch INTEGER NOT NULL, fence TEXT NOT NULL, fence_digest TEXT NOT NULL, "
-    "status TEXT NOT NULL, start TEXT, start_digest TEXT, PRIMARY KEY(run,invocation,generation)) STRICT",
+    "status TEXT NOT NULL, start TEXT, start_digest TEXT, settlement TEXT, PRIMARY KEY(run,invocation,generation)) STRICT",
     "CREATE TABLE settlements(run TEXT NOT NULL, attempt TEXT NOT NULL, transcript BLOB NOT NULL, "
     "exit TEXT, start_digest TEXT NOT NULL, frames_digest TEXT NOT NULL, terminal_digest TEXT NOT NULL, "
     "raw_digest TEXT NOT NULL, PRIMARY KEY(run,attempt)) STRICT",
@@ -204,7 +204,8 @@ def execution(t, image, snapshot, wire, waiting, rule):
                     input=dict(path=str(t.path)), caller=CALLER, fencingToken=fence)
     require(wire[:start_end] == packed(expected), rule)
     require(rows["attempts"] == [(ids.run, ids.inv[0], ids.attempt(0), 1, 2, fence, attempt["fenceDigest"],
-                                  attempt["status"], text(expected), attempt["startDigest"])], rule)
+                                  attempt["status"], text(expected), attempt["startDigest"],
+                                  text(attempt["settlement"]) if waiting else None)], rule)
     # Blood records one transaction per event and chains the raw evidence
     # digest into the private seal, in addition to the exported bindings.
     seal = anchor.seal

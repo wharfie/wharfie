@@ -115,6 +115,14 @@ def requirements(raw):
     return expected
 
 
+def distinct_roles(*roles):
+    """A toolchain can recur within its role; it cannot stand in for an image."""
+    seen = set()
+    for pins in roles:
+        require(seen.isdisjoint(pins), "digest-role")
+        seen.update(pins)
+
+
 def candidate_inputs(raw, inventory, expected):
     candidate = document(raw, "candidate", (*SHARED, "builds"))
     require(matches(candidate["candidateSha"], "[0-9a-f]{40}"), "invalid-candidate")
@@ -148,6 +156,9 @@ def candidate_inputs(raw, inventory, expected):
                         "shared-toolchain")
         builds[engine, kind] = build
     require(builds.keys() == required, "missing-build")
+    distinct_roles({candidate["suiteSha256"]}, {candidate["inventorySha256"]},
+                   {candidate["handlerSha256"]}, {b["artifactSha256"] for b in builds.values()},
+                   {b["toolchainSha256"] for b in builds.values()})
     return candidate, builds
 
 

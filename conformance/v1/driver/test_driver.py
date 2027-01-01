@@ -16,14 +16,14 @@ import unittest
 from unittest.mock import patch
 
 from boundaries import admission, codec_inputs, inspect_stage, private_codec, race as admit_race
-from contract import TRIALS, Violation, canonical, identity, matrix, packed, sha
+from contract import MANIFEST, TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
-from processes import Command, EntryAudit, pipe_end, syscall_stop, unresolved, until
+from processes import Command, EntryAudit, RustChannel, combine, pipe_end, syscall_stop, unresolved, until
 from recovery import delayed_reporter, fire_cut, guard, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
-from schedules import first_worker, success, verdict, waiting
+from schedules import blocked, first_worker, lose, success, verdict, waiting
 from trial import fresh
 from wire import hostile, mapper_checks, variant
 
@@ -510,6 +510,90 @@ class Judge(unittest.TestCase):
             with self.subTest(cut=cut), peer(options, "socket-staged") as cfg, \
                     fresh(cfg, "lost-start-01", name, name="lost-start") as t:
                 lost_delivery(t, cut)
+
+    def test_interrupted_guard_checks_the_whole_staged_start_before_creation(self):
+        for channel, changes in [("socket", ("input", "fence", "caller", "run")),
+                                 ("blood", ("input", "fence", "shadow"))]:
+            for change in changes:
+                fault = f"{channel}-stage-{change}"
+                with peer(options, fault, combined=channel == "blood") as cfg:
+                    for name, cut in [("before-delivery", "released"), ("mid-header", "mid-header")]:
+                        with self.subTest(fault=fault, cut=cut):
+                            with self.assertRaisesRegex(Violation, "^guard-start$"):
+                                with fresh(cfg, "lost-start-01", name, name="lost-start") as t:
+                                    lost_delivery(t, cut)
+                            self.assertEqual(t.history.prefix[-1]["type"], "STARTED")
+                            self.assertEqual(t.history.attempts[-1]["attemptId"], t.ids.attempt(0))
+                            self.assertFalse(t.observer.creations)
+                            self.assertFalse(t.observer.apps)
+
+    def test_socket_interruption_is_proven_before_the_first_hit_byte(self):
+        for fault, cut, rule in [("socket-early-spawn-ack", "released", "guard-spawn-ack"),
+                                 ("socket-late-spawn-ack", "released", "guard-spawn-ack"),
+                                 ("socket-early-permission", "released", "guard-delivery"),
+                                 ("socket-no-permission", "mid-header", "guard-delivery"),
+                                 ("socket-no-header-ack", "mid-header", "guard-delivery"),
+                                 ("socket-late-header-ack", "mid-header", "guard-delivery"),
+                                 ("socket-second-permission", "mid-header", "guard-delivery")]:
+            name = "before-delivery" if cut == "released" else "mid-header"
+            with self.subTest(fault=fault), peer(options, fault) as cfg, \
+                    self.assertRaisesRegex(Violation, f"^{rule}$"), \
+                    fresh(cfg, "lost-start-01", name, name="lost-start") as t:
+                t.admit()
+                (t.witness / "observe-header").touch(0o600)
+                worker = t.acquire(cuts=[t.cut(cut, t.epoch+1, t.ids.attempt(0))])
+                t.hit(worker)
+
+    def test_plain_socket_owner_loss_while_waiting_for_the_seal(self):
+        with peer(options, "socket-plain") as cfg, \
+                fresh(cfg, "lost-start-01", "after-entry", name=MANIFEST["negative"]["name"]) as t:
+            lose(t)
+            blocked(t)
+            self.assertEqual(t.actions, MANIFEST["negative"]["actions"])
+            obs = t.observer
+            grant, = obs.release_info.values()
+            owner = obs.caller(grant.guard)
+            gate = obs.launchers[owner].channels[grant.guard]
+            self.assertEqual((gate.permissions, gate.header_ack), (1, False))
+            self.assertTrue(grant.received <= grant.spawn_ack <= grant.delivery)
+            self.assertEqual(obs.exits[owner], -signal.SIGKILL)
+            self.assertFalse(obs.io_stops)
+
+    def test_only_an_unanswered_plain_receive_can_lose_its_return_stop(self):
+        with peer(options, "socket-plain") as cfg:
+            with fresh(cfg, "lost-start-01", "after-entry", name="lost-start") as t:
+                worker, app = held(t)
+                obs, pid = t.observer, worker.proc.pid
+                obs.wait(lambda: isinstance(obs.io_stops.get(pid), RustChannel.HeaderReply), until())
+                pending = obs.io_stops[pid]
+                self.assertTrue(pending.optional_on_kill())
+                t.kill(worker)
+                self.assertNotIn(pid, obs.io_stops)
+                os.killpg(app.group, signal.SIGKILL)
+                obs.wait(lambda: not obs.live, time.monotonic()+5, "guard-watchdog")
+                obs.stopped(app, -signal.SIGKILL)
+                t.inspect(killed=True)
+
+            # Replay the terminal wait without a return stop. A write,
+            # a second audit, or a reply already underway stays unproved.
+            def replay(callback, status=signal.SIGKILL):
+                with fresh(cfg, "lost-start-01", "after-entry", name="lost-start") as trial:
+                    trial.observer.io_stops[pid] = callback
+                    trial.observer.event(pid, status)
+
+            def write(size):
+                self.fail("missing write result")
+
+            replay(pending)
+            for callback in (write, combine([pending, write])):
+                with self.assertRaisesRegex(Violation, "^io-exit-missing$"):
+                    replay(callback)
+            with self.assertRaisesRegex(Violation, "^io-exit-missing$"):
+                replay(pending, 0)
+            for owner, name, value in [(pending.gate, "header_sent", True), (worker, "control", object())]:
+                with self.subTest(name=name), patch.object(owner, name, value), \
+                        self.assertRaisesRegex(Violation, "^io-exit-missing$"):
+                    replay(pending)
 
     def test_blood_sealed_start_waits_for_the_control_pipe(self):
         for fault in ("blood-plain", "blood-observed"):

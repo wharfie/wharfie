@@ -9,8 +9,9 @@ import time
 
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, Violation, canonical, decoded, frames,
                       integer, measured, packed, require, same, sha)
-from processes import Command, EntryAudit, thread_group, until, wall
-from private_facts import attached_exit, check_store, exit_record, pin_store
+from processes import (Command, FileHistory, FileInputs, LaunchAudit, accepted_bytes, buffers,
+                       thread_group, until, wall)
+from private_facts import attached_exit, check_store, exit_record, file_key, pin_store
 from trial import HISTORY, NEGATIVE, contents, sync_dir
 
 OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
@@ -75,22 +76,28 @@ def completion(t, epoch, snapshot=None):
                    [0, 2], snapshot=snapshot)
 
 
-class Transcripts(EntryAudit):
+class Transcripts(FileInputs):
     """Pin guard-written files, even if cleanup wins the race with inspect."""
 
     def __init__(self, t):
         self.root = t.root.resolve(strict=True)
-        self.observer = t.observer
         self.scratch = None
-        self.files = {}
-        self.written = {}
-        # Linux x86_64 write, pwrite64, writev, pwritev, pwritev2.
-        super().__init__((1, 18, 20, 296, 328), self.writing)
+        self.sources = {}
+        super().__init__(t.observer)
 
-    def writing(self, pid, number, args):
-        if not self.observer or self.observer.caller(pid) == pid:
+    def reject(self, key):
+        require(key not in self.bound, "transcript-source")
+        self.files[key] = None
+
+    def observe(self, pid, number, args):
+        if not self.observer:
             return
-        if self.scratch is None and self.observer.apps:
+        if number not in LaunchAudit.WRITE:
+            # Share the input audit's exclusions for truncation, mappings,
+            # kernel copies and asynchronous I/O on any alias of the inode.
+            return super().observe(pid, number, args)
+        worker = self.observer.caller(pid)
+        if pid != worker and self.scratch is None and self.observer.apps:
             # The witness must write its initializer while the group is live.
             # Pin the actual cwd before a rename could look like removal.
             app = self.observer.apps[0]
@@ -98,34 +105,62 @@ class Transcripts(EntryAudit):
             require(os.path.samestat(app.scratch.lstat(), os.fstat(self.scratch)), "scratch-source")
         source = Path(f"/proc/{pid}/fd/{args[0]}")
         info = source.stat()
-        if not stat.S_ISREG(info.st_mode) or not source.readlink().is_relative_to(self.root):
+        if not stat.S_ISREG(info.st_mode):
             return
-        owner = thread_group(pid)
-        if owner == self.observer.caller(pid) or any(app.pid == owner for app in self.observer.apps):
-            return
-        key = owner, info.st_dev, info.st_ino
+        key = file_key(info)
         if key not in self.files:
-            require(len(self.files) < 128, "transcript-files")
-            fd = self.files[key] = os.open(source, os.O_PATH | os.O_CLOEXEC)
+            # The launch audit pins all regular files, including worker
+            # writes before the guard exists. Never credit a later alias.
+            require(len(self.files) < 256, "transcript-files")
+            if pid == worker or not source.readlink().is_relative_to(self.root):
+                return self.reject(key)
+            owner = thread_group(pid)
+            if owner == worker or any(app.pid == owner for app in self.observer.apps):
+                return self.reject(key)
+            require(len(self.sources) < 128, "transcript-files")
+            fd = os.open(source, os.O_PATH | os.O_CLOEXEC)
+            self.sources[key] = owner, fd
             require(os.path.samestat(info, os.fstat(fd)), "transcript-inode")
-            self.written[key] = 0
+            self.files[key] = FileHistory(fd)
+        elif self.files[key] is None:
+            return
+        elif key in self.bound or thread_group(pid) != self.sources[key][0]:
+            return self.reject(key)
+        history = self.files[key]
+        if history.pending or info.st_size != history.length:
+            return self.reject(key)
+        vectors = buffers(pid, number, args)
+        history.pending = True
 
         def accepted(size):
-            if size > 0:
-                self.written[key] += size
+            history.pending = False
+            if size <= 0:
+                return
+            # Growth by exactly the accepted count proves a contiguous
+            # append even with pwrite[v], O_APPEND or a shared file offset.
+            length = history.length + size
+            if length > VERIFICATION["maxTranscriptBytes"] or os.fstat(history.fd).st_size != length:
+                return self.reject(key)
+            history.digest.update(accepted_bytes(pid, vectors, size, size))
+            history.length = length
 
-        require(pid not in self.observer.io_stops, "transcript-write")
-        self.observer.io_stops[pid] = accepted
+        return accepted
 
     def candidates(self, app, minimum, maximum):
-        for key, fd in self.files.items():
+        if self.opaque:
+            return
+        for key, (owner, fd) in self.sources.items():
+            history = self.files[key]
+            if owner != app.parent or history is None or history.pending:
+                continue
             size = os.fstat(fd).st_size
-            if key[0] != app.parent or not minimum <= size <= maximum or self.written[key] < size:
+            if not minimum <= size <= maximum or history.length != size:
                 continue
             with open(f"/proc/self/fd/{fd}", "rb", buffering=0) as stream:
                 data = stream.read(size+1)
             require(len(data) == size, "transcript-size")
-            yield fd, data
+            if history.matches(data):
+                yield fd, data
 
     def retained(self, fd, rule):
         info = os.fstat(fd)
@@ -143,14 +178,15 @@ class Transcripts(EntryAudit):
         require(not os.fstat(fd).st_mode & 0o077, "transcript-private")
         if retained:
             self.retained(fd, retained)
+        self.bound.add(file_key(os.fstat(fd)))
         return fd
 
-    def exit_facts(self, app, source, raw):
+    def exit_facts(self, app, source, raw, *, withheld):
         # Accept a guard-written receipt or facts attached to the exact
         # guard-written transcript. Neither can be inferred from waitpid.
         receipts = [fd for fd, data in self.candidates(app, 1, 4096)
                     if fd != source and exit_record(data)]
-        if attached_exit(source, app, raw):
+        if attached_exit(source, app, raw, withheld=withheld):
             receipts.append(source)
         require(len(receipts) == 1, "guard-exit-evidence")
         self.retained(receipts[0], "guard-exit-evidence")
@@ -160,16 +196,64 @@ class Transcripts(EntryAudit):
         if self.scratch is not None:
             os.close(self.scratch)
             self.scratch = None
-        for fd in self.files.values():
+        for _, fd in self.sources.values():
             os.close(fd)
+        self.sources.clear()
         self.files.clear()
 
 
-def capture(t, worker, end, files):
+class CaptureClock:
+    """Bound the real completion sample before acknowledging the wait."""
+
+    def __init__(self, t, clock):
+        self.t = t
+        self.read_ms = self.hit_ms = None
+        self.offset = None if clock is not None else correlate()
+        if self.offset is not None:
+            t.observer.on_capture_read = self.read
+
+    def read(self, ms):
+        # Each private read is folded before the next one. Freeze its first
+        # byte as soon as that fold exposes the timer, even in a poll's
+        # pre- or post-read whose public reply still says STARTED.
+        if self.t.history.timer is None:
+            self.read_ms = ms
+
+    def check(self, worker, public_ms=None):
+        if self.offset is None:
+            return
+        t = self.t
+        app, = t.observer.apps
+        # At the guard's exit stop the observer has seen the leader exit
+        # and verified group disappearance. The guard cannot finish exiting
+        # until resumed. A later waitpid on the reporter could race settlement.
+        reaped = t.observer.guard_reaped_at[app.pid]
+        require(app.at <= t.observer.exit_times[app.pid] <= reaped, "capture-exit")
+        final = correlate()
+        lo, hi = min(self.offset[0], final[0]), max(self.offset[1], final[1])
+        require(self.read_ms is not None, "schedule-observation")
+        visible = min(ms for ms in (self.read_ms, self.hit_ms, public_ms) if ms is not None)
+        scheduled = t.history.timer["scheduledAtUnixMs"]
+        # Compare whole Unix milliseconds, using the latest plausible
+        # lower bound; an uncertain offset never buys an earlier sample.
+        lower = (int(reaped*1e9) + hi) // 1_000_000
+        t.note("schedule-bracket", captureReapedMs=lower, scheduled=scheduled,
+               privateMs=self.read_ms, hitMs=self.hit_ms, inspectMs=public_ms,
+               firstWaitingMs=visible, uncertaintyUs=(hi-lo)//1000+2001)
+        require(hi-lo <= 2_000_000+t.ids.delay*500, "clock-step")
+        require(worker.unix_ms <= lower <= scheduled <= visible, "schedule-bracket")
+
+    def close(self):
+        if self.offset is not None:
+            self.t.observer.on_capture_read = None
+
+
+def capture(t, worker, end, files, bracket):
     header, raw = t.hit(worker, end=end)
     try:
         require(header["hit"]["boundary"] == VERIFICATION["boundary"], "capture-cut")
         t.inspect(before=waiting(t, t.epoch))
+        bracket.check(worker)
         timer = t.history.timer
         t.mark("wait-committed", scheduled=timer["scheduledAtUnixMs"], due=timer["dueAtUnixMs"])
         require(len(list(frames(raw))) == 2, "capture-count")
@@ -229,16 +313,23 @@ def first_worker(t, clock, collect):
         if collect:
             cuts.append(t.cut(VERIFICATION["boundary"], t.epoch + 1, t.ids.attempt(0)))
         cuts.append(t.cut("wait-committed", t.epoch + 1, t.ids.attempt(0)))
-    with closing(Transcripts(t)) as files:
+    with closing(Transcripts(t)) as files, closing(CaptureClock(t, clock)) as bracket:
         worker = t.acquire(cuts=cuts, clock=clock, offer=offer, audit=files)
         end = worker.begin + WATCHDOG
-        proof = capture(t, worker, end, files) if collect else None
+        if cuts and clock is None:
+            # Command.hit consumes this timestamp along with the frame.
+            t.observer.wait(lambda: worker.control_ms is not None or worker.control_end,
+                            end, "cut-watchdog")
+            bracket.hit_ms = worker.control_ms
+            require(bracket.hit_ms is not None, "missed-cut")
+        proof = capture(t, worker, end, files, bracket) if collect else None
         if not collect:
             if cuts:
                 t.hit(worker, clock=clock, end=end)
             result = t.progress("WAITING", end)
             waiting(t, t.epoch)
             same(result, t.history.inspect(t.authority), "waiting")
+            bracket.check(worker, t.poll_ms)
             raw = t.history.physical(t.observer, [0])
             cleanup(t, files.match(t.observer.apps[0], raw), files.scratch, end)
     scheduled = t.history.timer["scheduledAtUnixMs"]
