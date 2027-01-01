@@ -25,6 +25,10 @@ required-features = ["portable-test"]
 name = "portable-verifier"
 required-features = ["portable-test"]
 
+[[bin]]
+name = "portable-probe"
+required-features = ["portable-test"]
+
 [[example]]
 name = "mcp-greetings"
 required-features = ["mcp"]

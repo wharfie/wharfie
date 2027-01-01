@@ -1356,13 +1356,13 @@ impl Ledger {
 
 fn require_current(tx: &Connection, run: &Run, revision: &str) -> Result<()> {
     let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM authority, pending
+        "SELECT EXISTS(SELECT 1 FROM authority, pending
              WHERE (owner=?1 OR mode IN ('RUNNING', 'DRAINING')) AND epoch=?2
                AND authority.revision=?4
                AND pending.name=?1 AND pending.seq=?3)",
-            params![run.name, run.epoch, run.seq, revision],
-            |r| r.get(0),
-        )?;
+        params![run.name, run.epoch, run.seq, revision],
+        |r| r.get(0),
+    )?;
     ensure!(current, "stale coordinator; ledger mutation rejected");
     Ok(())
 }

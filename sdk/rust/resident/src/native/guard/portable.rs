@@ -38,7 +38,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wharfie_app::host::{MAX_BYTES, MODE};
+use wharfie_app::host::MAX_BYTES;
 
 pub(crate) const ROLE: &str = "portable-guard";
 const TICK: Duration = Duration::from_millis(2);
@@ -168,7 +168,7 @@ fn exchange(
         if let (Some(d), Some(mut writer)) = (&mut delivery, input.take()) {
             let rest = &d.frame[sent..];
             #[cfg(all(feature = "portable-test", debug_assertions))]
-            let rest = if sent < 2 { &rest[..2-sent] } else { rest };
+            let rest = if sent < 2 { &rest[..2 - sent] } else { rest };
             match writer.write(rest) {
                 Ok(0) => bail!("closed input"),
                 Ok(n) => {
@@ -185,6 +185,10 @@ fn exchange(
             }
             if sent == d.frame.len() {
                 let _ = pipe.set(Mutex::new(writer));
+                // Losing this notification after delivery never stops the
+                // independent supervisor or initiates a second write.
+                #[cfg(all(feature = "portable-test", debug_assertions))]
+                let _ = d.channel.write_all(&[1]);
             } else {
                 input = Some(writer);
             }
@@ -237,7 +241,7 @@ fn exchange(
             }
             // Drain once more after observing exit: the writer can close
             // between a WouldBlock and the check for the leader's zombie.
-            ensure!(!leader_exited,"helper kept output open");
+            ensure!(!leader_exited, "helper kept output open");
             leader_exited = true;
             continue;
         }
@@ -254,7 +258,7 @@ fn exchange(
     Ok((received, eof))
 }
 
-pub(crate) fn mapper(stage: &Stage, args: &[String]) -> Result<Value> {
+pub(crate) fn mapper(stage: &Stage, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Value> {
     let mut cmd = stage.command("mapper")?;
     cmd.args(args);
     let (raw, _) = Pipes::new(cmd, false)?.run(None)?;
@@ -263,6 +267,7 @@ pub(crate) fn mapper(stage: &Stage, args: &[String]) -> Result<Value> {
     let [path] = args else {
         bail!("expected one path")
     };
+    let path = path.as_ref().to_str().context("non-UTF-8 path")?;
     ensure!(
         reader.is_empty()
             && Path::new(path).is_absolute()
@@ -349,7 +354,9 @@ impl Drop for Prepared<'_> {
 
 impl Runner for External {
     fn launch(&self) -> Result<Box<dyn Launch + '_>> {
-        self.stage.recheck().context(crate::portable::Refusal::Integrity)?;
+        self.stage
+            .recheck()
+            .context(crate::portable::Refusal::Integrity)?;
         stage::private(Path::new(&self.setting))?;
         stage::private(&self.directory)?;
         Attempts::check_space(&self.directory)?;
@@ -357,10 +364,12 @@ impl Runner for External {
         let (channel, peer) = UnixStream::pair()?;
         channel.set_read_timeout(Some(PATIENCE))?;
         channel.set_write_timeout(Some(GRACE))?;
-        let mut guard = program.role(ROLE);
-        guard.arg0(ROLE)
+        // The native mode belongs exclusively to application processes.
+        // This is an engine re-exec with a private argv[0] and control socket.
+        let mut guard = program.command();
+        guard
+            .arg0(ROLE)
             .env_clear()
-            .env(MODE, ROLE)
             .env(DESCRIPTOR, &self.stage.path)
             .env(PIN, &self.stage.pin)
             .env(SETTING, &self.setting)
@@ -419,6 +428,7 @@ impl Launch for Prepared<'_> {
             acknowledge(&mut self.channel)?;
             crate::portable::control::delivery("mid-header", start)?;
             self.channel.write_all(&[1])?;
+            acknowledge(&mut self.channel)?;
         }
         #[cfg(all(feature = "portable-test", debug_assertions))]
         let withheld = crate::portable::control::withhold(start)?;

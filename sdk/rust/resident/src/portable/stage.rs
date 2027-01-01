@@ -86,6 +86,8 @@ pub struct Stage {
 
 impl Stage {
     pub fn resolve(engine: bool) -> Result<Self> {
+        let pin = env::var(PIN).context(Refusal::Integrity)?;
+        ensure!(pin.len()==64 && pin.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), Refusal::Integrity);
         let path = PathBuf::from(env::var_os(DESCRIPTOR).context(Refusal::Descriptor)?);
         ensure!(
             path.file_name().is_some_and(|n| n == "descriptor.json"),
@@ -93,19 +95,19 @@ impl Stage {
         );
         let dir = path.parent().context(Refusal::Descriptor)?;
         private(dir).context(Refusal::Integrity)?;
-        let pin = env::var(PIN).context(Refusal::Integrity)?;
         let descriptor = open(&path).context(Refusal::Integrity)?;
         let initial = regular(&descriptor.metadata()?, false).context(Refusal::Integrity)?;
-        ensure!(
-            (1..=MAX_BYTES as u64).contains(&initial.2),
-            Refusal::Descriptor
-        );
+        if !(1..=MAX_BYTES as u64).contains(&initial.2) {
+            ensure!(checksum(descriptor)?==pin, Refusal::Integrity);
+            return Err(Refusal::Descriptor.into());
+        }
         let mut bytes = Vec::new();
         descriptor
             .take(MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         ensure!(codec::sha(&bytes) == pin, Refusal::Integrity);
         let descriptor = Descriptor::new(&bytes)?;
+        ensure!(descriptor.document["engine"]=="rust",Refusal::Integrity);
         let payload = |name: &str| -> Result<(File, FileId)> {
             let file = open(&dir.join(name))?;
             let meta = regular(&file.metadata()?, true)?;

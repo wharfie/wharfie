@@ -5,6 +5,8 @@ pub(crate) mod control;
 pub(crate) mod descriptor;
 pub(crate) mod evidence;
 mod operator;
+#[cfg(all(feature = "portable-test", debug_assertions))]
+mod probe;
 pub(crate) mod stage;
 #[cfg(test)]
 mod tests;
@@ -21,7 +23,6 @@ use stage::Stage;
 use std::{
     env, fmt, fs, os::unix::process::CommandExt, path::Path, process::ExitCode, sync::Arc,
 };
-use wharfie_app::host::MODE;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Refusal {
@@ -140,8 +141,7 @@ pub fn main() -> ExitCode {
         eprintln!("UNSUPPORTED");
         return ExitCode::from(5);
     }
-    if env::var(MODE).as_deref() == Ok(guard::ROLE)
-        && env::args_os().eq([std::ffi::OsString::from(guard::ROLE)]) {
+    if env::args_os().eq([std::ffi::OsString::from(guard::ROLE)]) {
         return if guard::guard().is_ok() {
             ExitCode::SUCCESS
         } else {
@@ -159,6 +159,15 @@ pub fn main() -> ExitCode {
             eprintln!("{class}");
             ExitCode::from(status)
         }
+    }
+}
+
+#[cfg(all(feature = "portable-test", debug_assertions))]
+pub fn probe() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| {}));
+    match isolate().and_then(|()| probe::run()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(2),
     }
 }
 

@@ -178,28 +178,39 @@ pub fn hit(
     if boundary == "capture-before-cleanup" {
         ensure!((1..=2097160).contains(&bytes.len()), "invalid capture");
         header["sha256"] = json!(codec::sha(bytes));
-    } else if boundary=="wait-committed" && let Some(capture) = state.capture.take() {
+    } else if boundary == "wait-committed"
+        && let Some(capture) = state.capture.take()
+    {
         header["cleaned"] = capture;
-    } else if state.clock.is_some() && matches!(boundary,"fire-committed"|"poll-empty")
-        && matches!(key["case"].as_str(),Some("timer-replay-01"|"timer-replay-60")) {
-        header["pass"] = json!(["poll-empty","fire-committed"].iter()
-            .filter_map(|k|state.counts.get(*k)).sum::<u64>());
+    } else if state.clock.is_some()
+        && matches!(boundary, "fire-committed" | "poll-empty")
+        && matches!(
+            key["case"].as_str(),
+            Some("timer-replay-01" | "timer-replay-60")
+        )
+    {
+        header["pass"] = json!(
+            ["poll-empty", "fire-committed"]
+                .iter()
+                .filter_map(|k| state.counts.get(*k))
+                .sum::<u64>()
+        );
     }
     let mut channel = Exchange(&mut state.stream, Instant::now());
     let body = serde_json::to_vec(&header)?;
-    ensure!(body.len()<=65536,"oversized hit");
+    ensure!(body.len() <= 65536, "oversized hit");
     codec::write(&mut channel, &body)?;
     channel.write_all(bytes)?;
     let reply = channel.receive()?;
-    if boundary=="capture-before-cleanup" {
-        keys(&reply,&["clockUnixMs","release"])?;
-        ensure!(reply["release"]==actual,"wrong release");
-        state.capture=Some(actual);
-    } else if boundary=="prepared" && reply==json!({"clockUnixMs":null,"inject":"IO"}) {
+    if boundary == "capture-before-cleanup" {
+        keys(&reply, &["clockUnixMs", "release"])?;
+        ensure!(reply["release"] == actual, "wrong release");
+        state.capture = Some(actual);
+    } else if boundary == "prepared" && reply == json!({"clockUnixMs":null,"inject":"IO"}) {
         return Err(super::Refusal::Io.into());
-    } else if boundary=="reporter-ready" && reply.get("inject").is_some() {
-        keys(&reply,&["clockUnixMs","inject"])?;
-        state.injection=Some(reply["inject"].as_str().context("bad injection")?.into());
+    } else if boundary == "reporter-ready" && reply.get("inject").is_some() {
+        keys(&reply, &["clockUnixMs", "inject"])?;
+        state.injection = Some(reply["inject"].as_str().context("bad injection")?.into());
     } else {
         keys(&reply, &["clockUnixMs"])?;
     }
@@ -208,11 +219,16 @@ pub fn hit(
     Ok(())
 }
 
-pub fn withhold(start:&Value) -> Result<bool> {
+pub fn withhold(start: &Value) -> Result<bool> {
     let armed = CONTROL.get().is_some_and(|state| {
-        state.lock().unwrap().cuts.front().is_some_and(|key|key["boundary"]=="withhold-exit")
+        state
+            .lock()
+            .unwrap()
+            .cuts
+            .front()
+            .is_some_and(|key| key["boundary"] == "withhold-exit")
     });
-    delivery("withhold-exit",start)?;
+    delivery("withhold-exit", start)?;
     Ok(armed)
 }
 

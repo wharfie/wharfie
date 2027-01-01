@@ -2,8 +2,18 @@
 //! point may recover, initialize or upgrade an embedded Cargo store.
 use super::*;
 use crate::portable::stage;
-use rustix::{fs::{FlockOperation, flock}, io::Errno};
-use std::{fs::File, io::{self, Read, Write}, os::unix::fs::MetadataExt, path::PathBuf, thread, time::Instant};
+use rustix::{
+    fs::{FlockOperation, flock},
+    io::Errno,
+};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    thread,
+    time::Instant,
+};
 
 const VERSION: &str = "rust-portable-1";
 const WAIT: Duration = Duration::from_secs(5);
@@ -11,9 +21,9 @@ const SCHEMA_EXTENSION: &str = "
     PRAGMA user_version=101;
     PRAGMA application_id=1464881744;
     CREATE TABLE binding(
-        slot INTEGER PRIMARY KEY CHECK(slot=1), identity TEXT NOT NULL,
-        session TEXT NOT NULL
+        slot INTEGER PRIMARY KEY CHECK(slot=1), identity TEXT NOT NULL
     ) STRICT;
+    ALTER TABLE authority ADD COLUMN session TEXT NOT NULL;
     CREATE TABLE projections(
         name TEXT PRIMARY KEY REFERENCES runs(name), data TEXT NOT NULL,
         chain TEXT NOT NULL
@@ -23,20 +33,22 @@ const SCHEMA_EXTENSION: &str = "
     ALTER TABLE events ADD COLUMN transcript BLOB;
     ALTER TABLE events ADD COLUMN chain TEXT;";
 
-pub(crate) fn directory(root:&Path) -> PathBuf {
+pub(crate) fn directory(root: &Path) -> PathBuf {
     root.join("portable-rust")
 }
 
-pub(super) fn identity(id:&Identity) -> Value {
+pub(super) fn identity(id: &Identity) -> Value {
     json!({"engine":"rust","appId":id.app_id,"revisionId":id.revision_id,"schema":VERSION})
 }
 
-fn initialize(root:&Path, id:&Identity, _admission:Option<&str>) -> Result<()> {
+fn initialize(root: &Path, id: &Identity, _admission: Option<&str>) -> Result<()> {
     // Build a *complete* image before its only publication. Even a kill in
     // sqlite3_initialize leaves the locked root empty. A sibling staging
     // directory is never a candidate for discovery or crash recovery.
     let parent = root.parent().context(Refusal::Store)?;
-    let temp = tempfile::Builder::new().prefix(".wharfie-init-").tempdir_in(parent)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".wharfie-init-")
+        .tempdir_in(parent)?;
     let dir = temp.path();
     let mut db = Connection::open(dir.join("ledger"))?;
     configure_writer(&db)?;
@@ -46,60 +58,77 @@ fn initialize(root:&Path, id:&Identity, _admission:Option<&str>) -> Result<()> {
     tx.execute_batch(cancel::SCHEMA)?;
     tx.execute_batch(SCHEMA_EXTENSION)?;
     let manifest = identity(id).to_string();
-    tx.execute("INSERT INTO binding VALUES(1,?1,?2)",params![manifest,nonce(&tx)?])?;
-    tx.execute("INSERT INTO authority VALUES(1,?1,0,'IDLE',NULL)",[&id.revision_id])?;
+    tx.execute("INSERT INTO binding VALUES(1,?1)", [manifest])?;
+    tx.execute(
+        "INSERT INTO authority VALUES(1,?1,0,'IDLE',NULL,?2)",
+        params![id.revision_id, nonce(&tx)?],
+    )?;
     tx.commit()?;
-    let seal = json!({"identity":identity(id),"schemaDigest":schema(&db)?,"state":"ready"}).to_string();
-    db.close().map_err(|(_,e)| e)?;
+    let seal =
+        json!({"identity":identity(id),"schemaDigest":schema(&db)?,"state":"ready"}).to_string();
+    db.close().map_err(|(_, e)| e)?;
     let mut marker = File::create_new(dir.join("binding"))?;
     marker.write_all(seal.as_bytes())?;
     marker.sync_all()?;
-    fs::DirBuilder::new().mode(0o700).create(dir.join("attempts"))?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.join("attempts"))?;
     File::open(dir)?.sync_all()?;
     #[cfg(all(feature = "portable-test", debug_assertions))]
     if let Some(run_id) = _admission {
-        control::hit("root-before-publication",run_id,None,0,now()?,&[])?;
+        control::hit("root-before-publication", run_id, None, 0, now()?, &[])?;
     }
     fs::rename(dir, directory(root))?;
     File::open(root)?.sync_all()?;
     File::open(parent)?.sync_all()?;
     #[cfg(all(feature = "portable-test", debug_assertions))]
     if let Some(run_id) = _admission {
-        control::hit("root-published",run_id,None,0,now()?,&[])?;
+        control::hit("root-published", run_id, None, 0, now()?, &[])?;
     }
     Ok(())
 }
 
-fn schema(db:&Connection) -> Result<String> {
-    let sql: String = db.query_row("SELECT group_concat(sql, char(0) ORDER BY type,name) FROM sqlite_schema",[],|r| r.get(0))?;
+fn schema(db: &Connection) -> Result<String> {
+    let sql: String = db.query_row(
+        "SELECT group_concat(sql, char(0) ORDER BY type,name) FROM sqlite_schema",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(codec::sha(sql.as_bytes()))
 }
 
-fn regular(path:&Path) -> Result<File> {
+fn regular(path: &Path) -> Result<File> {
     let file = stage::open(path)?;
     let meta = file.metadata()?;
-    ensure!(meta.is_file() && meta.nlink()==1 && meta.mode() & 0o077 == 0, Refusal::Store);
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o077 == 0,
+        Refusal::Store
+    );
     Ok(file)
 }
 
-fn probe(dir:&Path,id:&Identity) -> Result<()> {
+fn probe(dir: &Path, id: &Identity) -> Result<()> {
     stage::private(dir)?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         match entry.file_name().to_str() {
             Some("ledger-journal") => {
                 // A concurrent commit may have removed the rollback journal.
-                if let Err(e) = regular(&entry.path()) && entry.path().try_exists()? {
+                if let Err(e) = regular(&entry.path())
+                    && entry.path().try_exists()?
+                {
                     return Err(e);
                 }
             }
-            Some("attempts"|"binding"|"ledger") => {}
+            Some("attempts" | "binding" | "ledger") => {}
             _ => bail!(Refusal::Store),
         }
     }
     stage::private(&dir.join("attempts"))?;
     let mut marker = Vec::new();
-    regular(&dir.join("binding"))?.take(4097).read_to_end(&mut marker)?;
+    regular(&dir.join("binding"))?
+        .take(4097)
+        .read_to_end(&mut marker)?;
     let record = codec::parse(&marker)?;
     let path = dir.join("ledger");
     regular(&path)?;
@@ -109,46 +138,76 @@ fn probe(dir:&Path,id:&Identity) -> Result<()> {
     let mut uri = String::from("file:");
     for byte in path.as_os_str().as_encoded_bytes() {
         use std::fmt::Write;
-        write!(&mut uri,"%{byte:02x}")?;
+        write!(&mut uri, "%{byte:02x}")?;
     }
     uri.push_str("?immutable=1");
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_URI;
-    let db = Connection::open_with_flags(uri,flags)?;
-    ensure!(record == json!({"identity":identity(id),"schemaDigest":schema(&db)?,"state":"ready"}), Refusal::Store);
-    check(&db,id)
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | OpenFlags::SQLITE_OPEN_URI;
+    let db = Connection::open_with_flags(uri, flags)?;
+    ensure!(
+        record == json!({"identity":identity(id),"schemaDigest":schema(&db)?,"state":"ready"}),
+        Refusal::Store
+    );
+    bound(&db, id)
 }
 
-pub(super) fn check(db:&Connection,id:&Identity) -> Result<()> {
-    let matches:bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM binding b JOIN authority a ON a.slot=b.slot,
-           pragma_application_id, pragma_user_version
-         WHERE application_id=1464881744 AND user_version=101 AND b.identity=?1
-           AND a.revision=?2 AND a.owner IS NULL AND length(b.session)=32)",
-        params![identity(id).to_string(), id.revision_id],|r|r.get(0))?;
-    ensure!(matches,Refusal::Store);
+fn bound(db: &Connection, id: &Identity) -> Result<()> {
+    let matches: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM binding, pragma_application_id, pragma_user_version
+         WHERE application_id=1464881744 AND user_version=101 AND identity=?1 AND slot=1)",
+        [identity(id).to_string()],
+        |r| r.get(0),
+    )?;
+    ensure!(matches, Refusal::Store);
     Ok(())
 }
 
-fn lock(dir:&File) -> Result<()> {
+pub(super) fn check(db: &Connection, id: &Identity) -> Result<()> {
+    bound(db, id)?;
+    let matches: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM authority WHERE slot=1 AND revision=?1
+           AND owner IS NULL AND length(session)=32 AND session NOT GLOB '*[^0-9a-f]*')",
+        [&id.revision_id],
+        |r| r.get(0),
+    )?;
+    ensure!(matches, Refusal::Store);
+    Ok(())
+}
+
+fn lock(dir: &File) -> Result<()> {
     let start = Instant::now();
     loop {
-        match flock(dir,FlockOperation::NonBlockingLockExclusive) {
+        match flock(dir, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(()),
-            Err(Errno::WOULDBLOCK) if start.elapsed()<WAIT => thread::sleep(Duration::from_millis(5)),
+            Err(Errno::WOULDBLOCK) if start.elapsed() < WAIT => {
+                thread::sleep(Duration::from_millis(5))
+            }
             Err(error) => return Err(error.into()),
         }
     }
 }
 
-pub(crate) fn open(root:&Path, id:&Identity, write:bool, create:bool) -> Result<Option<Ledger>> {
-    connect(root,id,write,create,None)
+pub(crate) fn open(
+    root: &Path,
+    id: &Identity,
+    write: bool,
+    create: bool,
+) -> Result<Option<Ledger>> {
+    connect(root, id, write, create, None)
 }
 
-pub(crate) fn submit(root:&Path,id:&Identity,run_id:&str) -> Result<Ledger> {
-    connect(root,id,true,true,Some(run_id))?.context(Refusal::Io)
+pub(crate) fn submit(root: &Path, id: &Identity, run_id: &str) -> Result<Ledger> {
+    connect(root, id, true, true, Some(run_id))?.context(Refusal::Io)
 }
 
-fn connect(root:&Path, id:&Identity, write:bool, create:bool, admission:Option<&str>) -> Result<Option<Ledger>> {
+fn connect(
+    root: &Path,
+    id: &Identity,
+    write: bool,
+    create: bool,
+    admission: Option<&str>,
+) -> Result<Option<Ledger>> {
     if let Err(e) = fs::symlink_metadata(root) {
         if e.kind() == io::ErrorKind::NotFound && !create {
             return Ok(None);
@@ -156,22 +215,36 @@ fn connect(root:&Path, id:&Identity, write:bool, create:bool, admission:Option<&
         return Err(e.into());
     }
     let guard = stage::private(root).context(Refusal::Store)?;
-    lock(&guard)?;
+    if create {
+        lock(&guard)?;
+    }
     let meta = guard.metadata()?;
     let current = stage::private(root).context(Refusal::Store)?.metadata()?;
-    ensure!((meta.dev(),meta.ino()) == (current.dev(),current.ino()),Refusal::Store);
+    ensure!(
+        (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
+        Refusal::Store
+    );
     let mut entries = fs::read_dir(root)?;
     if let Some(entry) = entries.next() {
-        ensure!(entry?.file_name()=="portable-rust" && entries.next().is_none(),Refusal::Store);
+        ensure!(
+            entry?.file_name() == "portable-rust" && entries.next().is_none(),
+            Refusal::Store
+        );
     } else if create && write {
-        initialize(root,id,admission)?;
+        initialize(root, id, admission)?;
     } else {
         return Ok(None);
     }
     let dir = directory(root);
-    probe(&dir,id).context(Refusal::Store)?;
-    let access = if write {OpenFlags::SQLITE_OPEN_READ_WRITE} else {OpenFlags::SQLITE_OPEN_READ_ONLY};
-    let db = Connection::open_with_flags(dir.join("ledger"),access|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    probe(&dir, id).context(Refusal::Store)?;
+    drop(guard);
+    let access = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let db =
+        Connection::open_with_flags(dir.join("ledger"), access | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(WAIT)?;
     if write {
         configure_writer(&db)?;
@@ -179,6 +252,6 @@ fn connect(root:&Path, id:&Identity, write:bool, create:bool, admission:Option<&
     } else {
         db.execute_batch("PRAGMA query_only=ON")?;
     }
-    check(&db,id).context(Refusal::Store)?;
-    Ok(Some(Ledger(db,id.clone(),None,Default::default())))
+    check(&db, id).context(Refusal::Store)?;
+    Ok(Some(Ledger(db, id.clone(), None, Default::default())))
 }

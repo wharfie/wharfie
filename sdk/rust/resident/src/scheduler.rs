@@ -90,8 +90,17 @@ pub(crate) fn staged(
     let triggers = triggers::Service::open(host, false)?;
     thread::scope(|scope| {
         coordinate(
-            scope, host, root, runner, db, epoch, 1, &mut signals, triggers,
-            &mut Vec::new(), Profile::Portable(Box::new(worker)),
+            scope,
+            host,
+            root,
+            runner,
+            db,
+            epoch,
+            1,
+            &mut signals,
+            triggers,
+            &mut Vec::new(),
+            Profile::Portable(Box::new(worker)),
         )
     })
 }

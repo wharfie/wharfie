@@ -90,15 +90,24 @@ fn validate(document: &Value) -> Result<()> {
             && c["roles"] == json!({"cli":"handler","mapper":"handler","activity":"handler"})
             && c["interpreterPrefix"] == json!([])
             && c["settings"] == json!([SETTING])
-            && c["profile"].as_str().is_some_and(|s| s.split('.').all(identifier)),
+            && c["profile"]
+                .as_str()
+                .is_some_and(|s| s.split('.').all(identifier)),
         "invalid contract"
     );
     let capabilities = c["capabilities"].as_array().context("bad capabilities")?;
-    let unique = capabilities.iter().map(id).collect::<Result<BTreeSet<_>>>()?;
-    let supported = ["linear","timer","unsafe-activity"];
-    ensure!(!unique.is_empty() && unique.len() == capabilities.len()
-        && (unique.iter().any(|s| !supported.contains(s)) || c["capabilities"] == json!(supported)),
-        "invalid capability list");
+    let unique = capabilities
+        .iter()
+        .map(id)
+        .collect::<Result<BTreeSet<_>>>()?;
+    let supported = ["linear", "timer", "unsafe-activity"];
+    ensure!(
+        !unique.is_empty()
+            && unique.len() == capabilities.len()
+            && (unique.iter().any(|s| !supported.contains(s))
+                || c["capabilities"] == json!(supported)),
+        "invalid capability list"
+    );
     let activities = c["activities"].as_array().context("missing activities")?;
     ensure!((1..=64).contains(&activities.len()), "invalid activities");
     let names = activities.iter().map(id).collect::<Result<Vec<_>>>()?;
@@ -156,7 +165,6 @@ impl Descriptor {
                 && contract["capabilities"] == json!(["linear", "timer", "unsafe-activity"]),
             Refusal::Unsupported
         );
-        ensure!(document["engine"] == "rust", Refusal::Integrity);
         let revision_id = ids::id(
             "wrv1",
             DOMAIN,
