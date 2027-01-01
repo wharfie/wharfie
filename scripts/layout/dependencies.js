@@ -305,16 +305,31 @@ function checkPortableImports(file, text, files, report) {
     report(file, text.slice(0, at).split('\n').length, 'dependency', name);
   }
   if (file.endsWith('.py')) {
-    for (const m of text.matchAll(
-      /(?:^|;)[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import\b[ \t]*(\([^)]*\)|[^#;\n]+)|import[ \t]+([^#;\n]+))|\b(?:__import__|import_module)\(\s*['"]([\w.]+)['"]/gmu,
+    // Keep offsets into the original source. A comment can contain ')' in
+    // a parenthesized import, and a backslash can join two physical lines.
+    const code = text.replace(
+      /("""|'''|"|')(?:\\[\s\S]|(?!\1)[^\\])*\1|#[^\r\n]*|\\\r?\n/gu,
+      (s) =>
+        s.startsWith('\\') ? ' '.repeat(s.length) : s.replace(/[^\r\n]/g, ' '),
+    );
+    for (const m of code.matchAll(/\b(?:__import__|import_module)\s*\(/gu)) {
+      const arg = text.slice(m.index + m[0].length);
+      const name = /^\s*['"]([\w.]+)['"]/u.exec(arg)?.[1];
+      if (name) check(name, m.index);
+    }
+    for (const m of code.matchAll(
+      /(?:^|[;:])[ \t\f]*(?:from\b[ \t\f]*([\w. \t\f]+?)[ \t\f]+import\b[ \t\f]*(\([^)]*\)|[^;\n]+)|import[ \t\f]+([^;\n]+))/gmu,
     )) {
       const members = (m[2] ?? '')
-        .replace(/#[^\n]*|[()]/gu, '')
+        .replace(/[()]/gu, '')
         .split(',')
         .map((part) => part.trim().split(/\s/u)[0])
         .filter(Boolean);
-      for (const part of (m[1] ?? m[3] ?? m[4]).split(',')) {
-        const name = part.trim().split(/\s/u)[0];
+      for (const part of (m[1] ?? m[3]).split(',')) {
+        const name = part
+          .trim()
+          .replace(/\s*\.\s*/gu, '.')
+          .split(/\s/u)[0];
         const dots = /^\.+/u.exec(name)?.[0].length ?? 0;
         const base = dots ? '../'.repeat(dots - 1) + './' : '';
         check(base + name.slice(dots), m.index, false, members);

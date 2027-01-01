@@ -43,7 +43,8 @@ const required = {
      swapped-domain sibling-step stale-generation`,
   ],
   'codec-01': [
-    `order escapes bom duplicate exponent high-surrogate low-surrogate
+    `order escapes bom duplicate exponent exponent-upper
+     high-surrogate low-surrogate
      negative-zero non-bmp-duplicate overflow rounded trailing underflow
      unsafe utf8 authored-63 authored-64 authored-65`,
     'document-127 document-128 document-129',
@@ -68,8 +69,8 @@ const required = {
   'wire-01': [
     `split regular-file backpressure failed protocol-failed zero-length oversize
      short-header short-body bad-value extra-key wrong-version wrong-attempt
-     effect sequence-gap two-terminals trailing-byte bad-exit helper
-     mapper-malformed mapper-trailing mapper-exit`,
+     effect effect-request sequence-gap two-terminals trailing-byte bad-exit
+     helper mapper-malformed mapper-trailing mapper-exit`,
   ],
   'consent-01': [
     `missing-omit missing-double missing-value missing-abbreviate
@@ -84,9 +85,9 @@ const required = {
   'timer-replay-01': timer,
   'timer-consumed-01': ['', 'before-fire after-fire'],
   'stale-owner-01': [
-    '',
-    `takeover-first fire-first delayed-reporter stale-attempt stale-generation
-     stale-fence`,
+    'delayed-reporter',
+    `takeover-first fire-first stale-attempt stale-generation
+     stale-fence stale-head`,
   ],
   'pre-start-01': ['', 'prepare substitution claimed'],
   'lost-start-01': ['after-entry', 'before-release before-delivery mid-header'],
@@ -415,6 +416,7 @@ describe('portable contract data', () => {
       bom: '\uFEFFnull',
       duplicate: '{"2":1,"\\u0032":2}',
       exponent: '1e20',
+      'exponent-upper': '1e21',
       'high-surrogate': '"\\ud800"',
       'low-surrogate': '{"\\udfff":0}',
       'negative-zero': '-0',
@@ -426,6 +428,9 @@ describe('portable contract data', () => {
       unsafe: '9007199254740992',
       utf8: Buffer.from('22c32822', 'hex'),
     };
+    expect(Object.keys(expected)).toEqual(
+      matrix.cases['codec-01'].both.slice(2, -3),
+    );
     const files = Object.keys(expected).map((key) => `${key}.raw`);
     expect(readdirSync(dir, 'utf8').sort()).toEqual(files.sort());
     for (const [key, value] of Object.entries(expected)) {
@@ -483,7 +488,8 @@ describe('portable contract data', () => {
     });
     expect(matrix.controls).toEqual({
       'valid-orderings': words(`before-separate before-combined
-        after-separate after-combined verifier dispatch-before dispatch-after`),
+        after-separate after-combined verifier dispatch-before dispatch-after
+        admission-p admission-q`),
       'duplicate-entry': ['entry-bijection'],
       'reset-timer': ['original-due'],
       'forged-replay': ['creation-replay'],
@@ -496,6 +502,7 @@ describe('portable contract data', () => {
       'projection-drift': ['projection'],
       'session-drift': ['authority-session'],
       'reset-dispatch': ['original-dispatch'],
+      'mixed-admission': ['admission-winner'],
     });
     expect(profile.judgeControls).toEqual(Object.keys(matrix.controls));
     /** @param {string[]} cases */
@@ -519,10 +526,45 @@ describe('portable contract data', () => {
       controls: Object.values(matrix.controls).flat().length,
     });
     expect(matrix.counts).toEqual({
-      required: { cases: 20, release: 124, instrumented: 176 },
-      withPromotion: { cases: 21, release: 126, instrumented: 181 },
-      controls: 19,
+      required: { cases: 20, release: 127, instrumented: 179 },
+      withPromotion: { cases: 21, release: 129, instrumented: 184 },
+      controls: 22,
     });
+    expect(matrix.controls['valid-orderings']).toHaveLength(9);
+    expect(profile.judgeControls.slice(1)).toHaveLength(13);
+  });
+
+  it('keeps one shared positive inventory apart from judge controls', () => {
+    const gate = matrix.qualification;
+    expect(gate).toEqual({
+      buildKind: { instrumented: 'test', release: 'release' },
+      trialPrefix: 'trial:',
+      partitionBy: ['stagedVariant', 'handlerSha256', 'delayMs'],
+      common: ['candidateSha', 'suiteSha256', 'platform', 'runId'],
+      uniquePerPartition: 'inventorySha256',
+      buildKey: ['engine', 'buildKind'],
+      mutants: {},
+      positive: { mutantId: null, status: 'passed', failedAssertion: null },
+      judgeControls: 'once-per-suite-and-seed',
+    });
+    // Even identical action arrays must give distinct keys before partitioning.
+    const keys = new Set();
+    /** @param {string} id */
+    function include(id) {
+      const { both = [], instrumented = [] } = matrix.cases[id];
+      for (const build of matrix.builds) {
+        const trials = build === 'release' ? both : [...both, ...instrumented];
+        for (const trial of trials) {
+          const token = `${gate.trialPrefix}${trial}`;
+          expect(token).toMatch(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u);
+          keys.add(`${gate.buildKind[build]}/${id}/${token}`);
+        }
+      }
+    }
+    profile.required.forEach(include);
+    expect(keys.size * registry.engines.length).toBe(612);
+    profile.promotion.forEach(include);
+    expect(keys.size * registry.engines.length).toBe(626);
   });
 
   it('pins the private authority witness and its refusal control', () => {
@@ -622,6 +664,57 @@ describe('portable contract data', () => {
     );
   });
 
+  it('crosses only the retained choice in an otherwise legal P/Q race', () => {
+    const { controls, ...race } = fixture.admission;
+    expect(race).toEqual({
+      case: 'admission-01',
+      trial: 'conflict-race',
+      callers: ['P', 'Q'],
+      created: {
+        exit: 0,
+        stderr: '',
+        replayed: false,
+        current: {
+          stepId: 'capture',
+          stepIndex: 0,
+          status: 'READY',
+          runStatus: 'RUNNING',
+          invocationStatus: 'RUNNABLE',
+        },
+      },
+      conflict: { exit: 4, stdout: '', stderr: 'CONFLICT\n' },
+      retainedInputs: [
+        'events[0].body.input',
+        'receipt.input',
+        'invocations[0].input',
+      ],
+    });
+    expect(matrix.cases[race.case].both).toContain(race.trial);
+    for (const [peer, winner, loser] of [
+      ['admission-p', 'P', 'Q'],
+      ['admission-q', 'Q', 'P'],
+    ]) {
+      expect(matrix.controls['valid-orderings']).toContain(peer);
+      expect(controls[peer]).toEqual({
+        created: winner,
+        conflict: loser,
+        retained: winner,
+      });
+    }
+    const mixed = controls['mixed-admission'];
+    expect(mixed).toEqual({
+      from: 'admission-p',
+      retained: 'Q',
+      assertion: 'admission-winner',
+      before: 'projection',
+    });
+    expect(mixed.retained).toBe(controls[mixed.from].conflict);
+    expect(matrix.controls['mixed-admission']).toEqual([mixed.assertion]);
+    expect(read('observations.md')).toMatch(
+      /^\| `mixed-admission` .* `admission-winner` \|$/mu,
+    );
+  });
+
   it('distinguishes a fresh restart delay even inside the watchdog', () => {
     const { dispatch, delayMs, watchdogMs } = fixture;
     expect(dispatch).toEqual({
@@ -683,6 +776,44 @@ describe('portable contract data', () => {
     expect(commands.output).toEqual(
       words('wharfie output --name N --confirm-sensitive-output --json'),
     );
+  });
+
+  it('fixes consent token boundaries on absent and completed roots', () => {
+    const { states, argv, expect: refusal } = probes['consent-01'];
+    const flag = '--confirm-sensitive-output';
+    const variants = {
+      omit: [],
+      double: [flag, flag],
+      value: [`${flag}=true`],
+      abbreviate: ['--confirm-sensitive'],
+      'after-separator': ['--', flag],
+    };
+    expect(fixture.consent).toEqual({
+      command: 'output',
+      replace: flag,
+      variants,
+    });
+    const command = fixture.commands[fixture.consent.command];
+    const index = command.indexOf(fixture.consent.replace);
+    expect(index).toBe(4);
+    expect(states).toEqual(['missing', 'present']);
+    expect(Object.keys(argv)).toEqual(Object.keys(variants));
+    for (const [name, tokens] of Object.entries(variants)) {
+      const expected = [...command];
+      expected.splice(index, 1, ...tokens);
+      expect(argv[name]).toEqual(expected);
+      expect(argv[name]).not.toEqual(command);
+    }
+    const trials = ['missing', 'present'].flatMap((state) =>
+      Object.keys(argv).map((name) => `${state}-${name}`),
+    );
+    expect(trials).toEqual(matrix.cases['consent-01'].both.slice(0, 10));
+    expect(refusal).toEqual({
+      exit: 2,
+      stdout: '',
+      stderr: 'CONSENT\n',
+      resolverCalls: 0,
+    });
   });
 
   it('maps ordered declarations and exact operator argv to refusals', () => {
@@ -834,6 +965,34 @@ describe('portable contract data', () => {
     expect(faults['wrong-attempt'].frames[0].attemptId).not.toBe(attemptId);
   });
 
+  it('rejects a real effect request even with a valid terminal suffix', () => {
+    const { framing, malformed } = probes['wire-01'];
+    const probe = malformed.trials['effect-request'];
+    const attemptId = vectors[5].id;
+    const request = { ...probe.prependBody, attemptId };
+    expect(request).not.toHaveProperty('result');
+    const body = JSON.stringify(request, Object.keys(request).sort());
+    const prefix = Buffer.alloc(4);
+    prefix.writeUInt32BE(Buffer.byteLength(body));
+    expect(prefix.toString('hex')).toBe('0000010b');
+    const guide = read('interfaces.md');
+    expect(guide).toContain('prefix `0000010b` hex');
+    expect(guide).toContain(body.replace(attemptId, 'ID'));
+    const frame = schema('process');
+    // Ordinary mode excludes this v1 body. The second frame is valid
+    // for the same attempt, so missing-terminal detection is insufficient.
+    expect(frame(request)).toBe(false);
+    const terminal = {
+      ...framing.completed,
+      attemptId,
+      result: { bytes: 6, path: '/input', sha256: fixture.files.A.sha256 },
+      ...probe.frames[0],
+    };
+    expect(frame(terminal)).toBe(true);
+    expect(terminal.attemptId).toBe(request.attemptId);
+    expect(terminal.sequence).toBe(request.sequence + 1);
+  });
+
   it('pins the complete byte faults and exits for both wire roles', () => {
     const { malformed, mapperFaults } = probes['wire-01'];
     expect(malformed.trials).toEqual({
@@ -846,6 +1005,28 @@ describe('portable contract data', () => {
       'wrong-version': { frames: [{ protocolVersion: 2 }], exit: 0 },
       'wrong-attempt': { frames: [{ attemptId: vectors[10].id }], exit: 0 },
       effect: { frames: [{ type: 'effect' }], exit: 0 },
+      'effect-request': {
+        prependBody: {
+          attemptId: 'capture.attemptId',
+          capability: 'store',
+          effectId: 'effect-1',
+          input: {},
+          operation: 'write',
+          protocol: 'wharfie.activity',
+          protocolVersion: 1,
+          requestedReplayProperties: ['idempotent'],
+          sequence: 1,
+          type: 'effect-request',
+        },
+        frames: [{ sequence: 2 }],
+        exit: 0,
+        expect: {
+          hostFrames: ['start'],
+          effectDispatches: 0,
+          effectRecords: 0,
+          externalRequests: 0,
+        },
+      },
       'sequence-gap': { frames: [{ sequence: 2 }], exit: 0 },
       'two-terminals': { frames: [{}, { sequence: 2 }], exit: 0 },
       'trailing-byte': { frames: [{}], suffixHex: '00', exit: 0 },
@@ -1051,7 +1232,10 @@ describe('portable contract data', () => {
       words(`${held} takeover ack-winner inspect-blocked remove-gate
         confirm-finish stale-exit ${blocked}`),
     );
-    for (const trial of ['stale-attempt', 'stale-generation', 'stale-fence']) {
+    for (const trial of words(
+      'stale-attempt stale-generation stale-fence stale-head',
+    )) {
+      expect(stale[trial]).toEqual(['@stale-binding']);
       expect(expand(stale[trial])).toEqual(
         words(`${held} remove-gate pause-reporter submit-stale inspect-started
           resume-reporter wait-committed drain`),
@@ -1100,6 +1284,76 @@ describe('portable contract data', () => {
       words(`${helper} withhold-exit remove-gate confirm-finish
         inspect-blocked ${blocked}`),
     );
+  });
+
+  it('changes only the expected head in a stale reporter commit', () => {
+    const stale = probes['stale-owner-01']['stale-head'];
+    expect(stale).toEqual({
+      at: 'submit-stale',
+      field: 'expectedHead',
+      from: 3,
+      to: 2,
+      expect: {
+        rejected: true,
+        head: 3,
+        status: 'STARTED',
+        unchanged: ['authority', 'snapshot', 'journals'],
+        authenticCommits: 1,
+      },
+    });
+    expect(sequences['stale-binding']).toContain(stale.at);
+    expect(fixture.history[stale.to - 1]).toBe('CLAIMED');
+    expect(fixture.history[stale.from - 1]).toBe(stale.expect.status);
+    expect(fixture.history[stale.expect.head]).toBe('COMPLETED');
+  });
+
+  it('requires release to ignore a valid arm during real before replay', () => {
+    const probe = fixture.releaseProbe;
+    const { verification } = fixture;
+    expect(probe).toEqual({
+      case: fixture.case,
+      trial: 'before',
+      build: 'release',
+      armBefore: 'worker',
+      env: 'WHARFIE_TEST_CONTROL_FD',
+      transport: 'unix-stream',
+      length: 'uint32be',
+      body: 'canonical-utf8',
+      arm: {
+        version: 1,
+        clockUnixMs: null,
+        cuts: [
+          {
+            case: fixture.case,
+            boundary: verification.boundary,
+            occurrence: 1,
+            runId: 'runId',
+            attemptId: 'capture.attemptId',
+            epoch: 2,
+          },
+        ],
+      },
+      expect: {
+        reads: 0,
+        responseBytes: 0,
+        unread: 'entire-arm',
+        activated: false,
+        privateCaptures: 0,
+        stalls: 0,
+        cleanupBefore: 'kill-reap',
+      },
+    });
+    expect(matrix.cases[probe.case].both).toContain(probe.trial);
+    expect(fixture.timing[probe.trial].clock).toBe('real');
+    const at = fixture.actions.indexOf(probe.armBefore);
+    expect(fixture.actions.slice(at, at + 3)).toEqual([
+      verification.capture.armBefore,
+      'wait-committed',
+      probe.expect.cleanupBefore,
+    ]);
+    for (const action of verification.capture.actions) {
+      expect(fixture.actions).not.toContain(action);
+    }
   });
 
   it('requires capture before death and three distinct verifier controls', () => {
@@ -1170,16 +1424,17 @@ describe('portable contract data', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it('distinguishes the 30-file case bundle from qualification inputs', () => {
+  it('distinguishes the 31-file case bundle from qualification inputs', () => {
     const entries = readdirSync(new URL('vectors/', root), 'utf8');
     expect(entries.sort()).toEqual(
       words('canonical.raw escapes.raw ids.json order.raw reject'),
     );
     const rejects = readdirSync(new URL('vectors/reject/', root), 'utf8');
-    const members = registry.suiteFiles.length + entries.length - 1;
-    expect(members + rejects.length).toBe(30);
+    const vectorCount = entries.length - 1 + rejects.length;
+    expect(vectorCount).toBe(18);
+    expect(registry.suiteFiles.length + vectorCount).toBe(31);
     const guide = read('README.md');
-    expect(guide).toContain('Case bundle SHA-256 (30 files)');
+    expect(guide).toContain('Case bundle SHA-256 (31 files)');
     expect(guide).toContain('qualification/README.md#trust-boundary');
     for (const field of [
       'caseBundleSha256',
