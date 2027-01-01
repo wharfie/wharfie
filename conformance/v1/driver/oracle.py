@@ -39,7 +39,7 @@ def public(raw, secrets=()):
         if isinstance(value, dict):
             for k, v in value.items():
                 require(k not in ("fence", "fencingToken", "fenceDigest", "actor", "sessionDigest",
-                                  "transcript", "input", "caller"), "redaction")
+                                  "admissionSessionDigest", "transcript", "input", "caller"), "redaction")
                 scan(k)
                 scan(v)
         elif isinstance(value, list):
@@ -67,6 +67,7 @@ class History:
         self.epochs = []
         self.fences = set()
         self.admission = None
+        self.admission_session = None
         self.schedule = None
         self.eligible = None
         self.variant = None
@@ -86,6 +87,8 @@ class History:
             epoch = public["epoch"]
             if epoch not in self.sessions:
                 require(digest not in self.sessions.values(), "authority-session")
+                if self.admission != epoch:
+                    require(digest != self.admission_session, "authority-session")
                 self.sessions[epoch] = digest
             require(self.sessions[epoch] == digest, "authority-session")
         expected = dict(public, sessionDigest=digest)
@@ -107,6 +110,12 @@ class History:
         require(len(epochs) == len(events), "epoch-count")
         stored_authority = self.authority(snapshot, authority)
         self.admission = integer(epochs[0], "admission-epoch")
+        admission_session = run["receipt"].get("admissionSessionDigest")
+        require(type(admission_session) is str and re.fullmatch("[0-9a-f]{64}", admission_session),
+                "projection")
+        if self.admission_session is None:
+            self.admission_session = self.sessions.get(self.admission, admission_session)
+        require(self.admission_session == admission_session, "projection")
         receipt = dict(name=ids.name, workflowId="check", caller=CALLER,
                        input={"path": str(self.path)})
         timer, attempts, invocations, outputs = None, [], [], []
@@ -227,11 +236,18 @@ class History:
                              dueAtUnixMs=due))
         self.current = current(status, index)
         self.timer, self.outputs, self.attempts = timer, outputs, attempts
+        disposition = {"READY": "ACTIVITY_RUNNABLE", "CLAIMED": "ACTIVITY_RUNNING",
+                       "STARTED": "ACTIVITY_RUNNING", "WAITING": "TIMER_WAITING",
+                       "UNCERTAIN": "ACTIVITY_UNCERTAIN", "COMPLETED": "COMPLETED",
+                       "FAILED": "PROTOCOL_FAILED" if self.variant == "protocol-failed" else "FAILED"}
         projection = dict(scope=ids.scope, planId=ids.plan, definition=ids.definition,
-                          receipt=dict(**receipt, admissionEpoch=self.admission), head=len(events),
-                          events=events, cursor=dict(continuationId=ids.cont[index], current=self.current),
+                          receipt=dict(**receipt, admissionEpoch=self.admission,
+                                       admissionSessionDigest=self.admission_session), head=len(events),
+                          events=events, cursor=dict(continuationId=ids.cont[index], current=self.current,
+                                                     disposition=disposition[status]),
                           invocations=invocations, attempts=attempts, timer=timer, outputs=outputs)
-        same(run["timer"], timer, "original-due")
+        if timer is not None and run["timer"] is not None:
+            same(run["timer"]["dueAtUnixMs"], timer["dueAtUnixMs"], "original-due")
         same(snapshot, dict(observationVersion=1, store=self.store, authority=stored_authority,
                             runs=[projection], work=work, holds=[]), "projection")
         self.prefix, self.epochs = events, epochs

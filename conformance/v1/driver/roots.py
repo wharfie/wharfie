@@ -28,6 +28,13 @@ def race(t, other):
     The kernel waiter order, not a sleep or an engine fault hook, selects
     which contender enters the publication critical section first.
     """
+    # Learn the private layout from an uncontended admission of this same
+    # build, not from either contender's account of what it published.
+    with fresh(t.build, t.case, t.trial) as alone:
+        alone.admit()
+        alone.inspect()
+        membership = {path: mode for path, (mode, _) in contents(alone.root).items()}
+        require(membership, "empty-publication")
     t.write("A")
     other.path = t.path
     other.root = t.root
@@ -39,13 +46,13 @@ def race(t, other):
     fd = os.open(t.root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        inode = str(os.fstat(fd).st_ino)
+        info = os.fstat(fd)
+        device = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
 
         def queued(proc):
             for row in Path("/proc/locks").read_text().splitlines():
                 words = row.split()
-                if ("->" in words and "FLOCK" in words and str(proc.proc.pid) in words
-                        and any(w.endswith(":"+inode) for w in words)):
+                if words[1:7] == ["->", "FLOCK", "ADVISORY", "WRITE", str(proc.proc.pid), device]:
                     return True
             return False
 
@@ -53,7 +60,7 @@ def race(t, other):
         t.observer.wait(lambda: queued(winner), until(), "first-waiter")
         loser = other.command("start")
         t.observer.wait(lambda: queued(loser), until(), "second-waiter")
-        require(not any(t.root.iterdir()), "publication-before-lock")
+        require(queued(winner) and not any(t.root.iterdir()), "publication-before-lock")
         t.mark("queued-both")
     finally:
         os.close(fd)
@@ -65,8 +72,11 @@ def race(t, other):
             and 1 <= t.mapper_count <= 2, "race-mappers")
     t.admitted(answer)
     t.inspect()
+    require(membership == {path: mode for path, (mode, _) in contents(t.root).items()},
+            "publication-membership")
     refused(other, t.root)
-    t.mark("one-winner", contender=other.build.engine, payload=other.build.locks["engine"])
+    t.mark("one-winner", contender=other.build.engine, payload=other.build.locks["engine"],
+           members=len(membership))
 
 
 def contender(config, inputs):

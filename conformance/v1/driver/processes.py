@@ -78,6 +78,7 @@ class Observer:
         self.writers = set()
         self.writing = {}
         self.writes = []
+        self.output_file = None
 
     def launch(self, pid):
         now, ms = time.monotonic(), wall()
@@ -119,6 +120,11 @@ class Observer:
                     app.parent not in self.commands), "guard-parent")
             if self.trace_output and not self.apps:
                 self.writers.add(pid)
+                if transport == "file":
+                    # Keep an independent file description even if the guard
+                    # unlinks its scratch before the committed observation.
+                    self.output_file = (proc / "fd/1").open("rb", buffering=0)
+                    require(os.fstat(self.output_file.fileno()).st_size == 0, "initial-output")
             self.apps.append(app)
         else:
             require(os.readlink(proc / "fd/0") == "/dev/null", "mapper-stdin")
@@ -208,6 +214,8 @@ class Observer:
 
     def close(self):
         # Cleanup after a failed assertion never counts as an observed exit.
+        if self.output_file is not None:
+            self.output_file.close()
         for cmd in list(self.commands.values()):
             cmd.close()
         end = time.monotonic() + 5

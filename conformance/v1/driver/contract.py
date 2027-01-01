@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 SUITE = Path(os.environ.get("DRIVER_DRAFT_SUITE", HERE.parent))
 SAFE = 9007199254740991
 MIB = 1 << 20
-SUITE_SHA = "10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb"
+CASE_BUNDLE_SHA = "10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb"
 
 
 class Violation(Exception):
@@ -142,12 +142,14 @@ def inventory():
         return git(base, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", path).decode().split("\0")[:-1]
 
     files = REGISTRY["suiteFiles"] + tracked(SUITE, "vectors")
-    suite = bundle(SUITE, files)
-    require(suite == SUITE_SHA and len(files) == len(set(files)), "suite-lock")
+    cases = bundle(SUITE, files)
+    require(cases == CASE_BUNDLE_SHA and len(files) == len(set(files)), "case-bundle-lock")
     driver = bundle(HERE, tracked(HERE, "."))
+    # The gate measures suiteSha256 over its complete oracle, including the
+    # commands, witness and peers. The case bundle alone cannot certify it.
     return dict(commit=git(HERE, "rev-parse", "HEAD").decode().strip(),
-                suiteCommit=git(SUITE, "rev-parse", "HEAD").decode().strip(),
-                suiteSha256=suite, driverSha256=driver, suiteFiles=len(files))
+                caseBundleCommit=git(SUITE, "rev-parse", "HEAD").decode().strip(),
+                caseBundleSha256=cases, driverSha256=driver, caseBundleFiles=len(files))
 
 
 def read(name):
@@ -245,6 +247,14 @@ class IDs:
 
 
 def validate_inputs():
+    same(MANIFEST["commands"], {
+        "start": ["wharfie", "start", "check", "--name", "N", "--json", "--", "P"],
+        "inspect": ["wharfie", "inspect", "--name", "N", "--json"],
+        "worker": ["wharfie", "worker", "--slots", "1", "--json"],
+        "takeover": ["wharfie", "worker", "--slots", "1", "--takeover", "E", "--json"],
+        "drain": ["wharfie", "drain", "--epoch", "E", "--json"],
+        "output": ["wharfie", "output", "--name", "N", "--confirm-sensitive-output", "--json"],
+    }, "operator-argv")
     lines = (SUITE / "vectors/canonical.raw").read_bytes().split(b"\n")
     if not lines[-1]:
         lines.pop()

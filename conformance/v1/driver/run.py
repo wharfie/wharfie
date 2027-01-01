@@ -16,10 +16,10 @@ from contract import (HERE, MANIFEST, PROFILE, TRIALS, VERIFICATION, Violation, 
 from boundaries import admission_checks, stage_checks, usage_checks
 from probes import consent_checks, corruption_checks, identity_checks, settings_checks
 from roots import root_checks
-from schedules import blocked, dispatch, lose, success, verify
+from schedules import blocked, decisions, dispatch, lose, success, verify
 from recovery import fire_cut, recovery_checks
 from trial import build, fresh
-from wire import mapper_checks, wire_checks
+from wire import hostile, mapper_checks, variant, wire_checks
 
 MUTANTS = {
     "duplicate-entry": "entry-bijection",
@@ -195,16 +195,22 @@ def dispatch_controls(t, cells):
         same(history.output(), output, "dispatch-output")
         require(run["timer"]["dueAtUnixMs"] == s+delay, "original-due")
         offsets = [invoke, ack, fire+shift, start+shift, execute+shift]
+        samples = [[fire+shift, delay, None, 5]]
+        if not reset and ack < delay:
+            samples.insert(0, [ack, delay, delay, None])
+        require(ack <= fire+shift <= start+shift <= execute+shift, "dispatch-order")
         try:
             dispatch(t.trial, delay, delay, delay, invoke, ack, execute+shift)
         except Violation as fault:
             if not reset or str(fault) != "original-dispatch":
                 raise
-            emit(result="exercise", timing=name, offsets=offsets, assertion="original-dispatch")
+            emit(result="exercise", timing=name, offsets=offsets, samples=samples,
+                 assertion="original-dispatch")
         else:
             require(not reset, "reset-escaped")
+            decisions(t.trial, samples, delay)
             cells.accept(dict(case="valid-orderings", trial=name, seed=1,
-                              descriptorSha256=t.build.descriptor_hash, offsets=offsets))
+                              descriptorSha256=t.build.descriptor_hash, offsets=offsets, samples=samples))
 
 
 def controls(args):
@@ -245,25 +251,35 @@ def controls(args):
                         exercise(t.trace())
     for fault, expected in MUTANTS.items():
         variants = []
-        variants_to_run = [(False, "before")]
+        variants_to_run = [(fault, False, "before")]
         if fault == "same-wrong-answer":
-            variants_to_run.append((True, "before"))
+            variants_to_run.append((fault, True, "before"))
         if fault == "reset-dispatch":
-            variants_to_run.append((False, "after"))
-        for combined, trial in variants_to_run:
-            with peer(args, fault, combined) as mutant:
-                identify(mutant, fault)
+            variants_to_run.append((fault, False, "after"))
+        if fault == "projection-drift":
+            variants_to_run.extend([("disposition-drift", False, "protocol-failed"),
+                                    ("admission-drift", False, "before")])
+        for change, combined, trial in variants_to_run:
+            with peer(args, change, combined) as mutant, tempfile.TemporaryDirectory() as directory:
+                if change == "disposition-drift":
+                    mutant = variant(mutant, Path(directory), trial)
+                identify(mutant, change)
                 try:
-                    if expected.startswith("evidence-"):
+                    if change == "disposition-drift":
+                        with fresh(mutant, "wire-01", trial) as t:
+                            hostile(t)
+                    elif expected.startswith("evidence-"):
                         paired(mutant)
                     else:
                         one(mutant, trial)
                 except Violation as failure:
                     if str(failure) != expected:
                         raise
-                    variants.append(dict(combined=combined, trial=trial, descriptorSha256=mutant.descriptor_hash))
+                    variants.append(dict(change=change, combined=combined, trial=trial,
+                                         descriptorSha256=mutant.descriptor_hash))
                     emit(control=fault, assertion=expected, result="caught", combined=combined,
-                         timing=trial, matrix=fault in TRIALS["controls"])
+                         timing=trial, change=change, matrix=fault in TRIALS["controls"],
+                         replay=failure.replay)
                 else:
                     raise Violation("mutant-escaped")
         if fault in TRIALS["controls"]:
@@ -328,6 +344,7 @@ if __name__ == "__main__":
     except Exception as exc:
         # No repr, argv, offending value, transcript, assertion operands or child streams.
         emit(result="failed", assertion=str(exc) if isinstance(exc, Violation) else "harness",
-             error=type(exc).__name__, location=[f"{Path(f.filename).name}:{f.lineno}"
+             replay=getattr(exc, "replay", None), error=type(exc).__name__,
+             location=[f"{Path(f.filename).name}:{f.lineno}"
                      for f in traceback.extract_tb(exc.__traceback__) if Path(f.filename).parent == HERE])
         sys.exit(1)

@@ -31,14 +31,14 @@ jobs:
           go version
       # Stacked draft only. Use the candidate's own contract once integrated.
       - name: Stage the revised contract while stacked on the earlier draft
-        if: hashFiles('conformance/v1/trials.json') == ''
+        if: github.event.pull_request.number == 517 && hashFiles('conformance/v1/trials.json') == ''
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: 7fe906f85705c537451b4527e91efbf1fb8a0035
           path: contract-input
           persist-credentials: false
       - name: Assert the separate draft input
-        if: hashFiles('conformance/v1/trials.json') == ''
+        if: github.event.pull_request.number == 517 && hashFiles('conformance/v1/trials.json') == ''
         run: |
           test "$(git -C contract-input rev-parse HEAD)" = 7fe906f85705c537451b4527e91efbf1fb8a0035
           echo "DRIVER_DRAFT_SUITE=$GITHUB_WORKSPACE/contract-input/conformance/v1" >> "$GITHUB_ENV"
@@ -51,10 +51,12 @@ jobs:
       - name: Check whole-store, reply and inventory rejection
         run: python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
       - name: Exercise the independent driver and command peers
+        id: controls
         shell: bash
         run: |
           python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler" | tee "$RUNNER_TEMP/portable-driver.jsonl"
       - name: Retain redacted schedules and assertion IDs only
+        if: ${{ !cancelled() && steps.controls.outcome != 'skipped' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: portable-driver-${{ env.CANDIDATE_SHA }}

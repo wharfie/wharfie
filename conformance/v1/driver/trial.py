@@ -65,6 +65,14 @@ def fresh(build, case, trial, *, name="check", path=None):
             yield t
             require(not t.observer.commands and not t.observer.live, "live-processes")
             t.verify_stage()
+        except Exception as failure:
+            # Keep the innermost interrupted order, not argv, data or replies.
+            # Do not call trace(): its complete-schedule check would mask the
+            # first failure of a deliberately incomplete execution.
+            if not hasattr(failure, "replay"):
+                failure.replay = dict(case=case, trial=trial, seed=1, actions=t.actions.copy(),
+                                      order=t.log.copy())
+            raise
         finally:
             t.observer.close()
 
@@ -175,7 +183,7 @@ class Trial:
         return self.read_public(cmd, raw, output)
 
     def call(self, op, *, expected=0, error=None, end=None, concurrent=False, **kwargs):
-        bracket = (self.history.prefix and not concurrent and op != "drain"
+        bracket = (self.history.prefix and not concurrent and (op != "drain" or expected)
                    and (kwargs.get("overrides") or {}).get("WHARFIE_DATA_ROOT", str(self.root))
                    == str(self.root))
         if bracket:

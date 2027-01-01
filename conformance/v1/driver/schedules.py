@@ -30,15 +30,14 @@ def dispatch(trial, delay, earliest_due, latest_due, invoked, ack, executed):
     require(executed >= latest_due and executed-invoked < delay, "original-dispatch")
 
 
-def check_samples(t, worker, header, due, eligible, *, deferred=False):
-    samples = worker.samples
-    require(header["timerId"] == t.ids.timer and samples, "poll-identity")
-    if eligible is not None:
-        offsets = MANIFEST["timing"][t.trial]["passesFromDueMs"]
+def decisions(trial, samples, due, *, deferred=False):
+    require(samples, "decision-count")
+    if trial in OFFSETS:
+        offsets = MANIFEST["timing"][trial]["passesFromDueMs"]
         same([row[0] for row in samples], [due+n for n in offsets[:1 if deferred else None]],
              "poll-offset")
     else:
-        require((samples[0][0] < due) == (t.trial == "before"), "first-pass")
+        require((samples[0][0] < due) == (trial == "before"), "first-pass")
     last = -1
     for index, row in enumerate(samples):
         at = integer(row[0], "poll-time", 0)
@@ -50,7 +49,15 @@ def check_samples(t, worker, header, due, eligible, *, deferred=False):
             require(at < due, "eligible-noop")
             same(row, [at, due, due, None], "wake-target")
         last = at
-    require(header["nowUnixMs"] == last, "poll-sample")
+
+
+def check_samples(t, worker, header, due, *, deferred=False):
+    samples = worker.samples
+    require(header["timerId"] == t.ids.timer, "poll-identity")
+    decisions(t.trial, samples, due, deferred=deferred)
+    if t.trial not in OFFSETS:
+        require(worker.unix_ms <= samples[0][0] <= samples[-1][0] <= wall(), "poll-bracket")
+    require(header["nowUnixMs"] == samples[-1][0], "poll-sample")
     t.note("decisions", samples=samples)
 
 
@@ -167,7 +174,7 @@ def success(t, *, collect=False):
     if cuts:
         if controlled and now < due:
             header, _ = t.hit(worker, clock=now)
-            check_samples(t, worker, header, due, eligible, deferred=True)
+            check_samples(t, worker, header, due, deferred=True)
             t.inspect()
             waiting(t, epoch)
             dispatch_from = time.monotonic()
@@ -197,7 +204,7 @@ def success(t, *, collect=False):
                receiptAfterInvokeUs=int((worker.ack-worker.begin)*1e6),
                execAfterInvokeUs=int(elapsed*1e6))
     if cuts:
-        check_samples(t, worker, header, due, eligible)
+        check_samples(t, worker, header, due)
         require(worker.samples[-1][0] == t.history.timer["firedAtUnixMs"], "sampled-fire")
     result = t.progress("COMPLETED", release.at + WATCHDOG, after_fire=controlled)
     completion(t, epoch)

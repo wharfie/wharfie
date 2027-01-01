@@ -131,30 +131,38 @@ def identity_checks(config):
             require((answer[0] != VECTORS[0]["id"]) == (trial in changes), "revision-inputs")
             activation = dict(planId=ids.plan, runId=ids.run, stepId="wait", stepIndex=1)
             if trial == "swapped-domain":
-                require(answer[7].split("_")[1:] != identity("wait-continuation", activation).split("_")[1:],
-                        "timer-domain")
+                swapped = ids.timer.partition("_")[0] + "_" + ids.cont[1].partition("_")[2]
+                require(answer[7] != swapped, "timer-domain")
             elif trial == "sibling-step":
                 require(answer[7] != identity("timer", dict(activation, stepId="verify")), "timer-step")
+                sibling = dict(activation, stepIndex=2, stepId="capture")
+                require(answer[8] != identity("verify-continuation", sibling), "continuation-step")
             elif trial == "stale-generation":
                 require(answer[5] != ids.attempt(0, 2), "generation")
+            if trial in ("swapped-domain", "sibling-step", "stale-generation"):
+                finish_run(t)
+                corrupt(t, trial, "completed-copy")
             t.mark(trial)
             yield t.trace()
 
 
 def corrupt(t, trial, label):
     before = t.stable()
+    original = contents(t.root)
     copy = t.base / label
     shutil.copytree(t.root, copy)
     env = {**t.env, "WHARFIE_DATA_ROOT": str(copy)}
     clean = contents(copy)
     require(invoke(t, "mutate", trial, env=env) == (0, b"", b""), "mutation-transport")
-    require(contents(copy) != clean, "missing-mutation")
+    damaged = contents(copy)
+    require(damaged != clean, "missing-mutation")
     extra = trial in ("orphan-attempt", "duplicate-receipt", "extra-work")
-    if t.case == "observation-01":
+    if t.case in ("identity-01", "observation-01"):
         reader = Command(t.observer, [t.build.reader], env, limit=16*MIB)
         code, raw, err = reader.finish(until())
         if code == 6:
-            require(not raw and err in (b"INTEGRITY\n", (trial+"\n").encode()), "reader-refusal")
+            require(not raw and (err == b"INTEGRITY\n" or extra and err == (trial+"\n").encode()),
+                    "reader-refusal")
         else:
             require(extra and code == 0 and not err, "corrupt-evidence-export")
             observed = decoded(raw)
@@ -173,6 +181,7 @@ def corrupt(t, trial, label):
                 raise Violation("orphan-accepted")
     if not extra:
         t.call("output", overrides=env, expected=6, error="INTEGRITY")
+    require(contents(copy) == damaged and contents(t.root) == original, "corrupt-read-mutation")
     same(t.stable(), before, "source-store-changed")
     t.mark(label, head=len(t.history.prefix))
 

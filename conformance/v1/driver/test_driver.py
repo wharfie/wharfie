@@ -9,8 +9,9 @@ import subprocess
 import sys
 import unittest
 
-from contract import TRIALS, Violation, matrix, packed
-from run import Inventory, peer
+from contract import TRIALS, Violation, identity, matrix, packed
+from roots import race
+from run import Inventory, peer, run_engine
 from schedules import success, verdict
 from trial import fresh
 
@@ -56,11 +57,36 @@ class Judge(unittest.TestCase):
         with self.assertRaisesRegex(Violation, "^verifier-transport$"):
             check(reply, 5)
 
+    def test_public_only_takeovers(self):
+        # Exercise the external timing proof with no socket and no controlled
+        # clock. The synthetic executable itself must fail the release gate.
+        with peer(options) as cfg:
+            cfg.release = True
+            cfg.promotion = False
+            with self.assertRaisesRegex(Violation, "^release-control$"):
+                run_engine(cfg)
+            for timing in ("before", "after"):
+                with self.subTest(timing=timing), fresh(cfg, "timer-replay-01", timing) as t:
+                    self.assertIsNone(success(t))
+                    self.assertFalse(any("occurrence" in entry for entry in t.log))
+                    self.assertEqual(t.history.current["status"], "COMPLETED")
+
+    def test_first_use_waiters(self):
+        # Test the driver's lock queue and membership observation with two
+        # synthetic executables. Real contender evidence is required separately.
+        with peer(options) as left, peer(options, combined=True) as right:
+            with fresh(left, "root-01", "first-use-race") as t, fresh(
+                    right, "root-01", "first-use-race") as other:
+                race(t, other)
+                self.assertEqual(t.history.current["status"], "READY")
+                self.assertEqual(t.history.epochs, [1])
+
     def test_whole_store(self):
         with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:
             success(t)
             original = t.stable()
-            for fault in ("orphan", "receipt", "work", "hold", "missing", "start", "settlement"):
+            for fault in ("orphan", "receipt", "work", "hold", "missing", "start", "settlement",
+                          "admission", "cursor", "swapped-domain", "sibling-step", "stale-generation"):
                 changed = deepcopy(original)
                 run = changed["runs"][0]
                 attempt = run["attempts"][0]
@@ -76,6 +102,18 @@ class Judge(unittest.TestCase):
                     del attempt["startDigest"]
                 elif fault == "start":
                     attempt["startDigest"] = "0"*64
+                elif fault == "admission":
+                    run["receipt"]["admissionSessionDigest"] = t.history.sessions[2]
+                elif fault == "cursor":
+                    del run["cursor"]["disposition"]
+                elif fault == "swapped-domain":
+                    run["timer"]["timerId"] = (t.ids.timer.partition("_")[0] + "_"
+                                                + t.ids.cont[1].partition("_")[2])
+                elif fault == "sibling-step":
+                    run["cursor"]["continuationId"] = identity("verify-continuation", dict(
+                        planId=t.ids.plan, runId=t.ids.run, stepIndex=2, stepId="capture"))
+                elif fault == "stale-generation":
+                    attempt["attemptId"] = t.ids.attempt(0, 2)
                 else:
                     attempt["settlement"]["terminalDigest"] = "0"*64
                 with self.subTest(fault=fault), self.assertRaisesRegex(Violation, "^projection$"):

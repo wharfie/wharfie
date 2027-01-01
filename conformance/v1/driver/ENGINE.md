@@ -11,7 +11,8 @@ From the repository root on a GitHub Linux runner:
 CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
 python3 -B conformance/v1/driver/run.py engine \
   --engine rust --program "$ENGINE" --reader "$READER" --verifier "$VERIFIER" \
-  --handler "$RUNNER_TEMP/handler" --schema "$SCHEMA" \
+  --handler "$RUNNER_TEMP/handler" --schema "$SCHEMA" --probe "$PROBE" \
+  --root-inputs "$ROOT_INPUTS" \
   --runtime-lock "$RUNTIME_LOCK" --loader-lock "$LOADER_LOCK"
 ```
 
@@ -21,7 +22,22 @@ documents are trusted target-free source locks for runtime and loader from
 the build, not executable hashes. The driver locks the witness source and
 its standard-library toolchain, measures the payloads, selects the engine
 and creates fresh stages per trial. For the separate uninstrumented run use
-`--release` and omit `--verifier`. `--promotion` changes the delay to 60000.
+`--release` and omit `--verifier` and `--probe`. `--promotion` adds a
+separate delay-60000 plan and revision, keeping the ordinary 2 s trials.
+
+`ROOT_INPUTS` is an absolute path to a private JSON file supplied by the
+two-engine gate. `fixtures` maps `legacy-node`, `legacy-cargo`,
+`other-schema` and `partial-marker` to **absolute paths to fixture
+directories**. Supply fresh, nonempty synthetic stores for the declared
+condition; each is copied before probing. `contender` describes the other
+real engine in the same build mode: `engine`, `schema`, `program`,
+`reader`, `loaderLock`, `runtimeLock` and instrumented-only `verifier`.
+Use absolute file paths. The driver stages a separate program and the same
+witness. It queues both submitters on the root directory's `flock` in
+observed order, then releases its own lock. Repeat with the other engine
+as subject for the opposite winner. Missing inputs leave explicit missing
+cells and a failing exit; development without the counterpart cannot
+produce a complete engine result.
 
 ## Entry points
 
@@ -42,8 +58,14 @@ and creates fresh stages per trial. For the separate uninstrumented run use
 * `reader`: no arguments, null stdin, descriptor, pin and root environment
   variables as above. Exit 0, empty stderr, stdout one strict UTF-8
   [Observation 1](../observations.md#committed) document ≤16 MiB, EOF.
-  Include the null-store snapshot on absence. One stable read, whole store,
-  real values. `definition` is `contract.workflows.check`. Use public
+  Include the null-store snapshot on absence. Private `authority` adds
+  `sessionDigest` (null at IDLE, hash of the exact private session bytes
+  otherwise). `receipt.admissionSessionDigest` is the hash of the original
+  admitting session, including after offline release, takeover and replay.
+  Neither digest is public. Export `cursor.disposition` from the stored
+  activation, including the distinction between FAILED and PROTOCOL_FAILED.
+  One stable read, whole store, real values. `definition` is
+  `contract.workflows.check`. Use public
   `invocationStatus` spellings for the invocation projection, e.g.
   `RUNNABLE` for READY. Return rows in creation order. Report the whole
   retained prefix on replay, including transaction ordinals.
@@ -55,12 +77,15 @@ and creates fresh stages per trial. For the separate uninstrumented run use
   The same bytes also target a separate completed run with identical IDs,
   input and generation but a different fence (`evidence-fence`). Resolve
   each start in its selected root. No expected verdict is supplied. The reader and
-   verifier can be separate test builds, never release operator verbs.
+  verifier can be separate test builds, never release operator verbs.
 * `--probe "$PROBE"` (additional instrumented-only probes): same environment
   as the reader. `mutate TRIAL` injects only the named corruption from
-  `observation-01` or `consent-01` into a private offline copy, exits 0
-  with empty streams. Reader refusal: 6, empty stdout and the exact trial
-  or `INTEGRITY` plus LF on stderr. `decode` tests the framed body decoder
+  `observation-01`, `consent-01` or `identity-01` into a private offline
+  copy, exits 0 with empty streams. For identity use `swapped-domain`,
+  `sibling-step` and `stale-generation` on separate completed copies.
+  Reader refusal: 6, empty stdout and `INTEGRITY` plus LF on stderr.
+  Unrepresentable extra rows may instead name the exact trial plus LF.
+  `decode` tests the framed body decoder
   alone, one length-prefixed body on stdin, empty streams, exit 0 or 2.
   `identity` takes one length-framed descriptor, emits one framed array of
   all 13 ID strings in vector order (`check`, generation 1, both codec
@@ -99,10 +124,15 @@ The following are the only extensions to that closed exchange:
   the following `wait-committed` hit with `cleaned:key` added, repeating
   the **capture** key. Send it after removing the transient transcript
   and scratch. Only the 2 s instrumented `before` trial arms capture.
-* On the controlled `timer-replay-01` or `timer-replay-60` takeover
+* On **all** instrumented `timer-replay-01` or `timer-replay-60` takeovers
   `poll-empty` and `fire-committed` hits add `pass` (one-based eligibility
-  poll number since takeover, including empty observations). This is 1 at
-  D−1 then 2 at D, or 1 on either directly eligible trial.
+  poll number since takeover), `timerId`, `head:4` (retained wait) and
+  `decisions` (cumulative array, length `pass`). Append one tuple per
+  actual scheduling decision: `[sampleUnixMs,D,D,null]` for a defer to
+  original D, `[sampleUnixMs,D,null,5]` for fire at sequence 5. The last
+  sample equals `nowUnixMs`. Keep the 65536-byte bound. For controlled
+  time `pass` is 1 at D−1 then 2 at D, or 1 on either directly eligible
+  trial. For real time arm only `fire-committed`; never freeze the clock.
 * `prepared` may receive `{clockUnixMs:null,inject:"IO"}` instead of
   normal release. Fail preparation before claim. After either post-ack
   failure leave ACTIVE at the acquired epoch, unchanged READY.

@@ -50,7 +50,9 @@ def fragments(t):
         require(t.observer.writes == [(1, 1), (3, 3), (1, 1)][:n+1]
                 and app.pid in t.observer.live, "fragment-order")
         if app.transport == "file":
-            require(Path(f"/proc/{app.pid}/fd/1").stat().st_size == size, "temporary-eof")
+            fd = t.observer.output_file.fileno()
+            require(os.fstat(fd).st_size == size and len(os.pread(fd, size+1, 0)) == size,
+                    "temporary-eof")
         if not t.observer.direct:
             t.check(t.authority, HISTORY[:3], [t.admission, t.epoch, t.epoch], [0], held=True)
             t.inspect(held=True)
@@ -67,6 +69,8 @@ def written(t, raw):
     total = 4 + int.from_bytes(raw[:4])
     require(total == len(raw) == sum(max(0, n) for _, n in t.observer.writes), "write-count")
     transport = t.observer.apps[0].transport
+    if transport == "file":
+        require(t.observer.output_file.read(MIB+5) == raw, "final-file")
     if t.trial == "backpressure":
         require(total == WIRE["pressureBodyBytes"]+4 and raw[4:6] == b"{ ", "pressure-body")
         if transport == "pipe":
@@ -172,11 +176,23 @@ def hostile(t):
     name = t.trial
     if name.startswith("mapper-"):
         t.write("A")
+        # Check the exact faulty component independently, using the same
+        # measured image, role and argv as the subsequent engine invocation.
+        with tempfile.TemporaryDirectory(dir=t.base) as scratch:
+            result = sp.run([t.stage / "handler", t.path], cwd=scratch, env={MODE: "mapper"},
+                            start_new_session=True, stdin=sp.DEVNULL, stderr=sp.DEVNULL,
+                            stdout=sp.PIPE, timeout=5)
+        good = packed(dict(processVersion=1, input=dict(path=str(t.path))))
+        expected = {"mapper-exit": good, "mapper-malformed": bytes.fromhex("000000017b"),
+                    "mapper-trailing": good+b"\0"}[name]
+        require(result.stdout == expected and result.returncode == int(name == "mapper-exit"),
+                "mapper-fault-bytes")
+        t.note("direct-mapper", bytes=len(expected), exit=result.returncode)
         cmd = t.command("start")
         t.finish(cmd, expected=2, error="MAPPER")
         m, = t.observer.mappers
-        require(t.observer.exits[m.pid] == int(name == "mapper-exit") and
-                m.argv[1:] == [str(t.path)] and not any(t.root.iterdir()), "invalid-mapper")
+        require(t.observer.exits[m.pid] == result.returncode and not m.scratch.exists()
+                and m.argv[1:] == [str(t.path)] and not any(t.root.iterdir()), "invalid-mapper")
         t.mapper_count = 1
         t.check()
         t.mark(name, exit=2)
@@ -260,7 +276,10 @@ def mapper_checks(config):
                 elapsed = t.observer.exit_times[mapper.pid] - mapper.at
                 code = t.observer.exits[mapper.pid]
                 if name == "timeout":
-                    require(code < 0 and 4.95 <= elapsed < 6, "mapper-timeout")
+                    limit = spec["timeoutMs"] / 1000
+                    require(code < 0 and cmd.begin+limit <= t.observer.exit_times[mapper.pid]
+                            <= t.observer.exit_times[cmd.proc.pid] and limit-.05 <= elapsed < limit+1,
+                            "mapper-timeout")
                 else:
                     require(code == (0 if t.history.prefix else 2) and elapsed < 5, "mapper-exit")
                 require(not mapper.scratch.exists() and not t.observer.live, "mapper-cleanup")

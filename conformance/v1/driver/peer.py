@@ -223,7 +223,10 @@ def fail(code, reason):
 def load():
     path = root / "peer"
     if path.exists():
-        return json.loads(path.read_bytes())
+        db = json.loads(path.read_bytes())
+        if db["store"]["engine"] != spec["engine"]:
+            fail(5, "WRONG_STORE")
+        return db
     return dict(observationVersion=1, store=None, authority=None, runs=[], work=[], holds=[])
 
 
@@ -259,7 +262,12 @@ def cursor(db, index, status):
     cont = continuation(run, index)
     invocation = None if index == 1 else run["invocations"][-1]["status"]
     state = {"COMPLETED": "COMPLETED", "FAILED": "FAILED", "UNCERTAIN": "BLOCKED"}.get(status, "RUNNING")
-    run["cursor"] = dict(continuationId=cont, current=dict(
+    if status == "FAILED":
+        disposition = run["events"][-1]["body"]["type"].replace("-", "_").upper()
+    else:
+        disposition = {"WAITING": "TIMER_WAITING", "COMPLETED": "COMPLETED"}.get(
+            status, "ACTIVITY_" + str(invocation))
+    run["cursor"] = dict(continuationId=cont, disposition=disposition, current=dict(
         status=status, runStatus=state, invocationStatus=invocation, **step(index)))
     db["work"] = []
     if state == "RUNNING":
@@ -286,6 +294,7 @@ def ready(db, i, value):
 
 
 def start(args):
+    load()  # Existing foreign stores refuse before invoking the mapper.
     try:
         with tempfile.TemporaryDirectory() as cwd:
             result = sp.run([handler, *args[args.index("--")+1:]], cwd=cwd, timeout=5,
@@ -319,7 +328,8 @@ def start(args):
             db["authority"] = dict(epoch=1, state="IDLE", sessionDigest=None)
             admission = dict(input=value, name=name, workflowId="check", caller=caller)
             run = dict(scope=scope,
-                       definition=definition, planId=plan, receipt=dict(**admission, admissionEpoch=1),
+                       definition=definition, planId=plan, receipt=dict(
+                           **admission, admissionEpoch=1, admissionSessionDigest=sha(secrets.token_bytes(32))),
                        head=0, events=[], invocations=[], attempts=[], outputs=[], timer=None)
             db["runs"].append(run)
             append(db, 0, "ADMITTED", dict(**admission, planId=plan))
@@ -589,6 +599,10 @@ def perform(epoch, i, firing=None, poll=None):
         if kind == "completed":
             run["outputs"].append(dict(**step(i), value=reply["result"]))
         cursor(db, 1 if timer else i, "WAITING" if timer else outcome)
+        if FAULT == "disposition-drift" and kind == "protocol-failed":
+            run["cursor"]["disposition"] = "FAILED"
+        if FAULT == "projection-drift" and timer:
+            run["invocations"][0]["generation"] = 2
     try:
         if timer:
             with path.open("rb") as source:
@@ -626,6 +640,8 @@ def worker(args):
         epoch = auth["epoch"] + 1
         auth.update(epoch=epoch, state="ACTIVE", sessionDigest=sha(secrets.token_bytes(32)))
         run = db["runs"][0]
+        if FAULT == "admission-drift" and "--takeover" in args:
+            run["receipt"]["admissionSessionDigest"] = sha(secrets.token_bytes(32))
         current = run["cursor"]["current"]
         if current["status"] in ("STARTED", "CLAIMED"):
             abandon(db, current["stepIndex"])
@@ -707,9 +723,6 @@ def main():
             events = db["runs"][0]["events"]
             if FAULT == "swapped-history" and len(events) >= 3:
                 events[1], events[2] = events[2], events[1]
-            invocation = db["runs"][0]["invocations"][0]
-            if FAULT == "projection-drift" and invocation["generation"] == 1:
-                invocation["generation"] = 2
         sys.stdout.buffer.write(encode(db))
     elif role == "verifier":
         verify()
