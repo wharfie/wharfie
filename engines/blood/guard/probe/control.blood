@@ -1,0 +1,86 @@
+namespace probe
+
+// Only the standalone instrumented caller implements this one-key exchange.
+// The sample has one fixed capture (check, generation 1, fixture epoch 2).
+priv struct Control { fd: i32, key: str }
+
+priv fn refused() -> stage.Error { stage.Error { code: "CONTROL" } }
+
+priv fn read_bytes(fd: i32, size: u64, end: i64) -> std.bytes.Bytes needs { guard.Os } fails { stage.Error } {
+    let data = std.bytes.Bytes.zeroed(size)
+    let pos: u64 = 0
+    while pos < size {
+        let now = guard.Os.now()
+        if now < 0 || now >= end { fail refused() }
+        let buf = data.slice_mut(pos, size)
+        let n = guard.Os.read(fd, mut buf)
+        if n == -11 || n == -4 {
+            let _ = guard.Os.sleep_us(1000)
+            continue
+        }
+        if n <= 0 { fail refused() }
+        pos += n.to_u64()
+    }
+    data
+}
+
+priv fn check_message(fd: i32, expected: str, end: i64) needs { guard.Os } fails { stage.Error } {
+    let size = std.bytes.load_u32_be(read_bytes(fd, 4, end)?, 0).to_u64()
+    if size == 0 || size > 65536 { fail refused() }
+    let doc = codec.decode(read_bytes(fd, size, end)?) ?? fail refused()
+    let bytes = codec.canonical(doc) ?? fail refused()
+    let now = guard.Os.now()
+    if now < 0 || now >= end || bytes.len() != expected.len() ||
+        std.bytes.common_prefix_len(bytes, expected) != bytes.len() { fail refused() }
+}
+
+priv fn control(app: stage.Stage, start: codec.Value) -> Control needs { guard.Os, stage.Files } fails { stage.Error } {
+    let control = stage.Files.env(c"WHARFIE_TEST_CONTROL_FD") ?? return Control { fd: -1, key: "" }
+    let number = std.num.parse_u64(control.to_str() ?? fail refused()) ?? fail refused()
+    if number <= 2 || number > 2147483647 { fail refused() }
+    let fd = number.to_i32()
+    if guard.Os.fcntl(fd, 4, 2048) != 0 { fail refused() }
+    let w = stage.workflow(stage.declaration(app)?, "check", "check")?
+    let a = stage.activate(w, 0)?
+    let id = stage.attempt(a, 1)?.id
+    let _ = guard.start_body(start)?
+    if start is .Object(fields) {
+        for i in 0..fields.len() {
+            if fields[i].value is .String(s) {
+                let key = fields[i].key
+                if (key == "runId" && s != w.run.id) || (key == "attemptId" && s != id) ||
+                    (key == "activityId" && s != a.activity_id) || (key == "invocationId" && s != a.target.id) {
+                    fail refused()
+                }
+            }
+        }
+    }
+    let key = "{\"attemptId\":\"$id\",\"boundary\":\"capture-before-cleanup\",\"case\":\"timer-replay-01\",\"epoch\":2,\"occurrence\":1,\"runId\":\"${w.run.id}\"}"
+    check_message(fd, "{\"clockUnixMs\":null,\"cuts\":[$key],\"version\":1}", guard.Os.now() + 10000000000)?
+    Control { fd, key: move key }
+}
+
+priv fn exchange(ctrl: Control, mut h: guard.Handle) needs { guard.Os, std.sys.Clock } fails { stage.Error } {
+    let end = guard.Os.now() + 10000000000
+    let raw = guard.capture(mut h)?
+    if !(try guard.capture(mut h)).is_err() { fail refused() }
+    let ms = std.sys.Clock.wall().ns / 1000000
+    let head = "{\"hit\":${ctrl.key},\"nowUnixMs\":$ms,\"bytes\":${raw.len()},\"sha256\":\"${codec.sha256_hex(raw)}\"}"
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_be(head.len().to_u32())
+    packet.push_bytes(head)
+    packet.push_bytes(raw)
+    let pos: u64 = 0
+    while pos < packet.len() {
+        let now = guard.Os.now()
+        if now < 0 || now >= end { fail refused() }
+        let n = guard.Os.write(ctrl.fd, packet.view_range(pos, packet.len()))
+        if n == -11 || n == -4 {
+            let _ = guard.Os.sleep_us(1000)
+            continue
+        }
+        if n <= 0 { fail refused() }
+        pos += n.to_u64()
+    }
+    check_message(ctrl.fd, "{\"clockUnixMs\":null,\"release\":${ctrl.key}}", end)?
+}

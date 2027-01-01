@@ -6,13 +6,14 @@ priv fn hit(selected: str, name: str) needs { std.sys.Stdio } fails { std.sys.Io
     if selected == name { std.sys.Stdio.write_out("+")? }
 }
 
-priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let app = stage.load() ?? return 6
     let settings = guard.settings() ?? return 2
     let root = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? return 6
     let spool = root.to_str() ?? return 6
     let raw = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
     let start = codec.decode(raw) ?? return 2
+    let ctrl = control(app, start) ?? return 16
     std.sys.Stdio.write_out("ready\n")?
     let h = guard.prepare(app, spool, settings) ?? return 7
     defer { let _ = guard.cleanup(mut h) }
@@ -32,18 +33,17 @@ priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio } fai
             hit(trial, trial)?
         }
         let report = guard.collect(mut h)
+        if ctrl.fd >= 0 {
+            if report.verified is .None || (try exchange(ctrl, mut h)).is_err() { return 16 }
+            if !guard.cleanup(mut h) { return 9 }
+            return 0
+        }
         let r = report.owner
         std.sys.Stdio.write_out("${r.status} ${r.adopted} ${r.killed} ${r.signalled} ${r.complete} ${r.timely} ${r.secondary} ${r.fallback} ${r.extra}\n")?
         if report.verified is .None { return 10 }
         if trial == "logs" {
             let proof = report.verified ?? return 10
             std.sys.Stdio.write_out("${report.bytes.len()} ${codec.sha256_hex(report.bytes)} ${proof.frames_digest}\n")?
-        }
-        if trial == "capture" {
-            let copy = guard.capture(mut h)?
-            if !(try guard.capture(mut h)).is_err() { return 15 }
-            std.sys.Stdio.write_out("${copy.len()} ${codec.sha256_hex(copy)}\n")?
-            hit(trial, "capture")?
         }
         0u8
     } catch {
@@ -52,10 +52,11 @@ priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio } fai
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     provide { guard.Os, stage.Files } {
         guard.bootstrap()
         let args = std.os.args()
+        if args.len() == 0 { return run("")? }
         if args.len() != 1 { return 1 }
         if args[0] == "replay" { return replay()? }
         run(args[0])?

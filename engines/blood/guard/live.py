@@ -105,9 +105,9 @@ class Release(EntryAudit):
                 and int(facts["released"]) == self.since, "release-origin")
 
 
-def launch(t, start, *, audit=None, offer=False, argv=()):
+def launch(t, start, *, audit=None, offer=False, cuts=(), argv=()):
     obs = t.observer
-    release = Release(t, bool(argv))
+    release = Release(t, bool(argv or cuts))
 
     def fork(owner):
         guard_image(t, obs.guards[owner.proc.pid])
@@ -120,7 +120,8 @@ def launch(t, start, *, audit=None, offer=False, argv=()):
     obs.check_start = fork
     obs.dispatch = dispatch
     keys = [t.key("capture-before-cleanup", 2, start["attemptId"])] if offer else []
-    cmd = t.command("worker", argv=list(argv), data=canonical(start), audit=compose(audit, release), offer=keys)
+    cmd = t.command("worker", argv=list(argv), data=canonical(start), audit=compose(audit, release),
+                    offer=keys, cuts=cuts)
     cmd.release = release
     cmd.on_receipt = lambda c: require(c.out.startswith(b"ready\n"), "probe-start")
     return cmd

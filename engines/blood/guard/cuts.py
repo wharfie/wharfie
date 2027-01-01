@@ -142,12 +142,13 @@ def interrupted(options, cut, size):
         print(f"{cut}: {size} bytes through owner loss and group exit; no entry or replay", flush=True)
 
 
-def capture(options):
+def capture(options, mismatch=False):
     with trial(options, "capture") as (t, files):
         obs = t.observer
         start = make_start(t.ids, t.path)
-        cmd = launch(t, start, audit=compose(barrier(t), files), argv=["capture"])
-        parked(t, cmd)
+        key = t.key("capture-before-cleanup", 2, start["attemptId"])
+        cmd = launch(t, start, audit=files, cuts=[key])
+        header, body = cmd.hit(until())
         app, = obs.apps
         obs.stopped(app, 0)
         reply = ordinary(t, start)
@@ -155,13 +156,13 @@ def capture(options):
         raw = journal(t, start, app, reply)
         fd = files.match(app, raw, retained="capture-source")
         cmd.release.confirm(app, evidence(fd, raw, len(raw)-len(reply)))
-        require(not app.scratch.exists() and os.fstat(files.scratch).st_nlink == 0 and
-                cmd.out.endswith(f"{len(raw)} {sha(raw)}\n".encode()), "capture-copy")
-        obs.unpark(cmd.proc.pid)
-        code, out, err = cmd.finish()
-        require(code == 0 and out.endswith(b"+") and not err and
-                os.fstat(fd).st_nlink == 0 and not list(t.root.iterdir()), "cleanup-ack")
-        print("capture: one bounded copy from linked guard inode before unlink", flush=True)
+        require(not app.scratch.exists() and os.fstat(files.scratch).st_nlink == 0
+                and body == raw and header["sha256"] == sha(raw)
+                and cmd.unix_ms <= header["nowUnixMs"] <= time.time()*1000, "capture-copy")
+        cmd.resume(release=dict(key, epoch=3) if mismatch else key)
+        finished(cmd, 16 if mismatch else 0)
+        require(os.fstat(fd).st_nlink == 0 and not list(t.root.iterdir()), "cleanup-ack")
+        print(f"armed capture: exact linked bytes, mismatched release={mismatch}, unlinked", flush=True)
 
 
 def hold(t, start, *, helper=True, audit=None, argv=()):
@@ -274,6 +275,7 @@ def controls(root):
     interrupted(observed, "released", 0)
     interrupted(observed, "mid-header", 2)
     capture(observed)
+    capture(observed, mismatch=True)
     completion(plain, "owner-finish")
     for owner in ["owner", "live"]:
         completion(observed, owner+"-exit-unconfirmed")
