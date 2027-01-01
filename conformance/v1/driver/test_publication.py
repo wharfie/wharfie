@@ -530,6 +530,9 @@ def guard_receipt(app, raw, *, rejected=False, withheld=False):
     # The actual guard writes monotonic ns as strings, including beyond 2^53.
     return dict(pid=app.pid, status=0, sent=sent, received=len(raw)-sent, sha256=sha(raw),
                 released="10000000000000000", exit="10000000000000002", eof="10000000000000003",
+                grantUpper="10000000000000001", detected="10000000000000002" if rejected else "0",
+                terminalFrom="0" if rejected else "10000000000000001",
+                terminalSeen="0" if rejected else "10000000000000002", direct="0", directResult=0,
                 rejected="10000000000000001" if rejected else "0", term="0", termResult=0,
                 kill="10000000000000004", killResult=-3, groupAt="10000000000000005",
                 shutdownBy="10000005000000001", groupExited=True, stdoutEnded=True,
@@ -730,7 +733,10 @@ class BloodMembership(unittest.TestCase):
                 self.assertTrue(attached_exit(fd, app, raw))
             for key, value in (("pid", 315), ("status", False), ("empty", False), ("truncated", True),
                                ("sent", 1), ("received", 0), ("sha256", "0"*64), ("groupExited", False),
-                               ("stdoutEnded", False), ("groupAt", "0"), ("eof", 1), ("eligible", True)):
+                               ("stdoutEnded", False), ("groupAt", "0"), ("eof", 1), ("eligible", True),
+                               ("grantUpper", "0"), ("directResult", False), ("direct", "1"),
+                               ("terminalFrom", "10000000000000004"), ("terminalSeen", "0"),
+                               ("detected", "1"), ("shutdownBy", "10000000000000005")):
                 with self.subTest(key=key):
                     os.setxattr(path, "user.wharfie.guard", canonical(dict(facts, **{key: value})))
                     with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
