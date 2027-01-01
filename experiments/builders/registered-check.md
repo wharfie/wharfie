@@ -89,3 +89,5 @@ removal. Only `settled` follows source cleanup and committed release.
 Interrupted attempts may lack observations. Remove collected sidecars and
 the opt-in directory after the trial. Keep IDs opaque. Never collect raw
 SSH debug logs, compiler output, paths or credentials in timing files.
+See [registered native trials](latency/native.md) for the dispatcher join,
+clock boundaries, reference workload and compute allocation.

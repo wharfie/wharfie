@@ -1,5 +1,10 @@
 # Does the edit loop need a warm builder?
 
+For the installed **protocol 2** client, real Cargo, or the private Marginal
+driver, use [registered native trials](native.md). The recorder trials below
+are for the older `count-words` path; their Mac baseline, plans and billing
+format cannot qualify the registered recipe.
+
 `decide.py` applies the [#360 gate](../README.md#gate-before-remote-work) to
 recorded cold and read-only seeded trials. It decides whether #364's warm
 lease deserves an experiment. It starts no worker and approves no spend.

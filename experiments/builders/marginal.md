@@ -282,3 +282,13 @@ and removed but not cleaned. Restart must reconcile lost remove and create
 replies before reuse. Revocation, a pre-transfer fence, source removal and
 the retention hold are checked on the original IDs. This is a destructive
 hosted fixture with test-only gates; never use its timings for latency.
+
+## Dispatcher timing handoff
+
+For private CI, [registered native trials](latency/native.md) describes
+the installed candidate entry point, paired workloads, sidecars and offline
+join. The driver supplies the two edit clocks, reviewer delivery, CPU and
+queue evidence. Keep Git selection, enrollment, permits, send intents,
+helper joins, final verification and sealed feedback in Marginal. Propagate
+`WHARFIE_BUILDER_TIMING=1` only for an opted-in measurement. No changes to
+the JSON event parser, check receipt or SSH profile are needed.
