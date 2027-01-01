@@ -242,7 +242,7 @@ def arm():
         clock, cuts = config["clockUnixMs"], config["cuts"]
 
 
-def barrier(name, run, epoch, attempt=None, raw=b"", poll=None):
+def barrier(name, run, epoch, attempt=None, raw=b"", poll=None, *, after_prefix=None):
     global clock, capture_key
     if not cuts or cuts[0]["boundary"] != name:
         return
@@ -260,7 +260,13 @@ def barrier(name, run, epoch, attempt=None, raw=b"", poll=None):
         hit["pass"] = poll
         hit.update(timerId=run["timer"]["timerId"], head=4, decisions=decisions,
                    nowUnixMs=decisions[-1][0])
-    control.write(pack(hit) + raw)
+    packet = pack(hit) + raw
+    if after_prefix:
+        control.write(packet[:1])
+        control.flush()
+        after_prefix()
+        packet = packet[1:]
+    control.write(packet)
     control.flush()
     release = unpack(control, 65536)
     if raw and release["release"] != key:
@@ -609,12 +615,16 @@ FILE_INPUT = ("file-input", "file-repair", "file-repair-before-exec", "file-over
 SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early", "socket-wrong-attempt",
                  "socket-no-grant", "socket-no-ready", "socket-before-ack", "socket-partial",
                  "socket-duplicate", "socket-stale-clock", "socket-future-clock",
+                 "socket-stage-input", "socket-stage-fence", "socket-stage-caller", "socket-stage-run",
+                 "socket-early-spawn-ack", "socket-late-spawn-ack",
+                 "socket-late-header-ack", "socket-no-header-ack",
+                 "socket-early-permission", "socket-no-permission", "socket-second-permission",
                  "socket-early-delivery", "socket-early-watchdog", *FILE_INPUT)
 BLOOD_LAUNCH = ("blood-plain", "blood-observed", "blood-early", "blood-before-ack",
                 "blood-wrong-attempt", "blood-skip-start", "blood-swap-start", "blood-no-grant",
                 "blood-unsealed", "blood-duplicate", "blood-short", "blood-stale-clock",
                 "blood-wrong-gate", "blood-bad-ready", "blood-bad-delivery", "blood-late-proof",
-                "blood-probe-changed")
+                "blood-stage-input", "blood-stage-fence", "blood-stage-shadow", "blood-probe-changed")
 EARLY_LAUNCH = ("queued-early", "queued-before-ack", "socket-early", "blood-early")
 
 
@@ -794,6 +804,8 @@ def guard():
             source = open(f"/proc/self/fd/{storage.fileno()}", "rb", buffering=0)
         exercise = 1 if FAULT in ("early-watchdog", "socket-early-watchdog") else 60
         deadline = (released if released is not None else time.monotonic()) + exercise
+        if FAULT == "socket-early-spawn-ack":
+            ack(None)
         child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=source,
                           stdout=sp.PIPE, stderr=sp.DEVNULL)
         if storage:
@@ -808,8 +820,10 @@ def guard():
             os.write(9, b"X" if FAULT == "blood-bad-delivery" else b"D")
             child.wait(timeout=60)
             return
-        if not blood:
+        if not blood and FAULT != "socket-early-spawn-ack":
             ack(b"R")
+        if FAULT == "socket-early-permission":
+            stream.read(1)  # consume the illicit permission but hold the empty prefix
         header = b""
         for part in range(2):
             if blood or duplex:
@@ -830,12 +844,17 @@ def guard():
             elif not storage:
                 child.stdin.write(piece)
                 child.stdin.flush()
-            if len(header) == 2 and not blood and FAULT != "socket-plain":
+            if len(header) == 2 and not blood and FAULT not in ("socket-plain", "socket-no-header-ack"):
                 ack(b"H")
+                if FAULT == "socket-second-permission":
+                    stream.read(1)  # leave exactly two bytes visible despite the extra permission
         body = request[4:] if blood or duplex else stream.read(int.from_bytes(header))
         evidence = root / "positive.frames"
         with evidence.open("xb") as out:
-            out.write(header + body)
+            if FAULT == "split-transcript":
+                os.writev(out.fileno(), [header[:2], header[2:], body])
+            elif FAULT != "repair-transcript":
+                out.write(header + body)
             if storage:
                 if header + body != request:
                     sys.exit(1)
@@ -906,8 +925,15 @@ def guard():
                 else:
                     collect()
                     sys.exit(1)
-                out.write(terminal)
+                if FAULT == "repair-transcript":
+                    out.write(bytes(len(header) + len(body) + len(terminal)))
+                elif FAULT == "split-transcript":
+                    os.pwritev(out.fileno(), [terminal[:4], terminal[4:]], len(header) + len(body))
+                else:
+                    out.write(terminal)
                 out.flush()
+                if FAULT == "overlap-transcript":
+                    os.pwrite(out.fileno(), header, 0)
                 os.fsync(out.fileno())
                 if child.wait(timeout=5) != 0 or not terminal:
                     sys.exit(1)
@@ -980,6 +1006,7 @@ def perform(epoch, session, i, firing=None, poll=None):
                                  start_new_session=True, stderr=sp.DEVNULL)
         receiver.close()
         pipe = sender.makefile("rwb")
+        reply_fd = sender.fileno()  # kept open by the duplex file until pipe.close()
         sender.close()
     else:
         guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
@@ -1053,17 +1080,40 @@ def perform(epoch, session, i, firing=None, poll=None):
             if duplex:
                 challenge()
 
+    def staged_body():
+        # Leave the committed start and claim intact. The input and fence
+        # substitutions even preserve all four bytes of the frame length.
+        if FAULT in ("socket-stage-input", "blood-stage-input"):
+            path = start_body["input"]["path"]
+            return dict(start_body, input=dict(path=path[:-1] + ("x" if path[-1] != "x" else "y")))
+        if FAULT in ("socket-stage-fence", "blood-stage-fence"):
+            return dict(start_body, fencingToken=("1" if token[0] == "0" else "0") + token[1:])
+        if FAULT == "socket-stage-caller":
+            return dict(start_body, caller=dict(metadata=dict(extra=True)))
+        if FAULT == "socket-stage-run":
+            return dict(start_body, runId="foreign")
+        if FAULT == "blood-stage-shadow":
+            return dict(start_body, fenceDigest=claim["fenceDigest"])
+        if FAULT in ("socket-wrong-attempt", "blood-wrong-attempt"):
+            return dict(start_body, attemptId="foreign")
+        return start_body
+
     def stage_start():
-        body = dict(start_body, attemptId="foreign") if FAULT == "socket-wrong-attempt" else start_body
-        frame = pack(body)
+        frame = pack(staged_body())
         for part in (frame[:2], frame[2:4], frame[4:20], frame[20:]):
             send(part)
         if FAULT != "socket-no-ready":
             confirm(None)
 
     def bind_start():
-        body = dict(start_body, attemptId="foreign") if FAULT == "blood-wrong-attempt" else start_body
-        bind_blood(sealed, body)
+        bind_blood(sealed, staged_body())
+
+    def late_ack(boundary):
+        # The guard has sent its ACK. Consume it after the first hit byte
+        # but before the observer can parse a complete control frame.
+        if not select.select([reply_fd], [], [], 10)[0]:
+            sys.exit(1)
+        barrier(boundary, run, epoch, aid, after_prefix=lambda: confirm(None))
 
     def authorize():
         if blood:
@@ -1154,6 +1204,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         if FAULT == "socket-early-delivery":
             while not (Path(os.environ[setting]) / "init").stat().st_size:
                 time.sleep(.001)
+        elif FAULT == "socket-late-spawn-ack":
+            late_ack("released")
         elif not blood:
             confirm(b"R")
         if FAULT == "socket-duplicate":
@@ -1172,13 +1224,22 @@ def perform(epoch, session, i, firing=None, poll=None):
         barrier("released", run, epoch, aid)
         barrier("mid-header", run, epoch, aid)
     else:
+        if FAULT == "socket-early-permission":
+            send(b"\x01")
+        if FAULT == "socket-no-permission":
+            barrier("mid-header", run, epoch, aid)
         barrier("released", run, epoch, aid)
         send(b"\x01" if duplex else request[:2])
         if FAULT == "socket-plain":
             if len(pipe.read(32)) != 32 or pipe.read(1):
                 sys.exit(1)
         else:
-            confirm(b"H")
+            if FAULT == "socket-late-header-ack":
+                late_ack("mid-header")
+            elif FAULT != "socket-no-header-ack":
+                confirm(b"H")
+            if FAULT == "socket-second-permission":
+                send(b"\x01")
             barrier("mid-header", run, epoch, aid)
             send(b"\x01" if duplex else request[2:])
             if duplex:
@@ -1196,6 +1257,14 @@ def perform(epoch, session, i, firing=None, poll=None):
         os.open(root / "host", os.O_WRONLY)
         (root / "host").unlink()
     path = root / "positive.frames"
+    if FAULT in ("repair-transcript", "rewrite-transcript") and i == 0:
+        # After guard exit, fill its equal-length placeholder from the
+        # journal, or rewrite an already correct start through another fd.
+        replacement = ((Path(os.environ[setting]) / "wire").read_bytes()
+                       if FAULT == "repair-transcript" else request)
+        with path.open("r+b", buffering=0) as alias:
+            os.pwrite(alias.fileno(), replacement, 0)
+            os.fsync(alias.fileno())
     try:
         with path.open("rb") as evidence:
             if unpack(evidence) != start_body:
@@ -1246,6 +1315,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         at = observe()
         timer = None
         if i == 0 and kind == "completed":
+            if FAULT == "presampled-capture":
+                at = run["events"][1]["observedAtUnixMs"]  # real CLAIMED, before launch
             timer = dict(timerId=workflow("t", "timer", **activation(run, 1)),
                          scheduledAtUnixMs=at, dueAtUnixMs=at+definition["steps"][1]["delayMs"],
                          firedAtUnixMs=None)
@@ -1275,6 +1346,9 @@ def perform(epoch, session, i, firing=None, poll=None):
             if FAULT == "short-capture":
                 raw = raw[:-1]
             barrier("capture-before-cleanup", run, epoch, aid, raw)
+            if FAULT == "late-transcript":
+                with path.open("r+b", buffering=0) as alias:
+                    os.ftruncate(alias.fileno(), 0)
     finally:
         if FAULT != "uncleaned":
             if FAULT == "slow-cleanup" and timer:

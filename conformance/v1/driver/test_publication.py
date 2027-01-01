@@ -257,8 +257,8 @@ def blood_example(t, version=3):
         table("work", "run app revision head continuation kind target due", "run", nullable="due")
         db.execute("CREATE INDEX eligible ON work(app,revision,kind,due,run)")
         if version == 3:
-            table("attempts", "run invocation attempt generation epoch fence fence_digest status start start_digest",
-                  "run,invocation,generation", nullable="start start_digest")
+            table("attempts", "run invocation attempt generation epoch fence fence_digest status start start_digest settlement",
+                  "run,invocation,generation", nullable="start start_digest settlement")
             table("settlements", "run attempt transcript exit start_digest frames_digest terminal_digest raw_digest",
                   "run,attempt", nullable="exit")
             table("timers", "run continuation timer scheduled due fired", "run", nullable="fired")
@@ -281,11 +281,11 @@ def sqlite_example(t):
         db.execute("PRAGMA auto_vacuum=NONE")
         db.executescript("""
             PRAGMA application_id=1464881744;
-            PRAGMA user_version=102;
+            PRAGMA user_version=103;
             CREATE TABLE binding(slot,identity);
             CREATE TABLE authority(slot,revision,epoch,mode,owner,session);
             CREATE TABLE runs(name PRIMARY KEY);
-            CREATE TABLE events(name,seq,epoch,event,PRIMARY KEY(name,seq));
+            CREATE TABLE events(name,seq,epoch,event,private,PRIMARY KEY(name,seq));
         """)
         for name in ("destination", "pending", "deliveries", "writers", "cancellations",
                      "drain_requests", "worker_releases", "projections"):
@@ -360,11 +360,31 @@ def admit_example(t, path):
                 db.execute(f"INSERT INTO {name} VALUES(?)", (t.ids.name,))
             db.execute("UPDATE authority SET epoch=1")
             event = canonical(dict(type="ADMITTED", body=body)).decode()
-            db.execute("INSERT INTO events VALUES(?,1,1,?)", (t.ids.name, event))
+            private = dict(action="Admit", store=t.history.store, session="a"*32, nonce="b"*32)
+            db.execute("INSERT INTO events VALUES(?,1,1,?,?)", (t.ids.name, event, json_text(private)))
         db.commit()
 
 
 class NativeMembership(unittest.TestCase):
+    def test_rust_admission_requires_its_own_identity(self):
+        with peer(options) as cfg:
+            cfg.schema = "rust-portable-1"
+            with fresh(cfg, "root-01", "after-publication") as t:
+                path = sqlite_example(t)
+                admit_example(t, path)
+                Publication(t).measure(ready=True)
+                for sql in ("PRAGMA user_version=102",
+                            "UPDATE events SET private=json_remove(private,'$.nonce')",
+                            "UPDATE events SET private=json_set(private,'$.nonce',1)",
+                            "UPDATE events SET private=json_set(private,'$.nonce',json_extract(private,'$.session'))"):
+                    saved = path.read_bytes()
+                    with self.subTest(sql=sql), closing(sqlite3.connect(path)) as db:
+                        db.execute(sql)
+                        db.commit()
+                        with self.assertRaisesRegex(Violation, "^publication-membership$"):
+                            Publication(t).measure(ready=True)
+                    path.write_bytes(saved)
+
     def test_matching_publication_then_in_place_admission(self):
         for blood in (True, False):
             with self.subTest(blood=blood), peer(options, combined=blood) as cfg:
@@ -496,9 +516,9 @@ def blood_execution(t):
         db.execute("INSERT INTO acquisitions VALUES(2,?,'WORKER','IDLE',NULL,NULL)", (session,))
         db.execute("UPDATE runs SET head=4")
         db.execute("UPDATE invocations SET generation=1,status=?", (call,))
-        db.execute("INSERT INTO attempts VALUES(?,?,?,1,2,?,?,?,?,?)",
+        db.execute("INSERT INTO attempts VALUES(?,?,?,1,2,?,?,?,?,?,?)",
                    (ids.run, ids.inv[0], ids.attempt(0), fence, claim["fenceDigest"],
-                    outcome, json_text(start), masked))
+                    outcome, json_text(start), masked, json_text(proof) if waiting else None))
         seal, = db.execute("SELECT seal FROM events").fetchone()
         for seq, (kind, body, extra) in enumerate([
                 ("CLAIMED", claim, ""), ("STARTED", claim, masked),
@@ -636,6 +656,8 @@ class BloodMembership(unittest.TestCase):
                  "terminal_digest,raw_digest FROM settlements",),
                 ("UPDATE settlements SET transcript=?,raw_digest=?", raw[:-1], sha(raw[:-1])),
                 ("UPDATE settlements SET exit=NULL",),
+                ("UPDATE attempts SET settlement=NULL",),
+                ("UPDATE attempts SET settlement=json_set(settlement,'$.leaderExitCode',1)",),
                 ("UPDATE settlements SET start_digest=terminal_digest",),
                 ("UPDATE settlements SET frames_digest=terminal_digest",),
                 ("UPDATE attempts SET start=start||' '",),
@@ -690,6 +712,7 @@ class BloodMembership(unittest.TestCase):
                     ("UPDATE receipts SET request='effect-request'",),
                     ("UPDATE acquisitions SET drain_id='effect-1' WHERE epoch=2",),
                     ("UPDATE attempts SET start=CAST(? AS TEXT)", raw),
+                    ("UPDATE attempts SET settlement='{}'",),
                     ("INSERT INTO settlements SELECT run,attempt,?,NULL,'','','','' FROM attempts", raw),
                     ("INSERT INTO outputs VALUES('hidden','effect-1',0,'{}','')",),
                     ("UPDATE events SET seal=replace(seal,substr(seal,66),'effect-1') WHERE seq=4",),
@@ -730,7 +753,9 @@ class BloodMembership(unittest.TestCase):
             for withheld in (False, True):
                 facts = guard_receipt(app, raw, withheld=withheld)
                 os.setxattr(path, "user.wharfie.guard", canonical(facts))
-                self.assertTrue(attached_exit(fd, app, raw))
+                self.assertTrue(attached_exit(fd, app, raw, withheld=withheld))
+                with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
+                    attached_exit(fd, app, raw, withheld=not withheld)
             for key, value in (("pid", 315), ("status", False), ("empty", False), ("truncated", True),
                                ("sent", 1), ("received", 0), ("sha256", "0"*64), ("groupExited", False),
                                ("stdoutEnded", False), ("groupAt", "0"), ("eof", 1), ("eligible", True),
@@ -740,11 +765,11 @@ class BloodMembership(unittest.TestCase):
                 with self.subTest(key=key):
                     os.setxattr(path, "user.wharfie.guard", canonical(dict(facts, **{key: value})))
                     with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
-                        attached_exit(fd, app, raw)
+                        attached_exit(fd, app, raw, withheld=True)
             os.setxattr(path, "user.wharfie.guard", canonical(facts))
             path.write_bytes(raw[:-1] + b"!")
             with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
-                attached_exit(fd, app, raw)
+                attached_exit(fd, app, raw, withheld=True)
 
 
 if __name__ == "__main__":

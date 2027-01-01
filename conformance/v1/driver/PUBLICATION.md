@@ -41,8 +41,8 @@ paths, sessions and private bytes can differ.
 | Schema | Physical checks at publication and READY |
 | --- | --- |
 | `peer-1` (synthetic) | One `peer` JSON image. Check the entire empty binding or independently fold the one admitted run and compare it to the observed snapshot. Allow the commit's atomic replacement. |
-| [`rust-portable-1` at 471e49d0](https://github.com/wharfie/wharfie/blob/471e49d0dbcd9f6e420b42185901ce70970d736f/sdk/rust/resident/src/ledger/portable/root.rs) | `portable-rust/` contains `binding`, `ledger` and an empty `attempts/`. Check the ready seal, recomputed catalog digest, sole identity row and IDLE authority at epoch 0 or 1. |
-| [`blood.m1.3` at d2faf42b](https://github.com/wharfie/wharfie/blob/d2faf42bcd7ab88e29724852843a675140f4bc32/engines/blood/transitions/lib/profile.blood) | One 0600 `blood.sqlite3`. Publication has 29 × 8192-byte pages, application ID 1464222257, user version 3 and just the READY binding. Admission may grow the database and installs IDLE 1. |
+| [`rust-portable-1` at 2f658c48](https://github.com/wharfie/wharfie/blob/2f658c48b7cebcd1e6fcb10815fb0bae5258570e/sdk/rust/resident/src/ledger/portable/root.rs) | `portable-rust/` contains `binding`, `ledger` and an empty `attempts/`. Require private user version 103, the ready seal, recomputed catalog digest, sole identity row and IDLE authority at epoch 0 or 1. At admission check the private decision nonce independently of the session. |
+| [`blood.m1.3` at 4514b935](https://github.com/wharfie/wharfie/blob/4514b935a5624cbe454aa4580759166adabc0a74/engines/blood/transitions/lib/profile.blood) | One 0600 `blood.sqlite3`. Publication has 29 × 8192-byte pages, application ID 1464222257, user version 3 and just the READY binding. Admission may grow the database and installs IDLE 1. |
 
 For both native versions check the rollback-format header, application
 and user versions, table and explicit index names, engine, app, revision,
@@ -94,6 +94,8 @@ read each of the 14 tables in rowid order with an independent row limit.
   and [settlement](https://github.com/wharfie/wharfie/blob/d2faf42bcd7ab88e29724852843a675140f4bc32/engines/blood/transitions/lib/evidence.blood).
   Compare the sole transcript BLOB byte-for-byte, including both lengths,
   and check private exit JSON, raw digest and all three evidence digests.
+  Independently match the canonical `attempts.settlement` projection.
+  Require SQL NULL in that column on abandonment.
 * **Live ABANDONED:** for `effect-request` and `effect-request-failed`,
   compare the physical suffix to the prescribed pair. Expect no work,
   timer, output or settlement. Check the private columns even when omitted
@@ -116,7 +118,8 @@ At dead-owner `confirm-finish`, [the observer](CUTS.md#private-files)
 requires linked evidence. For `user.wharfie.guard`, bind the PID, lengths,
 status, digest and physical EOF and group-exit facts to the original
 transcript. `groupExited` records physical exit. Withholding the `group`
-confirmation can make `eligible` false while preserving the physical proof.
+confirmation must set both `group` and `eligible` false while preserving
+the physical proof. The ordinary clean finish requires both flags true.
 The independent process observations are still required.
 
 ## Hosted integration for #491
