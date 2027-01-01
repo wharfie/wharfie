@@ -22,7 +22,7 @@ or generation fail. No rounding, wrapping, clipping, eviction or splitting.
 | Canonical selected request | 983,040 | `{input,caller:{metadata}}`, vary either selected value or metadata. Initial `LIMIT`; successor below. |
 | Canonical whole signal output | 983,040 | `{schemaVersion:1,kind:"workflowOutput",value}`. `LIMIT` before retaining **any** delivery. |
 | Confirmed document | 67,108,864 | Render the whole escaped document before LF, including repeated final result. `INTEGRITY`, zero stdout. Other redacted replies ≤65,536 before LF. |
-| Timer sum / timed STARTED sum | 9,007,199,254,740,991 | Choose safe operands separately. Initial timer `LIMIT`; later timer below. Deadline overflow rejects STARTED with no release. |
+| Timer sum / timed STARTED sum | 9,007,199,254,740,991 | Choose safe operands separately. Initial timer `LIMIT`; later timer below. [Deadline overflow](operator.md#dispatch-stops) rejects STARTED before app release. |
 
 For payload trials replace a single JSON token **in bytes** in each of:
 literal selector, mapper input, caller metadata member, signal file, start
@@ -34,6 +34,17 @@ use 64 distinct successful activities selecting small literals. Fill the
 first 63 results up to 1,040,000 ASCII bytes each and solve for the last
 result **twice**, using one earlier byte for parity. All actual frames fit.
 Test escaped text that fits before rendering but exceeds the rendered cap.
+
+In an actual `completed` frame put 116,000 literal `1e-6,` tokens then
+one quoted string in the result array. With `x` fill of length `n−1,044,004`
+the canonical **value** occupies exactly n bytes (`0.000001,` per number).
+Check all three neighbors of 1 MiB through the framed stdout verifier.
+Separately, an array of 120,000 such numbers without the string is 600,001
+raw bytes but 1,080,001 canonical bytes. Reject this fitting physical frame
+as an invalid attempt, not a successful predecessor or successor overflow.
+For result depth, 63/64/65 nested arrays go through the same verifier.
+With 126/127/128 arrays in a completed frame the document depth is
+127/128/129: two authored refusals then a decoder refusal.
 
 ## Ordinary wire and logs
 
@@ -63,6 +74,14 @@ recheck and return exact retained entry even after settlement. Changed
 duplicate, fresh stale append, corrupt prefix or sink rejection: no ACK,
 no second entry. Previously retained entries survive uncertainty. A stale
 reporter cannot append merely because the guard can retain a transcript.
+Under [0022](../../../docs/architecture/decisions/0022-durable-activity-log-append.md#acknowledgement-follows-the-selected-host-sink),
+definitive sink rejection **fails the physical attempt**. Even with a clean
+terminal and group exit: no settlement, no successor, retain the accepted
+log prefix, abandon begun work to BLOCKED/UNCERTAIN with its hold. Reject
+the same evidence on reconciliation. Never convert this into an application
+failure. An unknown append outcome requires exact durable readback; only a
+verified committed append can satisfy that gap. Late ACKs cannot cure a
+definitive rejection. Check this on normal and cancellation cleanup logs.
 
 ## Six continuation trials
 
@@ -80,11 +99,13 @@ event when it creates the timer, never from subsequent replay time.
   request bound. For a large **unselected** result choose small `next`
   literal instead: retain both, do not fail.
 * Time: start at `MAX−10`, consume at `MAX−5`, use delays 4/5/6. A preceding
-  timer of delay 5 is exactly due. A signal is currently expected. For
+  timer of delay 5 is exactly due. Repeat firing one ms late with the
+  earlier schedule shifted one ms back. A signal is currently expected. For
   activity use untimed work. Initial admission separately tries the same
   sums before there is a predecessor. Never create a run on initial failure.
-* Two passing neighbors: one new READY request or WAITING timer, its exact
-  row and advanced cursor, no terminal. Failure: one atomic event decision
+* Two passing neighbors: one new READY request (or the combined form below)
+  or WAITING timer with `scheduledAt` equal to the predecessor event's
+  observation; exact row and advanced cursor, no terminal. Failure: one atomic event decision
   with exact earlier prefix **plus** successful `p` output; cursor stays at
   `p`, run FAILED. No invocation, timer, wait, row, release or physical
   entry for `next`. Remove old work; preserve accepted receipt, holds as
@@ -96,13 +117,30 @@ event when it creates the timer, never from subsequent replay time.
 | timer | fired once, original scheduledAt/dueAt and actual firedAt | TIMER_SUCCESSOR_FAILED | `workflow-timer-successor-failed` |
 | signal | delivery ACCEPTED, wait CONSUMED, exact value | SIGNAL_SUCCESSOR_FAILED | `workflow-signal-successor-failed` |
 
+For a fired timer followed by a fitting activity, require **both** judging
+controls with identical timer output and selected request. Let H be the
+pre-fire head. A separate commit ends at H+1 `TIMER_FIRED`, READY,
+RUNNING/RUNNABLE, ACTIVITY_RUNNABLE, generation 0, no attempt or hold,
+one ACTIVITY locator at H+1. The permitted combined commit has the same
+event, then H+2 `CLAIMED`, H+3 `STARTED` in that transaction, STARTED,
+RUNNING/RUNNING, ACTIVITY_RUNNING, generation 1, the new attempt, start
+binding, fence and declared hold, one RECOVERY locator at H+3. Only after
+commit may the program run. No visible intermediate prefix is required
+for the combined form. Require `dueAt ≤ firedAt ≤ startedAt`; no other
+event may intervene. Overflow at fire permits **only** H+1, no claim.
+
 [successors.raw](successors.raw) gives the fixed rows in order: source,
 settlement path, retained status, attempt or delivery status (`-` for
 timer), disposition and code. Apply each to both causes. The hosted
 controls use a `first` step with output `0`, empty metadata, `p` as above
 (`"go"` for a signal) and `next`. They check the actual selector in a
-validated plan and rehash the retained output. Remove those bytes or append
-one space under the old digest; neither permits an overflow decision.
+validated plan and rehash the retained output. Use the independently
+retained `observedAtUnixMs` of `COMPLETED`, `RECONCILED`, `TIMER_FIRED` or
+`SIGNAL_ACCEPTED`, never frame arrival, abandonment or a caller's clock.
+Check timer `scheduledAt` against entry, `dueAt` against checked addition,
+and `firedAt` **equal** to the fire event time. Mutate each separately,
+even with a matching new digest and prefix. Remove output bytes or append
+one space under the old digest; none permits an overflow decision.
 
 Confirmed terminal is exactly `{type:"failed",error:{name:"WorkflowError",
 code,message:"Cannot materialize successor.",details:{stepId:"next"}}}`

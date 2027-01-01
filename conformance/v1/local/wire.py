@@ -44,6 +44,12 @@ def mapper(stream):
     keys(body["caller"], "metadata")
     authored(body["input"])
     require(type(authored(body["caller"]["metadata"])) is dict, "metadata")
+    return body
+
+
+def result_value(value):
+    require(len(canonical(authored(value))) <= 1048576, "result-value")
+    return value
 
 
 def size512(value):
@@ -70,7 +76,7 @@ def component(body, attempt):
                 "log")
     elif kind == "completed":
         keys(body, common + "result")
-        authored(body["result"])
+        result_value(body["result"])
     else:
         require(kind in ("failed", "cancelled", "deadline-exceeded", "protocol-failed"), "type")
         keys(body, common + "error")
@@ -84,7 +90,7 @@ def log_budget(logs):
     require(sum(len(canonical(log)) for log in logs) <= 8388608, "log-bytes")
 
 
-def stdout(stream, attempt):
+def stdout(stream, attempt, *, logs_out=None):
     packets = list(bodies(stream))
     require(len(packets) <= 257, "stdout-count")
     require(sum(map(len, packets)) <= 9437184, "stdout-bytes")
@@ -101,6 +107,8 @@ def stdout(stream, attempt):
             terminal = body
     log_budget(logs)
     require(terminal is not None, "missing-terminal")
+    if logs_out is not None:
+        logs_out.extend(logs)
     return terminal
 
 
@@ -181,6 +189,24 @@ def check_wire(ids):
         require(stdout(frame(raw), attempt)["result"] == decode(raw)["result"], "result-value")
 
     triplet(1048576, "frame-size", completed)
+
+    # A compact numeric spelling can fit on the wire even though the
+    # canonical *result* expands past the storage ceiling. All four raw
+    # frames are legal sizes, including the three exact canonical neighbors.
+    left, right = canonical(dict(result, result=None)).split(b"null")
+
+    def expanded(value, size):
+        packet = frame(left + value + right)
+        require(len(packet) - 4 < 1048576, "expansion-frame")
+        require(len(canonical(only(packet)["result"])) == size, "expansion-size")
+        stdout(packet, attempt)
+
+    def numeric(n):
+        # Each canonical "0.000001," is nine bytes; add ["" ] without space.
+        expanded(b"[" + b"1e-6," * 116000 + b'"' + b"x" * (n - 1044004) + b'"]', n)
+
+    triplet(1048576, "result-value", numeric)
+    rejects("result-value", expanded, b"[" + b"1e-6," * 119999 + b"1e-6]", 1080001)
     for code, data in [
         ("frame-size", frame(b"")), ("frame-size", b"\xff" * 4),
         ("short-header", encoded[:3]), ("short-body", encoded[:-1]),

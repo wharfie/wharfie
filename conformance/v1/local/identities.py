@@ -72,20 +72,18 @@ def chain(descriptor, workflow, request, direct=None):
                   revisionId=rev, activityId="save")
         for g in (1, 2):
             add("attempt", f"direct-attempt-{g}", runId=manual, invocationId=inv, generation=g)
-    else:
-        rows.append(answer("codec", "codec", decode((M1 / "vectors/order.raw").read_bytes())))
     return rows
 
 
-def inherited(matrix):
+def inherited():
     vectors = M1 / "vectors"
     descriptor = decode((M1 / "descriptor.json").read_bytes())
     rows = chain(descriptor, "check", "check")
-    if matrix:
-        rows.append(answer("codec", "escapes", decode((vectors / "escapes.raw").read_bytes())))
+    for name, source in (("codec", "order"), ("escapes", "escapes")):
+        rows.append(answer("codec", name, decode((vectors / (source + ".raw")).read_bytes())))
     expected = decode((vectors / "ids.json").read_bytes())
-    require(expected == dict(algorithm="sha256", separatorHex="00",
-                             vectors=[row for row, _ in rows]), "m1-ids")
+    require(len(rows) == 13 and expected == dict(algorithm="sha256", separatorHex="00",
+                                                 vectors=[row for row, _ in rows]), "m1-ids")
     require((vectors / "canonical.raw").read_bytes() == b"".join(
         raw + b"\n" for _, raw in rows), "m1-preimages")
 
@@ -96,12 +94,12 @@ def compare(descriptor, answers):
         f"{r['name']} {r['domain']} {r['sha256']} {r['id']} ".encode() + raw + b"\n"
         for r, raw in rows
     )
-    require(expected == answers, "lock-link")
+    require(len(rows) == 14 and expected == answers, "lock-link")
     return {r["name"]: r["id"] for r, _ in rows}
 
 
-def check_ids(matrix):
-    inherited(matrix)
+def check_ids():
+    inherited()
     raw = (LOCAL / "descriptor.raw").read_bytes()
     descriptor = decode(raw)
     require(raw == canonical(descriptor) + b"\n", "descriptor-bytes")

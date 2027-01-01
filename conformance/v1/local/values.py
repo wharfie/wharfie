@@ -154,18 +154,19 @@ def check_descriptor():
     triplet(268435456, "file-size", stage)
 
 
-def check_values(matrix):
+def spellings():
     invalid = {
         "duplicate": "duplicate", "exponent": "unsafe", "high-surrogate": "surrogate",
         "low-surrogate": "surrogate", "negative-zero": "negative-zero",
         "non-bmp-duplicate": "duplicate", "overflow": "unsafe", "rounded": "rounded",
         "trailing": "syntax", "unsafe": "unsafe", "utf8": "utf8",
+        "bom": "syntax", "underflow": "rounded",
     }
     folder = M1 / "vectors/reject"
-    if matrix:
-        invalid.update(bom="syntax", underflow="rounded")
     require({p.stem for p in folder.glob("*.raw")} == invalid.keys(), "negative-set")
     require((folder / "utf8.raw").read_bytes() == b'"\xc3("\n', "utf8-bytes")
+    require((folder / "bom.raw").read_bytes().startswith(b"\xef\xbb\xbf"), "bom-bytes")
+    require((folder / "underflow.raw").read_bytes().strip() == b"1e-400", "underflow-bytes")
     errors = [(reason, (folder / (key + ".raw")).read_bytes()) for key, reason in invalid.items()]
     for line in (LOCAL / "rejected.raw").read_bytes().splitlines():
         reason, raw = line.split(b" ", 1)
@@ -173,38 +174,8 @@ def check_values(matrix):
     accepted = [line.split(b" ", 1) for line in (LOCAL / "accepted.raw").read_bytes().splitlines()]
     require(len(accepted) == 4 and len(errors) == len(invalid) + 15, "raw-inventory")
 
-    # Surround the original bytes, including invalid UTF-8. None of these
-    # lexical probes may 'pass' just through rejecting a surrounding schema.
-    for path in ("", "contract.workflows.w.steps.0.input.value", "input", "caller.metadata.m",
-                 "fields.m", "result", "error.details.m", "value", "outputs.0.value"):
-        fields = path.split(".") if path else []
-        outer = None
-        for key in reversed(fields):
-            outer = [outer] if key == "0" else {key: outer}
-        left, right = canonical(outer).split(b"null")
-        for token, expected in accepted:
-            actual = decode(left + token + right)
-            for key in fields:
-                actual = actual[0] if key == "0" else actual[key]
-            require(canonical(actual) == expected, "canonical-value")
-        for reason, token in errors:
-            rejects(reason, decode, left + token + right)
-
-    def nested(n):
-        return b"[" * n + b"0" + b"]" * n
-
-    for field in ("input", "metadata", "fields", "details", "value", "result", "signal"):
-        def payload(n):
-            raw = nested(n)
-            if field in ("metadata", "fields", "details"):
-                raw = b'{"k":' + nested(n - 1) + b"}"
-            authored(decode(b'{"' + field.encode() + b'":' + raw + b"}")[field])
-
-        triplet(64, "authored-depth", payload)
-
-    def document(n):
-        return decode(b'{"result":' + nested(n - 1) + b"}")["result"]
-
-    triplet(128, "document-depth", document)
-    for n in (127, 128):
-        rejects("authored-depth", authored, document(n))
+    # U+2028 in the last answer is data, not a line separator.
+    answers = (M1 / "vectors/canonical.raw").read_bytes().split(b"\n")
+    for index, name in enumerate(("order", "escapes"), 11):
+        accepted.append(((M1 / f"vectors/{name}.raw").read_bytes(), answers[index]))
+    return accepted, errors
