@@ -175,6 +175,13 @@ Keep builder evidence separate from the review verdict and grade.
 
 Release a permit exactly once on proven non-send or validated terminal
 release. Neither elapsed time nor absence from `ssh list` proves a non-send.
+An SSH `result` error with `recovery` is outstanding even before transfer
+(including exit 1 from older clients). New v2 clients exit 3 here. A generic
+error, missing `recorded` event or driver crash can straddle publication:
+join the sender, compare `ssh list` to the dispatcher even on failed grants,
+and recover by original ID. A listed recording still needs inspect or an
+explicit cancel fence, even when dispatcher status says settled. Keep any
+discrepancy visible to the owner and block retirement until reconciled.
 Bound foreground recovery; keep unresolved work visible after review finish.
 Preserve control through settlement and retention, clean private staging
 when no sender needs it, and retain the existing dirty/ignored and bundle

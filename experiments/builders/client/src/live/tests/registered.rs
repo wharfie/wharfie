@@ -270,6 +270,44 @@ fn busy_settles_once_even_if_the_submission_reply_was_lost() {
 }
 
 #[test]
+fn interrupted_pruning_stays_visible_until_the_same_winner_is_reconciled() {
+    let t = Trial::new(false);
+    t.register_marginal(false);
+    let (job, _) = t.review("prune", None).unwrap();
+    let busy = t.exchange(&job, "submit", "busy", &mut false).unwrap();
+    let blobs = job.path.join("blobs");
+    let saved = job.path.join("saved");
+    fs::rename(&blobs, &saved).unwrap();
+    fs::write(&blobs, b"blocked cleanup").unwrap();
+    assert!(job.remember(&busy).is_err());
+    assert!(!job.path.join("settled").exists());
+    fs::remove_file(&blobs).unwrap();
+    fs::rename(&saved, &blobs).unwrap();
+    let mut conflict = busy.clone();
+    conflict["state"] = json!("cancelled");
+    for legacy in [false, true] {
+        if legacy {
+            fs::rename(job.path.join("settling"), job.path.join("settled")).unwrap();
+        }
+        let reopened = Job::load(&t.state, "prune").unwrap();
+        assert!(reopened.remember(&conflict).is_err());
+        assert!(blobs.is_dir());
+        assert_eq!(store::outstanding(&t.state).unwrap()["jobs"][0]["attempt"], busy["attempt"]);
+    }
+    for _ in 0..2 {
+        let (retry, new) = t.review("prune", None).unwrap();
+        assert!(!new);
+        let row = waiter("check").drive(&retry, new, |job, op, _, sent| {
+            assert_eq!(op, "inspect");
+            t.exchange(job, op, "revoked", sent)
+        }).unwrap();
+        assert_eq!(row["attempt"], busy["attempt"]);
+        assert!(!blobs.exists());
+        assert_eq!(store::outstanding(&t.state).unwrap()["jobs"], json!([]));
+    }
+}
+
+#[test]
 fn a_known_admission_cannot_turn_into_a_capacity_refusal_after_restart() {
     let t = Trial::new(false);
     t.register_marginal(false);

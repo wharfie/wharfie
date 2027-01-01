@@ -192,7 +192,10 @@ its backups. Each `job-…` contains the original registration, ID and hashes
 in `record`, the exact `request`, and staged `blobs/`. `attempt`, `cancelled`
 and `settled` are durable markers. Protocol 2 also binds the first known
 `deadline` to distinguish a refusal from an admitted attempt after restart.
-A validated settlement prunes local blobs, retaining recovery metadata.
+A validated settlement binds the winner in `settling`, prunes local blobs,
+then commits `settled`. `ssh list` includes interrupted pruning, including
+old `settled` records with remaining blobs. Repeat `ssh inspect` on the
+original ID to validate the same winner and finish cleanup.
 `stage-…` directories left by a crash
 can contain source; remove abandoned ones only when all clients have
 stopped. Never clear a job to reuse an ID or reset the service ledger.
@@ -239,7 +242,7 @@ image, submission, attempt, seed and actual Cargo observations.
 | --- | --- |
 | 0 | `complete`, one release, `success`, Cargo `exit_code: 0`, app `fresh: false`. |
 | 2 | `complete`, one release, `compile-error`, Cargo `exit_code: 101`, `fresh: null`, mapped errors. |
-| 3 | Unresolved, interrupted, or lost/unverified exchange after possible submission. |
+| 3 | Unresolved, interrupted, or lost/unverified exchange. Includes protocol 2 pre-transfer failure after recording. |
 | 1 | Refusal, cancellation, expiry, missing live receipt or other failure. |
 
 For inspect/cancel, 0 means a validated known row, **not a check pass**;

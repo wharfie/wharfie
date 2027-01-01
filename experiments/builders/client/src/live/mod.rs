@@ -196,7 +196,9 @@ fn operate(job: Job, action: &'static str, new: bool, json: bool) -> Result<i32>
     let mut wait = Wait {
         action,
         json,
-        uncertain: !new,
+        // A published v2 recording needs reconciliation even if SSH
+        // never starts. Only a validated terminal row settles that ID.
+        uncertain: !new || job.plan.project.is_some(),
         attempt: None,
     };
     let result = wait.drive(&job, new, transport::request);

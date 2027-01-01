@@ -245,17 +245,29 @@ impl Job {
                 "attempt":attempt, "digest":self.record.digest, "submission":self.record.submission,
                 "state":row["state"], "outcome":row["outcome"], "deadline":row["deadline"]
             });
-            durable(&settled, &serde_json::to_vec(&summary)?).context("conflicting settlement")?;
+            let bytes = serde_json::to_vec(&summary)?;
+            // Bind the winner before any destructive step, including when
+            // repairing an older client's marker-before-prune crash.
+            if exists(&settled)? {
+                ensure!(read(&settled)? == bytes, "conflicting settlement");
+            } else {
+                durable(&self.path.join("settling"), &bytes).context("conflicting settlement")?;
+            }
             let blobs = self.path.join("blobs");
-            if let Err(e) = fs::remove_dir_all(blobs) {
+            if let Err(e) = fs::remove_dir_all(&blobs) {
                 ensure!(
                     e.kind() == ErrorKind::NotFound,
                     "cannot prune settled blobs"
                 );
             }
+            ensure!(!exists(&blobs)?, "incomplete blob removal");
             sync(&self.path)?;
+            durable(&settled, &bytes).context("conflicting settlement")?;
         } else {
-            ensure!(!exists(&settled)?, "stale nonterminal response");
+            ensure!(
+                !exists(&settled)? && !exists(&self.path.join("settling"))?,
+                "stale nonterminal response"
+            );
         }
         Ok(())
     }
@@ -267,7 +279,7 @@ pub fn outstanding(state: &Path) -> Result<Value> {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with("job-") {
             let job = Job::load_dir(entry.path(), None)?;
-            if !exists(&job.path.join("settled"))? {
+            if !exists(&job.path.join("settled"))? || exists(&job.path.join("blobs"))? {
                 jobs.push(json!({
                     "submission":job.record.submission, "digest":job.record.digest,
                     "placement":job.plan.placement, "attempt":job.attempt()?,
