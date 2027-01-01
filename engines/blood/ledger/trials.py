@@ -582,9 +582,16 @@ def owners(f):
         f.receipt(unchanged(f, root, "inspect", name=name), name=name, epoch=epoch, state=state)
         f.receipt(unchanged(f, root, "start", name=name, path=f.q), True, name=name)
         unchanged(f, root, "start", name=name, path=f.p, error="CONFLICT")
+        if state == "ACTIVE":
+            first, path = min((ids(f.d, n), p) for n, p in (("check", f.p), (name, f.q)))
+            _, _, run, plan, cont, invocation = first
+            selected = digest(encode(dict(path=path)).encode())
+            assert unchanged(f, root, "ready") == f"{run} 1 {cont} {invocation} {plan} capture capture {selected}\n".encode()
+        else:
+            unchanged(f, root, "ready", error="STALE_EPOCH")
 
     retained("ACTIVE", 2, session)
-    print("Fresh live commit: exact private receipt/ADMITTED/session equality, unchanged ACTIVE 2")
+    print("Fresh live commit: exact private receipt/ADMITTED/session equality, unchanged ACTIVE 2, indexed READY candidate")
     with paused(f, root, "before-writer", "before-writer", epoch=2, name="late") as p:
         directory_lock(root, held=False)
         assert f.call(root, "draining") == b"draining 2\n"

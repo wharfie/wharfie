@@ -64,7 +64,7 @@ priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate
 }
 
 priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Option<i64>) needs { ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
-    let store = ledger.open(root, app, mode != "inspect" && mode != "audit")?
+    let store = ledger.open(root, app, mode != "inspect" && mode != "audit" && mode != "ready")?
     defer { ledger.close(store) }
     let view = ledger.inspect(store, app, name)?
     if mode == "inspect" {
@@ -75,6 +75,10 @@ priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Opt
         // Only for the private observer, never printed in Actions.
         let digest = if view.owner.state == "IDLE" { "null" } else { codec.sha256_hex(view.owner.session) }
         std.sys.Stdio.write_out("${view.admission_epoch} ${view.admission_digest} $digest\n")?
+    } else if mode == "ready" {
+        let next = ledger.ready(store, app, view.owner)?
+        let selected = codec.sha256_hex(next.selected_json)
+        std.sys.Stdio.write_out("${next.head.run_id} ${next.head.sequence} ${next.head.continuation_id} ${next.head.invocation_id} ${next.plan_id} ${next.step_id} ${next.activity_id} $selected\n")?
     } else if mode == "acquire" {
         let token = ledger.acquire(store, app, view.owner, expected)?
         std.sys.Stdio.write_out("acquired ${token.epoch}\n")?
