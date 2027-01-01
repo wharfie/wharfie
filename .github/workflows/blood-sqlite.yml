@@ -1,0 +1,92 @@
+name: Blood SQLite
+
+on:
+  push:
+    branches: ['master']
+    paths:
+      - '.github/workflows/blood-sqlite.yml'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'experiments/blood-runtime/storage/**'
+  pull_request:
+    paths:
+      - '.github/workflows/blood-sqlite.yml'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'experiments/blood-runtime/storage/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-sqlite-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  cold:
+    name: Blood SQLite / cold ${{ matrix.copy }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Prepare LLVM linker and syscall tracer
+        run: |
+          echo "INSTALL=$RUNNER_TEMP/blood-${{ matrix.copy }}" >> "$GITHUB_ENV"
+          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]] || ! command -v strace; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld-18 strace
+          fi
+      - name: Verify archive and run a native Blood executable
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          echo "source=$HEAD_SHA runner=$ImageVersion"
+          bash experiments/blood-runtime/toolchain/verify.sh "$INSTALL"
+      - name: Link the upstream SQLite amalgamation into Blood
+        run: bash experiments/blood-runtime/storage/build.sh "$INSTALL"
+      - name: Run offline with only the glibc loader and libc
+        run: bash experiments/blood-runtime/storage/relocate.sh "$INSTALL"
+      - name: Two writers, hot journal, commit cuts and fresh reopens
+        shell: bash
+        run: |
+          /usr/bin/time -v python3 -I experiments/blood-runtime/storage/trials.py "$INSTALL/host" |
+            tee "$INSTALL/trials.log"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: blood-cold-${{ matrix.copy }}
+          path: |
+            ${{ env.INSTALL }}/digests
+            ${{ env.INSTALL }}/*.trace/argv.*
+            ${{ env.INSTALL }}/*.trace/compiled.*
+            ${{ env.INSTALL }}/*.trace/link.map
+            ${{ env.INSTALL }}/*.trace/link.args
+            ${{ env.INSTALL }}/*.trace/rosetta.sections
+            ${{ env.INSTALL }}/*.trace/recipe
+            ${{ env.INSTALL }}/bindings.out
+            ${{ env.INSTALL }}/sync/calls
+            ${{ env.INSTALL }}/trials.log
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    name: Blood SQLite / compare cold builds
+    needs: cold
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: blood-cold-*
+      - run: |
+          cat blood-cold-{1,2}/digests
+          for build in probe host; do
+            diff -u blood-cold-{1,2}/"$build.trace/recipe"
+          done
+          diff -u blood-cold-{1,2}/digests
