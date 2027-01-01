@@ -23,6 +23,7 @@
       "processVersion": 1,
       "protocolVersion": 1,
       "observationVersion": 1,
+      "verificationVersion": 1,
       "required": [
         "descriptor-01",
         "identity-01",
@@ -46,7 +47,9 @@
         "duplicate-entry",
         "reset-timer",
         "forged-replay",
-        "same-wrong-answer"
+        "same-wrong-answer",
+        "accept-all",
+        "reject-all"
       ]
     },
     "local.v1": {

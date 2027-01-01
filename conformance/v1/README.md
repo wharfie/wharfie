@@ -17,7 +17,8 @@ reviewing the contract, never by adopting an implementation's answer.
 ## Qualification unit
 
 `suiteVersion` versions this bundle. Version the descriptor, operator, process,
-Activity Protocol and test observation formats independently. Pin the Git
+Activity Protocol, test observation and [verification-only](observations.md#verification-only-v1)
+formats independently. Pin the Git
 commit **and** first-proof suite SHA-256. The exact membership is the
 registry's `suiteFiles` (including the registry itself) plus every tracked
 file recursively in `vectors/`. No other inputs: `guest/`, `qualification/`

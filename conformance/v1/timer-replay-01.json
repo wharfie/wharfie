@@ -81,6 +81,26 @@
     "COMPLETED"
   ],
   "entries": ["capture", "verify"],
+  "verification": {
+    "case": "evidence-pair-01",
+    "verificationVersion": 1,
+    "operation": "verify-only",
+    "trial": "before",
+    "boundary": "capture-before-cleanup",
+    "maxTranscriptBytes": 2097160,
+    "maxControlBytes": 65536,
+    "matching-proof": {
+      "status": "VERIFIED",
+      "assertion": "evidence-match",
+      "mutant": "reject-all"
+    },
+    "foreign-proof": {
+      "status": "REJECTED",
+      "reason": "START_MISMATCH",
+      "assertion": "evidence-foreign",
+      "mutant": "accept-all"
+    }
+  },
   "negative": {
     "case": "lost-start-01",
     "name": "lost-start",

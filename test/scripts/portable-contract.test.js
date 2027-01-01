@@ -33,9 +33,9 @@ describe('portable contract data', () => {
       { capabilities: [...contract.capabilities, 'signals'] },
       { workflows: { check: { steps: [] } } },
     ]) {
-      expect(valid({ ...descriptor, contract: { ...contract, ...extra } })).toBe(
-        false,
-      );
+      expect(
+        valid({ ...descriptor, contract: { ...contract, ...extra } }),
+      ).toBe(false);
     }
     expect(valid({ ...descriptor, engine: 'node' })).toBe(false);
     expect(valid({ ...descriptor, descriptorVersion: 2 })).toBe(false);
@@ -108,7 +108,9 @@ describe('portable contract data', () => {
       kind: 'portableRevision',
       schemaVersion: 1,
     });
-    expect(values[1].definition).toEqual(contract.workflows[fixture.workflowId]);
+    expect(values[1].definition).toEqual(
+      contract.workflows[fixture.workflowId],
+    );
     expect(values[1].revisionId).toBe(vectors[0].id);
     expect(values[2].idempotencyKey).toBe(fixture.name);
     for (const i of [3, 6, 7, 8]) {
@@ -137,6 +139,33 @@ describe('portable contract data', () => {
         bytes: Buffer.byteLength(text),
         sha256: hash(text).toString('hex'),
       });
+    }
+  });
+
+  it('pairs the same captured proof with opposite verifier controls', () => {
+    const proof = fixture.verification;
+    const profile = registry.profiles[fixture.profile];
+    expect(proof.verificationVersion).toBe(profile.verificationVersion);
+    expect(fixture.trials).toContain(proof.trial);
+    expect(proof.maxTranscriptBytes).toBe(2 * (4 + 1048576));
+    expect(fixture.negative.actions.slice(-4)).toEqual([
+      'matching-proof',
+      'foreign-proof',
+      'inspect-blocked',
+      'output',
+    ]);
+    expect(proof['matching-proof']).toMatchObject({
+      status: 'VERIFIED',
+      mutant: 'reject-all',
+    });
+    expect(proof['foreign-proof']).toMatchObject({
+      status: 'REJECTED',
+      reason: 'START_MISMATCH',
+      mutant: 'accept-all',
+    });
+    for (const key of ['matching-proof', 'foreign-proof']) {
+      expect(profile.judgeControls).toContain(proof[key].mutant);
+      expect(read('observations.md')).toContain(proof[key].assertion);
     }
   });
 

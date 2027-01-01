@@ -68,9 +68,9 @@ describe('Node orchestration review', () => {
 
   it('includes code outside src and leaves documentation alone', () => {
     expect(() => route(['sdk/js/index.ts'], '')).toThrow(/Behavior/);
-    expect(() => route(['scripts/helper.js'], 'Node-Behavior: feature')).toThrow(
-      /engines/,
-    );
+    expect(() =>
+      route(['scripts/helper.js'], 'Node-Behavior: feature'),
+    ).toThrow(/engines/);
     expect(route(['PROJECT.md'], '')).toContain('outside');
   });
 });

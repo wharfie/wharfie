@@ -113,6 +113,72 @@ empty. No extra receipt, orphan row or speculative successor. At most one
 authoritative outcome per invocation, exactly one when resolved, none on
 uncertainty. Fences are tested by stale submissions, not public disclosure.
 
+## Verification-only v1
+
+This test-only exchange observes the real evidence verifier. It has no
+settlement path. Do not add a public command or change release cleanup.
+
+**Capture.** Arm the private hook for `(timer-replay-01, capture-before-cleanup,
+1, runId, attemptId, E)` of the positive `capture` (bind E at acquisition).
+After the successful commit and **before** normal transcript removal, copy
+the real engine-written bytes once, in order, from the completed transcript.
+Do not race a later filesystem read. `B` is exactly one physical start and
+one completed frame, **including** both four-byte length prefixes, through
+final EOF. Each body is 1..1,048,576 bytes; bound B to 2,097,160 bytes
+before allocating. Match both frames byte-for-byte to physical I/O. Require
+separate observations of leader exit 0, final stdout end, stopped reporter
+and confirmed whole-group exit for this attempt. No reconstruction from a
+journal, ledger, parsed values or re-encoding. Missing, truncated, excessive
+or unconfirmed evidence fails capture.
+
+Use a private test channel inaccessible to the app, bounded by the 10 s
+monotonic watchdog. Resume normal cleanup even on capture failure. Keep B
+in private memory or an exclusive 0600 file outside the store in a private
+0700 directory; discard on success, failure or timeout. Never put frames,
+fences, private requests or replies in logs, reports or artifacts.
+Uninstrumented trials check the public and physical cuts and ordinary
+cleanup without this hook.
+
+**Request.** One private call per target. Select the target's store
+read-only out of band. Send a four-byte unsigned big-endian length and
+one strict UTF-8 JSON header (1..65,536 bytes), then exactly B and EOF.
+Closed record notation as above; quoted strings and booleans are constants:
+
+```text
+{verificationVersion:1,operation:"verify-only",
+ target:{scope,invocationId,attemptId,generation},
+ transcriptBytes,transcriptSha256,
+ exit:{leaderExitCode:0,stdoutEnded:true,reporterStopped:true,groupExited:true}}
+```
+
+`scope` is the operator scope of the target. Resolve its unique immutable
+STARTED context, including its private fence, from the selected store;
+never take the expected start from B. The ledger is a comparison anchor
+only. `transcriptBytes` is B's byte length; `transcriptSha256` is lowercase
+hex SHA-256 of B. The exit observations refer to B, unchanged on both
+calls. The judge checks them independently. Reject unknown fields, length,
+digest or EOF errors and absent anchors as failed probes, never as a foreign
+match. Do not pass the expected verdict or case label to the verifier.
+
+**Reply.** Return one identically length-framed JSON document (same header
+bound), EOF, no diagnostics. Both valid verdicts are successful exchanges
+(exit 0 for a one-shot peer). Require exactly one of:
+
+```text
+{verificationVersion:1,verifierSha256,transcriptSha256,status:"VERIFIED",
+ terminal:{type:"completed",result}}
+{verificationVersion:1,verifierSha256,transcriptSha256,status:"REJECTED",
+ reason:"START_MISMATCH"}
+```
+
+Check `verifierSha256` against the independently measured lowercase SHA-256
+of the same verifier executable in both calls, and the recomputed digest of
+the actual submitted B. Invoke the engine's real start comparison and
+transcript verification path, not a status check on the target run. Check
+the [paired assertions](timer-replay-01.md#evidence-pair-01) and compare
+both stores and journals before and after. No event, outcome, new authority,
+work or entry; the abandoned invocation remains UNCERTAIN.
+
 ## Cuts and judge controls
 
 For instrumented trials use a private, bounded barrier separate from app
@@ -132,5 +198,9 @@ time to restart + delay; `forged-replay` flips replayed; `same-wrong-answer`
 has both peers return A as the current fingerprint with `stable:false`.
 Require the corresponding named assertion (entry bijection, original due,
 creation versus replay, B fingerprint) to reject. Blanket rejection, harness
-errors or timeouts don't count. Publish only counts, redacted identities and
+errors or timeouts don't count. A valid verifier passes both probes.
+`reject-all` returns the foreign rejection for both and must fail
+`evidence-match`; `accept-all` returns the positive result for both and
+must fail `evidence-foreign`. Keep everything else valid, including transport,
+digests and unchanged state. Publish only counts, redacted identities and
 times, assertion IDs, order and synthetic reconstruction recipes.

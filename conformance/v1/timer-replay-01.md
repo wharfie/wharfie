@@ -99,17 +99,18 @@ entry and committed start, no resend or automatic second attempt.
 ### Evidence-pair-01
 
 Use the **same engine evidence verifier**, version and build for both
-read-only test calls. Keep the successful trial's actual host-owned
-capture transcript (start and component frames, exact bytes and order)
-and independent confirmation of leader exit 0, stdout end, stopped
-reporter and whole-group exit. Preserve this private evidence unchanged.
+read-only calls. Use the [private verification protocol](observations.md#verification-only-v1)
+and manifest `verification` fields. Arm `capture-before-cleanup` before
+launching the successful instrumented `before` worker. Preserve the exact
+positive evidence through both probes. Pair it with the **after-entry**
+lost start using the same build, revision and delay in a different root.
 
 1. `matching-proof`: supply that evidence against the positive capture's
-   exact persisted start. Require `VERIFIED`, terminal completed, result
+   exact persisted start. Require `evidence-match`: `VERIFIED`, terminal completed, result
    `A(P)` for the **positive** path. Check immutable revision, run, invocation,
    attempt, generation, private fence, input, caller and the full transcript.
 2. `foreign-proof`: change only the expected start context to the abandoned
-   capture from `lost-start-01`. Require `REJECTED` with `START_MISMATCH`
+   capture from `lost-start-01`. Require `evidence-foreign`: `REJECTED` with `START_MISMATCH`
    from that verifier. Verify the same transcript digest and verifier
    identity on both calls. A dispatch stub, missing verifier, blanket
    refusal, `UNSUPPORTED`, timeout or malformed evidence fails the pair.

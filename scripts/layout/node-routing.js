@@ -4,7 +4,8 @@ import { pathToFileURL } from 'node:url';
 
 // Paths require an explanation; they cannot prove what the patch does.
 // Only the transport seam inside a frozen tree can claim adapter-only scope.
-const frozen = /^src\/(?:ledger|application-state|storage|service|execution)\//u;
+const frozen =
+  /^src\/(?:ledger|application-state|storage|service|execution)\//u;
 const transport = /^src\/execution\/activities\//u;
 const shared = /^(?:src\/|bin\/|packages\/|package(?:-lock)?\.json$)/u;
 const nodeSource = /^(?!(?:test|scripts|docs|conformance)\/).+\.[cm]?[jt]s$/u;
@@ -45,7 +46,9 @@ export function nodeRoute(paths, body, base, testSource) {
 
   const route = requireField('Behavior');
   if (route !== 'maintenance' && route !== 'adapter-only')
-    throw new Error('Route new orchestration to the contract and both engines.');
+    throw new Error(
+      'Route new orchestration to the contract and both engines.',
+    );
   if (
     route === 'adapter-only' &&
     paths.some((file) => frozen.test(file) && !transport.test(file))
