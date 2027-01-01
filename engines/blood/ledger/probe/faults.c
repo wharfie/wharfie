@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fault(const char *kind) {
@@ -122,6 +123,31 @@ sqlite3_stmt *__wrap_wf_db_prepare(sqlite3 *db, const char *sql, size_t n, int *
 
 static int veto(void *unused) { return 1; }
 
+// Give two live submissions the same observed millisecond. Leave monotonic
+// time (including all lock and harness deadlines) alone.
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *out) {
+    int rc = __real_clock_gettime(clock, out);
+    if (!rc && clock == CLOCK_REALTIME && (fault("frozen-veto") || fault("frozen"))) {
+        out->tv_sec = 1700000000;
+        out->tv_nsec = 0;
+    }
+    return rc;
+}
+
+int __real_sqlite3_bind_int64(sqlite3_stmt *, int, sqlite3_int64);
+int __wrap_sqlite3_bind_int64(sqlite3_stmt *stmt, int index, sqlite3_int64 n) {
+    int rc = __real_sqlite3_bind_int64(stmt, index, n);
+    if (!rc && index == 2 && (fault("frozen-veto") || fault("frozen"))) {
+        const char *sql = sqlite3_sql(stmt);
+        if (sql && !strncmp(sql, "INSERT INTO events ", strlen("INSERT INTO events "))) {
+            if (n != 1700000000000LL) _exit(84);
+            report('F');
+        }
+    }
+    return rc;
+}
+
 // Pause at return from the Unix VFS's actual open syscall, before SQLite
 // has a chance to fix permissions or write a single byte to the journal.
 static int (*original_open)(const char *, int, int);
@@ -142,7 +168,8 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
         original_open = (void *)v->xGetSystemCall(v, "open");
         if (!original_open || v->xSetSystemCall(v, "open", (sqlite3_syscall_ptr)journal_open)) _exit(83);
     }
-    int vetoed = fault("veto") || fault("veto-lost") || fault("blind-veto");
+    int blind = fault("blind-veto") || fault("frozen-veto");
+    int vetoed = fault("veto") || fault("veto-lost") || blind;
     int suppress = fault("lost") || fault("lost-read-error") || fault("lost-pause");
     if (!stmt || !(fault("busy") || vetoed || suppress))
         return __real_sqlite3_step(stmt);
@@ -157,7 +184,7 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
         if (vetoed) sqlite3_commit_hook(db, veto, NULL);
         // Deliberately hide *both* outcomes to isolate the durable evidence
         // check. The native veto and veto-lost cases retain the real hook.
-        if (fault("blind-veto")) sqlite3_rollback_hook(db, NULL, NULL);
+        if (blind) sqlite3_rollback_hook(db, NULL, NULL);
         int rc = __real_sqlite3_step(stmt);
         int ended = sqlite3_get_autocommit(db) && sqlite3_txn_state(db, "main") == SQLITE_TXN_NONE;
         if (fault("busy")) {
@@ -167,7 +194,7 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
             report('B');
         } else if (vetoed) {
             if (rc != SQLITE_CONSTRAINT || !ended) _exit(96);
-            if (fault("blind-veto")) {
+            if (blind) {
                 lost = 1;
                 pause_at('V');
                 return SQLITE_IOERR;
@@ -202,5 +229,6 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     if (lost && !strcmp(sql, "PRAGMA integrity_check") && rc == SQLITE_ROW) report('I');
     if (lost && !strncmp(sql, "SELECT slot,state,", strlen("SELECT slot,state,")) && rc == SQLITE_ROW) report('A');
     if (lost && !strncmp(sql, "SELECT r.run,", strlen("SELECT r.run,")) && rc == SQLITE_ROW) report('D');
+    if (lost && !strncmp(sql, "SELECT drain_id,", strlen("SELECT drain_id,")) && rc == SQLITE_ROW) report('P');
     return rc;
 }

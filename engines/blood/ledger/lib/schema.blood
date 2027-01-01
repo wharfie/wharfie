@@ -1,6 +1,6 @@
 namespace ledger
 
-pub const SCHEMA: str = "blood.m1.1"
+pub const SCHEMA: str = "blood.m1.2"
 
 // One physical schema. Only the empty image constructor executes DDL. Compare
 // the actual catalog (including explicit indexes) on every subsequent open.
@@ -8,11 +8,11 @@ priv fn schema() -> Vec<str> {
     [
         "CREATE TABLE binding(engine TEXT NOT NULL, app TEXT NOT NULL, revision TEXT NOT NULL, schema_id TEXT NOT NULL, phase TEXT NOT NULL) STRICT",
         "CREATE TABLE authority(slot INTEGER PRIMARY KEY CHECK(slot=1), state TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT) STRICT",
-        "CREATE TABLE acquisitions(epoch INTEGER PRIMARY KEY, session TEXT NOT NULL UNIQUE, origin TEXT NOT NULL) STRICT",
+        "CREATE TABLE acquisitions(epoch INTEGER PRIMARY KEY, session TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, predecessor TEXT NOT NULL, drain_id TEXT, release_id TEXT) STRICT",
         "CREATE TABLE runs(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL) STRICT",
         "CREATE TABLE plans(run TEXT PRIMARY KEY, plan TEXT NOT NULL, definition TEXT NOT NULL) STRICT",
         "CREATE TABLE events(run TEXT NOT NULL, seq INTEGER NOT NULL, txn INTEGER NOT NULL, kind TEXT NOT NULL, observed INTEGER NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, body TEXT NOT NULL, seal TEXT NOT NULL, PRIMARY KEY(run,seq)) STRICT",
-        "CREATE TABLE receipts(run TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, workflow TEXT NOT NULL, plan TEXT NOT NULL, input TEXT NOT NULL, caller TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, session_digest TEXT NOT NULL, event_seal TEXT NOT NULL, request TEXT NOT NULL) STRICT",
+        "CREATE TABLE receipts(run TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, workflow TEXT NOT NULL, plan TEXT NOT NULL, input TEXT NOT NULL, caller TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, session_digest TEXT NOT NULL, event_seal TEXT NOT NULL, request TEXT NOT NULL, admission_id TEXT NOT NULL) STRICT",
         "CREATE TABLE cursors(run TEXT PRIMARY KEY, head INTEGER NOT NULL, plan TEXT NOT NULL, continuation TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, status TEXT NOT NULL, run_status TEXT NOT NULL, invocation_status TEXT, disposition TEXT NOT NULL) STRICT",
         "CREATE TABLE invocations(run TEXT NOT NULL, invocation TEXT NOT NULL, activity TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, continuation TEXT NOT NULL, input TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(run,invocation)) STRICT",
         "CREATE TABLE work(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL, continuation TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, due INTEGER) STRICT",
@@ -22,7 +22,7 @@ priv fn schema() -> Vec<str> {
 
 priv fn binding(db: Db, app: stage.Stage) needs { Sql } fails { Error } {
     if scalar(db, "PRAGMA application_id", [])? != 1464222257 ||
-        scalar(db, "PRAGMA user_version", [])? != 1 { fail wrong() }
+        scalar(db, "PRAGMA user_version", [])? != 2 { fail wrong() }
     let catalog = query(db, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid", [])?
     defer { let _ = Sql.finish(catalog) }
     let expected = schema()
@@ -37,7 +37,7 @@ priv fn binding(db: Db, app: stage.Stage) needs { Sql } fails { Error } {
         text(s, 4)? != "READY" || row(s)? { fail wrong() }
 }
 
-// Physical layout of blood.m1.1, constructed and checked below. No DDL,
+// Physical layout of blood.m1.2, constructed and checked below. No DDL,
 // VACUUM, auto-vacuum or binding updates are allowed after publication.
 priv const PAGE: u64 = 4096
 priv const IMAGE_BYTES: u64 = 21 * PAGE
@@ -48,7 +48,7 @@ priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
     exec(db, "PRAGMA page_size=4096")?
     exec(db, "BEGIN IMMEDIATE")?
     exec(db, "PRAGMA application_id=1464222257")?
-    exec(db, "PRAGMA user_version=1")?
+    exec(db, "PRAGMA user_version=2")?
     let declarations = schema()
     for i in 0..declarations.len() { exec(db, declarations[i])? }
     change(db, "INSERT INTO binding VALUES('blood',?1,?2,?3,'READY')",

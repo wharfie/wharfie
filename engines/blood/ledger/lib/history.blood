@@ -55,14 +55,16 @@ priv fn admitted(item: Intent) -> str {
 }
 
 // Private, domain-separated integrity binding. All variable fields are
-// NUL-free (JSON control bytes are escaped). This is not the request key.
-priv fn event_seal(item: Intent, observed: i64, epoch: i64, session: str, body: str) -> str {
+// NUL-free (JSON control bytes are escaped). The fresh ID distinguishes
+// two attempts even with identical inputs, session and wall-clock tick.
+// Neither the ID nor the seal is part of the canonical request key.
+priv fn event_seal(item: Intent, observed: i64, epoch: i64, session: str, body: str, id: str) -> str {
     let scope = "$SCHEMA\u{0}blood\u{0}${item.app_id}\u{0}${item.revision_id}\u{0}${item.run_id}"
     let record = "1\u{0}1\u{0}ADMITTED\u{0}$observed\u{0}$epoch\u{0}$session\u{0}${item.request.step_id}\u{0}0"
-    codec.sha256_hex("$scope\u{0}$record\u{0}$body")
+    codec.sha256_hex("$scope\u{0}$record\u{0}$body\u{0}$id")
 }
 
-priv fn append(db: Db, app: stage.Stage, item: Intent, token: Owner, observed: i64) -> Head needs { Sql } fails { Error } {
+priv fn append(db: Db, app: stage.Stage, item: Intent, token: Owner, observed: i64, id: str) -> Head needs { Sql } fails { Error } {
     if token.state != "ACTIVE" { fail stale() }
     fence(db, app, token)?
     let r = item.request.clone()
@@ -71,12 +73,12 @@ priv fn append(db: Db, app: stage.Stage, item: Intent, token: Owner, observed: i
     // are plain inserts; neither a prior head nor a receipt can be replaced.
     if scalar(db, "SELECT count(*) FROM runs WHERE run=?1", [t(run)])? != 0 { fail stale() }
     let body = admitted(item)
-    let seal = event_seal(item, observed, token.epoch, token.session, body)
+    let seal = event_seal(item, observed, token.epoch, token.session, body, id)
     change(db, "INSERT INTO events VALUES(?1,1,1,'ADMITTED',?2,?3,?4,?5,0,?6,?7)",
         [t(run), n(observed), n(token.epoch), t(token.session), t(r.step_id), t(body), t(seal)])?
-    change(db, "INSERT INTO receipts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+    change(db, "INSERT INTO receipts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         [t(run), t(item.name), t(item.workflow), t(r.plan_id), t(item.input), t(CALLER),
-         n(token.epoch), t(token.session), t(codec.sha256_hex(token.session)), t(seal), t(canonical(r.binding)?)])?
+         n(token.epoch), t(token.session), t(codec.sha256_hex(token.session)), t(seal), t(canonical(r.binding)?), t(id)])?
     change(db, "INSERT INTO plans VALUES(?1,?2,?3)", [t(run), t(r.plan_id), t(item.definition)])?
     change(db, "INSERT INTO runs VALUES(?1,?2,?3,1)", [t(run), t(app.app_id), t(app.revision_id)])?
     change(db, "INSERT INTO cursors VALUES(?1,1,?2,?3,?4,0,'READY','RUNNING','RUNNABLE','ACTIVITY_RUNNABLE')",
@@ -89,7 +91,7 @@ priv fn append(db: Db, app: stage.Stage, item: Intent, token: Owner, observed: i
     Head { run_id: run.clone(), sequence: 1, continuation_id: r.continuation_id.clone(), invocation_id: r.invocation_id.clone() }
 }
 
-priv fn verify_event(db: Db, item: Intent, epoch: i64, session: str, seal: str) needs { Sql } fails { Error } {
+priv fn verify_event(db: Db, item: Intent, epoch: i64, session: str, seal: str, id: str) needs { Sql } fails { Error } {
     let s = query(db, "SELECT seq,txn,kind,observed,epoch,session,step,ordinal,body,seal FROM events WHERE run=?1 ORDER BY rowid",
         [t(item.run_id)])?
     defer { let _ = Sql.finish(s) }
@@ -99,7 +101,7 @@ priv fn verify_event(db: Db, item: Intent, epoch: i64, session: str, seal: str) 
     let observed = integer(s, 3)?
     let body = text(s, 8)?
     if observed < 0 || observed > MAX_SAFE || body != admitted(item) || text(s, 9)? != seal ||
-        seal != event_seal(item, observed, epoch, session, body) || row(s)? { fail corrupt() }
+        !valid_id(id) || seal != event_seal(item, observed, epoch, session, body, id) || row(s)? { fail corrupt() }
 }
 
 // The sole accepted history prefix here is ADMITTED. Compare every stored
@@ -134,7 +136,7 @@ priv fn verify_receipt(db: Db, app: stage.Stage, s: Stmt) needs { Sql } fails { 
         text(s, 10)? != canonical(item.request.binding)? { fail corrupt() }
     if scalar(db, "SELECT count(*) FROM acquisitions WHERE epoch=?1 AND session=?2",
         [n(epoch), t(session)])? != 1 { fail corrupt() }
-    verify_event(db, item, epoch, session, text(s, 9)?)?
+    verify_event(db, item, epoch, session, text(s, 9)?, text(s, 11)?)?
     verify_ready(db, item)?
 }
 
@@ -143,7 +145,7 @@ priv fn verify_all(db: Db, app: stage.Stage) -> Owner needs { Sql } fails { Erro
     binding(db, app)?
     expect(db, "PRAGMA integrity_check", "ok")?
     let owner = check_authority(db)?
-    let s = query(db, "SELECT run,name,workflow,plan,input,caller,epoch,session,session_digest,event_seal,request FROM receipts", [])?
+    let s = query(db, "SELECT run,name,workflow,plan,input,caller,epoch,session,session_digest,event_seal,request,admission_id FROM receipts", [])?
     defer { let _ = Sql.finish(s) }
     let count: i64 = 0
     while row(s)? {

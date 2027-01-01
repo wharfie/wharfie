@@ -107,7 +107,8 @@ priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Opt
         std.sys.Stdio.write_out("${next.head.run_id} ${next.head.sequence} ${next.head.continuation_id} ${next.head.invocation_id} ${next.plan_id} ${next.step_id} ${next.activity_id} $selected\n")?
     } else if mode == "acquire" {
         let token = ledger.acquire(store, app, view.owner, expected)?
-        std.sys.Stdio.write_out("acquired ${token.epoch}\n")?
+        let label = if token.state == "DRAINING" { "acquired-draining" } else { "acquired" }
+        std.sys.Stdio.write_out("$label ${token.epoch}\n")?
     } else if mode == "draining" {
         ledger.draining(store, app, view.owner, view.head)?
         std.sys.Stdio.write_out("draining ${view.owner.epoch}\n")?
