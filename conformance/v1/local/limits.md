@@ -103,7 +103,7 @@ event when it creates the timer, never from subsequent replay time.
   earlier schedule shifted one ms back. A signal is currently expected. For
   activity use untimed work. Initial admission separately tries the same
   sums before there is a predecessor. Never create a run on initial failure.
-* Two passing neighbors: one new READY request (or the combined form below)
+* Two passing neighbors: one new READY request (or a combined form below)
   or WAITING timer with `scheduledAt` equal to the predecessor event's
   observation; exact row and advanced cursor, no terminal. Failure: one atomic event decision
   with exact earlier prefix **plus** successful `p` output; cursor stays at
@@ -117,17 +117,30 @@ event when it creates the timer, never from subsequent replay time.
 | timer | fired once, original scheduledAt/dueAt and actual firedAt | TIMER_SUCCESSOR_FAILED | `workflow-timer-successor-failed` |
 | signal | delivery ACCEPTED, wait CONSUMED, exact value | SIGNAL_SUCCESSOR_FAILED | `workflow-signal-successor-failed` |
 
-For a fired timer followed by a fitting activity, require **both** judging
-controls with identical timer output and selected request. Let H be the
-pre-fire head. A separate commit ends at H+1 `TIMER_FIRED`, READY,
-RUNNING/RUNNABLE, ACTIVITY_RUNNABLE, generation 0, no attempt or hold,
-one ACTIVITY locator at H+1. The permitted combined commit has the same
-event, then H+2 `CLAIMED`, H+3 `STARTED` in that transaction, STARTED,
-RUNNING/RUNNING, ACTIVITY_RUNNING, generation 1, the new attempt, start
-binding, fence and declared hold, one RECOVERY locator at H+3. Only after
-commit may the program run. No visible intermediate prefix is required
-for the combined form. Require `dueAt ≤ firedAt ≤ startedAt`; no other
-event may intervene. Overflow at fire permits **only** H+1, no claim.
+For a fired timer followed by a fitting activity, accept **three** commit
+boundaries with identical timer output and selected request. Let H be the
+pre-fire head. Start with H+1 `TIMER_FIRED`, then zero, one or two more
+events in the **same transaction**. Check the committed cut before release:
+
+| Last event | Current / run / invocation | Disposition | Generation, attempt and hold | Sole locator (new continuation, null due) |
+| --- | --- | --- | --- | --- |
+| H+1 fire | READY / RUNNING / RUNNABLE | ACTIVITY_RUNNABLE | 0, no attempt, fence, start or hold | ACTIVITY → invocation at H+1 |
+| H+2 `CLAIMED` | CLAIMED / RUNNING / RUNNING | ACTIVITY_RUNNING | 1, CLAIMED with fence and declared hold, **no start** | RECOVERY → attempt at H+2 |
+| H+3 `STARTED` after claim | STARTED / RUNNING / RUNNING | ACTIVITY_RUNNING | 1, same attempt, fence and hold, exact start | RECOVERY → attempt at H+3 |
+
+Require `dueAt ≤ firedAt ≤ startedAt` when started. Zero app releases at
+the cut; only committed STARTED permits one afterwards. No intervening event
+or visible partial transaction. Mutate the ordinal, head, target, locator
+kind, generation, hold, start binding or release count separately. Overflow
+materializing the successor at fire permits **only** H+1, no claim.
+
+Repeat kill and live replacement at each [M1 fired prefix](../timer-replay-01.md#timer-consumed-01-and-stale-owner-01).
+At H=4 the middle case is **history 6**. Abandon unstarted at 7, restore
+the same invocation READY, ACTIVITY at 7, generation 1 consumed, no hold.
+Reclaim at generation 2 with fresh attempt, fence and hold; start once,
+finish at 10. Never release generation 1. Contrast history 5 (normal finish
+at 8) and 7 (started, no release; uncertain at 8, keep the hold, no retry).
+`pages` belongs to the local `save` variant; M1 itself declares no holds.
 
 [successors.raw](successors.raw) gives the fixed rows in order: source,
 settlement path, retained status, attempt or delivery status (`-` for

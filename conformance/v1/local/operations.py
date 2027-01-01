@@ -19,7 +19,8 @@ def histories():
         anchor = None
         transition = None
         for tx, commit in enumerate(commits, 1):
-            require("+" not in commit or commit == "TIMER_FIRED+CLAIMED+STARTED", "atomic")
+            require("+" not in commit or commit in ("TIMER_FIRED+CLAIMED", "TIMER_FIRED+CLAIMED+STARTED"),
+                    "atomic")
             for event in commit.split("+"):
                 seq = len(rows) + 1
                 if event == "ABANDONED:started":
@@ -42,7 +43,7 @@ def histories():
         require(last == str(len(rows)) and uncertainty == ("-" if anchor is None else str(anchor)),
                 "public-sequence")
         traces[name] = rows
-    require(len(traces) == 19, "event-inventory")
+    require(len(traces) == 21, "event-inventory")
     return traces
 
 
@@ -60,6 +61,11 @@ def check_history(traces, stops):
         (10, 10, "SIGNAL_REJECTED"), (11, 11, "RECONCILED:9")], "anchor")
     require(traces["fire-start"][1:] == [(2, 2, "TIMER_FIRED"), (3, 2, "CLAIMED"),
                                           (4, 2, "STARTED")], "combined-start")
+    require(traces["fire-claim"] == traces["fire-start"][:-1], "combined-claim")
+    require(traces["claim-takeover"] == [
+        (1, 1, "ADMITTED"), (2, 2, "CLAIMED"), (3, 3, "STARTED"), (4, 4, "COMPLETED"),
+        (5, 5, "TIMER_FIRED"), (6, 5, "CLAIMED"), (7, 6, "ABANDONED:unstarted"),
+        (8, 7, "CLAIMED"), (9, 8, "STARTED"), (10, 9, "COMPLETED")], "claim-takeover")
     for name, events in {
         "ready-cancel": ["CANCEL_DECIDED:CANCELLED"],
         "claimed-cancel": ["CLAIMED", "CANCEL_DECIDED:CANCELLED"],
@@ -72,7 +78,7 @@ def check_history(traces, stops):
 
     # A stale conditional cancel cannot bind the next activation or
     # consume an ID. No second event, even on a combined new start.
-    for name, old in (("fire-wins", 1), ("signal-wins", 2), ("fire-start", 1)):
+    for name, old in (("fire-wins", 1), ("signal-wins", 2), ("fire-claim", 1), ("fire-start", 1)):
         winner = traces[name]
         require(winner[old][2] in ("TIMER_FIRED", "SIGNAL_ACCEPTED"), "winner")
         expected = dict(exit=4, stderr="CONFLICT\n", stdout="", head=len(winner),

@@ -4,6 +4,7 @@ overflow {"exit":2,"stderr":"LIMIT\n","document":null,"authority":{"state":"IDLE
 resume-overflow {"exit":2,"stderr":"LIMIT\n","document":null,"authority":{"state":"IDLE","epoch":4,"sessionDigest":null},"head":5,"work":["ACTIVITY"],"generation":1,"hold":null,"releases":0}
 fire-wins {"exit":4,"stderr":"CONFLICT\n","stdout":"","head":2,"requestStored":false,"deliveries":0,"epochDelta":0}
 signal-wins {"exit":4,"stderr":"CONFLICT\n","stdout":"","head":3,"requestStored":false,"deliveries":0,"epochDelta":0}
+fire-claim {"exit":4,"stderr":"CONFLICT\n","stdout":"","head":3,"requestStored":false,"deliveries":0,"epochDelta":0}
 fire-start {"exit":4,"stderr":"CONFLICT\n","stdout":"","head":4,"requestStored":false,"deliveries":0,"epochDelta":0}
 nonfinal {"snapshot":{"runKind":"workflow","status":"CANCELLED","lastSequence":5},"outputs":[{"stepId":"p","stepIndex":0,"value":1}],"terminal":{"type":"cancelled","error":{"name":"Cancelled","code":"cancelled","message":"Cancelled by operator.","details":{}}}}
 nonfinal-recovered {"snapshot":{"runKind":"workflow","status":"CANCELLED","lastSequence":6},"outputs":[{"stepId":"p","stepIndex":0,"value":1}],"terminal":{"type":"cancelled","error":{"name":"Cancelled","code":"cancelled","message":"Cancelled by operator.","details":{}}}}

@@ -104,7 +104,8 @@ Every continuation includes its resulting projection, selected input or
 wait, retained output, successor failure, cancellation fence or terminal
 as applicable, and all row/hold changes. No extra sequence for any of
 these, or for receipt storage. [Combined fire](limits.md#six-continuation-trials)
-is three **distinct** sequences with one transaction ordinal. Observers
+with claim only has **two** sequences; with claim and start, **three**.
+Both use one transaction ordinal. Observers
 may see only the pre-commit or post-commit prefix. Every other separate
 commit with run events increments its transaction ordinal once.
 
@@ -128,7 +129,8 @@ reject a fresh late signal at 8, and retain that request on abandonment
 at 9. `cancel-recovered` rejects another late signal at 10 and resolves
 the [verified cancellation](interruption.md#concrete-orders) at 11 using
 U=9. Neither rejection changes the attempt. `retry-unstarted` has two
-distinct claims, one start.
+distinct claims, one start. `fire-claim` stops before STARTED;
+`claim-takeover` replaces a history-6 owner before starting generation 2.
 
 ## Immutable decision vs present observation
 
@@ -266,7 +268,7 @@ epoch, locator and zero new initializers/entries after restart.
   impossible **initial** request/timer: 2 `LIMIT` before admission, no epoch.
 * **Stale cancel.** Pause after binding cancellation to the waiting head.
   Commit timer fire or accepted signal first, including final, successor
-  failure and combined-start variants. The losing conditional cancel rereads
+   failure, combined-claim and combined-start variants. The losing conditional cancel rereads
   the winner and returns 4 `CONFLICT`, empty stdout, **no** receipt, ID
   consumption, new epoch, host frame or mutation of the winning prefix.
   Do not retry on the advanced cursor. A separately invoked fresh cancellation
@@ -278,7 +280,7 @@ epoch, locator and zero new initializers/entries after restart.
 and JSON. Foreground rows start at IDLE 3. `document` is the exact public
 shape or null for empty stdout, `hold` names the surviving holder or null,
 `releases` counts app releases. `resume-held` uses the `held` history.
-The next three rows describe the losing cancel at the winning head. The
+The next four rows describe the losing cancel at the winning head. The
 last two give the three output fields for a workflow with nonfinal `p`
 returning 1 before host interruption, then no successor (normal settlement
 and resolution after a later fence). Neither a private observation wrapper

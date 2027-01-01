@@ -250,8 +250,9 @@ this staged contract.
   of authority. For each compound transaction abort after each internal
   event, reference, receipt, cursor, work and hold write: recover the
   **old** prefix. After commit before reply recover the **entire new** one;
-  exact repeat cannot duplicate it. Fire plus next claim/start can share
-  a commit. A staged payload alone authorizes nothing. Cut recovery itself:
+  exact repeat cannot duplicate it. Fire may commit alone, with just the
+  next claim, or with claim and start. A staged payload alone authorizes
+  nothing. Cut recovery itself:
   reopen at the actual epoch, take over explicitly if needed, finish only
   unfinished recovery; never abandon a generation twice.
 * Contention beyond the bounded wait, full disk, sync failure or hot journal:

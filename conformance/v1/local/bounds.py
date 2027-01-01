@@ -4,7 +4,7 @@ import json
 from hashlib import sha256
 
 from codec import SAFE, Refusal, authored, canonical, decode, rejects, require
-from identities import LOCAL
+from identities import LOCAL, chain
 from values import descriptor, positive, triplet
 from wire import frame, mapper, request_body, result_value
 
@@ -114,7 +114,38 @@ def check_snapshot(ids):
     require(render(decode(b"[1e-06,1e-07]")) == b"[0.000001,1e-7]", "rendered-numbers")
 
 
-def verify_successor(plan, mode, fact, retained, event):
+def verify_activity_cut(source, fact, selected, event, ids):
+    head, tx = event["sequence"], event["transaction"]
+    status = fact["status"]
+    require(status in ("READY", "CLAIMED", "STARTED") and fact["releases"] == 0, "pre-release")
+    claimed = status != "READY"
+    suffix = []
+    started_at = None
+    if claimed:
+        require(source == "timer", "combined-fire")
+        suffix.append((head + 1, tx, "CLAIMED"))
+        if status == "STARTED":
+            suffix.append((head + 2, tx, "STARTED"))
+            started_at = fact["created"]["startedAt"]
+            require(type(started_at) is int and event["observedAtUnixMs"] <= started_at <= SAFE, "start-time")
+    require(fact["head"] == head + len(suffix) and fact["suffix"] == suffix, "fire-prefix")
+    require(fact["runStatus"] == "RUNNING" and fact["invocationStatus"] == ("RUNNING" if claimed else "RUNNABLE")
+            and fact["disposition"] == ("ACTIVITY_RUNNING" if claimed else "ACTIVITY_RUNNABLE"),
+            "activity-disposition")
+    invocation = ids["next-invocation"]
+    attempt = ids["next-attempt"] if claimed else None
+    row = dict(kind="RECOVERY" if claimed else "ACTIVITY", targetId=attempt or invocation,
+               head=head + len(suffix), continuationId=ids["next-continuation"], runId=ids["run"],
+               revisionId=ids["revision"], dueAtUnixMs=None)
+    require(canonical(fact["work"]) == canonical([row]), "activity-locator")
+    hold = dict(runId=ids["run"], attemptId=attempt, group="pages") if claimed else None
+    activation = dict(request=request(selected), invocationId=invocation, generation=1 if claimed else 0,
+                      attempt=status if claimed else None, attemptId=attempt, hold=hold,
+                      fence="next-epoch-2-gen-1" if claimed else None, startedAt=started_at)
+    require(canonical(fact["created"]) == canonical(activation), "activation")
+
+
+def verify_successor(plan, mode, fact, retained, event, ids=None):
     # event is the independently retained commit, NOT the candidate's
     # projection or a wall time supplied when retrying the operation.
     source = plan[1]["kind"]
@@ -169,24 +200,7 @@ def verify_successor(plan, mode, fact, retained, event):
         else:
             require(fact["status"] != "FAILED", "no-overflow")
             require(fact["step"] == target["id"] and fact["terminal"] is None, "next-activity")
-            started = fact["status"] == "STARTED"
-            start_time = fact["created"]["startedAt"] if started else None
-            if started:
-                require(source == "timer" and fact["head"] == head + 2
-                        and fact["suffix"] == [
-                            (head + 1, event["transaction"], "CLAIMED"),
-                            (head + 2, event["transaction"], "STARTED")]
-                        and fact["work"] == ["RECOVERY"] and fact["disposition"] == "ACTIVITY_RUNNING",
-                        "combined-start")
-                require(type(start_time) is int and observed <= start_time <= SAFE, "start-time")
-            else:
-                require(fact["head"] == head and fact["suffix"] == [] and fact["status"] == "READY"
-                        and fact["work"] == ["ACTIVITY"] and fact["disposition"] == "ACTIVITY_RUNNABLE",
-                        "next-ready")
-            activation = dict(request=request(selected), generation=1 if started else 0,
-                              attempt="STARTED" if started else None, hold="pages" if started else None,
-                              startedAt=start_time)
-            require(canonical(fact["created"]) == canonical(activation), "activation")
+            verify_activity_cut(source, fact, selected, event, ids)
             return
 
     require(fact["status"] == "FAILED", "overflow")
@@ -206,28 +220,54 @@ def passing_neighbors(plan, mode, failure, raw, event, selected):
         verify_successor(plan, mode, wait, raw, event)
         rejects("next-wait", verify_successor, plan, mode, dict(wait, work=[]), raw, event)
         return
-    activation = dict(request=request(selected), generation=0, attempt=None, hold=None, startedAt=None)
-    ready = dict(advanced, status="READY", disposition="ACTIVITY_RUNNABLE",
-                 work=["ACTIVITY"], created=activation)
-    verify_successor(plan, mode, ready, raw, event)
-    rejects("next-ready", verify_successor, plan, mode, dict(ready, work=["RECOVERY"]), raw, event)
+    doc = decode((LOCAL / "descriptor.raw").read_bytes())
+    doc["contract"]["workflows"]["publish"]["steps"] = plan
+    ids = {row["name"]: row["id"] for row, _ in chain(doc, "publish", "print")}
+
+    def verify(candidate):
+        verify_successor(plan, mode, candidate, raw, event, ids)
+
+    row = dict(runId=ids["run"], revisionId=ids["revision"], head=head, kind="ACTIVITY",
+               continuationId=ids["next-continuation"], targetId=ids["next-invocation"], dueAtUnixMs=None)
+    activation = dict(request=request(selected), invocationId=ids["next-invocation"], generation=0,
+                      attempt=None, attemptId=None, hold=None, fence=None, startedAt=None)
+    ready = dict(advanced, status="READY", runStatus="RUNNING", invocationStatus="RUNNABLE",
+                 disposition="ACTIVITY_RUNNABLE", releases=0,
+                 work=[row], created=activation)
+    verify(ready)
+    rejects("activity-locator", verify, dict(ready, work=[dict(row, kind="RECOVERY")]))
     if plan[1]["kind"] == "timer":
         tx = event["transaction"]
         fire = event["observedAtUnixMs"]
         suffix = [(head + 1, tx, "CLAIMED"), (head + 2, tx, "STARTED")]
-        claim = dict(activation, generation=1, attempt="STARTED", hold="pages", startedAt=fire)
-        started = dict(advanced, head=head + 2, suffix=suffix, status="STARTED",
-                       disposition="ACTIVITY_RUNNING", work=["RECOVERY"],
-                       created=claim)
-        verify_successor(plan, mode, started, raw, event)
-        verify_successor(plan, mode, dict(started, created=dict(claim, startedAt=fire + 1)), raw, event)
-        rejects("start-time", verify_successor, plan, mode,
-                dict(started, created=dict(claim, startedAt=fire - 1)), raw, event)
-        for patch in (dict(suffix=suffix[1:]), dict(head=head), dict(work=["ACTIVITY"]),
-                      dict(suffix=[suffix[0], (head + 2, tx + 1, "STARTED")])):
-            rejects("combined-start", verify_successor, plan, mode, dict(started, **patch), raw, event)
-        rejects("activation", verify_successor, plan, mode, dict(started, created=dict(claim, hold=None)),
-                raw, event)
+        attempt = ids["next-attempt"]
+        hold = dict(runId=ids["run"], attemptId=attempt, group="pages")
+        for n, status in enumerate(("CLAIMED", "STARTED"), 1):
+            recovery = dict(row, kind="RECOVERY", targetId=attempt, head=head + n)
+            claim = dict(activation, generation=1, attempt=status, attemptId=attempt, hold=hold,
+                         fence="next-epoch-2-gen-1", startedAt=None if n == 1 else fire)
+            cut = dict(ready, head=head + n, suffix=suffix[:n], status=status, invocationStatus="RUNNING",
+                       disposition="ACTIVITY_RUNNING", work=[recovery], created=claim)
+            verify(cut)
+            rejects("pre-release", verify, dict(cut, releases=1))
+            rejects("activity-disposition", verify, dict(cut, disposition="ACTIVITY_RUNNABLE"))
+            rejects("activity-disposition", verify, dict(cut, invocationStatus="RUNNABLE"))
+            other = suffix if n == 1 else suffix[:1]
+            for patch in (dict(suffix=suffix[1:n]), dict(head=head), dict(suffix=other),
+                          dict(suffix=suffix[:n - 1] + [(head + n, tx + 1, status)])):
+                rejects("fire-prefix", verify, dict(cut, **patch))
+            for patch in (dict(kind="ACTIVITY"), dict(head=head), dict(targetId=ids["next-invocation"]),
+                          dict(continuationId=ids["p-continuation"])):
+                rejects("activity-locator", verify, dict(cut, work=[dict(recovery, **patch)]))
+            for patch in (dict(hold=None), dict(hold=dict(hold, attemptId=ids["first-attempt"])),
+                          dict(fence=None), dict(generation=0), dict(generation=2),
+                          dict(attemptId=ids["first-attempt"]), dict(attempt=None)):
+                rejects("activation", verify, dict(cut, created=dict(claim, **patch)))
+            if status == "CLAIMED":
+                rejects("activation", verify, dict(cut, created=dict(claim, startedAt=fire)))
+            else:
+                verify(dict(cut, created=dict(claim, startedAt=fire + 1)))
+                rejects("start-time", verify, dict(cut, created=dict(claim, startedAt=fire - 1)))
 
 
 def check_successors():
