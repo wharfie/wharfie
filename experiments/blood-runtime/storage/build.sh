@@ -32,7 +32,11 @@ cd "$root"
 stat -c '%n: %s bytes' host
 sha256sum sqlite.zip storage/*.{blood,c,h} host | tee -a digests
 bash "$here/../toolchain/inspect.sh" host
-for name in sqlite3_open_v2 sqlite3_step sqlite3_backup_step probe_bind; do
+if grep -E -- '-lsqlite3|libsqlite3\.(a|so)' host.trace/link.{args,map}; then exit 1; fi
+for src in sqlite3.c bridge.c; do
+  grep -Fxq -- "$root/storage/$src" host.trace/argv.*
+done
+for name in sqlite3_open_v2 sqlite3_step sqlite3_backup_step probe_{open,prepare,bind,copy}; do
   grep -E " [Tt] $name\$" host.trace/symbols
   grep -E "[[:space:]]$name\$" host.trace/link.map
 done
@@ -44,8 +48,8 @@ cd sync
 strace -f -qq -yy -e trace=fsync,fdatasync,unlink,unlinkat -o calls ../host init
 cat calls
 awk '
-  /sync\(.*probe.db-journal>.*= 0$/ { journal = NR }
-  /sync\(.*probe.db>.*= 0$/ { db = NR }
-  /unlink.*probe.db-journal.*= 0$/ { removed = NR }
+  /sync\(.*probe\.db-journal>.*= 0$/ { journal = NR }
+  /sync\(.*probe\.db>.*= 0$/ { db = NR }
+  /unlink.*probe\.db-journal.*= 0$/ { removed = NR }
   END { exit !(journal && journal < db && db < removed) }
 ' calls

@@ -63,6 +63,8 @@ jobs:
           name: blood-cold-${{ matrix.copy }}
           path: |
             ${{ env.INSTALL }}/digests
+            ${{ env.INSTALL }}/probe.trace/argv.*
+            ${{ env.INSTALL }}/host.trace/argv.*
             ${{ env.INSTALL }}/host.trace/link.map
             ${{ env.INSTALL }}/host.trace/link.args
             ${{ env.INSTALL }}/sync/calls

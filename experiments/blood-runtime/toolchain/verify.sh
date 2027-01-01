@@ -39,8 +39,13 @@ cat output
 stat -c '%n: %s bytes' blood.tar.gz bin/blood probe
 crt=$(realpath "$("$llvm/clang" -print-file-name=crtbeginS.o)")
 gcc=$(dpkg-query -S "$crt" | cut -d: -f1)
+# The Ubuntu driver loads much of the compiler from shared libraries.
+ldd "$llvm/clang" "$llvm/ld.lld" |
+  awk '$1 ~ /^lib(LLVM|clang-cpp)/ && $2 == "=>" {print $3}' | sort -u >llvm-libraries
+test -s llvm-libraries
 {
   cat verified
+  xargs -d '\n' sha256sum <llvm-libraries
   dpkg-query -W -f='${binary:Package}=${Version}\n' libc6 libc6-dev libgcc-s1 "$gcc"
   sha256sum "$crt" /lib/x86_64-linux-gnu/libc.so.6 /lib64/ld-linux-x86-64.so.2
   sha256sum blood.tar.gz smoke/*.blood probe

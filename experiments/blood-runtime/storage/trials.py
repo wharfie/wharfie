@@ -39,7 +39,7 @@ def line(proc, deadline):
         wait = deadline - time.monotonic()
         if wait <= 0 or not select.select([proc.stdout], [], [], wait)[0]:
             raise TimeoutError((proc.args, data))
-        chunk = os.read(proc.stdout.fileno(), 128)
+        chunk = os.read(proc.stdout.fileno(), 128 - len(data))
         if not chunk:
             raise AssertionError((proc.args, data, proc.communicate(timeout=1)))
         data += chunk
@@ -127,6 +127,8 @@ def trial(folder, cut, index):
     if index == 1:
         command(folder, "backup")
         assert db.read_bytes() == recovered
+        assert (folder / "backup.db").stat().st_size > 0
+        assert not (folder / "restored.db").exists()
         db.unlink()
         command(folder, "restore")
         (folder / "backup.db").unlink()

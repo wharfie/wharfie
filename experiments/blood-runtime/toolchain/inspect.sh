@@ -18,9 +18,10 @@ for args in "$trace"/argv.*; do
       tr '\n' ' ' <"$args"
       echo
     fi
-    if [[ $(grep '^-march=' "$args") != "-march=$cpu" ]] ||
+    if grep -q '^-flto' "$args" ||
+      [[ $(grep '^-march=' "$args") != "-march=$cpu" ]] ||
       ! grep -Fxq -- '--target=x86_64-unknown-linux-gnu' "$args"; then
-      echo 'Unexpected Clang CPU or target' >&2
+      echo 'Unexpected Clang LTO, CPU or target' >&2
       cat "$args" >&2
       exit 1
     fi
