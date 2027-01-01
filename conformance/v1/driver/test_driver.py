@@ -165,8 +165,41 @@ class Judge(unittest.TestCase):
             self.assertEqual(timing["action"], "guard-deadline")
             for member in timing["members"]:
                 self.assertLess(member["signalUs"], 60_000_000)
+                self.assertLessEqual(member["signalUs"], member["signalAcceptedUs"])
                 self.assertLess(member["signalUs"], member["killUs"])
+                self.assertLessEqual(member["killUs"], member["killAcceptedUs"])
                 self.assertLessEqual(member["killUs"], member["exitUs"])
+                self.assertLessEqual(member["exitUs"], timing["reapedByUs"])
+
+            # Replay the measured signal sequence, deaths and real reap.
+            # Extend just the held interval; long preparation is independent.
+            obs = t.observer
+            obs.fork_times[app.parent] -= 8
+            worker.ack -= 8
+            for member in (app, child):
+                for stamps in (obs.signals[member.pid], obs.signal_returns[member.pid]):
+                    for sig in stamps:
+                        stamps[sig] += 59
+                obs.exit_times[member.pid] += 59
+            obs.exit_times[app.parent] += 59
+            obs.guard_reaped_at[app.pid] += 59
+            obs.watchdog(worker, app, child, t.note)
+            self.assertEqual(t.log[-1]["cleanupBoundUs"], 65_000_000)
+            release = obs.release_info[app.pid]
+            # Move only the accepted handoff two seconds earlier. A restart
+            # at clone still kills and reaps well inside the cleanup bound.
+            for key in ("begin", "at", "accepted", "received"):
+                setattr(release, key, getattr(release, key)-2)
+            with self.assertRaisesRegex(Violation, "^watchdog-signal-late$"):
+                obs.watchdog(worker, app, child, t.note)
+            self.assertLess(t.log[-1]["reapedByUs"], 65_000_000)
+            for key in ("begin", "at", "accepted", "received"):
+                setattr(release, key, getattr(release, key)+2)
+            # A timely first attempt buys no additional reap time.
+            obs.guard_reaped_at[app.pid] = release.at+65.01
+            obs.exit_times[app.parent] = release.at+65.02
+            with self.assertRaisesRegex(Violation, "^group-watchdog$"):
+                obs.watchdog(worker, app, child, t.note)
 
     def test_guard_identity_survives_the_prepare_cut(self):
         with peer(options, "switch-guard") as cfg:
@@ -310,6 +343,45 @@ class Judge(unittest.TestCase):
                 with self.assertRaisesRegex(Violation, f"^{rule}$"):
                     with fresh(cfg, "pre-start-01", "prepare") as t:
                         preparation(t, False)
+
+    def test_guard_cannot_queue_permission_then_delay_creation_until_commit(self):
+        for fault, rule in [("queued-early", "dispatch-start"),
+                            ("queued-before-ack", "dispatch-before-ack"),
+                            ("socket-early", "dispatch-start"),
+                            ("socket-wrong-attempt", "guard-start")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(cfg, "timer-replay-01", "due") as t:
+                        t.admit()
+                        t.acquire()
+                        t.progress("WAITING", until())
+                self.assertFalse(t.observer.apps)
+
+    def test_accept_and_receive_the_prepared_guards_release_before_creation(self):
+        for fault in ("none", "socket-launch"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg, \
+                    fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                obs = t.observer
+                attempt = t.ids.attempt(0)
+                worker = t.acquire(cuts=[t.cut(key, 2, attempt) for key in ("started", "released")])
+                t.hit(worker)
+                guard = obs.prepared(worker)
+                self.assertEqual(worker.releases, [])
+                worker.resume()
+                t.hit(worker)
+                obs.wait(lambda: len(obs.apps) == 1, until())
+                app, = obs.apps
+                handoff, = worker.releases
+                self.assertEqual((handoff.guard, handoff.app, handoff.attempt), (guard, app.pid, attempt))
+                self.assertEqual(handoff.digest is not None, fault == "socket-launch")
+                self.assertEqual(obs.releases[app.pid], handoff.at)
+                self.assertTrue(worker.ack <= handoff.begin <= handoff.at <= handoff.upper
+                                <= handoff.received <= obs.creations[app.pid]
+                                <= obs.fork_times[app.pid] <= app.at)
+                worker.resume()
+                t.progress("WAITING", until())
+                t.drain(worker)
 
     def test_interrupted_delivery_is_exact(self):
         for name, cut in [("before-delivery", "released"), ("mid-header", "mid-header")]:

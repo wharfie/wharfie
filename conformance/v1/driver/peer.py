@@ -604,6 +604,10 @@ def show(args):
              outputs=run["outputs"], terminal=terminal)
 
 
+SOCKET_LAUNCH = ("socket-launch", "socket-early", "socket-wrong-attempt")
+EARLY_LAUNCH = ("queued-early", "queued-before-ack", "socket-early")
+
+
 def guard():
     # No dispatcher or commit authority. Prepare before claim. A private
     # pipe releases the real app; owner death never implies success.
@@ -619,10 +623,20 @@ def guard():
             except ChildProcessError:
                 pass
     with tempfile.TemporaryDirectory() as cwd:
+        if FAULT in SOCKET_LAUNCH and len(stream.read(8)) != 8:
+            sys.exit(1)
         sys.stdout.buffer.write(b"P")
         sys.stdout.flush()
-        if stream.read(1) != b"R":
+        if FAULT in SOCKET_LAUNCH:
+            if stream.read(3) != b"\x01"*3 or unpack(stream)["type"] != "start":
+                sys.exit(1)
+        elif stream.read(1) != b"R":
             return
+        if FAULT in EARLY_LAUNCH:
+            # The decision is already irreversible. Delay creation until
+            # *both* the formerly observed facts look completely correct.
+            while not (root / "start").exists():
+                time.sleep(.001)
         env = {"WHARFIE_NATIVE_MODE": "activity", setting: os.environ[setting]}
         if FAULT == "preconnected-effect":
             sink = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -782,11 +796,24 @@ def abandon(db, index):
 def perform(epoch, session, i, firing=None, poll=None):
     if FAULT == "no-guard":
         barrier("prepared", load()["runs"][0], epoch)
-    guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
-                             start_new_session=True, stderr=sp.DEVNULL)
-    pipe = guard_process.stdin
+    if FAULT in SOCKET_LAUNCH:
+        sender, receiver = socket.socketpair()
+        sender.sendall((time.monotonic_ns()+60_000_000_000).to_bytes(8))
+        guard_process = sp.Popen([sys.argv[0], "guard"], stdin=receiver, stdout=sp.PIPE,
+                                 start_new_session=True, stderr=sp.DEVNULL)
+        receiver.close()
+        pipe = sender.makefile("wb")
+        sender.close()
+    else:
+        guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
+                                 start_new_session=True, stderr=sp.DEVNULL)
+        pipe = guard_process.stdin
     if guard_process.stdout.read(1) != b"P":
         sys.exit(1)
+    if FAULT in SOCKET_LAUNCH:
+        for _ in range(3):
+            pipe.write(b"\x01")
+            pipe.flush()
     fault = None if FAULT == "early-claim" else barrier("prepared", load()["runs"][0], epoch)
     if FAULT == "switch-guard":
         pipe.close()
@@ -828,13 +855,23 @@ def perform(epoch, session, i, firing=None, poll=None):
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
             append(db, i, "STARTED", claim, merge=True)
             cursor(db, i, "STARTED")
-    def release():
-        pipe.write(b"R")
-        pipe.flush()
+    def authorize():
+        if FAULT in SOCKET_LAUNCH:
+            body = dict(start_body, attemptId="foreign") if FAULT == "socket-wrong-attempt" else start_body
+            frame = pack(body)
+            for part in (frame[:4], frame[4:20], frame[20:]):
+                pipe.write(part)
+                pipe.flush()
+        else:
+            pipe.write(b"R")
+            pipe.flush()
+
+    def confirm():
         if guard_process.stdout.read(1) != b"R":
             sys.exit(1)
 
     early = FAULT == "late-start" and i == 0
+    queued = FAULT in EARLY_LAUNCH and i == 0
     if firing is None:
         if FAULT == "early-claim":
             fault = barrier("prepared", run, epoch)
@@ -842,10 +879,15 @@ def perform(epoch, session, i, firing=None, poll=None):
             guard_process.wait(timeout=5)
             fail(6, fault or "INTEGRITY")
         barrier("claimed", run, epoch, aid)
+        if queued:
+            authorize()
+            if FAULT == "queued-before-ack":
+                emit("worker", epoch=epoch)
         if early:
             # The guard acknowledges only after Popen returns. Continue
             # immediately to a real durable commit while the app awaits input.
-            release()
+            authorize()
+            confirm()
         if FAULT == "early-verify" and i == 2:
             # Let the app execute after CLAIMED but before durable STARTED.
             pipe.write(b"R")
@@ -865,7 +907,9 @@ def perform(epoch, session, i, firing=None, poll=None):
         owner(load(), epoch)
     barrier("started", run, epoch, aid)
     if not early:
-        release()
+        if not queued:
+            authorize()
+        confirm()
     if FAULT == "late-ack" and i == 0:
         emit("worker", epoch=epoch)
     barrier("released", run, epoch, aid)
@@ -1005,7 +1049,7 @@ def worker(args):
             abandon(db, current["stepIndex"])
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
-    if FAULT not in ("no-receipt", "late-ack"):
+    if FAULT not in ("no-receipt", "late-ack", "queued-before-ack"):
         emit("worker", epoch=epoch)
     poll = 0
     paused = bool(cuts and cuts[0]["boundary"] == "takeover-acquired")
