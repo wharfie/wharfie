@@ -58,22 +58,8 @@ priv fn calls_json(db: Db, run: str) -> str needs { Sql } fails { Error } {
     b.to_str() ?? fail corrupt()
 }
 
-priv fn settlement_json(db: Db, run: str, attempt: str) -> str needs { Sql } fails { Error } {
-    let q = query(db, "SELECT start_digest,frames_digest,terminal_digest,exit FROM settlements WHERE run=?1 AND attempt=?2",
-        [t(run), t(attempt)])?
-    defer { let _ = Sql.finish(q) }
-    if !row(q)? { return "null" }
-    let start = text(q, 0)?
-    let frames = text(q, 1)?
-    let terminal = text(q, 2)?
-    let facts = text(q, 3)?
-    // read_exit has checked the exact closed object, including both braces.
-    let fields = facts[1..facts.len() - 1]
-    "{\"startDigest\":\"$start\",\"framesDigest\":\"$frames\",\"terminalDigest\":\"$terminal\",$fields}"
-}
-
 priv fn attempts_json(db: Db, run: str) -> str needs { Sql } fails { Error } {
-    let q = query(db, "SELECT invocation,attempt,generation,epoch,fence_digest,status,start_digest FROM attempts WHERE run=?1 ORDER BY rowid", [t(run)])?
+    let q = query(db, "SELECT invocation,attempt,generation,epoch,fence_digest,status,start_digest,coalesce(settlement,'null') FROM attempts WHERE run=?1 ORDER BY rowid", [t(run)])?
     defer { let _ = Sql.finish(q) }
     let b = std.bytes.Bytes.new()
     b.push_byte('[')
@@ -85,7 +71,7 @@ priv fn attempts_json(db: Db, run: str) -> str needs { Sql } fails { Error } {
         let fence = text(q, 4)?
         let status = text(q, 5)?
         let start = quoted_or_null(optional_text(q, 6)?)
-        let settlement = settlement_json(db, run, attempt)?
+        let settlement = text(q, 7)?
         element(mut b, "{\"invocationId\":\"$invocation\",\"attemptId\":\"$attempt\",\"generation\":$generation,\"epoch\":$epoch,\"fenceDigest\":\"$fence\",\"status\":\"$status\",\"startDigest\":$start,\"settlement\":$settlement}")?
     }
     b.push_byte(']')

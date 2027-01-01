@@ -8,7 +8,7 @@ priv const PAGES: u64 = 29
 priv const GUARD_SPOOL: bool = true
 
 priv fn extend_schema(mut ddl: Vec<str>) {
-    ddl.push("CREATE TABLE attempts(run TEXT NOT NULL, invocation TEXT NOT NULL, attempt TEXT NOT NULL, generation INTEGER NOT NULL, epoch INTEGER NOT NULL, fence TEXT NOT NULL, fence_digest TEXT NOT NULL, status TEXT NOT NULL, start TEXT, start_digest TEXT, PRIMARY KEY(run,invocation,generation)) STRICT")
+    ddl.push("CREATE TABLE attempts(run TEXT NOT NULL, invocation TEXT NOT NULL, attempt TEXT NOT NULL, generation INTEGER NOT NULL, epoch INTEGER NOT NULL, fence TEXT NOT NULL, fence_digest TEXT NOT NULL, status TEXT NOT NULL, start TEXT, start_digest TEXT, settlement TEXT, PRIMARY KEY(run,invocation,generation)) STRICT")
     ddl.push("CREATE TABLE settlements(run TEXT NOT NULL, attempt TEXT NOT NULL, transcript BLOB NOT NULL, exit TEXT, start_digest TEXT NOT NULL, frames_digest TEXT NOT NULL, terminal_digest TEXT NOT NULL, raw_digest TEXT NOT NULL, PRIMARY KEY(run,attempt)) STRICT")
     ddl.push("CREATE TABLE timers(run TEXT PRIMARY KEY, continuation TEXT NOT NULL, timer TEXT NOT NULL, scheduled INTEGER NOT NULL, due INTEGER NOT NULL, fired INTEGER) STRICT")
     ddl.push("CREATE TABLE outputs(run TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, value TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(run,ordinal)) STRICT")

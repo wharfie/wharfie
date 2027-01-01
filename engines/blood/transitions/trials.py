@@ -746,6 +746,8 @@ def corruption(c):
     c.call("fire", D)
     assert c.call("run", D) == "COMPLETED 8"
     [(raw, exit_info)] = c.rows("SELECT transcript,exit FROM settlements WHERE rowid=1")
+    projected = c.rows("SELECT settlement FROM attempts ORDER BY rowid")
+    assert [json.loads(p) for p, in projected] == [a["settlement"] for a in c.snapshot()["attempts"]]
     end = 4 + int.from_bytes(raw[:4], "big")
     terminal = json.loads(raw[end + 4:])
     changed = encode(dict(terminal, result=None)).encode()
@@ -760,6 +762,10 @@ def corruption(c):
         ("changed-protocol", "UPDATE settlements SET transcript=? WHERE rowid=1", (damaged,)),
         ("changed-settlement", "UPDATE settlements SET transcript=?,raw_digest=?,terminal_digest=?,frames_digest=? WHERE rowid=1", forged),
         ("missing-exit", "UPDATE settlements SET exit=NULL WHERE rowid=1", ()),
+        ("missing-projection", "UPDATE attempts SET settlement=NULL WHERE rowid=1", ()),
+        ("foreign-projection", "UPDATE attempts SET settlement=? WHERE rowid=1", projected[1]),
+        ("false-exit-projection", "UPDATE attempts SET settlement=? WHERE rowid=1",
+         (encode(dict(json.loads(projected[0][0]), leaderExitCode=1)),)),
         ("changed-exit", "UPDATE settlements SET exit=? WHERE rowid=1", (encode(dict(json.loads(exit_info), leaderExitCode=1)),)),
         ("missing-eof", "UPDATE settlements SET exit=? WHERE rowid=1", (encode(dict(json.loads(exit_info), stdoutEnded=False)),)),
         ("changed-generation", "UPDATE invocations SET generation=2 WHERE ordinal=0", ()),
@@ -773,7 +779,7 @@ def corruption(c):
         ("reordered", "UPDATE events SET rowid=12 WHERE seq=2", ()),
         ("wrong-ordinal", "UPDATE events SET txn=txn-1 WHERE seq=6", ()),
         ("wrong-fence", "UPDATE attempts SET fence=fence_digest WHERE rowid=2", ()),
-        ("orphan-attempt", "INSERT INTO attempts SELECT run,'orphan',attempt,generation,epoch,fence,fence_digest,status,start,start_digest FROM attempts WHERE rowid=1", ()),
+        ("orphan-attempt", "INSERT INTO attempts SELECT run,'orphan',attempt,generation,epoch,fence,fence_digest,status,start,start_digest,settlement FROM attempts WHERE rowid=1", ()),
         ("orphan-output", "INSERT INTO outputs SELECT 'orphan',step,ordinal,value,digest FROM outputs WHERE ordinal=0", ()),
         ("extra-work", "INSERT INTO work SELECT run,app,revision,1,'x','ACTIVITY','y',NULL FROM runs", ()),
         ("old-session", "UPDATE receipts SET session=(SELECT session FROM authority)", ()),

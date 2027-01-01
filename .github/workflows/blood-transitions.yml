@@ -50,10 +50,10 @@ jobs:
           echo "source=$HEAD_SHA runner=$ImageVersion"
           test "$(git rev-parse HEAD:experiments/blood-runtime/toolchain)" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$(git rev-parse HEAD:engines/blood/codec/lib)" = cec2615884e20bc58e9066a48e589bec00a8219d
-          test "$(git rev-parse HEAD:engines/blood/stage/lib)" = 235c2d88bba2c7e3c50e5dfc085eeb5b8f9e5689
-          test "$(git rev-parse HEAD:engines/blood/guard/lib)" = dd4bad641b3d5dfa56f7d9412b2e30d98832a80e
-          test "$(git rev-parse HEAD:engines/blood/guard/observe)" = e14a963a39aefaaf8ecb395848fd31c699d8eedf
-          test "$(git rev-parse HEAD:engines/blood/guard/fixtures/control.go)" = cc45fdd82a3009d40d4f2f321468ef928526a404
+          test "$(git rev-parse HEAD:engines/blood/stage/lib)" = 66e0001f0b44625417298ddd9cf173f7d33bbcb5
+          test "$(git rev-parse HEAD:engines/blood/guard/lib)" = 6e27a453492e1f5dd5db44ac05636c62fd0db476
+          test "$(git rev-parse HEAD:engines/blood/guard/observe)" = 4633acfaeb3e89a619bbbbe865c8d9e3bbdf0137
+          test "$(git rev-parse HEAD:engines/blood/guard/fixtures/control.go)" = 43de72e894189fe3d66b9cac883b240eb746ba72
           test "$(git rev-parse HEAD:conformance/v1/driver/witness.go)" = d40a61c5762f1a5b84d301d36921c40f91b62ce0
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]] || ! command -v strace; then
             sudo apt-get update

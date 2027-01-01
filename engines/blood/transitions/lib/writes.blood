@@ -18,15 +18,16 @@ priv fn write_attempt(db: Db, s: Track, kind: str) needs { Sql } fails { Error }
     let run = s.workflow.run.id.clone()
     let a = s.attempts[s.attempts.len() - 1]
     if kind == "CLAIMED" {
-        change(db, "INSERT INTO attempts VALUES(?1,?2,?3,?4,?5,?6,?7,'CLAIMED',NULL,NULL)",
+        change(db, "INSERT INTO attempts VALUES(?1,?2,?3,?4,?5,?6,?7,'CLAIMED',NULL,NULL,NULL)",
             [t(run), t(a.invocation), t(a.id), n(a.generation), n(a.epoch), t(a.fence), t(codec.sha256_hex(a.fence))])?
     } else if kind == "STARTED" {
         change(db, "UPDATE attempts SET status='STARTED',start=?7,start_digest=?8 WHERE run=?1 AND invocation=?2 AND attempt=?3 AND generation=?4 AND epoch=?5 AND fence=?6 AND status='CLAIMED' AND start IS NULL",
             [t(run), t(a.invocation), t(a.id), n(a.generation), n(a.epoch), t(a.fence), t(a.start), t(a.digest)])?
     } else {
         let prior = if a.start == "" { "CLAIMED" } else { "STARTED" }
-        change(db, "UPDATE attempts SET status=?8 WHERE run=?1 AND invocation=?2 AND attempt=?3 AND generation=?4 AND epoch=?5 AND fence=?6 AND status=?7",
-            [t(run), t(a.invocation), t(a.id), n(a.generation), n(a.epoch), t(a.fence), t(prior), t(a.status)])?
+        let proof = settlement_projection(db, run, a)?
+        change(db, "UPDATE attempts SET status=?8,settlement=NULLIF(?9,'') WHERE run=?1 AND invocation=?2 AND attempt=?3 AND generation=?4 AND epoch=?5 AND fence=?6 AND status=?7 AND settlement IS NULL",
+            [t(run), t(a.invocation), t(a.id), n(a.generation), n(a.epoch), t(a.fence), t(prior), t(a.status), t(proof)])?
     }
 }
 
