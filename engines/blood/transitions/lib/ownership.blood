@@ -8,7 +8,9 @@ priv fn same_head(actual: Head, given: Head) -> bool {
 // A drain can interpose while the caller is supervising. It keeps the
 // original epoch and exact capability. Only that slot may finish.
 priv fn serving(owner: Owner, token: Owner) fails { Error } {
-    if token.state != "ACTIVE" || (owner.state != "ACTIVE" && owner.state != "DRAINING") ||
+    if (token.state != "ACTIVE" && token.state != "DRAINING") ||
+        (owner.state != "ACTIVE" && owner.state != "DRAINING") ||
+        (token.state == "DRAINING" && owner.state != "DRAINING") ||
         owner.epoch != token.epoch || owner.session != token.session { fail stale() }
 }
 
@@ -30,16 +32,14 @@ pub fn acquire_worker(store: Store, app: stage.Stage, prior: Owner, replace_epoc
     defer { rollback(db) }
     let held = predecessor(db, app, prior, replace_epoch)?
     let run = recovery_run(db)?
-    let token = install(db, prior, "WORKER", held)?
+    let token = install(store, prior, "WORKER", held)?
     if run != "" {
         let item = selected(db, app, run)?
         let a = current_attempt(item.track)?
         if !held || a.epoch != prior.epoch { fail corrupt() }
         record(db, app, mut item.track, Fact { kind: "ABANDONED", owner: token.clone(), now })?
     }
-    if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
-    commit_owner(store, app, token)?
-    move token
+    commit_acquisition(store, app, token)?
 }
 
 /// The operator waits for IDLE separately; no ownership lock spans the wait.
@@ -50,11 +50,7 @@ pub fn request_drain(store: Store, app: stage.Stage, prior: Owner, epoch: i64) n
     defer { rollback(db) }
     let owner = verify_all(db, app)?
     if prior.state != "ACTIVE" || epoch != prior.epoch || !same_owner(prior, owner) { fail stale() }
-    change(db, "UPDATE authority SET state='DRAINING' WHERE slot=1 AND state='ACTIVE' AND epoch=?1 AND session=?2",
-        [n(epoch), t(prior.session)])?
-    let wanted = Owner { state: "DRAINING", epoch, session: prior.session.clone() }
-    if !same_owner(verify_all(db, app)?, wanted) { fail corrupt() }
-    commit_owner(store, app, wanted)?
+    enter_drain(store, app, prior)?
 }
 
 pub fn finish_drain(store: Store, app: stage.Stage, token: Owner) needs { Os, Sql } fails { Error } {
@@ -65,11 +61,10 @@ pub fn finish_drain(store: Store, app: stage.Stage, token: Owner) needs { Os, Sq
     let actual = verify_all(db, app)?
     serving(actual, token)?
     if actual.state != "DRAINING" || recovery_run(db)? != "" { fail stale() }
-    change(db, "UPDATE authority SET state='IDLE',session=NULL WHERE slot=1 AND state='DRAINING' AND epoch=?1 AND session=?2",
-        [n(token.epoch), t(token.session)])?
+    let id = clear_slot(store, actual)?
     let wanted = Owner { state: "IDLE", epoch: token.epoch, session: "" }
     if !same_owner(verify_all(db, app)?, wanted) { fail corrupt() }
-    commit_owner(store, app, wanted)?
+    commit_change(store, app, actual, .Release(move id))?
 }
 
 pub struct Work {
@@ -118,6 +113,7 @@ pub fn fire(store: Store, app: stage.Stage, token: Owner, work: Work, now: i64) 
     defer { rollback(store.db) }
     let item = candidate(store.db, app, token, work, "TIMER")?
     if now < item.track.timer.due { fail stale() }
+    prepare_journal(store)?
     record(store.db, app, mut item.track, Fact { kind: "TIMER_FIRED", owner: token.clone(), now })?
     commit_event(store, app, item.track)?
 }

@@ -58,18 +58,24 @@ priv fn begin_write(store: Store) needs { Os, Sql } fails { Error } {
     }
 }
 
-pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Sql } fails { Error } {
+// A fresh read can recover a journal left after open. Recheck the directory,
+// main inode and every member before SQLite can touch that journal.
+priv fn begin_read(store: Store, app: stage.Stage) needs { Os, Sql } fails { Error } {
     validate_stage(app)?
+    same_store(store)?
+    exec(store.db, "BEGIN")?
+}
+
+pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     let db = store.db
-    exec(db, "BEGIN")?
     defer { rollback(db) }
     verify_all(db, app)?
 }
 
-pub fn inspect(store: Store, app: stage.Stage, name: str) -> View needs { Sql } fails { Error } {
-    validate_stage(app)?
+pub fn inspect(store: Store, app: stage.Stage, name: str) -> View needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     let db = store.db
-    exec(db, "BEGIN")?
     defer { rollback(db) }
     let owner = verify_all(db, app)?
     lookup(db, name, owner)?
@@ -85,10 +91,9 @@ pub struct Ready {
     pub selected_json: str
 }
 
-pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Sql } fails { Error } {
-    validate_stage(app)?
+pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     let db = store.db
-    exec(db, "BEGIN")?
     defer { rollback(db) }
     let owner = verify_all(db, app)?
     if owner.state != "ACTIVE" || !same_owner(owner, token) { fail stale() }
@@ -100,7 +105,8 @@ pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Sql 
     Ready { head: move head, plan_id: text(s, 4)?, step_id: text(s, 5)?, activity_id: text(s, 6)?, selected_json: text(s, 7)? }
 }
 
-priv fn decide(db: Db, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
+priv fn decide(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
+    let db = store.db
     let owner = verify_all(db, app)?
     if scalar(db, "SELECT count(*) FROM receipts WHERE name=?1", [t(item.name)])? != 0 {
         // Receipt resolution precedes stale-owner classification. No time,
@@ -114,11 +120,15 @@ priv fn decide(db: Db, app: stage.Stage, item: Intent, prior: Owner) -> Decision
     if !same_owner(owner, prior) { fail stale() }
     if owner.state == "DRAINING" { fail Error { code: "OWNER_ACTIVE" } }
     let offline = prior.state != "ACTIVE"
-    let token = if offline { install(db, prior, "OFFLINE", false)? } else { prior.clone() }
     let observed = std.sys.Clock.wall().ns / 1000000
     if observed < 0 || observed > MAX_SAFE { fail io() }
-    let head = append(db, app, item, token, observed)?
-    if offline { relinquish(db, app, token, head)? }
+    let id = fresh_id()?
+    let token = if offline { install(store, prior, "OFFLINE", false)? } else {
+        prepare_journal(store)?
+        prior.clone()
+    }
+    let head = append(db, app, item, token, observed, id)?
+    if offline { let _ = relinquish(store, app, token, head)? }
     let actual = verify_all(db, app)?
     let view = lookup(db, item.name, actual)?
     if view.admission_epoch != token.epoch || view.admission_digest != codec.sha256_hex(token.session) {
@@ -132,7 +142,7 @@ pub fn begin_admission(store: Store, app: stage.Stage, item: Intent, prior: Owne
     check_scope(app, item)?
     begin_write(store)?
     try {
-        decide(store.db, app, item, prior)?
+        decide(store, app, item, prior)?
     } catch {
         e => {
             rollback(store.db)
@@ -151,7 +161,7 @@ pub fn abort(store: Store) needs { Sql } fails { Error } {
     if Sql.autocommit(store.db) != 1 { fail io() }
 }
 
-// Both callers have a deferred rollback. A BUSY writer is still in its
+// All callers have a deferred rollback. A BUSY writer is still in its
 // transaction; an automatic rollback may already be back in autocommit.
 // Neither may take credit for a later writer reaching the same state.
 priv fn needs_readback(db: Db) -> bool needs { Sql } fails { Error } {
@@ -179,7 +189,6 @@ pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) 
     same_store(store)?
     binding(store.db, app)?
     if needs_readback(store.db)? {
-        same_store(store)?
         let check = try {
             inspect(store, app, item.name)?
         } catch {
@@ -189,15 +198,6 @@ pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) 
             }
         }
         if check.seal != decision.view.seal { fail io() }
-    }
-}
-
-priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Os, Sql } fails { Error } {
-    same_store(store)?
-    if needs_readback(store.db)? {
-        same_store(store)?
-        let actual = observe(store, app)?
-        if !same_owner(actual, wanted) { fail io() }
     }
 }
 
@@ -226,10 +226,49 @@ pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Opti
     begin_write(store)?
     defer { rollback(db) }
     let held = predecessor(db, app, prior, replace_epoch)?
-    let token = install(db, prior, "WORKER", held)?
+    let token = install(store, prior, "WORKER", held)?
+    commit_acquisition(store, app, token)?
+}
+
+priv fn commit_acquisition(store: Store, app: stage.Stage, token: Owner) -> Owner needs { Sql, Os } fails { Error } {
+    let db = store.db
     if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
-    commit_owner(store, app, token)?
-    move token
+    same_store(store)?
+    if needs_readback(db)? {
+        // The freshly minted session identifies this installation. A drain
+        // may already have closed admission; return that actual state. Do
+        // not give the worker a token once released or superseded.
+        let actual = observe(store, app)?
+        if actual.epoch < token.epoch { fail io() }
+        if actual.epoch != token.epoch || actual.session != token.session { fail stale() }
+        move actual
+    } else { token.clone() }
+}
+
+priv enum Transition { Drain(str), Release(str) }
+
+// The slot alone cannot say who drained, who released, or whether a
+// replacement ever passed through IDLE. Read the write-once IDs and
+// validate all later predecessors in the same recovery-capable snapshot.
+priv fn commit_change(store: Store, app: stage.Stage, token: Owner, transition: Transition) needs { Os, Sql } fails { Error } {
+    same_store(store)?
+    let db = store.db
+    if !needs_readback(db)? { return }
+    begin_read(store, app)?
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    let s = query(db, "SELECT drain_id,release_id FROM acquisitions WHERE epoch=?1 AND session=?2 AND origin='WORKER'",
+        [n(token.epoch), t(token.session)])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? { fail stale() }
+    let drain = optional_id(s, 0)?
+    let release = optional_id(s, 1)?
+    if owner.epoch > token.epoch && release == "" { fail stale() }
+    let proved = match transition {
+        .Drain(id) => drain == id
+        .Release(id) => release == id
+    }
+    if !proved { fail io() }
 }
 
 /// Preserve the active session while closing admission. No in-flight work
@@ -242,11 +281,20 @@ pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs 
     let _ = verify_all(db, app)?
     if token.state != "ACTIVE" { fail stale() }
     ready_fence(db, app, token, head)?
+    enter_drain(store, app, token)?
+}
+
+priv fn enter_drain(store: Store, app: stage.Stage, token: Owner) needs { Os, Sql } fails { Error } {
+    let db = store.db
+    let id = fresh_id()?
+    prepare_journal(store)?
     change(db, "UPDATE authority SET state='DRAINING' WHERE slot=1 AND state='ACTIVE' AND epoch=?1 AND session=?2",
         [n(token.epoch), t(token.session)])?
+    change(db, "UPDATE acquisitions SET drain_id=?3 WHERE epoch=?1 AND session=?2 AND drain_id IS NULL AND release_id IS NULL",
+        [n(token.epoch), t(token.session), t(id)])?
     let wanted = Owner { state: "DRAINING", epoch: token.epoch, session: token.session.clone() }
     if !same_owner(verify_all(db, app)?, wanted) { fail corrupt() }
-    commit_owner(store, app, wanted)?
+    commit_change(store, app, token, .Drain(move id))?
 }
 
 /// Conditional release while work is still READY. Shares the real offline
@@ -257,8 +305,8 @@ pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs {
     begin_write(store)?
     defer { rollback(db) }
     let _ = verify_all(db, app)?
-    relinquish(db, app, token, head)?
+    let id = relinquish(store, app, token, head)?
     let released = Owner { state: "IDLE", epoch: token.epoch, session: "" }
     if !same_owner(verify_all(db, app)?, released) { fail corrupt() }
-    commit_owner(store, app, released)?
+    commit_change(store, app, token, .Release(move id))?
 }

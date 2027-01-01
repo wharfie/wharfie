@@ -1,8 +1,8 @@
 namespace ledger
 
 // Replace the admission-only profile at build time. Never migrate a store.
-pub const SCHEMA: str = "blood.m1.2"
-priv const FORMAT: i64 = 2
+pub const SCHEMA: str = "blood.m1.3"
+priv const FORMAT: i64 = 3
 priv const PAGE: u64 = 8192
 priv const PAGES: u64 = 29
 priv const GUARD_SPOOL: bool = true
@@ -34,10 +34,7 @@ priv fn verify_members(db: Db, count: i64) needs { Sql } fails { Error } {
 // All new snapshot operations revalidate directory membership before the
 // first pager read, including when the connection predates a hot journal.
 priv fn snapshot(store: Store, app: stage.Stage) -> Owner needs { Os, Sql } fails { Error } {
-    validate_stage(app)?
-    same_store(store)?
-    exec(store.db, "BEGIN")?
-    same_store(store)?
+    begin_read(store, app)?
     verify_all(store.db, app)?
 }
 

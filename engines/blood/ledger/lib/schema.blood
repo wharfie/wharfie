@@ -6,11 +6,11 @@ priv fn schema() -> Vec<str> {
     let ddl: Vec<str> = [
         "CREATE TABLE binding(engine TEXT NOT NULL, app TEXT NOT NULL, revision TEXT NOT NULL, schema_id TEXT NOT NULL, phase TEXT NOT NULL) STRICT",
         "CREATE TABLE authority(slot INTEGER PRIMARY KEY CHECK(slot=1), state TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT) STRICT",
-        "CREATE TABLE acquisitions(epoch INTEGER PRIMARY KEY, session TEXT NOT NULL UNIQUE, origin TEXT NOT NULL) STRICT",
+        "CREATE TABLE acquisitions(epoch INTEGER PRIMARY KEY, session TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, predecessor TEXT NOT NULL, drain_id TEXT, release_id TEXT) STRICT",
         "CREATE TABLE runs(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL) STRICT",
         "CREATE TABLE plans(run TEXT PRIMARY KEY, plan TEXT NOT NULL, definition TEXT NOT NULL) STRICT",
         "CREATE TABLE events(run TEXT NOT NULL, seq INTEGER NOT NULL, txn INTEGER NOT NULL, kind TEXT NOT NULL, observed INTEGER NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, body TEXT NOT NULL, seal TEXT NOT NULL, PRIMARY KEY(run,seq)) STRICT",
-        "CREATE TABLE receipts(run TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, workflow TEXT NOT NULL, plan TEXT NOT NULL, input TEXT NOT NULL, caller TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, session_digest TEXT NOT NULL, event_seal TEXT NOT NULL, request TEXT NOT NULL) STRICT",
+        "CREATE TABLE receipts(run TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, workflow TEXT NOT NULL, plan TEXT NOT NULL, input TEXT NOT NULL, caller TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, session_digest TEXT NOT NULL, event_seal TEXT NOT NULL, request TEXT NOT NULL, admission_id TEXT NOT NULL) STRICT",
         "CREATE TABLE cursors(run TEXT PRIMARY KEY, head INTEGER NOT NULL, plan TEXT NOT NULL, continuation TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, status TEXT NOT NULL, run_status TEXT NOT NULL, invocation_status TEXT, disposition TEXT NOT NULL) STRICT",
         "CREATE TABLE invocations(run TEXT NOT NULL, invocation TEXT NOT NULL, activity TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, continuation TEXT NOT NULL, input TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(run,invocation)) STRICT",
         "CREATE TABLE work(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL, continuation TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, due INTEGER) STRICT",
@@ -72,12 +72,19 @@ priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
 priv fn identify(fd: i32, app: stage.Stage) needs { Os, Sql } fails { Error } {
     let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
     let last: Vec<u8> = [0]
-    let count = Os.pread(fd, mut actual, 0)
-    if count < 0 { fail io() }
-    // A partial marker cannot prove ownership. Once both identity pages
-    // match, a missing byte of the immutable base extent is corruption.
-    if count != actual.len().to_i64() { fail wrong() }
-    let tail = Os.pread(fd, mut last, IMAGE_BYTES.to_i64() - 1)
+    // Only EOF proves a partial marker. Advance both the destination and
+    // file offset on every positive read, including across page boundaries.
+    let used: u64 = 0
+    while used < actual.len() {
+        let count = Os.pread(fd, mut actual, used, used.to_i64())
+        if count == -4 { continue }
+        if count < 0 { fail io() }
+        if count == 0 { fail wrong() }
+        used += count.to_u64()
+    }
+    // After both identity pages match, a missing base tail is corruption.
+    let tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1)
+    while tail == -4 { tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1) }
     if tail < 0 { fail io() }
     let expected = empty_image(app)?
     for i in 0..actual.len() {

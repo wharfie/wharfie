@@ -47,6 +47,12 @@ ssize_t wf_dir_write(int fd, const void *data, size_t n) {
     return written < 0 ? -errno : written;
 }
 
+ssize_t wf_dir_pread(int fd, unsigned char *dst, size_t size, uint64_t used, int64_t offset) {
+    if (used >= size) return -EINVAL;
+    ssize_t n = pread(fd, dst + used, size - used, offset);
+    return n < 0 ? -errno : n;
+}
+
 ssize_t wf_dir_random(void *dst, size_t n) {
     return getrandom(dst, n, 0);
 }

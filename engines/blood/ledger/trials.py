@@ -22,7 +22,7 @@ import time
 ENGINE, CONTRACT = map(Path, sys.argv[1:])
 HERE = Path(__file__).resolve().parent
 BUNDLE = "fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf"
-SCHEMA = "blood.m1.1"
+SCHEMA = "blood.m1.2"
 DB = "blood.sqlite3"
 PIN = "WHARFIE_PORTABLE_DESCRIPTOR_SHA256"
 EXIT = {"USAGE": 2, "MAPPER": 2, "DESCRIPTOR": 2, "NOT_FOUND": 3,
@@ -241,6 +241,7 @@ def rows(root):
     uri = (root / DB).as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("BEGIN")
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         tables = {t for (t,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         assert tables == {"binding", "acquisitions", "authority", "events", "receipts",
@@ -255,8 +256,12 @@ def check(f, root, path):
     data = rows(root)
     assert data["binding"] == [("blood", app, rev, SCHEMA, "READY")]
     assert data["authority"] == [(1, "IDLE", 1, None)]
-    [(epoch, session, origin)] = data["acquisitions"]
+    [(epoch, session, origin, predecessor, drain, release)] = data["acquisitions"]
     assert (epoch, origin) == (1, "OFFLINE") and len(bytes.fromhex(session)) == 32
+    assert (predecessor, drain) == ("ABSENT", None)
+    admission = data["receipts"][0][11]
+    assert len({session, release, admission}) == 3
+    assert all(len(bytes.fromhex(value)) == 32 for value in (release, admission))
     session_hash = digest(session.encode())
     caller, value = {"metadata": {}}, {"path": path}
     binding = dict(caller=caller, input=value, workflowId="check", planId=plan, revisionId=rev)
@@ -265,9 +270,9 @@ def check(f, root, path):
     assert (rid, seq, txn, kind, ep, raw, step, ordinal) == (run, 1, 1, "ADMITTED", 1, session, "capture", 0)
     assert payload == encode(body) and 0 < observed <= time.time_ns() // 1_000_000
     assert seal == digest("\0".join([SCHEMA, "blood", app, rev, run, "1", "1", "ADMITTED",
-                                     str(observed), "1", session, "capture", "0", payload]).encode())
+                                     str(observed), "1", session, "capture", "0", payload, admission]).encode())
     assert data["receipts"] == [(run, "check", "check", plan, encode(value), encode(caller),
-                                 1, session, session_hash, seal, encode(binding))]
+                                 1, session, session_hash, seal, encode(binding), admission)]
     assert data["runs"] == [(run, app, rev, 1)]
     assert data["plans"] == [(run, plan, encode(definition))]
     assert data["cursors"] == [(run, 1, plan, cont, "capture", 0, "READY", "RUNNING", "RUNNABLE", "ACTIVITY_RUNNABLE")]
@@ -318,7 +323,7 @@ def basic(f):
 @contextmanager
 def rendezvous(f, root, mode, boundary, *, path=None, epoch=None, name="check", replace=None, umask=-1):
     """Associate one process and request with one dedicated notification pipe."""
-    if mode in ("acquire", "draining", "preopened"):
+    if mode in ("acquire", "draining", "preopened", "observe", "ready"):
         argv, env = f.command(root, mode, name=name, replace=replace or "-")
     elif mode in ("index-ready", "index-release"):
         argv, env = f.command(root, mode, name=name)
@@ -501,7 +506,8 @@ def damaged_hot_prefix(f, root):
     # Change only one stable field in a copy of the interrupted image. Keep
     # the authentic journal, page count and short physical length intact.
     raw = (root / DB).read_bytes()
-    probes = {"rollback": 18, "application": 68,
+    assert int.from_bytes(raw[60:64], "big") == 2
+    probes = {"rollback": 18, "previous-version": 63, "application": 68,
               "explicit": raw.index(b"CREATE INDEX eligible", 100, 4096),
               "implicit": raw.index(b"sqlite_autoindex_work_1", 100, 4096),
               "engine": raw.index(b"blood", 4096, 8192)}
@@ -509,12 +515,12 @@ def damaged_hot_prefix(f, root):
         copy = shutil.copytree(root, f.base / ("hot-" + label))
         with (copy / DB).open("r+b") as db:
             db.seek(offset)
-            db.write(bytes([raw[offset] ^ 1]))
+            db.write(bytes([1 if label == "previous-version" else raw[offset] ^ 1]))
         dirty = contents(copy)
         f.refused_prefix(copy, "inspect", "WRONG_STORE")
         f.refused_prefix(copy, "start", "WRONG_STORE", path=f.q)
         assert dirty == contents(copy), label
-    print("Hot copies: rollback version, application ID, explicit and implicit catalog entries and engine refused read-only")
+    print("Hot copies: rollback format, user_version 1, application ID, catalog entries and engine refused read-only")
 
 
 def growth(f, state, crash):
@@ -864,7 +870,7 @@ def owners(f):
     active = rows(root)
     [(_, state, epoch, session)] = active["authority"]
     assert (state, epoch) == ("ACTIVE", 2)
-    assert active["acquisitions"] == original["acquisitions"] + [(2, session, "WORKER")]
+    assert active["acquisitions"] == original["acquisitions"] + [(2, session, "WORKER", "IDLE", None, None)]
     assert session != original["acquisitions"][0][1]
     for field in ("epoch", "session", "head", "cursor"):
         unchanged(f, root, "stale-" + field, error="STALE_EPOCH")
@@ -943,6 +949,9 @@ def owners(f):
     assert after["authority"] == [(1, "IDLE", 5, None)]
     assert after["receipts"][:2] == admitted["receipts"]
     assert len({t[1] for t in after["acquisitions"]}) == 5
+    assert [(row[3], row[4] is not None, row[5] is not None) for row in after["acquisitions"]] == [
+        ("ABSENT", False, True), ("IDLE", True, False), ("DRAINING", False, False),
+        ("ACTIVE", True, True), ("IDLE", False, True)]
     print("Replacement of DRAINING and ACTIVE: stale process fenced, receipts fixed through IDLE 4 and offline 5")
 
 
@@ -979,11 +988,11 @@ def roots(f):
         leaf.chmod(0o600)
         wrong(root)
     for field, value in (("engine", "rust"), ("app", "different"), ("revision", "old"),
-                         ("schema_id", "blood.m1.0"), ("phase", "PENDING")):
+                         ("schema_id", "blood.m1.1"), ("phase", "PENDING")):
         root = shutil.copytree(source, f.base / f"foreign-{field}")
         mutate(root, f"UPDATE binding SET {field}=?", (value,))
         wrong(root)
-    for i, sql in enumerate(("PRAGMA user_version=2", "PRAGMA journal_mode=WAL", "DROP INDEX eligible",
+    for i, sql in enumerate(("PRAGMA user_version=1", "PRAGMA journal_mode=WAL", "DROP INDEX eligible",
                              "INSERT INTO binding SELECT * FROM binding", "CREATE TABLE unknown(x)")):
         root = shutil.copytree(source, f.base / f"schema-{i}")
         mutate(root, sql)
@@ -1067,7 +1076,7 @@ def corruption(f):
         ("receipts", "input", encode(dict(path=f.q))), ("receipts", "caller", "{}"),
         ("receipts", "name", "other"), ("receipts", "workflow", "other"), ("receipts", "request", "{}"),
         ("receipts", "session_digest", different[::-1]), ("receipts", "session", different),
-        ("receipts", "epoch", 2), ("receipts", "event_seal", "0" * 64),
+        ("receipts", "epoch", 2), ("receipts", "event_seal", "0" * 64), ("receipts", "admission_id", different),
         ("runs", "head", 2), ("runs", "app", app + "-other"), ("runs", "revision", rev + "\0"),
         ("plans", "definition", "{}"), ("plans", "plan", plan + "\0"),
         ("cursors", "continuation", sibling), ("cursors", "disposition", "ACTIVITY_RUNNING"),
@@ -1077,7 +1086,8 @@ def corruption(f):
         ("work", "target", swapped), ("work", "head", 2), ("work", "kind", "RECOVERY"),
         ("work", "due", 0), ("work", "continuation", sibling),
         ("authority", "epoch", 2), ("authority", "session", different),
-        ("acquisitions", "session", different),
+        ("acquisitions", "session", different), ("acquisitions", "predecessor", "IDLE"),
+        ("acquisitions", "drain_id", different), ("acquisitions", "release_id", None),
     ]
     mutations = [(f"UPDATE {t} SET {col}=?", (value,)) for t, col, value in changes]
     mutations += [(f"DELETE FROM {t}", ()) for t in data if t != "binding"]

@@ -129,7 +129,7 @@ priv fn advance(mut s: Track, value: codec.Value, now: i64) fails { Error } {
 }
 
 priv fn claimed(mut s: Track, owner: Owner, random: str) -> str fails { Error } {
-    if s.status != "READY" || !valid_session(random) || random == owner.session { fail corrupt() }
+    if s.status != "READY" || !valid_id(random) || random == owner.session { fail corrupt() }
     let i = s.calls.len() - 1
     let generation = s.calls[i].generation + 1
     let key = stage.attempt(s.active, generation.to_u64()) ?? fail corrupt()

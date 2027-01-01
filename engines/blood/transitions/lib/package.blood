@@ -12,7 +12,7 @@ Package {
             "sqlite3_bind_int64", "sqlite3_column_int64", "sqlite3_column_type",
             "sqlite3_column_bytes", "sqlite3_busy_timeout", "sqlite3_db_readonly",
             "sqlite3_get_autocommit", "sqlite3_txn_state", "sqlite3_db_cacheflush",
-            "getuid", "fdopendir", "closedir", "flock", "close", "fsync", "fchmod", "pread"
+            "getuid", "fdopendir", "closedir", "flock", "close", "fsync", "fchmod"
         ]
         linux: Link {
             c_sources: ["sqlite3.c", "sqlite.c", "linux.c"]

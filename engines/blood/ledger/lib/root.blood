@@ -14,7 +14,7 @@ pub extern service Os {
     fn close(fd: i32) -> i32 = "close"
     fn fsync(fd: i32) -> i32 = "fsync"
     fn chmod(fd: i32, mode: u32) -> i32 = "fchmod"
-    fn pread(fd: i32, mut bytes: [u8], offset: i64) -> i64 = "pread"
+    fn pread(fd: i32, mut bytes: [u8], used: u64, offset: i64) -> i64 = "wf_dir_pread"
     fn write(fd: i32, data: [u8]) -> i64 = "wf_dir_write"
     fn link(from: i32, src: [u8], to: i32, dst: std.ffi.CStr, flags: i32) -> i32 = "wf_dir_link"
     fn random(mut bytes: [u8]) -> i64 = "wf_dir_random"
@@ -183,11 +183,7 @@ pub struct Publication {
     pub fresh: bool
 }
 
-priv fn stage_image(dir: i32, app: stage.Stage, path: str) -> Publication needs { Os, Sql } fails { Error } {
-    let files = scan(dir, app)?
-    if files.present { return Publication { dir: dir, file: -1, path: path.clone(), fresh: false } }
-    let bytes = empty_image(app)?
-    let size = bytes.len()
+priv fn private_file(dir: i32) -> i32 needs { Os } fails { Error } {
     let fd = Os.open(dir, ".\u{0}", TEMPORARY, 384, NO_LINKS)
     if fd < 0 { fail io() }
     // O_TMPFILE applies the caller's umask. Repair only this unpublished
@@ -196,6 +192,15 @@ priv fn stage_image(dir: i32, app: stage.Stage, path: str) -> Publication needs 
         let _ = Os.close(fd)
         fail io()
     }
+    fd
+}
+
+priv fn stage_image(dir: i32, app: stage.Stage, path: str) -> Publication needs { Os, Sql } fails { Error } {
+    let files = scan(dir, app)?
+    if files.present { return Publication { dir: dir, file: -1, path: path.clone(), fresh: false } }
+    let bytes = empty_image(app)?
+    let size = bytes.len()
+    let fd = private_file(dir)?
     let at: u64 = 0
     while at < size {
         let count = Os.write(fd, bytes[at..size])
@@ -258,13 +263,32 @@ pub struct Store {
 
 // No second database fd while SQLite holds POSIX locks: closing it could
 // release those locks. Recheck names and identities with fstatat only.
-priv fn same_store(store: Store) needs { Os } fails { Error } {
-    let dir = directory(store.path, false)?
-    defer { let _ = Os.close(dir) }
+priv fn check_directory(store: Store, dir: i32) needs { Os } fails { Error } {
     let (dev, ino) = identity(dir)?
     let files = membership(dir)?
     if store.dev != dev || store.ino != ino || !files.present ||
         files.dev != store.files.dev || files.ino != store.files.ino { fail wrong() }
+}
+
+priv fn same_store(store: Store) needs { Os } fails { Error } {
+    let dir = directory(store.path, false)?
+    defer { let _ = Os.close(dir) }
+    check_directory(store, dir)?
+}
+
+// SQLite's Unix open can leave a named 0000 journal if the process dies
+// before its fchmod. Only the writer, immediately before mutation, publishes
+// an empty, already-private inode. SQLite owns the contents, sync and DELETE.
+// Never chmod, truncate or replace an existing name, even a zero-byte file.
+priv fn prepare_journal(store: Store) needs { Os, Sql } fails { Error } {
+    require_writer(store.db)?
+    let dir = directory(store.path, false)?
+    defer { let _ = Os.close(dir) }
+    check_directory(store, dir)?
+    if has_journal(dir)? { return }
+    let fd = private_file(dir)?
+    defer { let _ = Os.close(fd) }
+    if Os.link(AT_CWD, "/proc/self/fd/$fd\u{0}", dir, c"blood.sqlite3-journal", 1024) != 0 { fail io() }
 }
 
 /// No CREATE flag on any filesystem SQLite connection. A writer can leave

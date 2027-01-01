@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from trials import (DB, ENGINE, HERE, TIMEOUT, Fixture, check, contents, digest, directory_lock,
-                    empty_store, finish, go, kill, mutate, paused, private, rendezvous, rows,
+                    empty_store, finish, go, kill, mutate, paused, private, rendezvous, result, rows,
                     stop_at_page_one, unchanged)
 
 
@@ -38,7 +38,8 @@ def instrument(base):
                 path = base / f"link-{i}.o"
                 path.write_bytes(archive.extractfile(objects[arg]).read())
                 args[i] = str(path)
-    wraps = ("wf_dir_open", "wf_dir_stat", "pread", "wf_db_prepare", "sqlite3_step")
+    wraps = ("wf_dir_open", "wf_dir_link", "wf_dir_stat", "pread", "wf_db_prepare", "sqlite3_step",
+             "clock_gettime", "sqlite3_bind_int64")
     subprocess.run([llvm / "ld.lld", *args, obj, *("--wrap=" + fn for fn in wraps), "-o", control], check=True)
     assert control.read_bytes() != ENGINE.read_bytes()
     print("Test-only wrapped link SHA-256:", digest(control.read_bytes()))
@@ -46,11 +47,11 @@ def instrument(base):
 
 
 @contextmanager
-def fault(f, root, kind, mode, **kw):
+def fault(f, root, kind, mode, *, umask=-1, **kw):
     argv, env = f.command(root, mode, **kw)
     rd, wr = os.pipe()
     try:
-        p = subprocess.Popen(argv, env=dict(env, WF_TEST_FAULT=kind, WF_TEST_PIPE=str(wr)), pass_fds=(wr,),
+        p = subprocess.Popen(argv, env=dict(env, WF_TEST_FAULT=kind, WF_TEST_PIPE=str(wr)), pass_fds=(wr,), umask=umask,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     finally:
         os.close(wr)
@@ -68,14 +69,15 @@ def fault(f, root, kind, mode, **kw):
         p.communicate(timeout=TIMEOUT)
 
 
-def preopened(f, active):
-    root = private(f.base / f"preopened-{active}")
+def preopened(f, active, entry="inspect", ambiguous=False):
+    root = private(f.base / f"preopened-{active}-{entry}-{ambiguous}")
     f.start(root, f.p)
     if active:
         assert f.call(root, "acquire") == b"acquired 2\n"
     state, epoch = ("ACTIVE", 2) if active else ("IDLE", 1)
     prior = rows(root)
-    with paused(f, root, "preopened", "before-preopened-" + state, epoch=epoch) as reader:
+    mode = "preopened" if entry == "inspect" else entry
+    with paused(f, root, mode, f"before-{mode}-{state}", epoch=epoch) as reader:
         assert set(contents(root)) == {DB}
         directory_lock(root, held=False)
         assert sum(os.path.samefile(fd, root / DB) for fd in Path(f"/proc/{reader.pid}/fd").iterdir()) == 1
@@ -84,12 +86,92 @@ def preopened(f, active):
             original = stop_at_page_one(root, writer, rd)
             kill(writer)
         assert (root / (DB + "-journal")).is_file() and (root / DB).read_bytes() != original
-        go(reader)
-        f.receipt(finish(reader, "preopened"), state=state, epoch=epoch)
+        if ambiguous:
+            foreign = root / "marker.partial"
+            foreign.write_bytes(b"ambiguous")
+            dirty = contents(root)
+            go(reader)
+            out, err = reader.communicate(timeout=TIMEOUT)
+            preserved = dirty == contents(root)
+            print(f"Preopened {entry} with new member: exit={reader.returncode} hot bytes preserved={preserved}")
+            result(entry, reader.returncode, out, err, "WRONG_STORE")
+            assert preserved
+            foreign.unlink()
+            f.receipt(f.call(root, "inspect"), state=state, epoch=epoch)
+        else:
+            go(reader)
+            out = finish(reader, entry)
+            if entry == "inspect":
+                f.receipt(out, state=state, epoch=epoch)
+            else:
+                assert out == unchanged(f, root, entry)
     assert (root / DB).read_bytes() == original and rows(root) == prior
     f.receipt(unchanged(f, root, "start", path=f.p), True)
     unchanged(f, root, "inspect", name="growth", error="NOT_FOUND")
-    print(f"Preopened {state} {epoch} reader: same handle recovered 25/21 hot journal, exact bytes and prior decision")
+    print(f"{state} {epoch} {entry}: exact prior 25/21 recovery on", "clean reopen" if ambiguous else "same handle")
+
+
+def split_identity(f, kind, markers, error):
+    root = private(f.base / kind)
+    f.start(root, f.p)
+    before = contents(root)
+    for mode, kw in (("inspect", {}), ("start", dict(path=f.p))):
+        with fault(f, root, kind, mode, **kw) as (p, expect):
+            expect(markers * (3 if mode == "start" and not error else 1))
+            out = finish(p, kind, error)
+            if not error:
+                f.receipt(out, True if mode == "start" else None)
+        assert contents(root) == before
+    print(f"Identity 19 + 4096 + {error or '4077 bytes'}: inspect and start unchanged")
+
+
+def journal_creation(f, bits, cut):
+    root = private(f.base / f"creation-{bits}-{cut}")
+    f.start(root, f.p)
+    original = (root / DB).read_bytes()
+    journal = root / (DB + "-journal")
+    assert not journal.exists()
+    with fault(f, root, "journal-" + cut, "start", path=f.q, name="next", umask=bits) as (p, expect):
+        expect({"temp": b"T", "link": b"P", "open": b"J"}[cut])
+        fds = Path(f"/proc/{p.pid}/fd")
+        assert f"Umask:\t{bits:04o}" in Path(f"/proc/{p.pid}/status").read_text().splitlines()
+        if cut == "temp":
+            [st] = [fd.stat() for fd in fds.iterdir() if str(root) + "/" in os.readlink(fd) and not fd.stat().st_nlink]
+            assert stat.S_IMODE(st.st_mode) == 0o600 & ~bits and not journal.exists()
+        else:
+            st = journal.lstat()
+            assert st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
+            assert sum(os.path.samefile(fd, journal) for fd in fds.iterdir()) == 1
+        assert stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_uid == os.getuid()
+        assert (root / DB).read_bytes() == original
+        print(f"umask {bits:04o}: journal {cut}, mode={stat.S_IMODE(st.st_mode):04o}, links={st.st_nlink}, bytes=0")
+        kill(p)
+    if cut == "temp":
+        assert not journal.exists()
+    else:
+        assert journal.lstat().st_ino == st.st_ino and journal.lstat().st_size == 0
+    assert (root / DB).read_bytes() == original
+    f.receipt(f.call(root, "inspect"))
+    f.call(root, "inspect", name="next", error="NOT_FOUND")
+    assert (root / DB).read_bytes() == original
+    f.start(root, f.q, name="next")
+    f.receipt(unchanged(f, root, "start", path=f.q, name="next"), True, name="next")
+    assert len(rows(root)["events"]) == 2
+    print(f"SIGKILL at journal {cut}: exact prior DB readable; next admission and replay succeeded")
+
+
+def invalid_journal(f, mode):
+    root = private(f.base / f"wrong-journal-{mode}")
+    f.start(root, f.p)
+    original = contents(root)
+    journal = root / (DB + "-journal")
+    journal.touch()
+    journal.chmod(mode)
+    st = journal.lstat()
+    for op, kw in (("inspect", {}), ("start", dict(path=f.q, name="next"))):
+        f.trace(root, op, error="WRONG_STORE", **kw)
+        assert journal.lstat() == st and (root / DB).read_bytes() == original[DB][-1]
+    print(f"Preexisting empty {mode:04o} journal: read-only WRONG_STORE; no chmod or unlink")
 
 
 def unlink(f, replacement):
@@ -153,7 +235,7 @@ def absent(f):
     # A session already stranded by an older build must not admit new work.
     stranded = shutil.copytree(root, f.base / "stranded")
     session = digest(b"stranded")
-    mutate(stranded, "INSERT INTO acquisitions VALUES(1,?,'WORKER')", (session,))
+    mutate(stranded, "INSERT INTO acquisitions VALUES(1,?,'WORKER','ABSENT',NULL,NULL)", (session,))
     mutate(stranded, "INSERT INTO authority VALUES(1,'ACTIVE',1,?)", (session,))
     damaged = contents(stranded)
     f.call(stranded, "inspect", error="INTEGRITY")
@@ -237,14 +319,15 @@ def index_only(f):
 def commit_abort(f, kind, mode):
     root = private(f.base / f"abort-{kind}-{mode}")
     f.start(root, f.p)
-    drain = mode == "draining"
-    if drain:
+    if mode != "start":
         assert f.call(root, "acquire") == b"acquired 2\n"
+    if mode == "release":
+        assert f.call(root, "draining") == b"draining 2\n"
     before = rows(root)
     image = (root / DB).read_bytes()
     # The BUSY reader takes a real SHARED lock, compatible with the writer's
     # RESERVED lock through all statements before the actual COMMIT.
-    kw = {} if drain else dict(path=f.q, name="candidate")
+    kw = dict(path=f.q, name="candidate") if mode == "start" else {}
     with closing(sqlite3.connect((root / DB).as_uri() + "?mode=ro", uri=True)) as reader:
         if kind == "busy":
             reader.execute("BEGIN")
@@ -254,23 +337,31 @@ def commit_abort(f, kind, mode):
             assert p.poll() is None
             reader.rollback()
             assert (root / DB).read_bytes() == image and rows(root) == before
-            if drain:
-                assert f.call(root, "draining") == b"draining 2\n"
+            if mode != "start":
+                draining = mode == "draining"
+                assert f.call(root, mode) == (b"draining 2\n" if draining else b"released 2\n")
                 after = rows(root)
-                assert after["authority"] == [(1, "DRAINING", 2, before["authority"][0][3])]
-                assert {**after, "authority": before["authority"]} == before
+                state, session = ("DRAINING", before["authority"][0][3]) if draining else ("IDLE", None)
+                assert after["authority"] == [(1, state, 2, session)]
+                field = 4 if draining else 5
+                expected = list(before["acquisitions"][1])
+                assert expected[field] is None
+                expected[field] = after["acquisitions"][1][field]
+                assert len(bytes.fromhex(expected[field])) == 32
+                assert after == {**before, "authority": after["authority"],
+                                 "acquisitions": [before["acquisitions"][0], tuple(expected)]}
             else:
                 f.start(root, f.q, name="candidate")
             stable = contents(root)
             evidence = {"busy": "SQLITE_BUSY in WRITE then ROLLBACK", "veto": "commit veto SQLITE_CONSTRAINT",
                         "veto-lost": "commit veto rollback, status suppressed"}[kind]
             print(f"{mode} {evidence}: rollback observed before competing commit" +
-                  (" on identical session" if drain else " on identical request"))
+                  (" on identical request" if mode == "start" else " on identical session"))
             go(p)
             finish(p, "rolled-back " + mode, "IO")
             assert contents(root) == stable
-    if drain:
-        f.receipt(unchanged(f, root, "inspect"), epoch=2, state="DRAINING")
+    if mode != "start":
+        f.receipt(unchanged(f, root, "inspect"), epoch=2, state=state)
     else:
         f.receipt(unchanged(f, root, "start", **kw), True, name="candidate")
     print("Only the second caller acknowledged; no readback by aborted caller")
@@ -284,16 +375,22 @@ def explicit_abort(f):
     print("Commit after explicit abort refused despite exact durable receipt")
 
 
+def readback(mode):
+    return b"SIA" + {"start": b"D", "acquire": b"", "draining": b"P", "release": b"P"}[mode]
+
+
 def lost(f, mode, read_error):
     kind = "lost-read-error" if read_error else "lost"
     root = private(f.base / f"{kind}-{mode}")
     f.start(root, f.p)
-    if mode == "draining":
+    if mode in ("draining", "release"):
         assert f.call(root, "acquire") == b"acquired 2\n"
+    if mode == "release":
+        assert f.call(root, "draining") == b"draining 2\n"
     before = rows(root)
     kw = dict(path=f.q, name="candidate") if mode == "start" else {}
     with fault(f, root, kind, mode, **kw) as (p, expect):
-        expect(b"LSE" if read_error else b"LSIA" + (b"D" if mode == "start" else b""))
+        expect(b"LSE" if read_error else b"L" + readback(mode))
         out = finish(p, mode, "IO" if read_error else None)
     after = rows(root)
     assert after["receipts"][0] == before["receipts"][0] and len(after["acquisitions"]) == 2
@@ -305,14 +402,152 @@ def lost(f, mode, read_error):
         unchanged(f, root, "start", path=f.p, name="candidate", error="CONFLICT")
     else:
         if not read_error:
-            assert out == (b"acquired 2\n" if mode == "acquire" else b"draining 2\n")
+            assert out == {"acquire": b"acquired 2\n", "draining": b"draining 2\n", "release": b"released 2\n"}[mode]
         assert after["receipts"] == before["receipts"]
-        assert after["authority"][0][3] == after["acquisitions"][-1][1]
+        state = {"acquire": "ACTIVE", "draining": "DRAINING", "release": "IDLE"}[mode]
+        assert after["authority"] == [(1, state, 2, None if mode == "release" else after["acquisitions"][-1][1])]
         if mode == "draining":
             assert after["authority"][0][3] == before["authority"][0][3]
-        f.receipt(unchanged(f, root, "inspect"), epoch=2, state="ACTIVE" if mode == "acquire" else "DRAINING")
+        f.receipt(unchanged(f, root, "inspect"), epoch=2, state=state)
     print(f"{mode}: real COMMIT DONE, status suppressed; fresh verified readback " +
           ("failed, IO without resend" if read_error else "succeeded, one durable decision"))
+
+
+def interpose(f, kind, mode, steps, error):
+    root = private(f.base / f"{kind}-{mode}-{steps}")
+    f.start(root, f.p)
+    if mode != "acquire":
+        assert f.call(root, "acquire") == b"acquired 2\n"
+    if mode == "release":
+        assert f.call(root, "draining") == b"draining 2\n"
+    prior = rows(root)
+    original = contents(root)
+    kw = dict(path=f.q, name="candidate") if mode == "start" else {}
+    committed = kind == "lost-pause"
+    with fault(f, root, kind, mode, **kw) as (p, expect):
+        expect(b"L" if committed else b"V")
+        assert p.poll() is None and not select.select([p.stdout, p.stderr], [], [], 0)[0]
+        decision = rows(root)
+        if committed:
+            state = dict(start="ACTIVE", acquire="ACTIVE", draining="DRAINING", release="IDLE")[mode]
+            session = decision["acquisitions"][-1][1]
+            assert decision["authority"] == [(1, state, 2, None if mode == "release" else session)]
+            if mode == "start":
+                assert decision["receipts"][-1][6:8] == (2, session)
+                assert decision["events"][-1][5:7] == (2, session)
+        else:
+            assert original == contents(root) and prior == decision
+        # Another real process completes every step while the first is
+        # suspended *inside* sqlite3_step, after SQLite ended its writer.
+        for step in steps.split("+"):
+            if step == "replace":
+                assert f.call(root, "acquire", replace=2) == b"acquired 3\n"
+            elif step == "acquire":
+                assert f.call(root, "acquire") == b"acquired 3\n"
+            elif step == "drain":
+                assert f.call(root, "draining") == b"draining 2\n"
+            else:
+                assert step == "release" and f.call(root, "release") == b"released 2\n"
+        after = rows(root)
+        assert after["receipts"] == decision["receipts"] and after["events"] == decision["events"]
+        acquisition = after["acquisitions"][1]
+        assert acquisition[:4] == decision["acquisitions"][1][:4]
+        for old, new in zip(decision["acquisitions"][1][4:], acquisition[4:]):
+            if old:
+                assert old == new
+        if "drain" in steps or mode == "release" or (mode == "draining" and committed):
+            assert len(bytes.fromhex(acquisition[4])) == 32
+        if "release" in steps or (mode == "release" and committed):
+            assert len(bytes.fromhex(acquisition[5])) == 32 and acquisition[4] != acquisition[5]
+        else:
+            assert acquisition[5] is None
+        if steps.endswith(("acquire", "replace")):
+            assert after["authority"] == [(1, "ACTIVE", 3, after["acquisitions"][-1][1])]
+            assert after["authority"][0][3] != decision["acquisitions"][1][1]
+        stable = contents(root)
+        go(p)
+        expect(readback(mode))
+        out = finish(p, mode, error)
+        assert stable == contents(root) and rows(root) == after
+        if not error:
+            if mode == "start":
+                f.receipt(out, False, name="candidate")
+                f.receipt(unchanged(f, root, "start", **kw), True, name="candidate")
+                unchanged(f, root, "start", path=f.p, name="candidate", error="CONFLICT")
+            else:
+                assert out == {"acquire": b"acquired-draining 2\n", "draining": b"draining 2\n",
+                               "release": b"released 2\n"}[mode]
+    print(f"{mode} {'committed' if committed else 'rollback hidden'} then {steps}: {error or 'acknowledged'}, no resend")
+
+
+def same_tick(f):
+    root = private(f.base / "same-tick")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    prior = rows(root)
+    kw = dict(path=f.q, name="candidate")
+    with fault(f, root, "frozen-veto", "start", **kw) as (p, expect):
+        expect(b"FV")  # actual observed-ms binding, then suppressed rollback
+        assert rows(root) == prior
+        with fault(f, root, "frozen", "start", **kw) as (other, bound):
+            bound(b"F")
+            f.receipt(finish(other, "second start"), False, name="candidate")
+        winner = rows(root)
+        assert winner["authority"] == prior["authority"]
+        assert winner["events"][-1][4:7] == (1700000000000, 2, prior["authority"][0][3])
+        image = contents(root)
+        go(p)
+        expect(readback("start"))
+        finish(p, "first start", "IO")
+        assert contents(root) == image
+    f.receipt(unchanged(f, root, "start", **kw), True, name="candidate")
+    print("Identical live request, epoch, session and observed millisecond: only committed caller acknowledged")
+
+
+def competing_acquire(f):
+    root = private(f.base / "competing-acquire")
+    f.start(root, f.p)
+    before = contents(root)
+    with fault(f, root, "blind-veto", "acquire") as (p, expect):
+        expect(b"V")
+        assert contents(root) == before
+        assert f.call(root, "acquire") == b"acquired 2\n"
+        assert f.call(root, "draining") == b"draining 2\n"
+        winner = rows(root)
+        assert winner["authority"] == [(1, "DRAINING", 2, winner["acquisitions"][1][1])]
+        image = contents(root)
+        go(p)
+        expect(readback("acquire"))
+        finish(p, "aborted acquisition", "STALE_EPOCH")
+        assert contents(root) == image and rows(root) == winner
+    print("Acquisition rollback hidden: competing DRAINING at the same epoch, different session, STALE_EPOCH")
+
+
+def damaged_transitions(f):
+    root = private(f.base / "transitions")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    assert f.call(root, "draining") == b"draining 2\n"
+    assert f.call(root, "acquire", replace=2) == b"acquired 3\n"
+    assert f.call(root, "draining") == b"draining 3\n"
+    assert f.call(root, "release") == b"released 3\n"
+    assert f.call(root, "acquire") == b"acquired 4\n"
+    before = rows(root)
+    for index, assignment in enumerate((
+            "release_id=NULL WHERE epoch=3", "release_id=drain_id WHERE epoch=3",
+            "release_id='bad' WHERE epoch=3", "drain_id=NULL WHERE epoch=2",
+            "release_id=lower(hex(randomblob(32))) WHERE epoch=2",
+            "predecessor='IDLE' WHERE epoch=3", "predecessor='DRAINING' WHERE epoch=4",
+            "drain_id=lower(hex(randomblob(32))) WHERE epoch=4")):
+        copy = shutil.copytree(root, f.base / f"damaged-transition-{index}")
+        mutate(copy, "UPDATE acquisitions SET " + assignment)
+        assert rows(copy) != before
+        image = contents(copy)
+        for mode, kw in (("inspect", {}), ("start", dict(path=f.p)), ("acquire", dict(replace=4))):
+            f.call(copy, mode, error="INTEGRITY", **kw)
+            assert contents(copy) == image
+    assert rows(root) == before
+    print("Eight inconsistent acquisition histories: inspect, replay and takeover refused unchanged")
 
 
 def main(base):
@@ -327,16 +562,35 @@ def main(base):
     wrapped.receipt(proc.stdout, False)
     check(wrapped, smoke, wrapped.p)
     cases = [(preopened, normal, live) for live in (False, True)]
+    cases += [(preopened, normal, True, entry, ambiguous) for entry in ("observe", "inspect", "ready")
+              for ambiguous in (False, True) if entry != "inspect" or ambiguous]
+    cases += [(split_identity, wrapped, "short", b"123", None),
+              (split_identity, wrapped, "short-eof", b"12F", "WRONG_STORE"),
+              (split_identity, wrapped, "short-error", b"12E", "IO")]
+    cases += [(journal_creation, wrapped, bits, cut) for bits in (0o277, 0o777, 0)
+              for cut in ("temp", "link", "open")]
+    cases += [(invalid_journal, normal, mode) for mode in (0o400, 0, 0o644)]
     cases += [(unlink, wrapped, foreign) for foreign in (False, True)]
     cases += [(mask, normal, bits) for bits in (0o277, 0o777, 0)]
-    cases += [(absent, normal), (truncated, normal), (index_only, normal), (explicit_abort, normal)]
+    cases += [(absent, normal), (truncated, normal), (index_only, normal), (explicit_abort, normal),
+              (same_tick, wrapped), (competing_acquire, wrapped), (damaged_transitions, normal)]
     cases += [(storage_fault, wrapped, kind, b"E", "IO") for kind in
               ("root-open", "main-open", "main-stat", "prefix", "tail", "prepare-10")]
     cases += [(storage_fault, wrapped, "prepare-11", b"C", "INTEGRITY"),
               (storage_fault, wrapped, "prepare-26", b"N", "INTEGRITY")]
     cases += [(commit_abort, wrapped, kind, mode) for kind in ("busy", "veto", "veto-lost")
-              for mode in ("start", "draining")]
-    cases += [(lost, wrapped, mode, fail) for mode in ("start", "acquire", "draining") for fail in (False, True)]
+              for mode in ("start", "draining", "release")]
+    cases += [(lost, wrapped, mode, fail) for mode in ("start", "acquire", "draining", "release") for fail in (False, True)]
+    cases += [(interpose, wrapped, "lost-pause", mode, steps, error) for mode, steps, error in (
+        ("start", "replace", None), ("acquire", "drain", None), ("acquire", "replace", "STALE_EPOCH"),
+        ("acquire", "drain+release", "STALE_EPOCH"),
+        ("draining", "release", None), ("draining", "release+acquire", None),
+        ("draining", "replace", "STALE_EPOCH"), ("release", "acquire", None))]
+    cases += [(interpose, wrapped, "blind-veto", mode, steps, error) for mode, steps, error in (
+        ("draining", "drain", "IO"), ("draining", "drain+release+acquire", "IO"),
+        ("draining", "replace", "STALE_EPOCH"),
+        ("release", "release", "IO"), ("release", "release+acquire", "IO"),
+        ("release", "replace", "STALE_EPOCH"))]
     failed = []
     for trial, fixture, *args in cases:
         label = f"{trial.__name__} {args}"
