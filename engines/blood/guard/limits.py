@@ -51,16 +51,16 @@ def held_open(options, name):
             reply = frame(canonical(dict(protocol="wharfie.activity", protocolVersion=1,
                                          type="completed", result=None, attemptId=attempt, sequence=1)))
         output = OneWrite(obs, reply)
-        effects = NoRequests(obs, t.root) if request else None
+        effects = NoRequests(t, guard_only=True) if request else None
         cmd = launch(t, start, audit=compose(files, effects, output, guard_signals(obs)))
         finished(cmd, 10)
         app, = obs.apps
         first = output.confirm(app, -9)
         obs.check_no_reply(app, host)
         require(not obs.helpers and t.path.read_bytes() == b"alpha\n" and not t.other.exists(), "effects")
-        if effects:
-            effects.finish()
         raw = host+reply
+        if effects:
+            effects.check_guard(raw)
         facts = evidence(files.match(app, raw), raw, len(host))
         cmd.release.confirm(app, facts)
         term, kill = (obs.signals[app.pid][sig] for sig in (15, 9))
@@ -135,11 +135,50 @@ def large_logs(options):
         print("five 1 MiB logs and completed: live collection, raw and canonical array digests match", flush=True)
 
 
+def exhausted(options):
+    # As in large_logs, the complete output exceeds the driver's one-body
+    # comparator. Pin the original inode before allowing log nine to start.
+    with trial(options, "raw") as (t, files):
+        start = make_start(t.ids, t.path)
+        host = frame(canonical(start))
+        base = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=start["attemptId"],
+                    type="log", fields={}, level="info", message="")
+        raw = host+b"".join(frame(canonical(dict(base, sequence=i)).ljust(MIB)) for i in range(1, 10))
+        wire = t.witness / "wire"
+        with subprocess.Popen([t.stage / "engine"], env={**t.env, SETTING: str(t.witness)},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                p.stdin.write(canonical(start))
+                p.stdin.close()
+                end = time.monotonic()+10
+                while wire.stat().st_size < len(host)+8*(MIB+4):
+                    require(p.poll() is None and time.monotonic() < end, "raw-eight")
+                    time.sleep(.002)
+                path, = t.root.glob("*/frames")
+                with path.open("rb") as source:
+                    before = time.monotonic_ns()
+                    (t.witness / "last").touch()
+                    require(p.wait(timeout=5) == 10 and p.stdout.read() == b"ready\n" and
+                            not p.stderr.read() and wire.read_bytes() == raw, "raw-held")
+                    facts = evidence(source.fileno(), raw, len(host))
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        require(before <= int(facts["rejected"]) <= int(facts["detected"]) <= int(facts["term"])
+                < before+2_000_000_000 and facts["termResult"] == facts["killResult"] == 0
+                and facts["status"] == 9 and facts["group"] and facts["ended"] and facts["forced"]
+                and facts["cleaned"] and not facts["eligible"] and not list(t.root.iterdir()),
+                "raw-exhaustion")
+        print("nine 1 MiB nonterminal log bodies: held open, all bytes retained, "
+              "TERM and KILL without another header", flush=True)
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     held_open(config(root, handler="request"), "request")
     held_open(config(root, handler="terminal"), "terminal")
     large_logs(config(root, "probe", "logs"))
+    exhausted(config(root, handler="raw"))
     stalled(config(root), False)
     with tempfile.TemporaryDirectory() as directory:
         stalled(variant(config(root), Path(directory), "split"), True)

@@ -122,6 +122,132 @@ def pending(options, dead):
               "scratch retained, unconfirmed", flush=True)
 
 
+def many(options):
+    # Even with no idle turns, one accepted direct signal and one physical
+    # wait for each of these children need more than 256 sweep iterations.
+    with trial(options, "many-adoptions") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        signals, waits = [], []
+
+        def audit(pid, number, args):
+            if pid != cmd.release.guard:
+                return
+            target = ctypes.c_int(args[0]).value
+            if number == 61 and target == -1:
+                return lambda rc: waits.append(rc)
+            if number == 62 and target > 0 and args[1] == 9:
+                child(target, pid)
+                return lambda rc: signals.append((target, rc))
+
+        cmd = launch(t, start, audit=EntryAudit((61, 62), audit), argv=["ordinary"])
+        require(blocked(cmd)[:5] == [0, 0, 0, 0, True], "unexpected-owner-adoption")
+        app, = obs.apps
+        helpers = {p for p, parent in obs.parents.items() if parent == app.pid}
+        require(len(helpers) == len(signals) == 129 and set(signals) == {(p, 0) for p in helpers}
+                and [n for n in waits if n > 0] == [app.pid]+[p for p, _ in signals]
+                and waits[-1] == -10 and not obs.adopted
+                and all(obs.exits[p] == -9 and not Path(f"/proc/{p}").exists() for p in helpers),
+                "physical-sweep")
+        obs.stopped(app, 0)
+        obs.ordinary_output(app, b"")
+        raw = frame(canonical(start))
+        obs.check_no_reply(app, raw)
+        path, = t.root.glob("*/frames")
+        with path.open("rb") as source:
+            facts = evidence(source.fileno(), raw, len(raw))
+        cmd.release.confirm(app, facts)
+        require(facts["killResult"] == -22 and facts["sweep"] and facts["empty"]
+                and facts["signalled"] == facts["adopted"] == facts["killed"] == 129
+                and facts["groupExited"] and facts["stdoutEnded"]
+                and int(facts["groupAt"]) < int(facts["shutdownBy"])
+                and not any(facts[k] for k in ("eligible", "group", "ended", "cleaned")),
+                "many-sweep")
+        print("failed group KILL: 129 direct signals and 129 adopted KILL waits by the guard, "
+              "then ECHILD within the original budget; no observer adoption", flush=True)
+
+
+def late_tail(options):
+    with trial(options, "late-tail") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        reply = ordinary(t, start)
+        cuts = []
+
+        def stop(pid, number, args):
+            if pid != cmd.release.guard:
+                return
+            if not cuts and number == 0 and args[0] not in (7, 8) and args[2] == 4:
+                cuts.append("header")
+                return False
+            if cuts == ["header"] and number == 62 and args[1] == 9:
+                cuts.append("shutdown")
+                return False
+
+        cmd = launch(t, start, audit=compose(files, EntryAudit((0, 62), stop)), argv=["ordinary"])
+        obs.wait(lambda: obs.apps and obs.apps[0].pid in obs.exits and cmd.release.guard in obs.parked,
+                 until(), "held-header")
+        app, = obs.apps
+        child(app.pid, app.parent, zombie=True)
+        fd = os.open(f"/proc/self/fd/{obs.outputs[app.pid]}", os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            def queued():
+                return int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+            require(cuts == ["header"] and queued() == len(reply), "queued-terminal")
+            obs.unpark(app.parent)
+            obs.wait(lambda: app.parent in obs.parked, until(), "held-shutdown")
+            require(cuts == ["header", "shutdown"] and queued() == len(reply)-4, "queued-tail")
+            wait_past(obs, time.monotonic()+5.1)
+            require(queued() == len(reply)-4, "tail-lost")
+        finally:
+            os.close(fd)
+        obs.unpark(app.parent)
+        require(blocked(cmd)[:5] == [0, 0, 0, 0, True], "late-adoption")
+        obs.stopped(app, 0)
+        obs.ordinary_output(app, reply)
+        raw = journal(t, start, app, reply)
+        facts = evidence(files.match(app, raw, retained="late-tail"), raw, len(raw)-len(reply))
+        require(facts["sweep"] and facts["empty"] and facts["stdoutEnded"] and facts["groupExited"]
+                and int(facts["eof"]) > int(facts["shutdownBy"]) and int(facts["terminalSeen"]) == 0
+                and not any(facts[k] for k in ("eligible", "group", "ended", "cleaned")), "late-tail")
+        print(f"after shutdown deadline: {len(reply)-4} queued bytes and EOF retained, "
+              "no parsing or restored confirmation", flush=True)
+
+
+def delayed_transfer(options):
+    with trial(options, "delayed-transfer") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        reply = frame(canonical(dict(protocol="wharfie.activity", protocolVersion=1,
+                                     type="completed", result=None, attemptId=start["attemptId"], sequence=1)))
+        obs.expect_stdout("activity", reply)
+        accepted = []
+
+        def read(pid, number, args):
+            if pid == cmd.release.guard and args[0] not in (7, 8) and args[2] == len(reply)-4:
+                def returned(n):
+                    if n > 0:
+                        require(n == len(reply)-4 and sample(pid, args[1], n) == reply[4:], "terminal-read")
+                        accepted.append(time.monotonic_ns())
+                return returned
+
+        cmd = launch(t, start, audit=compose(files, EntryAudit((0,), read)), argv=["ordinary"])
+        require(blocked(cmd)[:5] == [0, 0, 0, 0, True], "late-adoption")
+        app, = obs.apps
+        obs.check_stdout(app, 0)
+        raw = frame(canonical(start))+reply
+        facts = evidence(files.match(app, raw), raw, len(raw)-len(reply))
+        consumed, = accepted
+        began, seen = int(facts["terminalFrom"]), int(facts["terminalSeen"])
+        require(began <= consumed <= seen-350_000_000
+                and consumed/1e9+5 < obs.exit_times[app.pid] < seen/1e9+5
+                and began+5_000_000_000 == int(facts["rejected"]) <= int(facts["detected"])
+                and int(facts["exit"]) > int(facts["rejected"]) and not facts["eligible"],
+                "terminal-clock-restarted")
+        print("terminal read: 400 ms return delay, zero exit >5 s from accepted read, "
+              "<5 s from observation, refused", flush=True)
+
+
 def missing_eof(options):
     # One external reference holds stdout open beyond leader and group exit.
     # Release it only after checking that the guard completed without proof.
@@ -247,6 +373,9 @@ if __name__ == "__main__":
         delayed(regular, name)
     missing_eof(regular)
     delayed(config(root, "probe", "late"), "late-exit")
+    delayed_transfer(config(root, "transfer", "late"))
+    late_tail(regular)
+    many(config(root, "signal", "children"))
     adopted(regular, "guard-death")
     short = config(root, "wait")
     delayed(short, "late-guard")

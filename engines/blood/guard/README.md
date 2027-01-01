@@ -68,37 +68,63 @@ acknowledgement, **before** preparation. No fixture marker proves a commit.
 ## Physical boundaries
 
 * Preparation has a 60 s monotonic budget. The owner creates an exclusive
-  random directory and 0600 `frames`, checks user xattr support, and seals
+  random directory, 0600 `frames` and 0700 `scratch`, checks user xattr support, and seals
   the `stage.recheck` bytes and launch parameters in separate memfds.
   [The guard](lib/child.blood) re-execs the engine with an empty environment,
   a new session, `/dev/null` stdio and only its reserved descriptors. It checks
-  the sealed image digest, sets up pipes, subreaping and fresh scratch, then
-  writes `R` on fd 9. No app process exists yet. EOF on fd 8 before release
-  aborts the preparation, including after owner death.
+  the sealed image digest, sets up pipes and subreaping, and checks the
+  pinned scratch (guard fd 11) before writing `R` on fd 9. No app process
+  exists yet. Both processes check the original inode, owner, exact mode,
+  name and emptiness: at readiness, after the prepared pause, at binding,
+  before fork and again in the child before closing the private descriptors.
+  Only a zero read on fd 8 proves pre-release EOF, including after owner
+  death. A final nonblocking read at preparation expiry accepts an already
+  queued token. Expiry with no token and an open sender is inconclusive.
 * Observe the owner's **accepted write** to the pipe read on guard fd 8.
   The first eight bytes are big-endian `CLOCK_MONOTONIC` nanoseconds sampled
   immediately before the write. `F_SEAL_SEAL` consumes the right to send.
+  The token sample must precede the preparation cutoff. The first clock
+  reading after receiving the token bounds acceptance from above. A gap
+  of 500 ms or more cannot prove both watchdog bounds; the guard refuses
+  before fork, leaves the source linked and returns a nonzero status.
   Launch follows permission: `execveat(AT_EMPTY_PATH)` on the sealed image,
   absolute staged handler name as `argv[0]`, no arguments, only activity
   mode and witness setting, new process group, private 0700 cwd, umask 077,
   blocking pipes on 0/1 and null stderr. The guard independently supervises
   through owner death. It never opens the ledger.
 * [The pump](lib/supervise.blood) counts actual accepted start bytes and
-  drains stdout concurrently. The 60 s exercise clock starts at release.
+  drains stdout concurrently. A held group gets the full 60 s from the
+  receipt bound. The watchdog targets TERM 200 ms later, moving it up
+  toward sample +60.4 s when necessary, always after the full exercise.
+  The [independent observer](../../../conformance/v1/driver/LAUNCH.md#independent-bounds)
+  requires first termination by sample +60.5 s and cleanup by sample +65 s.
+  Fork and exec never reset either clock. Settlement conservatively
+  requires leader exit observed before sample +60 s.
   Stalled writes, incomplete frames and terminal-to-exit each have 5 s.
+  Check the previous deadline on return from each nonblocking transfer;
+  count the next interval from entry. The actual detection time is separate.
   Invalid traffic closes input immediately and stops parsing. Continue
-  draining for evidence. Cooperative exit, TERM at 200 ms for a live
-  leader, escalation to group KILL at 400 ms, waits and EOF share the same
+  draining for evidence. Cooperative exit, TERM for a live leader,
+  escalation to group KILL at 400 ms, waits and EOF share the same
   5 s shutdown budget. An already exited leader remains pinned with
   `waitid(WNOWAIT)` through the last group signal to stop surviving helpers.
 * Reserve the final second for fallback. Confirm leader status, `ECHILD`,
   absent process group and EOF. A missed deadline stays missed. On failure
-  [sweep current direct children](lib/reap.blood), including new adoptions.
+  [sweep current direct children](lib/reap.blood), including new adoptions,
+  until `ECHILD` or the deadline. Only then spend up to 256 late turns.
+  Even after a missed deadline, drain queued bytes without parsing or
+  waiting for input (at most 256 extra reads, stopping after the transcript
+  byte bound). Late observations cannot qualify the attempt.
   The owner allows 66 s from release for the complete guard receipt, then
   a dedicated secondary wait and a separate adoption sweep (2 s each).
   A bounded last sweep can collect late statuses. It cannot restore proof.
   Never signal a reaped child. Keep the guard status distinct from adopted
   children even when the dedicated waits expire.
+* Before clearing scratch and again before `rmdir`, match its name to the
+  pinned directory. Confirm zero links on the original and absence at the
+  original name. A changed binding leaves the directories intact and
+  prevents cleanup acknowledgement. On pre-release abort only empty
+  scratch can be removed. The owner repeats the removal check.
 
 ## Evidence
 
@@ -111,18 +137,25 @@ it like a credential: it contains the fence. Never log or export raw bytes.
 
 `sent`, `received`, `sha256` and `truncated` describe the retained stream.
 `status` is the raw leader wait status. `stdoutEnded`, `groupExited`, `empty`,
-`adopted`, `killed` and `signalled` record physical observations. `released`,
-`exit` (leader peek), `eof`, `rejected`, `term`, `kill`, `groupAt` and
-`shutdownBy` are decimal strings of monotonic ns; zero means unobserved.
-`termResult` and `killResult` apply only with the corresponding timestamp.
+`adopted`, `killed` and `signalled` record physical observations. `released`
+(token sample), `grantUpper` (guard receipt), `terminalFrom` and `terminalSeen`
+(last terminal read), `exit` (leader peek), `eof`, `rejected` (shutdown
+anchor), `detected` (first rejection observation), `direct`, `term`, `kill`,
+`groupAt` and `shutdownBy` are decimal strings of monotonic ns; zero means
+unobserved. `directResult` is the direct leader KILL result on failed group
+setup. `termResult` and `killResult` describe group signals. Each result
+applies only with its corresponding timestamp; a failed attempt still
+sets `forced` on the direct path.
 `ended` and `group` are confirmations for verification. `eligible` alone
 never grants settlement. Scratch cleanup is separate from transcript removal.
 
 [Verification](lib/protocol.blood) enforces 1..1,048,576-byte bodies,
 at most 256 logs / 8 MiB canonical log bodies and independently 257 component
-frames / 9 MiB raw bodies. Prefixes and the start are outside those two
-totals. After rejection retention is bounded; excess bytes are counted and
-discarded, and truncation disqualifies the result. A valid foreign transcript
+frames / 9 MiB raw bodies. A log consuming the last raw byte precludes a
+terminal and is rejected immediately. Prefixes and the start are outside
+those two totals. After rejection retention is bounded; excess bytes are
+counted and discarded. `truncated` also covers failed or exhausted final
+reads. Require physical EOF separately. A valid foreign transcript
 is distinguished from malformed data only after validating its own sequence,
 attempt and terminal through EOF. The three digest fields follow
 [Observation 1](../../../conformance/v1/observations.md). The verifier cannot
@@ -152,9 +185,19 @@ or private transcripts are checked in or uploaded.
 | --- | --- |
 | [verify.py](verify.py) | Raw readback, missing exit facts, foreign starts, failure shapes, exact log and raw limits. |
 | [live.py](live.py) | Locked external [handler](../../../conformance/v1/driver/witness.go), capture, verify, large start, all 21 linked variants on both builds, including pressure, one-write request pairs and no effects. |
-| [cuts.py](cuts.py) | Preclaim abort and replacement, sealed launch, death at delivery cuts, real capture arm ignored vs consumed, nested scratch cleanup, withheld exit and two real 60 s watchdogs. |
-| [limits.py](limits.py) | Held-open request alone, terminal hang, blocked start, incomplete header and five full-size logs. [Additional senders](fixtures/control.go) are separate from the driver witness. |
-| [reaping.py](reaping.py) | Delayed zero exit, late waits, missing EOF, changed evidence, guard death, pending helper with live and dead owner. [Fault copies](fixtures/faults.py) shorten only the primary owner wait and add pause sites, or provoke real `EINVAL` on group KILL. |
+| [cuts.py](cuts.py) | Preclaim abort and replacement, sealed launch, death at delivery cuts, real capture arm ignored vs consumed, nested scratch cleanup, withheld exit and three real 60 s watchdogs (live, dead, delayed send and fork). |
+| [boundaries.py](boundaries.py) | Queued grant vs empty pipe at expiry, over-wide bracket, scratch changes before claim, before launch and through owner death, direct vs group signal results on failed setup. |
+| [limits.py](limits.py) | Held-open request alone, terminal hang, blocked start, incomplete header, five full-size logs and held-open exhaustion of the raw budget. [Additional senders](fixtures/control.go) are separate from the driver witness. |
+| [reaping.py](reaping.py) | Delayed terminal read and zero exit, queued suffix past shutdown, late waits, missing EOF, changed evidence, guard death, pending helper with live and dead owner, [129 live helpers](fixtures/children.c) through direct waits and `ECHILD`. |
+
+The standalone worker probe supplies the complete fixture body on stdin
+without an epoch. The driver matches its digest to the sealed start. Return
+observers compose at the same syscall stop. `NoRequests` checks the sole
+guard transcript against the entire wire. Supplemental pre-exec refusals
+trace both token endpoints and require zero handler execs. [Fault copies](fixtures/faults.py)
+change one exercise at a time: a shorter preparation or primary owner wait,
+a delayed read observation, or real invalid syscall arguments during
+group setup or shutdown. Neither production consumer includes those sites.
 
 This requires procfs, `openat2`, executable memfds, seals, `close_range`,
 user xattrs and local filesystem sync. Trusted handlers must stay in their

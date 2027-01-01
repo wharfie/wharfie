@@ -89,7 +89,7 @@ class Release(EntryAudit):
         if pid != owner.proc.pid or not self.pipe or os.readlink(f"/proc/{pid}/fd/{fd}") != self.pipe:
             return
         self.entered = time.monotonic_ns()
-        require(n == self.size and self.accepted is None and not obs.apps and pid not in obs.io_stops,
+        require(n == self.size and self.accepted is None and not obs.apps,
                 "single-release")
         self.since = int.from_bytes(sample(pid, addr, 8))
         require(owner.ack*1e9 <= self.since <= self.entered, "release-time")
@@ -98,11 +98,16 @@ class Release(EntryAudit):
             require(count == self.size, "release-count")
             self.accepted = time.monotonic_ns()
 
-        obs.io_stops[pid] = accepted
+        # compose/combine gives this check and LaunchAudit the same return.
+        return accepted
 
     def confirm(self, app, facts):
+        grant = self.obs.release_info[app.pid]
+        upper = int(facts["grantUpper"])
         require(self.accepted and self.guard == app.parent and self.entered <= self.obs.releases[app.pid]*1e9
-                and int(facts["released"]) == self.since, "release-origin")
+                and int(facts["released"]) == grant.grant_ns == self.since
+                and grant.upper <= grant.received <= upper/1e9 <= self.obs.creations[app.pid]
+                and self.since <= upper < self.since+500_000_000, "release-origin")
 
 
 def launch(t, start, *, audit=None, offer=False, cuts=(), argv=()):
@@ -114,14 +119,18 @@ def launch(t, start, *, audit=None, offer=False, cuts=(), argv=()):
         require(not (t.witness / "init").stat().st_size and not obs.apps, "early-entry")
 
     def dispatch(app, owner):
+        grant, = owner.releases
         require(app.parent in obs.exec_times and app.at > obs.exec_times[app.parent]
-                and obs.parents[app.parent] == owner.proc.pid, "prepared-parent")
+                and obs.parents[app.parent] == owner.proc.pid and obs.release_info[app.pid] is grant
+                and grant.attempt == start["attemptId"] and grant.digest == sha(frame(body)),
+                "prepared-parent")
 
     obs.check_start = fork
     obs.dispatch = dispatch
     keys = [t.key("capture-before-cleanup", 2, start["attemptId"])] if offer else []
-    cmd = t.command("worker", argv=list(argv), data=canonical(start), audit=compose(audit, release),
-                    offer=keys, cuts=cuts)
+    body = canonical(start)
+    cmd = t.command("worker", argv=list(argv), data=body, audit=compose(audit, release), offer=keys, cuts=cuts)
+    require(cmd.probe_digest == sha(body) and not hasattr(cmd, "epoch"), "standalone-probe")
     cmd.release = release
     cmd.on_receipt = lambda c: require(c.out.startswith(b"ready\n"), "probe-start")
     return cmd
@@ -173,7 +182,7 @@ def wire(options, name):
         if fragmented:
             for part in range(3):
                 (t.witness / f"pause-{part}").touch()
-        effects = NoRequests(obs, t.root) if name.startswith("effect-request") else None
+        effects = NoRequests(t, guard_only=True) if name.startswith("effect-request") else None
         # Only the linked variants lock Go's exec thread. Ordinary capture
         # and verify use the driver's all-thread channel observation.
         variant_run = getattr(options, "handler_variant", None)
@@ -211,7 +220,7 @@ def wire(options, name):
                 facts["status"] == exit_code << 8 and facts["group"] and facts["ended"]
                 and facts["cleaned"] and facts["eligible"] == (not malformed), "exit-bindings")
         if effects:
-            effects.finish()
+            effects.check_guard(raw)
             require(obs.writes == [(len(expected), len(expected))] and
                     t.path.read_bytes() == b"alpha\n" and not t.other.exists(), "pair")
         if malformed:
@@ -235,7 +244,8 @@ def wire_cases(root):
     locked = {}
     for consumer in ["plain", "probe"]:
         options = config(root, consumer)
-        print("pins", consumer, options.go, options.locks["handler"], options.descriptor_hash, flush=True)
+        print("::notice title=Guard pins::", consumer, options.go, options.locks["handler"],
+              options.descriptor_hash, flush=True)
         for name in ["capture", "verify", "large-start"]:
             wire(options, name)
         with tempfile.TemporaryDirectory() as binaries:
