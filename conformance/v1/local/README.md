@@ -37,11 +37,13 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    writes after **every** refusal, crash and lost reply.
 4. The [hosted check](../../../.github/workflows/portable-local-rules.yml)
    runs `python3 -EsB checks.py` here with only the standard library. It
-   checks fixture integrity, 27 run histories (including [seven losing
-   cancels](operator.md#dispatch-stops)), 114 [ordered interruption
+   checks fixture integrity, 29 run histories (including [seven losing
+   cancels and their exact winning work sets](operator.md#dispatch-stops)), 128 [ordered interruption
    examples](interruption.md#concrete-orders) and six fixed frame bodies.
-   Cross-check the sole writer and entrusted request even without delivery,
-   swap tied journals under retained resolutions, check [first log excess](limits.md#ordinary-wire-and-logs)
+   Distinguish [live takeover, dead ACTIVE and explicit replacement after death](operator.md#replacement-intent).
+   Check all nine request fields, the sole writer and direct U4 vs FENCED
+   at 5. Delay only K and swap tied [observations](interruption.md#capture-and-later-decisions)
+   under retained resolutions. Check [first log excess](limits.md#ordinary-wire-and-logs)
    before malformed tails and mutate individual [work coordinates](profile.md#storage-scheduling-and-cuts).
    [Peer observations](peers.py) and [partition examples](matrix.py) are
    synthetic. A fixture pass is not an engine verdict.

@@ -4,7 +4,7 @@ from hashlib import sha256
 
 from bounds import instant, reject_locators, signal
 from codec import SAFE, canonical, decode, rejects, require
-from identities import LOCAL, M1, chain
+from identities import LOCAL, M1, answer, chain
 from receipts import match
 from values import descriptor
 
@@ -68,7 +68,7 @@ def histories():
         if name in CANCEL_RACES:
             verify_winner(name, rows)
         traces[name] = rows
-    require(len(traces) == 27, "event-inventory")
+    require(len(traces) == 29, "event-inventory")
     return traces
 
 
@@ -88,6 +88,8 @@ def check_history(ids, traces, stops):
         "prior-request")
     require(traces["cancel-recovered"] == requested + [
         (10, 10, "SIGNAL_REJECTED"), (11, 11, "RECONCILED:9")], "anchor")
+    require(traces["direct-fenced"] == traces["direct-blocked"] + [(5, 5, "CANCEL_DECIDED:FENCED")]
+            and traces["direct-resolved"] == traces["direct-fenced"] + [(6, 6, "RECONCILED:4")], "direct-fence")
     require(traces["claim-takeover"] == [
         (1, 1, "ADMITTED"), (2, 2, "CLAIMED"), (3, 3, "STARTED"), (4, 4, "COMPLETED"),
         (5, 5, "TIMER_FIRED"), (6, 5, "CLAIMED"), (7, 6, "ABANDONED:unstarted"),
@@ -104,8 +106,54 @@ def check_history(ids, traces, stops):
     }.items():
         require([row[2] for row in traces[name]] == ["ADMITTED", *events], "event-order")
 
-    # A stale conditional cancel cannot bind the next activation or
-    # consume an ID. Even rejection alone invalidates the old head.
+    check_races(ids, traces, stops)
+
+
+def fire_pair(ids):
+    # A fire can claim write only on a plan without the intervening go.
+    # Rebuild that revision and the complete identity chain from its steps.
+    doc = decode((LOCAL / "descriptor.raw").read_bytes())
+    plan = doc["contract"]["workflows"]["publish"]
+    wait, _, write = plan["steps"]
+    plan["steps"] = [wait, dict(write, input=dict(kind="literal", value=1))]
+    descriptor(canonical(doc))
+    pair = {row["name"]: row["id"] for row, _ in chain(doc, "publish", "print")}
+    require(pair["run"] == ids["run"] and all(pair[key] != ids[key] for key in
+            ("revision", "timer", "write-continuation", "write-invocation", "write-attempt")), "fire-plan")
+    return pair
+
+
+def check_races(ids, traces, stops):
+    pair = fire_pair(ids)
+    timer = dict(kind="TIMER", runId=ids["run"], revisionId=ids["revision"], head=2,
+                 continuationId=ids["wait-continuation"], targetId=ids["timer"], dueAtUnixMs=85)
+    ready = dict(kind="ACTIVITY", runId=ids["run"], revisionId=ids["revision"], head=3,
+                 continuationId=ids["write-continuation"], targetId=ids["write-invocation"], dueAtUnixMs=None)
+    direct = dict(kind="RECOVERY", runId=ids["direct-run"], revisionId=ids["revision"], head=2,
+                  continuationId=None, targetId=ids["direct-attempt-1"], dueAtUnixMs=None)
+    # Fold the expected two-step cursor independently of the template
+    # expansion. Use write at index 1 and its first claim, never index 2.
+    steps = [dict(id="wait", kind="timer", delayMs=5), dict(id="write", kind="activity", activity="save",
+             input=dict(kind="literal", value=1), timeoutMs=10)]
+    plan = dict(kind="workflowPlan", schemaVersion=1, appId="paper", workflowId="publish",
+                definition=dict(steps=steps), revisionId=pair["revision"])
+    position = dict(runId=ids["run"], stepId="write", stepIndex=1)
+    plan_id = answer("plan", "plan", plan)[0]["id"]
+    continuation = answer("continuation", "write", dict(position, planId=plan_id))[0]["id"]
+    invocation = answer("invocation", "write", dict(position, activityId="save", continuationId=continuation))[0]["id"]
+    attempt = answer("attempt", "write", dict(runId=ids["run"], invocationId=invocation, generation=1))[0]["id"]
+    combined = dict(kind="RECOVERY", runId=ids["run"], revisionId=pair["revision"], head=3,
+                    continuationId=continuation, targetId=attempt, dueAtUnixMs=None)
+    cuts = {
+        "fire-wins": ("WAITING", None),
+        "signal-wins": ("READY", ready),
+        "claim-wins": ("CLAIMED", direct),
+        "start-wins": ("STARTED", dict(direct, head=3)),
+        "rejection-wins": ("WAITING", timer),
+        "fire-claim": ("CLAIMED", combined),
+        "fire-start": ("STARTED", dict(combined, head=4)),
+    }
+    require(cuts.keys() == CANCEL_RACES.keys(), "race-inventory")
     double_fire = traces["signal-wins"][:-1] + [(3, 3, "TIMER_FIRED")]
     rejects("winner", verify_winner, "signal-wins", double_fire)
     for name, (old, _) in CANCEL_RACES.items():
@@ -113,20 +161,65 @@ def check_history(ids, traces, stops):
         for other in CANCEL_RACES:
             if other != name and len(traces[other]) == len(winner):
                 rejects("winner", verify_winner, name, traces[other])
-        expected = dict(exit=4, stderr="CONFLICT\n", stdout="", head=len(winner),
-                        requestStored=False, deliveries=0, epochDelta=0)
+        status, row = cuts[name]
+        claimed = status in ("CLAIMED", "STARTED")
+        generation = None if status == "WAITING" else int(claimed)
+        hold = dict(runId=row["runId"], group="pages", attemptId=row["targetId"]) if claimed else None
+        expected = dict(exit=4, stderr="CONFLICT\n", stdout="", head=len(winner), status=status,
+                        requestStored=False, deliveries=0, epochDelta=0, releases=0,
+                        work=[row] if row else [], generation=generation, hold=hold,
+                        fence="fixture-epoch-2-generation-1" if claimed else None)
         actual = stops.pop(name)
-        if name == "rejection-wins":
-            timer = dict(kind="TIMER", runId=ids["run"], revisionId=ids["revision"], head=2,
-                         continuationId=ids["wait-continuation"], targetId=ids["timer"], dueAtUnixMs=85)
-            expected["work"] = [timer]
+        if name in ("fire-claim", "fire-start"):
+            locator, = actual["work"]
+            require(locator["revisionId"] == "@pair-revision" and locator["continuationId"] == "@pair-continuation"
+                    and locator["targetId"] == actual["hold"]["attemptId"] == "@pair-attempt", "fire-plan")
+            locator.update(revisionId=pair["revision"], continuationId=pair["write-continuation"],
+                           targetId=pair["write-attempt"])
+            actual["hold"]["attemptId"] = pair["write-attempt"]
         match(actual, expected)
-        if name == "rejection-wins":
-            reject_locators("receipt-shape", lambda work: match(dict(actual, work=work), expected), timer,
-                            ids["signal"], ids["go-continuation"])
-        for patch in (dict(exit=0), dict(head=old), dict(requestStored=True), dict(deliveries=1),
-                      dict(stdout="{}\n"), dict(epochDelta=1), dict(stderr="NOT_FOUND\n")):
+
+        def refuse(**patch):
             rejects("receipt-shape", match, dict(actual, **patch), expected)
+
+        for key in ("work", "generation", "hold", "fence"):
+            rejects("receipt-shape", match, {k: v for k, v in actual.items() if k != key}, expected)
+        if row is None:
+            # Signal wait: even a single well-formed stale or premature
+            # locator changes the winner. An explicit empty set is required.
+            for bad in (None, [dict(timer, head=1)], [timer], [dict(ready, head=2)]):
+                refuse(work=bad)
+        else:
+            require(row["head"] == len(winner), "winner")
+            other_target = {"TIMER": pair["timer"], "ACTIVITY": pair["write-invocation"],
+                            "RECOVERY": ids["direct-attempt-2"]}[row["kind"]]
+            reject_locators("receipt-shape", lambda work: match(dict(actual, work=work), expected), row,
+                            other_target, ids["go-continuation"])
+            refuse(work=[dict(row, head=old)])
+            if name == "rejection-wins":
+                refuse(work=[dict(row, targetId=ids["signal"])])
+            if name in ("fire-claim", "fire-start"):
+                refuse(work=[dict(timer, revisionId=pair["revision"], head=1,
+                                  continuationId=pair["wait-continuation"], targetId=pair["timer"])])
+                for key, value in (("revisionId", ids["revision"]), ("continuationId", ids["write-continuation"]),
+                                   ("targetId", ids["write-attempt"])):
+                    refuse(work=[dict(row, **{key: value})])
+                refuse(work=[dict(row, targetId=ids["write-attempt"])], hold=dict(hold, attemptId=ids["write-attempt"]))
+        if claimed:
+            other_run = ids["run"] if row["runId"] == ids["direct-run"] else ids["direct-run"]
+            for bad in (None, dict(hold, runId=other_run), dict(hold, group="other"),
+                        dict(hold, attemptId=ids["direct-attempt-2"])):
+                refuse(hold=bad)
+        else:
+            refuse(hold=dict(runId=ids["run"], group="pages", attemptId=ids["write-attempt"]))
+        for bad in (None, 0, 1, 2):
+            if bad != generation:
+                refuse(generation=bad)
+        for patch in (dict(exit=0), dict(head=old), dict(requestStored=True), dict(deliveries=1),
+                      dict(releases=1), dict(fence=None if claimed else "unexpected"), dict(status="CANCELLED"),
+                      dict(stdout="{}\n"), dict(epochDelta=1), dict(stderr="NOT_FOUND\n")):
+            refuse(**patch)
+    print("PASS: seven exact winning prefixes, work sets (including empty), generations, fences and pages holds")
 
 
 def check_keys():
@@ -210,29 +303,61 @@ def check_signal_order():
                 rejects("delivery-once", verify, index, run, disposition, sent, bad)
 
 
-def check_cancel_keys(ids, traces, stops):
-    scope = dict(appId="paper", revisionId=ids["revision"], runId=ids["run"])
-    blocked = dict(stepId="write", stepIndex=2, status="UNCERTAIN", runStatus="BLOCKED",
-                   invocationStatus="UNCERTAIN", disposition="ACTIVITY_UNCERTAIN")
-    # V changes authority, not the run head. The live replacement can
-    # commit R before A without gaining the old owner's delivery capability.
+def check_cancel_routes(ids, traces, stops, scope, blocked):
+    # Death leaves the exact epoch-2 tuple ACTIVE but unroutable. The
+    # cancellation itself can never acquire epoch 3 or consume the key.
+    require(traces["requested"][:6] == traces["blocked"][:6]
+            and traces["requested"][5:] == [(6, 6, "STARTED"), (7, 7, "CANCEL_DECIDED:REQUESTED"),
+                                            (8, 8, "SIGNAL_REJECTED"), (9, 9, "ABANDONED:started")],
+            "replacement-intent")
+    recovery = dict(kind="RECOVERY", runId=ids["run"], revisionId=ids["revision"], head=6,
+                    continuationId=ids["write-continuation"], targetId=ids["write-attempt"], dueAtUnixMs=None)
+    retained = dict(attemptEpoch=2, generation=1, deliveries=0, epochDelta=0, hold=ids["write-attempt"])
+    refused = dict(retained, exit=4, stderr="OWNER_ACTIVE\n", stdout="", head=6, authorityMarks="X",
+                   liveRouteEpoch=None, committingEpoch=None, requestStored=False, work=[recovery])
+    actual = stops.pop("dead-active")
+    match(actual, refused)
+    for patch in (dict(requestStored=True), dict(liveRouteEpoch=2), dict(committingEpoch=3),
+                  dict(epochDelta=1), dict(deliveries=1), dict(head=7), dict(work=[]), dict(hold=None)):
+        rejects("receipt-shape", match, dict(actual, **patch), refused)
+
+    # Only a separate, explicit takeover precedes these fresh commands.
     started = dict(blocked, status="STARTED", runStatus="RUNNING", invocationStatus="RUNNING",
                    disposition="ACTIVITY_RUNNING")
     request = dict(schemaVersion=2, kind="wharfie.portable.cancel", scope=scope, requestId="stop",
                    outcome="REQUESTED", replayed=False, current=started)
-    require(traces["requested"][6] == (7, 7, "CANCEL_DECIDED:REQUESTED"), "replacement-intent")
-    recovery = dict(kind="RECOVERY", runId=ids["run"], revisionId=ids["revision"], head=7,
-                    continuationId=ids["write-continuation"], targetId=ids["write-attempt"], dueAtUnixMs=None)
-    expected = dict(exit=0, stderr="", document=request, head=7, liveRouteEpoch=3, committingEpoch=3,
-                    attemptEpoch=2, deliveries=0, epochDelta=0, hold=ids["write-attempt"], work=[recovery])
-    actual = stops.pop("replacement-intent")
+    for name, marks in (("replacement-intent", "V"), ("replacement-after-death", "XH")):
+        row = dict(recovery, head=7)
+        expected = dict(retained, exit=0, stderr="", document=request, head=7, authorityMarks=marks,
+                        liveRouteEpoch=3, committingEpoch=3, requestStored=True, work=[row])
+        actual = stops.pop(name)
+        match(actual, expected)
+        reject_locators("receipt-shape", lambda work: match(dict(actual, work=work), expected), row,
+                        ids["write-invocation"], ids["go-continuation"])
+        for patch in (dict(liveRouteEpoch=None), dict(liveRouteEpoch=2), dict(committingEpoch=2),
+                      dict(attemptEpoch=3), dict(deliveries=1), dict(head=6), dict(hold=None),
+                      dict(authorityMarks="X"), dict(authorityMarks="XV"), dict(requestStored=False),
+                      dict(document=dict(request, outcome="FENCED")), dict(document=dict(request, current=blocked))):
+            rejects("receipt-shape", match, dict(actual, **patch), expected)
+
+    # Direct A then R is a run-only decision on an already blocked run.
+    direct = dict(request, scope=dict(scope, runId=ids["direct-run"]), outcome="FENCED",
+                  current=dict(blocked, stepId="save", stepIndex=0))
+    expected = dict(retained, exit=0, stderr="", document=direct, head=5, uncertaintySequence=4,
+                    liveRouteEpoch=3, committingEpoch=3, hold=ids["direct-attempt-1"], work=[],
+                    attemptRequest=None)
+    actual = stops.pop("direct-fenced")
     match(actual, expected)
-    reject_locators("receipt-shape", lambda work: match(dict(actual, work=work), expected), recovery,
-                    ids["write-invocation"], ids["go-continuation"])
-    for patch in (dict(liveRouteEpoch=None), dict(liveRouteEpoch=2), dict(committingEpoch=2),
-                  dict(attemptEpoch=3), dict(deliveries=1), dict(head=6), dict(hold=None),
-                  dict(document=dict(request, outcome="FENCED")), dict(document=dict(request, current=blocked))):
+    for patch in (dict(uncertaintySequence=5), dict(head=4), dict(attemptRequest="stop"), dict(hold=None),
+                  dict(deliveries=1), dict(document=dict(direct, outcome="REQUESTED"))):
         rejects("receipt-shape", match, dict(actual, **patch), expected)
+
+
+def check_cancel_keys(ids, traces, stops):
+    scope = dict(appId="paper", revisionId=ids["revision"], runId=ids["run"])
+    blocked = dict(stepId="write", stepIndex=2, status="UNCERTAIN", runStatus="BLOCKED",
+                   invocationStatus="UNCERTAIN", disposition="ACTIVITY_UNCERTAIN")
+    check_cancel_routes(ids, traces, stops, scope, blocked)
     for name, seq, outcome in (("fenced", 9, "FENCED"), ("requested", 7, "REQUESTED")):
         rows = traces[name]
         decisions = [(i, event.split(":")[1]) for i, _, event in rows if event.startswith("CANCEL_DECIDED:")]
@@ -508,4 +633,4 @@ def check_operations(ids):
     check_cancel_keys(ids, traces, stops)
     check_stops(ids, traces, stops)
     require(not stops, "stop-inventory")
-    print(f"{len(traces)} run histories; {len(CANCEL_RACES)} stale cancels; replacement intent, replays and READY locators")
+    print(f"{len(traces)} run histories; {len(CANCEL_RACES)} stale cancels; X refusal, V/XH requests and direct fence")

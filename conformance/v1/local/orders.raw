@@ -112,3 +112,17 @@ abandon-owner-restart 100 cancelled ok relay U9 S90:0 B91:1 R96:6 C97:7 G97:7 A9
 replacement-intent 100 completed ok COMPLETED U9 S90:0 B91:1 V96:6 R97:7 T99:9 A101:11 K200:110
 replacement-before-terminal 100 completed ok COMPLETED U9 S90:0 B91:1 V96:6 R97:7 A98:8 T99:9 K200:110
 dead-owner-no-delivery 100 completed ok intent U9 S90:0 B91:1 X96:6 R97:7 T99:9 A101:11 K200:110
+replacement-after-death 100 completed ok COMPLETED U9 S90:0 B91:1 X95:5 H96:6 R97:7 T99:9 A101:11 K200:110
+death-then-live 100 completed ok takeover U9 S90:0 B91:1 X95:5 V96:6 R97:7 T99:9 A101:11 K200:110
+death-then-live-tied 100 completed ok takeover U7 S90:0 B91:1 X96:6 V96:6 T99:9 A101:11 K200:110
+unobserved-death 100 completed ok takeover U9 S90:0 B91:1 H96:6 R97:7 T99:9 A101:11 K200:110
+death-late-takeover 100 completed ok intent U9 S90:0 B91:1 X95:5 R96:6 H97:7 T99:9 A101:11 K200:110
+death-replacement-delivery 100 cancelled ok intent U9 S90:0 B91:1 X95:5 H96:6 R97:7 C98:8 W99:9 T101:11 A102:12 K200:110
+death-replacement-guard 100 completed ok relay U9 S90:0 B91:1 X95:5 H96:6 R97:7 G97:7 T99:9 A101:11 K200:110
+direct-before-fence - completed ok COMPLETED U4 S90:0 B91:1 T99:9 A101:11 K200:110
+direct-fenced - completed ok COMPLETED U4 S90:0 B91:1 T99:9 A101:11 R102:12 K200:110
+direct-fenced-before-terminal - completed ok COMPLETED U4 S90:0 B91:1 A96:6 R97:7 T99:9 K200:110
+direct-fenced-delivery - cancelled ok intent U4 S90:0 B91:1 A96:6 R97:7 C98:8 W99:9 T101:11 K200:110
+direct-fenced-head-as-anchor - completed ok anchored-proof U5 S90:0 B91:1 T99:9 A101:11 R102:12 K200:110
+dead-active 100 completed ok COMPLETED U7 S90:0 B91:1 X95:5 H96:6 T99:9 A101:11 K200:110
+live-then-death-tied 100 completed ok COMPLETED U7 S90:0 B91:1 V96:6 X96:6 T99:9 A101:11 K200:110

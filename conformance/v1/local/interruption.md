@@ -71,7 +71,7 @@ by order even for equal clocks. Repeat refusals with otherwise perfect
 exit evidence; for begun unsafe work **no proof** means no outcome, no
 successor, block as below. The wire and the ledger are separate assertions.
 
-[orders.raw](orders.raw) contains 114 space-delimited fixture trials:
+[orders.raw](orders.raw) contains 128 space-delimited fixture trials:
 `trial D terminal chronologyCheck proofCheck [U<sequence>] orderedMarks…`. Dash means
 untimed (direct `single`) or no possible proof. `ok` passes the interruption
 chronology only. A lowercase error names the fixture refusal (see
@@ -81,22 +81,30 @@ the proposed reconciliation's anchor independently of the clock journal.
 
 Each mark is `letter<UnixMs>:<monotonicMs>` in independent **evidence
 order**, not timestamp order. S is durable start, B complete start write,
-R request commit, G guard entrusted with that committed request, X observed
-owner death, V committed takeover fencing a still-live owner, A original
-started abandonment, C host cancel acceptance, W complete cancel write,
-L first durable log acceptance, T terminal observation and K proposed
-settlement or reconciliation. K and A are never substitute arrival times.
+R cancellation decision (REQUESTED while STARTED, FENCED if first after A),
+G guard entrusted with that committed request, X observed death of the
+original owner, V committed takeover fencing a **still-live** owner, H
+explicit takeover of that dead ACTIVE owner **after X**, A original started
+abandonment, C host cancel acceptance, W complete cancel write, L first
+durable log acceptance, T terminal observation and K proposed settlement
+or reconciliation. K and A are never substitute arrival times.
 This is a projection of the ordered journal and committed facts; no public
-run event for B/G/X/V/C/W/L/T. Check the
+run event for B/G/X/V/H/C/W/L/T. Check the
 attempt and journal binding of each mark, complete coverage and causality.
 No sorting, presumed tie winner or inference from timestamps or frame
 presence. Require independent order even when **both** clocks tie. Missing,
 repeated, ambiguous, reset or contradictory observations fail closed.
 
-For the old attempt the **first of X, V and A** ends authority. Order V
-independently of A, even at the same millisecond; takeover may precede
-abandonment. X does not clear the stored ACTIVE record. A wire success
-before or after loss cannot justify a subsequent direct commit. Require
+For the old attempt the **first of X, V and A** ends authority. `V X` is
+possible: the fenced predecessor dies later. `X V` is contradictory,
+even at tied clocks, with or without R. X does not clear ACTIVE or
+authorize any mutation. H requires X and its own successful epoch/session
+comparison. V and H are mutually exclusive and, when shown, precede A.
+Where a trial omits the acquisition cut, A still requires authoritative
+recovery. Never infer a pre-A route from A. In particular `X R H` fails:
+only a **fresh** command after H may use the [proposed replacement route](operator.md#replacement-intent).
+Neither V nor H transfers the physical writer. A wire success before
+or after loss cannot justify a subsequent direct commit. Require
 the actual A and **separate** anchored RECONCILED under current authority,
 even if T preceded X. No A, no resolution, or wrong U: `anchored-proof`.
 Use epoch 2 for the original attempt, finish recovery and release by IDLE
@@ -105,35 +113,71 @@ Use epoch 2 for the original attempt, finish recovery and release by IDLE
 Check [run histories](events.raw) separately. Timed cases without prior R
 use `blocked` (U7), or `fenced` if R follows A (U7, head 9); prior R uses
 `cancel-recovered` through head 10 (R at 7, rejection at 8, U9, rejection
-at 10). Direct cases use `direct-blocked` (U4) or `direct-requested` (U5).
-Verify both the original sequence **and** the head immediately before
-resolution, plus attempt, original fence, A time, exact host and output
-digests and original observation journal. Mutate each separately.
+at 10). For direct `single` distinguish all three prefixes:
 
-In the private fixture, bind a capture to SHA-256 of canonical
-`{deadline,terminal,marks,host,output}`. `deadline` is D or null; `terminal`
-is the physical type. `marks` is the ordered array of `[letter,UnixMs,monotonicMs]`
-triples, including ties; `host` and `output` are lowercase SHA-256 hex of
-the respective **entire framed streams**, including lengths. Check the
-bytes against those digests, recompute the binding and require the same
-binding on the retained resolution. This is a comparison recipe, not a
-new wire field. Never reconstruct missing observations at resolution.
+| Order | Retained through the head immediately before K | Attempt request |
+| --- | --- | --- |
+| A without R | `direct-blocked`: U4, head 4 | absent |
+| R then A | `direct-requested`: REQUESTED 4, U5, head 5 | exact R retained |
+| A then R | `direct-fenced`: U4, FENCED 5, head 5 | absent, including on the abandoned record |
+
+In `direct-fenced` the guard already has T when A and R commit. In
+`direct-fenced-before-terminal` both precede T. Use `direct-resolved`:
+append **RECONCILED:4 at 6**, verified completion, no delivery, no attempt
+backfill. Reject dropping the fence even with a matching shorter head,
+changing it to rejection or REQUESTED, using 5 as U or 4 as previous head.
+Verify both the original sequence **and** the head immediately before
+resolution, plus attempt, original fence, A time, exact stream digests
+and both bindings below. Mutate each independently.
+
+### Capture and later decisions
+
+Use two private SHA-256 comparisons over canonical values. In each,
+`marks` is an ordered array of `[letter,UnixMs,monotonicMs]` triples,
+including ties. These are fixture comparisons, not new wire fields.
+
+1. **Host/guard capture** `{deadline,terminal,marks,host,output}`. Use
+   D or null, the physical terminal type and only S, B, G, C, W, L, T
+   as actually observed, in their original order. `host` and `output`
+   are lowercase SHA-256 hex of the respective **entire framed streams**,
+   including lengths. Verify both against the bytes. The guard needs
+   neither the ledger nor knowledge of a future decision.
+2. **Independent witness** `{capture,marks,history}`. Use the capture
+   digest in lowercase hex, the original interleaving of **all marks
+   before K** (including R, X, V, H and A where present), and the retained
+   run prefix used for reconciliation as `[sequence,transaction,event]`
+   triples from [events.raw](events.raw), empty for direct settlement
+   without loss. Record each cut as it happens. Never reconstruct its
+   order from timestamps, terminal bytes or a later head. Verify against
+   the independent observations and retain both digests at resolution.
+
+K is a proposed comparison time. Compute the capture without R, X, V,
+H, A or K, and the witness without K. Delay **only K** by 60,000 ms
+on both clocks and reuse the identical proof, including
+the original capture and pre-commit head. Accept the same valid outcomes;
+late deadline evidence still fails. K must follow the whole prefix on both
+clocks. This does not authorize retiming a committed event. Compare
+`direct-before-fence` and `direct-fenced`: identical physical capture,
+different witness. Changing just the later R sample breaks the witness.
 
 `recovered-equal` and `tie-uncertain` (rows 32 and 52) have identical
-frames, U7, A time and per-mark readings. Only `T101:11 A101:11` proves
+guard capture, U7, A time and per-mark readings. Only `T101:11 A101:11` proves
 the deadline; `A101:11 T101:11` fails `observation`. Swap just their
 resolutions in both directions: `anchored-proof`. Present either order
-with the other intact capture and resolution: `capture-link`. Also change
-one valid wall or monotonic sample alone without changing the verdict,
-or pair fresh frame hashes with the old journal: reject even on direct
-settlement. Neither a new order nor a matching terminal can repair the link.
+with the other's intact witness and resolution: `capture-link`. In
+`tie-cleanup`, swap W and L at 98:8 under the old capture with a **fresh**
+witness: `capture-link`. Also reject changing just one valid wall or
+monotonic sample or pairing fresh frame hashes with the old binding.
 
-For R before A compare the immutable request on the abandoned attempt,
-and separately the record entrusted at G for a relay. Compare request ID
-`stop`, actor `local`, original R time, committing epoch, run, invocation,
-attempt, fence and reason. Remove either record or change a single field
-while keeping valid traffic: refuse. A later fence must leave the abandoned
-record untouched. L before loss may be verified by readback after loss.
+Check the request on the STARTED attempt, the copy entrusted at G
+(including unsent handoffs) and the copy retained at A **separately**.
+At each applicable location, remove the whole record, then omit or
+substitute just one of `requestId` (`stop`), `actor` (`local`),
+`observedAtUnixMs` (R), `committingEpoch`, `runId`, `invocationId`,
+`attemptId`, `fencingToken` and `reason` with the other copies and
+traffic intact. Change each member of the reason separately as well.
+Refuse each mutation. A later fence must leave the abandoned record
+untouched. L before loss may be verified by readback after loss.
 A fresh L after **any** of X, V or A cannot be committed even by an
 entrusted guard. Test `X L A` and `V L A` against `L X A` and `L V A`,
 including ties. Reclassifying a late L as readback cannot make it valid.
@@ -227,8 +271,8 @@ the independent outer watchdog.
   A**. `A96 R97 C98` cannot settle, even with a later matching write.
   `R96 G96 X97 A97 C98 W99` can: the live owner already entrusted the
   exact request, fence, attempt and reason to this guard before dying.
-  At **every** G, even without C, require exact handoff and `R < G`
-  before the first loss if any. Reject `B G T`, `G R T`, `R loss G T`,
+  At **every** G, even without C, require exact handoff and `R < G < T`,
+  with G before the first loss if any. Reject `B G T`, `G R T`, `R loss G T`,
   missing or unsolicited handoff records. `R G T` can finish without
   sending a cancel. G never grants ledger authority.
 * If a guard writes, require **G before C**. C fixes a single writer
