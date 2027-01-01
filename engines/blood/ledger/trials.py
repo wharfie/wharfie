@@ -543,7 +543,10 @@ def growth(f, state, crash):
         assert data["authority"] == [(1, "IDLE", epoch, None)]
     assert len(data["acquisitions"]) == len(data["receipts"]) == len(data["work"]) == epoch
     if prior:
-        for table in set(data) - ({"authority", "binding", "acquisitions"} if live else {"authority", "binding"}):
+        assert data["binding"] == previous["binding"]
+        if not live:
+            assert data["acquisitions"][:-1] == previous["acquisitions"]
+        for table in set(data) - {"authority", "binding", "acquisitions"}:
             assert data[table][:-1] == previous[table], table
     receipt = data["receipts"][-1]
     assert receipt[0] == ids(f.d, "growth")[2] and receipt[4] == encode(dict(path=path))
@@ -670,6 +673,11 @@ def other_revision(f, root):
     assert a[2] == b[2] and a[1] != b[1] and a[3] != b[3]
     f.pin(encode(changed).encode())
     before = contents(root)
+    # The live label matches the physical store, the private snapshot does
+    # not. Even a hot journal must remain untouched on this forged handoff.
+    for op in ("preflight", "open", "readonly"):
+        f.trace(root, "drift", name=op, workflow="revision", raw=a[1], error="INTEGRITY")
+        assert before == contents(root)
     f.refused_prefix(root, "inspect", "WRONG_STORE")
     assert before == contents(root)
     f.refused_prefix(root, "start", "WRONG_STORE", path=f.q)
@@ -677,6 +685,39 @@ def other_revision(f, root):
     f.refused_prefix(root, "start", "WRONG_STORE", raw="{")
     assert before == contents(root)
     f.pin(encode(f.d).encode())
+
+
+def labels(f):
+    pin = digest(encode(f.d).encode())
+    assert pin == f.env[PIN] == digest(f.file.read_bytes())
+    alternate = deepcopy(f.d)
+    alternate["contract"]["appId"] = "different"
+    app, revision = ids(alternate)[:2]
+    assert app != ids(f.d)[0] and revision != ids(f.d)[1]
+    for field, label in (("app", app), ("revision", revision)):
+        root = private(f.base / ("drift-" + field))
+        kw = dict(workflow=field, raw=label, error="INTEGRITY")
+        for op in ("preflight", "prepare", "initialize", "open", "readonly"):
+            f.trace(root, "drift", name=op, **kw)
+            assert not contents(root)
+        f.call(root, "drift", name="publish", **kw)
+        assert not contents(root)
+        directory_lock(root, held=False)
+        f.start(root, f.p)
+        original = rows(root)["receipts"][0]
+        assert original[8] == digest(original[7].encode())
+        for op in ("publish", "acquire", "begin_admission", "commit"):
+            unchanged(f, root, "drift", name=op, **kw)
+        assert f.call(root, "acquire") == b"acquired 2\n"
+        active = digest(rows(root)["authority"][0][3].encode())
+        for op in ("observe", "inspect", "ready", "replace", "draining", "release", "begin_admission", "commit"):
+            unchanged(f, root, "drift", name=op, **kw)
+        f.call(root, "inspect", name="candidate", error="NOT_FOUND")
+        f.receipt(unchanged(f, root, "inspect"), state="ACTIVE", epoch=2)
+        assert unchanged(f, root, "audit") == f"1 {original[8]} {active}\n".encode()
+        f.receipt(unchanged(f, root, "start", path=f.p), True)
+        assert pin == f.env[PIN] == digest(f.file.read_bytes())
+        print(f"Stage {field} drift: INTEGRITY at all 13 Stage entry points, pending offline and live commits rolled back")
 
 
 def validation(f):
@@ -1042,6 +1083,7 @@ if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
         fixture = Fixture(Path(tmp))
         regressions(fixture)
+        labels(fixture)
         basic(fixture)
         validation(fixture)
         races(fixture)

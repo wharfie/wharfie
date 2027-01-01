@@ -119,7 +119,9 @@ priv fn run(args: Vec<str>) needs { Gate, stage.Files, ledger.Os, ledger.Sql, st
     let app = stage.load()?
     let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail fault()
     let root = path.to_str() ?? fail fault()
-    if args.len() == 4 && (args[0] == "acquire" || args[0] == "draining") {
+    if args.len() == 4 && args[0] == "drift" {
+        drift(root, app, args[1], args[2], args[3])?
+    } else if args.len() == 4 && (args[0] == "acquire" || args[0] == "draining") {
         let expected: Option<i64> = if args[2] == "-" { .None } else {
             .Some((std.num.parse_u64(args[2]) ?? fail fault()).to_i64())
         }

@@ -2,6 +2,12 @@ namespace ledger
 
 priv const CALLER: str = r#"{"metadata":{}}"#
 
+// Public Stage labels are compatibility fields, not a second identity.
+// Reject drift before root access, SQL or a scope-mismatch classification.
+priv fn validate_stage(app: stage.Stage) fails { Error } {
+    if (try stage.validate(app)).is_err() { fail corrupt() }
+}
+
 pub struct Intent {
     priv app_id: str
     priv revision_id: str
@@ -22,6 +28,7 @@ priv fn canonical(value: codec.Value) -> str fails { Error } {
 /// Both the submitting path and the cold reader use the checked stage. The
 /// caller supplies the mapped JSON value, never IDs, plan or work rows.
 pub fn prepare(app: stage.Stage, workflow: str, name: str, input: codec.Value) -> Intent fails { Error } {
+    validate_stage(app)?
     let r = try {
         stage.request(app, workflow, name, input)?
     } catch {
@@ -36,6 +43,7 @@ pub fn prepare(app: stage.Stage, workflow: str, name: str, input: codec.Value) -
 }
 
 priv fn check_scope(app: stage.Stage, item: Intent) fails { Error } {
+    validate_stage(app)?
     if app.app_id != item.app_id || app.revision_id != item.revision_id ||
         item.run_id != item.request.run_id { fail wrong() }
 }

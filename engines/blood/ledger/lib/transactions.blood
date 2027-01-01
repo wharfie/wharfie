@@ -56,6 +56,7 @@ priv fn begin_write(store: Store) needs { Os, Sql } fails { Error } {
 }
 
 pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Sql } fails { Error } {
+    validate_stage(app)?
     let db = store.db
     exec(db, "BEGIN")?
     defer { rollback(db) }
@@ -63,6 +64,7 @@ pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Sql } fails { Er
 }
 
 pub fn inspect(store: Store, app: stage.Stage, name: str) -> View needs { Sql } fails { Error } {
+    validate_stage(app)?
     let db = store.db
     exec(db, "BEGIN")?
     defer { rollback(db) }
@@ -81,6 +83,7 @@ pub struct Ready {
 }
 
 pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Sql } fails { Error } {
+    validate_stage(app)?
     let db = store.db
     exec(db, "BEGIN")?
     defer { rollback(db) }
@@ -148,9 +151,12 @@ pub fn abort(store: Store) needs { Sql } fails { Error } {
 /// A failed COMMIT is not permission to repeat the mutation. End any
 /// remaining transaction and verify the exact immutable decision afresh.
 pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Os, Sql } fails { Error } {
-    require_writer(store.db)?
+    // A bad handoff must also end the pending transaction.
     defer { rollback(store.db) }
+    check_scope(app, item)?
+    require_writer(store.db)?
     same_store(store)?
+    binding(store.db, app)?
     if (try exec(store.db, "COMMIT")).is_err() {
         rollback(store.db)
         let check = inspect(store, app, item.name) ?? fail io()
@@ -171,6 +177,7 @@ priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Os, 
 /// Only an explicit matching epoch permits replacement. verify_all accepts
 /// solely the READY prefix: no attempt or interrupted work can be taken over.
 pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> Owner needs { Sql, Os } fails { Error } {
+    validate_stage(app)?
     let db = store.db
     begin_write(store)?
     defer { rollback(db) }
@@ -192,6 +199,7 @@ pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Opti
 /// Preserve the active session while closing admission. No in-flight work
 /// exists in this prefix; the supervisor will own the eventual release.
 pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
     let db = store.db
     begin_write(store)?
     defer { rollback(db) }
@@ -208,6 +216,7 @@ pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs 
 /// Conditional release while work is still READY. Shares the real offline
 /// release fence; no takeover, attempt transition or dispatch is implied.
 pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
     let db = store.db
     begin_write(store)?
     defer { rollback(db) }

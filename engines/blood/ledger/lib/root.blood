@@ -133,6 +133,7 @@ priv fn scan(dir: i32, app: stage.Stage) -> Members needs { Os, Sql } fails { Er
 
 /// Before letting a mapper run. Even a hot journal is left untouched here.
 pub fn preflight(path: str, app: stage.Stage) -> bool needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
     let dir = lock(path)?
     defer { let _ = Os.close(dir) }
     let files = scan(dir, app)?
@@ -182,9 +183,13 @@ pub fn initialize(path: str, app: stage.Stage, intent: Intent) -> Publication ne
 }
 
 pub fn publish(p: Publication, app: stage.Stage) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
     if !p.fresh { return }
     same_root(p.dir, p.path)?
     if scan(p.dir, app)?.present { fail wrong() }
+    // The caller may have supplied another valid stage since initialize.
+    // Check the actual synced image before giving it a name.
+    identify(p.file, app)?
     // linkat never replaces. AT_SYMLINK_FOLLOW only for our own anonymous fd.
     if Os.link(AT_CWD, "/proc/self/fd/${p.file}\u{0}", p.dir, c"blood.sqlite3", 1024) != 0 ||
         Os.fsync(p.dir) != 0 { fail io() }
@@ -217,6 +222,7 @@ priv fn same_store(store: Store) needs { Os } fails { Error } {
 /// No CREATE flag on any filesystem SQLite connection. Only a verified
 /// binding with an existing rollback journal can need recovery on a read.
 pub fn open(path: str, app: stage.Stage, writable: bool) -> Store needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
     let dir = lock(path)?
     defer { let _ = Os.close(dir) }
     let files = scan(dir, app)?
