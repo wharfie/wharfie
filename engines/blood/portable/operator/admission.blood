@@ -15,7 +15,7 @@ priv fn check_startable(app: stage.Stage, name: str) fails { stage.Error } {
 
 // Scope the directory flock to publication. Even the first writer must
 // release it before observing authority or waiting at an admission cut.
-priv fn publish_root(mut c: Control, root: str, app: stage.Stage, item: ledger.Intent) needs { ledger.Os, ledger.Sql, guard.Os, std.sys.Clock } fails { ledger.Error } {
+priv fn publish_root(mut c: Control, root: str, app: stage.Stage, item: ledger.Intent) needs { ledger.Os, ledger.Sql, guard.Os, std.sys.Clock } fails { ledger.Error, stage.Error } {
     let p = ledger.initialize(root, app, item)?
     defer { ledger.unlock(p) }
     if p.fresh { hit(mut c, "root-before-publication", item.run_id, 0, "")? }

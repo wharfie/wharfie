@@ -53,7 +53,7 @@ jobs:
           echo "::notice title=Guard source::source=$HEAD_SHA tools=$tools codec=$codec stage=$stage guard=$guard handler=$handler runner=$ImageVersion observe=$observe driver=$driver"
           test "$tools" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$codec" = cec2615884e20bc58e9066a48e589bec00a8219d
-          test "$stage" = 235c2d88bba2c7e3c50e5dfc085eeb5b8f9e5689
+          test "$stage" = 66e0001f0b44625417298ddd9cf173f7d33bbcb5
           test "$handler" = d40a61c5762f1a5b84d301d36921c40f91b62ce0
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld || ! -x /usr/bin/strace ]]; then
             sudo apt-get update
