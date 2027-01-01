@@ -612,13 +612,14 @@ mod tests {
         // SAFETY: register a static, zero-argument callback on this test
         // connection only. No application pointer or borrowed data escapes.
         let rc = unsafe {
-            ffi::sqlite3_create_function(
+            ffi::sqlite3_create_function_v2(
                 store.0.handle(),
                 c"fail_read".as_ptr(),
                 0,
                 ffi::SQLITE_UTF8,
                 std::ptr::null_mut(),
                 Some(fail_read),
+                None,
                 None,
                 None,
             )
