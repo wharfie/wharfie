@@ -1,0 +1,65 @@
+name: Portable driver
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    runs-on: ubuntu-26.04
+    # The full serial proof took 15m01s before artifact upload. Individual
+    # command, exercise and cleanup deadlines are enforced by the driver.
+    timeout-minutes: 25
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Assert exact candidate and Linux glibc x64
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(uname -sm)" = "Linux x86_64"
+          getconf GNU_LIBC_VERSION | grep '^glibc '
+          python3 --version
+          go version
+      - name: Build the SDK-independent witness
+        run: |
+          go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
+          sha256sum "$RUNNER_TEMP/handler"
+      - name: Witness process controls
+        run: python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
+      - name: Verify observation continuity across private reads
+        run: python3 -B conformance/v1/driver/test_continuity.py
+      - name: Check whole-store, reply and inventory rejection
+        run: python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
+      - name: Check process cuts and root contention
+        if: ${{ !cancelled() }}
+        run: python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
+      - name: Check publication, store membership and admission locks
+        if: ${{ !cancelled() }}
+        run: python3 -B conformance/v1/driver/test_publication.py "$RUNNER_TEMP/handler"
+      - name: Exercise instrumented identity and corruption probes
+        if: ${{ !cancelled() }}
+        run: python3 -B conformance/v1/driver/test_probes.py "$RUNNER_TEMP/handler"
+      - name: Exercise the independent driver and command peers
+        id: controls
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler" | tee "$RUNNER_TEMP/portable-driver.jsonl"
+      - name: Retain redacted schedules and assertion IDs only
+        if: ${{ !cancelled() && steps.controls.outcome != 'skipped' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: portable-driver-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/portable-driver.jsonl
+          if-no-files-found: error

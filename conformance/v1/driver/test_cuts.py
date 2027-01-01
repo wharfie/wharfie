@@ -1,0 +1,254 @@
+"""Linux schedule regressions, outside the versioned qualification inventory."""
+import argparse
+from contextlib import closing
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from boundaries import admission
+from contract import Violation
+from processes import EntryAudit, until
+from recovery import delayed_reporter, finish_app, fire_cut, guard, held, interrupted_drain, prepared_exit
+from roots import race
+from run import paired, peer
+from schedules import Transcripts, check_samples, cleanup, dispatch, first_worker, success, watch_wait
+from trial import create, fresh
+from wire import hostile, variant
+
+
+class Cuts(unittest.TestCase):
+    def test_prepared_exit_after_owner_reap(self):
+        with peer(options) as cfg, fresh(cfg, "pre-start-01", "claimed") as t:
+            t.admit()
+            pid = None
+
+            def hold_exit(task, number, args):
+                if task == pid:
+                    return False
+
+            # Hold the real prepared guard at exit_group, past worker EOF.
+            cut = t.cut("claimed", 2, t.ids.attempt(0))
+            worker = t.acquire(cuts=[cut], audit=EntryAudit((231,), hold_exit))
+            t.hit(worker)
+            pid = t.observer.prepared(worker)
+            end = until()
+            t.kill(worker)
+            t.observer.wait(lambda: pid in t.observer.parked, end)
+            with self.assertRaisesRegex(Violation, "^prepared-guard-exit$"):
+                prepared_exit(t, pid, time.monotonic()+.02)
+            t.observer.unpark(pid)
+            prepared_exit(t, pid, end)
+            # An empty live set alone cannot account for the requested PID.
+            with self.assertRaisesRegex(Violation, "^prepared-guard-exit$"):
+                prepared_exit(t, os.getpid(), time.monotonic()+.02)
+
+    def test_release_cleanup_is_allowed_to_follow_waiting(self):
+        with peer(options, "slow-cleanup") as cfg:
+            cfg.release = True
+            with fresh(cfg, "timer-replay-01", "before") as t:
+                t.admit()
+                first_worker(t, None, False)
+                order = [event["action"] for event in t.log]
+                self.assertLess(order.index("capture-cleanup"), order.index("kill-reap"))
+                self.assertIn("release-arm-ignored", order)
+        # No offered control in 'after': this isolates a missing unlink.
+        with peer(options, "uncleaned") as cfg:
+            cfg.release = True
+            with self.assertRaisesRegex(Violation, "^release-cleanup$") as caught:
+                with fresh(cfg, "timer-replay-01", "after") as t:
+                    t.admit()
+                    first_worker(t, None, False)
+            self.assertNotIn("kill-reap", caught.exception.replay["actions"])
+
+    def test_cleanup_tracks_the_source_not_its_name_or_a_settlement_copy(self):
+        with peer(options) as cfg, fresh(cfg, "guard-01", "owner-finish") as t, \
+                closing(Transcripts(t)) as files:
+            worker, app = held(t, audit=files)
+            t.kill(worker)
+            finish_app(t, app, files)
+            raw = t.history.physical(t.observer, [0])
+            fd = files.match(app, raw, retained="guard-evidence")
+            # Keep the original transcript but remove only its exit receipt.
+            (t.root / "positive.exit").unlink()
+            with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
+                files.exit_facts(app, fd, raw)
+            # Exercise the cleanup predicate on this isolated guard output.
+            # A rename hides the original name, not the live inode.
+            original = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            renamed = original.rename(t.root / "temporary")
+            with self.assertRaisesRegex(Violation, "^transcript-cleanup$"):
+                cleanup(t, fd, files.scratch, until())
+            create(t.root / "settlement.frames", raw)
+            renamed.unlink()
+            # The link count alone cannot establish a complete observation.
+            # Model an unlink whose return stop is still outstanding.
+            t.build.release = True
+            t.observer.io_stops[pid := os.getpid()] = lambda _: None
+            with self.assertRaisesRegex(Violation, "^release-cleanup$"), \
+                    patch.object(t.history, "timer", dict(dueAtUnixMs=9_000_000_000_000)):
+                cleanup(t, fd, files.scratch, time.monotonic()+.02)
+            del t.observer.io_stops[pid]
+            t.build.release = False
+            cleanup(t, fd, files.scratch, until())
+            # A missing original path cannot vindicate a live directory.
+            directory = os.open(t.root, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                with self.assertRaisesRegex(Violation, "^scratch-cleanup$"):
+                    cleanup(t, fd, directory, until())
+            finally:
+                os.close(directory)
+            with self.assertRaisesRegex(Violation, "^guard-evidence$"):
+                files.match(app, raw, retained="guard-evidence")
+
+    def test_guard_must_keep_private_evidence_after_success(self):
+        for trial in ("owner-finish", "owner-exit-unconfirmed"):
+            with self.subTest(trial=trial), peer(options, "drop-evidence") as cfg:
+                with self.assertRaisesRegex(Violation, "^guard-evidence$") as caught:
+                    with fresh(cfg, "guard-01", trial) as t:
+                        guard(t)
+                self.assertEqual(caught.exception.replay["actions"][-2:], ["kill-reap", "remove-gate"])
+
+    def test_guard_facts_and_live_settlement(self):
+        for fault, trial, rule in [("none", "owner-exit-unconfirmed", None),
+                                   ("none", "live-exit-unconfirmed", None),
+                                   ("drop-exit", "owner-finish", "guard-exit-evidence"),
+                                   ("early-abandon", "live-exit-unconfirmed", "live-before-stop")]:
+            with self.subTest(fault=fault, trial=trial), peer(options, fault) as cfg:
+                if rule:
+                    with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                        with fresh(cfg, "guard-01", trial) as t:
+                            guard(t)
+                else:
+                    with fresh(cfg, "guard-01", trial) as t:
+                        guard(t)
+
+    def test_unchanged_replay_and_no_private_release_copy(self):
+        for fault, rule in [("release-copy", "release-capture"), ("replay-file", "deleted-replay")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                cfg.release = fault == "release-copy"
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(cfg, "timer-replay-01", "before" if cfg.release else "due") as t:
+                        success(t)
+
+    def test_losing_reporter_must_wait_and_stale_drainer_cannot_signal(self):
+        with peer(options, "early-stale") as cfg, self.assertRaisesRegex(Violation, "^stale-supervision$"):
+            with fresh(cfg, "stale-owner-01", "delayed-reporter") as t:
+                delayed_reporter(t)
+        with peer(options, "signal-on-refusal") as cfg, self.assertRaisesRegex(Violation, "^stale-signal$"):
+            with fresh(cfg, "drain-01", "interrupted") as t:
+                interrupted_drain(t)
+
+    def test_ordinary_storage_is_checked_beyond_the_public_observation(self):
+        # Both writers change a normal snapshot. Only one leaves an
+        # unexported effect record. Both guards write separate exit facts.
+        name = "effect-request"
+        with peer(options, "unique-transactions") as cfg, tempfile.TemporaryDirectory() as directory:
+            with fresh(variant(cfg, Path(directory), name), "wire-01", name) as t:
+                hostile(t)
+        with peer(options, "stored-effect") as cfg, tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(Violation, "^effect-record$"):
+                with fresh(variant(cfg, Path(directory), name), "wire-01", name) as t:
+                    hostile(t)
+
+    def test_early_real_fire_hidden_behind_timely_hit(self):
+        with peer(options, "early-fire") as cfg:
+            with self.assertRaisesRegex(Violation, "^early-fire$") as caught:
+                with fresh(cfg, "timer-replay-01", "before") as t:
+                    success(t, collect=True)
+            replay = caught.exception.replay
+            self.assertEqual(replay["actions"][-1], "takeover")
+            self.assertNotIn("fire-committed", [e["action"] for e in replay["order"]])
+
+    def test_visibility_uses_first_bytes_not_time_of_processing(self):
+        # In both cases the post-read contains a valid fire at D. Only the
+        # timestamp of the public reply distinguishes an early transition.
+        timer = dict(firedAtUnixMs=None)
+
+        def poll(end):
+            timer["firedAtUnixMs"] = 2000
+            return dict(current=dict(status="READY"))
+
+        t = SimpleNamespace(history=SimpleNamespace(timer=timer), trial="before", poll=poll,
+                            ids=SimpleNamespace(timer="T"), note=lambda *args, **kwargs: None)
+        with patch("schedules.wall", return_value=1999):
+            t.poll_ms = 2000
+            watch_wait(t, 2000, until())
+            timer["firedAtUnixMs"] = None
+            t.poll_ms = 1999
+            with self.assertRaisesRegex(Violation, "^early-fire$"):
+                watch_wait(t, 2000, until())
+        worker = SimpleNamespace(unix_ms=1001, samples=[[1100, 2000, 2000, None], [2001, 2000, None, 5]])
+        hit = dict(timerId="T", nowUnixMs=2001)
+        check_samples(t, worker, hit, 2000, received=2001)
+        with self.assertRaisesRegex(Violation, "^poll-bracket$"):
+            check_samples(t, worker, hit, 2000, received=2000)
+
+    def test_dispatch_uses_both_ends_of_the_due_interval(self):
+        dispatch("before", 2000, 1999, 2001, 1001, 1499, 2001)
+        dispatch("after", 2000, 1999, 2001, 2002, 2100, 4001)
+        for trial, o, r, x, rule in [
+                ("before", 1000, 1499, 2001, "takeover-before"),
+                ("before", 1001, 1500, 2001, "takeover-before"),
+                ("before", 1001, 1499, 2000, "original-dispatch"),
+                ("after", 2001, 2100, 4001, "takeover-after"),
+                ("after", 2002, 2100, 4002, "original-dispatch")]:
+            with self.subTest(order=(trial, o, r, x)), self.assertRaisesRegex(Violation, f"^{rule}$"):
+                dispatch(trial, 2000, 1999, 2001, o, r, x)
+
+    def test_same_verify_fence_in_two_successful_stores(self):
+        # All physical starts and persisted facts match within each store.
+        # Only verify reuses a token; the three capture fences are fresh.
+        for release in (False, True):
+            completed = []
+            with self.subTest(release=release), peer(options, "release-reused-fence" if release
+                                                     else "reuse-verify-fence") as cfg:
+                cfg.release = release
+                with self.assertRaisesRegex(Violation, "^proof-distinct-fences$"):
+                    paired(cfg, lambda row: completed.append(row["trial"]))
+            self.assertEqual(completed, ["before", "after", "after-entry"])
+
+    def test_takeover_first_includes_the_pause_and_dispatch(self):
+        for combined in (False, True):
+            with self.subTest(combined=combined), peer(options, combined=combined) as cfg, \
+                    fresh(cfg, "stale-owner-01", "takeover-first") as t:
+                fire_cut(t, after=False, live=True)
+                order = t.trace()["order"]
+                self.assertEqual([e["head"] for e in order if e["action"] in
+                                  ("check-wait", "takeover-dispatch")], [4, 7])
+        with peer(options, "reset-dispatch") as cfg:
+            with self.assertRaisesRegex(Violation, "^original-dispatch$") as caught:
+                with fresh(cfg, "stale-owner-01", "takeover-first") as t:
+                    fire_cut(t, after=False, live=True)
+            self.assertEqual(caught.exception.replay["actions"][-1], "release-winner")
+
+    def test_second_store_fails_at_publication(self):
+        with peer(options, "second-store") as cfg:
+            with self.assertRaisesRegex(Violation, "^publication-membership$") as caught:
+                with fresh(cfg, "root-01", "after-publication") as t:
+                    admission(t, True, True)
+            self.assertEqual(caught.exception.replay["actions"][-1], "start-to-cut")
+
+    def test_both_subjects_win_with_a_sleeping_contender(self):
+        with peer(options) as left, peer(options, combined=True) as right:
+            for subject, rival in ((left, right), (right, left)):
+                with self.subTest(engine=subject.engine), fresh(subject, "root-01", "first-use-race") as t, \
+                        fresh(rival, "root-01", "first-use-race") as other:
+                    race(t, other)
+                    queued, = [e for e in t.trace()["order"] if e["action"] == "queued-both"]
+                    self.assertEqual((queued["holder"], queued["waiter"]), (subject.engine, rival.engine))
+                    self.assertEqual(t.history.store["engine"], subject.engine)
+                    self.assertEqual(t.history.epochs, [1])
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    handler = Path(sys.argv.pop())
+    toolchain = subprocess.check_output(["go", "version", "-m", handler], text=True, timeout=10)
+    options = argparse.Namespace(handler=handler, go=toolchain.splitlines()[0].split()[-1])
+    unittest.main()
