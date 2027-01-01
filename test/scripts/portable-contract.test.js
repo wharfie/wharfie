@@ -24,6 +24,22 @@ const { vectors, separatorHex } = json('vectors/ids.json');
 /** @param {string} list */
 const words = (list) => list.trim().split(/\s+/u);
 
+// Only for already decoded positive fixtures. JS enumerates array indices
+// first, then preserves our UTF-16 key order for the remaining properties.
+/** @param {unknown} value */
+function canonicalText(value) {
+  return JSON.stringify(value, (_, item) => {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      return item;
+    }
+    return Object.fromEntries(
+      Object.keys(item)
+        .sort()
+        .map((key) => [key, item[key]]),
+    );
+  });
+}
+
 // Keep review expectations separate from the registry under test. The
 // columns are shared trials, then instrumentation-only trials.
 const timer = ['before after', 'due-minus-one due due-plus-one'];
@@ -43,7 +59,7 @@ const required = {
      swapped-domain sibling-step stale-generation`,
   ],
   'codec-01': [
-    `order escapes bom duplicate exponent exponent-upper
+    `order order-equivalent escapes bom duplicate exponent exponent-upper
      high-surrogate low-surrogate
      negative-zero non-bmp-duplicate overflow rounded trailing underflow
      unsafe utf8 authored-63 authored-64 authored-65`,
@@ -69,8 +85,9 @@ const required = {
   'wire-01': [
     `split regular-file backpressure failed protocol-failed zero-length oversize
      short-header short-body bad-value extra-key wrong-version wrong-attempt
-     effect effect-request sequence-gap two-terminals trailing-byte bad-exit
-     helper mapper-malformed mapper-trailing mapper-exit`,
+     effect effect-request effect-request-failed sequence-gap two-terminals
+     trailing-byte bad-exit helper mapper-malformed mapper-trailing
+     mapper-exit`,
   ],
   'consent-01': [
     `missing-omit missing-double missing-value missing-abbreviate
@@ -87,7 +104,7 @@ const required = {
   'stale-owner-01': [
     'delayed-reporter',
     `takeover-first fire-first stale-attempt stale-generation
-     stale-fence stale-head`,
+     stale-fence stale-head stale-epoch stale-session`,
   ],
   'pre-start-01': ['', 'prepare substitution claimed'],
   'lost-start-01': ['after-entry', 'before-release before-delivery mid-header'],
@@ -410,8 +427,82 @@ describe('portable contract data', () => {
     });
   });
 
+  it('requires canonical bytes for distinct safe decimal spellings', () => {
+    const codec = probes['codec-01'];
+    const { canonical } = codec;
+    expect(canonical).toEqual({
+      build: 'instrumented',
+      command: 'canonical',
+      length: 'uint32be',
+      maxBodyBytes: 1048576,
+      answers: 'vectors/canonical.raw',
+      lines: { order: 12, 'order-equivalent': 12, escapes: 13 },
+      reject: 'vectors/reject/',
+      accept: { exit: 0, stdout: 'framed-canonical-utf8', stderr: '' },
+      refuse: { exit: 2, stdout: '', stderr: '' },
+    });
+    expect(Object.keys(canonical.lines)).toEqual(
+      matrix.cases['codec-01'].both.slice(0, 3),
+    );
+    const equivalent = codec['order-equivalent'];
+    expect(equivalent).toEqual({
+      raw: 'vectors/order-equivalent.raw',
+      extraLiteral: {
+        inputUtf8: '[1.0,1e2,1.50]',
+        canonicalUtf8: '[1,100,1.5]',
+      },
+      expectEach: { exit: 3, stdout: '', stderr: 'NOT_FOUND\n' },
+    });
+    const raw = read(equivalent.raw);
+    expect(raw).toBe(
+      String.raw`{"\ue000":0.10,"\ud800\udc00":[10e-8,1.00e-6],` +
+        String.raw`"10":true,"01":9007199254740991.0,"2":false,` +
+        String.raw`"4294967295":null,"4294967294":"a\n\"b"}` +
+        '\n',
+    );
+    expect(read('vectors/order.raw')).toBe(
+      raw
+        .replace('0.10,', '0.1,')
+        .replace('10e-8,1.00e-6', '1e-7,0.000001')
+        .replace('9007199254740991.0', '9007199254740991'),
+    );
+    const lines = read(canonical.answers).split('\n');
+    for (const trial of Object.keys(canonical.lines)) {
+      const input = read(`vectors/${trial}.raw`);
+      const answer = lines[canonical.lines[trial] - 1];
+      expect(canonicalText(JSON.parse(input))).toBe(answer);
+      expect(answer).not.toBe(input.trimEnd());
+    }
+    const { inputUtf8, canonicalUtf8 } = equivalent.extraLiteral;
+    expect(canonicalText(JSON.parse(inputUtf8))).toBe(canonicalUtf8);
+  });
+
+  it('isolates trailing bytes after a complete valid descriptor', () => {
+    const { trailing } = probes['codec-01'];
+    expect(trailing).toEqual({
+      raw: 'vectors/reject/trailing.raw',
+      extraDocument: {
+        source: 'canonical-staged-descriptor',
+        suffixHex: '5b5d',
+        pin: 'sha256-of-concatenation',
+      },
+      expectEach: { exit: 2, stdout: '', stderr: 'DESCRIPTOR\n' },
+    });
+    const prefix = canonicalText(descriptor);
+    const suffix = Buffer.from(trailing.extraDocument.suffixHex, 'hex');
+    expect(suffix).toEqual(Buffer.from('[]'));
+    const valid = schema('descriptor');
+    expect(valid(JSON.parse(prefix))).toBe(true);
+    const embedded = read(trailing.raw);
+    expect(embedded).toBe('{}[]\n');
+    expect(valid(JSON.parse(embedded.slice(0, 2)))).toBe(false);
+    const combined = prefix + suffix.toString('utf8');
+    expect(hash(combined)).not.toEqual(hash(prefix));
+    expect(() => JSON.parse(combined)).toThrow(SyntaxError);
+  });
+
   it('preserves malformed bytes without a text decoder or parser', () => {
-    const dir = new URL('vectors/reject/', root);
+    const dir = new URL(probes['codec-01'].canonical.reject, root);
     const expected = {
       bom: '\uFEFFnull',
       duplicate: '{"2":1,"\\u0032":2}',
@@ -428,8 +519,9 @@ describe('portable contract data', () => {
       unsafe: '9007199254740992',
       utf8: Buffer.from('22c32822', 'hex'),
     };
+    expect(Object.keys(expected)).toHaveLength(14);
     expect(Object.keys(expected)).toEqual(
-      matrix.cases['codec-01'].both.slice(2, -3),
+      matrix.cases['codec-01'].both.slice(3, -3),
     );
     const files = Object.keys(expected).map((key) => `${key}.raw`);
     expect(readdirSync(dir, 'utf8').sort()).toEqual(files.sort());
@@ -526,8 +618,8 @@ describe('portable contract data', () => {
       controls: Object.values(matrix.controls).flat().length,
     });
     expect(matrix.counts).toEqual({
-      required: { cases: 20, release: 127, instrumented: 179 },
-      withPromotion: { cases: 21, release: 129, instrumented: 184 },
+      required: { cases: 20, release: 129, instrumented: 183 },
+      withPromotion: { cases: 21, release: 131, instrumented: 188 },
       controls: 22,
     });
     expect(matrix.controls['valid-orderings']).toHaveLength(9);
@@ -540,6 +632,11 @@ describe('portable contract data', () => {
       buildKind: { instrumented: 'test', release: 'release' },
       trialPrefix: 'trial:',
       partitionBy: ['stagedVariant', 'handlerSha256', 'delayMs'],
+      stagedVariant: {
+        default: 'ordinary',
+        'wire-01': 'trial',
+        'mapper-01/timeout': 'mapper-timeout',
+      },
       common: ['candidateSha', 'suiteSha256', 'platform', 'runId'],
       uniquePerPartition: 'inventorySha256',
       buildKey: ['engine', 'buildKind'],
@@ -549,22 +646,45 @@ describe('portable contract data', () => {
     });
     // Even identical action arrays must give distinct keys before partitioning.
     const keys = new Set();
+    const partitions = new Map();
     /** @param {string} id */
     function include(id) {
       const { both = [], instrumented = [] } = matrix.cases[id];
+      const delay = profile.promotion.includes(id)
+        ? fixture.promotionDelayMs
+        : fixture.delayMs;
+      const variants = gate.stagedVariant;
       for (const build of matrix.builds) {
+        const kind = gate.buildKind[build];
         const trials = build === 'release' ? both : [...both, ...instrumented];
         for (const trial of trials) {
           const token = `${gate.trialPrefix}${trial}`;
           expect(token).toMatch(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u);
-          keys.add(`${gate.buildKind[build]}/${id}/${token}`);
+          keys.add(`${kind}/${id}/${token}`);
+          const variant =
+            variants[`${id}/${trial}`] ?? variants[id] ?? variants.default;
+          const name = variant === 'trial' ? trial : variant;
+          const partition = `${name}/${delay}`;
+          const counts = partitions.get(partition) ?? { release: 0, test: 0 };
+          counts[kind]++;
+          partitions.set(partition, counts);
         }
       }
     }
     profile.required.forEach(include);
-    expect(keys.size * registry.engines.length).toBe(612);
+    expect(keys.size * registry.engines.length).toBe(624);
+    expect(partitions.size).toBe(26);
+    expect(partitions.get('ordinary/2000')).toEqual({
+      release: 104,
+      test: 158,
+    });
+    for (const name of ['mapper-timeout', ...matrix.cases['wire-01'].both]) {
+      expect(partitions.get(`${name}/2000`)).toEqual({ release: 1, test: 1 });
+    }
     profile.promotion.forEach(include);
-    expect(keys.size * registry.engines.length).toBe(626);
+    expect(keys.size * registry.engines.length).toBe(638);
+    expect(partitions.size).toBe(27);
+    expect(partitions.get('ordinary/60000')).toEqual({ release: 2, test: 5 });
   });
 
   it('pins the private authority witness and its refusal control', () => {
@@ -939,6 +1059,11 @@ describe('portable contract data', () => {
     expect(malformed.actions).toEqual(
       words('@ready worker inspect-blocked output drain inspect-idle'),
     );
+    expect(malformed.shutdown).toEqual({
+      reject: 'immediate',
+      wholeGroupMs: 5000,
+      allowNaturalExit: true,
+    });
     expect(malformed.expect).toEqual({
       history: words('ADMITTED CLAIMED STARTED ABANDONED'),
       started: true,
@@ -965,36 +1090,79 @@ describe('portable contract data', () => {
     expect(faults['wrong-attempt'].frames[0].attemptId).not.toBe(attemptId);
   });
 
-  it('rejects a real effect request even with a valid terminal suffix', () => {
-    const { framing, malformed } = probes['wire-01'];
-    const probe = malformed.trials['effect-request'];
+  it('isolates the forbidden request from the pending completion rule', () => {
+    const { framing, failures, malformed } = probes['wire-01'];
+    const crossCheck = malformed.trials['effect-request'];
+    const singleFault = malformed.trials['effect-request-failed'];
+    expect(singleFault).toEqual({ ...crossCheck, base: 'failed' });
     const attemptId = vectors[5].id;
-    const request = { ...probe.prependBody, attemptId };
-    expect(request).not.toHaveProperty('result');
-    const body = JSON.stringify(request, Object.keys(request).sort());
-    const prefix = Buffer.alloc(4);
-    prefix.writeUInt32BE(Buffer.byteLength(body));
-    expect(prefix.toString('hex')).toBe('0000010b');
-    const guide = read('interfaces.md');
-    expect(guide).toContain('prefix `0000010b` hex');
-    expect(guide).toContain(body.replace(attemptId, 'ID'));
-    const frame = schema('process');
-    // Ordinary mode excludes this v1 body. The second frame is valid
-    // for the same attempt, so missing-terminal detection is insufficient.
-    expect(frame(request)).toBe(false);
-    const terminal = {
-      ...framing.completed,
+    const request = { ...crossCheck.prependBody, attemptId };
+    const { result, ...base } = framing.completed;
+    const completed = {
+      ...base,
       attemptId,
-      result: { bytes: 6, path: '/input', sha256: fixture.files.A.sha256 },
-      ...probe.frames[0],
+      result: { ...result, path: '/input', sha256: fixture.files.A.sha256 },
+      ...crossCheck.frames[0],
     };
-    expect(frame(terminal)).toBe(true);
-    expect(terminal.attemptId).toBe(request.attemptId);
-    expect(terminal.sequence).toBe(request.sequence + 1);
+    // A v1 failed terminal can abandon an unanswered request. Overlaying
+    // type and error on a completion would accidentally retain result.
+    const failed = {
+      ...base,
+      attemptId,
+      type: singleFault.base,
+      error: failures.error,
+      ...singleFault.frames[0],
+    };
+    const frame = schema('process');
+    expect(request).not.toHaveProperty('result');
+    expect(frame(request)).toBe(false);
+    expect(failed).not.toHaveProperty('result');
+    expect(frame({ ...failed, result: completed.result })).toBe(false);
+    for (const terminal of [completed, failed]) {
+      expect(frame(terminal)).toBe(true);
+      expect(terminal.attemptId).toBe(request.attemptId);
+      expect(terminal.sequence).toBe(request.sequence + 1);
+    }
+    const guide = read('interfaces.md');
+    for (const [value, hex] of [
+      [request, '0000010b'],
+      [failed, '000000d6'],
+    ]) {
+      const body = canonicalText(value);
+      const prefix = Buffer.alloc(4);
+      prefix.writeUInt32BE(Buffer.byteLength(body));
+      expect(prefix.toString('hex')).toBe(hex);
+      expect(guide).toContain(`prefix \`${hex}\` hex`);
+      expect(guide).toContain(body.replace(attemptId, 'ID'));
+    }
   });
 
   it('pins the complete byte faults and exits for both wire roles', () => {
     const { malformed, mapperFaults } = probes['wire-01'];
+    const pair = {
+      prependBody: {
+        attemptId: 'capture.attemptId',
+        capability: 'store',
+        effectId: 'effect-1',
+        input: {},
+        operation: 'write',
+        protocol: 'wharfie.activity',
+        protocolVersion: 1,
+        requestedReplayProperties: ['idempotent'],
+        sequence: 1,
+        type: 'effect-request',
+      },
+      frames: [{ sequence: 2 }],
+      writes: 1,
+      exit: 0,
+      expect: {
+        hostFrames: ['start'],
+        effectDispatches: 0,
+        effectRecords: 0,
+        externalRequests: 0,
+        sideEffects: 0,
+      },
+    };
     expect(malformed.trials).toEqual({
       'zero-length': { hex: '00000000', exit: 0 },
       oversize: { hex: '00100001', exit: 0 },
@@ -1005,28 +1173,8 @@ describe('portable contract data', () => {
       'wrong-version': { frames: [{ protocolVersion: 2 }], exit: 0 },
       'wrong-attempt': { frames: [{ attemptId: vectors[10].id }], exit: 0 },
       effect: { frames: [{ type: 'effect' }], exit: 0 },
-      'effect-request': {
-        prependBody: {
-          attemptId: 'capture.attemptId',
-          capability: 'store',
-          effectId: 'effect-1',
-          input: {},
-          operation: 'write',
-          protocol: 'wharfie.activity',
-          protocolVersion: 1,
-          requestedReplayProperties: ['idempotent'],
-          sequence: 1,
-          type: 'effect-request',
-        },
-        frames: [{ sequence: 2 }],
-        exit: 0,
-        expect: {
-          hostFrames: ['start'],
-          effectDispatches: 0,
-          effectRecords: 0,
-          externalRequests: 0,
-        },
-      },
+      'effect-request': pair,
+      'effect-request-failed': { ...pair, base: 'failed' },
       'sequence-gap': { frames: [{ sequence: 2 }], exit: 0 },
       'two-terminals': { frames: [{}, { sequence: 2 }], exit: 0 },
       'trailing-byte': { frames: [{}], suffixHex: '00', exit: 0 },
@@ -1219,8 +1367,8 @@ describe('portable contract data', () => {
     );
     const stale = cuts['stale-owner-01'];
     expect(expand(stale['takeover-first'])).toEqual(
-      words(`${waiting} set-due
-        pause-before-writer takeover ack-winner resume-loser stale-exit
+      words(`${waiting} set-due pause-before-writer takeover ack-winner
+        pause-winner resume-loser stale-exit check-wait release-winner
         await-terminal output drain`),
     );
     expect(expand(stale['fire-first'])).toEqual(
@@ -1232,9 +1380,9 @@ describe('portable contract data', () => {
       words(`${held} takeover ack-winner inspect-blocked remove-gate
         confirm-finish stale-exit ${blocked}`),
     );
-    for (const trial of words(
-      'stale-attempt stale-generation stale-fence stale-head',
-    )) {
+    const bindings = words(`stale-attempt stale-generation stale-fence
+      stale-head stale-epoch stale-session`);
+    for (const trial of bindings) {
       expect(stale[trial]).toEqual(['@stale-binding']);
       expect(expand(stale[trial])).toEqual(
         words(`${held} remove-gate pause-reporter submit-stale inspect-started
@@ -1286,8 +1434,105 @@ describe('portable contract data', () => {
     );
   });
 
-  it('changes only the expected head in a stale reporter commit', () => {
-    const stale = probes['stale-owner-01']['stale-head'];
+  it('fences the loser before the first pass can change WAITING', () => {
+    const race = probes['stale-owner-01']['takeover-first'];
+    const key = {
+      case: 'stale-owner-01',
+      occurrence: 1,
+      runId: 'runId',
+      attemptId: null,
+    };
+    expect(race).toEqual({
+      'wait-committed': {
+        key: {
+          ...key,
+          boundary: 'wait-committed',
+          attemptId: 'capture.attemptId',
+          epoch: 2,
+        },
+        nowUnixMs: 'S',
+        bytes: 0,
+      },
+      'set-due': { clockUnixMs: 'D' },
+      'pause-before-writer': {
+        key: { ...key, boundary: 'fire-before-commit', epoch: 2 },
+        nowUnixMs: 'D',
+        bytes: 0,
+      },
+      takeover: { expectedEpoch: 2, clockUnixMs: 'D+1' },
+      'ack-winner': { epoch: 3, flushed: true },
+      'pause-winner': {
+        key: { ...key, boundary: 'takeover-acquired', epoch: 3 },
+        nowUnixMs: 'D+1',
+        bytes: 0,
+        passes: 0,
+      },
+      'resume-loser': { clockUnixMs: 'D' },
+      'stale-exit': { exit: 4, stderr: 'STALE_EPOCH\n' },
+      'check-wait': {
+        head: 4,
+        status: 'WAITING',
+        epoch: 3,
+        work: 'TIMER',
+        due: 'D',
+        fire: null,
+        entries: ['capture'],
+      },
+      'release-winner': { clockUnixMs: 'D+1' },
+      expect: { firstPass: 'fire', fire: 'D+1', verifyStart: 'D+1' },
+    });
+    const wait = race['check-wait'];
+    expect(race.takeover.expectedEpoch).toBe(
+      race['pause-before-writer'].key.epoch,
+    );
+    expect(race['ack-winner'].epoch).toBe(race.takeover.expectedEpoch + 1);
+    expect(wait.epoch).toBe(race['pause-winner'].key.epoch);
+    expect(fixture.history[wait.head]).toBe('TIMER_FIRED');
+    expect(race.expect.firstPass).toBe(fixture.dispatch.firstEligible);
+    for (const [cut, resume] of [
+      ['pause-before-writer', 'set-due'],
+      ['pause-before-writer', 'resume-loser'],
+      ['pause-winner', 'takeover'],
+      ['pause-winner', 'release-winner'],
+    ]) {
+      expect(race[resume].clockUnixMs).toBe(race[cut].nowUnixMs);
+    }
+  });
+
+  it('isolates head, epoch and private session on the real reporter', () => {
+    const owner = probes['stale-owner-01'];
+    const binding = owner['stale-binding'];
+    expect(binding).toEqual({
+      clockUnixMs: 'S',
+      epoch: 2,
+      attemptId: 'capture.attemptId',
+      occurrence: 1,
+      bytes: 0,
+      cuts: ['reporter-ready', 'stale-rejected', 'wait-committed'],
+      inject: 'trial',
+      refused: {
+        rejected: true,
+        head: 3,
+        status: 'STARTED',
+        work: 'RECOVERY',
+        unchanged: ['authority', 'snapshot', 'journals'],
+      },
+      resumed: { head: 4, status: 'WAITING', authenticCommits: 1 },
+    });
+    expect(owner['stale-epoch']).toEqual({
+      at: 'submit-stale',
+      field: 'expectedEpoch',
+      from: binding.epoch,
+      to: 1,
+    });
+    expect(owner['stale-session']).toEqual({
+      at: 'submit-stale',
+      field: 'presentedSession',
+      to: 'distinct-same-length-opaque-bytes',
+      epoch: binding.epoch,
+      disclose: false,
+    });
+    const stale = owner['stale-head'];
     expect(stale).toEqual({
       at: 'submit-stale',
       field: 'expectedHead',
@@ -1305,6 +1550,9 @@ describe('portable contract data', () => {
     expect(fixture.history[stale.to - 1]).toBe('CLAIMED');
     expect(fixture.history[stale.from - 1]).toBe(stale.expect.status);
     expect(fixture.history[stale.expect.head]).toBe('COMPLETED');
+    expect(binding.refused.head).toBe(stale.from);
+    expect(binding.resumed.head).toBe(binding.refused.head + 1);
+    expect(fixture.history[binding.resumed.head]).toBe('TIMER_FIRED');
   });
 
   it('requires release to ignore a valid arm during real before replay', () => {
@@ -1354,6 +1602,12 @@ describe('portable contract data', () => {
     for (const action of verification.capture.actions) {
       expect(fixture.actions).not.toContain(action);
     }
+    const proof = read('../../docs/architecture/dual-engine-first-proof.md');
+    expect(proof).toContain('Release builds ignore test controls');
+    expect(proof).toContain(
+      '../../conformance/v1/observations.md#release-control-probe',
+    );
+    expect(read('observations.md')).toContain('## Release control probe');
   });
 
   it('requires capture before death and three distinct verifier controls', () => {
@@ -1424,17 +1678,18 @@ describe('portable contract data', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it('distinguishes the 31-file case bundle from qualification inputs', () => {
+  it('distinguishes the 32-file case bundle from qualification inputs', () => {
     const entries = readdirSync(new URL('vectors/', root), 'utf8');
     expect(entries.sort()).toEqual(
-      words('canonical.raw escapes.raw ids.json order.raw reject'),
+      words(`canonical.raw escapes.raw ids.json order-equivalent.raw
+        order.raw reject`),
     );
     const rejects = readdirSync(new URL('vectors/reject/', root), 'utf8');
     const vectorCount = entries.length - 1 + rejects.length;
-    expect(vectorCount).toBe(18);
-    expect(registry.suiteFiles.length + vectorCount).toBe(31);
+    expect(vectorCount).toBe(19);
+    expect(registry.suiteFiles.length + vectorCount).toBe(32);
     const guide = read('README.md');
-    expect(guide).toContain('Case bundle SHA-256 (31 files)');
+    expect(guide).toContain('Case bundle SHA-256 (32 files)');
     expect(guide).toContain('qualification/README.md#trust-boundary');
     for (const field of [
       'caseBundleSha256',
