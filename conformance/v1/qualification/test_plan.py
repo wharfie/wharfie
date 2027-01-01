@@ -1,0 +1,275 @@
+"""Synthetic M1 inventories and full comparator runs. No engine input."""
+
+import base64
+from collections import Counter
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from batch import bind, workflow
+from compare import Rejected
+from plan import CASE_SHA, PROFILE, SUITE, encode, expand, prepare, sha
+
+
+SCOPE = workflow("1" * 40, "2" * 64, 101, 2)
+
+
+def digest(*labels):
+    return sha(encode(labels))
+
+
+def build(engine, kind, variant, delay):
+    raw = hashlib.sha256(encode(["synthetic", engine, variant, delay])).digest()
+    return dict(engine=engine, buildKind=kind,
+                revisionId="wrv1_" + base64.urlsafe_b64encode(raw).decode().rstrip("="),
+                artifactSha256=digest("image", engine, kind),
+                toolchainSha256=digest("tools", engine))
+
+
+def controls(index):
+    timer = json.loads((SUITE / "timer-replay-01.json").read_bytes())
+    rows = []
+    for item in index["controls"]:
+        row = dict(deepcopy(item), result="pass")
+        trial = row["trial"]
+        steps = []
+        if row["case"] == "valid-orderings":
+            if trial.startswith("admission-"):
+                steps = ["fresh", "race-P-Q", "inspect-ready"]
+                row["order"] = [dict(action="race-P-Q", winner=int(trial == "admission-q"), mapped=2)]
+            elif trial == "verifier":
+                row["order"] = timer["verification"]["actions"]
+            elif trial.startswith("dispatch-"):
+                before = trial.endswith("before")
+                row["offsets"] = [1100, 1250, 2020, 2040, 2100] if before else [2500, 2650, 2670, 2690, 2750]
+                row["samples"] = ([[1250, 2000, 2000, None]] if before else []) + [
+                    [row["offsets"][2], 2000, None, 5]]
+                reset = [1100, 1250, 3250, 3270, 3330] if before else [2500, 2650, 4650, 4670, 4730]
+                rows.append(dict(result="exercise", timing=trial, assertion="original-dispatch",
+                                 offsets=reset, samples=[[reset[2], 2000, None, 5]]))
+            else:
+                steps = timer["actions"].copy()
+                if trial.startswith("before-"):
+                    steps[9:9] = ["capture-ack", "release-capture", "cleanup-ack"]
+                row["transactions"] = ([1, 2, 3, 4, 5, 5, 5, 6] if trial.endswith("combined")
+                                       else list(range(1, 9)))
+        for variant in row["variants"]:
+            variant["descriptorSha256"] = digest("peer", variant)
+            rows.append(dict(result="caught", control=row["case"], assertion=trial,
+                             change=variant["change"], timing=variant["trial"],
+                             combined=variant["combined"], matrix=True))
+        rows.append(dict(row, actions=steps, schedule=["trial:" + trial, *steps]))
+    for name, assertion in (("wrong-cut", "cut-key"), ("short-capture", "short-frame")):
+        rows.append(dict(result="caught", control=name, assertion=assertion, change=name,
+                         timing="before", combined=False, matrix=False))
+    return rows
+
+
+class PlanControls(unittest.TestCase):
+    def stage(self, mode="pr"):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.directory = self.root / mode
+        command = [sys.executable, "-I", "-B", "-S", HERE / "plan.py", mode, self.directory]
+        subprocess.run(command, check=True, stdout=subprocess.PIPE, timeout=10)
+        self.mode = mode
+        self.index = json.loads((self.directory / "index.json").read_bytes())
+        self.controls = controls(self.index)
+        self.handlers = {}
+        self.stages = []
+        self.streams = {}
+        self.rows = {}
+        for part in self.index["partitions"]:
+            name, variant, delay = part["file"], part["stagedVariant"], part["delayMs"]
+            self.handlers[variant] = digest("handler", variant)
+            images = {(e, k): build(e, k, variant, delay) for e in ("rust", "blood")
+                      for k in ("test", "release")}
+            self.stages.append(dict(file=name, stagedVariant=variant, delayMs=delay,
+                                    builds=list(images.values())))
+            results = []
+            raw = (self.directory / name).read_bytes()
+            self.assertEqual(sha(raw), part["inventorySha256"])
+            for case in json.loads(raw)["cases"]:
+                self.assertEqual(case.pop("mutants"), {})
+                for engine in ("blood", "rust"):
+                    subject = case | images[engine, case["buildKind"]]
+                    results.append(dict(kind="wharfie.qualification.result", schemaVersion=1,
+                                        **SCOPE, **subject,
+                                        inventorySha256=sha(raw), handlerSha256=self.handlers[variant],
+                                        mutantId=None, status="passed", failedAssertion=None))
+            self.rows[name] = results
+            self.streams[name] = self.root / (name + "l")
+            self.write(name, results[::-1])
+        self.batch = self.bind()
+
+    def bind(self):
+        return bind(self.mode, self.directory, SCOPE, self.handlers, self.stages)
+
+    def write(self, name, rows):
+        self.streams[name].write_bytes(b"".join(map(encode, rows)))
+
+    def check(self, *, controls=None, scope=SCOPE, partitions=None):
+        return self.batch.check(scope, self.controls if controls is None else controls,
+                                self.streams.items() if partitions is None else partitions)
+
+    def test_full_matrix_both_modes(self):
+        matrix = json.loads((SUITE / "trials.json").read_bytes())
+        for mode, counts, partitions in (("pr", (183, 129), 26), ("promotion", (188, 131), 27)):
+            self.stage(mode)
+            expected = set()
+            for case, cols in matrix["cases"].items():
+                if case == "timer-replay-60" and mode == "pr":
+                    continue
+                for column, trials in cols.items():
+                    for trial in trials:
+                        variant = "ordinary"
+                        if case == "wire-01":
+                            variant = trial
+                        if (case, trial) == ("mapper-01", "timeout"):
+                            variant = "mapper-timeout"
+                        delay = 60000 if case == "timer-replay-60" else 2000
+                        for kind in (("test", "release") if column == "both" else ("test",)):
+                            expected.add((f"{variant}-{delay}.json", case, kind, "trial:" + trial))
+            actual = []
+            for name, rows in self.rows.items():
+                for row in rows[::2]:
+                    self.assertEqual((row["profile"], row["seed"]), (PROFILE, 1))
+                    self.assertTrue(2 <= len(row["schedule"]) <= 32)
+                    actual.append((name, row["caseId"], row["buildKind"], row["schedule"][0]))
+            self.assertEqual(len(self.streams), partitions)
+            self.assertEqual(set(actual), expected)
+            self.assertEqual(len(actual), len(expected))
+            self.assertEqual(Counter(k for _, _, k, _ in actual), dict(zip(("test", "release"), counts)))
+            self.assertEqual(self.check(), 2 * sum(counts))
+            print(mode, partitions, "partitions;", 2 * sum(counts), "synthetic receipts matched;",
+                  "22 controls, 19 caught variants, two retimed probes")
+
+    def test_concrete_recipes(self):
+        _, files = prepare("promotion")
+        cases = {(r["caseId"], r["schedule"][0][6:], r["buildKind"]): r["schedule"][1:]
+                 for data in files.values() for r in json.loads(data)["cases"]}
+        for mode in ("test", "release"):
+            ordinary = cases["timer-replay-01", "before", mode]
+            self.assertEqual("capture-ack" in ordinary, mode == "test")
+            self.assertEqual(cases["timer-replay-60", "before", mode],
+                             cases["timer-replay-01", "after", mode])
+            inspect = ["pin-literal", "inspect", "check-unchanged"]
+            for trial in ("order-equivalent", "trailing"):
+                self.assertEqual(cases["codec-01", trial, mode],
+                                 ["fresh"] + (inspect + (["canonical"] if mode == "test" else [])) * 2)
+            self.assertEqual(cases["root-01", "other-revision", mode],
+                             ["fresh", "write-A", "start", "pin-delay", "inspect", "start-Q", "check-unchanged"])
+            self.assertEqual(cases["consent-01", "present-value", mode][-3:],
+                             ["consent-refused", "consent-refused", "present-value"])
+        self.assertEqual(cases["observation-01", "changed-start", "test"][-7:],
+                         ["completed-copy", "fresh", "write-A", "start", "worker", "kill-reap", "unreleased-copy"])
+        self.assertEqual(len(cases["drain-01", "interrupted", "release"]), 30)
+        with self.assertRaisesRegex(Rejected, "sequence-reference"):
+            list(expand(["@a"], {"a": ["@b"], "b": ["@a"]}))
+
+    def test_plan_replacement(self):
+        self.stage()
+        path = self.directory / "ordinary-2000.json"
+        raw = json.loads(path.read_bytes())
+        raw["cases"][0]["schedule"] = raw["cases"][0]["schedule"][::-1]
+        path.write_bytes(encode(raw))
+        with self.assertRaisesRegex(Rejected, "plan-inventory"):
+            self.bind()
+        self.index["partitions"][0]["inventorySha256"] = sha(path.read_bytes())
+        (self.directory / "index.json").write_bytes(encode(self.index))
+        with self.assertRaisesRegex(Rejected, "plan-index"):
+            self.bind()
+
+    def test_staged_inputs(self):
+        self.stage("promotion")
+        last = self.stages.pop()
+        with self.assertRaisesRegex(Rejected, "missing-partition"):
+            self.bind()
+        self.stages.append(self.stages[0])
+        with self.assertRaisesRegex(Rejected, "duplicate-partition"):
+            self.bind()
+        self.stages[-1] = last
+        for change, reason in ((dict(stagedVariant="other"), "misplaced-stage"),
+                               (dict(delayMs=60000), "misplaced-stage"),
+                               (dict(builds=last["builds"][:-1]), "missing-build"),
+                               (dict(builds=self.stages[0]["builds"]), "cross-partition-revision")):
+            self.stages[-1] = last | change
+            with self.assertRaisesRegex(Rejected, reason):
+                self.bind()
+        self.stages[-1] = last
+        self.handlers["split"] = self.handlers["ordinary"]
+        with self.assertRaisesRegex(Rejected, "variant-handlers"):
+            self.bind()
+        with self.assertRaisesRegex(Rejected, "full-suite"):
+            workflow("1" * 40, CASE_SHA, 101, 2)
+        with self.assertRaisesRegex(Rejected, "workflow-attempt"):
+            workflow("1" * 40, "2" * 64, 101, 0)
+
+    def test_partition_union(self):
+        self.stage()
+        pairs = list(self.streams.items())
+        for inputs, reason in ((pairs[:-1], "missing-partition"), (pairs[:-1] + pairs[:1], "duplicate-partition"),
+                               (pairs + [("extra", pairs[0][1])], "unknown-partition")):
+            with self.assertRaisesRegex(Rejected, reason):
+                self.check(partitions=inputs)
+        a, b = "split-2000.json", "regular-file-2000.json"
+        self.streams[a], self.streams[b] = self.streams[b], self.streams[a]
+        with self.assertRaisesRegex(Rejected, "wrong-inventorySha256"):
+            self.check()
+
+    def test_real_comparator_rejects_incomplete_or_mixed_receipts(self):
+        self.stage()
+        name = "ordinary-2000.json"
+        first, *rest = self.rows[name]
+        other = self.rows["mapper-timeout-2000.json"][0]
+        for changed, reason in ((rest, "missing-case"), (rest + [rest[0]], "duplicate-result"),
+                                (self.rows[name][::2], "missing-engine")):
+            self.write(name, changed)
+            with self.assertRaisesRegex(Rejected, reason):
+                self.check()
+        for key, bad, reason in (
+                ("schedule", first["schedule"][::-1], "wrong-scope"),
+                ("caseId", "added", "extra-result"), ("seed", 2, "wrong-scope"),
+                ("revisionId", other["revisionId"], "wrong-revisionId"),
+                ("handlerSha256", other["handlerSha256"], "wrong-handlerSha256"),
+                ("candidateSha", "3" * 40, "wrong-candidateSha"), ("runId", "101.1", "wrong-runId"),
+                ("platform", "other", "wrong-platform"), ("suiteSha256", CASE_SHA, "wrong-suiteSha256"),
+                ("status", "unsupported", "unsupported")):
+            with self.subTest(key=key), self.assertRaisesRegex(Rejected, reason):
+                self.write(name, [first | {key: bad}, *rest])
+                self.check()
+
+    def test_each_judge_subprobe_is_mandatory_once(self):
+        self.stage()
+        with self.assertRaisesRegex(Rejected, "control-scope"):
+            self.check(scope=SCOPE | dict(runId="101.1"))
+        self.assertEqual(len(self.controls), 22 + 19 + 2)
+        for i, row in enumerate(self.controls):
+            with self.subTest(row=i), self.assertRaisesRegex(Rejected, "control-coverage"):
+                self.check(controls=self.controls[:i] + self.controls[i+1:])
+            with self.subTest(extra=i), self.assertRaises(Rejected):
+                self.check(controls=self.controls + [row])
+        for field, value, key, change in (
+                ("trial", "admission-p", "order", [dict(action="race-P-Q", winner=1, mapped=2)]),
+                ("trial", "after-combined", "transactions", list(range(1, 9))),
+                ("trial", "verifier", "order", []),
+                ("trial", "projection", "variants", []),
+                ("change", "admission-drift", "assertion", "authority-session"),
+                ("change", "same-wrong-answer", "combined", 0),
+                ("timing", "dispatch-after", "offsets", [1, 2, 3, 4, 5])):
+            rows = deepcopy(self.controls)
+            next(r for r in rows if r.get(field) == value)[key] = change
+            with self.subTest(value=value), self.assertRaises(Rejected):
+                self.check(controls=rows)
+
+
+if __name__ == "__main__":
+    unittest.main()
