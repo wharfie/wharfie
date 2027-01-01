@@ -9,10 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from contract import TRIALS, Violation, identity, matrix, packed
-from probes import IDENTITY, consent_checks, retained_link, vector_trial
-from recovery import delayed_reporter, stale_binding
+from boundaries import codec_inputs, private_codec
+from contract import TRIALS, Violation, canonical, identity, matrix, packed
+from probes import IDENTITY, consent_checks, extra_rows, mutation, retained_link, vector_trial
+from processes import until
+from recovery import delayed_reporter, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import Inventory, peer, run_engine
 from schedules import first_worker, success, verdict
@@ -24,10 +27,14 @@ class Judge(unittest.TestCase):
     def test_exact_cells(self):
         ordinary = matrix(False, False)
         release = matrix(True, False)
-        self.assertEqual((len(ordinary), len(release)), (179, 127))
+        self.assertEqual((len(ordinary), len(release)), (183, 129))
+        self.assertEqual((len(matrix(False, True)), len(matrix(True, True))), (188, 131))
         self.assertIn(("stale-owner-01", "delayed-reporter"), release)
-        self.assertIn(("stale-owner-01", "stale-head"), ordinary-release)
+        for trial in ("stale-head", "stale-epoch", "stale-session"):
+            self.assertIn(("stale-owner-01", trial), ordinary-release)
         self.assertIn(("wire-01", "effect-request"), release)
+        self.assertIn(("wire-01", "effect-request-failed"), release)
+        self.assertIn(("codec-01", "order-equivalent"), release)
         self.assertIn(("codec-01", "exponent-upper"), release)
         self.assertLess(release, ordinary)
         self.assertIn(("timer-replay-01", "after"), release)
@@ -98,23 +105,79 @@ class Judge(unittest.TestCase):
             with self.assertRaisesRegex(Violation, "^consent-resolution$"):
                 next(consent_checks(cfg))
 
-    def test_forbidden_effect_response(self):
-        with peer(options) as cfg, tempfile.TemporaryDirectory() as directory:
-            ordinary = variant(cfg, Path(directory), "effect-request")
-            with fresh(ordinary, "wire-01", "effect-request") as t:
-                hostile(t)
-                self.assertEqual(t.history.current["status"], "UNCERTAIN")
-        for fault, rule in [("replied-effect", "host-reply"), ("external-effect", "effect-external-request")]:
-            with self.subTest(fault=fault), peer(options, fault) as cfg, tempfile.TemporaryDirectory() as directory:
-                faulty = variant(cfg, Path(directory), "effect-request")
+    def test_physical_cuts_precede_application_code(self):
+        for fault, rule in [("no-receipt", "dispatch-before-ack"), ("real-stop", "unexpected-stop"),
+                            ("early-verify", "dispatch-start"), ("uncleaned", "transcript-cleanup")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, f"^{rule}$"):
-                    with fresh(faulty, "wire-01", "effect-request") as t:
-                        hostile(t)
+                    with fresh(cfg, "timer-replay-01", "before" if fault == "uncleaned" else "due") as t:
+                        success(t, collect=fault == "uncleaned")
+        with peer(options, "no-guard") as cfg, self.assertRaisesRegex(Violation, "^prepared-guard$"):
+            with fresh(cfg, "pre-start-01", "prepare") as t:
+                preparation(t, False)
+
+    def test_interrupted_delivery_is_exact(self):
+        for name, cut in [("before-delivery", "released"), ("mid-header", "mid-header")]:
+            with self.subTest(cut=cut), peer(options, "extra-header") as cfg:
+                with self.assertRaisesRegex(Violation, "^delivery-cut$"):
+                    with fresh(cfg, "lost-start-01", name, name="lost-start") as t:
+                        lost_delivery(t, cut)
+
+    def test_inspect_cannot_regress_behind_stopped_exec(self):
+        with peer(options, "old-public") as cfg, self.assertRaisesRegex(Violation, "^poll-projection$"):
+            with fresh(cfg, "lost-start-01", "after-entry") as t:
+                t.admit()
+                (t.witness / "hold-entry").touch(0o600)
+                t.acquire()
+                t.observer.wait(lambda: (t.witness/"synced").stat().st_size > 0, until())
+                t.progress("WAITING", until())
+
+    def test_replay_pre_read_is_a_whole_observation(self):
+        with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:
+            t.admit()
+            for field, rule in [("runs", "run-membership"), ("receipt", "projection")]:
+                changed = deepcopy(t.history.anchor)
+                if field == "runs":
+                    changed["runs"] = []
+                else:
+                    changed["runs"][0]["receipt"]["name"] = "other"
+                with self.subTest(field=field), patch.object(t, "snapshot", return_value=changed):
+                    with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                        t.replay()
+                self.assertEqual(t.mapper_count, 1)
+            t.replay()
+
+    def test_private_canonical_requires_normalization(self):
+        with peer(options, "echo-raw") as cfg:
+            inputs = dict(codec_inputs(cfg.descriptor))
+            self.assertEqual(inputs["trailing"][-1][0], canonical(cfg.descriptor)+b"[]")
+            for _, _, raw, answer in inputs["order-equivalent"]:
+                with fresh(cfg, "codec-01", "order-equivalent") as t:
+                    with self.assertRaisesRegex(Violation, "^canonical-transport$"):
+                        private_codec(t, raw, answer)
+
+    def test_forbidden_effect_response(self):
+        for name in ("effect-request", "effect-request-failed"):
+            with self.subTest(name=name), peer(options) as cfg, tempfile.TemporaryDirectory() as directory:
+                ordinary = variant(cfg, Path(directory), name)
+                with fresh(ordinary, "wire-01", name) as t:
+                    hostile(t)
+                    self.assertEqual(t.history.current["status"], "UNCERTAIN")
+                    if name == "effect-request-failed":
+                        self.assertEqual(t.observer.writes, [(489, 489)])
+            for fault, rule in [("replied-effect", "host-reply"), ("external-effect", "effect-external-request")]:
+                with self.subTest(name=name, fault=fault), peer(options, fault) as cfg, \
+                        tempfile.TemporaryDirectory() as directory:
+                    faulty = variant(cfg, Path(directory), name)
+                    with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                        with fresh(faulty, "wire-01", name) as t:
+                            hostile(t)
 
     def test_stale_head_and_release_reporter(self):
-        with peer(options) as cfg, fresh(cfg, "stale-owner-01", "stale-head") as t:
-            stale_binding(t)
-            self.assertEqual(t.history.current["status"], "WAITING")
+        for name in ("stale-head", "stale-epoch", "stale-session"):
+            with self.subTest(name=name), peer(options) as cfg, fresh(cfg, "stale-owner-01", name) as t:
+                stale_binding(t)
+                self.assertEqual(t.history.current["status"], "WAITING")
         with peer(options, "ignore-arm") as cfg:
             cfg.release = True
             with fresh(cfg, "stale-owner-01", "delayed-reporter") as t:
@@ -148,6 +211,20 @@ class Judge(unittest.TestCase):
         with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:
             success(t)
             original = t.stable()
+            changed = mutation(t, original, "extra-work", [])
+            extra_rows(original, "extra-work", changed, dict(original, work=changed))
+            for value in ("x", [{}], changed*2, [dict(changed[0], head=2)]):
+                with self.assertRaisesRegex(Violation, "^extra-row-membership$"):
+                    extra_rows(original, "extra-work", changed, dict(original, work=value))
+            for index in (1, 2, 3, 4, 5, 6, 7):
+                altered = deepcopy(original)
+                altered["runs"][0]["events"][index]["observedAtUnixMs"] += 1
+                history = deepcopy(t.history)
+                history.prefix = history.prefix[:1]
+                history.anchor = None
+                with self.subTest(index=index), self.assertRaisesRegex(Violation, "^event-clock$"):
+                    history.check(altered, t.authority, [e["type"] for e in t.history.prefix],
+                                  t.history.epochs)
             for fault in ("orphan", "receipt", "work", "hold", "missing", "start", "settlement",
                           "admission", "cursor", "swapped-domain", "sibling-step", "stale-generation"):
                 changed = deepcopy(original)

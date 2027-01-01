@@ -22,13 +22,14 @@ test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
 export CGO_ENABLED=0 GOTOOLCHAIN=local
 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
 python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
+python3 -B conformance/v1/driver/test_continuity.py
 python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler"
 ```
 
-Use a single clean checkout. `contract.py` verifies the candidate's 31
+Use a single clean checkout. `contract.py` verifies the candidate's 32
 case-bundle files against the reviewed SHA-256
-`b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f`.
+`fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
 
 ## Replay a result
 
@@ -65,8 +66,8 @@ whole command, including the fresh-root setup that precedes a fault.
   Require exactly **22** `pass` keys (9 valid, 13 mutant), exit 0 and the
   matching final `complete` record. A missing cut, timeout, malformed
   transport, different first failure, duplicate or unexpected cell fails.
-* For each engine and seed the required inventory is **179 instrumented**
-  and **127 release** cells; with promotion 184 and 129. A missing
+* For each engine and seed the required inventory is **183 instrumented**
+  and **129 release** cells; with promotion 188 and 131. A missing
   dependency leaves missing cells and a failing exit. `failed` includes
   an assertion and source locations without operands. Reproduce against
   that revision. Never publish private paths, journals, copied stores,
@@ -76,7 +77,8 @@ whole command, including the fresh-root setup that precedes a fault.
 For #500, run controls once per suite, seed and attempt. Partition engine
 results by `stagedVariant`, `witnessSha256` (the compiled handler) and
 `delayMs`. The common `ordinary` witness,
-`mapper-timeout` and each named wire variant have separate byte locks.
+`mapper-timeout` and each of 24 named wire variants have separate byte locks.
+Require 26 partitions, or 27 with the separate 60000 ms plan.
 Each partition must bind its own `witnessSha256`, revision and measured
 builds and compare both engines. Independently check disjoint membership
 and the complete union against the pinned matrix. The JSONL evidence is
@@ -90,11 +92,16 @@ bytes. Each retained-link trial also checks the actual stored ID before
 and after the offline mutation and requires both reader and confirmed
 output refusal on that copy. `oracle.py` folds the unsorted committed prefix and compares its
 exact shape and every stored projection, including work, holds, starts and
-settlement. `processes.py` observes launches, process groups and exits,
+settlement. `continuity.py` checks each admitted read against the last,
+including both sides of stable public commands and transitions during
+progress. `processes.py` observes launches, process groups and exits,
 and observes the locked native writer's fd 1 writes on wire probes. At
 syscall exit it compares the accepted part of each test output buffer
-directly against the independent recipe. For `effect-request` it checks
-the input channel after both sides exit for any additional host bytes.
+directly against the independent recipe. Both `effect-request` and
+`effect-request-failed` require one accepted write of the entire pair.
+The driver checks the input channel after both sides exit for any additional
+host bytes. Inherited Linux syscall-entry filters cover the worker and
+descendants; incomplete stops fail the exercise.
 The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.
 The controlled clock cannot advance the monotonic watchdog.

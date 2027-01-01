@@ -50,6 +50,48 @@ def depth(value):
     return 0
 
 
+def codec_peer():
+    """Exercise private framing before resolving even a valid stage."""
+    def render(value):
+        if isinstance(value, dict):
+            def order(s):
+                if s.isascii() and s.isdigit() and len(s) < 11 and str(int(s)) == s and int(s) < 2**32-1:
+                    return (0, int(s))
+                return (1, s.encode("utf-16-be"))
+            return "{" + ",".join(render(k)+":"+render(value[k]) for k in sorted(value, key=order)) + "}"
+        if isinstance(value, list):
+            return "[" + ",".join(map(render, value)) + "]"
+        if isinstance(value, float):
+            shortest = Decimal(str(value))
+            return format(shortest, "f") if abs(value) >= 1e-6 else str(value).replace("e-0", "e-")
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+    source = sys.stdin.buffer
+    prefix = source.read(4)
+    length = int.from_bytes(prefix)
+    if len(prefix) != 4 or not 1 <= length <= 1048576:
+        sys.exit(2)
+    raw = source.read(length+1)
+    if len(raw) != length:
+        sys.exit(2)
+    try:
+        obj = json.loads(raw.decode(), object_pairs_hook=pairs, parse_float=decimal, parse_int=decimal)
+        if depth(obj) > 128:
+            sys.exit(2)
+        data = render(obj).encode()
+    except ValueError:
+        sys.exit(2)
+    if sys.argv[1] == "canonical":
+        if FAULT == "echo-raw":
+            data = raw
+        sys.stdout.buffer.write(len(data).to_bytes(4) + data)
+
+
+if Path(sys.argv[0]).name == "probe" and sys.argv[1:] in (["canonical"], ["decode"]):
+    codec_peer()
+    sys.exit(0)
+
+
 def reject_untrusted():
     raw = descriptor.read_bytes()
     if hashlib.sha256(raw).hexdigest() != os.environ["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"]:
@@ -99,12 +141,32 @@ def integrity():
     return 6
 
 
-if (sys.argv[1:3] == ["wharfie", "output"]
-        and sys.argv[5:] != ["--confirm-sensitive-output", "--json"]):
-    if FAULT == "premature-resolution":
-        descriptor.exists()
-    print("CONSENT", file=sys.stderr)
-    sys.exit(2)
+def fail(code, reason):
+    print(reason, file=sys.stderr)
+    sys.exit(code)
+
+
+def check_usage(args):
+    if args[0] == "output" and args[3:] != ["--confirm-sensitive-output", "--json"]:
+        if FAULT == "premature-resolution":
+            descriptor.exists()
+        fail(2, "CONSENT")
+    if args[0] == "start":
+        if len(args) < 6 or args[:3] != ["start", "check", "--name"] or args[4:6] != ["--json", "--"]:
+            fail(2, "USAGE")
+    elif args[0] == "worker":
+        if (args[1:3] != ["--slots", "1"] or args[-1] != "--json"
+                or not (len(args) == 4 or len(args) == 6 and args[3] == "--takeover"
+                        and args[4].isdigit() and not args[4].startswith("0"))):
+            fail(2, "USAGE")
+    elif args[0] == "inspect" and (len(args) != 4 or args[1] != "--name" or args[3] != "--json"):
+        fail(2, "USAGE")
+    elif args[0] == "drain" and (len(args) != 4 or args[2].startswith("0")):
+        fail(2, "USAGE")
+
+
+if sys.argv[1:2] == ["wharfie"]:
+    check_usage(sys.argv[2:])
 
 spec = reject_untrusted()
 definition = spec["contract"]["workflows"]["check"]
@@ -226,11 +288,6 @@ def emit(kind, **fields):
     sys.stdout.buffer.write(encode(dict(kind="wharfie.portable." + kind,
                                         schemaVersion=1, **fields)) + b"\n")
     sys.stdout.flush()
-
-
-def fail(code, reason):
-    print(reason, file=sys.stderr)
-    sys.exit(code)
 
 
 def load():
@@ -365,6 +422,8 @@ def show(args):
     check_links(run)
     current = run["cursor"]["current"]
     if args[0] == "inspect":
+        if FAULT == "old-public" and current["status"] == "STARTED":
+            current = dict(current, status="READY", invocationStatus="RUNNABLE")
         timer = None
         if current["status"] == "WAITING":
             timer = {k: run["timer"][k] for k in ("timerId", "dueAtUnixMs")}
@@ -403,6 +462,9 @@ def guard():
         child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=sp.PIPE,
                           stdout=sp.PIPE, stderr=sp.DEVNULL)
         deadline = time.monotonic() + 60
+        if FAULT == "extra-header":
+            child.stdin.write(b"\0")
+            child.stdin.flush()
         sys.stdout.buffer.write(b"R")
         sys.stdout.flush()
         header = b""
@@ -487,8 +549,12 @@ def fire(db, epoch, at):
     ready(db, 2, run["outputs"][0]["value"])
 
 
-def valid_binding(run, binding, head):
-    return run["head"] == head and all(run["attempts"][-1][k] == v for k, v in binding.items())
+def valid_binding(db, binding, head, expected_epoch, session):
+    auth = db["authority"]
+    run = db["runs"][0]
+    return (auth["epoch"] == expected_epoch and auth["state"] == "ACTIVE"
+            and auth["sessionDigest"] == sha(session) and run["head"] == head
+            and all(run["attempts"][-1][k] == v for k, v in binding.items()))
 
 
 def abandon(db, index):
@@ -502,7 +568,9 @@ def abandon(db, index):
     cursor(db, index, "UNCERTAIN" if started else "READY")
 
 
-def perform(epoch, i, firing=None, poll=None):
+def perform(epoch, session, i, firing=None, poll=None):
+    if FAULT == "no-guard":
+        barrier("prepared", load()["runs"][0], epoch)
     guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
                              start_new_session=True, stderr=sp.DEVNULL)
     pipe = guard_process.stdin
@@ -542,6 +610,13 @@ def perform(epoch, i, firing=None, poll=None):
             cursor(db, i, "STARTED")
     if firing is None:
         barrier("claimed", run, epoch, aid)
+        if FAULT == "early-verify" and i == 2:
+            # Let the app execute after CLAIMED but before durable STARTED.
+            pipe.write(b"R")
+            pipe.flush()
+            guard_process.stdout.read(1)
+            guard_process.wait(timeout=5)
+            sys.exit(1)
         with writer() as db:
             run = owner(db, epoch)
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
@@ -594,20 +669,25 @@ def perform(epoch, i, firing=None, poll=None):
     if inject:
         changed = claim.copy()
         stale_head = head
+        expected_epoch, presented = epoch, session
         if inject == "stale-head":
             stale_head = 2
+        elif inject == "stale-epoch":
+            expected_epoch = 1
+        elif inject == "stale-session":
+            presented = bytes([session[0] ^ 1]) + session[1:]
         else:
             key = {"stale-attempt": "attemptId", "stale-generation": "generation",
                    "stale-fence": "fenceDigest"}[inject]
             changed[key] = {"attemptId": aid + "x", "generation": generation + 1,
                             "fenceDigest": sha(b"unrelated")}[key]
         with writer() as db:
-            if valid_binding(owner(db, epoch), changed, stale_head):
+            if valid_binding(db, changed, stale_head, expected_epoch, presented):
                 sys.exit(1)
         barrier("stale-rejected", run, epoch, aid)
     with writer() as db:
         run = owner(db, epoch)
-        if not valid_binding(run, claim, head):
+        if not valid_binding(db, claim, head, epoch, session):
             sys.exit(1)
         at = observe()
         timer = None
@@ -635,7 +715,8 @@ def perform(epoch, i, firing=None, poll=None):
                 raw = raw[:-1]
             barrier("capture-before-cleanup", run, epoch, aid, raw)
     finally:
-        path.unlink()
+        if FAULT != "uncleaned":
+            path.unlink()
     if timer:
         barrier("wait-committed", run, epoch, aid)
     elif FAULT == "duplicate-entry":
@@ -662,14 +743,20 @@ def worker(args):
         elif auth["state"] != "IDLE":
             fail(4, "OWNER_ACTIVE")
         epoch = auth["epoch"] + 1
-        auth.update(epoch=epoch, state="ACTIVE", sessionDigest=sha(secrets.token_bytes(32)))
+        session = secrets.token_bytes(32)
+        auth.update(epoch=epoch, state="ACTIVE", sessionDigest=sha(session))
         run = db["runs"][0]
         current = run["cursor"]["current"]
         if current["status"] in ("STARTED", "CLAIMED"):
             abandon(db, current["stepIndex"])
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
-    emit("worker", epoch=epoch)
+    if FAULT != "no-receipt":
+        emit("worker", epoch=epoch)
+    if "--takeover" in args:
+        barrier("takeover-acquired", run, epoch)
+    if FAULT == "real-stop":
+        os.kill(os.getpid(), signal.SIGSTOP)
     if FAULT == "reset-dispatch" and "--takeover" in args:
         time.sleep(definition["steps"][1]["delayMs"]/1000)
     poll = 0
@@ -683,7 +770,7 @@ def worker(args):
         run = owner(db, epoch)
         cur = run["cursor"]["current"]
         if cur["status"] == "READY":
-            perform(epoch, cur["stepIndex"])
+            perform(epoch, session, cur["stepIndex"])
         elif cur["status"] == "WAITING":
             poll += 1
             now = observe()
@@ -693,7 +780,7 @@ def worker(args):
             if now >= run["timer"]["dueAtUnixMs"]:
                 barrier("fire-before-commit", run, epoch)
                 if COMBINE:
-                    perform(epoch, 2, now, poll)
+                    perform(epoch, session, 2, now, poll)
                 else:
                     with writer() as data:
                         fire(data, epoch, now)
@@ -811,19 +898,6 @@ def main():
     else:
         arm()
         args = sys.argv[2:]
-        if args[0] == "start":
-            if (len(args) < 6 or args[:3] != ["start", "check", "--name"]
-                    or args[4:6] != ["--json", "--"]):
-                fail(2, "USAGE")
-        elif args[0] == "worker":
-            if (args[1:3] != ["--slots", "1"] or args[-1] != "--json"
-                    or not (len(args) == 4 or len(args) == 6 and args[3] == "--takeover"
-                            and args[4].isdigit() and not args[4].startswith("0"))):
-                fail(2, "USAGE")
-        elif args[0] == "inspect" and (len(args) != 4 or args[1] != "--name" or args[3] != "--json"):
-            fail(2, "USAGE")
-        elif args[0] == "drain" and (len(args) != 4 or args[2].startswith("0")):
-            fail(2, "USAGE")
         if args[0] == "start":
             start(args)
         elif args[0] == "worker":

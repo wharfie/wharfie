@@ -147,7 +147,8 @@ def run_engine(config):
     if config.release:
         program = config.program.read_bytes()
         for marker in (b"WHARFIE_TEST_CONTROL_FD", b"capture-before-cleanup", b"verify-only",
-                       b"takeover-observed", b"reporter-ready", b"stale-rejected"):
+                       b"takeover-observed", b"takeover-acquired", b"reporter-ready", b"stale-rejected",
+                       b"stale-epoch", b"stale-session"):
             require(marker not in program, "release-control")
     paired(config, cells.accept)
     if not config.release:
@@ -189,6 +190,9 @@ def dispatch_controls(t, cells):
         for event, observed in zip(run["events"][4:], times, strict=True):
             event["observedAtUnixMs"] = observed
         history = deepcopy(t.history)
+        # Re-time a synthetic trace, not another read of the original
+        # terminal store. Keep the binding through the unchanged WAITING.
+        history.anchor = None
         history.prefix = history.prefix[:4]
         history.check(snapshot, t.authority, MANIFEST["history"], history.epochs)
         history.physical(t.observer, [0, 2])

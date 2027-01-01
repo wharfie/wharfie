@@ -4,7 +4,7 @@ import signal
 import time
 
 from boundaries import replace
-from contract import SCHEDULES, TRIALS, require, same
+from contract import SCHEDULES, TRIALS, WATCHDOG, canonical, require, same
 from processes import until, wall
 from schedules import blocked, waiting
 from trial import HISTORY, NEGATIVE, auth, contents, fresh
@@ -14,7 +14,9 @@ def preparation(t, change):
     t.admit()
     worker = t.acquire(cuts=[t.cut("prepared", t.epoch + 1)])
     t.hit(worker)
+    guard = t.observer.prepared(worker)
     t.inspect()
+    require(t.observer.prepared(worker) == guard, "prepared-guard")
     if change:
         handler = t.stage / "handler"
         original = handler.read_bytes()
@@ -32,6 +34,7 @@ def preparation(t, change):
         t.mark("fail-prepare")
         t.stop(worker, 6, "IO")
         t.mark("io-exit")
+    require(guard in t.observer.exits, "prepared-guard-exit")
     t.inspect()
     t.mark("inspect-ready", exit=6)
 
@@ -41,6 +44,7 @@ def claimed(t):
     old = t.epoch + 1
     worker = t.acquire(cuts=[t.cut("claimed", old, t.ids.attempt(0))])
     t.hit(worker)
+    t.observer.prepared(worker)
     t.check(t.authority, HISTORY[:2], [t.admission, old])
     t.mark("after-claim")
     t.kill(worker)
@@ -52,6 +56,7 @@ def claimed(t):
     worker = t.acquire(takeover=True, clock=clock, cuts=[
         t.cut("prepared", new), t.cut("wait-committed", new, t.ids.attempt(0, 2))])
     t.hit(worker, clock=clock)
+    t.observer.prepared(worker)
     prefix = HISTORY[:2] + ["ABANDONED"]
     t.check(t.authority, prefix, [t.admission, old, new])
     t.inspect()
@@ -91,6 +96,7 @@ def watch_blocked(t, worker):
 def lost_delivery(t, boundary):
     t.admit()
     (t.witness / "observe-header").touch(0o600)
+    t.observer.watch_input = boundary != "started"
     epoch = t.epoch + 1
     worker = t.acquire(cuts=[t.cut(boundary, epoch, t.ids.attempt(0))])
     t.hit(worker)
@@ -99,19 +105,26 @@ def lost_delivery(t, boundary):
     require(not (t.witness / "entries").stat().st_size, "entry-before-delivery")
     if boundary == "started":
         require(not t.observer.apps, "initialization-before-release")
-    if boundary == "mid-header":
-        t.observer.wait(lambda: (t.witness / "header").stat().st_size == 2, until(), "partial-header")
+        t.observer.prepared(worker)
+    else:
+        expected = b"\0\0" if boundary == "mid-header" else b""
+        t.observer.wait(lambda: (t.witness / "header").stat().st_size == 1, until(), "held-reader")
+        t.observer.delivery(expected)
     t.mark(t.trial)
     t.kill(worker)
     if boundary != "started":
         app, = t.observer.apps
         require(app.pid in t.observer.live and app.parent in t.observer.live
                 and os.getpgid(app.pid) == app.group == app.pid, "partial-group")
+        t.observer.delivery(expected)
         os.killpg(app.group, signal.SIGKILL)
         t.mark("kill-group")
     t.observer.wait(lambda: not t.observer.live, time.monotonic()+5, "guard-watchdog")
+    if boundary != "started":
+        t.observer.delivery(expected, final=True)
+        t.note("delivery", bytes=len(expected), ownerReaped=True, groupReaped=True)
     t.mark("confirm-exit")
-    require((t.witness / "header").read_bytes() == (b"\0\0" if boundary == "mid-header" else b""),
+    require((t.witness / "header").read_bytes() == (b"" if boundary == "started" else b"\x01"),
             "delivery-cut")
     t.interruption = boundary
     t.inspect()
@@ -192,11 +205,18 @@ def guard(t):
     stuck = helper and not withheld
     if stuck:
         child, = t.observer.helpers
-        t.observer.wait(lambda: app.parent in t.observer.exits, app.at+65, "group-watchdog")
+        # Trusted guard creation precedes release; app exec follows it.
+        # Use opposite endpoints for the two bounds, never a grace margin.
+        first = t.observer.fork_times[app.parent]
+        last = app.at
+        require(worker.ack <= first <= last and last-first < 5, "release-bracket")
+        t.observer.wait(lambda: app.parent in t.observer.exits, first+65, "group-watchdog")
         for p in (app, child):
-            require(60 <= t.observer.exit_times[p.pid] - app.at <= 65, "exercise-watchdog")
+            require(last+60 <= t.observer.exit_times[p.pid] <= first+65, "exercise-watchdog")
             t.observer.stopped(p, -9)
-        t.mark("watchdog", elapsedMs=int((t.observer.exit_times[app.pid]-app.at)*1000))
+        t.mark("watchdog", elapsedMs=int((t.observer.exit_times[app.pid]-last)*1000),
+               releaseBracketUs=int((last-first)*1e6)+1,
+               reapedByMs=int((t.observer.exit_times[app.parent]-first)*1000)+1)
         t.mark("confirm-exit")
     else:
         finish_app(t, app)
@@ -213,7 +233,7 @@ def guard(t):
 def delayed_reporter(t):
     old, app = held(t)
     successor = t.acquire(takeover=True)
-    t.history.authority(t.snapshot(), t.authority)
+    t.observe()
     t.mark("ack-winner")
     observe_blocked(t, successor, held=True)
     require(old.proc.returncode is None, "stale-owner-alive")
@@ -235,7 +255,10 @@ def stale_binding(t):
     t.mark("pause-reporter")
     worker.resume(now, inject=t.trial)
     t.hit(worker, clock=now)
-    t.mark("submit-stale", expectedHead=2 if t.trial == "stale-head" else 3)
+    require(worker.proc.returncode is None and not worker.err and worker.out == worker.line,
+            "stale-reporter-alive")
+    t.mark("submit-stale", expectedHead=2 if t.trial == "stale-head" else 3,
+           expectedEpoch=1 if t.trial == "stale-epoch" else 2, inject=t.trial)
     same(t.stable(), before, "stale-commit")
     t.inspect(before=before)
     require(contents(t.witness) == journals, "stale-journal")
@@ -256,15 +279,24 @@ def interrupted_drain(t):
         refuse_stale(t, action)
     drainer = t.command("drain", epoch=t.epoch)
     t.mark("request-drain")
-    expected = t.history.inspect(t.authority)
-    t.authority = auth(t.epoch, "DRAINING")
+    def read_drain():
+        snapshot = t.snapshot()
+        state = snapshot["authority"]["state"]
+        require(state in ("ACTIVE", "DRAINING"), "drain-progress")
+        unchanged = state == t.authority["state"]
+        t.authority = auth(t.epoch, state)
+        t.stable(snapshot=snapshot, held=True, stable=unchanged)
+        return canonical(t.history.inspect(t.authority))
+
     end = until()
     while True:
+        before = read_drain()
         view = t.call("inspect", end=end, caller_observes=True)
-        if view == t.history.inspect(t.authority):
-            same(view, t.history.inspect(t.authority), "draining")
+        after = read_drain()
+        require(canonical(view) in (before, after) and not drainer.out and not drainer.err
+                and drainer.proc.returncode is None, "drain-progress")
+        if view["authority"]["state"] == "DRAINING":
             break
-        same(view, expected, "drain-progress")
     t.stable(held=True)
     t.mark("inspect-draining")
     drainer.kill()
@@ -339,16 +371,38 @@ def fire_cut(t, *, after, live):
         t.mark("resume-takeover")
         worker = t.receipt(contender, "ack-takeover")
     else:
-        worker = t.acquire(takeover=True, clock=due+1)
+        cuts = [t.cut("takeover-acquired", new)] if live else []
+        worker = t.acquire(takeover=True, cuts=cuts, clock=due+1)
     if live:
-        t.history.authority(t.snapshot(), t.authority)
         if not after:
             t.mark("ack-winner")
+            t.hit(worker, clock=due+1, end=worker.begin+WATCHDOG)
+            t.mark("pause-winner")
+            # Only the authority changes. E must see the original head
+            # when it loses, not an already consumed timer.
+            unchanged = t.inspect(before=waiting(t, epoch))
+            same(unchanged, dict(snap, authority=unchanged["authority"]), "takeover-wait")
+            journals = contents(t.witness)
+        else:
+            t.observe()
         require(old.proc.returncode is None, "stale-owner-alive")
         old.resume(due)
         t.mark("resume-old" if after else "resume-loser")
         t.stop(old, 4, "STALE_EPOCH")
         t.mark("stale-exit", exit=4)
+        if not after:
+            same(t.inspect(), unchanged, "loser-mutation")
+            require(contents(t.witness) == journals and worker.proc.returncode is None and
+                    not worker.err and worker.out == worker.line, "loser-journal")
+            t.mark("check-wait", head=4, epoch=new, entries=1)
+            t.history.eligible = due+1
+            worker.resume(due+1)
+            t.mark("release-winner")
+            t.observer.wait(lambda: len(t.observer.apps) >= 2, worker.begin+WATCHDOG,
+                            "dispatch-watchdog")
+            launched = t.observer.apps[1]
+            require(worker.ack <= launched.at < worker.begin + t.ids.delay/1000, "original-dispatch")
+            t.note("takeover-dispatch", execAfterInvokeUs=int((launched.at-worker.begin)*1e6))
     if count in (6, 7):
         prefix = prefix + ["ABANDONED"]
         epochs.append(new)

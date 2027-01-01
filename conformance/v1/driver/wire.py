@@ -173,6 +173,18 @@ def good_wire(t):
     same(t.actions, WIRE["actions"], "wire-order")
 
 
+def shutdown(t, app):
+    # The writer is stopped before its first stdout byte can be seen.
+    # Bound even the reporter's exit by that conservative starting point.
+    obs = t.observer
+    first = obs.first_write[app.pid]
+    last = max(obs.exit_times[p.pid] for p in [app, *obs.helpers])
+    bound = WIRE["malformed"]["shutdown"]["wholeGroupMs"] / 1000
+    reaped = max(last, obs.exit_times[app.parent])
+    require(first <= last and reaped <= first+bound, "wire-shutdown")
+    t.note("whole-group-exit", elapsedUs=int((reaped-first)*1e6)+1)
+
+
 def hostile(t):
     name = t.trial
     expected = wire_bytes(name, t.path, t.ids.attempt(0))
@@ -185,6 +197,7 @@ def hostile(t):
         t.observer.check_stdout(m)
         code = WIRE["mapperFaults"]["trials"][name]["exit"]
         t.observer.stopped(m, code)
+        shutdown(t, m)
         require(not m.scratch.exists() and m.argv[1:] == [str(t.path)], "invalid-mapper")
         t.mapper_count = 1
         t.mark("start", exit=2, mapperExit=code, bytes=len(expected))
@@ -195,27 +208,22 @@ def hostile(t):
         return
     t.admit()
     t.observer.expect_stdout("activity", expected)
-    t.observer.watch_input = name == "effect-request"
+    t.observer.watch_input = name in ("effect-request", "effect-request-failed")
 
-    def effect_traffic(pid, number, args):
-        # The runtime may consult local services during process startup.
-        # Follow all descendants from launch; enforce the effect boundary
-        # from the activity's pre-userspace exec stop through worker exit.
-        if t.observer.apps:
-            no_requests(pid, number, args)
-
-    worker = t.acquire(audit=effect_traffic if t.observer.watch_input else None)
     failed = name in ("failed", "protocol-failed")
+    t.history.live_failure = not failed
+    t.history.variant = name
+    worker = t.acquire(audit=no_requests(t.observer) if t.observer.watch_input else None)
     target = "FAILED" if failed else "UNCERTAIN"
     result = t.progress(target, until())
     t.interruption = "wire"
-    t.history.live_failure = not failed
-    t.history.variant = name
     app, = t.observer.apps
     t.observer.check_stdout(app)
     recipe = WIRE["failures" if failed else "malformed"]
     code = recipe["exit"] if failed else recipe["trials"][name]["exit"]
     t.observer.stopped(app, code)
+    if not failed:
+        shutdown(t, app)
     if name == "helper":
         helper, = t.observer.helpers
         require(helper.parent == app.pid and t.observer.exits.get(helper.pid) == -9 and
@@ -225,12 +233,15 @@ def hostile(t):
     t.check(t.authority, HISTORY[:3]+["FAILED"] if failed else NEGATIVE,
             [t.admission]+[t.epoch]*3, [0])
     if t.observer.watch_input:
+        require(recipe["trials"][name]["writes"] == 1 and len(expected) <= 4096 and
+                t.observer.writes == [(len(expected), len(expected))], "effect-writes")
         traffic = (t.witness / "wire").read_bytes()
         t.observer.check_no_reply(app, traffic[:4+int.from_bytes(traffic[:4])])
         require(t.path.read_bytes() == MANIFEST["files"]["A"]["utf8"].encode()
                 and not t.other.exists() and not t.observer.helpers and not t.observer.cli,
                 "effect-side-effect")
-        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0)
+        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0,
+               writes=1, acceptedBytes=len(expected), exit=code)
     same(result, t.history.inspect(t.authority), "bad-wire-outcome")
     t.mark("inspect-failed" if failed else "inspect-blocked", bytes=len(expected), exit=code)
     t.output()
@@ -301,8 +312,8 @@ def mapper_checks(config):
                 code = t.observer.exits[mapper.pid]
                 if name == "timeout":
                     limit = spec["timeoutMs"] / 1000
-                    require(code < 0 and cmd.begin+limit <= t.observer.exit_times[mapper.pid]
-                            <= t.observer.exit_times[cmd.proc.pid] and limit-.05 <= elapsed < limit+1,
+                    require(code < 0 and mapper.at+limit <= t.observer.exit_times[mapper.pid]
+                            <= t.observer.exit_times[cmd.proc.pid] and elapsed < limit+1,
                             "mapper-timeout")
                 else:
                     require(code == (0 if t.history.prefix else 2) and elapsed < 5, "mapper-exit")

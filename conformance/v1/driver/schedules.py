@@ -80,6 +80,8 @@ def capture(t, worker, end):
         require(len(list(frames(raw))) == 2, "capture-count")
         # Never source a verifier submission from the independent I/O trace.
         require(raw == t.history.physical(t.observer, [0]), "capture-bytes")
+        transient = [path for path, (_, digest) in contents(t.root).items() if digest == header["sha256"]]
+        require(len(transient) == 1, "transcript-source")
         require(wall() < t.history.timer["dueAtUnixMs"], "capture-late")
         t.mark("capture-ack")
     except Exception:
@@ -90,9 +92,17 @@ def capture(t, worker, end):
     worker.resume(release=header["hit"])
     t.mark("release-capture")
     t.hit(worker, end=end)
-    require(not t.observer.apps[0].scratch.exists(), "scratch-cleanup")
+    cleanup(t, raw, transient[0])
     t.mark("cleanup-ack")
     return raw
+
+
+def cleanup(t, raw, previous=None):
+    require(not t.observer.apps[0].scratch.exists(), "scratch-cleanup")
+    files = contents(t.root)
+    digest = sha(raw)
+    require(previous not in files and all(value != digest and not path.endswith(".frames")
+            for path, (_, value) in files.items()), "transcript-cleanup")
 
 
 def first_worker(t, clock, collect):
@@ -119,6 +129,7 @@ def first_worker(t, clock, collect):
         result = t.progress("WAITING", end)
         waiting(t, t.epoch)
         same(result, t.history.inspect(t.authority), "waiting")
+        cleanup(t, t.history.physical(t.observer, [0]))
     scheduled = t.history.timer["scheduledAtUnixMs"]
     due = t.history.timer["dueAtUnixMs"]
     require(clock is not None or worker.unix_ms <= scheduled <= wall() < due, "wait-order")

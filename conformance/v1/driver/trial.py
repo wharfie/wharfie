@@ -1,15 +1,17 @@
 """Driver-owned staging, operator calls and stable three-view checkpoints."""
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import time
 
 from contract import (HERE, IDs, MANIFEST, MIB, SCHEDULES, WATCHDOG, canonical, decoded,
                       integer, measured, read, require, same, schedule, sha)
-from oracle import History, current, document, public
-from processes import Command, Observer, SETTING, until, wall
+from oracle import History, document, public
+from processes import Command, Observer, SETTING, until
 
 HISTORY = MANIFEST["history"]
 NEGATIVE = MANIFEST["negative"]["history"]
@@ -107,6 +109,9 @@ class Trial:
         self.ids = IDs(build.descriptor, name)
         self.history = History(self.ids, self.path, build.engine, build.schema)
         self.observer = Observer(self.stage / "handler", self.witness, build.locks["handler"]["sha256"])
+        self.observer.allow_cli = case == "cli-01"
+        self.observer.dispatch = self.dispatch
+        self.dispatched = set()
         self.case, self.trial = case, trial
         self.log = []
         self.archive = []  # exact private calls; only `log` is exported
@@ -199,11 +204,11 @@ class Trial:
                    and (kwargs.get("overrides") or {}).get("WHARFIE_DATA_ROOT", str(self.root))
                    == str(self.root))
         if bracket:
-            self.history.authority(self.snapshot(), self.authority)
+            self.observe(stable=True)
         cmd = self.command(op, **kwargs)
         reply = self.finish(cmd, expected=expected, error=error, end=end, output=op == "output")
         if bracket:
-            self.history.authority(self.snapshot(), self.authority)
+            self.observe(stable=True)
         if op == "start":
             self.mapper_count += 1
             require(len(self.observer.mappers) == self.mapper_count, "map-once")
@@ -214,15 +219,39 @@ class Trial:
         return reply
 
     def snapshot(self, env=None):
-        cmd = Command(self.observer, [self.build.reader], env or self.env, limit=16*MIB)
-        status, raw, err = cmd.finish(cmd.begin + WATCHDOG)
+        self.observer.release_dispatch()
+        require(not self.observer.reading, "overlapping-read")
+        self.observer.reading = True
+        try:
+            cmd = Command(self.observer, [self.build.reader], env or self.env, limit=16*MIB)
+            status, raw, err = cmd.finish(cmd.begin + WATCHDOG)
+        finally:
+            self.observer.reading = False
         require(status == 0 and not err, "reader")
         return decoded(raw)
 
+    def observe(self, *, stable=False, env=None):
+        snapshot = self.snapshot(env)
+        self.history.observe(snapshot, self.authority, stable=stable)
+        return snapshot
+
+    def dispatch(self, app, worker):
+        # The handler is still at its exec stop, even on a separate
+        # fire/claim/start implementation and on uninstrumented release.
+        require(worker.epoch == self.epoch and worker.line == worker.out, "dispatch-owner")
+        self.observe()
+        last = self.history.prefix[-1]
+        require(last["type"] == "STARTED" and last["epoch"] == worker.epoch, "dispatch-start")
+        attempt = last["body"]["attemptId"]
+        require(attempt not in self.dispatched, "duplicate-release")
+        self.dispatched.add(attempt)
+        self.note("dispatch", head=len(self.history.prefix), epoch=worker.epoch,
+                  afterAckUs=int((app.at-worker.ack)*1e6))
+
     def check(self, authority=None, history=(), epochs=(), indices=(), *, held=False,
-              killed=False, snapshot=None):
+              killed=False, snapshot=None, stable=False):
         snap = self.snapshot() if snapshot is None else snapshot
-        self.history.check(snap, authority, history, epochs)
+        self.history.check(snap, authority, history, epochs, stable=stable)
         self.history.physical(self.observer, indices, held=held, killed=killed,
                               interruption=self.interruption)
         require(self.mapper_count == len(self.observer.mappers), "unexpected-mapper")
@@ -267,12 +296,12 @@ class Trial:
         self.stable()
         self.mark(label)
 
-    def stable(self, **kwargs):
+    def stable(self, *, stable=True, **kwargs):
         if self.history.current["status"] == "UNCERTAIN" and not kwargs.get("held"):
             kwargs["killed"] = True
         starts = [e["stepIndex"] for e in self.history.prefix if e["type"] == "STARTED"]
         return self.check(self.authority, [e["type"] for e in self.history.prefix],
-                          self.history.epochs, starts, **kwargs)
+                          self.history.epochs, starts, stable=stable, **kwargs)
 
     def acquire(self, *, takeover=False, cuts=(), clock=None, offer=(), audit=None):
         op = "takeover" if takeover else "worker"
@@ -280,17 +309,22 @@ class Trial:
         return self.receipt(worker, op)
 
     def receipt(self, worker, op):
-        self.observer.wait(lambda: b"\n" in worker.out or worker.out_end, worker.begin+WATCHDOG)
-        worker.ack = time.monotonic()
-        worker.receipt_ms = wall()
-        require(worker.proc.returncode is None, "acquisition-alive")
-        self.epoch += 1
-        self.authority = auth(self.epoch)
-        line = bytes(worker.out)
-        same(self.read_public(worker, line), document("worker", epoch=self.epoch), "worker-epoch")
-        worker.line = line
-        self.history.authority(self.snapshot(), self.authority)
-        self.mark(op, epoch=self.epoch, bracket=[worker.unix_ms, worker.receipt_ms])
+        def acquired(command):
+            require(command.proc.returncode is None, "acquisition-alive")
+            command.line = bytes(command.out)
+            command.epoch = self.epoch + 1
+            same(self.read_public(command, command.line), document("worker", epoch=command.epoch),
+                 "worker-epoch")
+            self.epoch = command.epoch
+            self.authority = auth(self.epoch)
+            command.on_clock = lambda value: self.history.bind_clock(command.epoch, value)
+            command.on_clock(command.clock)
+            self.mark(op, epoch=self.epoch, bracket=[command.unix_ms, command.receipt_ms])
+
+        worker.on_receipt = acquired
+        self.observer.wait(lambda: worker.ack is not None or worker.out_end, worker.begin+WATCHDOG)
+        require(worker.ack is not None and worker.proc.returncode is None, "acquisition-alive")
+        self.observe()
         return worker
 
     def stop(self, worker, code, error=None):
@@ -308,7 +342,7 @@ class Trial:
         same(self.call("drain", epoch=self.epoch), document("drain", epoch=self.epoch), "drain")
         self.stop(worker, 0)
         self.authority = auth(self.epoch, "IDLE")
-        self.stable()
+        self.stable(stable=False)
         require(not self.observer.live, "surviving-process")
         self.mark("drain", epoch=self.epoch)
 
@@ -333,28 +367,22 @@ class Trial:
         return after
 
     def progress(self, target, end, *, after_fire=False):
-        allowed = {"WAITING": [("READY", 0), ("CLAIMED", 0), ("STARTED", 0)],
-                   "COMPLETED": [("WAITING", 1), ("READY", 2), ("CLAIMED", 2), ("STARTED", 2)],
-                   "UNCERTAIN": ([("READY", 0), ("CLAIMED", 0), ("STARTED", 0)]
-                                 if self.history.current["status"] == "READY" else
-                                 [("STARTED", 2 if self.history.timer else 0)]),
-                   "FAILED": [("READY", 0), ("CLAIMED", 0), ("STARTED", 0)]}[target]
-        last = -1
         while True:
-            result = self.call("inspect", end=end)
+            self.observe()
+            self.observer.release_dispatch()
+            lower = len(self.history.prefix)
+            result = self.call("inspect", end=end, caller_observes=True)
+            self.observe()
             status = result["current"]["status"]
+            require(not (after_fire and status == "WAITING"), "committed-fire")
+            # Only a whole committed prefix between the reads is possible.
+            # A co-committed claim cannot be inspected on its own. The
+            # pre-read includes every dispatch observed before invocation.
+            require(any(n >= lower and canonical(result) == canonical(view)
+                        for n, view in self.history.views), "poll-projection")
             if status == target:
                 return result
-            require(not (after_fire and status == "WAITING"), "committed-fire")
-            rank = next((n for n, pair in enumerate(allowed) if status == pair[0]), None)
-            require(rank is not None and rank >= last, "poll-projection")
-            last = rank
-            timer = None
-            if status == "WAITING":
-                timer = self.history.inspect(self.authority)["timer"]
-                same(result["timer"], timer, "original-due")
-            same(result, document("inspect", scope=self.ids.scope, authority=self.authority,
-                                  current=current(*allowed[rank]), timer=timer), "inspect-progress")
+            require(status not in ("COMPLETED", "FAILED", "UNCERTAIN"), "poll-terminal")
             time.sleep(.02)
 
     def output(self):
@@ -385,10 +413,60 @@ class Trial:
 
 
 def contents(root):
-    """Private comparison, including unreferenced files. Never follow a link."""
+    """Bound the whole private comparison, including unreferenced files."""
     entries = {}
-    for path in root.rglob("*"):
-        require(not path.is_symlink() and (path.is_file() or path.is_dir()), "root-membership")
-        entries[str(path.relative_to(root))] = (path.stat().st_mode, None if path.is_dir()
-                                               else sha(path.read_bytes()))
+    remaining = 512*MIB
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+
+    def visit(directory, prefix, depth):
+        nonlocal remaining
+        require(depth <= 32, "root-depth")
+        with os.scandir(directory) as listing:
+            for item in listing:
+                require(len(entries) < 4096, "root-count")
+                name = prefix + item.name
+                info = item.stat(follow_symlinks=False)
+                folder = stat.S_ISDIR(info.st_mode)
+                require(folder or stat.S_ISREG(info.st_mode), "root-membership")
+                fd = os.open(item.name, flags | (os.O_DIRECTORY if folder else 0), dir_fd=directory)
+                try:
+                    require(os.path.samestat(info, os.fstat(fd)), "root-replaced")
+                    if folder:
+                        entries[name] = (info.st_mode, None)
+                        visit(fd, name+"/", depth+1)
+                    else:
+                        remaining -= info.st_size
+                        require(remaining >= 0, "root-bytes")
+                        digest = hashlib.sha256()
+                        left = info.st_size
+                        while left:
+                            chunk = os.read(fd, min(left, 65536))
+                            require(chunk, "root-short-read")
+                            left -= len(chunk)
+                            digest.update(chunk)
+                        require(not os.read(fd, 1), "root-growth")
+                        entries[name] = (info.st_mode, digest.hexdigest())
+                finally:
+                    os.close(fd)
+
+    fd = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        visit(fd, "", 0)
+    finally:
+        os.close(fd)
     return entries
+
+
+def layout(files):
+    """Structure and multiplicity for one build; names may be root-specific."""
+    children = {"": []}
+    for path, (mode, digest) in files.items():
+        children[path.rpartition("/")[0]].append((mode, path))
+        if digest is None:
+            children[path] = []
+
+    def shape(path):
+        return tuple(sorted((mode, shape(key) if key in children else ())
+                            for mode, key in children[path]))
+
+    return shape("")

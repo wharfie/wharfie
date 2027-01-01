@@ -144,7 +144,7 @@ func terminal(id string, result any) []byte {
 		doc["attemptId"] = "wla_kCO8msYh1a2x1G5IofEFtGROAS0Ro77QCD2YtF81xJI"
 	case "effect":
 		doc["type"] = "effect"
-	case "effect-request":
+	case "effect-request", "effect-request-failed":
 		request := map[string]any{
 			"protocol": "wharfie.activity", "protocolVersion": 1,
 			"type": "effect-request", "attemptId": id, "sequence": 1,
@@ -152,6 +152,11 @@ func terminal(id string, result any) []byte {
 			"input": map[string]any{}, "requestedReplayProperties": []string{"idempotent"},
 		}
 		doc["sequence"] = 2
+		if variant == "effect-request-failed" {
+			delete(doc, "result")
+			doc["type"] = "failed"
+			doc["error"] = map[string]any{"code": "probe", "name": "Probe", "message": "failed", "details": map[string]any{}}
+		}
 		return append(frame(request), frame(doc)...)
 	case "sequence-gap":
 		doc["sequence"] = 2
@@ -166,13 +171,16 @@ func terminal(id string, result any) []byte {
 }
 
 func activity() {
-	var header [4]byte
-	_, err := io.ReadFull(os.Stdin, header[:2])
-	require(err == nil)
 	if gate("observe-header") {
-		journal("header", header[:2])
+		// Do not consume even one byte. The external observer measures the
+		// original delivery channel through worker death and group teardown.
+		journal("header", []byte{1})
+		for {
+			time.Sleep(time.Second)
+		}
 	}
-	_, err = io.ReadFull(os.Stdin, header[2:])
+	var header [4]byte
+	_, err := io.ReadFull(os.Stdin, header[:])
 	size := binary.BigEndian.Uint32(header[:])
 	require(err == nil && size > 0 && size <= 1<<20)
 	body := make([]byte, size)
@@ -251,10 +259,13 @@ func activity() {
 			}
 		}
 		remainder(reply[5:])
+		journal("wire", reply)
 	} else {
+		// Finish the synced fixture journal before sending. The independent
+		// observer still requires the actual accepted write, EOF and exit.
+		journal("wire", reply)
 		send(reply)
 	}
-	journal("wire", reply)
 	if variant == "bad-exit" {
 		os.Exit(1)
 	}

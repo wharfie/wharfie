@@ -22,8 +22,8 @@ operator, process, Activity Protocol, test observation and
 [verification-only](observations.md#verification-only-v1) formats
 independently. Pin the Git commit and `caseBundleSha256`. The
 [Actions snapshot](../../.github/workflows/portable-contract.yml) reports
-`Case bundle SHA-256 (31 files)`: exactly the registry's 13 `suiteFiles`
-(including the registry itself) plus all 18 tracked files recursively in
+`Case bundle SHA-256 (32 files)`: exactly the registry's 13 `suiteFiles`
+(including the registry itself) plus all 19 tracked files recursively in
 `vectors/`. No other inputs: `guest/`, `qualification/`, driver, witness
 and tooling bytes are independently versioned. In ascending
 unsigned UTF-8 path-byte order relative to `conformance/v1/`, concatenate
@@ -70,11 +70,12 @@ Expand the [trial matrix](trials.json) before running a candidate.
   order. In any action list expand each `@name` in place from `sequences`
   recursively. Unknown or cyclic references fail. Arm the named cut
   **before** the triggering action. `probes` pins the ordered-list
-  descriptor mutations, [identity and revision inputs](#identity-01),
+  descriptor mutations, [codec inputs and replies](#codec-01),
+  [identity and revision inputs](#identity-01),
   [usage and mapper inputs](interfaces.md#usage-01),
   [consent argv](interfaces.md#root-01-and-consent-01),
   [drain refusals](timer-replay-01.md#admission-01-and-drain-01),
-  [stale head](timer-replay-01.md#timer-consumed-01-and-stale-owner-01) and
+  [stale bindings and takeover](timer-replay-01.md#timer-consumed-01-and-stale-owner-01) and
   [wire recipes](interfaces.md#wire-01).
   Other trials follow the [timer manifest](timer-replay-01.json) or
   the single-probe recipes under the corresponding case heading.
@@ -82,9 +83,9 @@ Expand the [trial matrix](trials.json) before running a candidate.
   No engine supplies another's transitions or reference answers.
 
 `counts` is a cross-check per engine, target and seed. PRs require 20
-cases: **127 release + 179 instrumented = 306** cells per engine (612
-across both). With promotion require 21 cases: **129 + 184 = 313** per
-engine (626 across both). Separately require **22** control cells per
+cases: **129 release + 183 instrumented = 312** cells per engine (624
+across both). With promotion require 21 cases: **131 + 188 = 319** per
+engine (638 across both). Separately require **22** control cells per
 seed: nine valid orderings and thirteen named mutant assertions. Every
 subprobe of a cell must pass, including all three `projection-drift`
 mutations, both `reset-dispatch` inputs and both legs of each successful
@@ -117,10 +118,15 @@ learn an expected schedule, variant or revision from results.
 1. Partition that inventory into nonempty disjoint sets by trusted staged
    input variant, common compiled handler and authored delay. A staged
    variant pins the intended descriptor and source locks for each build.
-   A deliberately locked wire or timeout handler is itself a primary
-   variant. Separate it from the ordinary witness, and `timer-replay-60`
-   from the 2000 ms plan. Promotion adds the 60000 ms trials; it does not
-   relabel the original trials.
+   Use the `stagedVariant` mapping: for `wire-01`, `trial` means the exact
+   trial name. Lock each of the 24 handlers separately, including
+   `effect-request` and `effect-request-failed`. Each has one release and
+   one instrumented cell per engine, as does `mapper-timeout` for
+   `mapper-01/timeout`. Everything else uses `ordinary`: 104 release and
+   158 instrumented cells at 2000 ms, including the codec and stale-owner
+   trials. That gives 26 PR partitions. Promotion adds one `ordinary`
+   partition for `timer-replay-60` (2 release and 5 instrumented cells at
+   60000 ms); it does not relabel the original trials.
 2. Use one inventory, candidate and results stream per partition. Require
    a unique `inventorySha256` for each exact inventory and one common
    `handlerSha256` within it. Across **all** partitions require the same
@@ -135,7 +141,11 @@ learn an expected schedule, variant or revision from results.
    and changes, including substituted bytes, invalid declarations,
    foreign stores and corrupt copies. For example, `root-01/other-revision`
    keeps the original 2000 ms binding and checks the 60000 ms probe and Q
-   separately. Synthetic vector inputs never replace the build identity.
+   separately. Codec literals, the trailing document and private decoder
+   calls are probe inputs within their cells. Check each exact descriptor
+   pin, raw input and response separately. These subprobes do not split
+   the ordinary partition. Synthetic vector inputs never replace the
+   build identity.
 4. **Before invoking the comparator**, verify trusted producer and artifact
    provenance, exact trial inputs, primary revisions and partition assignment
    for **both engines**. Check every partition against its expected members
@@ -223,29 +233,71 @@ shortest decimal, fixed for nonzero magnitudes in [1e−6, 1e21), otherwise
 lowercase `e`, signed exponent without padding. The unsafe-integer rule
 applies before formatting, including `1e20` and `1e21`.
 
-Feed [order.raw](vectors/order.raw) and [escapes.raw](vectors/escapes.raw)
-as written. Their canonical answers are lines 12 and 13 of
-[canonical.raw](vectors/canonical.raw): `2` before `10`, U+10000 before
-U+E000, shortest control escapes, escaped backslash and literal U+2028.
-Split only on byte `0a`. Feed **every** [reject file](vectors/reject)
-as bytes; each must fail decoding, not merely the surrounding schema.
+Use `probes["codec-01"]` in [schedules](schedules.json). Keep each raw
+file byte-for-byte, including its final LF. Split the fixed answers in
+[canonical.raw](vectors/canonical.raw) only on byte `0a`; exclude that
+delimiter from the answer.
+
+| Trial | Inputs in order | Required canonical bytes |
+| --- | --- | --- |
+| `order` | [order.raw](vectors/order.raw) | Line 12: `2` before `10`, U+10000 before U+E000. |
+| `order-equivalent` | [order-equivalent.raw](vectors/order-equivalent.raw), then the separate literal `[1.0,1e2,1.50]` without LF | The **same line 12**, then `[1,100,1.5]`. |
+| `escapes` | [escapes.raw](vectors/escapes.raw) | Line 13: shortest control escapes, escaped backslash and literal U+2028. |
+
+`order-equivalent.raw` changes only `0.1`, `1e-7`, `0.000001` and
+`9007199254740991` to `0.10`, `10e-8`, `1.00e-6` and
+`9007199254740991.0`, respectively. Normalization must preserve each
+decimal value. This adds no identity row: still require all 13 exact
+[canonical bytes, digest and ID triples](#identity-trial-anchors).
+
+Feed **all 14** [reject files](vectors/reject) as bytes; each must fail
+decoding, not merely the surrounding schema.
 Reject both [exponent.raw](vectors/reject/exponent.raw) (`1e20` + LF)
 and [exponent-upper.raw](vectors/reject/exponent-upper.raw) (`1e21` + LF)
 on both builds, below and at the formatting threshold respectively.
 `utf8.raw` is hex `22 c3 28 22 0a`, `bom.raw` starts `ef bb bf`, and
-`1e-400` cannot silently become zero. For the public probe replace
-capture's selector with `{"kind":"literal","value":null}` and substitute
-the raw bytes verbatim for `null` (also try the BOM at document start).
-Expect `DESCRIPTOR` for each negative and `NOT_FOUND` for each positive
-as in descriptor-01. No parse and re-encode, replacement character or
-secret-bearing parser diagnostic.
+`1e-400` cannot silently become zero.
+
+**Public, both builds.** For each input above, including the extra literal,
+replace capture's selector with `{"kind":"literal","value":null}` and
+substitute the input bytes verbatim for `null`. Also try the BOM at document
+start. Independently [pin](interfaces.md#private-staging) each complete
+descriptor and `inspect` the absent run. Require empty stdout and precisely
+`NOT_FOUND` + LF (exit 3) for each positive or `DESCRIPTOR` + LF (exit 2)
+for each negative on stderr, with [unchanged state](interfaces.md#usage-01).
+No parse and re-encode, replacement character or private diagnostic.
+
+In `trailing`, after the [embedded `{}[]` + LF](vectors/reject/trailing.raw),
+also take the **whole valid canonical staged descriptor** from
+`descriptor-01/valid`, including real locks and its original selector.
+The prefix alone reaches `NOT_FOUND`. Append exactly `[]` (hex `5b5d`),
+no separator or LF. Pin SHA-256 of the **concatenation**, then inspect.
+Require the same `DESCRIPTOR` refusal before app or store access. This
+isolates trailing data after a valid top-level object; a stale pin or an
+invalid first object cannot prove it.
+
+**Instrumented only, in addition to public probes.** Invoke the engine's
+real decoder and canonical encoder before role or descriptor checks via
+the private `canonical` probe. Send a single four-byte unsigned big-endian
+length, exactly that many raw bytes, then EOF. No trial name or expected
+answer. Bound each request and reply body to 1..1,048,576 bytes.
+
+* For each of the four positive inputs in the table require exit 0, empty
+  stderr and stdout exactly one identically framed **canonical** UTF-8
+  answer without LF, then EOF. Compare length and bytes, not parsed
+  equality, a digest, shape or acceptance alone.
+* For every raw negative and the complete descriptor with `[]` appended
+  require exit 2, both streams empty. Include these calls and both public
+  `trailing` checks in the respective existing cells. Neither a missing
+  reply on success nor an unrelated probe failure counts.
 
 M1 includes the following generated depth probes. For `authored-n` put
 `0` inside n nested arrays as the literal above. At 63 and 64 accept;
 at 65 refuse `DESCRIPTOR`. For `document-n` send the same n nested
-arrays around `0` directly through the framed body decoder, **before**
-role/schema checks and without the authored bound. Accept depths 127
-and 128, reject 129. No expanded fixture in Git.
+arrays around `0` directly through the instrumented `decode` probe,
+**before** role/schema checks and without the authored bound. Use the
+same input framing, empty streams; accept depths 127 and 128 (exit 0),
+reject 129 (exit 2). No expanded fixture in Git.
 
 ## Identity-01
 

@@ -8,7 +8,7 @@ import shutil
 from boundaries import replace
 from contract import IDs, SCHEDULES, TRIALS, actions, canonical, decoded, require, same, sha
 from processes import until
-from trial import build, contents, create, fresh
+from trial import build, contents, create, fresh, layout
 
 
 def refused(t, root):
@@ -33,7 +33,7 @@ def race(t, other):
     with fresh(t.build, t.case, t.trial) as alone:
         alone.admit()
         alone.inspect()
-        membership = {path: mode for path, (mode, _) in contents(alone.root).items()}
+        membership = layout(contents(alone.root))
         require(membership, "empty-publication")
     t.write("A")
     other.path = t.path
@@ -57,8 +57,10 @@ def race(t, other):
             return False
 
         winner = t.command("start")
+        t.observer.racers[winner.proc.pid] = str(t.path)
         t.observer.wait(lambda: queued(winner), until(), "first-waiter")
         loser = other.command("start")
+        t.observer.racers[loser.proc.pid] = str(other.path)
         t.observer.wait(lambda: queued(loser), until(), "second-waiter")
         require(queued(winner) and not any(t.root.iterdir()), "publication-before-lock")
         t.mark("queued-both")
@@ -67,16 +69,20 @@ def race(t, other):
         other.observer = observer
     answer = t.finish(winner)
     other.finish(loser, expected=5, error="WRONG_STORE")
+    t.observer.mapped_by(winner, t.path)
     t.mapper_count = len(t.observer.mappers)
+    if t.mapper_count == 2:
+        t.observer.mapped_by(loser, other.path)
     require(sum(m.argv[0] == str(t.stage/"handler") for m in t.observer.mappers) == 1
             and 1 <= t.mapper_count <= 2, "race-mappers")
     t.admitted(answer)
     t.inspect()
-    require(membership == {path: mode for path, (mode, _) in contents(t.root).items()},
-            "publication-membership")
+    final = contents(t.root)
+    require(membership == layout(final), "publication-membership")
     refused(other, t.root)
+    t.stable()
     t.mark("one-winner", contender=other.build.engine, payload=other.build.locks["engine"],
-           members=len(membership))
+           members=len(final))
 
 
 def contender(config, inputs):

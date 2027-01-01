@@ -2,9 +2,10 @@
 from copy import deepcopy
 import os
 
-from contract import SCHEDULES, SUITE, TRIALS, WATCHDOG, canonical, measured, require, same, sha
+from contract import MIB, SCHEDULES, SUITE, TRIALS, WATCHDOG, canonical, measured, require, same, sha
 from oracle import current, document
-from trial import HISTORY, auth, contents, create, fresh
+from processes import Command, unresolved
+from trial import HISTORY, auth, contents, create, fresh, layout
 
 
 def declarations(template):
@@ -68,19 +69,53 @@ def declarations(template):
         yield change, canonical(doc), code, reason
 
 
-def literals(template):
+def codec_inputs(template):
+    spec = SCHEDULES["probes"]["codec-01"]
+    lines = (SUITE / spec["canonical"]["answers"]).read_bytes().split(b"\n")
     doc = deepcopy(template)
     doc["contract"]["workflows"]["check"]["steps"][0]["input"] = dict(kind="literal", value=None)
     before, after = canonical(doc).split(b"null")
     for trial in TRIALS["cases"]["codec-01"]["both"]:
-        good = trial in ("order", "escapes", "authored-63", "authored-64")
+        line = spec["canonical"]["lines"].get(trial)
         if trial.startswith("authored-"):
             n = int(trial[-2:])
             value = b"[" * n + b"0" + b"]" * n
+            yield trial, [(before+value+after, n <= 64, None, None)]
+            continue
+        if line:
+            value = (SUITE / "vectors" / (trial + ".raw")).read_bytes()
+            answer = lines[line-1]
         else:
-            folder = "vectors" if good else "vectors/reject"
-            value = (SUITE / folder / (trial + ".raw")).read_bytes()
-        yield trial, before + value + after, 3 if good else 2, "NOT_FOUND" if good else "DESCRIPTOR"
+            value = (SUITE / spec["canonical"]["reject"] / (trial + ".raw")).read_bytes()
+            answer = None
+        inputs = [(before+value+after, bool(line), value, answer)]
+        if trial == "order-equivalent":
+            extra = spec[trial]["extraLiteral"]
+            literal = extra["inputUtf8"].encode()
+            inputs.append((before+literal+after, True, literal, extra["canonicalUtf8"].encode()))
+        elif trial == "bom":
+            inputs.append((b"\xef\xbb\xbf"+canonical(template), False, None, None))
+        elif trial == "trailing":
+            trailing = canonical(template) + bytes.fromhex(spec[trial]["extraDocument"]["suffixHex"])
+            inputs.append((trailing, False, trailing, None))
+        yield trial, inputs
+
+
+def private_codec(t, raw, answer):
+    def frame(body):
+        require(1 <= len(body) <= MIB, "canonical-length")
+        return len(body).to_bytes(4) + body
+
+    expected = (2, b"", b"") if answer is None else (0, frame(answer), b"")
+    before = contents(t.root), contents(t.witness), len(t.observer.execs)
+    cmd = Command(t.observer, [t.build.probe, "canonical"], t.env, data=frame(raw), limit=MIB+4)
+    require(cmd.finish(cmd.begin+WATCHDOG) == expected and not cmd.input, "canonical-transport")
+    require(before == (contents(t.root), contents(t.witness), len(t.observer.execs)-1),
+            "canonical-effects")
+    t.binding.setdefault("canonical", []).append(dict(
+        inputSha256=sha(raw), inputBytes=len(raw), exit=expected[0],
+        stdoutBytes=len(expected[1]), stdoutSha256=sha(expected[1])))
+    t.note("canonical", bytes=len(raw), exit=expected[0])
 
 
 def replace(path, data):
@@ -91,13 +126,17 @@ def replace(path, data):
 
 
 def stage_checks(config):
-    for case, generate in [("descriptor-01", declarations), ("codec-01", literals)]:
-        for change, raw, code, reason in generate(config.descriptor):
-            with fresh(config, case, change) as t:
-                inspect_stage(t, raw, code, reason)
-                if change == "bom":
-                    inspect_stage(t, b"\xef\xbb\xbf" + canonical(config.descriptor), 2, "DESCRIPTOR")
-                yield t.trace()
+    for change, raw, code, reason in declarations(config.descriptor):
+        with fresh(config, "descriptor-01", change) as t:
+            inspect_stage(t, raw, code, reason)
+            yield t.trace()
+    for trial, inputs in codec_inputs(config.descriptor):
+        with fresh(config, "codec-01", trial) as t:
+            for descriptor, good, raw, answer in inputs:
+                inspect_stage(t, descriptor, 3 if good else 2, "NOT_FOUND" if good else "DESCRIPTOR")
+                if not config.release and raw is not None:
+                    private_codec(t, raw, answer)
+            yield t.trace()
     with fresh(config, "cli-01", "passthrough") as t:
         cmd = t.command("cli", argv=["ctl", "", "--"], data=b"ping\n")
         result = cmd.finish()
@@ -157,7 +196,8 @@ def usage_checks(config):
         with fresh(config, "usage-01", trial) as t:
             before = t.check(), contents(t.root), contents(t.witness)
             tokens = dict(N=t.ids.name, P=str(t.path))
-            t.call("usage", argv=[tokens.get(a, a) for a in args], expected=2, error=probes["refusal"])
+            t.call("usage", argv=[tokens.get(a, a) for a in args], expected=2, error=probes["refusal"],
+                   audit=unresolved(t.descriptor, t.root, "usage-resolution"))
             t.mark("invoke", exit=2)
             require((t.check(), contents(t.root), contents(t.witness)) == before
                     and not t.observer.cli, "usage-mutation")
@@ -205,10 +245,8 @@ def race(t, conflict, *, peer_first=None):
              "race-creation")
     require(len(creates) == 1, "one-creation")
     require(len(t.observer.mappers) == 2 and not t.observer.racers, "race-map-once")
-    for mapper in t.observer.mappers:
-        t.observer.stopped(mapper, 0)
-        require(t.observer.mapped[mapper.pid] == b"", "mapper-reply")
-        require(not mapper.scratch.exists(), "mapper-cleanup")
+    for command, path in zip(commands, paths, strict=True):
+        t.observer.mapped_by(command, path)
     t.mapper_count = 2
     winner = creates[0]
     if peer_first is not None:
@@ -228,6 +266,11 @@ def race(t, conflict, *, peer_first=None):
 
 
 def admission(t, after, root):
+    if root:
+        with fresh(t.build, t.case, t.trial) as reference:
+            reference.admit()
+            membership = layout(contents(reference.root))
+            require(membership, "empty-publication")
     t.write("A", record=False)
     cut = ("root-before-publication", "root-published")[after] if root else (
         "admission-before-commit", "admission-committed")[after]
@@ -239,6 +282,7 @@ def admission(t, after, root):
     t.mark("start-to-cut")
     cmd.kill()
     t.finish(cmd, expected=-9)
+    t.observer.mapped_by(cmd, t.path)
     t.mapper_count = 1
     t.mark("kill-submitter")
     if after and not root:
@@ -250,19 +294,24 @@ def admission(t, after, root):
         t.replay()
         t.conflict()
     else:
+        files = contents(t.root)
         snapshot = t.snapshot()
         require(snapshot["store"] in (None, t.history.store), "admission-store")
-        if root and after:
-            same(snapshot["store"], t.history.store, "root-published")
+        if root:
+            same(snapshot["store"], t.history.store if after else None, "root-published")
+            require(not after or files, "empty-publication")
         same(snapshot, dict(store=snapshot["store"], observationVersion=1, authority=None,
                             runs=[], work=[], holds=[]), "admission-rollback")
         t.call("inspect", expected=3, error="NOT_FOUND")
         same(t.snapshot(), snapshot, "admission-read")
+        require(contents(t.root) == files, "admission-read-mutation")
         t.history.physical(t.observer, [])
         t.mark("inspect-missing")
         if not root:
             t.select_other()
         t.admitted(t.call("start"))
+        if root:
+            require(layout(contents(t.root)) == membership, "publication-membership")
         t.mark("start" if root else "start-Q")
         if not root:
             t.replay("replay-Q")

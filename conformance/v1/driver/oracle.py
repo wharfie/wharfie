@@ -5,6 +5,7 @@ import unicodedata
 
 from contract import (CALLER, MIB, SCHEDULES, STEPS, VECTORS, canonical, coordinates, decoded,
                       fingerprint, frames, integer, packed, require, same, sha)
+from continuity import check_observation
 
 PROBE_ERROR = dict(code="probe", name="Probe", message="failed", details={})
 
@@ -34,11 +35,19 @@ def wire_bytes(trial, path, attempt):
     if "hex" in fault:
         return bytes.fromhex(fault["hex"])
     prefix = b""
-    if trial == "effect-request":
+    if trial in ("effect-request", "effect-request-failed"):
         prefix = packed(dict(fault["prependBody"], attemptId=attempt))
         require(prefix[:4] == b"\x00\x00\x01\x0b", "effect-request-length")
-    return (prefix + b"".join(packed({**base, **change}) for change in fault["frames"])
-            + bytes.fromhex(fault.get("suffixHex", "")))
+        if trial == "effect-request-failed":
+            require(fault["base"] == "failed", "effect-request-base")
+            same(wire["failures"]["error"], PROBE_ERROR, "effect-error")
+            del base["result"]
+            base.update(type="failed", error=PROBE_ERROR)
+    suffix = b"".join(packed({**base, **change}) for change in fault["frames"])
+    if trial == "effect-request-failed":
+        require(suffix[:4] == b"\x00\x00\x00\xd6" and len(prefix+suffix) == 489,
+                "effect-failed-length")
+    return prefix + suffix + bytes.fromhex(fault.get("suffixHex", ""))
 
 
 def current(status, index):
@@ -105,6 +114,24 @@ class History:
         self.variant = None
         self.live_failure = False
         self.sessions = {}
+        self.clocks = {}
+        self.anchor = None
+
+    def bind_clock(self, epoch, value):
+        if value is not None:
+            self.clocks.setdefault(epoch, {})[len(self.prefix)+1] = value
+
+    def observe(self, snapshot, authority, *, stable=False):
+        """Fold a read that may have advanced since the preceding public call."""
+        require(type(snapshot["runs"]) is list and len(snapshot["runs"]) == 1, "run-membership")
+        events = snapshot["runs"][0]["events"]
+        require(type(events) is list and events and
+                all(e["sequence"] == n for n, e in enumerate(events, 1)), "history-order")
+        kinds = [e["type"] for e in events]
+        epochs = self.epochs + [authority["epoch"]] * (len(events)-len(self.prefix))
+        if stable:
+            same(kinds, [e["type"] for e in self.prefix], "stable-head")
+        self.check(snapshot, authority, kinds, epochs, stable=stable)
 
     def authority(self, snapshot, public):
         stored = snapshot["authority"]
@@ -134,13 +161,13 @@ class History:
                  [self.admission, self.admission_session], "projection")
         return expected
 
-    def check(self, snapshot, authority, history, epochs):
+    def check(self, snapshot, authority, history, epochs, *, stable=False):
         ids = self.ids
         if not history:
             same(snapshot, dict(observationVersion=1, store=None, authority=None,
                                 runs=[], work=[], holds=[]), "absent")
             return
-        require(len(snapshot["runs"]) == 1, "run-membership")
+        require(type(snapshot["runs"]) is list and len(snapshot["runs"]) == 1, "run-membership")
         run = snapshot["runs"][0]
         events = run["events"]
         same([e["type"] for e in events], history, "history-order")
@@ -160,6 +187,7 @@ class History:
         timer, attempts, invocations, outputs = None, [], [], []
         transaction, index, status, previous = 0, 0, None, None
         seen_fences = set()
+        views = []
 
         def ready(i, value):
             invocations.append(dict(invocationId=ids.inv[i], activityId=STEPS[i],
@@ -167,6 +195,10 @@ class History:
 
         for seq, (event, kind, epoch) in enumerate(zip(events, history, epochs), 1):
             observed = integer(event["observedAtUnixMs"], "observation-time", 0)
+            times = self.clocks.get(epoch, {})
+            active = max((first for first in times if first <= seq), default=None)
+            if active is not None:
+                require(observed == times[active], "event-clock")
             tx = integer(event["transaction"], "transaction")
             shared = (previous, kind) in {("TIMER_FIRED", "CLAIMED"), ("CLAIMED", "STARTED")}
             require(tx == transaction + 1 or (shared and tx == transaction), "transaction")
@@ -261,6 +293,11 @@ class History:
                 invocations[-1]["status"] = "UNCERTAIN" if begun else "RUNNABLE"
             same(event, dict(sequence=seq, transaction=tx, type=kind, observedAtUnixMs=observed,
                              epoch=epoch, **coordinates(acted), body=body), "event")
+            if seq == len(events) or events[seq]["transaction"] != tx:
+                visible = None if status != "WAITING" else dict(
+                    timerId=ids.timer, dueAtUnixMs=timer["dueAtUnixMs"])
+                views.append((seq, document("inspect", scope=ids.scope, authority=authority,
+                                            current=current(status, index), timer=visible)))
 
         work = []
         if status not in ("COMPLETED", "FAILED", "UNCERTAIN"):
@@ -288,7 +325,9 @@ class History:
         if timer is not None and run["timer"] is not None:
             same(run["timer"]["dueAtUnixMs"], timer["dueAtUnixMs"], "original-due")
         same(snapshot, dict(observationVersion=1, store=self.store, authority=stored_authority,
-                            runs=[projection], work=work, holds=[]), "projection")
+                             runs=[projection], work=work, holds=[]), "projection")
+        self.anchor = check_observation(self.anchor, snapshot, stable=stable)
+        self.views = views
         self.prefix, self.epochs = events, epochs
 
     def inspect(self, authority):
