@@ -17,23 +17,32 @@ def histories():
         require(name not in traces and commits[0] == "ADMITTED", "admission")
         rows = []
         anchor = None
+        transition = None
         for tx, commit in enumerate(commits, 1):
             require("+" not in commit or commit == "TIMER_FIRED+CLAIMED+STARTED", "atomic")
             for event in commit.split("+"):
                 seq = len(rows) + 1
                 if event == "ABANDONED:started":
-                    require(anchor is None and rows[-1][2] == "STARTED", "abandon")
+                    require(anchor is None and transition == "STARTED", "abandon")
                     anchor = seq
                 elif event.startswith("RECONCILED:"):
                     require(anchor is not None and event == f"RECONCILED:{anchor}", "anchor")
                     anchor = None
                 elif anchor is not None:
                     require(event in ("SIGNAL_REJECTED", "CANCEL_DECIDED:FENCED"), "blocked")
+                elif event == "CANCEL_DECIDED:REQUESTED":
+                    require(transition == "STARTED", "intent")
+                elif event == "ABANDONED:unstarted":
+                    require(transition == "CLAIMED", "unstarted")
+                # These decisions advance the head without replacing the
+                # activation, its attempt, or an outstanding uncertainty.
+                if event not in ("SIGNAL_REJECTED", "CANCEL_DECIDED:REQUESTED", "CANCEL_DECIDED:FENCED"):
+                    transition = event
                 rows.append((seq, tx, event))
         require(last == str(len(rows)) and uncertainty == ("-" if anchor is None else str(anchor)),
                 "public-sequence")
         traces[name] = rows
-    require(len(traces) == 17, "event-inventory")
+    require(len(traces) == 19, "event-inventory")
     return traces
 
 
@@ -43,6 +52,12 @@ def check_history(traces, stops):
     require(decode(documents[b"output"])["snapshot"]["lastSequence"] == len(blocked), "output-head")
     require(traces["fenced"][:7] == blocked and traces["resolved"][:-1] == traces["fenced"]
             and traces["resolved"][-1] == (10, 10, "RECONCILED:7"), "anchor")
+    requested = traces["requested"]
+    require(requested[:6] == blocked[:6] and requested[6:] == [
+        (7, 7, "CANCEL_DECIDED:REQUESTED"), (8, 8, "SIGNAL_REJECTED"), (9, 9, "ABANDONED:started")],
+        "prior-request")
+    require(traces["cancel-recovered"] == requested + [
+        (10, 10, "SIGNAL_REJECTED"), (11, 11, "RECONCILED:9")], "anchor")
     require(traces["fire-start"][1:] == [(2, 2, "TIMER_FIRED"), (3, 2, "CLAIMED"),
                                           (4, 2, "STARTED")], "combined-start")
     for name, events in {

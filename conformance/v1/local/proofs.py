@@ -76,6 +76,8 @@ class Capture:
     retained_logs: tuple
     request_attempt: str | None
     sink: str
+    abandoned_request: bytes | None = None
+    guard_request: bytes | None = None
     exit_code: int = 0
     stdout_ended: bool = True
     reporter_stopped: bool = True
@@ -87,6 +89,13 @@ def capture(host, output, logs, request_attempt):
                    tuple(canonical(log) for log in logs), request_attempt, "committed")
 
 
+def request_link(start, cancel, at):
+    # Private comparison facts, not a frame or an operator receipt.
+    return canonical(dict(requestId="stop", actor="local", observedAtUnixMs=at,
+                          attemptId=start["attemptId"], fencingToken=start["fencingToken"],
+                          reason=cancel["reason"]))
+
+
 def evidence(o, data, start, cancel):
     wire(o)
     writes = [decode(raw) for raw in bodies(data.host)]
@@ -95,14 +104,19 @@ def evidence(o, data, start, cancel):
             "start-link")
     require(o.before("B", "T") and ("L" not in o.order or o.before("B", "L"))
             and data.written == len(data.host), "delivery")
+    request = request_link(start, cancel, o.wall["R"]) if "R" in o.order else None
     if "C" in o.order:
         require(o.before("R", "C") and data.request_attempt == start["attemptId"], "intent")
         for loss in ("X", "A"):
             require(loss not in o.order or o.before("R", loss), "intent")
             if o.before(loss, "C"):
-                require(o.before("R", "G") and o.before("G", loss), "relay")
+                require(o.before("R", "G") and o.before("G", loss)
+                        and data.guard_request == request, "relay")
         require(o.before("B", "C") and o.before("C", "W") and o.before("W", "T"), "delivery")
         require(canonical(writes[1]) == canonical(cancel), "cancel-link")
+    if "A" in o.order:
+        require(data.abandoned_request == (request if o.before("R", "A") else None),
+                "abandoned-request")
     logs = []
     terminal = stdout(data.output, start["attemptId"], logs_out=logs)
     require(len(logs) == int("L" in o.order) and terminal["type"] == o.terminal, "frame-order")
@@ -110,7 +124,7 @@ def evidence(o, data, start, cancel):
             and sha256(data.output).digest() == data.output_digest, "frame-bytes")
     require(type(data.exit_code) is int and data.exit_code == 0 and data.stdout_ended is True
             and data.reporter_stopped is True and data.group_exited is True, "stopped-group")
-    require(data.sink in ("committed", "readback")
+    require(not o.before("A", "L") and data.sink in ("committed", "readback")
             and data.retained_logs == tuple(canonical(log) for log in logs), "log-commit")
     require("C" not in o.order or o.terminal != "protocol-failed", "insufficient")
     if "A" in o.order and o.terminal == "deadline-exceeded":
@@ -142,13 +156,15 @@ def check_cancel_bytes(ids):
     log = packets[b"log"]
     accepted = decode(next(bodies(log)))
     success = log + packets[b"cancelled"]
-    data = capture(host, success, [accepted], start["attemptId"])
+    original = capture(host, success, [accepted], start["attemptId"])
     for abandonment in ("", "A103:13"):
         marks = f"S90:0 B91:1 R97:7 C98:8 W99:9 L101:11 T102:12 {abandonment} K200:110".split()
         o = observe("100", "cancelled", marks)
+        data = replace(original, abandoned_request=request_link(start, cancel, 97) if abandonment else None)
         evidence(o, data, start, cancel)
         for kind, reason in [("protocol-failed", "insufficient"), ("failed", "crossed")]:
-            wrong = capture(host, log + packets[kind.encode()], [accepted], start["attemptId"])
+            output = log + packets[kind.encode()]
+            wrong = replace(data, output=output, output_digest=sha256(output).digest())
             rejects(reason, evidence, replace(o, terminal=kind), wrong, start, cancel)
         for reason, patch in [
             ("host-count", dict(host=packets[b"start"])),
@@ -186,7 +202,10 @@ def traffic(o, start, cancel):
     else:
         terminal["error"] = dict(code="bad", name="Test", message="no", details={})
     output = b"".join(frame(canonical(body)) for body in logs + [terminal])
-    return capture(host, output, logs, start["attemptId"] if "R" in o.order else None)
+    data = capture(host, output, logs, start["attemptId"] if "R" in o.order else None)
+    request = request_link(start, cancel, o.wall["R"]) if "R" in o.order else None
+    return replace(data, abandoned_request=request if o.before("R", "A") else None,
+                   guard_request=request if "G" in o.order else None)
 
 
 def check_proofs(ids):
@@ -217,10 +236,19 @@ def check_proofs(ids):
             rejects("stopped-group", evidence, o, replace(data, **patch), start, cancel)
         rejects("journal", evidence, replace(o, order=""), data, start, cancel)
         rejects("start-deadline", evidence, replace(o, deadline=101), data, start, cancel)
+        if o.before("A", "R"):
+            backfill = request_link(start, cancel, o.wall["R"])
+            rejects("abandoned-request", evidence, o, replace(data, abandoned_request=backfill), start, cancel)
+        for field, reason in (("abandoned_request", "abandoned-request"), ("guard_request", "relay")):
+            original = getattr(data, field)
+            if original is not None:
+                for bad in (None, original.replace(b"operator.", b"stranger."),
+                            original.replace(b"generation-1", b"generation-2")):
+                    rejects(reason, evidence, o, replace(data, **{field: bad}), start, cancel)
         if data.retained_logs:
             evidence(o, replace(data, sink="readback"), start, cancel)
             for patch in (dict(sink="rejected"), dict(sink="unknown"),
                           dict(sink="readback", retained_logs=())):
                 rejects("log-commit", evidence, o, replace(data, **patch), start, cancel)
-    require(len(cases) == 70, "order-inventory")
+    require(len(cases) == 73, "order-inventory")
     print(f"{len(cases)} ordered trials; six fixed frame bodies")

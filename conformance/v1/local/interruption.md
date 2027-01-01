@@ -67,7 +67,7 @@ by order even for equal clocks. Repeat refusals with otherwise perfect
 exit evidence; for begun unsafe work **no proof** means no outcome, no
 successor, block as below. The wire and the ledger are separate assertions.
 
-[orders.raw](orders.raw) contains 70 space-delimited trials:
+[orders.raw](orders.raw) contains 73 space-delimited trials:
 `trial D terminal chronologyCheck proofCheck orderedMarks…`. Dash means
 untimed (direct `single`) or no possible proof. `ok` passes the interruption
 chronology only. A lowercase error names the required refusal; uppercase
@@ -79,11 +79,20 @@ R request commit, G guard entrusted with that committed request, X observed
 owner death, A original abandonment, C host cancel acceptance, W complete cancel write, L accepted
 log, T terminal observation and K commit or later verification. K and A
 are never substitute arrival times. This is a projection of the ordered
-journal and committed facts; no public event for B/G/C/W/L/T. Check the
+journal and committed facts; no public event for B/G/X/C/W/L/T. Check the
 attempt and journal binding of each mark, complete coverage and causality.
 No sorting, presumed tie winner or inference from timestamps or frame
 presence. Require independent order even when **both** clocks tie. Missing,
 repeated, ambiguous, reset or contradictory observations fail closed.
+
+For a prior R compare the immutable request on the abandoned attempt,
+and separately the record entrusted at G for a relay. The private fixture
+compares request ID `stop`, actor `local`, original R time, attempt, fence
+and reason. Remove either record or change just its fence or reason while
+keeping valid traffic: refuse. A later fence must leave the abandoned
+record untouched. L in these fixtures is first acceptance, not a later
+readback: L before A may be verified after A, but a fresh L after A
+cannot be committed even by a guard entitled to finish delivery.
 
 For these paired clocks, use `mono(T)−mono(C)` or
 `mono(T)−(mono(S)+timeoutMs)` for grace, never Unix subtraction.

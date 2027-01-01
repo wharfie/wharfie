@@ -122,7 +122,13 @@ Each line gives trial, head, U (`-` for null), then one token per commit;
 `+` joins events in one transaction and `:` annotates the decision, start
 flag or reconciliation anchor. Initial `blocked` is the receipt example;
 `fenced` adds a fresh late signal and a cancellation; `resolved` resolves
-at U=7, not head 9. `retry-unstarted` has two distinct claims, one start.
+at U=7, not head 9. That later fence cannot authorize a cancelled terminal.
+In the alternate `requested` branch commit REQUESTED at 7 while STARTED,
+reject a fresh late signal at 8, and retain that request on abandonment
+at 9. `cancel-recovered` rejects another late signal at 10 and resolves
+the [verified cancellation](interruption.md#concrete-orders) at 11 using
+U=9. Neither rejection changes the attempt. `retry-unstarted` has two
+distinct claims, one start.
 
 ## Immutable decision vs present observation
 
