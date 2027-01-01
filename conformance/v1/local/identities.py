@@ -41,6 +41,18 @@ def revision(descriptor):
                 **{k: descriptor[k] for k in ("contract", "descriptorVersion", "engine", "inputs")})
 
 
+def sample_descriptor(engine, kind, variant, delay):
+    """Synthetic M1 stage for partition and byte probes, never an executable."""
+    doc = decode((M1 / "descriptor.json").read_bytes())
+    doc["engine"] = engine
+    doc["inputs"]["source"] = sha256(("source:" + variant).encode()).hexdigest()
+    doc["inputs"]["runtime"] = sha256(f"runtime:{engine}:{kind}".encode()).hexdigest()
+    for role, data in (("handler", variant.encode()), ("engine", f"{engine}:{kind}".encode())):
+        doc["payloads"][role] = dict(bytes=len(data), sha256=sha256(data).hexdigest())
+    doc["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = delay
+    return doc
+
+
 def chain(descriptor, workflow, request, direct=None):
     rows = []
 
@@ -75,6 +87,12 @@ def chain(descriptor, workflow, request, direct=None):
     return rows
 
 
+def sample_links(manifest, kind, variant):
+    doc = sample_descriptor("rust", kind, variant, manifest["delayMs"])
+    rows = chain(doc, manifest["workflowId"], manifest["name"])
+    return {row["name"]: row["id"] for row, _ in rows}
+
+
 def check_m1_ids(probe):
     vectors = M1 / "vectors"
     descriptor = decode((M1 / "descriptor.json").read_bytes())
@@ -91,6 +109,8 @@ def check_m1_ids(probe):
                                                  vectors=[row for row, _ in rows]), "m1-ids")
     require((vectors / "canonical.raw").read_bytes() == b"".join(
         raw + b"\n" for _, raw in rows), "m1-preimages")
+    equivalent = decode((vectors / "order-equivalent.raw").read_bytes())
+    require(answer("codec", "codec", equivalent) == rows[11], "equivalent-row-12")
 
     for key, change in probe["changes"].items():
         other = deepcopy(descriptor)

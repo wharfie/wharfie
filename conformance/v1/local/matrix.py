@@ -5,8 +5,8 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
-from codec import canonical, decode, rejects, require
-from identities import M1, answer, revision
+from codec import canonical, rejects, require
+from identities import M1, answer, revision, sample_descriptor
 
 
 def expand(schedules, actions, stack=()):
@@ -41,6 +41,8 @@ def check_matrix(engines, profile, matrix, manifest, schedules):
             "m1-scope")
     require(gate == dict(buildKind=dict(instrumented="test", release="release"), trialPrefix="trial:",
                          partitionBy=["stagedVariant", "handlerSha256", "delayMs"],
+                         stagedVariant={"default": "ordinary", "wire-01": "trial",
+                                        "mapper-01/timeout": "mapper-timeout"},
                          common=["candidateSha", "suiteSha256", "platform", "runId"],
                          uniquePerPartition="inventorySha256", buildKey=["engine", "buildKind"],
                          mutants={}, positive=dict(mutantId=None, status="passed", failedAssertion=None),
@@ -52,8 +54,9 @@ def check_matrix(engines, profile, matrix, manifest, schedules):
     require(profile["promotion"] == ["timer-replay-60"] and len(set(promoted)) == len(promoted)
             and cases.keys() == set(promoted), "m1-cases")
     cells = set()
-    for phase, names, counts in [("required", required, (20, 127, 179, 612)),
-                                 ("withPromotion", promoted, (21, 129, 184, 626))]:
+    stages = {}
+    for phase, names, counts in [("required", required, (20, 129, 183, 624)),
+                                 ("withPromotion", promoted, (21, 131, 188, 638))]:
         previous = cells
         cells = set()
         for case in names:
@@ -71,19 +74,25 @@ def check_matrix(engines, profile, matrix, manifest, schedules):
         actual = (len(names), release, len(cells) - release, len(engines) * len(cells))
         require(actual == counts and previous < cells and matrix["counts"][phase] == dict(
             cases=actual[0], release=actual[1], instrumented=actual[2]), "m1-cells")
+        assigned = partition_cells(cells, gate, manifest, cases["wire-01"]["both"], phase == "withPromotion")
+        require(stages.items() <= assigned.items(), "relabelled-primary")
+        stages = assigned
 
     # A total alone misses a build swap, e.g. moving delayed-reporter back
     # behind a private barrier and putting stale-head on release instead.
     require(cases["stale-owner-01"] == dict(both=["delayed-reporter"], instrumented=[
-        "takeover-first", "fire-first", "stale-attempt", "stale-generation", "stale-fence", "stale-head"]),
+        "takeover-first", "fire-first", "stale-attempt", "stale-generation", "stale-fence", "stale-head",
+        "stale-epoch", "stale-session"]),
         "reporter-builds")
     negatives = {path.stem for path in (M1 / "vectors/reject").glob("*.raw")}
     wire = schedules["probes"]["wire-01"]
     wire_trials = set(wire["directStdout"])
     for group in ("failures", "malformed", "mapperFaults"):
         wire_trials.update(wire[group]["trials"])
-    require(negatives <= set(cases["codec-01"]["both"])
-            and wire_trials == set(cases["wire-01"]["both"])
+    require(set(cases["codec-01"]["both"]) == negatives | {
+                "order", "order-equivalent", "escapes", "authored-63", "authored-64", "authored-65"}
+            and cases["codec-01"]["instrumented"] == ["document-127", "document-128", "document-129"]
+            and len(wire_trials) == 24 and wire_trials == set(cases["wire-01"]["both"])
             and "conflict-race" in cases["admission-01"]["both"]
             and "before" in cases["timer-replay-01"]["both"], "both-builds")
     lengths = {}
@@ -111,11 +120,43 @@ def check_matrix(engines, profile, matrix, manifest, schedules):
             and controls.keys() == first_failure.keys() | {"valid-orderings"}
             and all(controls[name] == [reason] for name, reason in first_failure.items())
             and matrix["counts"]["controls"] == len(valid) + len(first_failure) == 22, "m1-controls")
-    partition_examples(engines, cells, manifest, schedules)
-    print("M1 per engine: 127 + 179 = 306; promotion 129 + 184 = 313; judge once: 9 + 13 = 22")
+    partition_examples(engines, stages, manifest, schedules)
+    print("M1 per engine: 129 + 183 = 312 (26 partitions); promotion 131 + 188 = 319 (27); judge once: 9 + 13 = 22")
 
 
-def partition_examples(engines, cells, manifest, schedules):
+def partition_cells(cells, gate, manifest, wire_trials, promotion):
+    # Check every coordinate, including trials for which the real driver
+    # still owes a concrete schedule. Never infer staging from probe inputs.
+    variants = gate["stagedVariant"]
+    assigned = {}
+    partitions = {}
+    for key in cells:
+        kind, case, token = key
+        trial = token.removeprefix(gate["trialPrefix"])
+        rule = variants.get(f"{case}/{trial}", variants.get(case, variants["default"]))
+        variant = trial if rule == "trial" else rule
+        delay = manifest["promotionDelayMs" if case == "timer-replay-60" else "delayMs"]
+        assigned[key] = (variant, sha256(variant.encode()).hexdigest(), delay)
+        partitions.setdefault((variant, delay), set()).add(key)
+
+    # Compare exact small partitions, not just their (identical) sizes.
+    require(len(partitions) == (27 if promotion else 26), "partition-count")
+    for name in [*wire_trials, "mapper-timeout"]:
+        case, trial = ("mapper-01", "timeout") if name == "mapper-timeout" else ("wire-01", name)
+        require(partitions.pop((name, 2000), None) == {
+            (kind, case, "trial:" + trial) for kind in ("test", "release")}, "variant-members")
+    if promotion:
+        extra = partitions.pop(("ordinary", 60000))
+        require(extra == {key for key in cells if key[1] == "timer-replay-60"}
+                and Counter(key[0] for key in extra) == dict(release=2, test=5), "promotion-members")
+    ordinary = partitions.pop(("ordinary", 2000))
+    require(not partitions and Counter(key[0] for key in ordinary) == dict(release=104, test=158)
+            and all(key in ordinary for key in cells if key[1] in ("codec-01", "stale-owner-01")),
+            "ordinary-members")
+    return assigned
+
+
+def partition_examples(engines, assigned, manifest, schedules):
     # Small synthetic slice. Independent primary locks; no executable bytes
     # or qualification receipts. A refusal's changed subject is not its stage.
     probes = schedules["probes"]
@@ -127,20 +168,23 @@ def partition_examples(engines, cells, manifest, schedules):
         ("ordinary", 2000, "root-01", "other-revision", root["actions"]),
         ("ordinary", 2000, "timer-replay-01", "before", manifest["actions"]),
         ("ordinary", 60000, "timer-replay-60", "before", manifest["actions"]),
-        ("timeout", 2000, "mapper-01", "timeout", probes["mapper-01"]["refuseActions"]),
-        ("effect", 2000, "wire-01", "effect", probes["wire-01"]["malformed"]["actions"]),
-        ("request", 2000, "wire-01", "effect-request", probes["wire-01"]["malformed"]["actions"]),
+        ("mapper-timeout", 2000, "mapper-01", "timeout", probes["mapper-01"]["refuseActions"]),
     ]
-    for trial in ("stale-attempt", "stale-head"):
-        samples.append(("ordinary", 2000, "stale-owner-01", trial, schedules["cuts"]["stale-owner-01"][trial]))
+    wire = probes["wire-01"]
+    samples.extend((trial, 2000, "wire-01", trial, wire["actions"]) for trial in wire["directStdout"])
+    for group in ("failures", "malformed", "mapperFaults"):
+        samples.extend((trial, 2000, "wire-01", trial, wire[group]["actions"]) for trial in wire[group]["trials"])
+    for trial, actions in schedules["cuts"]["stale-owner-01"].items():
+        samples.append(("ordinary", 2000, "stale-owner-01", trial, actions))
 
-    # The last two have identical action lists, build and case. Their first
-    # tokens must differ. Promotion instead keeps the handler, changing delay.
+    # Identical actions still require distinct trial tokens. Promotion
+    # instead keeps the handler, changing delay.
     expected = {}
     for variant, delay, case, trial, actions in samples:
         handler = sha256(variant.encode()).hexdigest()
         stage = (variant, handler, delay)
-        for kind in (["test"] if case == "stale-owner-01" else ["test", "release"]):
+        private = case == "stale-owner-01" and trial != "delayed-reporter"
+        for kind in (["test"] if private else ["test", "release"]):
             concrete = expand(schedules, actions)
             if (case, trial, kind) == ("timer-replay-01", "before", "test"):
                 hook = manifest["verification"]["capture"]
@@ -150,27 +194,24 @@ def partition_examples(engines, cells, manifest, schedules):
             require(1 < len(schedule) <= 32 and all(re.fullmatch(
                 r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", token) for token in schedule), "schedule-key")
             key = (kind, case, schedule)
-            require((kind, case, schedule[0]) in cells and key not in expected, "trial-key")
+            require(assigned.get((kind, case, schedule[0])) == stage and key not in expected, "trial-key")
             expected[key] = stage
 
     def primary(engine, kind, stage):
         variant, handler, delay = stage
-        doc = decode((M1 / "descriptor.json").read_bytes())
-        doc["engine"] = engine
-        doc["payloads"]["handler"] = dict(bytes=len(variant.encode()), sha256=handler)
-        doc["inputs"]["source"] = sha256(("source:" + variant).encode()).hexdigest()
-        doc["inputs"]["runtime"] = sha256(f"runtime:{engine}:{kind}".encode()).hexdigest()
-        doc["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = delay
+        doc = sample_descriptor(engine, kind, variant, delay)
+        require(doc["payloads"]["handler"]["sha256"] == handler, "primary-handler")
         return answer("revision", "revision", revision(doc))[0]["id"]
 
     # Exact inventory bytes are shared between engines. The qualification
     # run/attempt is common across partitions, unlike the inventory digest.
     stages = set(expected.values())
+    require(stages == set(assigned.values()), "partition-samples")
     members = {}
     for stage in stages:
         cases = [dict(buildKind=kind, profile="m1.timer.v1", caseId=case, seed=1,
                       schedule=list(schedule), mutants={})
-                 for (kind, case, schedule), assigned in expected.items() if assigned == stage]
+                 for (kind, case, schedule), target in expected.items() if target == stage]
         raw = canonical(dict(schemaVersion=1, kind="wharfie.qualification.inventory", cases=cases)) + b"\n"
         members[stage] = sha256(raw).hexdigest()
     require(len(set(members.values())) == len(stages), "inventory-collision")
@@ -206,17 +247,19 @@ def partition_examples(engines, cells, manifest, schedules):
     # Relabel both engines' refusal using the 60 s probe's revision. Also
     # exchange otherwise valid, equal-size wire partitions without losing a cell.
     long = next(stage for stage in expected.values() if stage[2] == 60000)
-    wire = {key[2][0]: stage for key, stage in expected.items() if key[1] == "wire-01"}
+    handlers = {stage[0]: stage for stage in stages if stage[2] == 2000}
     rejects("partition-input", verify, [
         replace(row, revision_id=revisions[row.engine, row.key[0], long]) if row.key[1] == "root-01" else row
         for row in rows])
     rejects("partition-input", verify, [
         replace(row, inventory=members[long]) if row.key[1] == "root-01" else row for row in rows])
-    swapped = []
-    for row in rows:
-        kind, case, schedule = row.key
-        if case == "wire-01":
-            stage = wire["trial:effect" if schedule[0] == "trial:effect-request" else "trial:effect-request"]
-            row = replace(row, stage=stage, revision_id=revisions[row.engine, kind, stage], inventory=members[stage])
-        swapped.append(row)
-    rejects("partition-input", verify, swapped)
+    for other in ("effect", "effect-request-failed", "mapper-timeout"):
+        swap = {"effect-request": handlers[other], other: handlers["effect-request"]}
+        swapped = []
+        for row in rows:
+            if row.stage[0] in swap:
+                stage = swap[row.stage[0]]
+                row = replace(row, stage=stage, revision_id=revisions[row.engine, row.key[0], stage],
+                              inventory=members[stage])
+            swapped.append(row)
+        rejects("partition-input", verify, swapped)

@@ -292,9 +292,31 @@ def traffic(o, start, cancel):
                    guard_request=request if "G" in o.order else None)
 
 
-def check_proofs(ids):
+def check_effect_proof(ids, traces, probe):
+    # Bind the ordinary request to local save, not M1 capture. A fresh
+    # transcript hash and even an exact abandonment anchor cannot cure it.
+    start, cancel = bindings(ids, False)
+    common = {k: start[k] for k in ("attemptId", "protocol", "protocolVersion")}
+    host = frame(canonical(start))
+    for trial, kind, fields in (
+        ("effect-request", "completed", dict(result=1)),
+        ("effect-request-failed", "failed", dict(error=probe["failures"]["error"])),
+    ):
+        first = probe["malformed"]["trials"][trial]["prependBody"]
+        request = frame(canonical(dict(first, attemptId=start["attemptId"])))
+        terminal = dict(common, type=kind, **fields)
+        valid = capture(host, frame(canonical(dict(terminal, sequence=1))), [], None)
+        invalid = capture(host, request + frame(canonical(dict(terminal, sequence=2))), [], None)
+        for loss, anchor in (("", None), ("A103:13", 4)):
+            order = observe("-", kind, f"S90:0 B91:1 T99:9 {loss} K200:110".split())
+            evidence(order, ledger(order, valid, start, traces, anchor), start, cancel)
+            rejects("type", evidence, order, ledger(order, invalid, start, traces, anchor), start, cancel)
+
+
+def check_proofs(ids, probe):
     traces = histories()
     check_cancel_bytes(ids, traces)
+    check_effect_proof(ids, traces, probe)
     cases = set()
     for row in (LOCAL / "orders.raw").read_text().splitlines():
         name, deadline, kind, physical, proof, *marks = row.split()

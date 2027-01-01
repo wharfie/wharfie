@@ -1,6 +1,7 @@
 """Raw spelling, depth and closed local descriptor controls."""
 
 import re
+from hashlib import sha256
 from tempfile import TemporaryFile
 
 from codec import SAFE, authored, canonical, decode, rejects, require
@@ -154,7 +155,12 @@ def check_descriptor():
     triplet(268435456, "file-size", stage)
 
 
-def spellings():
+def pinned(raw, pin, read):
+    require(sha256(raw).hexdigest() == pin, "INTEGRITY")
+    return read(raw)
+
+
+def m1_spellings(probe):
     invalid = {
         "duplicate": "duplicate", "exponent": "unsafe", "exponent-upper": "unsafe",
         "high-surrogate": "surrogate",
@@ -170,31 +176,51 @@ def spellings():
     require((folder / "utf8.raw").read_bytes() == b'"\xc3("\n', "utf8-bytes")
     require((folder / "bom.raw").read_bytes().startswith(b"\xef\xbb\xbf"), "bom-bytes")
     require((folder / "underflow.raw").read_bytes().strip() == b"1e-400", "underflow-bytes")
+    require((folder / "trailing.raw").read_bytes() == b"{}[]\n", "trailing-bytes")
     errors = [(reason, (folder / (key + ".raw")).read_bytes()) for key, reason in invalid.items()]
     # Require a decoding failure before any schema check. Exercise the same
     # bytes inside M1's literal selector, including LF, before local envelopes.
     doc = decode((M1 / "descriptor.json").read_bytes())
     doc["contract"]["workflows"]["check"]["steps"][0]["input"] = dict(kind="literal", value=None)
     left, right = canonical(doc).split(b'"value":null')
+
+    def literal_value(raw):
+        document = left + b'"value":' + raw + right
+        parsed = pinned(document, sha256(document).hexdigest(), decode)
+        return parsed["contract"]["workflows"]["check"]["steps"][0]["input"]["value"]
+
     for reason, raw in errors:
         rejects(reason, decode, raw)
-        rejects(reason, decode, left + b'"value":' + raw + right)
-    rejects("syntax", decode, b"\xef\xbb\xbf" + canonical(doc))
+        rejects(reason, literal_value, raw)
+    bom = b"\xef\xbb\xbf" + canonical(doc)
+    rejects("syntax", pinned, bom, sha256(bom).hexdigest(), decode)
 
+    # U+2028 in the last answer is data, not a line separator.
+    answers = (M1 / "vectors/canonical.raw").read_bytes().split(b"\n")
+    require(probe["canonical"]["lines"] == {"order": 12, "order-equivalent": 12, "escapes": 13},
+            "answer-lines")
+    order = (M1 / "vectors/order.raw").read_bytes()
+    equivalent = (M1 / "vectors/order-equivalent.raw").read_bytes()
+    changed = order.replace(b"0.1,", b"0.10,").replace(b"1e-7,0.000001", b"10e-8,1.00e-6")
+    changed = changed.replace(b"9007199254740991,", b"9007199254740991.0,")
+    require(len(equivalent) == 131 and equivalent.endswith(b"\n") and equivalent == changed, "equivalent-bytes")
+    literal = probe["order-equivalent"]["extraLiteral"]
+    require(literal == dict(inputUtf8="[1.0,1e2,1.50]", canonicalUtf8="[1,100,1.5]"), "literal-input")
+    accepted = [(order, answers[11]), (equivalent, answers[11]),
+                (literal["inputUtf8"].encode(), literal["canonicalUtf8"].encode()),
+                ((M1 / "vectors/escapes.raw").read_bytes(), answers[12])]
+    for raw, expected in accepted:
+        require(canonical(literal_value(raw)) == expected, "literal-bytes")
+    return accepted, errors
+
+
+def local_spellings():
     # Keep the local 1e21 token without LF as a separate spelling.
+    errors = []
     for line in (LOCAL / "rejected.raw").read_bytes().splitlines():
         reason, raw = line.split(b" ", 1)
         errors.append((reason.decode(), raw))
     accepted = [line.split(b" ", 1) for line in (LOCAL / "accepted.raw").read_bytes().splitlines()]
-    require(len(accepted) == 4 and len(errors) == len(invalid) + 15
+    require(len(accepted) == 4 and len(errors) == 15
             and ("unsafe", b"1e21") in errors, "raw-inventory")
-
-    # U+2028 in the last answer is data, not a line separator.
-    answers = (M1 / "vectors/canonical.raw").read_bytes().split(b"\n")
-    for index, name in enumerate(("order", "escapes"), 11):
-        raw = (M1 / f"vectors/{name}.raw").read_bytes()
-        positive = decode(left + b'"value":' + raw + right)
-        value = positive["contract"]["workflows"]["check"]["steps"][0]["input"]["value"]
-        require(canonical(value) == answers[index], "literal-bytes")
-        accepted.append((raw, answers[index]))
     return accepted, errors

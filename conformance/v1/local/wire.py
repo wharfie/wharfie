@@ -3,6 +3,7 @@
 from hashlib import sha256
 
 from codec import authored, canonical, decode, rejects, require
+from identities import sample_links
 from values import keys, logical, positive, triplet
 
 
@@ -93,12 +94,14 @@ def log_budget(logs):
 
 
 def stdout(stream, attempt, *, logs_out=None):
-    packets = list(bodies(stream))
-    require(len(packets) <= 257, "stdout-count")
-    require(sum(map(len, packets)) <= 9437184, "stdout-bytes")
+    total = 0
     logs = []
     terminal = None
-    for i, raw in enumerate(packets, 1):
+    # Reject at the offending frame. A later short read must not mask it.
+    for i, raw in enumerate(bodies(stream), 1):
+        total += len(raw)
+        require(i <= 257, "stdout-count")
+        require(total <= 9437184, "stdout-bytes")
         require(terminal is None, "after-terminal")
         body = decode(raw)
         component(body, attempt)
@@ -118,14 +121,33 @@ def check_m1_wire(probe, manifest, ids):
     # M1 has a different mapper envelope. Use its own framed bytes, not
     # the local version-2 mapper or a parsed/re-encoded malformed value.
     path = "/trial/input"
-    attempt = ids["capture-attempt"]
     fingerprint = dict(path=path, bytes=6, sha256=sha256(b"alpha\n").hexdigest())
     base = probe["framing"]["completed"]
-    complete = dict(base, attemptId=attempt, result=dict(
-        base["result"], path=path, sha256=manifest["files"]["A"]["sha256"]))
-    require(complete == dict(attemptId=attempt, protocol="wharfie.activity", protocolVersion=1,
-                             sequence=1, type="completed", result=fingerprint), "capture-template")
     mapped = dict(probe["framing"]["mapper"], input=dict(path=path))
+    failures = probe["failures"]
+    malformed = probe["malformed"]["trials"]
+    faults = probe["mapperFaults"]["trials"]
+    require(failures["error"] == dict(code="probe", name="Probe", message="failed", details={})
+            and probe["malformed"]["shutdown"] == dict(reject="immediate", wholeGroupMs=5000,
+                                                       allowNaturalExit=True), "wire-policy")
+
+    # Use a separately locked sample per trial. Only the wrong-attempt
+    # substitution is a fixed vector; row 6 cannot stand in for a delivery.
+    captures = {}
+    for trial in (*probe["directStdout"], *failures["trials"], *malformed):
+        attempt = sample_links(manifest, "test", trial)["capture-attempt"]
+        complete = dict(base, attemptId=attempt, result=dict(
+            base["result"], path=path, sha256=manifest["files"]["A"]["sha256"]))
+        require(complete == dict(attemptId=attempt, protocol="wharfie.activity", protocolVersion=1,
+                                 sequence=1, type="completed", result=fingerprint), "capture-template")
+        captures[trial] = complete
+    attempts = {body["attemptId"] for body in captures.values()}
+    require(len(attempts) == len(captures) == 21 and attempts.isdisjoint(ids.values()), "variant-attempt")
+
+    def failure(body, kind):
+        failed = dict(body, type=kind, error=failures["error"])
+        del failed["result"]
+        return failed
 
     def packet(body, recipe):
         if "hex" in recipe:
@@ -134,7 +156,10 @@ def check_m1_wire(probe, manifest, ids):
         if "prependBody" in recipe:
             first = recipe["prependBody"]
             require(first["attemptId"] == "capture.attemptId", "prepend-attempt")
-            stream = frame(canonical(dict(first, attemptId=attempt)))
+            stream = frame(canonical(dict(first, attemptId=body["attemptId"])))
+        if "base" in recipe:
+            require(recipe["base"] == "failed", "fault-base")
+            body = failure(body, recipe["base"])
         stream += b"".join(frame(canonical(dict(body, **change))) for change in recipe["frames"])
         return stream + bytes.fromhex(recipe.get("suffixHex", ""))
 
@@ -143,90 +168,123 @@ def check_m1_wire(probe, manifest, ids):
         if body is mapped:
             require(only(stream) == dict(processVersion=1, input=dict(path=path)), "mapper")
         else:
-            require(stdout(stream, attempt) == complete, "capture")
+            require(stdout(stream, body["attemptId"]) == body, "capture")
         require(recipe["exit"] == 0, "exit")
         require(not recipe.get("liveHelperAtExit", False), "stopped-group")
 
-    for body in (complete, mapped):
+    for body in (captures["split"], mapped):
         check(body, dict(frames=[{}], exit=0))
-    failures = probe["failures"]
     require(failures["expect"] == dict(history=["ADMITTED", "CLAIMED", "STARTED", "FAILED"],
                                        status="FAILED", runStatus="FAILED", settlement="verified",
                                        outputs=[], terminal=dict(type="trial", error="failures.error"), work=[])
             and failures["trials"] == {"failed": "FAILED", "protocol-failed": "PROTOCOL_FAILED"},
             "failure-settlement")
     for kind, disposition in failures["trials"].items():
-        body = dict(complete, type=kind, error=failures["error"])
-        del body["result"]
-        terminal = stdout(frame(canonical(body)), attempt)
+        body = failure(captures[kind], kind)
+        terminal = stdout(frame(canonical(body)), body["attemptId"])
         require(terminal == body and failures["exit"] == 0
                 and manifest["projection"]["disposition"]["FAILED"][kind] == disposition,
                 "verified-failure")
 
-    malformed = probe["malformed"]["trials"]
-    faults = probe["mapperFaults"]["trials"]
-    require(attempt != ids["verify-attempt"]
-            and malformed["wrong-attempt"]["frames"] == [dict(attemptId=ids["verify-attempt"])]
-            and packet(complete, malformed["bad-value"]) == packet(mapped, faults["mapper-malformed"])
+    require(malformed["wrong-attempt"]["frames"] == [dict(attemptId=ids["verify-attempt"])]
+            and packet(captures["bad-value"], malformed["bad-value"]) == packet(mapped, faults["mapper-malformed"])
             == b"\x00\x00\x00\x01{", "fault-bytes")
-    # Unknown type with a result and a well-formed but forbidden request are
-    # different probes. The latter must reach the mode check with two frames.
-    require(only(packet(complete, malformed["effect"])) == dict(complete, type="effect"), "effect-type")
-    recipe = malformed["effect-request"]
-    stream = packet(complete, recipe)
-    check_effect_exchange(stream, complete, recipe, probe["malformed"]["expect"])
+    unknown = captures["effect"]
+    require(only(packet(unknown, malformed["effect"])) == dict(unknown, type="effect"), "effect-type")
+    require("base" not in malformed["effect-request"]
+            and malformed["effect-request-failed"] == dict(malformed["effect-request"], base="failed"),
+            "request-pair")
+    for name in ("effect-request", "effect-request-failed"):
+        recipe = malformed[name]
+        check_effect_exchange(packet(captures[name], recipe), captures[name], recipe, probe["malformed"]["expect"],
+                              failed=name == "effect-request-failed")
     reasons = {
         "zero-length": "frame-size", "oversize": "frame-size", "short-header": "short-header",
         "short-body": "short-body", "bad-value": "syntax", "extra-key": "fields",
         "wrong-version": "version", "wrong-attempt": "attempt", "effect": "type", "effect-request": "type",
-        "sequence-gap": "sequence", "two-terminals": "after-terminal", "trailing-byte": "short-header",
+        "effect-request-failed": "type", "sequence-gap": "sequence",
+        "two-terminals": "after-terminal", "trailing-byte": "short-header",
         "bad-exit": "exit", "helper": "stopped-group", "mapper-malformed": "syntax",
         "mapper-trailing": "short-header", "mapper-exit": "exit",
     }
-    for body, trials in ((complete, malformed), (mapped, faults)):
+    for trials in (malformed, faults):
         for name, recipe in trials.items():
+            body = mapped if trials is faults else captures[name]
             rejects(reasons.pop(name), check, body, recipe)
+            check_shutdown(recipe, 1 if name in ("bad-exit", "mapper-exit") else 0)
     require(not reasons, "wire-inventory")
 
 
-def check_effect_exchange(stream, complete, recipe, blocked):
+def check_shutdown(recipe, prescribed):
+    # Private physical observations, independent of the protocol verdict.
+    # Ordering establishes immediate rejection, not equal clock readings.
+    def verify(first_action, detected, reaped, finish):
+        require(first_action == "reject-and-close" and 0 <= reaped - detected <= 5000, "shutdown-bound")
+        require(canonical(finish) == canonical(dict(exit=prescribed, signal=None, stdoutEnded=True,
+                                                    groupExited=True, reporterStopped=True)), "exit-evidence")
+
+    finish = dict(exit=recipe["exit"], signal=None, stdoutEnded=True, groupExited=True, reporterStopped=True)
+    verify("reject-and-close", 100, 5100, finish)
+    rejects("shutdown-bound", verify, "await-suffix", 100, 5100, finish)
+    rejects("shutdown-bound", verify, "reject-and-close", 100, 5101, finish)
+    for patch in (dict(exit=None), dict(signal="SIGKILL"), dict(stdoutEnded=False), dict(groupExited=False),
+                  dict(reporterStopped=False)):
+        rejects("exit-evidence", verify, "reject-and-close", 100, 5100, dict(finish, **patch))
+
+
+def check_effect_exchange(stream, complete, recipe, blocked, *, failed):
     attempt = complete["attemptId"]
     request = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=attempt, sequence=1,
                    type="effect-request", effectId="effect-1", capability="store", operation="write",
                    input={}, requestedReplayProperties=["idempotent"])
     terminal = dict(complete, sequence=2)
-    expected = b"\x00\x00\x01\x0b" + canonical(request) + frame(canonical(terminal))
-    clean = dict(exit=0, stdoutEnded=True, groupExited=True, reporterStopped=True, waitedForReply=False)
+    if failed:
+        terminal = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=attempt, sequence=2,
+                        type="failed", error=dict(name="Probe", code="probe", message="failed", details={}))
+    first_frame = b"\x00\x00\x01\x0b" + canonical(request)
+    expected = first_frame + frame(canonical(terminal))
+    require(len(attempt.encode()) == 47 and len(first_frame) == 271
+            and (not failed or (len(expected) == 489 and expected[271:275] == b"\x00\x00\x00\xd6")),
+            "effect-prefix")
+    clean = dict(exit=0, stdoutEnded=True, groupExited=True, reporterStopped=True, waitedForReply=False,
+                 waitedForEof=False, writes=1, acceptedBytes=len(expected), afterEntry=True)
+    # Reject the request itself even without waiting for the next header.
+    # Separately require the writer to have delivered the full prescribed pair.
+    rejects("type", stdout, first_frame, attempt)
+    rejects("type", stdout, first_frame + b"\x00", attempt)
 
-    def witness(raw, finish, effects, decision):
+    def witness(raw, finish, effects, decision, host_tail=b""):
         require(raw == expected and canonical(finish) == canonical(clean), "effect-bytes")
         first, second = map(decode, bodies(raw))
         require(first == request and second == terminal, "effect-bytes")
-        component(second, attempt)  # The terminal itself is a valid completed body.
+        component(second, attempt)  # Each terminal is well formed in isolation.
         rejects("type", stdout, raw, attempt)
-        require(canonical(effects) == canonical(dict(hostFrames=["start"], effectDispatches=0,
-                                                     effectRecords=0, externalRequests=0, sideEffects=0)),
+        require(host_tail == b"" and canonical(effects) == canonical(dict(
+            hostFrames=["start"], effectDispatches=0, effectRecords=0, externalRequests=0, sideEffects=0)),
                 "effect-leak")
         require(canonical(decision) == canonical(dict(
             history=["ADMITTED", "CLAIMED", "STARTED", "ABANDONED"], started=True, status="UNCERTAIN",
             runStatus="BLOCKED", disposition="ACTIVITY_UNCERTAIN", settlement=None, outputs=[],
             terminal=None, work=[])), "invalid-settlement")
 
-    # The side-effect count and exit observations are independent physical
-    # facts, not extra fields on the wire or in the manifest.
-    expect = dict(recipe["expect"], sideEffects=0)
-    witness(stream, dict(clean, exit=recipe["exit"]), expect, blocked)
+    expect = recipe["expect"]
+    witness(stream, dict(clean, exit=recipe["exit"], writes=recipe["writes"], acceptedBytes=len(stream)),
+            expect, blocked)
     for wrong in (frame(canonical(request)), frame(canonical(dict(complete, type="effect"))),
                   frame(canonical(request)) + frame(canonical(complete)),
+                  first_frame + frame(canonical(dict(terminal, result={}))),
+                  first_frame + frame(canonical(dict(terminal, attemptId="other"))),
                   frame(canonical(dict(request, result={}))) + frame(canonical(terminal))):
         rejects("effect-bytes", witness, wrong, clean, expect, blocked)
     for patch in (dict(exit=1), dict(stdoutEnded=False), dict(groupExited=False),
-                  dict(reporterStopped=False), dict(waitedForReply=True)):
+                  dict(reporterStopped=False), dict(waitedForReply=True), dict(waitedForEof=True),
+                  dict(writes=2), dict(acceptedBytes=len(stream) - 1), dict(afterEntry=False)):
         rejects("effect-bytes", witness, stream, dict(clean, **patch), expect, blocked)
+    rejects("effect-leak", witness, stream, clean, expect, blocked, b"\x00")
     for field in expect:
         leaked = ["start", "effect-result"] if field == "hostFrames" else 1
         rejects("effect-leak", witness, stream, clean, {**expect, field: leaked}, blocked)
-    for kind in ("completed", "protocol-failed"):
+    for kind in ("completed", "failed", "protocol-failed"):
         rejects("invalid-settlement", witness, stream, clean, expect,
                 dict(blocked, settlement="verified", terminal=dict(type=kind)))
 

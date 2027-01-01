@@ -4,7 +4,7 @@ from hashlib import sha256
 
 from bounds import instant, signal
 from codec import SAFE, canonical, decode, rejects, require
-from identities import LOCAL, chain
+from identities import LOCAL, M1, chain
 from receipts import match
 from values import descriptor
 
@@ -130,6 +130,17 @@ def check_keys():
         rejects("NOT_FOUND", lookup, "fresh", "missing")
         rejects("UNSUPPORTED", lookup, "fresh", "single")
         require(lookups == ["missing", "single"] and len(saved) == 1, "new-key")
+
+        # A changed numeric spelling cannot turn replay into a conflict
+        # or cause a second lookup, even for a retained rejection.
+        for delivery, first, replay in (
+            ("order", (M1 / "vectors/order.raw").read_bytes(), (M1 / "vectors/order-equivalent.raw").read_bytes()),
+            ("literal", b"[1,100,1.5]", b"[1.0,1e2,1.50]"),
+        ):
+            saved["paper", "signal", delivery] = (canonical(dict(original, value=signal(first))), decision)
+            require(lookup(delivery, "print", replay) == decision, "decision")
+            rejects("CONFLICT", lookup, delivery, "print", b"[1,100,1.51]")
+            require(lookups == ["missing", "single"], "key-before-target")
 
 
 def check_signal_order():

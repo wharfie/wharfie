@@ -222,7 +222,9 @@ don't compare the **new** head to the **old** head on receipt lookup.
   ≤ cursor index → `late-signal`; otherwise → `early-signal`. No inbox.
   Unused ID on direct target: `UNSUPPORTED`, no ID consumed. For **both**
   accepted and rejected deliveries replay the same canonical value with a
-  different file and whitespace. Change just actor, signal, value or name
+  different file and whitespace. Also replay `order` with `order-equivalent`
+  and `[1,100,1.5]` with `[1.0,1e2,1.50]`; each preserves its decision
+  without a new delivery. Change just actor, signal, value or name
   (another workflow, absent name, direct `single`): 4 `CONFLICT` in every
   case, no absence receipt, no new decision, no lookup of the new target.
 * Trial `print`: `go` before creation → unknown, same ID during `wait` →

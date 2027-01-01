@@ -47,10 +47,10 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    over the **union** of the M1 members and all tracked `local/**` (including
    checks), relative to `conformance/v1/`. This does not add files to M1.
    Bind [#515](https://github.com/wharfie/wharfie/pull/515) at
-   [`da7a8f5db75544c41352201b859eaae620573e61`](https://github.com/wharfie/wharfie/actions/runs/53176424914/job/164669991355):
-   31 members (13 registry files + 18 vectors), SHA-256
-   `b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f`.
-   Check all 13 M1 identity answers and 14 raw rejections, including both
+   [`db6fcf5b1f06a06fc611e321ef9a23c9c70feb72`](https://github.com/wharfie/wharfie/actions/runs/53179873093/job/164680908646):
+   32 members (13 registry files + 19 vectors), SHA-256
+   `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
+   Check all 13 M1 identity triples and 14 raw rejections, including both
    exponent probes, BOM, invalid UTF-8 and underflow. Recheck both digests at the
    combined head. Neither this `caseBundleSha256` nor the local fixture
    digest is the qualification `suiteSha256`, which must also bind the
@@ -66,10 +66,10 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
 Expand the full [matrix](../trials.json) and [schedules](../schedules.json)
 for Rust and Blood, Linux glibc x64, seed 1:
 
-| Scope | Cases | Release | Instrumented | Per engine | Both engines |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Required | 20 | 127 | 179 | 306 | 612 |
-| Including promotion | 21 | 129 | 184 | 313 | 626 |
+| Scope | Cases | Release | Instrumented | Per engine | Both engines | Partitions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Required | 20 | 129 | 183 | 312 | 624 | 26 |
+| Including promotion | 21 | 131 | 188 | 319 | 638 | 27 |
 
 Separately check **22 judge cells once per suite and seed** in the same
 candidate and workflow run/attempt: nine valid peers and thirteen mutants
@@ -78,17 +78,22 @@ offline winners and `mixed-admission` → `admission-winner`, session-only
 drift, all three mutations in the single `projection-drift` cell and
 `reset-dispatch` against **both** measured orders.
 
-* Preserve [admission, reporter and release cuts](profile.md#inherited-m1-probes).
-  `delayed-reporter` runs on both builds. The four stale comparisons,
-  including `stale-head`, are instrumented only. The valid ignored arm is
-  part of release `timer-replay-01/before`, not an extra cell.
+* Preserve [admission, reporter, takeover and release cuts](profile.md#inherited-m1-probes).
+  `delayed-reporter` runs on both builds. Use instrumentation for the six
+  isolated stale comparisons at STARTED 3 and for the two timer races.
+  The valid ignored arm is part of release `timer-replay-01/before`.
+* Keep [all codec probes](profile.md#locks-and-ids). Both builds inspect
+  the verbatim literals and the complete descriptor with trailing `[]`.
+  Instrumented `canonical` also checks four exact replies and all refusals.
+  `order-equivalent` reuses row 12; the extra literal, trailing document
+  and private probes add no cells.
 * Preserve the three descriptor list mutations, eight malformed argv
   probes, nine mapper probes, exact [command arrays](../timer-replay-01.json)
   and [consent substitutions](operator.md#sensitive-reads).
 * Require direct **and** through-engine legs for each successful wire trial.
   Use individually locked handlers and fresh overlays for both failure
-  terminals, all 15 invalid activity
-  exchanges (including [effect-request](limits.md#ordinary-wire-and-logs))
+  terminals, all 16 invalid activity
+  exchanges (including [both effect-request suffixes](limits.md#ordinary-wire-and-logs))
   and three mapper faults. `bad-value` and `mapper-malformed` are the
   **whole** `000000017b` stream, distinct from `short-body`. `wrong-attempt`
   uses the fixed row 11 verify ID, distinct from the actual capture ID. Require
@@ -109,11 +114,22 @@ and one `passed` result per engine with null `mutantId` and `failedAssertion`.
 Judge controls stay outside all engine partitions.
 
 Partition by trusted staged variant, compiled handler digest and authored
-delay. A locked wire or timeout handler is its own primary input. Promotion
-**adds** the 60000 ms variant; `root-01/other-revision` still binds the
+delay. Apply `qualification.stagedVariant` before running either engine:
+
+| Variant | Delay (ms) | Release + instrumented per engine |
+| --- | ---: | --- |
+| `ordinary` | 2000 | 104 + 158, including all codec and stale-owner cells |
+| Exact `wire-01` trial name | 2000 | 1 + 1 **each** for 24 separately locked handlers |
+| `mapper-timeout` for `mapper-01/timeout` | 2000 | 1 + 1 |
+| `ordinary` for `timer-replay-60` (promotion only) | 60000 | 2 + 5 |
+
+Promotion **adds** one partition. `root-01/other-revision` still binds the
 2000 ms primary and checks the changed descriptor, pin and Q separately.
-Keep the trusted primary for corrupt copies and other refusal subjects too.
-Never use vector IDs or an observed result to select a build or partition.
+Keep the trusted primary for codec substitutions, corrupt copies and other
+refusals too. `effect-request` and `effect-request-failed` use distinct
+variants even though the action arrays coincide. Derive each attempt from
+its own staged inputs. Never use vector IDs or an observed result to select
+a build or partition.
 
 Use a separate inventory, candidate and result stream per nonempty
 partition. Hash exact inventory bytes including whitespace, unique per

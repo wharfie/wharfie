@@ -55,7 +55,9 @@ manual runs, managed effects or existing 250 ms and 5 s host behavior.
    grace stop accepting frames and force cleanup. Keep M1's separate
    [process bounds](../interfaces.md#entry-and-supervision) for preparation,
    stall, exit and group cleanup. A valid terminal stops the cooperative
-   clock; allow bounded exit and verification to finish later.
+   clock; allow bounded exit and verification to finish later. Invalid
+   traffic instead starts [immediate shutdown](limits.md#ordinary-wire-and-logs)
+   on detection, even inside grace. Never accept a later terminal as repair.
 
 ## Concrete orders
 

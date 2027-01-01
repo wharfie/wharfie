@@ -50,12 +50,35 @@ including delimiters for the bundle. Also require every
 [M1 rejection](../vectors/reject) verbatim (in particular `22 c3 28 22 0a`).
 On **both** builds require all 14 to fail decoding and the raw literal
 selector probes to fail `DESCRIPTOR` with a matching pin. Test BOM also at
-document start. Require `NOT_FOUND` on the empty root for the corresponding
-`order` and `escapes` positives. Use `exponent.raw`
+document start. Use `exponent.raw`
 (`1e20` + LF) and `exponent-upper.raw` (`1e21` + LF) in addition to the
 local token `1e21` without LF. Both magnitudes are unsafe integers
 **before** upper-cutover formatting. `1e-7` and `0.000001` straddle the
 lower cutover and are valid.
+
+For `order`, [order-equivalent](../vectors/order-equivalent.raw) and
+`escapes` keep the input LF. The 131-byte equivalent uses `0.10`, `10e-8`,
+`1.00e-6` and `9007199254740991.0`. Follow it with the separate literal
+`[1.0,1e2,1.50]` **without** LF. Pin each complete descriptor with the
+verbatim literal; all four must reach `NOT_FOUND` on an absent run.
+Also keep the embedded `{}[]` + LF refusal. Separately check the **valid**
+canonical staged descriptor with its original selector and actual locks
+(`NOT_FOUND`), then append `[]` directly, no LF. Pin the concatenation:
+`DESCRIPTOR`, empty stdout, no app or store access. Reusing the first pin
+tests `INTEGRITY` instead. Apply both trailing checks to local descriptor 2
+as well as M1 descriptor 1.
+
+Within those M1 cells also run instrumented `canonical` on the raw
+values, before schema checks. One unsigned four-byte big-endian length,
+1..1,048,576 body bytes, EOF each way on success. Require exit 0, empty
+stderr and exact framed bytes: [line 12](../vectors/canonical.raw) for
+both order files, `[1,100,1.5]` for the extra literal, line 13 for
+`escapes`. Strip **only** the answer LF. All 14 raw negatives and the
+complete descriptor followed by `[]` require exit 2 and both streams
+empty. Keep private `decode` depth checks separate. No private invocation
+on release. Use these positive spellings and all raw refusals at every
+[local value boundary](limits.md), including signal replay by canonical
+value. The top-level document probe is additional to token substitution.
 
 [descriptor.raw](descriptor.raw) is a synthetic identity input, not a launch
 manifest: as in M1 each lock or payload hashes its role name in ASCII plus LF.
@@ -203,15 +226,41 @@ checks [below](#storage-scheduling-and-cuts).
   work or second launch. No private pause, killed owner or manufactured
   failure can substitute for this race.
 * **Current reporter, instrumented only.** Use
-  [the four stale bindings](../timer-replay-01.md#timer-consumed-01-and-stale-owner-01).
-  Remove the gate first. Pause after physical success before the writer.
-  Change only the attempt, generation, fence or expected head in separate
-  `submit-stale` calls on fresh stores. For `stale-head` submit 2 against
-  STARTED **3**; keep epoch, session, revision, cursor, invocation, attempt,
-  generation, fence and evidence exact. Require private fenced-write refusal
-  with unchanged authority, snapshot, RECOVERY locator and journals. Keep
-  the worker serving at E and clock at S. The authentic reporter then
-  commits once: WAITING head 4, one timer, clean drain at E.
+  [the six stale bindings](../timer-replay-01.md#timer-consumed-01-and-stale-owner-01).
+  On a fresh store per trial freeze S through drain, remove the entry
+  gate and require genuine A success, EOF, exit 0 and group exit. Pause
+  `reporter-ready` before the writer. Submit once, changing **only** the
+  attempt, generation, fence, expected head (3 → 2), expected epoch (2 → 1
+  with authentic session) or presented session (different valid opaque
+  bytes of equal length at epoch 2). Compare private session bytes, never
+  a digest. Keep every other binding and the evidence exact.
+  `stale-rejected` follows the actual fenced-write refusal. Compare the
+  full snapshot and journals: still serving, ACTIVE 2 with unchanged
+  session, STARTED **3**, one RECOVERY row, no settlement, timer, extra
+  release or entry. Resume the original reporter: exactly one authentic
+  commit, `wait-committed` at WAITING 4, sole TIMER due S+L, one capture
+  entry total, clean drain at 2.
+* **Takeover first, instrumented only.** Hold live E=2 at D, after seeing
+  WAITING 4 and eligibility but before the writer. Acquire at D+1 using
+  expected epoch 2. Require the flushed epoch-3 receipt and pause at
+  `takeover-acquired` **before any scheduling pass**. Neither worker may
+  hold a needed lock. Inspect and export ACTIVE 3, fresh session. Resume
+  only E at D against unchanged head 4. Require fenced refusal, exit 4
+  `STALE_EPOCH`, only the earlier receipt, then reap. Recheck the same
+  ACTIVE 3 session, admission, WAITING prefix, original S and D, sole
+  TIMER and journals: no fire, verify claim, release or entry. Only now
+  release 3 at D+1. Its first pass fires once; F=J=D+1, success at 8,
+  `[A(P),T,V]`, drain 3. Include the pause in the original dispatch bound.
+  Keep `fire-first` separately: E's committed fire survives takeover;
+  verify the [actual fired prefix](limits.md#six-continuation-trials).
+* **Private cuts.** Use the [version 1 control socket](../observations.md#cuts-and-judge-controls)
+  per instrumented command. Ordered keys, occurrence 1 per boundary, real
+  run and acting epoch. Use the capture attempt for reporter and wait
+  cuts, null for timer and acquisition. Substitute numeric clock values;
+  frame exactly `{hit:key,nowUnixMs,bytes:0}` and release `{clockUnixMs}`.
+  Only the `reporter-ready` release adds `inject` equal to that trial's
+  name, once. `passes:0` is an observed position, **not** a hit field.
+  No session, fence, payload or extra hit. No watchdog reset.
 * **Ignored arm.** In release `timer-replay-01/before` only, queue the
   [valid private arm](../observations.md#release-control-probe) before
   the first ordinary worker exec on a fresh full-duplex Unix stream

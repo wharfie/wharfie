@@ -62,18 +62,41 @@ visible. Ordinary stdout and retention budgets are independent of the
 [native transcript cap](../../../sdk/rust/resident/src/transcript.rs) and any
 future managed-effect budget. Preserve **both** host frames in evidence.
 
-Keep the two [M1 effect probes](../interfaces.md#failed-and-malformed-wire-trials)
+Keep three [M1 effect probes](../interfaces.md#failed-and-malformed-wire-trials)
 distinct on both builds. `effect` changes the type of capture success,
-retaining `result`. `effect-request` prepends a **standalone** canonical v1
-request from [the schedule](../schedules.json), with the actual 47-byte
-capture attempt ID, sequence 1, no result, 267 body bytes (`0000010b`
-length). Immediately follow with the independently framed valid capture
-success for that same attempt and `A(P)` at sequence 2. Witness both frames,
-EOF and clean exit. No waiting for a reply. Require only host `start`,
-no `effect-result` even to refuse, zero dispatches, effect records,
-external requests or side effects. A missing suffix or unknown type
-cannot stand in for these bytes. This cell alone cannot isolate the
-ordinary-mode check: the [pending request also rules out completion](https://github.com/wharfie/wharfie/pull/515#issuecomment-8287510331).
+retaining `result`. The other two prepend the **standalone** canonical v1
+request from [the schedule](../schedules.json): sequence 1, no result,
+267 body bytes (`0000010b` length). Use the actual 47-byte capture attempt
+ID of that locked variant throughout its pair. Frame the suffix separately:
+
+* `effect-request`: `completed` with the genuine `A(P)` result at sequence
+  2. Preserve this check: a pending request itself rules out completion.
+* `effect-request-failed`: select `base:"failed"`; **remove** `result`,
+  use `type:"failed"` and exact `failures.error`
+  `{"code":"probe","details":{},"message":"failed","name":"Probe"}`,
+  then set sequence 2. Prefix `000000d6` (214 bytes); **489 bytes** for
+  the pair. General v1 permits failure to abandon a pending request.
+  This suffix isolates the ordinary-mode prohibition.
+
+Prepare both frames, then after synced entry emit the pair in **one**
+stdout write with a short P. Require the full accepted byte count, exact
+bytes, EOF, leader exit 0 and group reap. No waiting for reply or stdin
+EOF. Observe only host `start` through shutdown, no further byte even to
+reject, zero dispatches, effect records, external requests or side effects.
+Reject at the request. Neither suffix settles. Repeat with a separately
+locked, non-writing `save` probe for local direct `single`, using its own
+attempt and result. Reject settlement both directly and on anchored
+reconciliation; retain the `pages` hold. A fresh evidence digest cannot
+make this ordinary transcript valid.
+
+For **either** role reject invalid traffic immediately on detection.
+Close input, drain only for physical evidence and let an already exiting
+writer close naturally. Stop survivors, escalate to SIGKILL as needed
+and reap the group within the **same 5000 ms** from detection. No fresh
+grace on EOF, terminal or cleanup. A signal instead of the prescribed
+leader exit, missing bytes, unknown exit or timeout fails the probe even
+if the engine refused it. Apply the same [supervision bounds](../interfaces.md#entry-and-supervision)
+to local attempts; interruption grace never delays rejection.
 
 Keep [M1's settlement distinction](../decisions.md#m1-protocol-failure-and-settlement)
 for ordinary local work. A transport diagnosis of `protocol-failed`

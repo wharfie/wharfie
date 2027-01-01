@@ -1,9 +1,11 @@
 """Substitute exact bytes before parsing. Exercise the same framed role checks."""
 
+from hashlib import sha256
+
 from bounds import render, signal
 from codec import authored, canonical, decode, rejects, require
-from identities import LOCAL
-from values import descriptor, spellings, triplet
+from identities import LOCAL, sample_descriptor
+from values import descriptor, local_spellings, m1_spellings, pinned, triplet
 from wire import frame, mapper, only, request_body, result_value, stdout
 
 
@@ -11,8 +13,63 @@ def nested(n):
     return b"[" * n + b"0" + b"]" * n
 
 
-def check_envelopes(ids):
-    accepted, errors = spellings()
+def trailing_document(doc, suffix, read_contract):
+    # A stale pin masks the decoder. Use the complete original descriptor
+    # first, then pin both top-level values together without a separator.
+    prefix = canonical(doc)
+    original = sha256(prefix).hexdigest()
+    require(pinned(prefix, original, read_contract) == doc["contract"], "valid-prefix")
+    both = prefix + suffix
+    rejects("INTEGRITY", pinned, both, original, read_contract)
+    rejects("syntax", pinned, both, sha256(both).hexdigest(), read_contract)
+    return both
+
+
+def check_codec(probe, accepted, errors):
+    private = probe["canonical"]
+    require(private["build"] == "instrumented" and private["command"] == "canonical"
+            and private["length"] == "uint32be" and private["maxBodyBytes"] == 1048576
+            and private["answers"] == "vectors/canonical.raw" and private["reject"] == "vectors/reject/"
+            and private["accept"] == dict(exit=0, stdout="framed-canonical-utf8", stderr="")
+            and private["refuse"] == dict(exit=2, stdout="", stderr=""), "canonical-probe")
+    positive, trailing = probe["order-equivalent"], probe["trailing"]
+    require(positive["raw"] == "vectors/order-equivalent.raw"
+            and positive["expectEach"] == dict(exit=3, stdout="", stderr="NOT_FOUND\n")
+            and trailing["raw"] == "vectors/reject/trailing.raw"
+            and trailing["expectEach"] == dict(exit=2, stdout="", stderr="DESCRIPTOR\n")
+            and trailing["extraDocument"] == dict(source="canonical-staged-descriptor", suffixHex="5b5d",
+                                                  pin="sha256-of-concatenation"), "public-codec")
+    suffix = bytes.fromhex(trailing["extraDocument"]["suffixHex"])
+    stage = sample_descriptor("rust", "test", "ordinary", 2000)
+    require(stage["contract"]["workflows"]["check"]["steps"][0]["input"] == {"kind": "workflow-input"},
+            "original-selector")
+    both = trailing_document(stage, suffix, lambda raw: decode(raw)["contract"])
+    trailing_document(decode((LOCAL / "descriptor.raw").read_bytes()), suffix, descriptor)
+
+    # Compare the complete private reply, not parsed equality. In particular,
+    # echoing a spelling or framing its LF is wrong even on successful decode.
+    def reply(answer, status, out, err):
+        expected = (2, b"", b"") if answer is None else (0, frame(answer), b"")
+        require((status, out, err) == expected, "canonical-reply")
+
+    for raw, answer in accepted:
+        encoded = canonical(only(frame(raw)))
+        reply(answer, 0, frame(encoded), b"")
+        for wrong in (b"", frame(raw), frame(encoded + b"\n"), frame(encoded) * 2):
+            rejects("canonical-reply", reply, answer, 0, wrong, b"")
+    for reason, raw in [*errors, ("syntax", both)]:
+        rejects(reason, only, frame(raw))
+    reply(None, 2, b"", b"")
+    rejects("canonical-reply", reply, None, 2, b"", b"DESCRIPTOR\n")
+    rejects("canonical-reply", reply, None, 2, frame(b"null"), b"")
+
+
+def check_envelopes(ids, codec):
+    accepted, errors = m1_spellings(codec)
+    check_codec(codec, accepted, errors)
+    extra, rejected = local_spellings()
+    accepted.extend(extra)
+    errors.extend(rejected)
     mark = "@probe"
 
     def probe(skeleton, read, parent_depth=0):
