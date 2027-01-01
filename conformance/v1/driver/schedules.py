@@ -203,7 +203,9 @@ def cleanup(t, transient, directory, end):
         # observation nor the last reader gives the worker a fresh deadline.
         def complete():
             require(wall() < t.history.timer["dueAtUnixMs"], "release-cleanup")
-            return removed() and os.fstat(transient).st_nlink == 0
+            # unlink is visible before the observer has necessarily consumed
+            # its return stop. Keep the same deadline through that stop.
+            return removed() and os.fstat(transient).st_nlink == 0 and not t.observer.io_stops
 
         t.observer.wait(complete, end, "release-cleanup")
     require(removed(), "scratch-cleanup")

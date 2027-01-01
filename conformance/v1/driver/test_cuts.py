@@ -86,6 +86,15 @@ class Cuts(unittest.TestCase):
                 cleanup(t, fd, files.scratch, until())
             create(t.root / "settlement.frames", raw)
             renamed.unlink()
+            # The link count alone cannot establish a complete observation.
+            # Model an unlink whose return stop is still outstanding.
+            t.build.release = True
+            t.observer.io_stops[pid := os.getpid()] = lambda _: None
+            with self.assertRaisesRegex(Violation, "^release-cleanup$"), \
+                    patch.object(t.history, "timer", dict(dueAtUnixMs=9_000_000_000_000)):
+                cleanup(t, fd, files.scratch, time.monotonic()+.02)
+            del t.observer.io_stops[pid]
+            t.build.release = False
             cleanup(t, fd, files.scratch, until())
             # A missing original path cannot vindicate a live directory.
             directory = os.open(t.root, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
