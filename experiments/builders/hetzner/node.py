@@ -6,11 +6,13 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import time
 
 from dispatch import check_host_policy, decode, encode, job_path, private
+from hetzner.worker_export import MAX_BYTES, MAX_JOBS
 from host.placement import connection
 from host.register import endpoint
 from worker import MARGINAL, marginal_project, read_marginal, regular, require, sha, withdrawal_requested
@@ -20,6 +22,21 @@ HERE = Path(__file__).resolve().parent
 TOOLS = '/opt/wharfie/forge/experiments/builders'
 STATE = '/srv/wharfie/forge'
 ENV = dict(PATH='/usr/bin:/bin', LANG='C')
+MODES = ('cold', 'seeded')
+HELPERS = ('paired.sh', 'worker_export.py', 'ingress.py')
+FIXTURE_TREE = '902f620d60dd62902ebb02c7c93438ebb8cd9fc5'
+
+
+def check_fixture(path, revision):
+    """Only the two-commit synthetic repository is eligible for a paired lease."""
+    def git(*args):
+        return subprocess.check_output(['/usr/bin/git', '--no-replace-objects', *args],
+                                       cwd=path, env=ENV, text=True).strip()
+
+    require((path / '.git').is_dir() and not (path / '.git').is_symlink()
+            and git('rev-parse', 'HEAD') == revision and git('rev-parse', 'HEAD^{tree}') == FIXTURE_TREE
+            and git('rev-list', '--count', 'HEAD') == '2' and not git('ls-tree', 'HEAD^')
+            and not git('status', '--porcelain', '--ignored'), 'expected clean, standalone synthetic fixture')
 
 
 def inputs(plan):
@@ -44,7 +61,22 @@ def inputs(plan):
     require(marginal_project(pair) == plan['project'], 'unapproved Cargo metadata')
     install = regular(HERE / 'install.sh', 16384)
     require(sha(install) == plan['install'], 'installer changed')
-    return {**pair, 'kit.tar.gz': verified('wharfie-builder-host.tar.gz'),
+    kit = verified('wharfie-builder-host.tar.gz')
+    if plan.get('paired'):
+        helpers = {name: regular(HERE / name, 16384) for name in HELPERS}
+        require(plan['helpers'] == {k: sha(v) for k, v in helpers.items()}, 'paired installer changed')
+        # Older admitUntil kits may not contain worker timing support.
+        try:
+            with tarfile.open(fileobj=io.BytesIO(kit), mode='r:gz') as archive:
+                require(any(m.isfile() and m.name == 'wharfie-builder-host/experiments/builders/host/timing.py'
+                            for m in archive), 'need the matched timing kit')
+        except tarfile.TarError:
+            raise ValueError('invalid host kit') from None
+        require(info['hostChecksumsSha256'] == plan['kitDigest'], 'changed paired host kit')
+        for path in (plan['repo'], plan['seededRepo']):
+            check_fixture(Path(path), plan['revision'])
+        pair.update(helpers)
+    return {**pair, 'kit.tar.gz': kit,
             'kit.digest': info['hostChecksumsSha256'].encode(), 'install.sh': install}
 
 
@@ -66,7 +98,15 @@ def payload(state):
     plan = state['plan']
     files = inputs(plan)
     require(type(state['deadline']) is int and state['deadline'] > 0, 'invalid lease deadline')
-    files.update({'controller.pub': plan['controller'].encode(), 'name': plan['name'].encode(),
+    if plan.get('paired'):
+        keys = plan['controllers']
+        require(set(keys) == set(MODES) and len({plan['admin'], *keys.values()}) == 3
+                and all(re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]{68}', k) for k in keys.values()),
+                'need separate restricted keys')
+        files.update({mode + '.pub': keys[mode].encode() for mode in MODES})
+    else:
+        files['controller.pub'] = plan['controller'].encode()
+    files.update({'name': plan['name'].encode(),
                   'deadline': str(state['deadline']).encode(),
                   'address': state['address'].encode(), 'fingerprint': state['pin']['fingerprint'].encode(),
                   'rate': str(registered_rate(plan['quote'])).encode()})
@@ -81,15 +121,27 @@ def payload(state):
 
 
 class Host:
-    def __init__(self, directory, state):
+    def __init__(self, directory, state, mode=None):
+        self.lease, self.admin, self.mode, self.root = state, directory / 'admin', mode, STATE
         self.directory, self.state, self.plan = directory, state, state['plan']
+        if mode is not None:
+            require(mode in MODES and self.plan.get('paired') is True, 'unexpected service mode')
+            # Keep the journaled remote pin usable for emergency drain even
+            # when the corresponding local controller directory is missing.
+            self.directory = directory / mode
+            self.state = state['modes'][mode]
+            # Names are scoped to a fresh native HOME. The dispatcher requires
+            # these exact placement labels for the synthetic experiment.
+            self.plan = dict(self.plan, name=mode)
+            if mode == 'seeded':
+                self.plan['repo'] = self.plan['seededRepo']
+            self.root += '-' + mode
         self.repo = Path(self.plan['repo'])
-        self.paired = directory / 'paired'
-        self.store = directory / 'dispatch'
+        self.paired = self.directory / 'paired'
+        self.store = self.directory / 'dispatch'
 
     def ssh(self, command, data=b'', timeout=45):
-        with connection(self.state['address'], 'root', self.directory / 'admin',
-                        self.state['pin']['key']) as (_, ssh):
+        with connection(self.lease['address'], 'root', self.admin, self.lease['pin']['key']) as (_, ssh):
             # Neither SSH diagnostics nor Python's exception text (which
             # includes the entire argv) belong in down/watch output.
             try:
@@ -126,34 +178,67 @@ class Host:
 
     def validate_registration(self, result):
         name = self.plan['name']
-        expected = dict(schemaVersion=2, host=self.state['address'], port=22, user='builder',
-                        public_key=self.state['pin']['key'])
+        expected = dict(schemaVersion=2, host=self.lease['address'], port=22, user='builder',
+                        public_key=self.lease['pin']['key'])
         config = {k: v for k, v in result.items() if k not in expected}
         check_host_policy(config)
-        require(result == {**config, **expected} and config['placement'] == 'host-' + name
+        require(result == {**config, **expected} and type(result['schemaVersion']) is int
+                and type(result['port']) is int and config['placement'] == 'host-' + name
                 and config['project'] == self.plan['project'] and config['slots'] == 2
                 and config['profile']['max_seconds'] == 180 and config['profile']['max_bytes'] == 1048576
                 and config['profile']['micros_per_second'] == registered_rate(self.plan['quote'])
-                and config['profile']['destination'] == self.state['pin']['fingerprint']
-                and config.get('seed'), 'unexpected host registration')
+                and config['profile']['destination'] == self.lease['pin']['fingerprint']
+                and ('seed' in config) == (self.mode != 'cold'), 'unexpected host registration')
+        if self.mode:
+            qualified = dict(image=config['profile']['image'], project=config['project'])
+            if self.mode == 'seeded':
+                qualified.update(seed=config['seed'])
+            require(qualified == self.lease['qualifications'][self.mode], 'unqualified registration')
 
-    def pair(self):
+    def import_profile(self):
         name = self.plan['name']
         profile = self.directory / 'profile.json'
         self.client('import', name, '--profile', profile, '--identity', self.directory / 'controller')
-        self.probe()
 
-    def probe(self):
+    def pair(self):
+        self.import_profile()
+        return self.probe()
+
+    def registration_digest(self):
+        private(self.directory)
+        private(self.paired)
+        root = private(private(self.paired / '.wharfie-builder') / 'ssh-v1')
+        raw = regular(root / (self.state['registration']['placement'] + '.json'), 16384)
+        require(decode(raw) == dict(config=self.state['registration'], identity=str(self.directory / 'controller'))
+                and self.state.get('registrationDigest', sha(raw)) == sha(raw), 'changed native registration')
+        return sha(raw)
+
+    def describe(self):
         name = self.plan['name']
         result = self.state['registration']
-        require(self.client('describe', name)['host'] == result, 'wrong imported profile')
-        greeting = self.client('probe', name)
+        description = self.client('describe', name)
+        require(description['host'] == result, 'wrong imported profile')
+        if self.mode:
+            require(description['registrationDigest'] == self.registration_digest(),
+                    'changed native registration')
+        return description
+
+    def probe(self):
+        description = self.describe()
+        if self.mode:
+            self.check_ledger()
+        greeting = self.client('probe', self.plan['name'])
         require(greeting['capabilities']['state'] == 'accepting'
                 and greeting['sourceTransferred'] is False, 'host not ready')
+        return description
 
     def mi(self, action, *args):
+        if self.mode:
+            private(self.store)
         env = dict(ENV, HOME=str(self.directory), MI_HOME=str(self.store),
                    TMPDIR=os.environ.get('TMPDIR', '/tmp'))
+        if self.mode:
+            env['TMPDIR'] = str(private(self.directory / 'tmp'))
         return decode(subprocess.check_output([self.checked('mi'), 'builder', action, *args],
                                               cwd=self.repo, env=env, timeout=330))
 
@@ -220,7 +305,7 @@ class Host:
     def prove(self, consent):
         started = time.monotonic()
         previous = {self.state['fence']['submission']} if 'fence' in self.state else set()
-        require(self.native_records().keys() == previous and time.time() < self.state['deadline'],
+        require(self.native_records().keys() == previous and time.time() < self.lease['deadline'],
                 'expected an unused pilot pairing inside the lease window')
         baseline = self.grant('enable', consent)
         require(baseline['enabled'] is True and baseline['state'] == 'passed'
@@ -231,8 +316,20 @@ class Host:
         first = self.winning_check(previous, baseline)
         preview = self.grant('preview')
         require(preview['digest'] == consent and preview['baseline'] == self.plan['revision']
-                and time.time() < self.state['deadline'],
-                'selection changed or lease expired before the combined check')
+                and time.time() < self.lease['deadline'],
+                'selection changed or lease expired after baseline' if self.mode
+                else 'selection changed or lease expired before the combined check')
+        if self.mode:
+            # trial-pair checks for exactly one approved baseline in the store.
+            receipt = baseline['receipt']
+            require(baseline['recovered'] is False and baseline['diagnostics'] == []
+                    and receipt['grantDigest'] == consent
+                    and receipt['registrationDigest'] == self.state['registrationDigest']
+                    and receipt['revision'] == self.plan['revision']
+                    and receipt['submission'] == first['submission'] and receipt['attempt'] == first['attempt']
+                    and receipt['requestDigest'] == first['digest'] and receipt['sourceDigest'] == first['source'],
+                    'wrong baseline receipt')
+            return dict(baseline=baseline, checks=[first], grant=consent, baselineSeconds=round(elapsed, 3))
         combined = time.monotonic()
         result = self.mi('check')
         require(result['state'] == 'passed' and result['settled'] is True and result['stale'] is False
@@ -246,18 +343,22 @@ class Host:
                     combinedSeconds=round(finished - combined, 3), totalSeconds=round(time.monotonic() - started, 3))
 
     def operator(self, script):
-        return decode(self.ssh(f'cd {TOOLS} && runuser -u builder -- /usr/bin/python3 -E -s -B -',
-                               script.encode()))
+        data = self.ssh(f'cd {TOOLS} && runuser -u builder -- /usr/bin/python3 -E -s -B -', script.encode())
+        require(not self.mode or len(data) <= MAX_BYTES, 'oversized operator response')
+        return decode(data)
 
     def activity(self):
         return self.operator(f'''
 import json, sqlite3
-db = sqlite3.connect("file:{STATE}/jobs.sqlite?mode=ro", uri=True)
+db = sqlite3.connect("file:{self.root}/jobs.sqlite?mode=ro", uri=True)
 count, busy = db.execute("SELECT count(*),count(*) FILTER (WHERE releases=0) FROM jobs").fetchone()
 print(json.dumps(dict(count=count, busy=busy)))
 ''')
 
     def stop_sends(self):
+        if self.mode:
+            private(self.directory)
+            private(self.store)
         status = self.mi('status')
         grant = status.get('grant')
         if grant is not None:
@@ -265,7 +366,28 @@ print(json.dumps(dict(count=count, busy=busy)))
                     'different grant in pilot store')
             if grant['state'] in ('active', 'pending') or status['enabled'] is True:
                 status = self.mi('disable')
+                if self.mode:
+                    status = self.mi('status')
         require(status['enabled'] is False and status['unresolved'] == [], 'controller still busy')
+        if self.mode:
+            grant = status.get('grant')
+            require(grant is None or (grant['host'] == self.plan['name']
+                    and grant['state'] not in ('active', 'pending')), 'unconfirmed grant closure')
+        pending = self.check_pending()
+        if self.mode and self.state.get('proof') == 'passed':
+            require('registrationDigest' in self.state, 'missing native registration pin')
+            require(grant is not None and grant['state'] == 'disabled'
+                    and grant['approvalDigest'] == self.state['grant']
+                    and grant['registrationDigest'] == self.state['registrationDigest']
+                    and status['capacity'] == dict(limit=2, held=0, queued=0, available=2),
+                    'unconfirmed original grant retirement')
+        return status, pending
+
+    def check_pending(self):
+        if self.mode:
+            private(self.paired)
+            if withdrawal_requested(self.paired / '.wharfie-builder'):
+                private(self.paired / '.wharfie-builder')
         pending = decode(subprocess.check_output(
             [self.checked('builder'), 'ssh', 'list', '--json'],
             env=dict(ENV, HOME=str(self.paired)), cwd=self.paired, timeout=60))
@@ -276,22 +398,43 @@ print(json.dumps(dict(count=count, busy=busy)))
             job_path(self.paired, key)  # validate the opaque ID before displaying it
             raise ValueError('resolve pending native sends in the paired HOME before retiring: '
                              f'wharfie-builder ssh inspect --submission {key}')
+        return pending
 
     def ledger_script(self):
         config = {k: v for k, v in self.state['registration'].items()
                   if k not in ('schemaVersion', 'host', 'port', 'user', 'public_key')}
-        cutoff = int(self.state['deadline']) if self.plan.get('admitUntil') is True else None
+        cutoff = int(self.lease['deadline']) if self.plan.get('admitUntil') is True else None
+        pin = self.state.get('ledgerDigest')
+        require(pin is None or re.fullmatch('[a-f0-9]{64}', pin), 'invalid ledger pin')
         return f'''
 from pathlib import Path
 from dispatch import encode
 from supervisor import Supervisor
 from host.register import drained
 from worker import require, sha
-root = Path("{STATE}")
+root = Path("{self.root}")
+if {bool(pin)}:
+    import sys
+    sys.path.insert(0, '/opt/wharfie')
+    from worker_export import ledger_digest
+    require(ledger_digest(root) == "{pin}", "replaced pilot ledger")
 service = Supervisor(root)
 require(sha(encode(service.config)) == "{sha(encode(config))}" and getattr(service, 'admit_until', None) == {cutoff},
         "wrong pilot service")
 '''
+
+    def check_ledger(self):
+        digest = self.operator(self.ledger_script() + '''
+import sys
+sys.path.insert(0, '/opt/wharfie')
+from worker_export import ledger_digest
+print(encode(ledger_digest(root)).decode())
+''')
+        require(re.fullmatch('[0-9a-f]{64}', digest)
+                and self.state.get('ledgerDigest', digest) == digest
+                and all(digest != arm.get('ledgerDigest') for mode, arm in self.lease['modes'].items()
+                        if mode != self.mode), 'wrong service ledger')
+        self.state['ledgerDigest'] = digest
 
     def retire(self):
         # Pre-cutoff pilots saved the original exported profile separately.
@@ -306,14 +449,15 @@ require(sha(encode(service.config)) == "{sha(encode(config))}" and getattr(servi
         # Neither failure allows the caller to progress to deletion.
         controller_error = None
         try:
-            self.stop_sends()
+            self.closed_controller = self.stop_sends()
         except ValueError as error:
             controller_error = error
             raise
         finally:
             try:
-                result = self.operator(self.ledger_script() + '''
-service.ledger.retire()
+                revoke = 'True' if self.mode and self.lease.get('revoke') is True else ''
+                result = self.operator(self.ledger_script() + f'''
+service.ledger.retire({revoke})
 print(encode(drained(root)).decode())
 ''')
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -326,15 +470,23 @@ print(encode(drained(root)).decode())
 
     def archive(self):
         # Store just the terminal job ledger. No diagnostics, source or container state.
-        rows = self.operator(self.ledger_script() + '''
+        query = 'SELECT * FROM jobs ORDER BY submission'
+        if self.mode:
+            query = ('SELECT submission,digest,placement,attempt,deadline,state,outcome,releases '
+                     f'FROM jobs ORDER BY submission LIMIT {MAX_JOBS + 1}')
+        rows = self.operator(self.ledger_script() + f'''
 import time
 until = drained(root)['last_receipt_expiry']
 require(until is None or time.time() >= until, "worker still retaining receipts")
 require(not service.db.execute("""SELECT 1 FROM jobs WHERE state='complete'
         AND outcome IN ('success','compile-error') AND deadline > ? LIMIT 1""",
         (time.time() - 86400,)).fetchone(), "check retention has not elapsed")
-print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER BY submission")]).decode())
+print(encode([dict(row) for row in service.db.execute("{query}")]).decode())
 ''')
+        self.settlements(rows)
+        return rows
+
+    def settlements(self, rows):
         require(isinstance(rows, list) and len(rows) >= self.state.get('count', 0)
                 and all(r['releases'] == 1 and r['placement'] == 'host-' + self.plan['name']
                         and r['state'] in ('complete', 'cancelled', 'expired', 'busy') for r in rows),
@@ -351,8 +503,12 @@ print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER 
             require(not withdrawal_requested(job / 'blobs'),
                     f'inspect retained native blobs before retiring: wharfie-builder ssh inspect --submission {key}')
             settled = decode(regular(job / 'settled', 4096))
-            require(archived[key]['digest'] == record['digest']
+            require(type(settled['deadline']) is int and archived[key]['digest'] == record['digest']
                     and settled == {k: archived[key][k] for k in
                                     ('attempt', 'digest', 'submission', 'state', 'outcome', 'deadline')},
                     'missing or conflicting native settlement in worker archive')
-        return rows
+            if self.mode:
+                require(regular(job / 'attempt', 32) == settled['attempt'].encode()
+                        and regular(job / 'deadline', 20) == encode(settled['deadline']),
+                        'conflicting native attempt or deadline')
+        return records

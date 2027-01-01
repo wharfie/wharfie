@@ -1,0 +1,972 @@
+//! No call to Ledger::open, including on an apparent first use. That entry
+//! point may recover, initialize or upgrade an embedded Cargo store.
+use super::*;
+use crate::{native::program::file_id, portable::stage};
+use rustix::{
+    fs::{FlockOperation, flock},
+    io::retry_on_intr,
+};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::fs::{FileExt, MetadataExt},
+    path::PathBuf,
+};
+
+const VERSION: &str = "rust-portable-1";
+const WAIT: Duration = Duration::from_secs(5);
+// Earlier drafts lack private admission nonces. Reject them during
+// the read-only ownership check; never synthesize receipts.
+const SCHEMA_EXTENSION: &str = "
+    PRAGMA user_version=103;
+    PRAGMA application_id=1464881744;
+    CREATE TABLE binding(
+        slot INTEGER PRIMARY KEY CHECK(slot=1), identity TEXT NOT NULL
+    ) STRICT;
+    ALTER TABLE authority ADD COLUMN session TEXT CHECK(
+        (mode='IDLE' AND session IS NULL) OR
+        (mode!='IDLE' AND session IS NOT NULL AND length(session)=32
+         AND session NOT GLOB '*[^0-9a-f]*'));
+    CREATE TABLE drain_requests(
+        epoch INTEGER PRIMARY KEY CHECK(epoch>0),
+        session_digest TEXT NOT NULL CHECK(length(session_digest)=64),
+        nonce TEXT NOT NULL CHECK(length(nonce)=32)
+    ) STRICT;
+    CREATE TABLE worker_releases(
+        epoch INTEGER PRIMARY KEY CHECK(epoch>0),
+        session_digest TEXT NOT NULL CHECK(length(session_digest)=64)
+    ) STRICT;
+    CREATE TABLE projections(
+        name TEXT PRIMARY KEY REFERENCES runs(name), data TEXT NOT NULL,
+        chain TEXT NOT NULL
+    ) STRICT;
+    ALTER TABLE pending ADD COLUMN work TEXT;
+    ALTER TABLE events ADD COLUMN private TEXT;
+    ALTER TABLE events ADD COLUMN transcript BLOB;
+    ALTER TABLE events ADD COLUMN chain TEXT;";
+
+pub(crate) fn directory(root: &Path) -> PathBuf {
+    root.join("portable-rust")
+}
+
+pub(super) fn identity(id: &Identity) -> Value {
+    json!({"engine":"rust","appId":id.app_id,"revisionId":id.revision_id,"schema":VERSION})
+}
+
+fn publication_parent(root: &Path) -> Result<&Path> {
+    let parent = root.parent().context(Refusal::Store)?;
+    ensure!(
+        parent.metadata()?.dev() == root.metadata()?.dev(),
+        Refusal::Io
+    );
+    Ok(parent)
+}
+
+fn initialize(root: &Path, id: &Identity, _admission: Option<&str>) -> Result<()> {
+    // Build a *complete* image before its only publication. Even a kill in
+    // sqlite3_initialize leaves the locked root empty. A sibling staging
+    // directory is never a candidate for discovery or crash recovery.
+    let parent = publication_parent(root)?;
+    // Test sibling creation with the actual operation, under the root
+    // lock. Never fall back to building in the root or copying across mounts.
+    let temp = tempfile::Builder::new()
+        .prefix(".wharfie-init-")
+        .tempdir_in(parent)
+        .context(Refusal::Io)?;
+    let dir = temp.path();
+    let mut db = Connection::open(dir.join("ledger"))?;
+    configure_writer(&db)?;
+    let tx = db.transaction_with_behavior(Immediate)?;
+    tx.execute_batch(&SCHEMA.replace("'READY', 'STARTED'", "'READY', 'CLAIMED', 'STARTED'"))?;
+    tx.execute_batch(writers::SCHEMA)?;
+    tx.execute_batch(cancel::SCHEMA)?;
+    tx.execute_batch(SCHEMA_EXTENSION)?;
+    let manifest = identity(id).to_string();
+    tx.execute("INSERT INTO binding VALUES(1,?1)", [manifest])?;
+    tx.execute(
+        "INSERT INTO authority VALUES(1,?1,0,'IDLE',NULL,NULL)",
+        [&id.revision_id],
+    )?;
+    tx.commit()?;
+    let seal =
+        json!({"identity":identity(id),"schemaDigest":schema(&db)?,"state":"ready"}).to_string();
+    db.close().map_err(|(_, e)| e)?;
+    let mut marker = File::create_new(dir.join("binding"))?;
+    marker.write_all(seal.as_bytes())?;
+    marker.sync_all()?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.join("attempts"))?;
+    File::open(dir)?.sync_all()?;
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    if let Some(run_id) = _admission {
+        control::hit("root-before-publication", run_id, None, 0, now()?, &[])?;
+    }
+    fs::rename(dir, directory(root))?;
+    File::open(root)?.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    if let Some(run_id) = _admission {
+        control::hit("root-published", run_id, None, 0, now()?, &[])?;
+    }
+    Ok(())
+}
+
+fn schema(db: &Connection) -> Result<String> {
+    let sql: String = db.query_row(
+        "SELECT group_concat(sql, char(0) ORDER BY type,name) FROM sqlite_schema",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(codec::sha(sql.as_bytes()))
+}
+
+// Both fstat and the no-follow path lookup can sample the inode just
+// after unlink. Only a private, owned, regular file can count as deleted.
+fn linked_file(meta: &fs::Metadata) -> Result<bool> {
+    ensure!(
+        meta.is_file()
+            && meta.nlink() <= 1
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0,
+        Refusal::Store
+    );
+    Ok(meta.nlink() == 1)
+}
+
+fn regular(path: &Path) -> Result<File> {
+    let file = stage::open(path)?;
+    ensure!(linked_file(&file.metadata()?)?, Refusal::Store);
+    Ok(file)
+}
+
+// Only deletion (including a now-unlinked open file) permits another
+// observation. Never reinterpret an observed link or bad mode as churn.
+fn journal(path: &Path) -> Result<Option<File>> {
+    fresh_journal(path, stage::open(path))
+}
+
+fn fresh_journal(path: &Path, mut opened: Result<File>) -> Result<Option<File>> {
+    let start = Instant::now();
+    loop {
+        match opened {
+            Ok(file) => {
+                if linked_file(&file.metadata()?)? {
+                    return Ok(Some(file));
+                }
+            }
+            Err(e) if missing(&e) => {}
+            Err(e) => {
+                // A socket, for example, fails open with ENXIO before
+                // fstat. Reject invalid membership, but preserve the open
+                // error for unavailable storage. Never retry this failure.
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    linked_file(&meta)?;
+                }
+                return Err(e);
+            }
+        }
+        if !retry_journal(fs::symlink_metadata(path), start.elapsed())? {
+            return Ok(None);
+        }
+        opened = stage::open(path);
+    }
+}
+
+// Only a missing name confirms absence. Reopen a replacement (one link)
+// or re-observe another unlink (zero links) under the original deadline.
+fn retry_journal(observed: io::Result<fs::Metadata>, elapsed: Duration) -> Result<bool> {
+    let meta = match observed {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    linked_file(&meta)?;
+    ensure!(elapsed < WAIT, Refusal::Io);
+    Ok(true)
+}
+
+fn missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+// The probe is both an ownership check and a real read of a potentially
+// busy database. A lock timeout or failed copy is not evidence of a
+// different owner. Missing mandatory members and invalid bytes are.
+fn probe_error(error: anyhow::Error) -> anyhow::Error {
+    use rusqlite::ErrorCode;
+    if error.is::<Refusal>() {
+        return error;
+    }
+    let unavailable = if let Some(e) = error.downcast_ref::<io::Error>() {
+        !matches!(
+            e.raw_os_error(),
+            Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::EACCES)
+        ) && e.kind() != io::ErrorKind::UnexpectedEof
+    } else {
+        matches!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(
+                ErrorCode::DatabaseBusy
+                    | ErrorCode::DatabaseLocked
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::DiskFull
+                    | ErrorCode::CannotOpen
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::PermissionDenied
+                    | ErrorCode::OutOfMemory
+            )
+        )
+    };
+    error.context(if unavailable {
+        Refusal::Io
+    } else {
+        Refusal::Store
+    })
+}
+
+fn probe(dir: &Path, id: &Identity, access: &Access) -> Result<()> {
+    stage::private(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        match entry.file_name().to_str() {
+            Some("attempts" | "binding" | "ledger" | "ledger-journal") => {}
+            _ => bail!(Refusal::Store),
+        }
+    }
+    drop(journal(&dir.join("ledger-journal"))?);
+    stage::private(&dir.join("attempts"))?;
+    let mut marker = Vec::new();
+    regular(&dir.join("binding"))?
+        .take(4097)
+        .read_to_end(&mut marker)?;
+    ensure!(marker.len() <= 4096, Refusal::Store);
+    let record = codec::parse(&marker)?;
+    ensure!(
+        record["identity"] == identity(id) && record["state"] == "ready",
+        Refusal::Store
+    );
+    let path = dir.join("ledger");
+    // Reject empty and WAL stores before even a read-only SQLite open can
+    // clean up a journal or create a sidecar. The two format bytes never
+    // change in this DELETE-mode schema. Page count and change counter do.
+    let mut format = [0; 2];
+    regular(&path)?.read_exact_at(&mut format, 18)?;
+    ensure!(format == [1, 1], Refusal::Store);
+    let start = Instant::now();
+    loop {
+        // Never use immutable=1 on a live database. Take a real SQLite
+        // snapshot so readers wait out an exclusive writer, including a
+        // growing commit that has written page 1 but not the new pages.
+        let result = readonly(&path).and_then(|db| verify_owner(&db, id, &record));
+        let needs_rollback = result.as_ref().err().is_some_and(|error| {
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+                == Some(rusqlite::ErrorCode::ReadOnly)
+        });
+        if !needs_rollback || !matches!(access, Access::Query | Access::Writer) {
+            return result;
+        }
+        if preview_rollback(dir, id, &record)? {
+            return Ok(());
+        }
+        // Another opener completed or started recovery during the copy.
+        // Discard the entire preview and go back through SQLite locking.
+        ensure!(start.elapsed() < WAIT, Refusal::Io);
+    }
+}
+
+fn readonly(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(WAIT)?;
+    db.execute_batch("PRAGMA query_only=ON")?;
+    Ok(db)
+}
+
+fn verify_owner(db: &Connection, id: &Identity, record: &Value) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let digest = schema(&tx)?;
+    ensure!(
+        *record == json!({"identity":identity(id),"schemaDigest":digest,"state":"ready"}),
+        Refusal::Store
+    );
+    check(&tx, id)
+}
+
+// The committed authority revision is part of the ownership proof. A hot
+// journal can cover that page too: neither its uncommitted bytes nor the
+// external marker alone suffice. Let the same SQLite pager roll back only
+// a private copy, checking both source file identities across the copy.
+fn preview_rollback(dir: &Path, id: &Identity, record: &Value) -> Result<bool> {
+    let ledger = dir.join("ledger");
+    let log_path = dir.join("ledger-journal");
+    let mut db = regular(&ledger)?;
+    let Some(mut rollback) = journal(&log_path)? else {
+        return Ok(false);
+    };
+    let before = (file_id(&db.metadata()?), file_id(&rollback.metadata()?));
+    let copy = tempfile::Builder::new()
+        .prefix("wharfie-recovery-")
+        .tempdir_in("/tmp")
+        .context(Refusal::Io)?;
+    let path = copy.path().join("ledger");
+    for (source, name) in [(&mut db, "ledger"), (&mut rollback, "ledger-journal")] {
+        let mut target = File::create_new(copy.path().join(name)).context(Refusal::Io)?;
+        io::copy(source, &mut target).context(Refusal::Io)?;
+    }
+    if file_id(&regular(&ledger)?.metadata()?) != before.0
+        || journal(&log_path)?
+            .map(|f| f.metadata().map(|m| file_id(&m)))
+            .transpose()?
+            != Some(before.1)
+    {
+        return Ok(false);
+    }
+    let preview = open_query_only(&path, WAIT)?;
+    verify_owner(&preview, id, record)?;
+    Ok(true)
+}
+
+fn bound(db: &Connection, id: &Identity) -> Result<()> {
+    let matches: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM binding, pragma_application_id, pragma_user_version
+         WHERE application_id=1464881744 AND user_version=103 AND identity=?1 AND slot=1
+         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='drain_requests')
+         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_releases'))",
+        [identity(id).to_string()],
+        |r| r.get(0),
+    )?;
+    ensure!(matches, Refusal::Store);
+    Ok(())
+}
+
+pub(super) fn check(db: &Connection, id: &Identity) -> Result<()> {
+    bound(db, id)?;
+    let matches: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM authority WHERE slot=1 AND revision=?1
+           AND owner IS NULL AND ((mode='IDLE' AND session IS NULL) OR
+           (mode IN ('RUNNING','DRAINING') AND length(session)=32
+            AND session NOT GLOB '*[^0-9a-f]*')))",
+        [&id.revision_id],
+        |r| r.get(0),
+    )?;
+    ensure!(matches, Refusal::Store);
+    Ok(())
+}
+
+pub(crate) enum Access {
+    Query,
+    Writer,
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    Observer,
+}
+
+pub(crate) fn open(
+    root: &Path,
+    id: &Identity,
+    access: Access,
+    create: bool,
+) -> Result<Option<Ledger>> {
+    connect(root, id, access, create, None)
+}
+
+pub(crate) fn submit(root: &Path, id: &Identity, run_id: &str) -> Result<Ledger> {
+    connect(root, id, Access::Writer, true, Some(run_id))?.context(Refusal::Io)
+}
+
+fn connect(
+    root: &Path,
+    id: &Identity,
+    access: Access,
+    create: bool,
+    admission: Option<&str>,
+) -> Result<Option<Ledger>> {
+    if let Err(e) = fs::symlink_metadata(root) {
+        if e.kind() == io::ErrorKind::NotFound && !create {
+            return Ok(None);
+        }
+        return Err(e.into());
+    }
+    let guard = stage::private(root).map_err(probe_error)?;
+    if create {
+        // Join the kernel's queue with every other first-use contender.
+        // The lock covers publication only, never an admission decision.
+        retry_on_intr(|| flock(&guard, FlockOperation::LockExclusive))?;
+    }
+    let meta = guard.metadata()?;
+    let current = stage::private(root).map_err(probe_error)?.metadata()?;
+    ensure!(
+        (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
+        Refusal::Store
+    );
+    let mut entries = fs::read_dir(root)?;
+    if let Some(entry) = entries.next() {
+        ensure!(
+            entry?.file_name() == "portable-rust" && entries.next().is_none(),
+            Refusal::Store
+        );
+    } else if create && matches!(access, Access::Writer) {
+        initialize(root, id, admission)?;
+    } else {
+        return Ok(None);
+    }
+    let dir = directory(root);
+    probe(&dir, id, &access).map_err(probe_error)?;
+    drop(guard);
+    let path = dir.join("ledger");
+    // Only the already-proven owner's operator can recover a hot journal.
+    // External observation must instead refuse if a write would be needed.
+    let db = match access {
+        Access::Query => open_query_only(&path, WAIT)?,
+        Access::Writer => {
+            let db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.busy_timeout(WAIT)?;
+            configure_writer(&db)?;
+            db.execute_batch("PRAGMA foreign_keys=ON")?;
+            db
+        }
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        Access::Observer => readonly(&path)?,
+    };
+    check(&db, id)?;
+    Ok(Some(Ledger(db, id.clone(), None, Default::default())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_republished_journal_must_be_opened_and_checked_afresh() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, store, _) = active_store(root.path())?;
+        let path = directory(root.path()).join("ledger-journal");
+        let ledger = path.with_file_name("ledger");
+        fs::set_permissions(ledger, fs::Permissions::from_mode(0o600))?;
+        let begin = "BEGIN IMMEDIATE; UPDATE authority SET epoch=epoch+1";
+        store.0.execute_batch(begin)?;
+        let old = stage::open(&path)?;
+        store.0.execute_batch("ROLLBACK")?;
+        assert_eq!(old.metadata()?.nlink(), 0);
+        // Feed the inode of a real deletion to the path-lookup branch too.
+        assert!(retry_journal(old.metadata(), Duration::ZERO)?);
+        let timeout = retry_journal(old.metadata(), WAIT).unwrap_err();
+        let refusal = timeout.downcast_ref::<Refusal>();
+        assert!(matches!(refusal, Some(Refusal::Io)));
+        let unlinked = old.try_clone()?;
+        let absent = stage::open(&path);
+        assert!(absent.as_ref().is_err_and(missing));
+        store.0.execute_batch(begin)?;
+        let current = path.metadata()?.ino();
+        assert_ne!(current, old.metadata()?.ino());
+        for observed in [Ok(old), absent] {
+            let reopened = fresh_journal(&path, observed)?.unwrap();
+            assert_eq!(reopened.metadata()?.ino(), current);
+        }
+        // An open failure on a valid replacement is neither proof of
+        // deletion nor proof of a foreign object, even for ENXIO.
+        for errno in [libc::EIO, libc::ENXIO] {
+            let failed = Err(io::Error::from_raw_os_error(errno).into());
+            let error = probe_error(fresh_journal(&path, failed).unwrap_err());
+            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        }
+        unlinked.set_permissions(fs::Permissions::from_mode(0o644))?;
+        for error in [
+            retry_journal(unlinked.metadata(), Duration::ZERO).unwrap_err(),
+            fresh_journal(&path, Ok(unlinked)).unwrap_err(),
+        ] {
+            let refusal = error.downcast_ref::<Refusal>();
+            assert!(matches!(refusal, Some(Refusal::Store)));
+        }
+        store.0.execute_batch("ROLLBACK")?;
+        assert!(journal(&path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_rollback_loop_can_unlink_during_either_journal_lookup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, store, _) = active_store(root.path())?;
+        let path = directory(root.path()).join("ledger-journal");
+        let ledger = path.with_file_name("ledger");
+        fs::set_permissions(ledger, fs::Permissions::from_mode(0o600))?;
+        thread::scope(|scope| -> Result<()> {
+            let reader = scope.spawn(|| -> Result<()> {
+                for _ in 0..4096 {
+                    drop(journal(&path)?);
+                }
+                Ok(())
+            });
+            let churn = "BEGIN IMMEDIATE; UPDATE authority SET epoch=epoch+1; ROLLBACK";
+            for _ in 0..256 {
+                store.0.execute_batch(churn)?;
+            }
+            reader.join().unwrap()
+        })?;
+        assert!(journal(&path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_requires_a_same_device_parent() -> Result<()> {
+        let mount = Path::new("/dev/shm");
+        if mount.metadata()?.dev() != Path::new("/dev").metadata()?.dev() {
+            let error = publication_parent(mount).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        }
+        Ok(())
+    }
+
+    fn active_store(root: &Path) -> Result<(Descriptor, Ledger, Authority)> {
+        let d = Descriptor::new(include_bytes!(
+            "../../../../../../conformance/v1/descriptor.json"
+        ))?;
+        initialize(root, &d.id, None)?;
+        let db = Connection::open(directory(root).join("ledger"))?;
+        db.busy_timeout(Duration::ZERO)?;
+        let mut store = Ledger(db, d.id.clone(), None, Default::default());
+        let request = d.request("run", "check", json!({"path":"/input"}))?;
+        admit(&mut store, &d, "run", request)?;
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let active = Authority::read(&tx, &d.id)?.acquire(&tx)?;
+        commit(tx, &d.id, None)?;
+        Ok((d, store, active))
+    }
+
+    fn assert_busy_abort(error: anyhow::Error) {
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+    }
+
+    fn stage_release(tx: &Connection, worker: &Authority) -> Result<()> {
+        worker.transition(tx, "IDLE")?;
+        tx.execute(
+            "INSERT INTO worker_releases(epoch,session_digest) VALUES(?1,?2)",
+            worker.release_key()?,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_store_cannot_prove_which_admission_committed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, store, _) = active_store(root.path())?;
+        store.0.execute_batch("PRAGMA user_version=102")?;
+        let error = check(&store.0, &d.id).unwrap_err();
+        let refusal = error.downcast_ref::<Refusal>();
+        assert!(matches!(refusal, Some(Refusal::Store)));
+        Ok(())
+    }
+
+    #[test]
+    fn offline_epoch_exhaustion_is_not_a_stale_start() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, _) = active_store(root.path())?;
+        store.0.execute(
+            "UPDATE authority SET epoch=?1,mode='IDLE',session=NULL",
+            [codec::MAX],
+        )?;
+        let request = d.request("new", "check", Value::Null)?;
+        let error = admit(&mut store, &d, "new", request).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        assert!(History::load(&store.0, &d, "new")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn same_millisecond_admissions_cannot_confirm_each_others_commit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+        let stage = |tx: &rusqlite::Transaction<'_>| -> Result<History> {
+            let request = d.request("live", "check", json!({"path":"/input"}))?;
+            let mut h = History::new("live", request, &d)?;
+            save_request(tx, &h.run)?;
+            h.publish(tx, active.admission(tx, &d.id)?, &[], active.row.epoch, 7)?;
+            Ok(h)
+        };
+        // A shared reader forces an explicit BUSY rollback. No readback
+        // may convert that failure to a successful creation.
+        let read = peer.transaction()?;
+        assert!(Authority::read(&read, &d.id)? == active);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut lost = stage(&tx)?;
+        assert_busy_abort(commit_admission(tx, &d, &mut lost).unwrap_err());
+        assert!(store.0.is_autocommit());
+        assert!(History::load(&read, &d, "live")?.is_none());
+        drop(read);
+
+        // Complete the transactions behind the handles so COMMIT reports
+        // an error in autocommit mode. Another writer wins before readback.
+        let first = store.0.transaction_with_behavior(Immediate)?;
+        let mut rolled_back = stage(&first)?;
+        first.execute_batch("ROLLBACK")?;
+        let second = peer.transaction_with_behavior(Immediate)?;
+        let mut winner = stage(&second)?;
+        second.execute_batch("COMMIT")?;
+        assert_eq!(rolled_back.data, winner.data);
+        assert_ne!(rolled_back.chain, winner.chain);
+        let error = commit_admission(first, &d, &mut rolled_back).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        active.acquire(&tx)?;
+        commit(tx, &d.id, None)?;
+        commit_admission(second, &d, &mut winner)?;
+        let actual = checked(&store.0, &d, "live")?;
+        assert_eq!(actual.chain, winner.chain);
+        assert_ne!(actual.chain, lost.chain);
+        let reply = admit(&mut store, &d, "live", winner.run.request)?;
+        assert_eq!(reply["replayed"], true);
+        let receipt: String = store.0.query_row(
+            "SELECT json_extract(private,'$.nonce') FROM events WHERE name='live' AND seq=1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(receipt.len(), 32);
+        assert!(!actual.data.to_string().contains(&receipt));
+        assert!(!reply.to_string().contains(&receipt));
+        // Matching seal columns alone cannot validate damaged private bytes.
+        store.0.execute(
+            "UPDATE events SET private=json_remove(private,'$.nonce') WHERE name='live'",
+            [],
+        )?;
+        let read = store.0.transaction()?;
+        assert!(confirm_admission(&read, &d, &actual).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admission_readback_preserves_the_creator_after_drain_and_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let offline = checked(&store.0, &d, "run")?;
+        assert_eq!(offline.data["receipt"]["admissionEpoch"], 1);
+        let request = d.request("live", "check", json!({"path":"/input"}))?;
+        assert_eq!(admit(&mut store, &d, "live", request)?["replayed"], false);
+        let live = checked(&store.0, &d, "live")?;
+        assert_eq!(live.data["receipt"]["admissionEpoch"], active.row.epoch);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        active.transition(&tx, "DRAINING")?;
+        let draining = Authority::read(&tx, &d.id)?;
+        commit_checked(tx, &d.id, None, Some(&active))?;
+        let read = store.0.transaction()?;
+        for h in [&offline, &live] {
+            assert_eq!(confirm_admission(&read, &d, h)?.chain, h.chain);
+        }
+        drop(read);
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        stage_release(&tx, &draining)?;
+        commit_checked(tx, &d.id, None, Some(&draining))?;
+        let read = store.0.transaction()?;
+        let idle = Authority::read(&read, &d.id)?;
+        assert!(idle.row.is_idle());
+        assert_eq!(confirm_admission(&read, &d, &live)?.chain, live.chain);
+        drop(read);
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let next = idle.acquire(&tx)?;
+        commit(tx, &d.id, None)?;
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut current = checked(&tx, &d, "run")?;
+        let claim = Change::Claim { nonce: nonce(&tx)? };
+        current.publish(&tx, claim, &[], next.row.epoch, 10)?;
+        commit(tx, &d.id, Some(&current))?;
+        let read = store.0.transaction()?;
+        let confirmed = confirm_admission(&read, &d, &offline)?;
+        assert_eq!(confirmed.status(), "CLAIMED");
+        assert_eq!(confirmed.data["receipt"], offline.data["receipt"]);
+        assert_eq!(confirm_admission(&read, &d, &live)?.chain, live.chain);
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_drain_cannot_borrow_a_competitors_transition_or_release() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+        let read = peer.transaction()?;
+        assert!(Authority::read(&read, &d.id)? == active);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        active.transition(&tx, "DRAINING")?;
+        let lost = active.drain_nonce(&tx)?.unwrap();
+        assert_busy_abort(commit_checked(tx, &d.id, None, Some(&active)).unwrap_err());
+        assert!(store.0.is_autocommit());
+        assert!(Authority::read(&store.0, &d.id)? == active);
+        assert!(active.drain_nonce(&store.0)?.is_none());
+        let error = confirm_drain(&read, &d.id, &active, Some(&lost)).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        drop(read);
+
+        // A second connection now wins the identical CAS. Challenge the
+        // ambiguous-outcome path with both callers' actual transaction IDs.
+        let tx = peer.transaction_with_behavior(Immediate)?;
+        active.transition(&tx, "DRAINING")?;
+        let winner = active.drain_nonce(&tx)?.unwrap();
+        let worker = Authority::read(&tx, &d.id)?;
+        commit_checked(tx, &d.id, None, Some(&active))?;
+        let check = || -> Result<()> {
+            let read = store.0.unchecked_transaction()?;
+            confirm_drain(&read, &d.id, &active, Some(&winner))?;
+            let error = confirm_drain(&read, &d.id, &active, Some(&lost)).unwrap_err();
+            let refusal = error.downcast_ref::<Refusal>();
+            assert!(matches!(refusal, Some(Refusal::Stale)));
+            Ok(())
+        };
+        check()?;
+        let tx = peer.transaction_with_behavior(Immediate)?;
+        stage_release(&tx, &worker)?;
+        commit_checked(tx, &d.id, None, Some(&worker))?;
+        check()
+    }
+
+    #[test]
+    fn ambiguous_release_distinguishes_takeover_from_acquisition_after_idle() -> Result<()> {
+        for takeover in [false, true] {
+            let root = tempfile::tempdir()?;
+            let (d, mut store, active) = active_store(root.path())?;
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            active.transition(&tx, "DRAINING")?;
+            let request = active.drain_nonce(&tx)?.unwrap();
+            let worker = Authority::read(&tx, &d.id)?;
+            commit_checked(tx, &d.id, None, Some(&active))?;
+            let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+            let read = peer.transaction()?;
+            let error = confirm_drain(&read, &d.id, &worker, None).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            stage_release(&tx, &worker)?;
+            if takeover {
+                assert_busy_abort(commit_checked(tx, &d.id, None, Some(&worker)).unwrap_err());
+                drop(read);
+            } else {
+                drop(read);
+                commit_checked(tx, &d.id, None, Some(&worker))?;
+            }
+
+            let tx = peer.transaction_with_behavior(Immediate)?;
+            let prior = Authority::read(&tx, &d.id)?;
+            let mut other = worker.clone();
+            other.session = Some(nonce(&tx)?);
+            if takeover {
+                assert!(prior == worker);
+            } else {
+                assert!(prior.row.is_idle());
+                confirm_drain(&tx, &d.id, &worker, None)?;
+                assert!(confirm_drain(&tx, &d.id, &other, None).is_err());
+            }
+            let next = prior.acquire(&tx)?;
+            commit(tx, &d.id, None)?;
+            let check = || -> Result<()> {
+                let read = store.0.unchecked_transaction()?;
+                let error = confirm_drain(&read, &d.id, &other, None).unwrap_err();
+                let refusal = error.downcast_ref::<Refusal>();
+                assert!(matches!(refusal, Some(Refusal::Stale)));
+                for result in [
+                    confirm_drain(&read, &d.id, &worker, None),
+                    confirm_drain(&read, &d.id, &active, Some(&request)),
+                ] {
+                    if takeover {
+                        let error = result.unwrap_err();
+                        let refusal = error.downcast_ref::<Refusal>();
+                        assert!(matches!(refusal, Some(Refusal::Stale)));
+                    } else {
+                        result?;
+                    }
+                }
+                Ok(())
+            };
+            check()?;
+            // Even the successor's own IDLE receipt proves nothing about
+            // the previous session if it was directly replaced.
+            let tx = peer.transaction_with_behavior(Immediate)?;
+            next.transition(&tx, "DRAINING")?;
+            commit_checked(tx, &d.id, None, Some(&next))?;
+            let tx = peer.transaction_with_behavior(Immediate)?;
+            let later = Authority::read(&tx, &d.id)?;
+            stage_release(&tx, &later)?;
+            commit_checked(tx, &d.id, None, Some(&later))?;
+            check()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn commit_readback_needs_the_exact_session_and_the_sealed_decision() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        // A second connection holding a shared lock allows the claim write
+        // but not COMMIT. A readback of the same epoch alone would accept it.
+        let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+        let read = peer.transaction()?;
+        let mut lost = checked(&read, &d, "run")?;
+        let claim = |tx: &rusqlite::Transaction<'_>, h: &mut History| {
+            h.publish(
+                tx,
+                Change::Claim { nonce: nonce(tx)? },
+                &[],
+                active.row.epoch,
+                1,
+            )
+        };
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        claim(&tx, &mut lost)?;
+        let error = commit(tx, &d.id, Some(&lost)).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        drop(read);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut winner = checked(&tx, &d, "run")?;
+        assert_eq!(winner.status(), "READY");
+        claim(&tx, &mut winner)?;
+        commit(tx, &d.id, Some(&winner))?;
+        let read = peer.transaction()?;
+        confirm(&read, &d.id, &active, Some(&winner))?;
+        assert!(confirm(&read, &d.id, &active, Some(&lost)).is_err());
+        let mut other = active.clone();
+        other.session = Some(nonce(&read)?);
+        assert!(confirm(&read, &d.id, &other, Some(&winner)).is_err());
+        assert_eq!(checked(&read, &d, "run")?.run.seq, 2);
+        drop(read);
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        active.transition(&tx, "DRAINING")?;
+        let draining = Authority::read(&tx, &d.id)?;
+        commit_checked(tx, &d.id, None, Some(&active))?;
+        let read = peer.transaction()?;
+        confirm(&read, &d.id, &active, None)?;
+        confirm(&read, &d.id, &active, Some(&winner))?;
+        assert!(confirm(&read, &d.id, &active, Some(&lost)).is_err());
+        assert!(confirm(&read, &d.id, &other, Some(&winner)).is_err());
+        drop(read);
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let replacement = draining.acquire(&tx)?;
+        let mut claim = checked_for(&tx, &d, "run", &draining)?;
+        claim.publish(&tx, Change::Abandon, &[], replacement.row.epoch, 2)?;
+        commit(tx, &d.id, None)?;
+        let read = peer.transaction()?;
+        confirm(&read, &d.id, &replacement, None)?;
+        let error = confirm(&read, &d.id, &active, Some(&winner)).unwrap_err();
+        let refusal = error.downcast_ref::<Refusal>();
+        assert!(matches!(refusal, Some(Refusal::Stale)));
+        Ok(())
+    }
+
+    fn start_attempt(store: &mut Ledger, d: &Descriptor, epoch: i64) -> Result<(History, Value)> {
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut h = checked(&tx, d, "run")?;
+        h.publish(&tx, Change::Claim { nonce: nonce(&tx)? }, &[], epoch, 1)?;
+        commit(tx, &d.id, Some(&h))?;
+        let start = h.start()?;
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let change = Change::Start {
+            start: start.clone(),
+        };
+        h.publish(&tx, change, &[], epoch, 2)?;
+        commit(tx, &d.id, Some(&h))?;
+        Ok((h, start))
+    }
+
+    fn settle_attempt(
+        store: &mut Ledger,
+        h: &mut History,
+        start: &Value,
+        reply: &Value,
+    ) -> Result<()> {
+        let mut bytes = Vec::new();
+        for frame in [start, reply] {
+            codec::write(&mut bytes, &codec::canonical(frame))?;
+        }
+        let exit = json!({"leaderExitCode":0,"groupExited":true,
+            "stdoutEnded":true,"reporterStopped":true});
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        h.publish(&tx, Change::Settle { exit }, &bytes, h.run.epoch, 3)?;
+        commit(tx, &store.1, Some(h))
+    }
+
+    #[test]
+    fn drain_after_start_or_settlement_still_allows_the_worker_to_release() -> Result<()> {
+        for outstanding in [true, false] {
+            let root = tempfile::tempdir()?;
+            let (d, mut store, active) = active_store(root.path())?;
+            let (mut h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
+            let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+                "attemptId":start["attemptId"],"type":"completed","result":"ok"});
+            if !outstanding {
+                settle_attempt(&mut store, &mut h, &start, &reply)?;
+            }
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            active.transition(&tx, "DRAINING")?;
+            let draining = Authority::read(&tx, &d.id)?;
+            commit_checked(tx, &d.id, None, Some(&active))?;
+
+            let read = store.0.transaction()?;
+            confirm(&read, &d.id, &active, Some(&h))?;
+            if outstanding {
+                require_current(&read, &h.run, &d.id.revision_id)?;
+                assert_eq!(checked(&read, &d, "run")?.run.start_frame()?, start);
+            }
+            drop(read);
+            if outstanding {
+                settle_attempt(&mut store, &mut h, &start, &reply)?;
+            }
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            assert_eq!(checked(&tx, &d, "run")?.status(), "WAITING");
+            stage_release(&tx, &draining)?;
+            commit_checked(tx, &d.id, None, Some(&draining))?;
+            let read = store.0.transaction()?;
+            let idle = Authority::read(&read, &d.id)?;
+            assert!(idle.row.is_idle() && active.released(&read, &idle)?);
+            assert!(confirm(&read, &d.id, &active, Some(&h)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_protocol_failure_cannot_be_relabelled_as_application_failure() -> Result<()> {
+        for (kind, disposition) in [("failed", "FAILED"), ("protocol-failed", "PROTOCOL_FAILED")] {
+            let root = tempfile::tempdir()?;
+            let (d, mut store, active) = active_store(root.path())?;
+            let (mut h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
+
+            // Ledger fixture: vary only the terminal tag. The public triple
+            // is identical, so verifying that triple alone loses information.
+            let error = json!({"code":"probe","name":"Probe","message":"failed","details":{}});
+            let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+                "attemptId":start["attemptId"],"type":kind,"error":error});
+            settle_attempt(&mut store, &mut h, &start, &reply)?;
+            let retained = checked(&store.0, &d, "run")?;
+            assert_eq!(retained.data["cursor"]["disposition"], disposition);
+            let output = read(&mut store, &d, "run", true)?;
+            assert_eq!(output["snapshot"]["status"], "FAILED");
+            assert_eq!(output["outputs"], json!([]));
+            assert_eq!(output["terminal"], json!({"type":kind,"error":error}));
+            if kind == "protocol-failed" {
+                store.0.execute(
+                    "UPDATE projections SET data=json_set(data,'$.cursor.disposition','FAILED')",
+                    [],
+                )?;
+                let error = read(&mut store, &d, "run", true).unwrap_err();
+                let refusal = error.downcast_ref::<Refusal>();
+                assert!(matches!(refusal, Some(Refusal::Integrity)));
+            }
+        }
+        Ok(())
+    }
+}

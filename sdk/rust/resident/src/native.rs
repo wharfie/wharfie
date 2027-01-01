@@ -1,14 +1,14 @@
 //! Runs an application from its own executable. The CLI, the argument mapper
 //! and every activity are roles of one program, with no other runtime.
 mod exchange;
-mod guard;
+pub(crate) mod guard;
 pub(crate) mod ids;
 mod jobs;
 pub use jobs::Jobs;
 pub(crate) mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
-mod program;
+pub(crate) mod program;
 #[cfg(feature = "mcp")]
 pub use mcp::{RunningProgram, usage};
 pub(crate) mod prune;
@@ -473,7 +473,7 @@ fn attempts_directory(root: &Path, app: &str) -> Result<PathBuf> {
 }
 
 /// A fence is `epoch:attempt:nonce`, and no two attempts share a nonce.
-fn transcript_name(fence: &str) -> String {
+pub(crate) fn transcript_name(fence: &str) -> String {
     let (_, attempt) = fence.split_once(':').unwrap_or_default();
     format!("{}.frames", attempt.replace(':', "-"))
 }

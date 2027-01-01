@@ -39,6 +39,9 @@ mod login;
 mod native;
 mod operator;
 mod ops;
+#[cfg(all(feature = "portable", target_os = "linux"))]
+#[doc(hidden)]
+pub mod portable;
 mod power;
 mod scheduler;
 mod service;

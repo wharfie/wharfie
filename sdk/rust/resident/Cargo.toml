@@ -9,6 +9,25 @@ publish = false
 [features]
 # Keep schema validation and the stdio server out of apps without tools.
 mcp = ["dep:getrandom", "dep:jsonschema", "dep:percent-encoding"]
+# Staged Linux host. Instrumentation additionally requires debug assertions.
+portable = ["dep:libc"]
+portable-test = ["portable"]
+
+[[bin]]
+name = "wharfie-portable"
+required-features = ["portable"]
+
+[[bin]]
+name = "portable-reader"
+required-features = ["portable-test"]
+
+[[bin]]
+name = "portable-verifier"
+required-features = ["portable-test"]
+
+[[bin]]
+name = "portable-probe"
+required-features = ["portable-test"]
 
 [[example]]
 name = "mcp-greetings"
@@ -31,6 +50,7 @@ httparse = "1"
 # Only the calendar rules. Their data is jiff-tzdb, never the host's.
 jiff = { version = "1", default-features = false, features = ["std"] }
 jiff-tzdb = "1"
+libc = { version = "0.2", optional = true }
 # Tool schemas are self-contained. Never resolve files or HTTP URLs.
 jsonschema = { version = "0.67", default-features = false, optional = true }
 percent-encoding = { version = "2", optional = true }
