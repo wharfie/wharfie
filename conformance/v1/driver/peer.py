@@ -474,8 +474,22 @@ def orphan_mapper(args, options):
     return json.loads(reply[4:])["input"]
 
 
+def premature_cleanup(cwd, child):
+    # Let the ptracer collect the exit, but leave a waitable zombie.
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+    moved = Path(cwd).rename(root.parent / "moved")
+    Path(cwd).mkdir(0o700)  # ordinary cleanup will remove the replacement
+    if FAULT != "retained-scratch":
+        parent = os.open(moved.parent, os.O_DIRECTORY)
+        try:
+            os.rmdir(moved.name, dir_fd=parent)
+        finally:
+            os.close(parent)
+
+
 def map_input(suffix):
-    with tempfile.TemporaryDirectory() as cwd:
+    local = FAULT in ("mapper-before-reap", "mapper-cleanup-link")
+    with tempfile.TemporaryDirectory(dir=root.parent if local else None) as cwd:
         args = [handler, *suffix]
         options = dict(cwd=cwd, env={"WHARFIE_NATIVE_MODE": "mapper"},
                        start_new_session=True, stdin=sp.DEVNULL, stderr=sp.DEVNULL)
@@ -485,6 +499,15 @@ def map_input(suffix):
             if FAULT == "slow-mapper-setup":
                 options["preexec_fn"] = lambda: time.sleep(.75)
         with sp.Popen(args, stdout=sp.PIPE, **options) as child:
+            if FAULT == "mapper-before-reap":
+                premature_cleanup(cwd, child)
+            if FAULT == "mapper-cleanup-link":
+                value = read_mapper(child)
+                alias = root.parent / "alias"
+                alias.symlink_to(root.parent)
+                (alias / Path(cwd).name).rmdir()
+                Path(cwd).mkdir(0o700)
+                return value
             return read_mapper(child)
 
 
@@ -495,7 +518,15 @@ def read_mapper(child):
     except sp.TimeoutExpired:
         if FAULT == "refuse-before-reap":
             print("MAPPER", file=sys.stderr, flush=True)
-        child.kill()
+        if FAULT == "mapper-term-cleanup":
+            os.killpg(child.pid, signal.SIGTERM)
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            child.kill()
         child.wait()
         if FAULT == "refuse-before-reap":
             sys.exit(2)
@@ -619,7 +650,7 @@ SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early
                  "socket-early-spawn-ack", "socket-late-spawn-ack",
                  "socket-late-header-ack", "socket-no-header-ack",
                  "socket-early-permission", "socket-no-permission", "socket-second-permission",
-                 "socket-early-delivery", "socket-early-watchdog", *FILE_INPUT)
+                 "socket-early-delivery", "socket-early-watchdog", "socket-paused-grant", *FILE_INPUT)
 BLOOD_LAUNCH = ("blood-plain", "blood-observed", "blood-early", "blood-before-ack",
                 "blood-wrong-attempt", "blood-skip-start", "blood-swap-start", "blood-no-grant",
                 "blood-unsealed", "blood-duplicate", "blood-short", "blood-stale-clock",
@@ -705,7 +736,8 @@ def guard():
                     os.waitpid(-child.pid, 0)
             except ChildProcessError:
                 pass
-    with tempfile.TemporaryDirectory() as cwd:
+    move_scratch = FAULT in ("activity-before-reap", "retained-scratch")
+    with tempfile.TemporaryDirectory(dir=root.parent if move_scratch else None) as cwd:
         released = None
         if blood:
             os.write(9, b"X" if FAULT == "blood-bad-ready" else b"R")
@@ -898,7 +930,14 @@ def guard():
                         terminal.extend(piece)
                         if len(terminal) > 2*1048580:
                             sys.exit(1)
+                    if move_scratch:
+                        premature_cleanup(cwd, child)
                     child.wait(timeout=max(0, deadline-time.monotonic()))
+                    if FAULT == "helper-before-reap":
+                        # The leader has been collected. The surviving
+                        # helper still owns the original cwd.
+                        os.rmdir(cwd)
+                        os.mkdir(cwd, 0o700)
                     if FAULT in ("file-repair", "file-repair-path", "file-overwrite"):
                         repair()
                     if FAULT == "drained-duplicate":
@@ -1143,6 +1182,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         stamp = before_ready if FAULT == "socket-stale-clock" else time.monotonic_ns()
         if FAULT == "socket-future-clock":
             stamp += 60_000_000_000
+        if FAULT == "socket-paused-grant":
+            time.sleep(1)  # spend part of the real grant clock before authorizing launch
         grant = stamp.to_bytes(8)
         if FAULT == "socket-partial":
             send(grant[:4])
@@ -1253,6 +1294,8 @@ def perform(epoch, session, i, firing=None, poll=None):
             time.sleep(.002)
         owner(load(), epoch)
     failed = guard_process.wait(timeout=66) != 0
+    if FAULT == "post-guard-effect":
+        os.write(2, b"effect-1")
     if FAULT == "file-open-writer":
         os.open(root / "host", os.O_WRONLY)
         (root / "host").unlink()
@@ -1408,6 +1451,9 @@ def worker(args):
     while True:
         db = load()
         if db["authority"]["epoch"] == epoch and db["authority"]["state"] == "DRAINING":
+            if FAULT in ("early-drain", "early-drain-prefix"):
+                while not (root.parent / "allow-release").exists():
+                    time.sleep(.002)
             with writer() as latest:
                 if latest["authority"] == db["authority"]:
                     latest["authority"].update(state="IDLE", sessionDigest=None)
@@ -1416,6 +1462,8 @@ def worker(args):
         cur = run["cursor"]["current"]
         if cur["status"] == "READY":
             perform(epoch, session, cur["stepIndex"])
+            if FAULT == "exit-before-drain":
+                return
         elif cur["status"] == "WAITING":
             poll += 1
             now = observe()
@@ -1746,10 +1794,24 @@ def main():
                     if FAULT == "signal-on-refusal":
                         os.kill(os.getpid(), signal.SIGCONT)
                     fail(4, "STALE_EPOCH")
-                db["authority"]["state"] = "DRAINING"
+                if FAULT == "exit-before-drain":
+                    db["authority"].update(state="IDLE", sessionDigest=None)
+                else:
+                    db["authority"]["state"] = "DRAINING"
+            if FAULT in ("early-drain", "early-drain-prefix"):
+                line = encode(dict(kind="wharfie.portable.drain", schemaVersion=1, epoch=epoch)) + b"\n"
+                # A real alias and vectored send. Even the split variant
+                # eventually supplies exactly the right line and exit.
+                os.writev(os.dup(1), [line[:1], line[1:] if FAULT == "early-drain" else b""])
+                (root.parent / "allow-release").touch()
+                if FAULT == "early-drain":
+                    return
             while load()["authority"] != dict(epoch=epoch, state="IDLE", sessionDigest=None):
                 time.sleep(.002)
-            emit("drain", epoch=epoch)
+            if FAULT == "early-drain-prefix":
+                os.write(1, line[1:])
+            else:
+                emit("drain", epoch=epoch)
         else:
             show(args)
 

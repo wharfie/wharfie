@@ -29,6 +29,48 @@ Exec, signal and death are separate observations. Compare monotonic times
 before converting offsets for the report. Keep the entry gate closed
 through the blocked inspection.
 
+## Drain and worker exit
+
+Check the acknowledged worker at the current epoch before invoking drain
+and again while the drainer is stopped at exec. Process any pending worker
+stop without blocking. A ptrace exit event already disqualifies the worker,
+even if the final wait status is still pending. The interrupted drain uses
+the same liveness check.
+
+For a successful [drain](../interfaces.md#operator), stop the first nonempty
+`write` or `writev` to the actual stdout pipe, including aliases. Before
+letting it proceed, require a fresh private read identical to the previous
+snapshot except for IDLE at E with a null session digest. Match the bytes
+accepted by the kernel to the complete public reply. An early prefix fails
+even if the drainer delays LF or exit until after release. Check IDLE again
+before waiting for the worker, then require its original receipt, exit 0,
+unchanged state and no survivors. Either process may exit first.
+
+## Scratch removal
+
+At each engine-launched mapper and activity exec, pin `/proc/PID/cwd`
+with `O_PATH`. Match the empty private directory to its original name by
+device and inode. Track removal by that identity across renames. Walk
+the name from `/`, the remover's cwd or its directory fd without following
+symlinks. The direct wire control owns its own cwd.
+
+Observe `rmdir`, `unlinkat(AT_REMOVEDIR)` and the destination of rename
+calls. At a matching entry require the leader and every observed helper
+to have final wait statuses, no judge adoption, no `/proc` entries and
+no remaining process group. **Then** require the pin still linked before
+resuming the call. The tracer can have a final status while the real parent
+still has a waitable zombie. This check leaves polling waits untraced and
+preserves the separate reporter-exit timestamp used for clock proofs.
+
+Credit only a successful return in the launching command's tree with zero
+links on the pin. Independent directories can have calls in flight together;
+overlapping removals of one inode or a missing return after SIGKILL leave
+the proof incomplete. Require the original name absent, including dangling
+symlinks. Check mappers at their caller's exit and all pins at drain and
+before trial teardown. Judge cleanup cannot supply a missing observation.
+Standalone guard probes that retain scratch on inconclusive supervision
+continue to check that outcome separately.
+
 ## Private files
 
 `Transcripts` pins private candidate inodes with `O_PATH` in the judge.
