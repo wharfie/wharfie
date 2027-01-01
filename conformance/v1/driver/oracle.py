@@ -441,4 +441,3 @@ class History:
                     same(traffic[n*2+1], dict(**common, type="completed", sequence=1,
                                              result=result), "physical-terminal")
         return raw
-

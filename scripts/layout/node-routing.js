@@ -61,37 +61,193 @@ function declarations(body) {
   return fields;
 }
 
+const registration = /^(?:test|it|describe)$/u;
+const focused = /^(?:fit|fdescribe)$/u;
+
 /**
- * Focus anywhere in a cited file can suppress an otherwise active test.
- * Scan even inside suites we would not accept as evidence, e.g. describe.each.
- * @param {ts.Node} node - Candidate suite syntax.
+ * @param {ts.PropertyAccessExpression | ts.ElementAccessExpression} node - Member access.
+ * @returns {string} Literal member name, if known.
  */
-function rejectFocus(node) {
-  if (ts.isCallExpression(node) || ts.isTaggedTemplateExpression(node)) {
-    let root = ts.isCallExpression(node) ? node.expression : node.tag;
-    let only = false;
-    while (
-      ts.isPropertyAccessExpression(root) ||
-      ts.isElementAccessExpression(root)
-    ) {
-      const key = ts.isPropertyAccessExpression(root)
-        ? root.name
-        : root.argumentExpression;
-      if (
-        (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) &&
-        key.text === 'only'
-      )
-        only = true;
-      root = root.expression;
-    }
+function member(node) {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  const key = node.argumentExpression;
+  return ts.isStringLiteralLike(key) ? key.text : '';
+}
+
+/**
+ * @param {string} base - Resolved Jest name or namespace.
+ * @param {string} key - Literal property accessed or destructured.
+ * @returns {string} Origin of the selected member.
+ */
+function selection(base, key) {
+  if (base === '*') return key;
+  if (focused.test(base)) return base;
+  if (!registration.test(base)) return '';
+  return key === 'only' ? 'fit' : base;
+}
+
+/**
+ * Resolve lexical shadowing using only this blob. No project files, ambient
+ * declarations or dependencies participate in checking a PR's evidence.
+ * @param {ts.SourceFile} source - Candidate suite.
+ * @returns {(name:ts.Identifier) => boolean} Global or direct Jest import.
+ */
+function jestRegistration(source) {
+  const options = { allowJs: true, noLib: true, noResolve: true, types: [] };
+  const program = ts.createProgram([source.fileName], options, {
+    ...ts.createCompilerHost(options),
+    getSourceFile: (file) => (file === source.fileName ? source : undefined),
+    fileExists: (file) => file === source.fileName,
+    readFile: () => undefined,
+    directoryExists: () => false,
+  });
+  const checker = program.getTypeChecker();
+
+  /**
+   * In JS the checker can synthesize a declaration from the assignment
+   * itself. Only a real lexical binding makes a write local.
+   * @param {ts.Identifier} name - Reference to check.
+   * @returns {boolean} Bound independently of the assignment.
+   */
+  function local(name) {
+    const declarations = checker.getSymbolAtLocation(name)?.declarations;
+    return !!declarations?.some(
+      (d) =>
+        ts.isParameter(d) ||
+        ts.isVariableDeclaration(d) ||
+        ts.isBindingElement(d) ||
+        ts.isFunctionDeclaration(d) ||
+        ts.isClassDeclaration(d) ||
+        ts.isImportSpecifier(d) ||
+        ts.isNamespaceImport(d) ||
+        ts.isImportClause(d),
+    );
+  }
+
+  /**
+   * Follow simple aliases for focus detection only. A local alias still
+   * cannot be cited as a direct Jest registration.
+   * @param {ts.Node} node - Callee or reference.
+   * @param {Set<ts.Node>} [seen] - Break cycles between local aliases.
+   * @returns {string} Jest name, namespace, or empty for unrelated bindings.
+   */
+  function origin(node, seen = new Set()) {
+    if (seen.has(node)) return '';
+    seen.add(node);
+    if (ts.isParenthesizedExpression(node))
+      return origin(node.expression, seen);
     if (
-      ts.isIdentifier(root) &&
-      (/^(?:fit|fdescribe)$/u.test(root.text) ||
-        (only && /^(?:it|test|describe)$/u.test(root.text)))
+      ts.isPropertyAccessExpression(node) ||
+      ts.isElementAccessExpression(node)
+    )
+      return selection(origin(node.expression, seen), member(node));
+    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+      const declaration = node.parent.parent;
+      const from = ts.isBindingElement(declaration)
+        ? declaration
+        : ts.isVariableDeclaration(declaration) && declaration.initializer;
+      if (!from || node.dotDotDotToken) return '';
+      const key = node.propertyName ?? node.name;
+      if (
+        ts.isComputedPropertyName(key) &&
+        ts.isStringLiteralLike(key.expression)
+      )
+        return selection(origin(from, seen), key.expression.text);
+      if (ts.isIdentifier(key) || ts.isStringLiteralLike(key))
+        return selection(origin(from, seen), key.text);
+      return '';
+    }
+    if (!ts.isIdentifier(node)) return '';
+    const binding = checker.getSymbolAtLocation(node)?.declarations?.[0];
+    if (!binding || !local(node))
+      return /^(?:global|globalThis)$/u.test(node.text) ? '*' : node.text;
+    if (ts.isVariableDeclaration(binding) && binding.initializer)
+      return origin(binding.initializer, seen);
+    if (ts.isBindingElement(binding)) return origin(binding, seen);
+    if (ts.isImportSpecifier(binding) || ts.isNamespaceImport(binding)) {
+      const clause = ts.isImportSpecifier(binding)
+        ? binding.parent.parent
+        : binding.parent;
+      const from = clause.parent.moduleSpecifier;
+      if (ts.isStringLiteral(from) && from.text === '@jest/globals')
+        return ts.isImportSpecifier(binding)
+          ? (binding.propertyName ?? binding.name).text
+          : '*';
+    }
+    return '';
+  }
+
+  /**
+   * Walk write targets, never the keys or default values in a pattern.
+   * @param {ts.Node} node - Left-hand side.
+   * @returns {boolean} Writes a global Jest registration.
+   */
+  function writes(node) {
+    if (ts.isIdentifier(node))
+      return registration.test(node.text) && !local(node);
+    if (
+      ts.isPropertyAccessExpression(node) ||
+      ts.isElementAccessExpression(node)
+    )
+      return origin(node.expression) === '*' && registration.test(member(node));
+    if (ts.isArrayLiteralExpression(node)) return node.elements.some(writes);
+    if (ts.isObjectLiteralExpression(node)) return node.properties.some(writes);
+    if (ts.isPropertyAssignment(node)) return writes(node.initializer);
+    if (ts.isShorthandPropertyAssignment(node))
+      return (
+        registration.test(node.name.text) &&
+        !checker.getShorthandAssignmentValueSymbol(node)
+      );
+    if (ts.isBinaryExpression(node)) return writes(node.left);
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isSpreadElement(node) ||
+      ts.isSpreadAssignment(node)
+    )
+      return writes(node.expression);
+    return false;
+  }
+
+  // A focused registration anywhere, including describe.each suites, can
+  // suppress an otherwise valid case. Check the whole candidate file.
+  /** @param {ts.Node} node - Candidate suite syntax. */
+  function check(node) {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      writes(node.left)
+    )
+      throw new Error('Do not reassign Jest registrations in a regression.');
+    const target = ts.isTaggedTemplateExpression(node)
+      ? node.tag
+      : ts.isCallExpression(node)
+        ? node.expression
+        : node;
+    if (
+      (target !== node ||
+        ts.isPropertyAccessExpression(node) ||
+        ts.isElementAccessExpression(node) ||
+        ts.isBindingElement(node)) &&
+      focused.test(origin(target))
     )
       throw new Error('Remove focused tests before citing a regression.');
+    ts.forEachChild(node, check);
   }
-  ts.forEachChild(node, rejectFocus);
+  check(source);
+  return (name) => {
+    const declarations = checker.getSymbolAtLocation(name)?.declarations;
+    if (!declarations) return true;
+    const [binding] = declarations;
+    if (
+      declarations.length !== 1 ||
+      !ts.isImportSpecifier(binding) ||
+      binding.propertyName
+    )
+      return false;
+    const from = binding.parent.parent.parent.moduleSpecifier;
+    return ts.isStringLiteral(from) && from.text === '@jest/globals';
+  };
 }
 
 /**
@@ -134,8 +290,13 @@ function bodyKey(body, source) {
  * @returns {{title:string, body:string}[]} Literal cases with executable calls.
  */
 function cases(text, candidate = false) {
-  const source = ts.createSourceFile('test.js', text, ts.ScriptTarget.Latest);
-  if (candidate) rejectFocus(source);
+  const source = ts.createSourceFile(
+    '/test.js',
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const registered = candidate ? jestRegistration(source) : undefined;
   /** @type {{title:string, body:string}[]} */
   const found = [];
   /**
@@ -173,8 +334,9 @@ function cases(text, candidate = false) {
       return;
     }
     if (!ts.isCallExpression(node) || node.questionDotToken) return;
-    const name = node.expression.getText(source);
-    if (!ts.isIdentifier(node.expression)) return;
+    if (!ts.isIdentifier(node.expression) || !registered?.(node.expression))
+      return;
+    const name = node.expression.text;
     const [title, fn] = node.arguments;
     if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) return;
     if (name === 'describe') visit(fn.body);
