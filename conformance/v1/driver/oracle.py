@@ -406,6 +406,7 @@ class History:
         else:
             traffic = list(frames(raw))
         require(len(traffic) == 2 * len(indices) - int(held or killed), "wire-count")
+        cursor = 0
         for n, (app, index, row) in enumerate(zip(apps, indices, starts)):
             attempt = row["body"]["attemptId"]
             same(entries[n], dict(activityId=STEPS[index], attemptId=attempt), "entry-bijection")
@@ -417,12 +418,16 @@ class History:
             common = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=attempt)
             selected = self.original if index == 2 else {"path": str(self.path)}
             same(start, dict(**common, type="start", revisionId=ids.revision, runId=ids.run,
-                             invocationId=ids.inv[index], activityId=STEPS[index],
-                             fencingToken=token, input=selected, caller=CALLER), "physical-start")
+                              invocationId=ids.inv[index], activityId=STEPS[index],
+                              fencingToken=token, input=selected, caller=CALLER), "physical-start")
+            end = cursor + 4 + int.from_bytes(raw[cursor:cursor+4])
+            observer.check_no_reply(app, raw[cursor:end], held=held)
+            cursor = end + 4 + int.from_bytes(raw[end:end+4])
             if held:
                 require(app.pid in observer.live and app.parent in observer.live, "live-guard")
             else:
                 observer.stopped(app, -9 if killed else int(self.variant == "bad-exit"))
+                observer.ordinary_output(app, b"" if killed else raw[end:cursor])
                 if interruption == "wire" and self.live_failure:
                     continue
                 if self.variant in ("failed", "protocol-failed"):

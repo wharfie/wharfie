@@ -39,6 +39,9 @@ jobs:
         run: python3 -B conformance/v1/driver/test_continuity.py
       - name: Check whole-store, reply and inventory rejection
         run: python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
+      - name: Check process cuts and root contention
+        if: ${{ hashFiles('conformance/v1/driver/test_cuts.py') != '' }}
+        run: python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
       - name: Exercise the independent driver and command peers
         id: controls
         shell: bash

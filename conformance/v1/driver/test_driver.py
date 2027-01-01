@@ -16,8 +16,8 @@ from unittest.mock import patch
 from boundaries import admission, codec_inputs, inspect_stage, private_codec, race as admit_race
 from contract import TRIALS, Violation, canonical, identity, matrix, packed
 from probes import IDENTITY, consent_checks, extra_rows, mutation, retained_link, vector_trial
-from processes import pipe_end, syscall_stop, until
-from recovery import delayed_reporter, lost_delivery, preparation, stale_binding
+from processes import Command, pipe_end, syscall_stop, until
+from recovery import delayed_reporter, fire_cut, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
 from schedules import first_worker, success, verdict
@@ -88,12 +88,11 @@ class Judge(unittest.TestCase):
             check(reply, 5)
 
     def test_public_only_takeovers(self):
-        # No barrier or clock handling. Offer a real arm in the before trial.
-        # The synthetic executable itself must fail the release binary gate.
+        # Both programs contain the arm's name. Only the active reader fails.
         with peer(options) as cfg:
             cfg.release = True
             cfg.promotion = False
-            with self.assertRaisesRegex(Violation, "^release-control$"):
+            with self.assertRaisesRegex(Violation, "^release-arm-read$"):
                 run_engine(cfg)
         with peer(options, "ignore-arm") as cfg:
             cfg.release = True
@@ -129,6 +128,65 @@ class Judge(unittest.TestCase):
                 with self.assertRaisesRegex(Violation, "^syscall-header-short$"):
                     syscall_stop(1, audit)
 
+    def test_lost_continuation_is_not_an_exit(self):
+        with peer(options) as cfg, fresh(cfg, "wire-01", "effect-request") as t:
+            with patch("processes.libc.ptrace", return_value=-1), \
+                    patch("processes.ctypes.get_errno", return_value=errno.ESRCH):
+                with self.assertRaisesRegex(Violation, "^trace-continuation-lost$"):
+                    t.observer.proceed(1, 0)
+
+    def test_duplicate_start_on_live_and_completed_channels(self):
+        for live in (False, True):
+            with self.subTest(live=live), peer(options, "duplicate-start") as cfg:
+                with self.assertRaisesRegex(Violation, "^host-reply$"):
+                    with fresh(cfg, "timer-replay-01", "due") as t:
+                        held(t) if live else success(t)
+
+    def test_judge_cannot_reap_for_the_guard(self):
+        with peer(options, "orphan-helper") as cfg, tempfile.TemporaryDirectory() as directory:
+            faulty = variant(cfg, Path(directory), "helper")
+            with self.assertRaisesRegex(Violation, "^guard-reap$"):
+                with fresh(faulty, "wire-01", "helper") as t:
+                    hostile(t)
+
+    def test_watchdog_requires_a_full_exercise_before_the_first_signal(self):
+        with peer(options, "early-watchdog") as cfg:
+            with self.assertRaisesRegex(Violation, "^exercise-watchdog$") as caught:
+                with fresh(cfg, "guard-01", "owner-stuck") as t:
+                    worker, app = held(t, helper=True)
+                    t.kill(worker)
+                    child, = t.observer.helpers
+                    t.observer.watchdog(worker, app, child, t.note)
+            timing = caught.exception.replay["order"][-1]
+            self.assertEqual(timing["action"], "guard-deadline")
+            for member in timing["members"]:
+                self.assertLess(member["signalUs"], 60_000_000)
+                self.assertLess(member["signalUs"], member["killUs"])
+                self.assertLessEqual(member["killUs"], member["exitUs"])
+
+    def test_guard_identity_survives_the_prepare_cut(self):
+        with peer(options, "switch-guard") as cfg:
+            with self.assertRaisesRegex(Violation, "^prepared-guard$"):
+                with fresh(cfg, "pre-start-01", "claimed") as t:
+                    t.admit()
+                    worker = t.acquire(cuts=[t.cut("prepared", 2)])
+                    t.hit(worker)
+                    t.observer.prepared(worker)
+                    worker.resume()
+                    t.progress("WAITING", until())
+
+    def test_private_inputs_must_be_read_through_eof(self):
+        for fault, rule in [("skip-input", "input-unconsumed"), ("skip-eof", "input-eof")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(cfg, "codec-01", "trailing") as t:
+                        private_codec(t, b"{}[]", None)
+        with peer(options, "skip-verifier-eof") as cfg:
+            with self.assertRaisesRegex(Violation, "^input-eof$"):
+                with fresh(cfg, "evidence-pair-01", "match") as t:
+                    data = packed(dict(transcriptBytes=1, transcriptSha256="0"*64))+b"x"
+                    Command(t.observer, [cfg.verifier], t.env, data=data).finish()
+
     def test_pipe_end_requires_the_last_writer_to_close(self):
         reader, writer = os.pipe()
         handle = os.open(f"/proc/self/fd/{writer}", os.O_PATH | os.O_CLOEXEC)
@@ -156,9 +214,10 @@ class Judge(unittest.TestCase):
                 self.assertLessEqual(observation["signalUs"], observation["exitUs"])
 
     def test_early_resolution_despite_consent_refusal(self):
-        with peer(options, "premature-resolution") as cfg:
-            with self.assertRaisesRegex(Violation, "^consent-resolution$"):
-                next(consent_checks(cfg))
+        for fault in ("premature-resolution", "relative-resolution", "dirfd-resolution", "chdir-root"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, "^consent-resolution$"):
+                    next(consent_checks(cfg))
 
     def test_integrity_before_store_lookup(self):
         with peer(options, "premature-store") as cfg:
@@ -169,6 +228,7 @@ class Judge(unittest.TestCase):
 
     def test_physical_cuts_precede_application_code(self):
         for fault, rule in [("no-receipt", "dispatch-before-ack"), ("real-stop", "unexpected-stop"),
+                            ("late-ack", "dispatch-before-ack"), ("late-start", "dispatch-start"),
                             ("early-verify", "dispatch-start"), ("uncleaned", "transcript-cleanup")]:
             with self.subTest(fault=fault), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, f"^{rule}$"):
@@ -248,6 +308,11 @@ class Judge(unittest.TestCase):
                 delayed_reporter(t)
                 self.assertFalse(any("occurrence" in entry for entry in t.log))
                 self.assertEqual(t.history.current["status"], "UNCERTAIN")
+
+    def test_same_head_does_not_restore_lost_authority(self):
+        with peer(options, "head-only") as cfg, self.assertRaisesRegex(Violation, "^history-order$"):
+            with fresh(cfg, "stale-owner-01", "takeover-first") as t:
+                fire_cut(t, after=False, live=True)
 
     def test_first_use_waiters(self):
         # Test the driver's lock queue and membership observation with two

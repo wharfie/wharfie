@@ -232,8 +232,6 @@ def hostile(t):
     if t.observer.watch_input:
         require(recipe["trials"][name]["writes"] == 1 and len(expected) <= 4096 and
                 t.observer.writes == [(len(expected), len(expected))], "effect-writes")
-        traffic = (t.witness / "wire").read_bytes()
-        t.observer.check_no_reply(app, traffic[:4+int.from_bytes(traffic[:4])])
         require(t.path.read_bytes() == MANIFEST["files"]["A"]["utf8"].encode()
                 and not t.other.exists() and not t.observer.helpers and not t.observer.cli,
                 "effect-side-effect")

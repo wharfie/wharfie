@@ -6,6 +6,7 @@ and projections are saved at each transition. The reader only copies them.
 """
 import base64
 from contextlib import contextmanager
+import ctypes
 from decimal import Decimal
 import fcntl
 import hashlib
@@ -66,12 +67,14 @@ def codec_peer():
             return format(shortest, "f") if abs(value) >= 1e-6 else str(value).replace("e-0", "e-")
         return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
+    if FAULT == "skip-input":
+        sys.exit(2)
     source = sys.stdin.buffer
     prefix = source.read(4)
     length = int.from_bytes(prefix)
     if len(prefix) != 4 or not 1 <= length <= 1048576:
         sys.exit(2)
-    raw = source.read(length+1)
+    raw = source.read(length if FAULT == "skip-eof" else length+1)
     if len(raw) != length:
         sys.exit(2)
     try:
@@ -152,6 +155,14 @@ def check_usage(args):
     if args[0] == "output" and args[3:] != ["--confirm-sensitive-output", "--json"]:
         if FAULT == "premature-resolution":
             descriptor.exists()
+        if FAULT == "relative-resolution":
+            os.chdir(descriptor.parent)
+            Path(descriptor.name).exists()
+        if FAULT == "dirfd-resolution":
+            directory = os.open(descriptor.parent, os.O_DIRECTORY)
+            os.stat(descriptor.name, dir_fd=directory)
+        if FAULT == "chdir-root":
+            os.chdir(root)
         fail(2, "CONSENT")
     if args[0] == "start":
         if len(args) < 6 or args[:3] != ["start", "check", "--name"] or args[4:6] != ["--json", "--"]:
@@ -212,7 +223,7 @@ def observe():
 
 def arm():
     global clock, cuts, control
-    if FAULT == "ignore-arm":
+    if FAULT in ("ignore-arm", "slow-cleanup"):
         return
     if "WHARFIE_TEST_CONTROL_FD" in os.environ:
         channel = socket.socket(fileno=int(os.environ.pop("WHARFIE_TEST_CONTROL_FD")))
@@ -480,16 +491,26 @@ def show(args):
 def guard():
     # No dispatcher or commit authority. Prepare before claim. A private
     # pipe releases the real app; owner death never implies success.
+    if FAULT != "orphan-helper" and ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
+        sys.exit(1)
     stream = sys.stdin.buffer
+
+    def collect():
+        if FAULT != "orphan-helper":
+            try:
+                while True:
+                    os.waitpid(-child.pid, 0)
+            except ChildProcessError:
+                pass
     with tempfile.TemporaryDirectory() as cwd:
         sys.stdout.buffer.write(b"P")
         sys.stdout.flush()
         if stream.read(1) != b"R":
             return
         env = {"WHARFIE_NATIVE_MODE": "activity", setting: os.environ[setting]}
+        deadline = time.monotonic() + (1 if FAULT == "early-watchdog" else 60)
         child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=sp.PIPE,
                           stdout=sp.PIPE, stderr=sp.DEVNULL)
-        deadline = time.monotonic() + 60
         if FAULT == "extra-header":
             child.stdin.write(b"\0")
             child.stdin.flush()
@@ -512,9 +533,12 @@ def guard():
                 sys.stdout.buffer.write(b"H")
                 sys.stdout.flush()
         body = stream.read(int.from_bytes(header))
-        with (root / "positive.frames").open("xb") as out:
+        evidence = root / "positive.frames"
+        with evidence.open("xb") as out:
             out.write(header + body)
             child.stdin.write(body)
+            if FAULT == "duplicate-start":
+                child.stdin.write(header + body)
             child.stdin.flush()
             try:
                 try:
@@ -545,12 +569,14 @@ def guard():
                     except sp.TimeoutExpired:
                         os.killpg(child.pid, signal.SIGKILL)
                         child.wait(timeout=4.9)
+                    collect()
                     sys.exit(1)
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 else:
+                    collect()
                     sys.exit(1)
                 out.write(terminal)
                 out.flush()
@@ -559,6 +585,8 @@ def guard():
                     sys.exit(1)
             finally:
                 child.stdin.close()
+        if FAULT == "drop-evidence":
+            evidence.unlink()
 
 
 def owner(db, epoch):
@@ -605,6 +633,14 @@ def perform(epoch, session, i, firing=None, poll=None):
     if guard_process.stdout.read(1) != b"P":
         sys.exit(1)
     fault = None if FAULT == "early-claim" else barrier("prepared", load()["runs"][0], epoch)
+    if FAULT == "switch-guard":
+        pipe.close()
+        guard_process.wait(timeout=5)
+        guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
+                                 start_new_session=True, stderr=sp.DEVNULL)
+        pipe = guard_process.stdin
+        if guard_process.stdout.read(1) != b"P":
+            sys.exit(1)
     if fault == "IO" or sha(Path(handler).read_bytes()) != spec["payloads"]["handler"]["sha256"]:
         pipe.close()
         guard_process.wait(timeout=5)
@@ -636,6 +672,13 @@ def perform(epoch, session, i, firing=None, poll=None):
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
             append(db, i, "STARTED", claim, merge=True)
             cursor(db, i, "STARTED")
+    def release():
+        pipe.write(b"R")
+        pipe.flush()
+        if guard_process.stdout.read(1) != b"R":
+            sys.exit(1)
+
+    early = FAULT == "late-start" and i == 0
     if firing is None:
         if FAULT == "early-claim":
             fault = barrier("prepared", run, epoch)
@@ -643,6 +686,10 @@ def perform(epoch, session, i, firing=None, poll=None):
             guard_process.wait(timeout=5)
             fail(6, fault or "INTEGRITY")
         barrier("claimed", run, epoch, aid)
+        if early:
+            # The guard acknowledges only after Popen returns. Continue
+            # immediately to a real durable commit while the app awaits input.
+            release()
         if FAULT == "early-verify" and i == 2:
             # Let the app execute after CLAIMED but before durable STARTED.
             pipe.write(b"R")
@@ -661,10 +708,10 @@ def perform(epoch, session, i, firing=None, poll=None):
         barrier("fire-committed", run, epoch, poll=poll)
         owner(load(), epoch)
     barrier("started", run, epoch, aid)
-    pipe.write(b"R")
-    pipe.flush()
-    if guard_process.stdout.read(1) != b"R":
-        sys.exit(1)
+    if not early:
+        release()
+    if FAULT == "late-ack" and i == 0:
+        emit("worker", epoch=epoch)
     barrier("released", run, epoch, aid)
     request = pack(start_body)
     pipe.write(request[:2])
@@ -749,6 +796,8 @@ def perform(epoch, session, i, firing=None, poll=None):
             barrier("capture-before-cleanup", run, epoch, aid, raw)
     finally:
         if FAULT != "uncleaned":
+            if FAULT == "slow-cleanup" and timer:
+                time.sleep(.65)
             path.unlink()
     if timer:
         barrier("wait-committed", run, epoch, aid)
@@ -784,15 +833,18 @@ def worker(args):
             abandon(db, current["stepIndex"])
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
-    if FAULT != "no-receipt":
+    if FAULT not in ("no-receipt", "late-ack"):
         emit("worker", epoch=epoch)
+    poll = 0
+    paused = bool(cuts and cuts[0]["boundary"] == "takeover-acquired")
     if "--takeover" in args:
+        if paused and (poll != 0 or run["head"] != 4 or current["status"] != "WAITING"):
+            sys.exit(1)
         barrier("takeover-acquired", run, epoch)
     if FAULT == "real-stop":
         os.kill(os.getpid(), signal.SIGSTOP)
     if FAULT == "reset-dispatch" and "--takeover" in args:
         time.sleep(definition["steps"][1]["delayMs"]/1000)
-    poll = 0
     while True:
         db = load()
         if db["authority"]["epoch"] == epoch and db["authority"]["state"] == "DRAINING":
@@ -808,6 +860,17 @@ def worker(args):
             poll += 1
             now = observe()
             due = run["timer"]["dueAtUnixMs"]
+            if paused and (poll != 1 or now != due+1):
+                sys.exit(1)
+            if FAULT == "early-fire" and epoch == 3 and clock is None and now < due:
+                # Commit early, but report the expected clock and withhold
+                # both the hit and dispatch until the real due time.
+                with writer() as data:
+                    fire(data, epoch, due)
+                time.sleep(max(0, (due - observe())/1000))
+                decisions.extend([[now, due, due, None], [due, due, None, 5]])
+                barrier("fire-committed", run, epoch, poll=2)
+                continue
             if cuts and cuts[0]["case"].startswith("timer-replay-"):
                 decisions.append([now, due, due if now < due else None, None if now < due else 5])
             if now >= run["timer"]["dueAtUnixMs"]:
@@ -816,7 +879,10 @@ def worker(args):
                     perform(epoch, session, 2, now, poll)
                 else:
                     with writer() as data:
-                        fire(data, epoch, now)
+                        # A head-only check wrongly accepts the old owner's
+                        # decision at the same WAITING head after takeover.
+                        bound = data["authority"]["epoch"] if FAULT == "head-only" else epoch
+                        fire(data, bound, now)
                     barrier("fire-committed", run, epoch, poll=poll)
             else:
                 barrier("poll-empty", run, epoch, poll=poll)
@@ -826,7 +892,7 @@ def worker(args):
 def verify():
     stream = sys.stdin.buffer
     header = unpack(stream, 65536)
-    transcript = stream.read(2097161)
+    transcript = stream.read(header["transcriptBytes"] if FAULT == "skip-verifier-eof" else 2097161)
     if (len(transcript) > 2097160 or len(transcript) != header["transcriptBytes"]
             or sha(transcript) != header["transcriptSha256"]
             or header["exit"] != dict(leaderExitCode=0, stdoutEnded=True,

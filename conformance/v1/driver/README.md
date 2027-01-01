@@ -96,7 +96,15 @@ output refusal on that copy. `oracle.py` folds the unsorted committed prefix and
 exact shape and every stored projection, including work, holds, starts and
 settlement. `continuity.py` checks each admitted read against the last,
 including both sides of stable public commands and transitions during
-progress. `processes.py` observes launches, process groups and exits,
+progress. `processes.py` stops the prepared guard at the syscall that
+creates the activity. The worker must already have flushed its acquisition
+line and committed STARTED. The guard waits for an independent read while
+the worker stays runnable; concurrent store writes fail the proof. Repeat
+the read at exec before the initializer can run. Match the guard PID through
+delivery, and check the group is gone at guard exit, before reparenting.
+An orphan reaped by the judge cannot satisfy this check.
+
+The observer compares ordinary activity writes with the synced journal
 and observes the locked native writer's fd 1 writes on wire probes. At
 syscall exit it compares the accepted part of each test output buffer
 directly against the independent recipe. Both `effect-request` and
@@ -105,9 +113,12 @@ For pipe stdout an `O_PATH` handle pins the inode without keeping a
 reader or writer open. After group exit the observer checks for residual
 bytes and requires EOF; a retained writer fails even if the leader exited.
 For file stdout it compares the final size and bytes after shutdown.
-The driver checks the input channel after both sides exit for any additional
-host bytes. Inherited Linux syscall-entry filters cover the worker and
-descendants; incomplete stops fail the exercise.
+For every activity check the input channel for extra host bytes at held
+cuts and after shutdown. Decoder, identity and verifier commands must read
+the complete supplied bytes and then EOF, even for a refusal. Inherited
+Linux syscall-entry filters cover the worker and descendants; incomplete
+stops or lost continuations fail the exercise. Resolver checks use each
+stopped caller's own working directory or directory fd.
 The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.
 The controlled clock cannot advance the monotonic watchdog.

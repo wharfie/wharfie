@@ -11,7 +11,7 @@ import time
 from contract import (HERE, IDs, MANIFEST, MIB, SCHEDULES, WATCHDOG, canonical, decoded,
                       integer, measured, read, require, same, schedule, sha)
 from oracle import History, document, public
-from processes import Command, Observer, SETTING, until
+from processes import Command, Observer, SETTING, compose, guard_signals, launch_audit, until
 
 HISTORY = MANIFEST["history"]
 NEGATIVE = MANIFEST["negative"]["history"]
@@ -66,6 +66,7 @@ def fresh(build, case, trial, *, name="check", path=None):
         try:
             yield t
             require(not t.observer.commands and not t.observer.live, "live-processes")
+            require(not t.observer.io_stops, "io-exit-missing")
             helper = (case == "guard-01" and trial != "owner-finish"
                       or (case, trial) == ("wire-01", "helper"))
             require(len(t.observer.helpers) == int(helper) and
@@ -111,6 +112,7 @@ class Trial:
         self.observer = Observer(self.stage / "handler", self.witness, build.locks["handler"]["sha256"])
         self.observer.allow_cli = case == "cli-01"
         self.observer.dispatch = self.dispatch
+        self.observer.check_start = self.check_start
         self.dispatched = set()
         self.case, self.trial = case, trial
         self.log = []
@@ -170,6 +172,8 @@ class Trial:
         return header, data
 
     def command(self, op, *, epoch=None, path=None, argv=None, overrides=None, **kwargs):
+        if op in ("worker", "takeover"):
+            kwargs["audit"] = compose(launch_audit(self.observer), kwargs.get("audit"))
         if argv is None:
             tokens = dict(N=self.ids.name, P=str(path if path is not None else self.path), E=str(epoch))
             argv = [tokens.get(arg, arg) for arg in MANIFEST["commands"][op]]
@@ -235,14 +239,16 @@ class Trial:
         self.history.observe(snapshot, self.authority, stable=stable)
         return snapshot
 
-    def dispatch(self, app, worker):
-        # The handler is still at its exec stop, even on a separate
-        # fire/claim/start implementation and on uninstrumented release.
+    def check_start(self, worker):
         require(worker.epoch == self.epoch and worker.line == worker.out, "dispatch-owner")
         self.observe()
         last = self.history.prefix[-1]
         require(last["type"] == "STARTED" and last["epoch"] == worker.epoch, "dispatch-start")
-        attempt = last["body"]["attemptId"]
+        return last["body"]["attemptId"]
+
+    def dispatch(self, app, worker):
+        # Repeat the launch-time proof before allowing the new image to run.
+        attempt = self.check_start(worker)
         require(attempt not in self.dispatched, "duplicate-release")
         self.dispatched.add(attempt)
         self.note("dispatch", head=len(self.history.prefix), epoch=worker.epoch,
@@ -305,6 +311,8 @@ class Trial:
 
     def acquire(self, *, takeover=False, cuts=(), clock=None, offer=(), audit=None):
         op = "takeover" if takeover else "worker"
+        if self.case == "guard-01" and self.trial in ("owner-stuck", "live-watchdog") and not takeover:
+            audit = compose(audit, guard_signals(self.observer))
         worker = self.command(op, epoch=self.epoch, cuts=cuts, clock=clock, offer=offer, audit=audit)
         return self.receipt(worker, op)
 
@@ -366,20 +374,25 @@ class Trial:
         same(after, before, "refusal-mutation")
         return after
 
+    def poll(self, end, *, after_fire=False):
+        self.observe()
+        self.observer.release_dispatch()
+        lower = len(self.history.prefix)
+        cmd = self.command("inspect")
+        result = self.finish(cmd, end=end)
+        self.poll_ms = cmd.stdout_ms
+        self.observe()
+        require(not (after_fire and result["current"]["status"] == "WAITING"), "committed-fire")
+        # Only a whole committed prefix between the reads is possible.
+        # A co-committed claim cannot be inspected on its own.
+        require(any(n >= lower and canonical(result) == canonical(view)
+                    for n, view in self.history.views), "poll-projection")
+        return result
+
     def progress(self, target, end, *, after_fire=False):
         while True:
-            self.observe()
-            self.observer.release_dispatch()
-            lower = len(self.history.prefix)
-            result = self.call("inspect", end=end, caller_observes=True)
-            self.observe()
+            result = self.poll(end, after_fire=after_fire)
             status = result["current"]["status"]
-            require(not (after_fire and status == "WAITING"), "committed-fire")
-            # Only a whole committed prefix between the reads is possible.
-            # A co-committed claim cannot be inspected on its own. The
-            # pre-read includes every dispatch observed before invocation.
-            require(any(n >= lower and canonical(result) == canonical(view)
-                        for n, view in self.history.views), "poll-projection")
             if status == target:
                 return result
             require(status not in ("COMPLETED", "FAILED", "UNCERTAIN"), "poll-terminal")

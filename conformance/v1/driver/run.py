@@ -175,12 +175,8 @@ def identify(config, subject):
 
 def run_engine(config):
     cells = EngineInventory(config)
-    if config.release:
-        program = config.program.read_bytes()
-        for marker in (b"WHARFIE_TEST_CONTROL_FD", b"capture-before-cleanup", b"verify-only",
-                       b"takeover-observed", b"takeover-acquired", b"reporter-ready", b"stale-rejected",
-                       b"stale-epoch", b"stale-session"):
-            require(marker not in program, "release-control")
+    # The build gate audits features. Exercise the actual keyed release arm;
+    # an environment scrubber and a control reader can contain the same text.
     paired(config, cells.accept)
     if not config.release:
         for trial in MANIFEST["trials"][2:]:
