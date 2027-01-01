@@ -270,10 +270,12 @@ test measures independent-host latency or cost.
 
 The candidate workflow also runs [registered_proof.py](registered_proof.py)
 against the installed Linux binary and verified kit. It registers a distinct
-cold service on the image that passed both offline qualifications. It cuts
-SSH before acknowledgement and during inspection, freezes two live Cargo
-trees with rustc children and separate build locks, and compares the actual
-mounted target, home, scratch and Cargo directories. It observes occupancy
+cold service on the image that passed both offline qualifications. After
+the first daemon heartbeat it probes the service, then cuts SSH before
+acknowledgement and before delivery of a claimed inspection reply. It
+freezes two live Cargo checks with rustc children and distinct write locks,
+matches the mounted edits to their checkouts and compares the actual
+target, home, scratch and Cargo directories. It observes occupancy
 on every ledger transition and counts sends before reservation deduplication.
 A third attempt must be durably busy while the first is uncertain, stopping
 and removed but not cleaned. Restart must reconcile lost remove and create

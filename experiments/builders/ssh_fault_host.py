@@ -23,6 +23,7 @@ if __name__ == '__main__' and sys.argv[1] == '--kit':
     del sys.argv[1]
     sys.path[0] = str(Path(sys.argv.pop(1)).resolve(strict=True))
 
+import dispatch
 import worker
 
 
@@ -32,6 +33,7 @@ MARKER = b'wharfie-proof-cargo-start'
 
 def install(evidence):
     admitted = worker.Ledger.reserve
+    encoded = dispatch.encode
     observed = worker.Evidence.observe
     checked = subprocess.check_output
 
@@ -53,6 +55,22 @@ def install(evidence):
             worker.require(time.monotonic() < end, 'proof did not release ' + gate)
             time.sleep(0.05)
 
+    def lose_reply(gate, attempt):
+        try:
+            (evidence / gate).unlink()
+        except FileNotFoundError:
+            return
+        # The transaction has ended, but no reply has been written. An empty event
+        # mask still reports POLLERR/POLLHUP once sshd drops its end of stdout;
+        # the controller's ordinary end of request cannot satisfy this wait.
+        # Outlive a hangup from the ending session just long enough to report it.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        channel = select.poll()
+        channel.register(sys.stdout.fileno(), 0)
+        note(gate, attempt)
+        worker.require(channel.poll(100_000), 'transport was not lost')
+        note('lost', attempt)
+
     def reserve(ledger, receipt, expires, persist=None, **options):
         # Count even a replay that the real ledger will deduplicate.
         note('submit', [receipt['submission'], receipt['digest']])
@@ -61,20 +79,15 @@ def install(evidence):
         except ValueError as error:
             note('refused', str(error))
             raise
-        try:
-            (evidence / 'acknowledgement').unlink()
-        except FileNotFoundError:
-            return row
-        # Admission is committed, but no reply has been written. An empty event
-        # mask still reports POLLERR/POLLHUP once sshd drops its end of stdout;
-        # the controller's ordinary end of request cannot satisfy this wait.
-        # Outlive a hangup from the ending session just long enough to report it.
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        channel = select.poll()
-        channel.register(sys.stdout.fileno(), 0)
-        worker.require(channel.poll(100_000), 'transport was not lost')
-        note('lost', row['attempt'])
+        lose_reply('acknowledgement', row['attempt'])
         return row
+
+    def encode(value):
+        data = encoded(value)
+        # A bare admission has no diagnostics; cancellation cannot return claimed.
+        if isinstance(value, dict) and value.get('state') == 'claimed' and 'diagnostics' in value:
+            lose_reply('inspection', value['attempt'])
+        return data
 
     def observe(proof, line):
         if line == MARKER:
@@ -94,6 +107,7 @@ def install(evidence):
         hold('removed', command[3])
         return result
 
+    dispatch.encode = encode
     worker.Ledger.reserve = reserve
     worker.Evidence.observe = observe
     # Printed inside the sandbox after the version and metadata preflight, so

@@ -15,6 +15,7 @@ from ssh_proof import cargo_locks, cargo_of, frozen, listed, live, notes, transp
 
 
 HERE = Path(__file__).resolve().parent
+MODULE = 'dispatcher/src/plan.rs'
 
 
 def interrupt_ssh(process):
@@ -29,7 +30,7 @@ def interrupt_ssh(process):
     os.kill(until(connected, 15), signal.SIGKILL)
 
 
-def writable_tree(tree, attempt):
+def writable_tree(tree, attempt, checkout):
     pid, _ = cargo_of(tree)[0]
     info, = decode(subprocess.check_output(['docker', 'inspect', 'wf-' + attempt], timeout=10))
     env = dict(item.split('=', 1) for item in info['Config']['Env'])
@@ -40,6 +41,9 @@ def writable_tree(tree, attempt):
             and 'rw' in info['HostConfig']['Tmpfs']['/work'].split(',')
             and not any(m['RW'] and m['Type'] != 'tmpfs' for m in info['Mounts']),
             'unexpected writable state')
+    source, = [Path(m['Source']) for m in info['Mounts'] if m['Destination'] == '/source']
+    require((source / MODULE).read_bytes() == (checkout / MODULE).read_bytes(),
+            'wrong edit mounted for compiler')
     # Use the live Cargo process's mount namespace, not an image/config
     # prediction. The proof runner needs root to dereference procfs here.
     stats = subprocess.check_output(['sudo', '-n', 'stat', '-Lc', '%d:%i',
@@ -73,7 +77,7 @@ class Clients:
         self.expected = []
         for name in ('alpha', 'bravo'):
             shutil.copytree(fixture, root / name)
-            with (root / name / 'dispatcher/src/plan.rs').open('a') as f:
+            with (root / name / MODULE).open('a') as f:
                 f.write(f'\n// {name}\n')
         self.run('host', 'import', 'cold', '--profile', root / 'profile', '--identity', root / 'client')
 
@@ -84,7 +88,8 @@ class Clients:
 
     def start(self, *args, cwd=None):
         p = subprocess.Popen([self.binary, *args, '--json'], stdout=subprocess.PIPE,
-                             cwd=cwd or self.home, env=dict(PATH='', HOME=str(self.home)))
+                             cwd=cwd or self.home, env=dict(PATH='', HOME=str(self.home),
+                                                           WHARFIE_BUILDER_TIMING='1'))
         def stop():
             if p.poll() is None:
                 p.kill()
@@ -94,8 +99,11 @@ class Clients:
 
     def finish(self, p, status):
         events = list(map(decode, p.communicate(timeout=1050)[0].splitlines()))
-        require(p.returncode == status and events and events[-1].get('exitCode', status) == status,
+        require(p.returncode == status and events,
                 f'unexpected native exit {p.returncode}, expected {status}')
+        if p.args[1] == 'ssh' and p.args[2] in ('check', 'inspect', 'cancel'):
+            require([e for e in events if e.get('event') == 'result'] == [events[-1]]
+                    and events[-1]['exitCode'] == status, 'missing or inconsistent native result')
         return events[-1]
 
     def run(self, *args, status=0, cwd=None):
@@ -145,9 +153,10 @@ def faults(root, tools, service, gates, command, db, clients):
     for gate in ('acknowledgement', 'removing', 'removed'):
         (gates / gate).touch()
     with daemon(command, db, root), ExitStack() as paused:
-        clients.probe()
+        clients.probe()  # A fresh registration is offline until the first daemon heartbeat.
         first = clients.send('alpha')
         a = until(lambda: clients.row('alpha'))['attempt']
+        until(lambda: notes(gates, 'cargo') == [a])
         with frozen('wf-' + a, require_lock=True) as left:
             interrupt_ssh(first)
             lost = clients.finish(first, 3)
@@ -155,18 +164,22 @@ def faults(root, tools, service, gates, command, db, clients):
             until(lambda: notes(gates, 'lost') == [a], 30)
             second = clients.send('bravo')
             b = until(lambda: clients.row('bravo'))['attempt']
+            until(lambda: notes(gates, 'cargo') == [a, b])
             right = paused.enter_context(frozen('wf-' + b, require_lock=True))
             require(a != b and live(left) == left and live(right) == right
                     and not (left.keys() & right.keys()) and not (cargo_locks(left) & cargo_locks(right))
-                    and not (writable_tree(left, a) & writable_tree(right, b)),
+                    and not (writable_tree(left, a, root / 'alpha') & writable_tree(right, b, root / 'bravo')),
                     'no independent overlapping compiler trees')
-            require(clients.row('alpha')['digest'] != clients.row('bravo')['digest'], 'identical edits')
             clients.busy('uncertain')
             require(clients.control('alpha', 'claimed')['attempt'] == a, 'lost original attempt')
-            # Cut an inspection after the other client has bound its attempt.
-            until(lambda: (job_path(clients.state, 'bravo') / 'attempt').exists())
+            # Wait for the actual inspection reply, not just a child in SSH startup.
+            (gates / 'inspection').touch()
+            require(until(lambda: notes(gates, 'inspection'), 15) == [b]
+                    and (job_path(clients.state, 'bravo') / 'attempt').read_text() == b,
+                    'missing bound inspection')
             interrupt_ssh(second)
             require(clients.finish(second, 3)['attempt'] == b, 'lost durable binding')
+            until(lambda: notes(gates, 'lost') == [a, b], 30)
             require(clients.control('alpha', 'stopping', 'cancel')['releases'] == 0, 'early release')
             container, = until(lambda: notes(gates, 'removing'))
             require(live(left) == left, 'stopped before held removal')
@@ -201,7 +214,10 @@ def faults(root, tools, service, gates, command, db, clients):
         clients.control('cleanup', 'busy')
         subprocess.check_output([sys.executable, '-B', tools / 'supervisor.py', service, 'revoke'])
         require(not clients.control('after', 'complete')['certified'], 'revoked receipt certified')
-        clients.finish(clients.send('preflight', authorized=False), 3)
+        refused = clients.finish(clients.send('preflight', authorized=False), 3)
+        trace = decode((job_path(clients.state, 'preflight') / 'timing-check.json').read_bytes())
+        require(trace['requestDigest'] == refused['digest'] and trace['receivedBytes'] > 0
+                and trace['sentBytes'] == 0, 'revoked greeting did not prevent upload')
         require(clients.run('ssh', 'inspect', '--submission', 'preflight', status=3)['state'] == 'unknown',
                 'unexpected preflight admission')
         require(clients.control('preflight', 'cancelled', 'cancel')['deadline'] == 0, 'missing fence')
@@ -241,7 +257,8 @@ def prove(root, tools, binary, image, metadata):
             try:
                 faults(root, tools, service, gates, command, db, clients)
                 status = decode(subprocess.check_output([*register, 'drained', '--root', service]))
-                require(status['state'] == 'revoked' and status['last_receipt_expiry'] > time.time(),
+                require(status['state'] == 'revoked'
+                        and status['last_receipt_expiry'] == clients.row('after')['deadline'] + 86400,
                         'revoked drain did not preserve check horizon')
             finally:
                 leaked = []
