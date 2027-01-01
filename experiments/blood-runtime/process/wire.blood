@@ -68,7 +68,7 @@ priv fn accept(mut wire: Wire, interrupt: Interruption) -> bool {
 
 // One bounded read per turn, including under pressure. Never cross a frame
 // boundary or trust an announced length. Split even a buffered prefix.
-priv fn receive(fd: i32, mut wire: Wire, interrupt: Interruption, final_read: bool) needs { Os } {
+priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) needs { Os } {
     if wire.invalid || wire.ended { return }
     let used = wire.data.len() - wire.offset
     let want: u64 = 1
@@ -86,18 +86,24 @@ priv fn receive(fd: i32, mut wire: Wire, interrupt: Interruption, final_read: bo
         if final_read { wire.ended = true }
         return
     }
-    if n < 0 || wire.terminal {
+    if n < 0 {
         wire.invalid = true
         return
     }
     wire.reads += 1
     wire.data.push_bytes(chunk.view_range(0, n.to_u64()))
+    if wire.terminal {
+        wire.invalid = true
+        return
+    }
     let have = wire.data.len() - wire.offset
     if have == 4 {
         wire.size = std.bytes.load_u32_be(wire.data, wire.offset).to_u64()
         if wire.size == 0 || wire.size > 1048576 { wire.invalid = true }
     } else if have > 4 && have == wire.size + 4 {
-        if !accept(mut wire, interrupt) { wire.invalid = true }
+        // Re-check at observation, including buffered output after exit.
+        interrupt(mut a, false)
+        if Os.ms(1) > a.stop || !accept(mut wire, a.interrupt) { wire.invalid = true }
         wire.offset = wire.data.len()
         wire.size = 0
     }

@@ -67,13 +67,17 @@ def wait_data(path):
     return wait_for(lambda: path.exists() and path.read_text())
 
 
-helpers = {"leftover", "stuck", "watchdog", "ignore"}
-orphans = {"partial", "unacknowledged", "finish", "cancel", "stuck", "ignore"}
+helpers = {"leftover", "unknown", "stuck", "watchdog", "ignore"}
+orphans = {"released", "partial", "unacknowledged", "finish", "cancel", "stuck", "ignore"}
 short = {"stuck", "cancel", "deadline"}
 
 
 def cut(root, case, owner, deadline):
-    if case == "partial":
+    if case == "released":
+        wait_data(root / "released")
+        kill_owner(owner)
+        wait_data(root / "isolated")
+    elif case == "partial":
         wait_data(root / "prefix")
         wait_data(root / "pressure")
         assert not (root / "entry").exists()
@@ -94,7 +98,8 @@ def cut(root, case, owner, deadline):
         if case == "stuck":
             # Re-starting the full timeout at death must be observably too late.
             wait_for(lambda: time.time_ns() // 1_000_000 >= deadline - 1000)
-        kill_owner(owner)
+        if case != "released":
+            kill_owner(owner)
         assert int(wait_data(root / "lost")) < deadline
     if case == "finish":
         (root / "finish").touch()
@@ -113,14 +118,17 @@ def cut(root, case, owner, deadline):
 def check_wire(root, case, facts, start):
     received = (root / "received").read_bytes()
     assert (root / "isolated").exists()
-    offset, partial_write = (root / "pressure").read_text().split()
-    assert partial_write == "true" and 1 < int(offset) < len(start)
-    assert (root / "entry").exists() == (case != "partial")
-    if case == "partial":
+    if case != "released":
+        offset, partial_write = (root / "pressure").read_text().split()
+        assert partial_write == "true" and 1 < int(offset) < len(start)
+    assert (root / "entry").exists() == (case not in {"released", "partial"})
+    if case == "released":
+        assert not received
+    elif case == "partial":
         assert 16 <= len(received) < len(start) and start.startswith(received)
     else:
         assert received == start
-    assert (root / "ack").exists() == (case not in {"partial", "unacknowledged"})
+    assert (root / "ack").exists() == (case not in {"released", "partial", "unacknowledged"})
     assert (root / "relayed").exists() == (case in {"cancel", "crossed", "ignore"})
     if case in {"cancel", "crossed", "ignore"}:
         assert (root / "relayed").read_bytes() == (root / "request").read_bytes()
@@ -130,13 +138,16 @@ def check_wire(root, case, facts, start):
     assert len(output) == int(facts["bytes"])
     if case == "file":
         assert output == (root / "stdout.file").read_bytes()
-    if case in ("stuck", "ignore", "watchdog", "partial"):
+    if case in ("stuck", "ignore", "watchdog", "released", "partial"):
         assert output == b""
     elif case == "truncated":
         assert output == b"\0\0\0\x08{"
     elif case == "oversize":
         assert output == (1048577).to_bytes(4, "big")
     else:
+        if case == "trailing":
+            assert output[-1:] == b"!" and facts["invalid"] == "true"
+            output = output[:-1]
         log, terminal = decode(output)
         assert int(facts["reads"]) > 16
         assert log["sequence"] == 1 and log["message"] == "x" * 65536 + "✓"
@@ -149,6 +160,7 @@ def check_evidence(root, case, child, helper, deadline, released):
     facts = dict(pair.split("=") for pair in (root / "evidence").read_text().split())
     assert int(facts["pid"]) == child and int(facts["deadline"]) == deadline
     assert facts["empty"] == "true" and int(facts["reaped"]) == 1 + bool(helper)
+    assert int(facts["helperStatus"]) == (9 if helper else -1)
     assert (facts["lost"] == "true") == (case in orphans)
     assert int(facts["status"]) == {
         "watchdog": 9, "stuck": 9, "ignore": 9, "oversize": 15, "nonzero": 17 << 8,
@@ -162,7 +174,7 @@ def check_evidence(root, case, child, helper, deadline, released):
     else:
         assert at == 0
     if case in {"stuck", "ignore"}:
-        assert 5000 <= term - at <= 5750
+        assert 5000 <= term - (deadline if case == "stuck" else at) <= 5750
     elif case == "watchdog":
         assert 30000 <= term - released <= 32000 and kill < deadline
     elif case in ("oversize", "crossed", "trailing"):
@@ -188,7 +200,7 @@ def check_evidence(root, case, child, helper, deadline, released):
 def trial(root, case):
     shutil.copyfile(Path(__file__).with_name("activity.py"), root / "activity.py")
     (root / "case").write_text(case)
-    flags = {"unknown": "withhold-exit", "unacknowledged": "hold-ack",
+    flags = {"unknown": "withhold-exit", "unacknowledged": "hold-ack", "released": "hold-start",
              "watchdog": "watchdog", "file": "file"}
     if case in flags:
         (root / flags[case]).touch()
@@ -238,8 +250,11 @@ def trial(root, case):
         raise AssertionError(("surviving process group", child))
     facts = check_evidence(root, case, child, helper, deadline, released)
     received = check_wire(root, case, facts, frame)
-    trace.update(initializations=1, entries=int(case != "partial"), received=received,
-                 helper=helper, observed=facts, decision=decision, groupGone=True)
+    trace.update(initializations=1, entries=int((root / "entry").exists()), received=received,
+                 helper=helper, observed=facts, decision=decision, groupGone=True,
+                 releasedAt=released, ownerLostAt=int(wait_data(root / "lost")) if case in orphans else None,
+                 proof=(root / "observed").read_text() if case not in orphans else None,
+                 cancelRelayed=(root / "relayed").exists(), backpressure=(root / "pressure").exists())
     return trace
 
 
@@ -248,7 +263,7 @@ if __name__ == "__main__":
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # adopt orphaned guards
     print(json.dumps(dict(source=os.environ["HEAD_SHA"],
                           binary=hashlib.sha256(executable.read_bytes()).hexdigest())))
-    for scenario in ("unstarted", "started", "pipe", "file", "partial", "unacknowledged",
+    for scenario in ("unstarted", "started", "pipe", "file", "released", "partial", "unacknowledged",
                      "finish", "cancel", "crossed", "deadline", "leftover", "unknown",
                      "oversize", "truncated", "trailing", "nonzero", "stuck", "ignore", "watchdog"):
         with tempfile.TemporaryDirectory() as tmp:

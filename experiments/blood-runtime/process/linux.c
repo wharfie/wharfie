@@ -41,7 +41,9 @@ int64_t probe_ms(int clock) {
 }
 
 int probe_ignore(int sig) { return signal(sig, SIG_IGN) == SIG_ERR ? -errno : 0; }
-int probe_subreaper(int on) { return prctl(PR_SET_CHILD_SUBREAPER, on); }
+int probe_subreaper(int on) {
+    return prctl(PR_SET_CHILD_SUBREAPER, (unsigned long)on, 0UL, 0UL, 0UL);
+}
 
 int probe_signal(int pid, int sig) {
     return kill(pid, sig) < 0 ? -errno : 0;

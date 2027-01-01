@@ -119,6 +119,9 @@ priv fn owner() -> u8 needs { Os } {
     let decision = std.bytes.Bytes.new()
     decision.push_u64_be(deadline.to_u64())
     if Os.write(release, decision) != 8 { return 17 }
+    if exists(c"hold-start") {
+        if !save(c"released", "1") || !await_file(c"resume") { return 18 }
+    }
     let complete = send_start(writer, start, deadline)
     let _ = Os.close(writer)
     if complete && exists(c"hold-ack") && !save(c"hold-point", "1") { return 18 }

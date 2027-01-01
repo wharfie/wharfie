@@ -20,6 +20,7 @@ priv struct Attempt {
     term: i64 = 0
     killed: i64 = 0
     leader_status: i32 = -1
+    helper_status: i32 = -1
     reaped: i32 = 0
     empty: bool = false
     failed: bool = false
@@ -46,19 +47,22 @@ priv fn observe_owner(control: i32, mut a: Attempt) needs { Os } {
     if !save(c"lost", "${Os.ms(0)}") { a.failed = true }
 }
 
-priv fn interrupt(mut a: Attempt) needs { Os } {
+priv fn interrupt(mut a: Attempt, can_cancel: bool) needs { Os } {
     if a.interrupt != .None { return }
     let now = Os.ms(0)
+    let grace = Os.ms(1) + 5000
     if now >= a.deadline {
         a.interrupt = .Expired
-    } else if a.ack && exists(c"authorized") {
+        // A delayed observation must not grant a fresh grace period.
+        grace -= now - a.deadline
+    } else if can_cancel && a.ack && exists(c"authorized") {
         a.interrupt = .Cancel
         if !relay(a.writer) { a.failed = true }
     } else {
         return
     }
     a.interrupted = now
-    a.stop = Os.ms(1) + 5000
+    a.stop = grace
     if !save(c"interruption", "$now") { a.failed = true }
 }
 
@@ -68,9 +72,10 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
     let exiting = false
     while !a.failed && !wire.invalid {
         observe_owner(control, mut a)
-        if !wire.terminal { interrupt(mut a) }
+        if !wire.terminal { interrupt(mut a, true) }
+        if Os.ms(1) > a.stop { break }
         let had_terminal = wire.terminal
-        receive(output, mut wire, a.interrupt, false)
+        receive(output, mut wire, mut a, false)
         if !had_terminal && wire.terminal && a.stop > Os.ms(1) + 5000 {
             a.stop = Os.ms(1) + 5000
         }
@@ -80,7 +85,6 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
             break
         }
         if seen < 0 && seen != -4 { a.failed = true }
-        if Os.ms(1) >= a.stop { break }
         pause()
     }
     if !exiting {
@@ -102,7 +106,7 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
         let child = Os.wait(-1, mut status, 1) // WNOHANG, including adopted orphans
         if child > 0 {
             a.reaped += 1
-            if child == pid { a.leader_status = status }
+            if child == pid { a.leader_status = status } else { a.helper_status = status }
         } else if child == -10 { // ECHILD
             a.empty = a.leader_status >= 0 && Os.signal(-pid, 0) == -3
             break
@@ -114,7 +118,7 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
     }
     while a.empty && !wire.ended && !wire.invalid && Os.ms(1) < end {
         let count = wire.reads
-        receive(output, mut wire, a.interrupt, true)
+        receive(output, mut wire, mut a, true)
         if wire.reads == count && !wire.ended { pause() }
     }
 }
@@ -124,7 +128,8 @@ priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } 
         wire.terminal && wire.ended && !wire.invalid
     let info = "pid=$pid deadline=${a.deadline} ack=${a.ack} lost=${a.lost} interruption=${a.interrupt} at=${a.interrupted}"
     info.push(" term=${a.term} kill=${a.killed} status=${a.leader_status} reaped=${a.reaped} empty=${a.empty}")
-    info.push(" bytes=${wire.data.len()} reads=${wire.reads} terminal=${wire.terminal} valid=$valid")
+    info.push(" helperStatus=${a.helper_status} bytes=${wire.data.len()} reads=${wire.reads}")
+    info.push(" terminal=${wire.terminal} invalid=${wire.invalid} valid=$valid")
     if !save(c"stdout.bin", wire.data) || !save(c"evidence", info) || !sync_root() { return 44 }
     if a.empty && Os.rmdir(c"scratch") != 0 { return 45 }
     // These observations go to the owner only. A broken proof pipe after

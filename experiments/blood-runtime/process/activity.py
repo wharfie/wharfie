@@ -70,6 +70,12 @@ assert os.getpgrp() == os.getpid() and os.getsid(0) == os.getppid()
 assert (root / "synced").exists()
 mark("isolated")
 
+if case == "released":
+    barrier("proceed")
+    assert not read(1)
+    mark("received", b"")
+    sys.exit(0)
+
 prefix = read(1) + read(3) + read(12)
 length = int.from_bytes(prefix[:4], "big")
 assert len(prefix) == 16 and 131072 < length <= 1048576
@@ -94,7 +100,7 @@ if case != "unacknowledged":
     still_open()
 mark("entry", str(due).encode())
 
-if case in ("stuck", "watchdog", "leftover", "ignore"):
+if case in ("stuck", "watchdog", "leftover", "unknown", "ignore"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if not os.fork():
         mark("helper", f"{os.getpid()} {os.getpgrp()}".encode())
@@ -102,7 +108,7 @@ if case in ("stuck", "watchdog", "leftover", "ignore"):
         mark("escaped")
         os._exit(1)
     barrier("helper")
-    if case != "leftover":
+    if case not in ("leftover", "unknown"):
         time.sleep(60)
         sys.exit(1)
 
