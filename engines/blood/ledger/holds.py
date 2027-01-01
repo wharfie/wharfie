@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from trials import (DB, ENGINE, HERE, TIMEOUT, Fixture, check, contents, digest, directory_lock,
-                    empty_store, finish, go, kill, paused, private, rendezvous, rows,
+                    empty_store, finish, go, kill, mutate, paused, private, rendezvous, rows,
                     stop_at_page_one, unchanged)
 
 
@@ -150,6 +150,15 @@ def absent(f):
     f.call(root, "ordinary", error="NOT_FOUND")
     empty_store(f, root)
     assert contents(root) == before
+    # A session already stranded by an older build must not admit new work.
+    stranded = shutil.copytree(root, f.base / "stranded")
+    session = digest(b"stranded")
+    mutate(stranded, "INSERT INTO acquisitions VALUES(1,?,'WORKER')", (session,))
+    mutate(stranded, "INSERT INTO authority VALUES(1,'ACTIVE',1,?)", (session,))
+    damaged = contents(stranded)
+    f.call(stranded, "inspect", error="INTEGRITY")
+    f.call(stranded, "start", path=f.p, error="INTEGRITY")
+    assert contents(stranded) == damaged
     f.start(root, f.p)
     check(f, root, f.p)
     unchanged(f, root, "query-only", error="IO")

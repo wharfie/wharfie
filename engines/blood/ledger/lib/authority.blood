@@ -54,7 +54,7 @@ priv fn check_authority(db: Db) -> Owner needs { Sql } fails { Error } {
         if integer(s, 0)? != epoch || epoch > owner.epoch || !valid_session(session) { fail corrupt() }
         if origin == "OFFLINE" {
             if scalar(db, "SELECT count(*) FROM receipts WHERE epoch=?1", [n(epoch)])? != 1 { fail corrupt() }
-        } else if origin != "WORKER" { fail corrupt() }
+        } else if origin != "WORKER" || epoch == 1 { fail corrupt() }
         if epoch == owner.epoch && owner.state != "IDLE" &&
             (origin != "WORKER" || owner.session != session) { fail corrupt() }
     }

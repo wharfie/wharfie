@@ -190,6 +190,9 @@ pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Opti
         if !held || expected != owner.epoch { fail stale() }
     } else if held { fail Error { code: "OWNER_ACTIVE" } }
     if !same_owner(prior, owner) { fail stale() }
+    // Publication alone has no head against which a worker could release.
+    // Only the first offline admission can consume ABSENT and install epoch 1.
+    if owner.state == "ABSENT" { fail missing() }
     let token = install(db, prior, "WORKER", held)?
     if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
     commit_owner(store, app, token)?
