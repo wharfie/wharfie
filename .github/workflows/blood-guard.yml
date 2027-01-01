@@ -87,7 +87,7 @@ jobs:
           cp ../observe/direct.blood ../lib/direct.blood
           build probe
           echo "::notice title=Consumer SHA-256::plain=$(sha256sum "$root/plain" | cut -d' ' -f1) probe=$(sha256sum "$root/probe" | cut -d' ' -f1)"
-          for fault in wait signal cutoff transfer setup setup-error open-attempt mkdir-scratch open-scratch join; do
+          for fault in wait signal interrupt suffix cutoff transfer setup setup-error open-attempt mkdir-scratch open-scratch join; do
             cp -R "$root/guard" "$root/$fault-build"
             cd "$root/$fault-build/probe"
             python3 -I -B "$GITHUB_WORKSPACE/engines/blood/guard/fixtures/faults.py" ../lib "$fault"
@@ -109,10 +109,8 @@ jobs:
       - name: Observe abort, immutable launch, owner death and capture
         if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood"
-      - name: Distinguish queued grants, expiry, scratch replacement and failed group setup
-        if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
-        run: python3 -I -B engines/blood/guard/boundaries.py "$RUNNER_TEMP/blood"
-      - name: Check held-open refusal, stalled pipes and full-size logs
+      - name: Build held-open and full-size senders
+        id: senders
         if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: |
           for variant in request terminal late logs raw shy exact; do
@@ -120,7 +118,12 @@ jobs:
               -o "$RUNNER_TEMP/blood/$variant" engines/blood/guard/fixtures/control.go
             sha256sum "$RUNNER_TEMP/blood/$variant"
           done
-          python3 -I -B engines/blood/guard/limits.py "$RUNNER_TEMP/blood"
+      - name: Check grants, scratch, interrupted shutdown and evidence retention
+        if: ${{ !cancelled() && steps.senders.outcome == 'success' }}
+        run: python3 -I -B engines/blood/guard/boundaries.py "$RUNNER_TEMP/blood"
+      - name: Check held-open refusal, stalled pipes and full-size logs
+        if: ${{ !cancelled() && steps.senders.outcome == 'success' }}
+        run: python3 -I -B engines/blood/guard/limits.py "$RUNNER_TEMP/blood"
       - name: Observe fallback waits, late evidence and pending helpers
         if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: |

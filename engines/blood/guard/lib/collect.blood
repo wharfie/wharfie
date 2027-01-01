@@ -49,19 +49,25 @@ priv fn inspect(mut h: Handle, mut report: Report) needs { Os, stage.Files } fai
     let data = read_file(h.frames, MAX_TRANSCRIPT + 1)?
     let digest = text(facts, "sha256")?
     if codec.sha256_hex(data) != digest || !linked(h.spool, h.name, h.dir, h.frames) { fail invalid() }
-    h.removable = report.owner.complete && flag(facts, "cleaned")? && scratch_gone(h.dir, h.scratch)
     report.bytes = move data
-    if !report.owner.timely || report.owner.status != 0 || report.owner.adopted != 0 ||
-        report.owner.signalled != 0 || !flag(facts, "eligible")? || !h.removable { return }
-    let original = read_file(h.start, 1048580)?
-    number(facts, "sent", original.len())?
-    if original.len() > report.bytes.len() ||
-        !equals(original, report.bytes[0..original.len()]) { fail invalid() }
-    number(facts, "received", report.bytes.len() - original.len())?
-    let expected = codec.decode(original[4..original.len()]) ?? fail invalid()
-    let result = verify(expected, report.bytes, exit)?
-    h.digest = move digest
-    report.verified = .Some(move result)
+    if !report.owner.complete || !report.owner.timely || report.owner.status != 0 ||
+        report.owner.adopted != 0 || report.owner.signalled != 0 ||
+        !flag(facts, "cleaned")? || !scratch_gone(h.dir, h.scratch) { return }
+    // A physical rejection or withheld confirmation can be cleaned up.
+    // An eligible receipt must also agree with the sealed start and the
+    // independent verifier. Keep release's removal veto through every '?'.
+    if flag(facts, "eligible")? {
+        let original = read_file(h.start, 1048580)?
+        number(facts, "sent", original.len())?
+        if length(original, 0)? + 4 != original.len() || original.len() > report.bytes.len() ||
+            !equals(original, report.bytes[0..original.len()]) { fail invalid() }
+        number(facts, "received", report.bytes.len() - original.len())?
+        let expected = codec.decode(original[4..original.len()]) ?? fail invalid()
+        let result = verify(expected, report.bytes, exit)?
+        h.digest = move digest
+        report.verified = .Some(move result)
+    }
+    h.removable = true
 }
 
 /// Always reap, including failed or ambiguous one-shot writes. No writer
