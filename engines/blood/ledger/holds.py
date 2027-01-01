@@ -504,6 +504,25 @@ def same_tick(f):
     print("Identical live request, epoch, session and observed millisecond: only committed caller acknowledged")
 
 
+def competing_acquire(f):
+    root = private(f.base / "competing-acquire")
+    f.start(root, f.p)
+    before = contents(root)
+    with fault(f, root, "blind-veto", "acquire") as (p, expect):
+        expect(b"V")
+        assert contents(root) == before
+        assert f.call(root, "acquire") == b"acquired 2\n"
+        assert f.call(root, "draining") == b"draining 2\n"
+        winner = rows(root)
+        assert winner["authority"] == [(1, "DRAINING", 2, winner["acquisitions"][1][1])]
+        image = contents(root)
+        go(p)
+        expect(readback("acquire"))
+        finish(p, "aborted acquisition", "STALE_EPOCH")
+        assert contents(root) == image and rows(root) == winner
+    print("Acquisition rollback hidden: competing DRAINING at the same epoch, different session, STALE_EPOCH")
+
+
 def damaged_transitions(f):
     root = private(f.base / "transitions")
     f.start(root, f.p)
@@ -554,7 +573,7 @@ def main(base):
     cases += [(unlink, wrapped, foreign) for foreign in (False, True)]
     cases += [(mask, normal, bits) for bits in (0o277, 0o777, 0)]
     cases += [(absent, normal), (truncated, normal), (index_only, normal), (explicit_abort, normal),
-              (same_tick, wrapped), (damaged_transitions, normal)]
+              (same_tick, wrapped), (competing_acquire, wrapped), (damaged_transitions, normal)]
     cases += [(storage_fault, wrapped, kind, b"E", "IO") for kind in
               ("root-open", "main-open", "main-stat", "prefix", "tail", "prepare-10")]
     cases += [(storage_fault, wrapped, "prepare-11", b"C", "INTEGRITY"),
@@ -564,10 +583,12 @@ def main(base):
     cases += [(lost, wrapped, mode, fail) for mode in ("start", "acquire", "draining", "release") for fail in (False, True)]
     cases += [(interpose, wrapped, "lost-pause", mode, steps, error) for mode, steps, error in (
         ("start", "replace", None), ("acquire", "drain", None), ("acquire", "replace", "STALE_EPOCH"),
+        ("acquire", "drain+release", "STALE_EPOCH"),
         ("draining", "release", None), ("draining", "release+acquire", None),
         ("draining", "replace", "STALE_EPOCH"), ("release", "acquire", None))]
     cases += [(interpose, wrapped, "blind-veto", mode, steps, error) for mode, steps, error in (
         ("draining", "drain", "IO"), ("draining", "drain+release+acquire", "IO"),
+        ("draining", "replace", "STALE_EPOCH"),
         ("release", "release", "IO"), ("release", "release+acquire", "IO"),
         ("release", "replace", "STALE_EPOCH"))]
     failed = []

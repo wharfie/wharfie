@@ -506,7 +506,8 @@ def damaged_hot_prefix(f, root):
     # Change only one stable field in a copy of the interrupted image. Keep
     # the authentic journal, page count and short physical length intact.
     raw = (root / DB).read_bytes()
-    probes = {"rollback": 18, "application": 68,
+    assert int.from_bytes(raw[60:64], "big") == 2
+    probes = {"rollback": 18, "previous-version": 63, "application": 68,
               "explicit": raw.index(b"CREATE INDEX eligible", 100, 4096),
               "implicit": raw.index(b"sqlite_autoindex_work_1", 100, 4096),
               "engine": raw.index(b"blood", 4096, 8192)}
@@ -514,12 +515,12 @@ def damaged_hot_prefix(f, root):
         copy = shutil.copytree(root, f.base / ("hot-" + label))
         with (copy / DB).open("r+b") as db:
             db.seek(offset)
-            db.write(bytes([raw[offset] ^ 1]))
+            db.write(bytes([1 if label == "previous-version" else raw[offset] ^ 1]))
         dirty = contents(copy)
         f.refused_prefix(copy, "inspect", "WRONG_STORE")
         f.refused_prefix(copy, "start", "WRONG_STORE", path=f.q)
         assert dirty == contents(copy), label
-    print("Hot copies: rollback version, application ID, explicit and implicit catalog entries and engine refused read-only")
+    print("Hot copies: rollback format, user_version 1, application ID, catalog entries and engine refused read-only")
 
 
 def growth(f, state, crash):

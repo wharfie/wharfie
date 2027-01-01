@@ -4,6 +4,9 @@
 [portable start decision](../../../conformance/v1/interfaces.md#start) through
 `ADMITTED` at head 1. An activity is READY with one indexed work row. No
 handler is launched. This is a Linux x64 library and focused process proof.
+Use **fresh roots** for `blood.m1.2` (`PRAGMA user_version=2`). An earlier
+private layout lacks the transaction receipts below. It is refused read-only
+with `WRONG_STORE`; this proof performs no migration.
 
 ## Calling the library
 
@@ -93,8 +96,7 @@ and external driver are test inputs only.
   `inspect` and `ready` require `Os` and `Sql`. Recheck the root, membership
   and main inode before each new read transaction, including lost-result
   readback. Set and verify `PRAGMA query_only=ON` for logical readers.
-  Preflight never opens a SQLite
-  connection to the file, including when a journal is hot.
+  Preflight never opens a SQLite connection to the file, even with a hot journal.
   Recheck the binding and DDL through SQLite, DELETE journaling, FULL sync
   and the 1500 ms busy timeout. This assumes private storage shared by
   cooperating processes; it does not authenticate against the owner.
@@ -120,6 +122,10 @@ and external driver are test inputs only.
   from ACTIVE to DRAINING alone makes the observation stale.
   `draining` preserves the session; `release` compares the slot, run,
   revision, head, continuation and invocation before clearing it.
+  The worker must honor the **returned** state: if a competing drain
+  has already closed admission during readback, `acquire` can return the
+  installed session in DRAINING. It cannot claim work. `draining` commits
+  the request; #496 owns waiting for release before a public drain reply.
 - [History](lib/history.blood) accepts one event per run. In the same
   snapshot as a read or decision, check SQLite integrity, physical counts,
   session history and every retained receipt. Re-derive plan, run, activation,
@@ -147,10 +153,25 @@ transaction state, autocommit and statement finalization.
   can already have restored autocommit. Either abort forbids acknowledgement,
   even when a second caller immediately drains the same session.
 - An I/O result with no remaining transaction and no observed rollback
-  requires a fresh verified snapshot. Recheck the store, then the precise
-  immutable event seal for admission or the complete expected owner for
-  an authority change. If readback fails, return an error. Never reapply
-  the transition. An explicit `abort` leaves no writer for `commit`.
+  requires a fresh verified snapshot. Recheck membership before recovery,
+  validate all history, then use the evidence below. If readback fails,
+  return an error. Never reapply the transition. An explicit `abort` leaves
+  no writer for `commit`.
+
+| Lost result | Required evidence in that snapshot |
+| --- | --- |
+| Admission | Exact immutable event seal, including the original admission ID, body, session and time. Replacing the owner leaves this proof intact. Two live submissions in the same millisecond get distinct IDs. A replay uses the existing receipt. |
+| Acquisition | Exact newly installed epoch and session still held, ACTIVE or DRAINING. A released or superseded capability gives `STALE_EPOCH`. |
+| Drain | The caller's `drain_id` on that worker epoch and session. DRAINING can already have advanced to IDLE and a later acquisition. A direct takeover without release gives `STALE_EPOCH`. |
+| Release | The caller's `release_id` on that epoch and session, including after reacquisition. Replacement without a release gives `STALE_EPOCH`. |
+
+Generate private IDs from 32 random bytes per attempt. The drain and release
+columns start NULL. Fill each once under the original authority fence in the
+same transaction as the slot update. Someone else's successful operation at
+the same epoch and session cannot supply the caller's ID: return `IO` if
+the required proof is missing. Check each acquisition's predecessor against
+the preceding final state and the last state against the slot. Keep these
+fields out of the canonical request, observations and public replies.
 
 ### Why identify the stable prefix?
 
@@ -160,7 +181,7 @@ collapsed identification errors into one refusal. The precise internal
 SQLite error was not recorded. The fix removes the live pager's view of
 file length from the ownership decision.
 
-For `blood.m1.1` the pinned in-memory publication recipe checks that the
+For `blood.m1.2` the pinned in-memory publication recipe checks that the
 image is 21 × 4096 bytes, with distinct b-tree roots occupying pages 2–21.
 The catalog and `binding` are table leaves on pages 1 and 2. No pages are
 left for children or overflow. Compare those **actual two pages** with the
@@ -227,8 +248,20 @@ payload. The driver checks ordinary admission and readback before injecting
 faults. Its private pipe carries only boundary markers. A real SHARED lock
 holds off COMMIT until SQLite reports BUSY. A separate commit hook veto
 forces SQLite's own rollback. Exercise both the native constraint result and
-a simulated lost result. For comparison, suppress the return from a successful
-COMMIT and require a new snapshot, integrity check and decision lookup.
+a simulated lost result. Independently hide the rollback notification too
+to exercise the durable comparison. For successful COMMITs, withhold DONE
+after verifying autocommit and no remaining writer. Other processes then
+drain, release, reacquire or replace before the first caller sees `IOERR`.
+Require a fresh snapshot, integrity check, decision lookup and no resend.
+
+For the journal cuts the wrapped link stops immediately after anonymous
+creation, `linkat`, or the Unix VFS's successful `open` before SQLite can
+correct the mode. Verify the caller's mask, inode, links, mode and zero
+length, then `SIGKILL`. Require the prior image and the next start and
+replay. Separately, a pre-opened reader holds its connection across a
+growing COMMIT and writer death. A new foreign member must leave the
+entire hot directory untouched on each of `observe`, `inspect` and `ready`.
+Remove that member and require byte-exact recovery.
 
 ### Regression evidence on pinned SQLite
 
@@ -280,5 +313,26 @@ COMMIT and require a new snapshot, integrity check and decision lookup.
   were 0600 under masks 0277, 0777 and 0000. Only the second drainer
   acknowledged. Successful commits with lost status on start, acquisition
   and drain required verified readback; a second I/O failure returned `IO`
-  without repeating the write. The current suite also runs the direct
-  index calls and retains the native veto result in both rollback races.
+  without repeating the write.
+- [Further review](https://github.com/wharfie/wharfie/pull/526#issuecomment-8290026281)
+  led to [17 failures](https://github.com/wharfie/wharfie/actions/runs/53194545879/job/164727402209)
+  at `919d84c9` on the same library. All three pre-opened readers recovered
+  despite an extra member, the identity probe stopped at 19 bytes and
+  journal creation under 0277 and 0777 exposed 0400 and 0000 names. A
+  hidden rollback followed by a second drain or release at the same epoch
+  and session produced two acknowledgements. Several successful transitions
+  followed by a new owner state gave `IO`.
+- [Storage fixes at `3f5bc016`](https://github.com/wharfie/wharfie/actions/runs/53194984973/job/164728822726)
+  left only the nine authority failures. Short reads of 19 + 4096 + 4077
+  bytes completed; EOF and EIO after 4115 bytes gave `WRONG_STORE` and
+  `IO`. All nine journal cuts passed. Only anonymous inodes had masked
+  modes; existing 0000, 0400 and 0644 journals were refused unchanged.
+- [PR](https://github.com/wharfie/wharfie/actions/runs/53195679481/job/164731002284)
+  and [push](https://github.com/wharfie/wharfie/actions/runs/53195674029/job/164730984968)
+  at `c60b2ed9` passed all 70 controls with library `97deaaf3`. The wrapper
+  fixed wall time and verified both actual SQL timestamp bindings for
+  competing live admissions. Only the committed caller acknowledged. Eight
+  inconsistent acquisition histories and 54 isolated corrupt copies failed
+  closed. The suite also checks a competing acquisition at the same epoch,
+  a release before the acquisition reply, direct takeover after a hidden
+  drain rollback and an incompatible version on a hot image.
