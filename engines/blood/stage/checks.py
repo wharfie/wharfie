@@ -332,6 +332,22 @@ def identities(f, recipe, lines):
                  "preimage", "digest", "id", "step", "activity"):
         invoke(edit, f.engine, ["edit-activation", edit], env, error="INTEGRITY")
     print("attempt: ten isolated activation substitutions refused with INTEGRITY", flush=True)
+    alternate = literal(f.descriptor)
+    alternate["contract"]["appId"] = "substitute"
+    alternate["engine"] = "rust"
+    assert alternate["contract"]["appId"] != f.descriptor["contract"]["appId"]
+    for edit in ("app", "engine", "preimage", "digest", "id", "revision", "all"):
+        invoke(edit, f.engine, ["edit-parent", edit, "workflow"], env, encode(alternate), error="INTEGRITY")
+    # Keep app and run name independent of the changed plan. The alternate
+    # definition selects null instead of the complete workflow input.
+    for edit in ("plan", "plan-preimage", "plan-digest", "plan-id", "run", "run-preimage",
+                 "run-digest", "run-id", "count", "definition", "all"):
+        for operation in ("activate", "select"):
+            invoke(edit, f.engine, ["edit-parent", edit, operation], env,
+                   encode(literal(f.descriptor)), error="INTEGRITY")
+    assert invoke("original", f.engine, ["stage-rows", "fixed-vectors"], env) == frame(encode(real))
+    print("parents: 7 declaration and 22 workflow substitutions refused with INTEGRITY; original unchanged",
+          flush=True)
 
 
 def literal(d):

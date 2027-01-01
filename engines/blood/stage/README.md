@@ -81,7 +81,13 @@ infer the scheme from a prefix.
 
 - `stage.declaration(s)?` exports a detached copy. Edits cannot replace the
   authenticated snapshot. `stage.workflow(stage.declaration(s)?, workflow, name)`
-  gives `plan`, `run`, `definition` and `count`. Run binds app and name only.
+  checks the app and engine labels against the revision, recomputes the
+  projection and compares it with the original private revision ID before
+  deriving `plan`, `run`, `definition` and `count`. Run binds app and name only.
+  Both activation and input selection verify the plan and run projections
+  against their original IDs, compare the separate definition's canonical
+  bytes with the plan, and check the step count. Even a fully consistent
+  replacement of all four exported fields gives `INTEGRITY`.
   For any in-range
   ordinal `stage.activate(w, index)` gives `step_id`, `continuation` and
   `target`: the timer for positive `delay_ms`, otherwise the invocation
