@@ -175,11 +175,14 @@ pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Opti
     begin_write(store)?
     defer { rollback(db) }
     let owner = verify_all(db, app)?
-    if !same_owner(prior, owner) { fail stale() }
     let held = owner.state == "ACTIVE" || owner.state == "DRAINING"
+    // An ordinary worker presented no expected epoch. A winner since its
+    // observation is still a held owner. Only classify staleness after that
+    // refusal; every installation still requires the complete predecessor.
     if replace_epoch is .Some(expected) {
         if !held || expected != owner.epoch { fail stale() }
     } else if held { fail Error { code: "OWNER_ACTIVE" } }
+    if !same_owner(prior, owner) { fail stale() }
     let token = install(db, prior, "WORKER", held)?
     if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
     commit_owner(store, app, token)?

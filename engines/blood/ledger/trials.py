@@ -333,7 +333,7 @@ def directory_lock(root, *, held):
 def stale_acquisition(f, scenario):
     root = private(f.base / ("prior-" + scenario))
     f.start(root, f.p)
-    if scenario in ("ACTIVE", "DRAINING"):
+    if scenario in ("ACTIVE", "DRAINING", "IDLE"):
         # Both processes observed exactly IDLE 1. Select the first winner
         # only after both have finished their read transactions.
         with paused(f, root, "acquire", "before-acquire-IDLE", epoch=1) as loser, \
@@ -344,8 +344,10 @@ def stale_acquisition(f, scenario):
             assert finish(winner, "acquire") == b"acquired 2\n"
             if scenario == "DRAINING":
                 assert f.call(root, "draining") == b"draining 2\n"
+            elif scenario == "IDLE":
+                assert f.call(root, "release") == b"released 2\n"
             f.receipt(unchanged(f, root, "inspect"), state=scenario, epoch=2)
-            resume_refused(root, loser, "acquire", "OWNER_ACTIVE")
+            resume_refused(root, loser, "acquire", "STALE_EPOCH" if scenario == "IDLE" else "OWNER_ACTIVE")
     else:
         assert f.call(root, "acquire") == b"acquired 2\n"
         mode = "draining" if scenario == "drain" else "acquire"
@@ -491,7 +493,7 @@ def growth(f, prior, crash):
 def regressions(f):
     # Report every independent cut on a failing revision, always fail the job.
     cases = [("ordinary/explicit " + k, stale_acquisition, (k,))
-             for k in ("ACTIVE", "DRAINING", "takeover", "drain")]
+             for k in ("ACTIVE", "DRAINING", "IDLE", "takeover", "drain")]
     cases += [(f"{prefix} {cut}", growth, (prior, crash))
               for prior, prefix in ((False, "fresh"), (True, "acknowledged"))
               for crash, cut in ((False, "concurrent"), (True, "death"))]
