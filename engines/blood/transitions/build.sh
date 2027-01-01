@@ -4,6 +4,7 @@ set -euo pipefail
 export LC_ALL=C
 root=${1:?pass a fresh absolute path}
 tools="$PWD/experiments/blood-runtime/toolchain"
+source_root="$PWD"
 source "$tools/lock.sh"
 bash "$tools/install.sh" "$root"
 unit="$root/ledger"
@@ -31,3 +32,24 @@ if grep -E -- '-lsqlite3|libsqlite3\.(a|so)' engine.trace/link.{args,map}; then 
 for symbol in sqlite3_open_v2 sqlite3_step sqlite3_serialize wf_db_bind_blob wf_guard_exec; do
   grep -E "[[:space:]]$symbol\$" engine.trace/link.map
 done
+
+# Only the isolated verifier/reader includes these two additions.
+cp -R "$unit" "$root/offline"
+rm "$root/offline/probe/permission.blood"
+cd "$source_root"
+git archive HEAD:engines/blood/transitions/reader-stage | tar -x -C "$root/offline/stage"
+git archive HEAD:engines/blood/transitions/reader | tar -x -C "$root/offline/lib"
+git archive HEAD:engines/blood/transitions/offline | tar -x -C "$root/offline/probe"
+cd "$root/offline/probe"
+bash "$tools/build.sh" "$root" controls.main "$root/reader"
+sha256sum "$root/reader"
+
+# Exercise the separate armed build without adding controls to the plain one.
+cd "$source_root"
+cp -R "$unit" "$root/armed"
+git archive HEAD:engines/blood/guard/observe | tar -x -C "$root/armed/guard"
+git archive HEAD:engines/blood/transitions/observe | tar -x -C "$root/armed/lib"
+git archive HEAD:engines/blood/transitions/armed | tar -x -C "$root/armed/probe"
+cd "$root/armed/probe"
+bash "$tools/build.sh" "$root" controls.main "$root/observer"
+sha256sum "$root/observer"

@@ -27,7 +27,10 @@ priv fn verify_members(db: Db, count: i64) needs { Sql } fails { Error } {
             fail corrupt()
         }
     }
-    if scalar(db, "SELECT count(*) FROM work WHERE kind='RECOVERY'", [])? > 1 ||
+    // In this profile every worker release follows an explicit drain.
+    // Without this check a lost drain ID could still look like a valid IDLE.
+    if scalar(db, "SELECT count(*) FROM acquisitions WHERE origin='WORKER' AND release_id IS NOT NULL AND drain_id IS NULL", [])? != 0 ||
+        scalar(db, "SELECT count(*) FROM work WHERE kind='RECOVERY'", [])? > 1 ||
         scalar(db, "SELECT count(*)-count(DISTINCT fence) FROM attempts", [])? != 0 { fail corrupt() }
 }
 

@@ -25,7 +25,8 @@ priv fn admit(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger.S
     let prior = ledger.observe(store, app)?
     let result = ledger.begin_admission(store, app, item, prior)?
     ledger.commit(store, app, item, result)?
-    std.sys.Stdio.write_out("${result.replayed} ${result.view.status}\n")?
+    let document = ledger.start_json(app, "check", result)?
+    std.sys.Stdio.write_out("$document\n")?
 }
 
 priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
@@ -48,6 +49,39 @@ priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, repo
             e => { if e.code != "STALE_EPOCH" { fail e } }
         }
     }
+}
+
+// Try a fresh guard with a copy after reaping the original, while every
+// durable field still matches STARTED. The new guard must never run the app.
+priv fn duplicate(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error, stage.Error } {
+    let h = guard.prepare(app, ledger.spool(store, app, ticket.owner)?, guard.settings()?)?
+    defer { let _ = guard.cleanup(mut h) }
+    try {
+        let _ = ledger.launch(store, app, ticket, mut h)?
+        fail bad()
+    } catch {
+        e => { if e.code != "STALE_EPOCH" { fail e } }
+    }
+}
+
+// Retain the authentic Ticket and still-waiting guard, but lose the
+// connection on which STARTED committed. No durable row restores permission.
+priv fn reopened(root: str, app: stage.Stage, now: i64) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error, stage.Error } {
+    let store = ledger.open(root, app, true)?
+    let closed = false
+    defer { if !closed { ledger.close(store) } }
+    let token = ledger.observe(store, app)?
+    let work = ledger.poll_work(store, app, token)?
+    let h = guard.prepare(app, ledger.spool(store, app, token)?, guard.settings()?)?
+    defer { let _ = guard.cleanup(mut h) }
+    let claim = ledger.claim(store, app, token, work, h, now)?
+    let ticket = ledger.start_attempt(store, app, claim, now)?
+    ledger.close(store)
+    closed = true
+    let next = ledger.open(root, app, true)?
+    defer { ledger.close(next) }
+    let _ = ledger.launch(next, app, ticket, mut h)?
+    fail bad()
 }
 
 priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: str, now: i64) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files, std.sys.Stdio } fails { ledger.Error, stage.Error, std.sys.IoError } {
@@ -73,8 +107,12 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
         let _ = ledger.abandon(store, app, start, now)?
         return
     }
-    if !ledger.launch(store, app, start, mut h)? { fail bad() }
+    if !permission(store, app, start, mut h, mode)? { fail bad() }
     let report = guard.collect(mut h)
+    if mode == "duplicate" { duplicate(store, app, start.clone())? }
+    if mode == "delayed" {
+        if report.verified is .None { fail bad() }
+    }
     pause(mode, "reported")?
     if mode == "stale" {
         stale(store, app, start, report, now)?
@@ -94,8 +132,18 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
     if mode == "admit" { return admit(root, app, args[1])? }
     let value = std.num.parse_u64(args[1]) ?? fail bad()
     let now = value.to_i64()
-    let store = ledger.open(root, app, mode != "inspect")?
+    if mode == "reopened" { return reopened(root, app, now)? }
+    let store = ledger.open(root, app, mode != "inspect" && mode != "show" && mode != "output")?
     defer { ledger.close(store) }
+    if mode == "show" || mode == "output" {
+        let value = if mode == "output" {
+            ledger.output_json(store, app, "check")?
+        } else {
+            ledger.inspect_json(store, app, "check")?
+        }
+        std.sys.Stdio.write_out("$value\n")?
+        return
+    }
     if mode == "inspect" {
         let view = ledger.inspect(store, app, "check")?
         std.sys.Stdio.write_out("${view.status} ${view.head.sequence} ${view.owner.state} ${view.owner.epoch}\n")?
@@ -108,8 +156,9 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         let owner = ledger.acquire_worker(store, app, token, epoch, now)?
         std.sys.Stdio.write_out("${owner.state} ${owner.epoch}\n")?
         if owner.state == "DRAINING" {
+            // Validate the returned capability directly. A separate finish
+            // call keeps this fault probe to exactly one COMMIT.
             if ledger.poll_work(store, app, owner)?.kind != "DRAINING" { fail bad() }
-            ledger.finish_drain(store, app, owner)?
         }
     } else if mode == "drain" {
         ledger.request_drain(store, app, token, now)?
