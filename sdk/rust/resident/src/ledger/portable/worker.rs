@@ -325,8 +325,12 @@ impl Worker {
                 &[],
             )?;
             if let Some(inject) = control::injection() {
+                let mut expected = run.clone();
                 let mut stale = Submission::for_run(run)?;
                 match inject.as_str() {
+                    "stale-head" => {
+                        expected.seq = expected.seq.checked_sub(1).context("missing prior head")?;
+                    }
                     "stale-fence" => stale.fence.push('x'),
                     "stale-attempt" => {
                         stale.attempt = ids::repeated_attempt(
@@ -341,7 +345,7 @@ impl Worker {
                     _ => bail!(Refusal::Io),
                 }
                 let rejected = self
-                    .settle(db, run, &stale, proof)
+                    .settle(db, &expected, &stale, proof)
                     .err()
                     .context("stale report accepted")?;
                 ensure!(

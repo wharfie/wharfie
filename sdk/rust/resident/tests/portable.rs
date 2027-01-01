@@ -31,6 +31,8 @@ const CONFIRM: &str = "--confirm-sensitive-output";
 
 #[path = "portable/cuts.rs"]
 mod cuts;
+#[path = "portable/identity.rs"]
+mod identity;
 
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -306,30 +308,35 @@ fn refused(command: &mut Command, code: i32, class: &str) -> Result<()> {
     Ok(())
 }
 
+fn probe(args: &[&str], body: &[u8]) -> Result<std::process::Output> {
+    let mut child = Command::new(PROBE)
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&(body.len() as u32).to_be_bytes())?;
+    stdin.write_all(body)?;
+    drop(stdin);
+    Ok(child.wait_with_output()?)
+}
+
 #[test]
 fn framed_peer_checks_boundaries_and_the_portable_identity_chain() -> Result<()> {
-    fn probe(operation: &str, body: &[u8]) -> Result<std::process::Output> {
-        let mut child = Command::new(PROBE)
-            .arg(operation)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(&(body.len() as u32).to_be_bytes())?;
-        stdin.write_all(body)?;
-        drop(stdin);
-        Ok(child.wait_with_output()?)
-    }
     for n in [127, 128, 129] {
         let raw = format!("{}0{}", "[".repeat(n), "]".repeat(n));
-        let out = probe("decode", raw.as_bytes())?;
+        let out = probe(&["decode"], raw.as_bytes())?;
         assert_eq!(out.status.code(), Some(if n <= 128 { 0 } else { 2 }));
         ensure!(out.stdout.is_empty() && out.stderr.is_empty());
     }
+    for raw in [b"1e20\n", b"1e21\n"] {
+        let out = probe(&["decode"], raw)?;
+        ensure!(out.status.code() == Some(2) && out.stdout.is_empty() && out.stderr.is_empty());
+    }
     let out = probe(
-        "identity",
+        &["identity"],
         include_bytes!("../../../../conformance/v1/descriptor.json"),
     )?;
     ensure!(out.status.success() && out.stderr.is_empty());
@@ -380,17 +387,26 @@ fn only_the_mapper_owns_the_opaque_suffix() -> Result<()> {
     Ok(())
 }
 
+fn require_consent(t: &Trial, root: &Path) -> Result<()> {
+    for flags in [
+        vec![],
+        vec![CONFIRM, CONFIRM],
+        vec!["--confirm-sensitive-output=true"],
+        vec!["--confirm-sensitive"],
+        vec!["--", CONFIRM],
+    ] {
+        let mut cmd = t.engine(root, &["output", "--name", "run"]);
+        refused(cmd.args(flags).arg("--json").env_clear(), 2, "CONSENT")?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the hosted native witness"]
 fn consent_pin_and_root_checks_precede_any_app_or_recovery() -> Result<()> {
     let t = Trial::new()?;
     let root = t.root("empty")?;
-    refused(
-        t.engine(&root, &["output", "--name", "run", "--json"])
-            .env_clear(),
-        2,
-        "CONSENT",
-    )?;
+    require_consent(&t, &root)?;
     refused(
         &mut t.engine(&root, &["output", "--name", "run", CONFIRM, "--json"]),
         3,
@@ -488,6 +504,7 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
     let owner = t.worker(&root, Some(2), None)?;
     wait_for(&t, &root, "COMPLETED")?;
     t.drain(&root, owner, 3)?;
+    require_consent(&t, &root)?;
     let output = t.output(&root)?;
     assert_eq!(output["snapshot"]["lastSequence"], 8);
     assert_eq!(output["terminal"]["result"]["stable"], false);
@@ -552,9 +569,6 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
         "orphan-attempt",
         "duplicate-receipt",
         "extra-work",
-        "swapped-domain",
-        "sibling-step",
-        "stale-generation",
     ] {
         let copy = t.root(trial)?;
         let private = copy.join("portable-rust");
@@ -601,6 +615,7 @@ fn release_cli_and_restart_use_the_public_surface() -> Result<()> {
     assert_eq!(output.stdout, b"[\"ctl\",\"\",\"--\"]\nping\n");
     assert_eq!(output.stderr, b"cli\n");
     ensure!(fs::read_dir(&root)?.next().is_none());
+    require_consent(&t, &root)?;
     let start = t.start(&root)?;
     let owner = t.worker(&root, None, None)?;
     wait_for(&t, &root, "WAITING")?;
@@ -610,6 +625,7 @@ fn release_cli_and_restart_use_the_public_surface() -> Result<()> {
     wait_for(&t, &root, "COMPLETED")?;
     t.drain(&root, owner, 3)?;
     fs::remove_file(&t.input)?;
+    require_consent(&t, &root)?;
     assert_eq!(t.start(&root)?["scope"], start["scope"]);
     assert_eq!(t.output(&root)?["terminal"]["result"]["stable"], false);
     assert_eq!(t.read(&root)?["runs"][0]["head"], 8);

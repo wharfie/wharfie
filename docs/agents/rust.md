@@ -62,8 +62,15 @@ exact candidate. From `sdk/rust/`, the build inputs for the driver are:
 
 - `cargo build --locked -p wharfie-resident --features portable-test --bins`
   → `target/debug/wharfie-portable`, `portable-reader`, `portable-verifier`
-  and `portable-probe`. Pass `--schema rust-portable-1`. The mutating
-  probe is only for disposable offline copies.
+  and `portable-probe`. For the real-time runs use the workflow's
+  `CARGO_PROFILE_DEV_OPT_LEVEL=1`, `CARGO_PROFILE_DEV_DEBUG=0` and
+  `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true` so repeated payload checks
+  run optimized. Pass `--schema rust-portable-1`. The mutating
+  probe is only for disposable offline copies. `identity-rows TRIAL` takes
+  a framed synthetic descriptor and reports the actual canonical preimages
+  in hex, domain-separated hashes and IDs. `stored-link TRIAL` reads one
+  physical ID before and after `mutate TRIAL`, even on a damaged copy.
+  See `resident/tests/portable/identity.rs` for the all-table comparison.
 - `cargo build --locked -p wharfie-resident --release --features portable --bin wharfie-portable`
   → `target/release/wharfie-portable`. Use `--release` and the same
   external reader. Test controls require both `portable-test` and debug

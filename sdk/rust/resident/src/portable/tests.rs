@@ -90,10 +90,12 @@ fn start_frame() -> Result<Value> {
     else {
         panic!()
     };
-    Ok(json!({"type":"start","protocol":"wharfie.activity","protocolVersion":1,
+    Ok(
+        json!({"type":"start","protocol":"wharfie.activity","protocolVersion":1,
         "attemptId":attempt_id,"invocationId":invocation_id,"activityId":"capture",
         "runId":request.run_id,"revisionId":request.revision_id,"fencingToken":"one",
-        "caller":{"metadata":{}},"input":request.input}))
+        "caller":{"metadata":{}},"input":request.input}),
+    )
 }
 
 #[test]
@@ -147,6 +149,27 @@ fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
         );
         assert!(check(&bad).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn ordinary_traffic_cannot_request_an_effect_then_complete() -> Result<()> {
+    use super::evidence::{Traffic, decode};
+    let start = start_frame()?;
+    let attempt = start["attemptId"].as_str().unwrap();
+    let request = json!({"protocol":"wharfie.activity","protocolVersion":1,
+        "type":"effect-request","attemptId":attempt,"sequence":1,
+        "effectId":"effect-1","capability":"store","operation":"write","input":{},
+        "requestedReplayProperties":["idempotent"]});
+    let completed = json!({"protocol":"wharfie.activity","protocolVersion":1,
+        "type":"completed","attemptId":attempt,"sequence":2,"result":null});
+    let mut traffic = Traffic::default();
+    assert!(traffic.accept(attempt, &canonical(&request)).is_err());
+    let mut bytes = Vec::new();
+    for frame in [start, request, completed] {
+        write(&mut bytes, &canonical(&frame))?;
+    }
+    assert!(decode(&bytes).is_err());
     Ok(())
 }
 

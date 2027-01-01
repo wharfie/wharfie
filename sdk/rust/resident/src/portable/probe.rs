@@ -8,6 +8,7 @@ use crate::{
 use rusqlite::{Connection, params};
 use serde_json::json;
 use std::{
+    fmt::Write,
     io::{self, Read},
     path::PathBuf,
 };
@@ -20,7 +21,13 @@ fn input() -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn identity(bytes: &[u8]) -> Result<Vec<String>> {
+fn reply(value: &impl serde::Serialize) -> Result<()> {
+    let body = serde_json::to_vec(value)?;
+    ensure!(body.len() <= 65536, "oversized probe reply");
+    codec::write(&mut io::stdout().lock(), &body)
+}
+
+fn identity(bytes: &[u8], overlay: Option<Link>) -> Result<Vec<String>> {
     let descriptor = descriptor::Descriptor::new(bytes)?;
     let request = descriptor.request("check", "check", Value::Null)?;
     let plan = request.plan_id.context("missing plan")?;
@@ -57,7 +64,40 @@ fn identity(bytes: &[u8]) -> Result<Vec<String>> {
             codec::parse(body)?,
         ));
     }
+    ensure!(answers.len() == 13, "invalid vector count");
+    // Apply the isolated substitution only after deriving every descendant
+    // from its original parent. This is not a different workflow plan.
+    if let Some(link) = overlay {
+        let replacement = link.replacement(
+            descriptor.definition("check")?,
+            &request.run_id,
+            &plan,
+            &answers[4],
+        )?;
+        answers[link.target().0] = replacement;
+    }
     Ok(answers)
+}
+
+fn identity_rows(bytes: &[u8], trial: &str) -> Result<Vec<Value>> {
+    let overlay = match trial {
+        "fixed-vectors" | "engine" | "source" | "dependencies" | "loader" | "runtime" | "delay"
+        | "signing" => None,
+        _ => Some(Link::parse(trial)?),
+    };
+    let (answers, inputs) = ids::trace::collect(|| identity(bytes, overlay));
+    let mut rows = Vec::new();
+    for id in answers? {
+        let input = inputs.get(&id).context("missing preimage")?;
+        let mut canonical = String::new();
+        let end = input.iter().position(|&b| b == 0).context("no domain")?;
+        for byte in &input[end + 1..] {
+            write!(canonical, "{byte:02x}")?;
+        }
+        let hash = codec::sha(input);
+        rows.push(json!({"canonicalHex":canonical,"sha256":hash,"id":id}));
+    }
+    Ok(rows)
 }
 
 fn one(db: &Connection, sql: &str) -> Result<()> {
@@ -103,48 +143,80 @@ fn protocol(db: &Connection, trial: &str) -> Result<()> {
     Ok(())
 }
 
-fn change_link(db: &Connection, trial: &str) -> Result<()> {
-    let raw: String = db.query_row("SELECT data FROM projections", [], |r| r.get(0))?;
-    let mut run: Value = serde_json::from_str(&raw)?;
-    let run_id = run["scope"]["runId"].as_str().context("missing run")?;
-    let plan_id = run["planId"].as_str().context("missing plan")?;
-    let steps = &run["definition"]["steps"];
-    let capture = &run["attempts"][0];
-    let (link, replacement) = match trial {
-        "swapped-domain" => {
-            let wait = ids::Activation {
+enum Link {
+    Timer,
+    Cursor,
+    Attempt,
+}
+
+impl Link {
+    fn parse(trial: &str) -> Result<Self> {
+        match trial {
+            "swapped-domain" => Ok(Self::Timer),
+            "sibling-step" => Ok(Self::Cursor),
+            "stale-generation" => Ok(Self::Attempt),
+            _ => bail!("invalid link probe"),
+        }
+    }
+
+    // Zero-based vector index and the corresponding private JSON pointer.
+    fn target(&self) -> (usize, &'static str) {
+        match self {
+            Self::Timer => (7, "/timer/timerId"),
+            Self::Cursor => (8, "/cursor/continuationId"),
+            Self::Attempt => (5, "/attempts/0/attemptId"),
+        }
+    }
+
+    fn replacement(
+        &self,
+        definition: &Value,
+        run_id: &str,
+        plan_id: &str,
+        capture: &str,
+    ) -> Result<String> {
+        let steps = &definition["steps"];
+        Ok(match self {
+            Self::Timer => ids::Activation {
                 run_id,
                 plan_id,
                 step_id: steps[1]["id"].as_str().context("missing wait")?,
                 step_index: 1,
-            };
-            (
-                "/timer/timerId",
-                wait.continuation().replacen("wfc_", "wft_", 1),
-            )
-        }
-        "sibling-step" => {
-            let sibling = ids::Activation {
+            }
+            .id("wft", "wharfie:workflow-continuation:v1"),
+            Self::Cursor => ids::Activation {
                 run_id,
                 plan_id,
                 step_id: steps[0]["id"].as_str().context("missing capture")?,
                 step_index: 2,
-            };
-            ("/cursor/continuationId", sibling.continuation())
-        }
-        "stale-generation" => (
-            "/attempts/0/attemptId",
-            ids::repeated_attempt(
-                run_id,
-                capture["invocationId"]
-                    .as_str()
-                    .context("missing invocation")?,
-                2,
-            ),
-        ),
-        _ => bail!("invalid identity probe"),
-    };
-    let target = run.pointer_mut(link).context("missing link")?;
+            }
+            .continuation(),
+            Self::Attempt => ids::repeated_attempt(run_id, capture, 2),
+        })
+    }
+}
+
+fn projection(db: &Connection) -> Result<Value> {
+    let raw: String = db.query_row(
+        "SELECT data FROM projections WHERE (SELECT count(*) FROM projections)=1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn change_link(db: &Connection, trial: &str) -> Result<()> {
+    let link = Link::parse(trial)?;
+    let mut run = projection(db)?;
+    let replacement = link.replacement(
+        &run["definition"],
+        run["scope"]["runId"].as_str().context("missing run")?,
+        run["planId"].as_str().context("missing plan")?,
+        run["attempts"][0]["invocationId"]
+            .as_str()
+            .context("missing invocation")?,
+    )?;
+    let target = run.pointer_mut(link.target().1).context("missing link")?;
     ensure!(
         target.is_string() && *target != replacement,
         "unchanged link"
@@ -154,11 +226,25 @@ fn change_link(db: &Connection, trial: &str) -> Result<()> {
     Ok(())
 }
 
-fn mutate(trial: &str) -> Result<()> {
+fn offline(access: root::Access) -> Result<crate::ledger::Ledger> {
     let descriptor = Stage::resolve(false)?.descriptor;
     let path = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context("missing root")?);
-    let mut store =
-        root::open(&path, &descriptor.id, root::Access::Writer, false)?.context("missing copy")?;
+    root::open(&path, &descriptor.id, access, false)?.context("missing copy")
+}
+
+// Read the field itself, even when the ordinary reader rightly refuses
+// the corrupted projection. No derivation, fallback or whole-store export.
+fn stored_link(trial: &str) -> Result<()> {
+    let (_, pointer) = Link::parse(trial)?.target();
+    let store = offline(root::Access::Observer)?;
+    let run = projection(&store.0)?;
+    let value = run.pointer(pointer).context("missing link")?;
+    ensure!(value.is_string(), "invalid link");
+    reply(value)
+}
+
+fn mutate(trial: &str) -> Result<()> {
+    let mut store = offline(root::Access::Writer)?;
     if trial == "extra-work" {
         store.0.execute_batch("PRAGMA foreign_keys=OFF")?;
     }
@@ -215,10 +301,9 @@ pub(super) fn run() -> Result<()> {
             codec::parse(&input()?)?;
             Ok(())
         }
-        [op] if op == "identity" => codec::write(
-            &mut io::stdout().lock(),
-            &serde_json::to_vec(&identity(&input()?)?)?,
-        ),
+        [op] if op == "identity" => reply(&identity(&input()?, None)?),
+        [op, trial] if op == "identity-rows" => reply(&identity_rows(&input()?, trial)?),
+        [op, trial] if op == "stored-link" => stored_link(trial),
         [op, trial] if op == "mutate" => mutate(trial),
         _ => bail!("invalid probe"),
     }

@@ -672,9 +672,14 @@ fn withholding_only_applies_to_the_matching_occurrence_and_attempt() -> Result<(
 
 #[test]
 #[ignore = "requires the hosted native witness"]
-fn wrong_attempt_generation_or_fence_cannot_settle_the_live_delivery() -> Result<()> {
+fn wrong_head_attempt_generation_or_fence_cannot_settle_the_live_delivery() -> Result<()> {
     let t = Trial::new()?;
-    for inject in ["stale-attempt", "stale-generation", "stale-fence"] {
+    for inject in [
+        "stale-head",
+        "stale-attempt",
+        "stale-generation",
+        "stale-fence",
+    ] {
         let root = t.root(inject)?;
         t.start(&root)?;
         let ready = t.read(&root)?;
@@ -770,6 +775,27 @@ fn writer(t: &Trial) -> Result<File> {
     }
 }
 
+// Retain the worker's end of the socket. After its death the complete
+// request must still be queued there and there must be no traffic back.
+fn release_capture_arm(t: &Trial, root: &Path) -> Result<()> {
+    use std::net::Shutdown;
+
+    let ready = t.read(root)?;
+    let cuts = ["capture-before-cleanup", "wait-committed"]
+        .map(|s| key(&ready["runs"][0], "timer-replay-01", s, 2));
+    let (mut socket, mut peer) = arm(None, &cuts)?;
+    let owner = t.worker(root, None, Some(&peer))?;
+    wait_for(t, root, "WAITING")?;
+    drop(owner);
+    socket.shutdown(Shutdown::Write)?;
+    let expected = json!({"version":1,"clockUnixMs":null,"cuts":cuts});
+    ensure!(receive(&mut peer)? == expected, "release consumed control");
+    ensure!(peer.read(&mut [0])? == 0);
+    drop(peer);
+    ensure!(socket.read(&mut [0])? == 0, "release sent a control reply");
+    Ok(())
+}
+
 #[test]
 #[ignore = "measures both actual builds against the hosted native witness"]
 fn takeover_reaches_the_real_verify_read_before_a_restarted_delay() -> Result<()> {
@@ -787,9 +813,14 @@ fn takeover_reaches_the_real_verify_read_before_a_restarted_delay() -> Result<()
             let t = Trial::stage(program)?;
             let root = t.root("real")?;
             t.start(&root)?;
-            let owner = t.worker(&root, None, None)?;
-            wait_for(&t, &root, "WAITING")?;
-            drop(owner);
+            let controlled = program == ENGINE;
+            if early && !controlled {
+                release_capture_arm(&t, &root)?;
+            } else {
+                let owner = t.worker(&root, None, None)?;
+                wait_for(&t, &root, "WAITING")?;
+                drop(owner);
+            }
             let state = t.read(&root)?;
             let wait = &state["runs"][0];
             let timer = &wait["timer"];
@@ -799,7 +830,6 @@ fn takeover_reaches_the_real_verify_read_before_a_restarted_delay() -> Result<()
             mkfifoat(CWD, t.input.as_str(), Mode::from_raw_mode(0o600))?;
             let fire = key(wait, "timer-replay-01", "fire-committed", 3);
             let (mut socket, peer) = arm(None, std::slice::from_ref(&fire))?;
-            let controlled = program == ENGINE;
             let at = if early { due - delay / 2 } else { due + 1 };
             thread::sleep(Duration::from_millis(at.saturating_sub(wall())));
             ensure!(wall() >= at);
@@ -922,11 +952,22 @@ fn interrupted_drain(t: Trial) -> Result<()> {
 #[test]
 #[ignore = "requires the hosted native witness"]
 fn a_live_superseded_owner_waits_for_its_guard_and_cannot_settle() -> Result<()> {
-    let t = Trial::new()?;
+    for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
+        delayed_reporter(Trial::stage(program)?)?;
+    }
+    Ok(())
+}
+
+fn delayed_reporter(t: Trial) -> Result<()> {
     let root = t.root("late")?;
     let (mut old, mut input) = hold_input(&t, &root)?;
+    let started = t.read(&root)?;
+    ensure!(started["runs"][0]["head"] == 3);
     let new = t.worker(&root, Some(2), None)?;
     let before = t.read(&root)?;
+    ensure!(before["runs"][0]["head"] == 4);
+    ensure!(before["authority"]["sessionDigest"] != started["authority"]["sessionDigest"]);
+    ensure!(before["runs"][0]["attempts"][0]["settlement"].is_null());
     assert_eq!(
         before["runs"][0]["cursor"]["current"]["status"],
         "UNCERTAIN"
@@ -939,6 +980,7 @@ fn a_live_superseded_owner_waits_for_its_guard_and_cannot_settle() -> Result<()>
     drop(input);
     exited(old, 4, "STALE_EPOCH\n")?;
     ensure!(before == t.read(&root)?, "stale worker published a result");
+    ensure!(t.output(&root)?["terminal"].is_null());
     t.drain(&root, new, 3)
 }
 
