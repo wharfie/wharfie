@@ -151,7 +151,13 @@ through the inspection that returned that diagnostic. `outsideNativeUs`
 includes the queue and time outside the two instrumented invocations.
 Protocol bytes exclude SSH framing.
 
-Worker points use a single Linux boot. `serviceUs` spans admission through
+Worker points use a single Linux boot. Both cleanups must precede the
+next edit's first admission. `warmCargoOverlaps` counts warm
+edit indices where both workers' Cargo intervals overlap on that clock.
+At least one such observation per mode is required for qualification;
+overlapping reviewer waits alone can hide entirely serial execution.
+The separate installed fault proof checks live compiler processes.
+`serviceUs` spans admission through
 settlement. `workerQueueUs` is the nonnegative gap from the admission return
 to dispatch; dispatch can observe the commit just before that return.
 `cleanupUs` spans Cargo finish through physical removal, source disposal
@@ -180,7 +186,8 @@ For an independently observed reference and charges, add `--baseline FILE`,
   equal `totalComputeMicros` in millionths of a dollar. Report separately
   observed `storage`, `network` and `logs` in `otherMicros`; omit the object
   when unknown. A rate, quota reservation or estimate is not a bill.
-  The report shows the bill's allocation separately. Cost per useful edit
+  The report retains the bound allocation even if a missing clock or
+  incomplete sequence prevents qualifying the trial. Cost per useful edit
   and its target require matching diagnostic identities and delivery times
   for all broken edits, including the initial pair.
 

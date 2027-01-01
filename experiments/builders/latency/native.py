@@ -421,6 +421,29 @@ def concurrent(rows):
     return True
 
 
+def warm_cargo_overlaps(rows):
+    # Request intervals include the FIFO and reviewer delivery. Even a
+    # completely serial worker can have two requests outstanding at once.
+    if not all(r.get('admit') and r.get('execute') for r in rows):
+        return None
+    if len({r['execute']['boot'] for r in rows}) != 1:
+        return None
+    pairs = {}
+    for row in rows:
+        pairs.setdefault(row['edit'], []).append(row)
+    prior = count = 0
+    for index, pair in sorted(pairs.items()):
+        # Both results must precede the next launch. Cleanup precedes
+        # publication; the post-commit 'settled' sample can lag delivery.
+        require(prior <= min(r['admit']['pointsUs']['admit'] for r in pair),
+                'worker edits out of order')
+        points = [r['execute']['pointsUs'] for r in pair]
+        prior = max(p['cleaned'] for p in points)
+        if index >= 2 and len(pair) == 2:
+            count += max(p['cargo'] for p in points) < min(p['cargoFinished'] for p in points)
+    return count
+
+
 def stats(values):
     if not values or None in values:
         return None
@@ -518,16 +541,25 @@ def report(trials, bills=None, baseline=None):
         warm = {k: row for k, row in cells.items() if k[1] >= 2}
         detail = dict(trial=sha(encode_sorted(trial)), environment=trial['environment'], driver=trial['driver'],
                       samples=len(cells), initial=summarize({k: v for k, v in cells.items() if k[1] < 2}),
-                      warm=summarize(warm), targets=None)
+                      warm=summarize(warm), warmCargoOverlaps=warm_cargo_overlaps(trial['edits']), targets=None)
         result['modes'][mode] = detail
-        if (not paired(trial) or trial['environment'] != 'independent-host'
-                or trial['driver'] != 'marginal'):
+        complete = paired(trial)
+        if trial['environment'] != 'independent-host' or trial['driver'] != 'marginal':
             ready = False
             continue
+        # Missing clocks or an incomplete sequence cannot erase a bill.
+        # Keep the allocation visible without crediting any useful edits.
         bill = (bills or {}).get(mode)
         total = cost(trial, bill)
-        local, matched = reference(trial, baseline)
         detail['bill'] = sha(encode_sorted(bill)) if bill else None
+        detail['computeMicros'] = None if total is None else dict(
+            total=total, useful=sum(bill['computeMicros'].values()), **bill['wasteMicros'])
+        detail['otherMicros'] = bill.get('otherMicros') if bill else None
+        detail['computeMicrosPerUsefulEdit'] = None
+        if not complete or not detail['warmCargoOverlaps']:
+            ready = False
+            continue
+        local, matched = reference(trial, baseline)
         detail['baseline'] = sha(encode_sorted(baseline)) if baseline else None
         remote = (sum(r['cpuUs'] for r in warm.values())
                   if all(r.get('cpuUs') for r in warm.values()) else None)
@@ -536,9 +568,6 @@ def report(trials, bills=None, baseline=None):
         priced = total is not None and matched and all(
             detail[cohort]['diagnosticUs'] is not None for cohort in ('initial', 'warm'))
         detail['computeMicrosPerUsefulEdit'] = total / len(cells) if priced else None
-        detail['computeMicros'] = None if total is None else dict(
-            total=total, useful=sum(bill['computeMicros'].values()), **bill['wasteMicros'])
-        detail['otherMicros'] = bill.get('otherMicros') if bill else None
         detail['meanWarmCpuUs'] = remote / len(warm) if remote else None
         detail['meanLimitedLocalCpuUs'] = local / len(warm) if local else None
         detail['cpuReduction'] = 1 - remote / local if remote and local else None

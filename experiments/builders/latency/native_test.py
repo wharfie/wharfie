@@ -116,6 +116,7 @@ class RegisteredTrials(unittest.TestCase):
     def test_thresholds_waste_and_overlap(self):
         result = self.report()
         self.assertEqual(result['qualification'], 'met')
+        self.assertEqual(result['modes']['cold']['warmCargoOverlaps'], 10)
         self.assertEqual(result['modes']['cold']['computeMicros'],
                          dict(total=1_200_000, useful=960_000, idle=100_000, retention=100_000,
                               failed=20_000, cancelled=20_000))
@@ -165,6 +166,47 @@ class RegisteredTrials(unittest.TestCase):
         # The parent can read stdout while the child is returning from flush.
         row['diagnosticUs'] = row['queueUs'] + row['plan']['elapsedUs'] + 4_000_020
         self.assertEqual(self.report()['qualification'], 'met')
+
+    def test_unpaired_trials_keep_bound_charges_without_pricing_missing_feedback(self):
+        del self.cold['edits'][4]['completionUs']
+        bill = invoice(self.cold)
+        bill['otherMicros'] = dict(storage=5, network=10, logs=30)
+        result = n.report(self.trials, dict(cold=bill, seeded=invoice(self.seeded)), self.local)
+        self.assertEqual(result['qualification'], 'pending')
+        detail = result['modes']['cold']
+        self.assertEqual(detail['computeMicros']['total'], bill['totalComputeMicros'])
+        self.assertEqual(detail['otherMicros'], bill['otherMicros'])
+        self.assertIsNone(detail['computeMicrosPerUsefulEdit'])
+        self.assertIsNone(detail['targets'])
+        bill['trial'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'unrelated bill'):
+            n.report(self.trials, dict(cold=bill))
+
+    def test_overlapping_dispatcher_windows_do_not_prove_parallel_cargo(self):
+        for row in self.cold['edits']:
+            if row['tree'] == 1 and row['edit'] >= 2:
+                # Start the second request just before the first delivery,
+                # but after its eight seconds of worker execution.
+                row['startUs'] += 8_500_000
+                for phase in ('admit', 'execute'):
+                    points = row[phase]['pointsUs']
+                    for key in points:
+                        points[key] += 8_500_000
+        self.assertTrue(n.paired(self.cold))
+        result = self.report()
+        self.assertEqual(result['qualification'], 'pending')
+        self.assertEqual(result['modes']['cold']['warmCargoOverlaps'], 0)
+        self.assertIsNone(result['modes']['cold']['targets'])
+
+    def test_worker_clock_must_support_the_paired_sequence(self):
+        row = self.cold['edits'][4]
+        boot = '00000000-0000-0000-0000-000000000002'
+        with patch.dict(row['admit'], boot=boot), patch.dict(row['execute'], boot=boot):
+            self.assertEqual(self.report()['qualification'], 'pending')
+        for phase in ('admit', 'execute'):
+            row[phase]['pointsUs'] = self.cold['edits'][0][phase]['pointsUs']
+        with self.assertRaisesRegex(ValueError, 'worker edits out of order'):
+            self.report()
 
     def test_each_inspection_contributes_one_reply_inside_its_exchange(self):
         trace = self.cold['edits'][4]['native']
