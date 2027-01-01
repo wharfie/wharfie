@@ -22,7 +22,7 @@ import subprocess
 import termios
 import time
 
-from contract import (MIB, VERIFICATION, WATCHDOG, Violation, decoded, integer,
+from contract import (MIB, VERIFICATION, WATCHDOG, Violation, canonical, decoded, integer,
                       packed, require, same, sha)
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -90,6 +90,8 @@ def combine(results):
     if any(result is False for result in results):
         require(not callbacks, "parked-io")
         return False
+    if len(callbacks) == 1:
+        return callbacks[0]  # retain the identity of a sole pending receive
     if callbacks:
         def accepted(size):
             for callback in callbacks:
@@ -207,7 +209,7 @@ class GuardChannel:
 
     def __init__(self, worker, guard, source):
         self.worker, self.guard, self.source = worker, guard, source
-        self.frame = self.ready_ns = None
+        self.frame = self.start_digest = self.ready_ns = None
         self.sent = None
         self.read = bytearray()
         self.release = None
@@ -216,7 +218,13 @@ class GuardChannel:
     def prepare(self, size):
         require(size == 1, "guard-release")
 
+    def standalone(self):
+        return self.worker.probe_digest is not None and not hasattr(self.worker, "epoch")
+
     def check_start(self, observer):
+        if self.frame is not None and not self.standalone():
+            attempt, self.start_digest = observer.check_start(self.worker, with_digest=True)
+            return attempt
         return observer.check_start(self.worker)
 
     def token(self, payload, entered):
@@ -277,6 +285,14 @@ class GuardChannel:
             start = decoded(self.frame[4:])
             require(type(start) is dict and start.get("type") == "start" and
                     start.get("attemptId") == release.attempt, "guard-start")
+            if not self.standalone():
+                # Even a zero-byte delivery must stage the entire committed
+                # start. Never overwrite an extra field while masking the token.
+                token = start.pop("fencingToken", None)
+                require("fenceDigest" not in start and type(token) is str
+                        and 1 <= len(token.encode()) <= 512, "guard-start")
+                start["fenceDigest"] = sha(token.encode())
+                require(sha(canonical(start)) == self.start_digest, "guard-start")
             release.digest = sha(self.frame)
             self.frame = None
         self.verified = True
@@ -292,8 +308,9 @@ class RustChannel(GuardChannel):
         self.complete = set()
         self.busy = set()
         self.replies = bytearray()
-        self.ready_sent = False
+        self.ready_sent = self.spawn_sent = False
         self.permissions = 0
+        self.header_sent = None
         self.header_ack = False
 
     def grant(self, audit, pid, vectors, sending):
@@ -320,8 +337,41 @@ class RustChannel(GuardChannel):
         return staged
 
     def replying(self, pid, number, args):
-        if not self.release and False in self.complete:
-            self.ready_sent = True
+        if not self.release:
+            if False in self.complete:
+                self.ready_sent = True
+            return
+        if self.permissions == 2:
+            return
+        vectors = buffers(pid, number, args)
+        ack = (sum(n for _, n in vectors) == 1 and accepted_bytes(pid, vectors, 1, 1) == b"\x01")
+        if self.permissions == 0:
+            # A clone entry can fail. The fork event binds this grant to
+            # an actual child even if its exec stop is still pending.
+            require(ack and not self.spawn_sent and self.verified and any(
+                r is self.release for r in self.worker.observer.release_info.values()), "guard-spawn-ack")
+            self.spawn_sent = True
+        else:
+            self.header_sent = self.header_sent is None and ack
+
+    @dataclass
+    class HeaderReply:
+        gate: "RustChannel"
+        pid: int
+        vectors: list
+
+        def __call__(self, size):
+            if size > 0:
+                self.gate.header_ack = (self.gate.header_sent is True and size == 1
+                                        and accepted_bytes(self.pid, self.vectors, size, 1) == b"\x01")
+
+        def optional_on_kill(self):
+            # With one accepted permission the next read could be waiting
+            # for a plain guard's final seal. No reply has even been sent.
+            gate = self.gate
+            return (gate.worker.control is None and gate.permissions == 1 and gate.header_sent is None
+                    and gate.release.delivery is not None and gate.release.app is not None
+                    and any(length for _, length in self.vectors))
 
     def response(self, pid, number, args):
         # Read the guard's actual replies at the worker. The launch ACK
@@ -329,6 +379,8 @@ class RustChannel(GuardChannel):
         if self.permissions == 2:
             return
         vectors = channel_buffers(pid, number, args)
+        if self.permissions == 1:
+            return self.HeaderReply(self, pid, vectors)
 
         def received(size):
             if size <= 0:
@@ -338,16 +390,20 @@ class RustChannel(GuardChannel):
                 self.replies.extend(accepted_bytes(pid, vectors, size, 6+512+3-len(self.replies)))
                 if self.ready_sent:
                     self.ready_ns = now
-            elif self.permissions == 0:
-                require(self.verified and self.release.spawn_ack is None
+            else:
+                require(self.spawn_sent and self.permissions == 0 and self.release.spawn_ack is None
                         and accepted_bytes(pid, vectors, size, 1) == b"\x01", "guard-spawn-ack")
                 self.release.spawn_ack = now/1e9
-            else:
-                # Instrumented builds acknowledge exactly two delivered
-                # bytes. A plain build next reads its final 32-byte seal.
-                self.header_ack = size == 1 and accepted_bytes(pid, vectors, size, 1) == b"\x01"
 
         return received
+
+    def check_hit(self, boundary):
+        require(self.release.spawn_ack is not None, "guard-spawn-ack")
+        if boundary == "released":
+            require(self.permissions == 0 and self.release.delivery is None, "guard-delivery")
+        elif boundary == "mid-header":
+            require(self.permissions == 1 and self.release.delivery is not None and self.header_ack,
+                    "guard-delivery")
 
     def prepare(self, size):
         # Initial hello, stage ACK, framed cleanup names, two challenge
@@ -679,16 +735,20 @@ class LaunchAudit(EntryAudit):
         if number in self.SEND or number in self.COPY:
             fd = f"/proc/{pid}/fd/{args[self.COPY.get(number, 0)]}"
             name = os.readlink(fd)
-            if self.starts and worker.cuts and name == worker.control_name:
-                # A proof still queued in the pipe at the first hit write
+            if worker.cuts and name == worker.control_name:
+                # A proof still queued on the channel at the first hit write
                 # cannot justify the worker's claim that delivery stopped.
                 key = worker.cuts[0]
                 code = BloodChannel.CUTS.get(key["boundary"])
                 if code:
                     require(leader == owner and worker.releases, "guard-delivery")
                     release = worker.releases[-1]
-                    require(release.attempt == key["attemptId"] and release.gate == code
-                            and release.delivery is not None, "guard-delivery")
+                    require(release.attempt == key["attemptId"], "guard-delivery")
+                    gate = self.channels[release.guard]
+                    if isinstance(gate, BloodChannel):
+                        require(release.gate == code and release.delivery is not None, "guard-delivery")
+                    elif isinstance(gate, RustChannel):
+                        gate.check_hit(key["boundary"])
             if name in self.destinations:
                 require(leader == owner, "dispatch-owner")
                 return self.destinations[name].transfer(self, pid, number, args, True)
@@ -1684,6 +1744,12 @@ class Observer:
             self.early_stop.discard(pid)
             self.audited.pop(pid, None)
             code = os.waitstatus_to_exitcode(status)
+            pending = self.io_stops.get(pid)
+            if (code == -signal.SIGKILL and isinstance(pending, RustChannel.HeaderReply)
+                    and pending.pid == pid and pending.optional_on_kill()):
+                # SIGKILL can bypass the syscall-exit stop. A combined
+                # callback, write or required receipt must still fail closed.
+                del self.io_stops[pid]
             self.exits[pid] = code
             self.exit_times[pid] = time.monotonic()
             if pid in self.commands:
