@@ -8,9 +8,9 @@ import subprocess as sp
 import tempfile
 import time
 
-from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, canonical, fingerprint, frames,
+from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, actions, canonical, fingerprint, frames,
                       measured, packed, require, same, sha)
-from oracle import History
+from oracle import History, wire_bytes
 from processes import MODE, SETTING, traced_child, until, wall
 from schedules import completion, waiting
 from trial import HISTORY, NEGATIVE, build, contents, fresh
@@ -36,7 +36,7 @@ def variant(config, directory, name):
 
 
 def arm_fragments(t):
-    t.observer.trace_output = True
+    t.observer.expect_stdout("activity", wire_bytes(t.trial, t.path, t.ids.attempt(0)))
     for n in range(3):
         (t.witness / f"pause-{n}").touch(0o600)
 
@@ -66,6 +66,8 @@ def pressure(observer):
 
 
 def written(t, raw):
+    t.observer.check_stdout(t.observer.apps[0])
+    require(t.observer.expected_stdout == raw, "physical-stdout")
     total = 4 + int.from_bytes(raw[:4])
     require(total == len(raw) == sum(max(0, n) for _, n in t.observer.writes), "write-count")
     transport = t.observer.apps[0].transport
@@ -174,30 +176,26 @@ def good_wire(t):
 
 def hostile(t):
     name = t.trial
+    expected = wire_bytes(name, t.path, t.ids.attempt(0))
     if name.startswith("mapper-"):
-        t.write("A")
-        # Check the exact faulty component independently, using the same
-        # measured image, role and argv as the subsequent engine invocation.
-        with tempfile.TemporaryDirectory(dir=t.base) as scratch:
-            result = sp.run([t.stage / "handler", t.path], cwd=scratch, env={MODE: "mapper"},
-                            start_new_session=True, stdin=sp.DEVNULL, stderr=sp.DEVNULL,
-                            stdout=sp.PIPE, timeout=5)
-        good = packed(dict(processVersion=1, input=dict(path=str(t.path))))
-        expected = {"mapper-exit": good, "mapper-malformed": bytes.fromhex("000000017b"),
-                    "mapper-trailing": good+b"\0"}[name]
-        require(result.stdout == expected and result.returncode == int(name == "mapper-exit"),
-                "mapper-fault-bytes")
-        t.note("direct-mapper", bytes=len(expected), exit=result.returncode)
+        before = t.check(), contents(t.root), contents(t.witness)
+        t.observer.expect_stdout("mapper", expected)
         cmd = t.command("start")
         t.finish(cmd, expected=2, error="MAPPER")
         m, = t.observer.mappers
-        require(t.observer.exits[m.pid] == result.returncode and not m.scratch.exists()
-                and m.argv[1:] == [str(t.path)] and not any(t.root.iterdir()), "invalid-mapper")
+        t.observer.check_stdout(m)
+        code = WIRE["mapperFaults"]["trials"][name]["exit"]
+        t.observer.stopped(m, code)
+        require(not m.scratch.exists() and m.argv[1:] == [str(t.path)], "invalid-mapper")
         t.mapper_count = 1
-        t.check()
-        t.mark(name, exit=2)
+        t.mark("start", exit=2, mapperExit=code, bytes=len(expected))
+        require((t.check(), contents(t.root), contents(t.witness)) == before
+                and not t.observer.cli and not t.observer.live, "mapper-mutation")
+        t.mark("check-unchanged")
+        same(t.actions, actions(WIRE["mapperFaults"]["actions"]), "mapper-wire-order")
         return
     t.admit()
+    t.observer.expect_stdout("activity", expected)
     worker = t.acquire()
     failed = name in ("failed", "protocol-failed")
     target = "FAILED" if failed else "UNCERTAIN"
@@ -205,18 +203,26 @@ def hostile(t):
     t.interruption = "wire"
     t.history.live_failure = not failed
     t.history.variant = name
+    app, = t.observer.apps
+    t.observer.check_stdout(app)
+    recipe = WIRE["failures" if failed else "malformed"]
+    code = recipe["exit"] if failed else recipe["trials"][name]["exit"]
+    t.observer.stopped(app, code)
     if name == "helper":
-        app, = t.observer.apps
         helper, = t.observer.helpers
         require(helper.parent == app.pid and t.observer.exits.get(helper.pid) == -9 and
-                t.observer.exit_times[helper.pid] <= t.observer.exit_times[app.pid]+5,
+                app.at < helper.at < t.observer.exit_times[app.pid]
+                <= t.observer.exit_times[helper.pid] <= t.observer.exit_times[app.pid]+5,
                 "surviving-helper")
     t.check(t.authority, HISTORY[:3]+["FAILED"] if failed else NEGATIVE,
             [t.admission]+[t.epoch]*3, [0])
     same(result, t.history.inspect(t.authority), "bad-wire-outcome")
+    t.mark("inspect-failed" if failed else "inspect-blocked", bytes=len(expected), exit=code)
     t.output()
     t.drain(worker)
     t.inspect()
+    t.mark("inspect-idle")
+    same(t.actions, actions(recipe["actions"]), "fault-wire-order")
 
 
 def wire_checks(config):

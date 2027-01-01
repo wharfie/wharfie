@@ -1,9 +1,9 @@
 """Linux process evidence, independent of engine replies and wall-clock control.
 
 Observe only our own test children. Stop at exec before userspace starts, so
-even a fast mapper or an unsuccessful rehearsal is observable. For three
-wire probes also count write(1) sizes and returns on the witness thread.
-No process memory reads or injection. One wait loop also drains pipes
+even a fast mapper or an unsuccessful rehearsal is observable. On wire
+trials compare only the measured test witness's successful stdout writes
+to a precomputed stream. One wait loop also drains pipes
 and the private socket: never wait on a child while its guard is stopped.
 """
 from contextlib import suppress
@@ -74,11 +74,22 @@ class Observer:
         self.helpers = []
         self.cli = []
         self.exit_times = {}
-        self.trace_output = self.direct = False
+        self.direct = False
+        self.wire_role = self.expected_stdout = None
+        self.written = 0
         self.writers = set()
         self.writing = {}
         self.writes = []
         self.output_file = None
+
+    def expect_stdout(self, role, raw):
+        require(role in ("activity", "mapper") and len(raw) <= 1048580
+                and self.wire_role is None, "stdout-recipe")
+        self.wire_role, self.expected_stdout = role, raw
+
+    def check_stdout(self, app):
+        require(self.writers == {app.pid} and app.pid in self.exits
+                and not self.writing and self.written == len(self.expected_stdout), "stdout-eof")
 
     def launch(self, pid):
         now, ms = time.monotonic(), wall()
@@ -118,13 +129,6 @@ class Observer:
             require(transport in ("file", "pipe"), "activity-output")
             require(len(argv) == 1 and (self.direct or app.parent in self.live and
                     app.parent not in self.commands), "guard-parent")
-            if self.trace_output and not self.apps:
-                self.writers.add(pid)
-                if transport == "file":
-                    # Keep an independent file description even if the guard
-                    # unlinks its scratch before the committed observation.
-                    self.output_file = (proc / "fd/1").open("rb", buffering=0)
-                    require(os.fstat(self.output_file.fileno()).st_size == 0, "initial-output")
             self.apps.append(app)
         else:
             require(os.readlink(proc / "fd/0") == "/dev/null", "mapper-stdin")
@@ -135,6 +139,12 @@ class Observer:
         require(int(status["Umask"], 8) == 0o077 and not any(scratch.iterdir())
                 and stat.S_IMODE(scratch.stat().st_mode) == 0o700, "scratch")
         require(app.group == pid and app.group != os.getpgrp(), "app-group")
+        if mode == self.wire_role and not self.writers:
+            self.writers.add(pid)
+            if transport == "file":
+                # The guard can unlink its scratch before the next inspection.
+                self.output_file = (proc / "fd/1").open("rb", buffering=0)
+                require(os.fstat(self.output_file.fileno()).st_size == 0, "initial-output")
 
     def event(self, pid, status):
         if not os.WIFSTOPPED(status):
@@ -166,15 +176,28 @@ class Observer:
             sig = 0
         elif sig == (signal.SIGTRAP | 0x80):
             # Linux ptrace_syscall_info: u8 op, union at offset 24. Only
-            # inspect write(1) metadata on our dedicated linux/amd64 thread.
+            # inspect the pinned native fixture's write(1) on its locked thread.
             info = (ctypes.c_uint64 * 12)()
             require(libc.ptrace(GET_SYSCALL_INFO, pid, ctypes.sizeof(info),
                                 ctypes.byref(info)) >= 32, "syscall-info")
             op = info[0] & 255
+            require(pid in self.writers, "unexpected-writer")
             if op == 1 and info[3] == 1 and info[4] == 1:
-                self.writing[pid] = info[6]
+                self.writing[pid] = info[5], info[6]
             elif op == 2 and pid in self.writing:
-                self.writes.append((self.writing.pop(pid), ctypes.c_int64(info[3]).value))
+                address, requested = self.writing.pop(pid)
+                size = ctypes.c_int64(info[3]).value
+                self.writes.append((requested, size))
+                if size > 0:
+                    # At syscall exit the writer is still stopped with its
+                    # immutable slice live. Compare just the accepted prefix;
+                    # never drain, hold or substitute the engine's endpoint.
+                    end = self.written + size
+                    require(size <= requested and end <= len(self.expected_stdout), "extra-stdout")
+                    with Path(f"/proc/{pid}/mem").open("rb", buffering=0) as memory:
+                        require(os.pread(memory.fileno(), size, address)
+                                == self.expected_stdout[self.written:end], "stdout-bytes")
+                    self.written = end
             sig = 0
         elif sig == signal.SIGSTOP:
             sig = 0  # kernel attach stop for a new descendant

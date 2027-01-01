@@ -138,7 +138,7 @@ func terminal(id string, result any) []byte {
 	case "wrong-version":
 		doc["protocolVersion"] = 2
 	case "wrong-attempt":
-		doc["attemptId"] = "different"
+		doc["attemptId"] = "wla_kCO8msYh1a2x1G5IofEFtGROAS0Ro77QCD2YtF81xJI"
 	case "effect":
 		doc["type"] = "effect"
 	case "sequence-gap":
@@ -154,6 +154,9 @@ func terminal(id string, result any) []byte {
 }
 
 func activity() {
+	if variant != "" && !fragmented() {
+		runtime.LockOSThread()
+	}
 	var header [4]byte
 	_, err := io.ReadFull(os.Stdin, header[:2])
 	require(err == nil)
@@ -257,6 +260,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "cli")
 		os.Exit(7)
 	case "mapper":
+		if variant != "" {
+			runtime.LockOSThread()
+		}
 		require(len(os.Args) == 2)
 		if variant == "mapper-timeout" {
 			time.Sleep(30 * time.Second)

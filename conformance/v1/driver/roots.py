@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 
 from boundaries import replace
-from contract import TRIALS, canonical, decoded, require, sha
+from contract import IDs, SCHEDULES, TRIALS, actions, canonical, decoded, require, same, sha
 from processes import until
 from trial import build, contents, create, fresh
 
@@ -96,6 +96,35 @@ def contender(config, inputs):
     return build(args)
 
 
+def other_revision(t):
+    recipe = SCHEDULES["probes"]["root-01"]["other-revision"]
+    t.admit()
+    before = t.stable()
+    files = contents(t.root), contents(t.witness)
+    changed = deepcopy(t.build.descriptor)
+    changed["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = recipe["delayMs"]
+    ids = IDs(changed, t.ids.name)
+    require(ids.revision != t.ids.revision and ids.plan != t.ids.plan
+            and ids.run == t.ids.run, "changed-revision")
+    raw = canonical(changed)
+    pin = sha(raw)
+    t.binding["changed"] = dict(descriptorSha256=pin, revision=ids.revision)
+    t.mark("pin-delay")
+    for op in ("inspect", "start"):
+        replace(t.descriptor, raw)
+        try:
+            cmd = t.command(op, path=t.other, overrides={"WHARFIE_PORTABLE_DESCRIPTOR_SHA256": pin})
+            t.finish(cmd, expected=5, error="WRONG_STORE")
+        finally:
+            replace(t.descriptor, canonical(t.build.descriptor))
+        require((contents(t.root), contents(t.witness)) == files and not t.observer.cli,
+                "revision-mutation")
+        same(t.stable(), before, "revision-snapshot")
+        t.mark("inspect" if op == "inspect" else "start-Q", exit=5)
+    t.mark("check-unchanged")
+    same(t.actions, actions(recipe["actions"]), "revision-order")
+
+
 def root_checks(config):
     inputs = decoded(config.root_inputs.read_bytes()) if config.root_inputs else {}
     for name in TRIALS["cases"]["root-01"]["both"]:
@@ -105,16 +134,15 @@ def root_checks(config):
                 t.check()
                 require(not any(t.root.iterdir()), "missing-store")
                 t.mark("not-found")
-            elif name in ("other-app", "other-revision", "ambiguous"):
+            elif name == "other-revision":
+                other_revision(t)
+            elif name in ("other-app", "ambiguous"):
                 t.admit()
                 if name == "ambiguous":
                     create(t.root/"unexpected", b"foreign")
                 else:
                     descriptor = deepcopy(config.descriptor)
-                    if name == "other-app":
-                        descriptor["contract"]["appId"] = "other-app"
-                    else:
-                        descriptor["inputs"]["source"] = sha(b"changed\n")
+                    descriptor["contract"]["appId"] = "other-app"
                     raw = canonical(descriptor)
                     replace(t.descriptor, raw)
                     t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = sha(raw)

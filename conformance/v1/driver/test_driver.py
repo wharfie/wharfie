@@ -10,7 +10,8 @@ import sys
 import unittest
 
 from contract import TRIALS, Violation, identity, matrix, packed
-from roots import race
+from probes import IDENTITY, retained_link, vector_trial
+from roots import other_revision, race
 from run import Inventory, peer, run_engine
 from schedules import success, verdict
 from trial import fresh
@@ -80,6 +81,18 @@ class Judge(unittest.TestCase):
                 race(t, other)
                 self.assertEqual(t.history.current["status"], "READY")
                 self.assertEqual(t.history.epochs, [1])
+
+    def test_identity_anchors_and_cold_copies(self):
+        for trial in TRIALS["cases"]["identity-01"]["instrumented"]:
+            with self.subTest(trial=trial):
+                _, rows = vector_trial(trial)
+                self.assertEqual(len(rows), 13)
+        with peer(options) as cfg:
+            with fresh(cfg, "root-01", "other-revision") as t:
+                other_revision(t)
+            for trial, link in IDENTITY["links"].items():
+                with self.subTest(trial=trial), fresh(cfg, "identity-01", trial) as t:
+                    retained_link(t, link)
 
     def test_whole_store(self):
         with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:

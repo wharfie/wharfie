@@ -3,10 +3,38 @@ import re
 import stat
 import unicodedata
 
-from contract import (CALLER, MIB, STEPS, canonical, coordinates, decoded,
-                      fingerprint, frames, integer, require, same, sha)
+from contract import (CALLER, MIB, SCHEDULES, STEPS, VECTORS, canonical, coordinates, decoded,
+                      fingerprint, frames, integer, packed, require, same, sha)
 
 PROBE_ERROR = dict(code="probe", name="Probe", message="failed", details={})
+
+
+def wire_bytes(trial, path, attempt):
+    """Derive the exact native stdout independently, before any launch."""
+    wire = SCHEDULES["probes"]["wire-01"]
+    require(re.fullmatch(r"/[a-zA-Z0-9._/-]+", str(path)), "wire-path")
+    if trial.startswith("mapper-"):
+        base = dict(input=dict(path=str(path)), processVersion=1)
+        fault = wire["mapperFaults"]["trials"][trial]
+    else:
+        base = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=attempt,
+                    type="completed", sequence=1, result=fingerprint(path, "A"))
+        if trial in wire["failures"]["trials"]:
+            del base["result"]
+            return packed(dict(base, type=trial, error=PROBE_ERROR))
+        if trial in wire["directStdout"]:
+            body = canonical(base)
+            if trial == "backpressure":
+                body = body[:1] + b" "*(wire["pressureBodyBytes"]-len(body)) + body[1:]
+            return len(body).to_bytes(4) + body
+        fault = wire["malformed"]["trials"][trial]
+        if trial == "wrong-attempt":
+            require(fault["frames"] == [dict(attemptId=VECTORS[10]["id"])]
+                    and attempt != VECTORS[10]["id"], "foreign-attempt-vector")
+    if "hex" in fault:
+        return bytes.fromhex(fault["hex"])
+    return (b"".join(packed({**base, **change}) for change in fault["frames"])
+            + bytes.fromhex(fault.get("suffixHex", "")))
 
 
 def current(status, index):
@@ -323,7 +351,7 @@ class History:
             offset = 4 + int.from_bytes(raw[:4])
             traffic = list(frames(raw[:offset]))
             require(len(traffic) == 1, "invalid-start")
-            self.check_fault(raw[offset:])
+            require(raw[offset:] == wire_bytes(self.variant, self.path, ids.attempt(0)), "fault-bytes")
             traffic.append(None)
         else:
             traffic = list(frames(raw))
@@ -357,24 +385,3 @@ class History:
                                              result=result), "physical-terminal")
         return raw
 
-    def check_fault(self, raw):
-        """A missing or unrelated fault is never evidence of a good rejection."""
-        mode = self.variant
-        fixed = {"zero-length": b"\0"*4, "oversize": b"\0\x10\0\x01",
-                 "short-header": b"\0\0", "short-body": b"\0\0\0\x02{",
-                 "bad-value": b"\0\0\0\x01{"}
-        if mode in fixed:
-            require(raw == fixed[mode], "fault-bytes")
-            return
-        reply = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=self.ids.attempt(0),
-                     type="completed", sequence=1, result=self.original)
-        mutations = {"extra-key": dict(unknown=True), "wrong-version": dict(protocolVersion=2),
-                     "wrong-attempt": dict(attemptId="different"), "effect": dict(type="effect"),
-                     "sequence-gap": dict(sequence=2)}
-        expected = [{**reply, **mutations.get(mode, {})}]
-        if mode == "two-terminals":
-            expected.append(dict(reply, sequence=2))
-        if mode == "trailing-byte":
-            require(raw.endswith(b"\0"), "trailing-byte")
-            raw = raw[:-1]
-        same(list(frames(raw)), expected, "fault-traffic")

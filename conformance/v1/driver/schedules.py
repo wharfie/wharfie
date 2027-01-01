@@ -74,8 +74,7 @@ def capture(t, worker, end):
     header, raw = t.hit(worker, end=end)
     try:
         require(header["hit"]["boundary"] == VERIFICATION["boundary"], "capture-cut")
-        waiting(t, t.epoch)
-        t.inspect()
+        t.inspect(before=waiting(t, t.epoch))
         timer = t.history.timer
         t.mark("wait-committed", scheduled=timer["scheduledAtUnixMs"], due=timer["dueAtUnixMs"])
         require(len(list(frames(raw))) == 2, "capture-count")
@@ -119,8 +118,7 @@ def first_worker(t, clock, collect):
         t.mark("wait-committed", scheduled=scheduled, due=due)
     t.kill(worker)
     require(clock is not None or wall() < due, "missed-wait")
-    waiting(t, t.epoch)
-    return proof
+    return proof, waiting(t, t.epoch)
 
 
 def success(t, *, collect=False):
@@ -128,19 +126,19 @@ def success(t, *, collect=False):
     t.admit(full=True)
     controlled = trial in OFFSETS
     offset = correlate()
-    proof = first_worker(t, wall() if controlled else None, collect)
+    proof, before = first_worker(t, wall() if controlled else None, collect)
     epoch = t.epoch
     due = t.history.timer["dueAtUnixMs"]
     t.write("B")
-    t.inspect()
+    before = t.inspect(before=before)
     t.mark("inspect-wait")
-    t.call("takeover", epoch=epoch + 1, expected=4, error="STALE_EPOCH")
+    before = t.refuse_owner(before, "takeover", epoch+1, "STALE_EPOCH")
     t.mark("wrong-epoch", refused=epoch + 1)
-    t.inspect()
+    before = t.inspect(before=before)
     t.mark("reinspect-wait")
-    t.call("worker", expected=4, error="OWNER_ACTIVE")
+    before = t.refuse_owner(before, "worker", None, "OWNER_ACTIVE")
     t.mark("owner-active")
-    t.inspect()
+    t.inspect(before=before)
     t.mark("reinspect-owner")
     if not controlled:
         target = due - t.ids.delay//2 + 5 if trial == "before" else due + 5

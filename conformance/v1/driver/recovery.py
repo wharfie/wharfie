@@ -4,10 +4,10 @@ import signal
 import time
 
 from boundaries import replace
-from contract import require, same
+from contract import SCHEDULES, require, same
 from processes import until, wall
 from schedules import blocked, waiting
-from trial import HISTORY, NEGATIVE, auth, fresh
+from trial import HISTORY, NEGATIVE, auth, contents, fresh
 
 
 def preparation(t, change):
@@ -121,8 +121,24 @@ def lost_delivery(t, boundary):
     watch_blocked(t, worker)
 
 
+def refuse_stale(t, action):
+    recipe = SCHEDULES["probes"]["drain-01"]["interrupted"]["refusals"][action]
+    held = recipe["state"] == "ACTIVE"
+    same(t.authority, auth(recipe["currentEpoch"], recipe["state"]), "refusal-state")
+    require(len(t.history.prefix) == recipe["head"], "refusal-head")
+    before = t.stable(held=held)
+    journals = contents(t.witness)
+    after = t.refuse_owner(before, recipe["command"], recipe["epoch"], "STALE_EPOCH", held=held)
+    t.mark(action, refused=recipe["epoch"], exit=4)
+    t.inspect(before=after, held=held)
+    require(contents(t.witness) == journals, "refusal-journal")
+    t.mark("inspect-held" if held else "inspect-ready")
+
+
 def held(t, boundaries=(), *, helper=False, clock=None):
     t.admit()
+    if t.case == "drain-01":
+        refuse_stale(t, "takeover-idle")
     (t.witness / "hold-entry").touch(0o600)
     t.mark("hold-entry")
     if helper:
@@ -231,13 +247,15 @@ def stale_binding(t):
 
 def interrupted_drain(t):
     worker, app = held(t)
+    for action in ("takeover-older", "drain-older"):
+        refuse_stale(t, action)
     drainer = t.command("drain", epoch=t.epoch)
     t.mark("request-drain")
     expected = t.history.inspect(t.authority)
     t.authority = auth(t.epoch, "DRAINING")
     end = until()
     while True:
-        view = t.call("inspect", end=end, concurrent=True)
+        view = t.call("inspect", end=end, caller_observes=True)
         if view == t.history.inspect(t.authority):
             same(view, t.history.inspect(t.authority), "draining")
             break

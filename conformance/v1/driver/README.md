@@ -4,7 +4,8 @@
 tests **one** supplied engine build. The [two-engine gate](https://github.com/wharfie/wharfie/issues/500)
 owns building, comparing and aggregating both builds of both engines.
 The [suite](../README.md), [manifest](../timer-replay-01.json) and
-[cut sequences](../schedules.json) are inputs. A peer pass is not an
+[cut sequences](https://github.com/wharfie/wharfie/blob/dc3567bb75ee44874b5d5167a68fdfac5b0dfff5/conformance/v1/schedules.json)
+are inputs. A peer pass is not an
 engine result.
 
 ## Reproduce on GitHub Actions
@@ -77,11 +78,15 @@ whole command, including the fresh-root setup that precedes a fault.
 ## What is independent
 
 `contract.py` decodes fixed vectors, derives identities and hashes fixture
-bytes. `oracle.py` folds the unsorted committed prefix and compares its
+bytes. Each retained-link trial also checks the actual stored ID before
+and after the offline mutation and requires both reader and confirmed
+output refusal on that copy. `oracle.py` folds the unsorted committed prefix and compares its
 exact shape and every stored projection, including work, holds, starts and
 settlement. `processes.py` observes launches, process groups and exits,
-and counts the native writer's fd 1 write sizes and returns on the three
-wire probes. The native program syncs its initializer and entry journals
+and observes the locked native writer's fd 1 writes on wire probes. At
+syscall exit it compares the accepted part of each test output buffer
+directly against the independent recipe. It leaves the engine's endpoint
+to the engine. The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.
 The controlled clock cannot advance the monotonic watchdog.
 

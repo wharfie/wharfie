@@ -34,13 +34,13 @@ jobs:
         if: github.event.pull_request.number == 517 && hashFiles('conformance/v1/trials.json') == ''
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: 7fe906f85705c537451b4527e91efbf1fb8a0035
+          ref: dc3567bb75ee44874b5d5167a68fdfac5b0dfff5
           path: contract-input
           persist-credentials: false
       - name: Assert the separate draft input
         if: github.event.pull_request.number == 517 && hashFiles('conformance/v1/trials.json') == ''
         run: |
-          test "$(git -C contract-input rev-parse HEAD)" = 7fe906f85705c537451b4527e91efbf1fb8a0035
+          test "$(git -C contract-input rev-parse HEAD)" = dc3567bb75ee44874b5d5167a68fdfac5b0dfff5
           echo "DRIVER_DRAFT_SUITE=$GITHUB_WORKSPACE/contract-input/conformance/v1" >> "$GITHUB_ENV"
       - name: Build the SDK-independent witness
         run: |

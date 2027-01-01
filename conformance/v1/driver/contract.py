@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 SUITE = Path(os.environ.get("DRIVER_DRAFT_SUITE", HERE.parent))
 SAFE = 9007199254740991
 MIB = 1 << 20
-CASE_BUNDLE_SHA = "10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb"
+CASE_BUNDLE_SHA = "5384121a3f2174a01194f8992d95da078f3e5ef7fd4575d0ea67d82b488e41ff"
 
 
 class Violation(Exception):
@@ -168,7 +168,7 @@ CALLER = {"metadata": {}}
 STEPS = ["capture", "wait", "verify"]
 
 
-def schedule(case, trial):
+def actions(recipe):
     def expand(actions, seen):
         for action in actions:
             if action.startswith("@"):
@@ -177,7 +177,11 @@ def schedule(case, trial):
                 yield from expand(SCHEDULES["sequences"][ref], seen | {ref})
             else:
                 yield action
-    return list(expand(SCHEDULES["cuts"][case][trial], set()))
+    return list(expand(recipe, set()))
+
+
+def schedule(case, trial):
+    return actions(SCHEDULES["cuts"][case][trial])
 
 
 def matrix(release, promotion):
@@ -203,10 +207,16 @@ def matrix(release, promotion):
     return cells
 
 
+def identity_row(domain, prefix, preimage):
+    body = canonical(preimage)
+    digest = hashlib.sha256(domain.encode() + b"\0" + body).digest()
+    suffix = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    return dict(canonicalHex=body.hex(), sha256=digest.hex(), id=prefix+"_"+suffix)
+
+
 def identity(name, preimage):
     row = next(v for v in VECTORS if v["name"] == name)
-    raw = hashlib.sha256(row["domain"].encode() + b"\0" + canonical(preimage)).digest()
-    return row["id"].split("_")[0] + "_" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    return identity_row(row["domain"], row["id"].partition("_")[0], preimage)["id"]
 
 
 def coordinates(index):
@@ -215,35 +225,56 @@ def coordinates(index):
 
 class IDs:
     def __init__(self, descriptor, name):
+        self.preimages = {}
+
+        def bind(key, obj):
+            self.preimages[key] = obj
+            return identity(key, obj)
+
         contract = descriptor["contract"]
         self.app = contract["appId"]
         self.name = name
-        self.revision = identity("revision", dict(
+        self.revision = bind("revision", dict(
             kind="portableRevision", schemaVersion=1, contract=contract,
             descriptorVersion=descriptor["descriptorVersion"],
             engine=descriptor["engine"], inputs=descriptor["inputs"]))
         self.definition = contract["workflows"]["check"]
         self.delay = self.definition["steps"][1]["delayMs"]
-        self.plan = identity("plan", dict(kind="workflowPlan", schemaVersion=1,
+        self.plan = bind("plan", dict(kind="workflowPlan", schemaVersion=1,
                              appId=self.app, revisionId=self.revision,
                              workflowId="check", definition=self.definition))
-        self.run = identity("run", dict(appId=self.app, idempotencyKey=name))
+        self.run = bind("run", dict(appId=self.app, idempotencyKey=name))
         self.scope = dict(appId=self.app, runId=self.run, revisionId=self.revision)
         self.cont = {}
         self.inv = {}
         for i, step in enumerate(STEPS):
             activation = dict(runId=self.run, planId=self.plan, **coordinates(i))
-            self.cont[i] = identity(step + "-continuation", activation)
+            self.cont[i] = bind(step + "-continuation", activation)
             if i == 1:
-                self.timer = identity("timer", activation)
+                self.timer = bind("timer", activation)
             else:
-                self.inv[i] = identity(step + "-invocation", dict(activityId=step,
+                self.inv[i] = bind(step + "-invocation", dict(activityId=step,
                                        continuationId=self.cont[i], runId=self.run,
                                        **coordinates(i)))
+                self.preimages[step+"-attempt"] = self.attempt_input(i, 1)
+
+    def attempt_input(self, index, generation):
+        return dict(runId=self.run, invocationId=self.inv[index], generation=generation)
 
     def attempt(self, index, generation=1):
-        return identity(STEPS[index] + "-attempt", dict(runId=self.run,
-                        invocationId=self.inv[index], generation=generation))
+        return identity(STEPS[index]+"-attempt", self.attempt_input(index, generation))
+
+    def rows(self, link=None):
+        inputs = [self.preimages[v["name"]] for v in VECTORS[:11]]
+        inputs.extend(read("vectors/"+name+".raw") for name in ("order", "escapes"))
+        rows = [identity_row(v["domain"], v["id"].partition("_")[0], obj)
+                for v, obj in zip(VECTORS, inputs, strict=True)]
+        if link is not None:
+            index = link["row"]-1
+            changed = identity_row(link["domain"], link["prefix"], {**inputs[index], **link["replace"]})
+            require(all(changed[key] != rows[index][key] for key in ("sha256", "id")), "link-distinct")
+            rows[index] = changed
+        return rows
 
 
 def validate_inputs():
@@ -262,6 +293,8 @@ def validate_inputs():
         require(sha(row["domain"].encode() + b"\0" + raw) == row["sha256"], "vector-digest")
         require(identity(row["name"], decoded(raw)) == row["id"], "vector-id")
     ids = IDs(read("descriptor.json"), "check")
+    same(ids.rows(), [dict(canonicalHex=line.hex(), sha256=v["sha256"], id=v["id"])
+                      for line, v in zip(lines, VECTORS, strict=True)], "fixed-rows")
     same([ids.revision, ids.plan, ids.run, ids.cont[0], ids.inv[0], ids.attempt(0),
           ids.cont[1], ids.timer, ids.cont[2], ids.inv[2], ids.attempt(2)],
          [v["id"] for v in VECTORS[:11]], "identity-01")

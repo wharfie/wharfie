@@ -182,8 +182,8 @@ class Trial:
             return None
         return self.read_public(cmd, raw, output)
 
-    def call(self, op, *, expected=0, error=None, end=None, concurrent=False, **kwargs):
-        bracket = (self.history.prefix and not concurrent and (op != "drain" or expected)
+    def call(self, op, *, expected=0, error=None, end=None, caller_observes=False, **kwargs):
+        bracket = (self.history.prefix and not caller_observes and (op != "drain" or expected)
                    and (kwargs.get("overrides") or {}).get("WHARFIE_DATA_ROOT", str(self.root))
                    == str(self.root))
         if bracket:
@@ -299,13 +299,25 @@ class Trial:
         require(not self.observer.live, "surviving-process")
         self.mark("drain", epoch=self.epoch)
 
-    def inspect(self, **kwargs):
+    def inspect(self, *, before=None, **kwargs):
+        # In a stable sequence the previous full post-check is also the next
+        # pre-check. Don't launch extra readers inside the 500 ms ACK window.
+        if before is None:
+            before = self.stable(**kwargs)
         expected = self.history.inspect(self.authority)
-        result = self.call("inspect")
+        result = self.call("inspect", caller_observes=True)
         if expected["timer"] is not None and result["timer"] is not None:
             same(result["timer"]["dueAtUnixMs"], expected["timer"]["dueAtUnixMs"], "original-due")
         same(result, expected, "inspect")
-        self.stable(**kwargs)
+        after = self.stable(**kwargs)
+        same(after, before, "inspect-mutation")
+        return after
+
+    def refuse_owner(self, before, op, epoch, reason, **kwargs):
+        self.call(op, epoch=epoch, expected=4, error=reason, caller_observes=True)
+        after = self.stable(**kwargs)
+        same(after, before, "refusal-mutation")
+        return after
 
     def progress(self, target, end, *, after_fire=False):
         allowed = {"WAITING": [("READY", 0), ("CLAIMED", 0), ("STARTED", 0)],

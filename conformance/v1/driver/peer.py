@@ -224,7 +224,7 @@ def load():
     path = root / "peer"
     if path.exists():
         db = json.loads(path.read_bytes())
-        if db["store"]["engine"] != spec["engine"]:
+        if db["store"]["engine"] != spec["engine"] or db["store"]["revisionId"] != revision:
             fail(5, "WRONG_STORE")
         return db
     return dict(observationVersion=1, store=None, authority=None, runs=[], work=[], holds=[])
@@ -348,6 +348,7 @@ def show(args):
     if not db["runs"]:
         fail(3, "NOT_FOUND")
     run = db["runs"][0]
+    check_links(run)
     current = run["cursor"]["current"]
     if args[0] == "inspect":
         timer = None
@@ -599,10 +600,6 @@ def perform(epoch, i, firing=None, poll=None):
         if kind == "completed":
             run["outputs"].append(dict(**step(i), value=reply["result"]))
         cursor(db, 1 if timer else i, "WAITING" if timer else outcome)
-        if FAULT == "disposition-drift" and kind == "protocol-failed":
-            run["cursor"]["disposition"] = "FAILED"
-        if FAULT == "projection-drift" and timer:
-            run["invocations"][0]["generation"] = 2
     try:
         if timer:
             with path.open("rb") as source:
@@ -640,8 +637,6 @@ def worker(args):
         epoch = auth["epoch"] + 1
         auth.update(epoch=epoch, state="ACTIVE", sessionDigest=sha(secrets.token_bytes(32)))
         run = db["runs"][0]
-        if FAULT == "admission-drift" and "--takeover" in args:
-            run["receipt"]["admissionSessionDigest"] = sha(secrets.token_bytes(32))
         current = run["cursor"]["current"]
         if current["status"] in ("STARTED", "CLAIMED"):
             abandon(db, current["stepIndex"])
@@ -713,16 +708,64 @@ def verify():
         verifierSha256=sha(Path(sys.argv[0]).read_bytes()), transcriptSha256=sha(transcript), **verdict)))
 
 
+def check_links(run):
+    if run["cursor"]["current"]["status"] != "COMPLETED":
+        return
+    first = run["attempts"][0]
+    if (run["timer"]["timerId"] != workflow("t", "timer", **activation(run, 1))
+            or run["cursor"]["continuationId"] != continuation(run, 2)
+            or first["attemptId"] != run["events"][1]["body"]["attemptId"]):
+        sys.exit(integrity())
+
+
+def probe_link(db, trial, write):
+    run = db["runs"][0]
+    if trial == "swapped-domain":
+        record, key = run["timer"], "timerId"
+        changed = continuation(run, 1).replace("wfc_", "wft_", 1)
+    elif trial == "sibling-step":
+        record, key = run["cursor"], "continuationId"
+        changed = workflow("c", "continuation", **dict(activation(run, 2), stepId="capture"))
+    elif trial == "stale-generation":
+        record, key = run["attempts"][0], "attemptId"
+        changed = typed("wla", "execution-ledger-attempt:v10", runId=run["scope"]["runId"],
+                        invocationId=record["invocationId"], generation=2)
+    else:
+        sys.exit(2)
+    if write:
+        record[key] = changed
+    else:
+        sys.stdout.buffer.write(pack(record[key]))
+
+
 def main():
     role = Path(sys.argv[0]).name
-    if role == "reader":
+    if role == "probe":
+        if sys.argv[1] == "mutate":
+            with writer() as db:
+                probe_link(db, sys.argv[2], True)
+        elif sys.argv[1] == "stored-link":
+            probe_link(load(), sys.argv[2], False)
+        else:
+            sys.exit(2)
+    elif role == "reader":
         db = load()
         if FAULT == "session-drift" and (root.parent / "drift").exists():
             db["authority"]["sessionDigest"] = sha((root.parent / "drift").read_bytes())
         if db["runs"]:
-            events = db["runs"][0]["events"]
+            run = db["runs"][0]
+            check_links(run)
+            events = run["events"]
             if FAULT == "swapped-history" and len(events) >= 3:
                 events[1], events[2] = events[2], events[1]
+            # Mutate one field in a fresh private observation of the precise
+            # accepted head. Leave public commands and all stored inputs alone.
+            if FAULT == "projection-drift" and run["head"] == 4:
+                run["invocations"][0]["generation"] = 2
+            if FAULT == "disposition-drift" and run["cursor"]["disposition"] == "PROTOCOL_FAILED":
+                run["cursor"]["disposition"] = "FAILED"
+            if FAULT == "admission-drift" and run["head"] == 8 and db["authority"]["epoch"] == 3:
+                run["receipt"]["admissionSessionDigest"] = db["authority"]["sessionDigest"]
         sys.stdout.buffer.write(encode(db))
     elif role == "verifier":
         verify()

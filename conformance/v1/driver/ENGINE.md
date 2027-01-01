@@ -87,9 +87,19 @@ produce a complete engine result.
   Unrepresentable extra rows may instead name the exact trial plus LF.
   `decode` tests the framed body decoder
   alone, one length-prefixed body on stdin, empty streams, exit 0 or 2.
-  `identity` takes one length-framed descriptor, emits one framed array of
-  all 13 ID strings in vector order (`check`, generation 1, both codec
-  vectors); empty stderr, exit 0. No signing or stage paths enter the IDs.
+  `identity-rows TRIAL` takes one length-framed synthetic descriptor and
+  returns one framed array of 13 `{canonicalHex,sha256,id}` records in
+  vector order (`check`, generation 1, both codec vectors). Both hex
+  strings are lowercase. `canonicalHex` encodes just the canonical preimage;
+  `sha256` hashes domain, NUL and preimage. The driver supplies the changed
+  descriptor for engine/locks/delay/signing. For a retained-link trial
+  independently apply the named overlay to its single indicated vector
+  row, without propagation. The existing `identity` array of ID strings
+  alone is insufficient. `stored-link TRIAL` takes no stdin data and
+  returns one framed JSON string: the actual selected ID read directly
+  from the offline copy's stored projection. Use it read-only, even on
+  the corrupted copy. No expected ID is supplied. Both commands exit 0,
+  empty stderr. No signing or stage paths enter the IDs.
 
 ## Instrumented program only
 

@@ -59,9 +59,11 @@ class Inventory:
     def accept(self, row):
         key = (row["case"], row["trial"])
         require(key in self.pending and type(row["seed"]) is int and row["seed"] == 1, "extra-cell")
+        schedule = ["trial:"+row["trial"], *row.get("actions", [])]
+        require(len(schedule) <= 32, "schedule-bound")
         self.pending.remove(key)
         self.count += 1
-        emit(result="pass", schedule=["trial:"+row["trial"], *row.get("actions", [])], **row)
+        emit(result="pass", schedule=schedule, **row)
 
     def finish(self):
         if self.pending:
@@ -77,7 +79,7 @@ def peer(args, fault="none", combined=False):
         src = (HERE / "peer.py").read_text()
         script = src.replace('FAULT = "none"', f'FAULT = "{fault}"').replace(
             "COMBINE = False", f"COMBINE = {combined}")
-        for name in ("engine", "reader", "verifier"):
+        for name in ("engine", "reader", "verifier", "probe"):
             path = Path(d) / name
             path.write_text(script)
             path.chmod(0o500)
@@ -88,7 +90,7 @@ def peer(args, fault="none", combined=False):
         options.reader, options.verifier = Path(d) / "reader", Path(d) / "verifier"
         options.runtime_lock, options.loader_lock = options.program, HERE / "peer.py"
         options.release = False
-        options.probe = options.root_inputs = None
+        options.probe, options.root_inputs = Path(d) / "probe", None
         yield build(options)
 
 
