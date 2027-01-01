@@ -16,7 +16,7 @@ import uuid
 
 from dispatch import check_diagnostics, check_receipt, decode, encode, job_path
 from latency import native
-from registered_proof import daemon
+from registered_proof import IGNORED, daemon, worktrees
 from ssh_proof import transport, until
 from worker import require, sha
 
@@ -90,6 +90,7 @@ def edit(client, env, cwd, tree, index, host, barrier, registration):
     plan = decode(subprocess.check_output([client, 'ssh', 'plan', 'check', '--host', host, '--json'],
                                           cwd=cwd, env=env, timeout=30))
     require(plan['registrationDigest'] == registration
+            and IGNORED not in plan['plan']['manifest']['files']
             and plan['plan']['manifest']['files'][MODULE]['sha256'] == sha(source.encode()),
             'input or registration changed')
     command = [client, 'ssh', 'check', '--host', host, '--plan', plan['digest'], '--submission', key, '--json']
@@ -135,8 +136,12 @@ def run(root, tools, binary, metadata, qualification, machine, pairs, *, immedia
     env = dict(PATH='', HOME=str(home), WHARFIE_BUILDER_TIMING='1')
     state = home / '.wharfie-builder/ssh-v1'
     trees = [root / f'tree-{tree}' for tree in range(2)]
-    for tree in trees:
-        shutil.copytree(HERE.parent / 'fixtures/marginal', tree)
+    fixture = HERE.parent / 'fixtures/marginal'
+    if driver:
+        for tree in trees:
+            shutil.copytree(fixture, tree)
+    else:
+        env['WHARFIE_BUILDER_GIT_COMMON_DIR'] = worktrees(root, fixture, trees)
     python = [sys.executable, '-E', '-s', '-B']
     command = [*python, tools / 'supervisor.py', service]
     exchange = [*python, HERE / 'immediate.py', tools, service] if immediate else [*command, 'exchange']

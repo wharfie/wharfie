@@ -87,6 +87,8 @@ def install(evidence):
         # A bare admission has no diagnostics; cancellation cannot return claimed.
         if isinstance(value, dict) and value.get('state') == 'claimed' and 'diagnostics' in value:
             lose_reply('inspection', value['attempt'])
+        if isinstance(value, dict) and value.get('state') == 'stopping' and 'diagnostics' in value:
+            lose_reply('cancellation', value['attempt'])
         return data
 
     def observe(proof, line):

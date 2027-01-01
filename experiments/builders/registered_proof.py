@@ -16,6 +16,30 @@ from ssh_proof import cargo_locks, cargo_of, frozen, listed, live, notes, transp
 
 HERE = Path(__file__).resolve().parent
 MODULE = 'dispatcher/src/plan.rs'
+IGNORED = 'dispatcher/src/unshared.rs'
+
+
+def worktrees(root, fixture, trees):
+    """Git belongs to the disposable controller, outside the timed native path."""
+    repo = root / 'repository'
+    shutil.copytree(fixture, repo)
+
+    def git(*args):
+        subprocess.check_call(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Fixture',
+                               '-c', 'user.email=fixture@example.org', *args], cwd=repo,
+                              env=dict(HOME=str(root), PATH='/usr/bin:/bin', GIT_CONFIG_NOSYSTEM='1'),
+                              timeout=20)
+
+    git('init', '-q')
+    git('add', 'Cargo.toml', 'Cargo.lock', 'dispatcher')
+    git('commit', '-qm', 'Synthetic registered input')
+    common = repo / '.git'
+    with (common / 'info/exclude').open('a') as f:
+        f.write(f'\n/{IGNORED}\n')
+    for tree in trees:
+        git('worktree', 'add', '--quiet', '--detach', tree, 'HEAD')
+        (tree / IGNORED).write_text('compile_error!("unshared");\n')
+    return str(common)
 
 
 def interrupt_ssh(process):
@@ -42,7 +66,8 @@ def writable_tree(tree, attempt, checkout):
             and not any(m['RW'] and m['Type'] != 'tmpfs' for m in info['Mounts']),
             'unexpected writable state')
     source, = [Path(m['Source']) for m in info['Mounts'] if m['Destination'] == '/source']
-    require((source / MODULE).read_bytes() == (checkout / MODULE).read_bytes(),
+    require((source / MODULE).read_bytes() == (checkout / MODULE).read_bytes()
+            and not (source / IGNORED).exists() and not (source / '.git').exists(),
             'wrong edit mounted for compiler')
     # Use the live Cargo process's mount namespace, not an image/config
     # prediction. The proof runner needs root to dereference procfs here.
@@ -75,10 +100,11 @@ class Clients:
         self.home.mkdir(mode=0o700)
         self.state = self.home / '.wharfie-builder/ssh-v1'
         self.expected = []
-        for name in ('alpha', 'bravo'):
-            shutil.copytree(fixture, root / name)
-            with (root / name / MODULE).open('a') as f:
-                f.write(f'\n// {name}\n')
+        trees = [root / name for name in ('alpha', 'bravo')]
+        self.common = worktrees(root, fixture, trees)
+        for tree in trees:
+            with (tree / MODULE).open('a') as f:
+                f.write(f'\n// {tree.name}\n')
         self.run('host', 'import', 'cold', '--profile', root / 'profile', '--identity', root / 'client')
 
     def probe(self):
@@ -89,6 +115,7 @@ class Clients:
     def start(self, *args, cwd=None):
         p = subprocess.Popen([self.binary, *args, '--json'], start_new_session=True, stdout=subprocess.PIPE,
                              cwd=cwd or self.home, env=dict(PATH='', HOME=str(self.home),
+                                                           WHARFIE_BUILDER_GIT_COMMON_DIR=self.common,
                                                            WHARFIE_BUILDER_TIMING='1'))
         def stop():
             if p.poll() is None:
@@ -112,6 +139,7 @@ class Clients:
     def send(self, key, *, authorized=True):
         cwd = self.home.parent / ('bravo' if key == 'bravo' else 'alpha')
         plan = self.run('ssh', 'plan', 'check', '--host', 'cold', cwd=cwd)
+        require(IGNORED not in plan['plan']['manifest']['files'], 'lost shared Git exclusions')
         if authorized:
             self.expected.append([key, plan['requestDigest']])
         return self.start('ssh', 'check', '--host', 'cold', '--submission', key,
@@ -136,6 +164,7 @@ class Clients:
                     'SELECT 1 FROM payloads WHERE attempt=?', (row['attempt'],)).fetchone(),
                 'full host did not durably refuse')
         self.control(key, 'busy')
+        self.control(key, 'busy', 'cancel')
 
 
 def faults(root, tools, service, gates, command, db, clients):
@@ -143,6 +172,10 @@ def faults(root, tools, service, gates, command, db, clients):
     # short-lived overcommit which a polling sampler would miss.
     db.executescript('''
         CREATE TABLE occupancy(n INTEGER);
+        CREATE TABLE released(attempt TEXT PRIMARY KEY);
+        CREATE TRIGGER once_only AFTER UPDATE OF releases ON jobs WHEN NEW.releases=1 BEGIN
+          INSERT INTO released VALUES(NEW.attempt);
+        END;
         CREATE TRIGGER arrivals AFTER INSERT ON jobs BEGIN
           INSERT INTO occupancy SELECT count(*) FROM jobs WHERE releases=0;
         END;
@@ -180,6 +213,14 @@ def faults(root, tools, service, gates, command, db, clients):
             interrupt_ssh(second)
             require(clients.finish(second, 3)['attempt'] == b, 'lost durable binding')
             until(lambda: notes(gates, 'lost') == [a, b], 30)
+            (gates / 'cancellation').touch()
+            cancel = clients.start('ssh', 'cancel', '--submission', 'alpha')
+            require(until(lambda: notes(gates, 'cancellation'), 15) == [a]
+                    and (job_path(clients.state, 'alpha') / 'cancelled').is_file(),
+                    'cancel reply or durable local fence missing')
+            interrupt_ssh(cancel)
+            require(clients.finish(cancel, 3)['attempt'] == a, 'lost cancellation changed attempt')
+            until(lambda: notes(gates, 'lost') == [a, b, a], 30)
             require(clients.control('alpha', 'stopping', 'cancel')['releases'] == 0, 'early release')
             container, = until(lambda: notes(gates, 'removing'))
             require(live(left) == left, 'stopped before held removal')
@@ -211,6 +252,8 @@ def faults(root, tools, service, gates, command, db, clients):
                 and success['check']['fresh'] is False, 'recovered slot was unusable')
         replay = clients.run('ssh', 'check', '--host', 'cold', '--submission', 'after', cwd=root / 'alpha')
         require(replay['check'] == success['check'], 'same-ID check changed the winner')
+        require(clients.control('after', 'complete', 'cancel')['check'] == success['check'],
+                'late cancellation changed the winner')
         clients.control('cleanup', 'busy')
         subprocess.check_output([sys.executable, '-B', tools / 'supervisor.py', service, 'revoke'])
         require(not clients.control('after', 'complete')['certified'], 'revoked receipt certified')
@@ -224,6 +267,7 @@ def faults(root, tools, service, gates, command, db, clients):
     require(notes(gates, 'submit') == clients.expected, 'duplicate or missing pre-dedup send')
     require(notes(gates, 'cargo') == [a, b, success['attempt']], 'unexpected Cargo start')
     require(db.execute('SELECT max(n) FROM occupancy').fetchone()[0] == 2
+            and db.execute('SELECT count(*) FROM released').fetchone()[0] == 4
             and not db.execute('SELECT 1 FROM jobs WHERE releases!=1').fetchone()
             and not db.execute('SELECT 1 FROM payloads WHERE packet IS NOT NULL').fetchone()
             and not list(service.glob('source-*')) and not list(clients.state.rglob('blobs'))

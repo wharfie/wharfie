@@ -274,11 +274,14 @@ cold service on the image that passed both offline qualifications. After
 the first daemon heartbeat it probes the service, then cuts SSH before
 acknowledgement and before delivery of a claimed inspection reply. It
 freezes two live Cargo checks with rustc children and distinct write locks,
-matches the mounted edits to their checkouts and compares the actual
+matches the mounted edits to linked Git worktrees (including shared
+exclusions) and compares the actual
 target, home, scratch and Cargo directories. It observes occupancy
 on every ledger transition and counts sends before reservation deduplication.
 A third attempt must be durably busy while the first is uncertain, stopping
-and removed but not cleaned. Restart must reconcile lost remove and create
+and removed but not cleaned. It loses a cancellation reply, repeats the
+original fence and checks a late cancel against a certified winner.
+Restart must reconcile lost remove and create
 replies before reuse. Revocation, a pre-transfer fence, source removal and
 the retention hold are checked on the original IDs. This is a destructive
 hosted fixture with test-only gates; never use its timings for latency.
