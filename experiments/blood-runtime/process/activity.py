@@ -94,7 +94,7 @@ if case != "unacknowledged":
     still_open()
 mark("entry", str(due).encode())
 
-if case in ("stuck", "watchdog", "leftover"):
+if case in ("stuck", "watchdog", "leftover", "ignore"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if not os.fork():
         mark("helper", f"{os.getpid()} {os.getpgrp()}".encode())
@@ -106,6 +106,7 @@ if case in ("stuck", "watchdog", "leftover"):
         time.sleep(60)
         sys.exit(1)
 
+barrier("proceed")
 if case == "oversize":
     os.write(1, (1048577).to_bytes(4, "big"))
     time.sleep(60)
@@ -134,11 +135,19 @@ if case == "cancel":
         time.sleep(.005)
     still_open()
     send("cancelled", 2, error=json.loads(cancel)["reason"])
+elif case == "deadline":
+    barrier("reply")
+    still_open()
+    assert time.time_ns() // 1_000_000 >= due
+    send("deadline-exceeded", 2, error=dict(code="expired", name="Deadline",
+                                          message="expired", details={}))
 else:
     if case != "unacknowledged":
         still_open()
     send("completed", 2, result=2)
 if case == "trailing":
     os.write(1, b"!")
+if case in ("crossed", "trailing"):
+    time.sleep(60)
 if case == "nonzero":
     sys.exit(17)
