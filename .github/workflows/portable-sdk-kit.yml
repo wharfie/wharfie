@@ -27,5 +27,7 @@ jobs:
       - name: Exercise process peers on Linux glibc x64
         shell: bash
         run: |
-          python3 -ISB conformance/v1/sdk/kit.py self-test | tee "$RUNNER_TEMP/sdk-results"
-          cat "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
+          python3 -ISB conformance/v1/sdk/kit.py self-test \
+            --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" | tee "$RUNNER_TEMP/sdk-results"
+          grep -Fx 'ok 92 cases; 40 mutants' "$RUNNER_TEMP/sdk-results"
+          sed 's/^/    /' "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
