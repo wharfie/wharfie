@@ -2,13 +2,13 @@
 
 from functools import partial
 
-from examples import (
-    HERE, VECTORS, CALLER, DESCRIPTOR, attempt, cancellation, cli, complete,
-    deadline, echo, failure, linear, log, mapping, result, start, steady_file,
-    write_cut,
+from scenarios import (
+    HERE, VECTORS, CALLER, CANCEL, DESCRIPTOR, REFUSAL, absent, attempt, cancellation,
+    cli, complete, deadline, echo, exited, failure, linear, log, mapping, result,
+    start, steady_file, write_cut,
 )
 from wire import (
-    FRAME, LOGS, REQUEST, SAFE, Violation, canonical, decode, depth, frame, require,
+    FRAME, LOGS, PROTOCOL, REQUEST, SAFE, Violation, canonical, decode, depth, frame, require,
 )
 
 
@@ -35,14 +35,16 @@ def bounds():
         else:
             reject(decode, document)
             reject(decode, nested)
-    require(canonical(decode((VECTORS / "order.raw").read_bytes())) == order_answer(),
-            "judge-order")
+    for name, raw, answer in codec():
+        require(canonical(decode(raw)) == answer, "judge-" + name)
     numbers, expected = (HERE / "numbers.raw").read_bytes().splitlines()
     require(canonical(decode(numbers)) == expected, "judge-numbers")
 
 
-def order_answer():
-    return (VECTORS / "canonical.raw").read_bytes().splitlines()[-1]
+def codec():
+    rows = (VECTORS / "canonical.raw").read_bytes().split(b"\n")
+    for line, name in ((12, "order"), (13, "escapes")):
+        yield name, (VECTORS / (name + ".raw")).read_bytes(), rows[line - 1]
 
 
 def values(handler, raw, expected):
@@ -56,14 +58,15 @@ def malformed(handler, raw):
     reject(decode, raw)
     request = start("echo", None)
     body = canonical(request).replace(b'"input":null', b'"input":' + raw)
-    bad_start(handler, frame(body))
+    bad_start(handler, frame(body), request=request)
 
 
-def bad_start(handler, data, eof=False):
-    with attempt(handler, start("echo", None), entered=False) as (job, _):
+def bad_start(handler, data, eof=False, request=None):
+    with attempt(handler, request or start("echo", None), entered=False) as job:
         job.write(data, eof=eof)
         status, output, _ = job.finish()
-    require(status == 2 and not output, "invalid-start")
+    exited(status, REFUSAL, "invalid-start")
+    require(not output, "invalid-start-output")
 
 
 def padded_start(handler, size):
@@ -106,16 +109,21 @@ def probes(handler):
     yield "failure", partial(failure, handler)
     yield "echo", partial(echo, handler, {"num": 0.1, "pair": "𐀀"})
     yield "null", partial(echo, handler, None)
-    yield "order", partial(values, handler, (VECTORS / "order.raw").read_bytes(), order_answer())
+    for name, raw, expected in codec():
+        yield name, partial(values, handler, raw, expected)
     yield "numbers", partial(values, handler, *(HERE / "numbers.raw").read_bytes().splitlines())
     for regular in (False, True):
         suffix = "file" if regular else "pipe"
         yield "split-" + suffix, partial(echo, handler, "Aé𐀀", split=True, regular=regular)
         yield "large-" + suffix, partial(echo, handler, "é" * 65536, regular=regular,
                                         pressure=not regular)
-    for variant in ("split", "file", "pressure", "coalesced", "foreign", "extra", "second-start"):
+    for variant in ("split", "file", "pressure", "coalesced", "absent", "prior", "across",
+                    "foreign", "extra", "duplicate-start", "second-start", "duplicate",
+                    "zero", "effect"):
         yield "cancel-" + variant, partial(cancellation, handler, variant)
-    yield "deadline", partial(deadline, handler)
+    yield "absent", partial(absent, handler)
+    for name, delay in (("expired", 0), ("short", 600), ("long", 2200)):
+        yield "deadline-" + name, partial(deadline, handler, delay)
     for cut in ("", "before", "after"):
         yield "write-" + (cut or "normal"), partial(write_cut, handler, cut)
     for path in sorted((VECTORS / "reject").glob("*.raw")):
@@ -127,11 +135,13 @@ def probes(handler):
         "boolean": {"protocolVersion": True}, "protocol": {"protocol": "other"},
         "effect": {"type": "effect-result"}, "caller": {"caller": {"metadata": {}, "x": 1}},
         "attempt": {"attemptId": "wrong"}, "revision": {"revisionId": ""},
-        "activity": {"activityId": "absent"}, "deadline": {"deadlineUnixMs": SAFE + 1},
+        "activity": {"activityId": "not valid"}, "deadline": {"deadlineUnixMs": SAFE + 1},
         "fence": {"fencingToken": ""}, "fence-bytes": {"fencingToken": "é" * 256 + "x"},
     }.items():
         yield "bad-" + label, partial(bad_start, handler, frame(canonical(start("echo", 0) | fields)))
-    body = canonical(start("echo", "𐀀"))
+    request = start("echo", "𐀀")
+    body = canonical(request)
+    cancel = PROTOCOL | {"type": "cancel", "attemptId": request["attemptId"], "reason": CANCEL}
     for label, data, eof in (
         ("zero", bytes(4), False),
         ("oversized", (FRAME + 1).to_bytes(4, "big"), False),
@@ -139,11 +149,13 @@ def probes(handler):
         ("short-header", frame(body)[:2], True),
         ("short-body", frame(body)[:-1], True),
         ("bom", frame(b"\xef\xbb\xbf" + body), False),
-        ("cancel-first", frame(canonical({"type": "cancel"})), False),
+        ("cancel-first", frame(canonical(cancel)), False),
+        ("duplicate-envelope", frame(b'{"ty\\u0070e":"start",' + body[1:]), False),
+        ("two-values", frame(body + b" {}"), False),
         ("missing", frame(canonical({k: v for k, v in start("echo", 0).items()
                                      if k != "invocationId"})), False),
     ):
-        yield label, partial(bad_start, handler, data, eof)
+        yield label, partial(bad_start, handler, data, eof, request)
     for n in (511, 512):
         request = start("echo", n, fencingToken="é" * (n // 2) + "x" * (n % 2))
         yield f"fence-{n}", partial(complete, handler, request, [result(request, n)])

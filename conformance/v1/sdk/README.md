@@ -3,15 +3,18 @@
 Use this [#485](https://github.com/wharfie/wharfie/issues/485) fixture to test a
 front end **without an engine**. A compiler probe and a fresh handler process
 are the only interfaces. The judge and its [standalone control](peer.py) use
-only Python 3.11+ standard libraries. Neither imports the other. The control
-is not a Python SDK, the [M1 witness](../observations.md), or an oracle for
-an engine. A green self-test qualifies the kit only.
+only Python 3.11+ standard libraries. Neither imports the other. Hosted CI
+also builds [two native process fixtures](native/) with the runner's Go
+standard library and exercises the public command. These test peers qualify
+the kit only. They are independent of production SDKs, engines and the
+[M1 witness](../observations.md).
 
 ## Run from a clean checkout in Actions
 
 ```sh
 python3 -ISB conformance/v1/sdk/kit.py digest
-python3 -ISB conformance/v1/sdk/kit.py self-test
+SUITE=$(cat conformance/v1/sdk/suite.sha256)
+python3 -ISB conformance/v1/sdk/kit.py self-test --suite-sha256 "$SUITE"
 python3 -ISB conformance/v1/sdk/kit.py check --sdk rust \
   --suite-sha256 "$SUITE" \
   --compiler "$PROBE" --compiler-sha256 "$PROBE_SHA256" \
@@ -19,24 +22,36 @@ python3 -ISB conformance/v1/sdk/kit.py check --sdk rust \
 ```
 
 Choose `rust`, `blood`, `go`, `js-ts` or `python`. Pass absolute paths to
-two owner-executable regular files (one link, no symlinks or group/world
-write, ≤256 MiB each). Supply **independent** expected SHA-256 values from
-the reviewed build record. No shell, PATH lookup or runtime prefix. Each
-file must run from its own staged bytes; seal any runtime it needs. Use an
-isolated trusted runner. The kit controls process inheritance and reaps
-descendants; it is not an isolation boundary for malicious code.
+two distinct owner-executable Linux x64 ELF files (different bytes, one
+link, no symlinks or group/world write, ≤256 MiB each). Supply **independent**
+expected SHA-256 values from the reviewed build record. No shell, PATH
+lookup, runtime prefix, scripts or ambient interpreter. Only a native
+glibc loader or no ELF interpreter is allowed. Each file must run from its
+own staged bytes; seal any runtime it needs. The compiler stage is removed
+before the handler is opened. Use an isolated trusted runner. File checks
+cannot prove that native code never loads an ambient dependency; offline
+sealing and relocation proofs belong to #489 and #507. This is supervision
+of trusted programs, not a sandbox.
 
 `digest` reports two lowercase hex digests. Pin the first as `SUITE`
 (CI reads `conformance/v1/sdk/suite.sha256`): hash
 the union of the [first-proof members](../README.md#qualification-unit)
-and the direct `sdk/` files ending in `.md`, `.py`, `.json`, `.raw`, using
-the same relative paths, byte ordering and framing. The second must be the
-reviewed M1 digest at `6c0925d38dac577a1172a9eb78e5dea05a52da58`. Review
+and the direct `sdk/` files ending in `.md`, `.py`, `.json`, `.raw` plus
+`sdk/native/**/*.go`, using the same relative paths, byte ordering and
+framing. The second must match the 30-member M1 draft at
+`9446d7a37c611bdd174e8efd54cb01d0179f1e0d`:
+`269cbbe7623ff30c05ff45f6603a095ec7f6e555c0cc9aa22247301d96653f0f`. Review
 changes before updating either pin. [CI](../../../.github/workflows/portable-sdk-kit.yml)
 checks out the exact candidate. The [inventory](probes.py) runs before
-the [mutant table](kit.py); every mutant must fail its paired positive's
-specific assertion. A timeout, crash, unexpected refusal or missing case
-fails. `check` uses the same probes on supplied binaries. Retain the
+the [mutant table](controls.py). Only `self-test` stages private Python
+scripts with the judge's interpreter. Each mutant needs a passing counterpart,
+the named rejection **and** evidence of the specific fault: actual wait
+status, affected records and accompanying observations. A crash after a
+good echo is distinct from exit 9. Timeouts never count. The
+[external check](external.py) repeats the complete ordered inventory on
+the native fixtures and requires exact refusals for altered pins, duplicate
+roles and scripts. Its locally measured binary hashes exercise plumbing;
+they do not supply consumer provenance. Retain the
 candidate, suite, toolchain, two file digests, case names and verdicts,
 never private paths, frames, journals, fences or process diagnostics.
 
@@ -49,9 +64,13 @@ never private paths, frames, journals, fences or process diagnostics.
    app; otherwise shallowly replace the supplied contract fields **before**
    SDK validation. Pass unknown declarations through to the actual front
    end. The adapter must not filter fields, return canned verdicts or read
-   the expected files. A positive `appId` substitution proves the input is
-   used. Reject unsupported declarations with empty stdout and exit 2,
-   including `workloads.fresh` referring to `capture` or `check`.
+   the expected files. Accept a changed `appId`, literal, delay, prior-step
+   selector, timed local plan and generated 63/64-step plans. Reject
+   unsupported declarations with empty stdout and exit **64**, including
+   `workloads.fresh` referring to `capture` or `check`, unknown fields,
+   invalid bindings, zero delay/timeout, repeated step IDs, forward/self
+   selectors and a 65th step. Local steps extend the M1 shapes only with
+   `{id,kind:"signal"}` and optional positive integer activity `timeoutMs`.
 2. On success return one unframed strict JSON document (≤1 MiB) on stdout
    and exit 0. For `m1`, return exactly `kind`, `descriptorVersion`,
    `revisionScheme` and `contract` from [descriptor.json](../descriptor.json).
@@ -74,7 +93,8 @@ Dispatch on `WHARFIE_NATIVE_MODE`. No activity imports or initializers in
 the compiler, CLI or mapper. In the fixture's actual activity module
 initializer (including native constructors or Go `init`) append and sync
 `{"pid":PID}` to `init` in the absolute `WHARFIE_SETTING_WITNESS` directory.
-If that setting is absent use `./init`, so a misplaced import is observable.
+Only when the setting is absent use `./init`, so a misplaced import is
+observable. Activity scratch may use that filename independently.
 At handler entry, before work, append and sync `{"activityId":A,"attemptId":T}`
 to `entries`. Use a single append of compact JSON + LF per row. Never reset
 or deduplicate. The kit releases the activity process only after preflight;
@@ -85,26 +105,34 @@ a real fenced STARTED before process launch requires the engine tests.
   example caller's `SDK_CLI_LABEL=visible`. Write compact UTF-8 argv JSON
   plus LF, then echo stdin byte-for-byte; write `cli` plus LF to stderr;
   exit 7. With only `--cwd` write relative `message` contents, `:` and the
-  label plus LF, exit 0. With only `--terminate` die by SIGTERM. Only leading
+   label plus LF, exit 0. With `--raw` and one argument copy that argument's
+   exact bytes (including invalid UTF-8) to stdout without LF, exit 0.
+   With only `--terminate` die by SIGTERM. Only leading
   `wharfie` belongs to a packaged operator.
 * **Mapper** receives only mode, null stdin. Apply the exact M1 absolute-path
-  and framed-reply rules, including the 4,096-byte boundary. Never normalize,
-  stat, read or write. Repeat with changed and deleted files. Check no writes
-  in scratch and no mutation of the observed paths; language-level purity
-  also needs source review.
+   and framed-reply rules, including the 4,096-byte boundary. Invalid UTF-8
+   or other invalid argv requires empty stdout and exit **2**. Never normalize,
+   stat, read or write. Repeat with changed and deleted files. Check scratch,
+   membership, bytes, file identity and metadata including stale access time.
+   This cannot detect every stat/read or reverted write. With null stderr an
+   empty Go panic exiting 2 is indistinguishable from a mapper refusal.
+   Consumer source and runtime-specific panic checks are also required.
 * **Activity** receives only mode and the witness setting, no arguments.
   Mapper and activity get fresh empty 0700 scratch, umask 077, fds 0–2 and
   null stderr. Control peers check the actual exec environment, descriptors
   and group even with an inheritable fd and synthetic credentials in the
   parent. No private runtime fields on stdout. Logs are frames. Use
   [wire-01](../interfaces.md#wire-01) and [codec-01](../README.md#codec-01).
-  Exit 0 on any valid terminal. For malformed host input the test adapter
-  exits 2 with no new stdout, including after a `ready` log. Reject a bad
-  length from the prefix alone. Only truncated inputs require stdin EOF.
+   Exit 0 on any valid terminal. A malformed **first** frame (including
+   duplicate decoded envelope keys, a second JSON value or a well-formed
+   cancel before start) has no registered attempt: the test adapter exits
+   **64** with empty stdout. This test-only status also used by the compiler
+   distinguishes normal validation from a panic exit of 2. Reject a bad
+   length from the prefix alone. Only truncated inputs require stdin EOF.
 
 ## Activity answers
 
-The [calls and observations](examples.py) give exact log fields, structured
+The [calls and observations](scenarios.py) give exact log fields, structured
 errors, opaque frame IDs and the cancel reason. All example logs use `info`,
 empty fields unless specified. Emit consecutive sequences from 1.
 
@@ -115,25 +143,53 @@ empty fields unless specified. Emit consecutive sequences from 1.
 | `canonical` | Return the canonical JSON **text** of input as a string. Compare exact UTF-8, index and UTF-16 order and shortest decimal spelling; ordinary frame property order is immaterial. |
 | `fail` | Send `failed` with `ERROR`, no result or stack. |
 | `burst` | For each integer in `input.logs` log that many ASCII `x` characters. Return `input.tail` copies of `x`. Use compact unpadded UTF-8 to hit exact limits. |
-| `pause` | On `expire`, observe `deadlineUnixMs`, no logs, then `deadline-exceeded` with `EXPIRY`. Otherwise log `ready` (append 65,536 `x` for `pressure`), accept one matching cancel, log `cleanup`, then `cancelled` with the exact reason. No success after cancel. |
+| `pause` | On `expire`, observe `deadlineUnixMs`, no logs, then `deadline-exceeded`. Otherwise, when entered, log `ready` (append 65,536 `x` for `pressure`), accept one matching cancel, log `cleanup`, then `cancelled`. For `across`, defer cleanup until the deadline. |
 | `write` | Log `before`; hold while `hold-before` exists. Append and sync one `{"attemptId":T,"value":"post"}` line to `destination`. If `hold-after` exists, start a live same-group helper and sync `{"pid":PID}` to `helper`. Log `after`; hold while gated. Ungated, return `"posted"`. |
 
-The judge waits for kernel consumption between individual bytes, sends
-coalesced and split cancel frames and withholds pipe reads under measured
-capacity pressure, also during cancel. Compare file output through final
-size after group exit. Use independent five-second monotonic exercise and
+Follow [ADR 0010](../../../docs/architecture/decisions/0010-versioned-activity-attempt-protocol.md#cancellation-and-deadlines).
+Interruption and protocol terminals need a valid structured `error` per
+[process schema](../process.schema.json); the SDK chooses its contents.
+`fail` alone checks the exact authored error. Cases in isolation:
+
+* Start and valid cancel in one atomic pipe write: initializer, **no entry
+  or logs**, `cancelled` at sequence 1, even for an absent activity or a
+  prior cancellation persisted before expiry but delivered after it.
+* Absent activity alone: no entry, `protocol-failed` at 1. A pre-expired
+  start alone: no entry, `deadline-exceeded` at 1. Future absolute instants
+  at 600 and 2,200 ms require one entry, no early output and first output
+  within 750 ms of expiry (a test timing tolerance, not a grace policy).
+* After `ready`: one entry. A valid cancel requires cleanup and `cancelled`
+  even across expiry. On malformed, foreign or repeated control, including
+  a distinct second start, require `ready`, then `protocol-failed` at 2.
+  These are wire observations; durable acceptance and settlement are separate.
+
+The judge verifies kernel consumption between individual bytes. Withhold
+stdout credit until less than `PIPE_BUF` space remains and require the peer
+to drain a valid 128 KiB-plus cancel through a 4 KiB input pipe while the
+ready log is still blocked. Measure partial writes and pending bytes in
+both directions. Compare file output through final size after group exit.
+Only regular-file stdout trials apply `RLIMIT_FSIZE` (9 MiB plus 257
+prefixes plus one detection byte); it also bounds **other** regular files
+written by those processes. Use independent five-second monotonic exercise and
 cleanup bounds. Observe leader exit without reaping, reject surviving
 helpers even with perfect stdout, stop the group, reap adopted children,
-then remove scratch. At each named write cut observe the log and exact
-receipt count, kill the group while the judge lives, require no terminal,
-no second entry and zero/one writes respectively. Both are uncertain.
+then remove scratch. Rescue and reject escaped helpers even at forced cuts.
+Reuse pinned regular witness files across calls (nonblocking, no following
+links, ≤64 KiB total per journal, ≤4 KiB growth per attempt). Compare the
+previous byte prefix and the exact new rows. At each named write cut snapshot
+all four journals with the log, kill the group while the judge lives, and
+compare the same files again. Require no terminal, one entry and zero/one
+new writes respectively. Both are uncertain. Checkpoints cannot attest to
+transient changes fully hidden between observations.
 
 Generate large inputs only in memory. Exercise frame sizes, log and frame
 counts, canonical log and raw stdout totals at `n−1`, `n` and `n+1`.
 Oversized outputs and raw JSON space padding are judge controls;
 never require a normal SDK to emit illegal bytes. Check selected-request
 overflow before dispatch, 64 authored levels independently of the outer
-128, and feed every raw rejection vector directly in `start.input`.
+128, and feed every raw rejection vector (including BOM and underflow)
+directly in `start.input`. Compare `order.raw` and `escapes.raw` to rows
+12 and 13 respectively, splitting canonical bytes only at LF.
 
 ## Evidence from each SDK
 

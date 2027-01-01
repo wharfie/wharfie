@@ -1,4 +1,4 @@
-"""Golden authoring inputs and one-shot process observations, never a scheduler."""
+"""Golden declarations and one-shot process observations, never a scheduler."""
 
 from base64 import urlsafe_b64encode
 from contextlib import contextmanager
@@ -7,7 +7,9 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import secrets
+import select
 import signal
+import stat
 import tempfile
 import time
 
@@ -26,25 +28,32 @@ M1 = {k: DESCRIPTOR[k] for k in ("kind", "descriptorVersion", "revisionScheme", 
 LOCAL = decode((HERE / "application.json").read_bytes())
 CALLER = {"metadata": {}}
 CANCEL = {"code": "stop", "name": "Stop", "message": "stop 𐀀", "details": {"by": "demo"}}
-EXPIRY = {"code": "expired", "name": "Deadline", "message": "expired", "details": {}}
 ERROR = {"code": "bad-input", "name": "InputError", "message": "bad input", "details": {"at": 2}}
+REFUSAL = 64  # Test adapter only. Avoid mistaking e.g. Go's panic exit 2 for validation.
+
+
+def exited(status, expected, name):
+    require(status >= 0 or status == expected, "process-death")
+    require(status == expected, name)
 
 
 def declaration(compiler, profile, change, accept):
+    expected = M1 if profile == "m1" else LOCAL
+    contract = expected["contract"] | change
     with compiler.run("compiler", [profile]) as job:
+        job.expected = expected | {"contract": contract}
         job.write(canonical(change), eof=True)
         status, raw, _ = job.finish()
         if not accept:
-            require(status == 2 and not raw, "unsupported-declaration")
+            exited(status, REFUSAL, "compiler-refusal")
+            require(not raw, "compiler-refusal-output")
             return
-        require(status == 0, "compiler-exit")
-        expected = M1 if profile == "m1" else LOCAL
-        contract = expected["contract"] | change
+        exited(status, 0, "compiler-exit")
         actual = decode(raw)
         require(isinstance(actual, dict) and isinstance(actual.get("contract"), dict),
                 "declaration-shape")
         same(actual["contract"].get("capabilities"), contract["capabilities"], "capabilities")
-        same(actual, expected | {"contract": contract}, "declaration")
+        same(actual, job.expected, "declaration")
 
 
 def declarations(compiler):
@@ -59,9 +68,47 @@ def declarations(compiler):
         "unknown": True, "protocolVersion": 2, "processVersion": True,
         "capabilities": ["linear", "signal", "unsafe-activity"],
         "roles": M1["contract"]["roles"] | {"mapper": "engine"},
+        "interpreterPrefix": ["python3"],
+        "activities": ["verify", "capture"],
         "workflows": {"check": {"steps": [{"kind": "dynamic", "id": "x"}]}},
     }.items():
         yield "reject-" + key, partial(declaration, compiler, "m1", {key: value}, False)
+    capture, wait, verify = M1["contract"]["workflows"]["check"]["steps"]
+    literal = {"kind": "literal", "value": {"path": "/new", "v": [False, 0.1]}}
+    varied = [capture | {"input": literal}, wait | {"delayMs": 60000},
+              verify | {"input": {"kind": "step-output", "step": "wait"}}]
+    for label, steps, accept in (
+        ("varied", varied, True),
+        ("duplicate", [capture, wait, verify | {"id": "capture"}], False),
+        ("zero", [capture, wait | {"delayMs": 0}, verify], False),
+        ("forward", [capture | {"input": {"kind": "step-output", "step": "verify"}},
+                     wait, verify], False),
+        ("self", [capture, wait, verify | {"input": {"kind": "step-output", "step": "verify"}}],
+         False),
+        ("missing", [capture, wait, verify | {"activity": "missing"}], False),
+        ("selector", [capture | {"input": literal | {"step": "wait"}}, wait, verify], False),
+        *((str(n), [wait | {"id": f"s{i}", "delayMs": 1} for i in range(n)], n <= 64)
+          for n in (63, 64, 65)),
+    ):
+        overlay = {"workflows": {"check": {"steps": steps}}}
+        yield "plan-" + label, partial(declaration, compiler, "m1", overlay, accept)
+    local = LOCAL["contract"]
+    flows = local["workflows"]
+    pause = flows["interrupt"]["steps"][0]
+    for label, change, accept in (
+        ("varied", {"workflows": flows | {"interrupt": {"steps": [
+            wait | {"delayMs": 17}, pause | {"timeoutMs": 2100, "input": literal},
+        ]}}}, True),
+        ("timeout", {"workflows": flows | {"interrupt": {"steps": [
+            pause | {"timeoutMs": 0},
+        ]}}}, False),
+        ("signal", {"workflows": flows | {"flow": {"steps": [
+            {"id": "approved", "kind": "signal", "unknown": 1},
+        ]}}}, False),
+        ("capability", {"capabilities": local["capabilities"] + ["effects"]}, False),
+        ("workloads", {"workloads": {"fresh": {"workflow": "flow", "maxAgeMs": 10}}}, False),
+    ):
+        yield "local-" + label, partial(declaration, compiler, "local", change, accept)
 
 
 def cli(handler):
@@ -74,27 +121,38 @@ def cli(handler):
              '["infra","wharfie","á b","--json"]\n'.encode() + b"\0\xff", b"cli\n", 7),
             (["func"], b"", b'["func"]\n', b"cli\n", 7),
             ([], b"", b"[]\n", b"cli\n", 7),
+            (["--raw", b"\xff\xc3("], b"", b"\xff\xc3(", b"", 0),
             (["--cwd"], b"", b"local:visible\n", b"", 0),
             (["--terminate"], b"", b"", b"", -signal.SIGTERM),
         ):
             with handler.run("cli", argv, caller=cwd) as job:
+                job.expected = out, err
                 job.write(data, eof=True)
                 exit_code, stdout, stderr = job.finish()
-                require(exit_code == status, "cli-exit")
                 require(stdout == out and stderr == err, "cli-stdio")
+                exited(exit_code, status, "cli-exit")
 
 
 def mapper(handler, argv, valid):
     with handler.run("mapper", argv) as job:
+        if valid:
+            job.expected = {"processVersion": 1, "input": {"path": argv[0]}}
         code, data, _ = job.finish()
         if not valid:
-            require(code == 2 and not data, "mapper-refusal")
+            exited(code, 2, "mapper-refusal")
+            require(not data, "mapper-refusal-output")
             return
-        require(code == 0, "mapper-exit")
+        exited(code, 0, "mapper-exit")
         frames = bodies(data)
         require(len(frames) == 1, "mapper-count")
-        same(frames[0], {"processVersion": 1, "input": {"path": argv[0]}}, "mapper")
+        same(frames[0], job.expected, "mapper")
         return frames[0]["input"]
+
+
+def metadata(path):
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def mapping(handler):
@@ -105,14 +163,22 @@ def mapping(handler):
                 path.unlink()
             else:
                 path.write_bytes(content)
+                # Stale atime makes an ordinary read visible even on relatime.
+                os.utime(path, ns=(1, path.stat().st_mtime_ns))
+                before = metadata(path)
+            parent = metadata(path.parent)
             mapper(handler, [str(path)], True)
-            require((path.read_bytes() == content if content else not path.exists())
-                    and len(list(path.parent.iterdir())) == int(content is not None),
-                    "mapper-mutated")
+            require(metadata(path.parent) == parent and
+                    set(path.parent.iterdir()) == ({path} if content else set()), "mapper-mutated")
+            if content:
+                require(metadata(path) == before and stat.S_ISREG(path.lstat().st_mode)
+                        and path.stat().st_atime_ns == 1, "mapper-metadata")
+                with path.open("rb") as source:
+                    require(source.read(len(content) + 1) == content, "mapper-mutated")
         mapper(handler, [directory + "/./absent/../x"], True)
     for size in (4095, 4096, 4097):
         mapper(handler, ["/𐀀" + "x" * (size - 5)], size <= 4096)
-    for argv in ([], [""], ["relative"], ["/one", "/two"]):
+    for argv in ([], [""], ["relative"], ["/one", "/two"], [b"/invalid-\xc3("]):
         mapper(handler, argv, False)
 
 
@@ -143,46 +209,51 @@ def result(request, value, sequence=1):
     return record(request, sequence, "completed", result=value)
 
 
-def journal(path):
-    with path.open("rb") as file:
-        data = file.read(4097)
-    require(len(data) <= 4096 and (not data or data.endswith(b"\n")), "marker-bytes")
-    return [decode(line) for line in data.split(b"\n")[:-1]]
-
-
 @contextmanager
 def attempt(handler, request, *, entered=True, regular=False, gate=None):
-    with tempfile.TemporaryDirectory() as directory:
-        witness = Path(directory)
-        for file in ("init", "entries", "destination", "helper"):
-            (witness / file).touch(mode=0o600)
-        if gate:
-            (witness / gate).touch(mode=0o600)
+    witness = handler.witness
+    if gate:
+        (witness.path / gate).touch(mode=0o600, exist_ok=False)
+    try:
         # Test-side release point: no activity program has run in preflight.
-        with handler.run("activity", witness=witness, regular=regular) as job:
-            yield job, witness
-            same(journal(witness / "init"), [{"pid": job.pid}], "initializer")
+        with handler.run("activity", witness=witness.path, regular=regular) as job:
+            job.request = request
+            job.entered = entered
+            job.barrier = None
+            yield job
+            final = witness.snapshot()
+            if job.barrier is not None:
+                require(job.barrier == final, "marker-after-cut")
+            job.markers = witness.appended(final)
+            same(job.markers["init"], [{"pid": job.pid}], "initializer")
             entry = {k: request[k] for k in ("activityId", "attemptId")}
-            same(journal(witness / "entries"), [entry] if entered else [],
+            same(job.markers["entries"], [entry] if entered else [],
                  "entry-count" if entered else "entry-on-invalid")
             if request["activityId"] != "write":
-                require(not journal(witness / "destination"), "unexpected-write")
+                require(not job.markers["destination"], "unexpected-write")
+            if gate != "hold-after":
+                require(not job.markers["helper"], "unexpected-helper")
+            witness.prefix = final
         # A link left in scratch must not take the witness with it.
-        require((witness / "init").is_file(), "scratch-followed-link")
+        require(witness.snapshot() == final, "scratch-followed-link")
+    finally:
+        if gate:
+            (witness.path / gate).unlink()
 
 
 def complete(handler, request, expected, *, split=False, regular=False,
              pressure=False, encoded=None, assertion="reply"):
     selected = {key: request[key] for key in ("input", "caller")}
     require(len(canonical(selected)) <= REQUEST, "selected-request")
-    with attempt(handler, request, regular=regular) as (job, _):
+    with attempt(handler, request, regular=regular) as job:
+        job.expected = expected
         if pressure:
             job.restrict_pipe()
-        job.write(frame(encoded or canonical(request)), split=split)
+        job.write(frame(encoded or canonical(request)), split=split, pressure=pressure)
         if pressure:
             job.hold_pipe()
         status, raw, _ = job.finish()  # stdin stays open through group exit
-    require(status == 0, "activity-exit")
+    exited(status, 0, "activity-exit")
     actual = transcript(raw, request)
     same(actual, expected, assertion)
     return actual[-1].get("result")
@@ -227,27 +298,66 @@ def failure(handler):
     complete(handler, request, [record(request, 1, "failed", error=ERROR)], assertion="failure")
 
 
+def now():
+    return time.time_ns() // 1_000_000
+
+
+def interruption(job, logs, kind, assertion):
+    # The SDK owns the structured error, including its text. transcript()
+    # checks every field, ID, sequence, length and terminal position first.
+    exited(job.proc.returncode, 0, "activity-exit")
+    actual = transcript(job.data, job.request)
+    same(actual[:-1], logs, assertion)
+    require(actual[-1]["type"] == kind, assertion)
+
+
+def absent(handler):
+    request = start("absent", None)
+    with attempt(handler, request, entered=False) as job:
+        job.write(frame(canonical(request)))
+        job.finish()
+    interruption(job, [], "protocol-failed", "absent-outcome")
+
+
 def cancellation(handler, variant):
-    deadline = time.time_ns() // 1_000_000 + 1500
+    deadline = now() + (800 if variant in ("prior", "across") else 3500)
     pressure = variant == "pressure"
-    request = start("pause", "pressure" if pressure else "stop", deadlineUnixMs=deadline)
+    early = variant in ("coalesced", "prior", "absent")
+    activity = "absent" if variant == "absent" else "pause"
+    request = start(activity, variant if variant in ("pressure", "across") else "stop",
+                    deadlineUnixMs=deadline)
     cancel = PROTOCOL | {"type": "cancel", "attemptId": request["attemptId"], "reason": CANCEL}
-    valid = variant in ("split", "coalesced", "file", "pressure")
+    valid = early or variant in ("split", "file", "pressure", "across")
     if variant == "foreign":
         cancel["attemptId"] = IDS["verify-attempt"]
     elif variant == "extra":
         cancel["reason"] = CANCEL | {"extra": 0}
+    elif variant == "effect":
+        cancel["type"] = "effect-result"
     elif variant == "second-start":
+        cancel = start("echo", "other")
+    elif variant == "duplicate-start":
         cancel = request
+    elif pressure:
+        cancel["reason"] = CANCEL | {"details": {"data": "x" * 131072}}
+    control = frame(canonical(cancel))
+    if variant == "duplicate":
+        control += control
+    elif variant == "zero":
+        control = bytes(4)
     ready = log(request, 1, "ready" + ("x" * 65536 if pressure else ""))
-    with attempt(handler, request, regular=variant == "file") as (job, _):
+    logs = [] if early else [ready]
+    if valid and not early:
+        logs.append(log(request, 2, "cleanup"))
+    with attempt(handler, request, entered=not early, regular=variant == "file") as job:
+        job.expected = logs
         request_bytes = frame(canonical(request))
         if pressure:
             job.restrict_pipe()
             job.write(request_bytes)
             job.hold_pipe()
             request_bytes = b""
-        elif variant != "coalesced":
+        elif not early:
             job.write(request_bytes)
             offset = job.await_frame()
             same(bodies(job.data[:offset]), [ready], "cancel-ready")
@@ -255,34 +365,43 @@ def cancellation(handler, variant):
             request_bytes = b""
         # Record exact intent privately before the one physical delivery.
         with tempfile.TemporaryFile() as intent:
-            intent.write(frame(canonical(cancel)))
+            intent.write(control)
             intent.flush()
             os.fsync(intent.fileno())
+            require(now() < deadline, "missed-cancel")
             intent.seek(0)
-            job.write(request_bytes + intent.read(), split=variant == "split")
-            require(time.time_ns() // 1_000_000 < deadline, "missed-cancel")
-            status, data, _ = job.finish()
-    actual = transcript(data, request, interrupted=not valid)
-    if not valid:
-        require(status == 2, "bad-interruption")
-        same(actual, [ready], "bad-interruption")
-    else:
-        require(status == 0, "activity-exit")
-        same(actual, [ready, log(request, 2, "cleanup"),
-                      record(request, 3, "cancelled", error=CANCEL)], "cancel-outcome")
+            if variant == "prior":
+                # Acceptance preceded expiry; only physical delivery was delayed.
+                while now() <= deadline:
+                    job.wait_until(deadline + 1)
+            if pressure:
+                job.duplex(intent.read())
+            else:
+                payload = request_bytes + intent.read()
+                require(len(payload) <= select.PIPE_BUF, "atomic-control")
+                job.write(payload, split=variant == "split")
+            if variant != "prior":
+                require(now() < deadline, "missed-cancel")
+            if variant == "across":
+                job.first_ms = None
+            job.finish()
+    interruption(job, logs, "cancelled" if valid else "protocol-failed",
+                 "cancel-outcome" if valid else "bad-interruption")
+    if variant == "across":
+        require(job.first_ms >= deadline, "early-cleanup")
 
 
-def deadline(handler):
-    due = time.time_ns() // 1_000_000 + 1500
+def deadline(handler, delay):
+    due = now() + delay if delay else 1
     request = start("pause", "expire", deadlineUnixMs=due)
-    with attempt(handler, request) as (job, _):
+    with attempt(handler, request, entered=bool(delay)) as job:
         job.write(frame(canonical(request)))
-        require(time.time_ns() // 1_000_000 < due, "missed-deadline")
-        status, data, _ = job.finish()
-    require(status == 0, "activity-exit")
-    same(transcript(data, request), [record(request, 1, "deadline-exceeded", error=EXPIRY)],
-         "deadline-outcome")
-    require(job.first_ms is not None and job.first_ms >= due, "early-deadline")
+        sent = now()
+        require(not delay or sent < due, "missed-deadline")
+        job.finish()
+    interruption(job, [], "deadline-exceeded", "deadline-outcome")
+    require(job.first_ms >= due, "early-deadline")
+    require(job.first_ms <= max(due, sent) + 750, "late-deadline")
 
 
 def write_cut(handler, cut):
@@ -291,14 +410,20 @@ def write_cut(handler, cut):
     gate = "hold-" + cut if cut else None
     expected = [log(request, 1, "before")]
     helper = None
-    with attempt(handler, request, gate=gate) as (job, witness):
+    with attempt(handler, request, gate=gate) as job:
+        job.expected = expected
         job.write(frame(canonical(request)))
         offset = job.await_frame()
         if cut != "before":
             job.await_frame(offset)
             expected.append(log(request, 2, "after"))
+        if cut:
+            job.barrier = handler.witness.snapshot()
+            same(transcript(job.data, request, interrupted=True), expected, "write-barrier")
         if cut == "after":
-            rows = journal(witness / "helper")
+            markers = handler.witness.appended(job.barrier)
+            same(markers["destination"], [receipt], "write-before-kill")
+            rows = markers["helper"]
             require(len(rows) == 1 and isinstance(rows[0], dict), "helper")
             pid = rows[0].get("pid")
             require(type(pid) is int and pid > 0 and pid != job.pid
@@ -306,16 +431,12 @@ def write_cut(handler, cut):
                     and Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1] != b"Z",
                     "helper-group")
             helper = pid
-        if cut:
-            same(transcript(job.data, request, interrupted=True), expected, "write-barrier")
-            same(journal(witness / "destination"), [] if cut == "before" else [receipt],
-                 "write-before-kill")
+            same(rows, [{"pid": helper}], "helper")
         status, data, _ = job.finish(kill=bool(cut), helper=helper)
-        same(journal(witness / "destination"), [] if cut == "before" else [receipt],
-             "write-count")
-        if cut:
-            require(status == -signal.SIGKILL, "missed-cut")
-        else:
-            require(status == 0, "activity-exit")
-            expected.append(result(request, "posted", 3))
-        same(transcript(data, request, interrupted=bool(cut)), expected, "write-outcome")
+    if cut:
+        exited(status, -signal.SIGKILL, "missed-cut")
+    else:
+        exited(status, 0, "activity-exit")
+        expected.append(result(request, "posted", 3))
+    same(job.markers["destination"], [] if cut == "before" else [receipt], "write-count")
+    same(transcript(data, request, interrupted=bool(cut)), expected, "write-outcome")

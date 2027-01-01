@@ -10,58 +10,14 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from examples import HERE, declarations
+from controls import MUTANTS, verify
 from probes import bounds, probes
 from process import stage, supervise
+from scenarios import HERE, declarations, echo
 from wire import Violation, decode, require
 
 
-M1_DIGEST = "6a0805deaf1f0540e936b463c61d83d472dbe21f16ff9bd0b71c2629cd154846"
-
-# One real bad program per control. The unmodified program must first pass
-# that very case. No unexpected failure, missing process or timeout counts.
-MUTANTS = {
-    "capability": ("local", "capabilities"),
-    "plan": ("m1", "declaration"),
-    "drop-workloads": ("workload-activity", "unsupported-declaration"),
-    "early-init": ("mapper", "early-init"),
-    "no-init": ("echo", "initializer"),
-    "argv": ("cli", "cli-stdio"),
-    "cli-exit": ("cli", "cli-exit"),
-    "mapper-write": ("mapper", "preflight-write"),
-    "stat": ("mapper", "mapper-exit"),
-    "double-map": ("mapper", "mapper-count"),
-    "double-entry": ("echo", "entry-count"),
-    "empty-log": ("linear", "signal-log"),
-    "lossy": ("failure", "failure"),
-    "foreign": ("echo", "attempt"),
-    "gap": ("echo", "sequence"),
-    "effect": ("echo", "frame-type"),
-    "extra": ("echo", "result-shape"),
-    "leak": ("echo", "fence-leak"),
-    "missing": ("split-file", "missing-terminal"),
-    "rewrite": ("cancel-file", "file-rewritten"),
-    "noise": ("split-pipe", "frame-length"),
-    "short-body": ("large-pipe", "short-body"),
-    "two-terminals": ("echo", "after-terminal"),
-    "trailing": ("echo", "short-header"),
-    "nonzero": ("echo", "activity-exit"),
-    "orphan": ("echo", "group-exit"),
-    "precision": ("echo", "number-precision"),
-    "duplicate-key": ("echo", "duplicate-key"),
-    "duplicates": ("invalid-duplicate", "entry-on-invalid"),
-    "utf8": ("invalid-utf8", "entry-on-invalid"),
-    "round": ("invalid-rounded", "entry-on-invalid"),
-    "order": ("order", "canonical-value"),
-    "output-over": ("output-1048576", "frame-length"),
-    "log-over": ("logs-8388608", "log-bytes"),
-    "too-many-logs": ("count-256", "log-count"),
-    "too-many-frames": ("count-256", "stdout-count"),
-    "pad-over": ("padding", "stdout-bytes"),
-    "early-deadline": ("deadline", "early-deadline"),
-    "crossed": ("cancel-split", "cancel-outcome"),
-    "repeat-write": ("write-normal", "write-count"),
-}
+M1_DIGEST = "269cbbe7623ff30c05ff45f6603a095ec7f6e555c0cc9aa22247301d96653f0f"
 
 
 def digest(files):
@@ -79,8 +35,9 @@ def suite():
     registry = decode((base / "profiles.json").read_bytes())
     inherited = [base / f for f in registry["suiteFiles"]]
     inherited += [p for p in (base / "vectors").rglob("*") if p.is_file()]
-    require(digest(inherited) == M1_DIGEST, "m1-lock")
+    require(len(inherited) == 30 and digest(inherited) == M1_DIGEST, "m1-lock")
     kit = [p for p in HERE.iterdir() if p.suffix in (".raw", ".py", ".json", ".md")]
+    kit.extend((HERE / "native").rglob("*.go"))
     return digest(inherited + kit)
 
 
@@ -99,21 +56,23 @@ def peer(root, fault):
 
 def controls(root, passed):
     for fault in ("pad-minus", "pad-exact", *MUTANTS):
-        case, expected = MUTANTS.get(fault, ("padding", None))
+        case, expected, code = MUTANTS.get(fault, ("padding", None, 0))
         require(case in passed, "unpaired-control")
-        path, lock = peer(root, fault)
-        candidate = stage(path, root / fault, lock)
-        fn = dict(passed[case](candidate))[case]
-        try:
-            fn()
-        except Violation as error:
-            if expected is None or str(error) != expected:
-                print("wrong-control", fault, case, "got", error)
-                raise
-            print("reject", fault, case, expected)
-        else:
-            print("accept", fault, case)
-            require(expected is None, "escaped-mutant")
+        with stage(*peer(root, fault), self_test=True) as candidate:
+            if fault == "truncate":
+                echo(candidate, "prior")  # a real prior call on the pinned journals
+            fn = dict(passed[case](candidate))[case]
+            try:
+                fn()
+            except Violation as error:
+                if expected is None or str(error) != expected:
+                    print("wrong-control", fault, case, "got", error)
+                    raise
+            else:
+                require(expected is None, "escaped-mutant")
+            verify(candidate, fault, code)
+            print("reject" if expected else "accept", fault, case, expected or "padding",
+                  "status", code)
 
 
 def run(options):
@@ -145,22 +104,23 @@ def run(options):
             print("sdk", options.sdk)
             compiler, compiler_lock = options.compiler, options.compiler_sha256
             handler, handler_lock = options.handler, options.handler_sha256
+            require(compiler != handler and compiler_lock != handler_lock, "distinct-programs")
         # Finish declaration comparison before opening or binding a handler.
         for role, inventory, source, lock in (
             ("compiler", declarations, compiler, compiler_lock),
             ("handler", probes, handler, handler_lock),
         ):
-            program = stage(source, root / role, lock)
-            print(role, program.digest)
-            for name, case in inventory(program):
-                require(name not in passed, "duplicate-case")
-                try:
-                    case()
-                except Exception:
-                    print("case-failed", name)
-                    raise
-                passed[name] = inventory
-                print("pass", name)
+            with stage(source, lock, self_test=testing) as program:
+                print(role, program.digest)
+                for name, case in inventory(program):
+                    require(name not in passed, "duplicate-case")
+                    try:
+                        case()
+                    except Exception:
+                        print("case-failed", name)
+                        raise
+                    passed[name] = inventory
+                    print("pass", name)
         if testing:
             controls(root, passed)
     print("ok", len(passed), "cases;", len(MUTANTS) if testing else 0, "mutants")

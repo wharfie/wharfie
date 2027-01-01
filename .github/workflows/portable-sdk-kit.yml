@@ -24,10 +24,27 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           echo "Candidate: $CANDIDATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          python3 -ISB conformance/v1/sdk/kit.py digest | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Exercise process peers on Linux glibc x64
         shell: bash
         run: |
           python3 -ISB conformance/v1/sdk/kit.py self-test \
             --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" | tee "$RUNNER_TEMP/sdk-results"
-          grep -Fx 'ok 92 cases; 40 mutants' "$RUNNER_TEMP/sdk-results"
+          grep -Fx 'ok 124 cases; 65 mutants' "$RUNNER_TEMP/sdk-results"
           sed 's/^/    /' "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the public two-file command and its lock refusals
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          GOPROXY: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          go version | tee -a "$GITHUB_STEP_SUMMARY"
+          src=conformance/v1/sdk/native
+          go build -trimpath -o "$RUNNER_TEMP/compiler" "$src"/compiler/*.go
+          go build -trimpath -o "$RUNNER_TEMP/handler" "$src"/handler/*.go
+          python3 -ISB conformance/v1/sdk/external.py "$RUNNER_TEMP/compiler" \
+            "$RUNNER_TEMP/handler" "$RUNNER_TEMP/sdk-results" | tee "$RUNNER_TEMP/external-results"
+          grep -Fx 'ok 124 cases; 0 mutants' "$RUNNER_TEMP/external-results"
+          test "$(grep -c '^reject-external ' "$RUNNER_TEMP/external-results")" = 7
+          sed 's/^/    /' "$RUNNER_TEMP/external-results" >> "$GITHUB_STEP_SUMMARY"
