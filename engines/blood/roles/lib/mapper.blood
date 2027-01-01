@@ -30,7 +30,8 @@ priv fn child(fd: i32, name: str, first: u64, dir: i32, null_fd: i32, out: i32,
         let _ = Os.exec(fd, name, first, c"WHARFIE_NATIVE_MODE=mapper", keep, AT_EMPTY_PATH)
     }
     // Each observer reads at most one byte. One atomic failure write must
-    // reach both; only successful exec should give both readers plain EOF.
+    // reach both. Abrupt death before this write also closes the pipe;
+    // EOF alone can never authorize a result without clean exit and reply.
     while Os.write(ack, "!!") == EINTR {}
     Os.quit(127)
 }
@@ -88,6 +89,7 @@ priv struct Outcome {
     code: str = ""
     deadline: i64 = 0
     clock: i32 = 0
+    stamped: bool = false
     retiring: bool = false
     reaped: bool = false
 }
