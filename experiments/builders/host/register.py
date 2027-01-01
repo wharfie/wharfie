@@ -61,10 +61,11 @@ def drained(root):
                 and not any(p.name.startswith('source-') for p in root.iterdir()),
                 'unsettled work or retained source; keep the original service and investigate')
         until = db.execute('SELECT max(expires) FROM payloads WHERE receipt IS NOT NULL').fetchone()[0]
-        if 'project' in config:
-            # All successful or mapped-error v2 settlements publish a check
-            # in the same transaction. Losing a payload (including due to
-            # clock skew during pruning) must not shorten the lease hold.
+        if config['builds'] is False:
+            # Both installed check-only protocols publish these receipts
+            # at settlement. Revocation or pruning can erase the payload,
+            # but not the hold. A legacy build ledger also has executables
+            # with a different expiry and no recipe column on jobs.
             deadline = db.execute("""SELECT max(deadline) FROM jobs WHERE state='complete'
                                      AND outcome IN ('success','compile-error')""").fetchone()[0]
             if deadline is not None:

@@ -431,6 +431,16 @@ class Installed(unittest.TestCase):
         self.assertEqual(done['check'], receipt)
         row = self.exchange(dict(control, op='inspect'))
         self.assertEqual((row['attempt'], row['state'], row['releases']), (live['attempt'], 'cancelled', 1))
+        # The original v1 check service still has a retention horizon
+        # after revocation erases the receipt and tick removes its payload.
+        for operation in ('revoke', 'drain'):
+            self.cli(self.tools / 'supervisor.py', self.root, operation)
+            old.tick()
+            self.assertNotIn('check', self.exchange(dict(op='inspect', submission='done',
+                                                         digest=finished['digest'])))
+            self.assertEqual(json.loads(self.cli(self.register, 'drained', '--root', self.root)),
+                             dict(placement='host-forge', state='revoked', outstanding=0,
+                                  last_receipt_expiry=expiry))
         other = Supervisor(new)
         with closing(other.db):
             self.assertEqual(other.placement, 'host-next')
