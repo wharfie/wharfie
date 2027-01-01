@@ -13,9 +13,23 @@ from processes import Command, SETTING, until
 from reaping import blocked, wait_past
 
 
+def park_read_return(obs, pid):
+    # The entry audit has delivered the real syscall result. Defer only
+    # the continuation of this stop, before the next nonblocking attempt.
+    # Tracing nanosleep instead also stops unrelated Go threads at exit.
+    resume = obs.proceed
+
+    def park(task, sig):
+        obs.proceed = resume
+        require(task == pid and sig == 0 and pid not in obs.io_stops, "empty-read-stop")
+        obs.parked.add(pid)
+
+    obs.proceed = park
+
+
 def cutoff(options, queued):
     # The disposable build has a three-second preparation budget on both
-    # sides. Stop inside the last pause *between* nonblocking read attempts.
+    # sides. Stop at the first EAGAIN *between* nonblocking read attempts.
     with trial(options, "cutoff") as (t, files):
         obs = t.observer
         start = make_start(t.ids, t.path)
@@ -33,15 +47,16 @@ def cutoff(options, queued):
                 return
             if obs.parents.get(pid) != cmd.proc.pid or pid not in obs.execs:
                 return
-            if number == 0:
-                if args[0] == 5 and not deadlines:
-                    deadlines.append(int(decoded(Path(f"/proc/{pid}/fd/5").read_bytes())["until"]))
-                if args[0] == 8:
-                    return lambda n: empty.append(n)
-            elif empty == [-11]:
-                return False
+            if args[0] == 5 and not deadlines:
+                deadlines.append(int(decoded(Path(f"/proc/{pid}/fd/5").read_bytes())["until"]))
+            if args[0] == 8:
+                def received(n):
+                    empty.append(n)
+                    if empty == [-11]:
+                        park_read_return(obs, pid)
+                return received
 
-        audit = compose(barrier(t), files, EntryAudit((0, 8, 35, 230), stop))
+        audit = compose(barrier(t), files, EntryAudit((0, 8), stop))
         cmd = launch(t, start, argv=["bound"], audit=audit)
         parked(t, cmd)
         guard = obs.prepared(cmd)
@@ -94,8 +109,6 @@ def refused(t, start, delay, signals):
         if delay == "late" and obs.parents.get(pid) == cmd.proc.pid and pid in obs.execs:
             if number == 0 and args[0] == 5 and not deadlines:
                 deadlines.append(int(decoded(Path(f"/proc/{pid}/fd/5").read_bytes())["until"]))
-            if number in (35, 230) and empty == [-11]:
-                return False
         if number == 1 and pid in obs.commands and release.entered and not release.accepted:
             if delay == "wide":
                 time.sleep(.55)
@@ -109,8 +122,10 @@ def refused(t, start, delay, signals):
             return
         if number == 0 and args[0] == 8:
             def received(n):
-                if n == -11:
+                if delay == "late" and n == -11:
                     empty.append(n)
+                    if len(empty) == 1:
+                        park_read_return(obs, pid)
                 if n > 0:
                     require(n == 9 and sample(pid, args[1], n) == release.since.to_bytes(8)+b"\0",
                             "refused-grant")
@@ -122,7 +137,7 @@ def refused(t, start, delay, signals):
             return lambda rc: signals.append((target, args[1], when, rc))
 
     cmd = Command(obs, [t.stage/"engine", "bound"], {**t.env, SETTING: str(t.witness)},
-                  data=canonical(start), audit=compose(barrier(t), release, EntryAudit((0, 1, 35, 62, 230), audit)))
+                  data=canonical(start), audit=compose(barrier(t), release, EntryAudit((0, 1, 62), audit)))
     cmd.on_receipt = lambda c: require(c.out.startswith(b"ready\n"), "refusal-ack")
     cmd.release, cmd.reads = release, reads
     parked(t, cmd)
