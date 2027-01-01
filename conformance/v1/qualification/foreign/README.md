@@ -23,7 +23,10 @@ and ordinary input P. Verify the receipt, complete READY observation and
 IDLE epoch 1 using the independent driver. Keep this trial `t` alive but
 quiescent: all commands and database handles closed, no worker, no journal.
 Pin `contents(t.root)` there. Supply the expected IDs from the selected
-descriptor and locks, independently of the retained store. For the
+descriptor and locks, independently of the retained store. Revision (`wrv1_`),
+run (`wfr_`) and plan (`wfp_`) IDs must each encode 32 bytes as 43 unpadded
+base64url characters with zero trailing pad bits. The producer checks this
+spelling before comparing the selection with the store. For the
 [#491 interface at 25c435a0](https://github.com/wharfie/wharfie/blob/25c435a0/conformance/v1/driver/ENGINE.md):
 
 ```python
@@ -64,6 +67,12 @@ four driver executions, candidate provenance and result aggregation in #500.
 
 ## What each directory contains
 
+For `rust-portable-1` the offline source must have SQLite `user_version` 103.
+The private admission contains exactly `action` (`Admit`), `store`, `session`
+and `nonce`. The session and nonce must be distinct strings of 32 lowercase
+hexadecimal characters. The projection's `admissionSessionDigest` must equal
+the SHA-256 digest of the session text.
+
 * `legacy-node`: use the `steady-file` control path from
   [`local-app-storage.js`](../../../../src/host/local-app-storage.js):
   `applications/steady-file/state/control`. Drive the existing
@@ -99,7 +108,9 @@ four driver executions, candidate provenance and result aggregation in #500.
 
 The [scoped Actions workflow](../../../../.github/workflows/portable-foreign-roots.yml)
 uses the repository's Node and npm pins, Rust 1.100.1 and Python with
-`sqlite3.Connection.deserialize`. From a clean hosted Linux checkout:
+`sqlite3.Connection.deserialize`. Its pull request and push filters include
+`src/storage/**`, `src/host/**` and `src/contracts/**` to cover the LMDB
+loader, layout checks and their dependencies. From a clean hosted Linux checkout:
 
 ```sh
 npm ci --no-audit --no-fund
@@ -113,5 +124,9 @@ python3 -I -B -S conformance/v1/qualification/foreign/tests/test_foreign.py -v
 The controls create real legacy stores. The portable images in
 [`tests/images.py`](tests/images.py) are reduced synthetic layouts with
 sample identities and seals. They exercise the adapter, byte differences,
-copy handoff and refusal paths. They cannot establish a valid engine history.
-The gate must supply the actual checked admission for each invocation.
+copy handoff and refusal paths. The controls check every final base64url
+character for all three IDs and separately try well-formed IDs that disagree
+with the store. Fresh Rust images isolate versions 102 and 104, malformed
+private fields and incorrect receipt digests, including a hash of the nonce.
+These images cannot establish a valid engine history. The gate must supply
+the actual checked admission for each invocation.
