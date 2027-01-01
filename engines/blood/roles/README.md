@@ -76,15 +76,27 @@ varargs. Blood selects every suffix, environment entry and launch policy.
 
 ## Timing and cleanup
 
-The [clock](lib/clock.blood) is a short-lived trusted sibling in the engine
-image. It switches to three private pipe ends, closes all other descriptors
-and releases the mapper's exec gate. Setup failure writes an error byte.
-Successful exec closes the last status writer. The sibling records one
-`CLOCK_MONOTONIC` timestamp at that EOF, returns it on its own pipe and
-exits. The submitter checks its status and reaps it. The five seconds start
-at this observation, independent of fork time or a delayed return to the
-submitter. The timestamp has normal scheduling and polling latency. The
-separate 60-second setup watchdog cannot buy more time after exec.
+The submitter and a short-lived trusted [sibling](lib/clock.blood) both
+observe exec. The submitter closes its copies of the mapper's output and
+exec-status writers before forking the sibling. The sibling switches to
+three private pipe ends, closes all other descriptors and releases the
+mapper's exec gate. Setup or exec failure writes two bytes atomically;
+each reader consumes at most one. Successful exec closes the last status
+writer, leaving persistent EOF for both readers.
+
+Each observer samples `CLOCK_MONOTONIC` at EOF. The sibling publishes an
+eight-byte timestamp and exits. The submitter starts draining output on its
+own observation and keeps the earlier deadline when it collects the sibling.
+A delay at fork or before exec uses the separate 60-second setup watchdog.
+Pausing either observer across exec cannot restart the five seconds. This
+assumes one observer can run; polling and scheduler latency still apply.
+The submitter performs enforcement and must be runnable to send signals.
+
+On leader exit or refusal the submitter kills a still-pending sibling by
+its pinned PID. It requires that child's own `waitpid` result and checks
+any timestamp already published, including one just before the kill.
+Only an intentional cancellation permits a missing timestamp. The sibling
+must be reaped before the helper check and final group collection.
 
 [Supervision](lib/mapper.blood) interleaves bounded nonblocking reads with
 child and absolute clock checks. `waitid(WNOWAIT)` keeps the leader's
@@ -113,14 +125,30 @@ The independent driver's exec stops and syscall observations check the
 handler image, seals, argv, environment, cwd, fds, actual accepted stdout
 bytes, EOF, status and group disappearance. Cases include `cli-01`, all
 `mapper-01` suffixes, and the three `wire-01` mapper faults with their
-separately locked Go builds. Delay exec and pause the submitter across
-exec in the silent trial. Require five seconds of live silence measured
-from exec, engine signaling, and reap before the first refusal write.
+separately locked Go builds. For each silent trial hold `execveat` until
+at least 400 ms after fork. Park the submitter at its first wait or the
+sibling at its first read after a confirmed gate write, separately, through
+exec +1.2 s. A third run never resumes the sibling. Require five seconds of
+live silence from the observed exec, termination initiated by +5.5 s,
+mapper death before +6 s, both children reaped before scratch removal and
+the first refusal write after cleanup.
+
+The tests compare raw absolute suffix bytes at pathname syscalls before
+the driver's directory and fd checks. Both accepted sizes must pass without
+a lookup. A separate fixture deliberately calls `stat` on the 4095-byte
+operand and `open` on the 4096-byte operand. Each must trigger the matching
+audit exactly once, even though the kernel rejects the lookup. The checks
+also run their own entry point with a timed-out CLI and a missing private
+executable. Only fixed diagnostics may escape; both streams are checked for
+the private stage, raw argument and sentinels.
 
 Additional checks replace the stage name with identical bytes at recheck
 and a different ELF at exec. The first must refuse before launching; the
 second must execute the sealed original. A separate
-[adversarial fixture](fixture.c) exercises fragmented maximum frames, short
+[adversarial fixture](fixture.c) exercises valid replies just before and
+after expiry, successful cleanup with a parked sibling, fragmented maximum frames, short
 and oversized replies, malformed schemas, invalid path claims, later bytes,
 stalls, signal death, a TERM-resistant helper and nested scratch debris
-including symlinks. Private arguments and streams stay on the runner.
+including symlinks. An authenticated invalid executable exercises `ENOEXEC`,
+the failure write, `IO` and reap without a handler launch. Private arguments
+and streams stay on the runner.

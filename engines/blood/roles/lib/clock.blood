@@ -31,7 +31,7 @@ priv fn timestamp(ack: i32, gate: i32, stamp: i32, preparation: i64) -> i32 need
     loop {
         let n = Os.read(0, mut byte, 0)
         let t = Os.ns(1)
-        if t <= 0 || t >= preparation { return 1 }
+        if t <= 0 { return 1 }
         if n == 0 {
             let record = std.bytes.Bytes.new()
             record.push_u64_be(t.to_u64())
@@ -39,38 +39,69 @@ priv fn timestamp(ack: i32, gate: i32, stamp: i32, preparation: i64) -> i32 need
             return 0
         }
         // Any byte means setup/exec failed; it never starts a mapper clock.
-        if n != AGAIN && n != EINTR { return 1 }
+        if t >= preparation || (n != AGAIN && n != EINTR) { return 1 }
         let _ = Os.sleep_us(1000)
     }
 }
 
-priv fn launched(ack: i32, gate: i32, stamp: Pipe, preparation: i64) -> i64 needs { Os } fails { stage.Error } {
+priv fn record_exec(at: i64, mut result: Outcome) {
+    if result.deadline == 0 || at + LIMIT < result.deadline { result.deadline = at + LIMIT }
+}
+
+// Never block the mapper on its sibling. Reconcile the sibling's timestamp
+// before accepting a reply, including a record published just before death.
+// Only the submitter may retire a redundant observer after leader exit or
+// refusal. Keep its PID pinned until this exact wait succeeds.
+priv fn reap_clock(stamp: i32, retire: bool, mut result: Outcome) -> bool needs { Os } {
+    if result.clock == 0 { return true }
+    let status: i32 = 0
+    let seen = Os.wait(result.clock, mut status, 1)
+    if seen == 0 || seen == -4 {
+        if retire && !result.retiring {
+            if Os.signal(result.clock, 9) != 0 { return false }
+            result.retiring = true
+        }
+        return true
+    }
+    if seen != result.clock { return false }
+    result.clock = 0
+    let cancelled = result.retiring && status == 9
+    if status != 0 && !cancelled { return false }
+    let bytes: Vec<u8> = Vec.filled(8, 0)
+    let n = Os.read(stamp, mut bytes, 0)
+    // The submitter retains a writer. An atomic eight-byte record is
+    // optional only when we killed the observer before it could publish.
+    if cancelled && n == AGAIN { return true }
+    if n != 8 || bytes[0] >= 128 { return false }
+    let at: i64 = 0
+    for i in 0..8 { at = at * 256 + bytes[i].to_i64() }
+    if at <= 0 || at > Os.ns(1) { return false }
+    record_exec(at, mut result)
+    true
+}
+
+priv fn launched(ack: i32, gate: i32, stamp: Pipe, preparation: i64,
+    mut result: Outcome) needs { Os } fails { stage.Error } {
     let clock = Os.fork()
     if clock < 0 { fail io() }
     if clock == 0 {
         Os.quit(timestamp(ack, gate, stamp.writer, preparation))
         fail io()
     }
+    result.clock = clock
+    let byte: Vec<u8> = [0]
     loop {
-        let status: i32 = 0
-        let seen = Os.wait(clock, mut status, 1)
-        if seen == clock {
-            if status != 0 { fail io() }
-            break
+        if !reap_clock(stamp.reader, false, mut result) { fail io() }
+        // EOF is persistent for both readers. Timestamp it here even when
+        // the sibling is still parked immediately after opening the gate.
+        let n = Os.read(ack, mut byte, 0)
+        let t = now()?
+        if n == 0 {
+            record_exec(t, mut result)
+            if result.deadline - LIMIT >= preparation { fail io() }
+            return
         }
-        if seen != 0 && seen != -4 { fail io() }
-        let t = Os.ns(1)
-        if t < 0 || t >= preparation {
-            // finish() also collects any outstanding trusted child.
-            let _ = Os.signal(clock, 9)
-            fail io()
-        }
+        if t >= preparation || (n != AGAIN && n != EINTR) { fail io() }
         let _ = Os.sleep_us(1000)
     }
-    let bytes: Vec<u8> = Vec.filled(8, 0)
-    if Os.read(stamp.reader, mut bytes, 0) != 8 || bytes[0] >= 128 { fail io() }
-    let at: i64 = 0
-    for i in 0..8 { at = at * 256 + bytes[i].to_i64() }
-    if at <= 0 || at > now()? || at >= preparation { fail io() }
-    at
 }

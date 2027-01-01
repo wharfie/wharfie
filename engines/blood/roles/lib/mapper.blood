@@ -29,9 +29,9 @@ priv fn child(fd: i32, name: str, first: u64, dir: i32, null_fd: i32, out: i32,
         let keep: Vec<u8> = []
         let _ = Os.exec(fd, name, first, c"WHARFIE_NATIVE_MODE=mapper", keep, AT_EMPTY_PATH)
     }
-    // The unused pipe has room for exactly this failure indication. On
-    // success CLOEXEC closes its only remaining writer inside execveat.
-    while Os.write(ack, "!") == EINTR {}
+    // Each observer reads at most one byte. One atomic failure write must
+    // reach both; only successful exec should give both readers plain EOF.
+    while Os.write(ack, "!!") == EINTR {}
     Os.quit(127)
 }
 
@@ -55,20 +55,24 @@ priv fn alone(pid: i32) -> bool needs { Os } fails { stage.Error } {
     end == 0
 }
 
-priv fn observe(pid: i32, out: i32, first: u64, deadline: i64, mut f: Frame) needs { Os } fails { stage.Error } {
+priv fn observe(pid: i32, out: i32, first: u64, stamp: i32, mut result: Outcome,
+    mut f: Frame) needs { Os } fails { stage.Error } {
     let exited = false
     loop {
-        if now()? >= deadline { fail invalid() }
+        if !reap_clock(stamp, exited, mut result) { fail io() }
+        if now()? >= result.deadline { fail invalid() }
         let progress = receive(out, first, mut f)?
         if !exited {
             let seen = Os.waitid(pid, EXITED)
             if seen == pid {
-                if !alone(pid)? { fail invalid() }
                 exited = true
             } else if seen != 0 && seen != -4 { fail io() }
         }
-        if now()? >= deadline { fail invalid() }
-        if exited && f.eof { return }
+        if now()? >= result.deadline { fail invalid() }
+        if exited && result.clock == 0 {
+            if !alone(pid)? { fail invalid() }
+            if f.eof { return }
+        }
         if !progress { let _ = Os.sleep_us(1000) }
     }
 }
@@ -83,13 +87,15 @@ priv fn stop(pid: i32, sig: i32) -> bool needs { Os } {
 priv struct Outcome {
     code: str = ""
     deadline: i64 = 0
+    clock: i32 = 0
+    retiring: bool = false
     reaped: bool = false
 }
 
 // Latch refusal before shutdown. Discard bytes only; later traffic can
 // never repair an invalid frame. Keep the leader waitable until the last
 // possible group signal, then collect the leader and every adopted helper.
-priv fn finish(pid: i32, out: i32, eof: bool, mut result: Outcome) needs { Os } {
+priv fn finish(pid: i32, out: i32, stamp: i32, eof: bool, mut result: Outcome) needs { Os } {
     let start = Os.ns(1)
     let discard: Vec<u8> = Vec.filled(65536, 0)
     let closed = eof
@@ -103,6 +109,7 @@ priv fn finish(pid: i32, out: i32, eof: bool, mut result: Outcome) needs { Os } 
         if broken { result.code = "IO" }
         let elapsed = if broken { LIMIT } else { t - start }
         let progress = false
+        if !reap_clock(stamp, true, mut result) { result.code = "IO" }
         if !closed {
             let n = Os.read(out, mut discard, 0)
             if n == 0 { closed = true }
@@ -110,7 +117,7 @@ priv fn finish(pid: i32, out: i32, eof: bool, mut result: Outcome) needs { Os } 
             progress = n > 0
         }
         if !collect {
-            if Os.waitid(pid, EXITED) == pid {
+            if result.clock == 0 && Os.waitid(pid, EXITED) == pid {
                 collect = alone(pid) ?? false
             }
             // Give a cooperative writer already exiting a chance to finish
@@ -124,7 +131,7 @@ priv fn finish(pid: i32, out: i32, eof: bool, mut result: Outcome) needs { Os } 
                 collect = true
             }
         }
-        if collect && !result.reaped {
+        if collect && result.clock == 0 && !result.reaped {
             let status: i32 = 0
             let seen = Os.wait(-1, mut status, 1) // WNOHANG
             if seen > 0 {
@@ -190,13 +197,12 @@ priv fn supervise(fd: i32, name: str, first: u64, s: Scratch, null_fd: i32,
     let result = Outcome {}
     try {
         if a != 0 || b != 0 { fail io() }
-        let at = launched(ack.reader, gate.writer, stamp, preparation)?
-        result.deadline = at + LIMIT
-        observe(pid, out.reader, first, result.deadline, mut f)?
+        launched(ack.reader, gate.writer, stamp, preparation, mut result)?
+        observe(pid, out.reader, first, stamp.reader, mut result, mut f)?
     } catch {
         stage.Error { code } => { result.code = code }
     }
-    finish(pid, out.reader, f.eof, mut result)
+    finish(pid, out.reader, stamp.reader, f.eof, mut result)
     safe = result.reaped
     if result.code != "" { fail stage.Error { code: result.code.clone() } }
     f.input.clone()

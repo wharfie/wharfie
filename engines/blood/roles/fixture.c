@@ -47,6 +47,11 @@ int main(int argc, char **argv) {
     const char *mode = getenv("WHARFIE_NATIVE_MODE");
     if (mode && !strcmp(mode, "cli")) {
         if (argc == 2 && !strcmp(argv[1], "signal")) raise(SIGTERM);
+        if (argc == 3 && !strcmp(argv[2], "private-operand-sentinel")) {
+            dprintf(1, "%s\n", argv[2]);
+            dprintf(2, "%s\n", argv[0]);
+            stay();
+        }
         if (argc == 3 && !strcmp(argv[1], "\xff") && !*argv[2] &&
             !strcmp(getenv("RAW"), "\xfe") && !getenv("WHARFIE_SETTING_RAW")) return 17;
         return 36;
@@ -55,6 +60,17 @@ int main(int argc, char **argv) {
     const char *p = argv[1];
 #define IS(k) (!strcmp(p, "/" k))
     dprintf(2, "private-application-diagnostic\n");
+    // Deliberately violate the no-lookup rule at both accepted lengths.
+    // Both syscalls fail; the external observer must still catch each one.
+    struct stat info;
+    if (strlen(p) == 4095 && !stat(p, &info)) return 40;
+    if (strlen(p) == 4096 && open(p, O_RDONLY) >= 0) return 41;
+    if (IS("before-limit")) usleep(4700000);
+    if (IS("after-limit")) {
+        // Complete a valid response during the supervisor's drain window.
+        signal(SIGTERM, SIG_IGN);
+        usleep(5040000);
+    }
     if (IS("zero")) send_bytes("\0\0\0\0", 4);
     else if (IS("oversize")) send_bytes("\0\x10\0\1", 4);
     else if (IS("short-header")) send_bytes("\0\0", 2);
