@@ -65,13 +65,13 @@ priv fn lock(path: str) -> i32 needs { Os } fails { Error } {
     fd
 }
 
-priv fn regular(dir: i32, path: std.ffi.CStr) -> (u64, u64) needs { Os } fails { Error } {
+priv fn regular(dir: i32, path: std.ffi.CStr, flags: i32) -> (u64, u64) needs { Os } fails { Error } {
     let dev: u64 = 0
     let ino: u64 = 0
     let mode: u32 = 0
     let uid: u32 = 0
     let links: u64 = 0
-    let rc = Os.stat(dir, path, 256, mut dev, mut ino, mut mode, mut uid, mut links)
+    let rc = Os.stat(dir, path, flags, mut dev, mut ino, mut mode, mut uid, mut links)
     if rc == -2 { return (0, 0) } // concurrent journal deletion
     if rc != 0 || uid != Os.uid() || mode != 0x8180 || links != 1 || ino == 0 { fail wrong() }
     (dev, ino)
@@ -100,13 +100,13 @@ priv fn membership(dir: i32) -> Members needs { Os } fails { Error } {
         let name = p.to_str() ?? fail wrong()
         if name == "." || name == ".." { continue }
         if name == "blood.sqlite3" && !present {
-            let (device, inode) = regular(dir, c"blood.sqlite3")?
+            let (device, inode) = regular(dir, c"blood.sqlite3", 256)? // AT_SYMLINK_NOFOLLOW
             if inode == 0 { fail wrong() }
             dev = device
             ino = inode
             present = true
         } else if name == "blood.sqlite3-journal" && !journal {
-            let (_, inode) = regular(dir, c"blood.sqlite3-journal")?
+            let (_, inode) = regular(dir, c"blood.sqlite3-journal", 256)?
             journal = inode != 0
         } else { fail wrong() }
     }
@@ -118,15 +118,15 @@ priv fn membership(dir: i32) -> Members needs { Os } fails { Error } {
 priv fn scan(dir: i32, app: stage.Stage) -> Members needs { Os, Sql } fails { Error } {
     let files = membership(dir)?
     if files.present {
-        // SQLite's immutable reader can hide persistent WAL mode. Only
-        // rollback-format write/read versions (header bytes 18,19) may
-        // proceed to an open which could otherwise create -wal and -shm.
+        // This read-only fd is closed before SQLite can take any POSIX lock.
         let fd = Os.open(dir, "blood.sqlite3\u{0}", 0xa0000, 0, NO_LINKS)
         if fd < 0 { fail wrong() }
         defer { let _ = Os.close(fd) }
-        let versions: Vec<u8> = [0, 0]
-        if Os.pread(fd, mut versions, 18) != 2 || versions[0] != 1 || versions[1] != 1 { fail wrong() }
-        if (try identify(dir, app)).is_err() { fail wrong() }
+        let (dev, ino) = regular(fd, c"", 4096)? // AT_EMPTY_PATH
+        if dev != files.dev || ino != files.ino { fail wrong() }
+        identify(fd, app)?
+        let (now_dev, now_ino) = regular(dir, c"blood.sqlite3", 256)?
+        if now_dev != dev || now_ino != ino { fail wrong() }
     }
     files
 }
@@ -149,8 +149,8 @@ pub struct Publication {
 priv fn stage_image(dir: i32, app: stage.Stage, path: str) -> Publication needs { Os, Sql } fails { Error } {
     let files = scan(dir, app)?
     if files.present { return Publication { dir: dir, file: -1, path: path.clone(), fresh: false } }
-    let bytes: Vec<u8> = Vec.filled(262144, 0)
-    let size = empty_image(app, mut bytes)?
+    let bytes = empty_image(app)?
+    let size = bytes.len()
     let fd = Os.open(dir, ".\u{0}", TEMPORARY, 384, NO_LINKS)
     if fd < 0 { fail io() }
     let at: u64 = 0

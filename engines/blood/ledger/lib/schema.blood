@@ -37,20 +37,15 @@ priv fn binding(db: Db, app: stage.Stage) needs { Sql } fails { Error } {
         text(s, 4)? != "READY" || row(s)? { fail wrong() }
 }
 
-// Only the schema and immutable binding are read without SQLite locks.
-// Neither is ever updated by a writer. immutable=1 ignores the journal;
-// a mismatched DB (even with a hot journal) cannot trigger recovery.
-priv fn identify(dir: i32, app: stage.Stage) needs { Sql } fails { Error } {
-    let path = "file:/proc/self/fd/$dir/blood.sqlite3?immutable=1"
-    let db = database(path, READ + 64)? // SQLITE_OPEN_URI
-    defer { let _ = Sql.close(db) }
-    if Sql.readonly(db, c"main") != 1 { fail wrong() }
-    binding(db, app)?
-}
+// Physical layout of blood.m1.1, constructed and checked below. No DDL,
+// VACUUM, auto-vacuum or binding updates are allowed after publication.
+priv const PAGE: u64 = 4096
+priv const IMAGE_BYTES: u64 = 21 * PAGE
 
-priv fn empty_image(app: stage.Stage, mut bytes: [u8]) -> u64 needs { Sql } fails { Error } {
+priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
     let db = database(":memory:", 6)? // CREATE applies only in memory
     defer { let _ = Sql.close(db) }
+    exec(db, "PRAGMA page_size=4096")?
     exec(db, "BEGIN IMMEDIATE")?
     exec(db, "PRAGMA application_id=1464222257")?
     exec(db, "PRAGMA user_version=1")?
@@ -60,9 +55,34 @@ priv fn empty_image(app: stage.Stage, mut bytes: [u8]) -> u64 needs { Sql } fail
         [t(app.app_id), t(app.revision_id), t(SCHEMA)])?
     exec(db, "COMMIT")?
     binding(db, app)?
-    let size = Sql.serialize(db, c"main", mut bytes)
-    if size <= 0 { fail io() }
-    size.to_u64()
+    // All 20 non-catalog pages are distinct roots. Thus no interior or
+    // overflow pages can hide any part of sqlite_schema or binding elsewhere.
+    if scalar(db, "SELECT count(DISTINCT rootpage) FROM sqlite_schema WHERE rootpage BETWEEN 2 AND 21", [])? != 20 ||
+        scalar(db, "SELECT rootpage FROM sqlite_schema WHERE name='binding'", [])? != 2 { fail io() }
+    let bytes: Vec<u8> = Vec.filled(IMAGE_BYTES, 0)
+    if Sql.serialize(db, c"main", mut bytes) != IMAGE_BYTES.to_i64() ||
+        bytes[16] != 16 || bytes[17] != 0 || bytes[18] != 1 || bytes[19] != 1 ||
+        bytes[100] != 13 || bytes[PAGE] != 13 { fail io() } // table leaves
+    move bytes
+}
+
+// Never open a live file with immutable=1. During a growing rollback-mode
+// COMMIT, page 1 can already advertise pages the writer hasn't written yet.
+// Compare the actual catalog (including implicit indexes) and binding to
+// the exact publication recipe, without consulting the pager or journal.
+priv fn identify(fd: i32, app: stage.Stage) needs { Os, Sql } fails { Error } {
+    let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
+    let last: Vec<u8> = [0]
+    if Os.pread(fd, mut actual, 0) != actual.len().to_i64() ||
+        Os.pread(fd, mut last, IMAGE_BYTES.to_i64() - 1) != 1 { fail wrong() }
+    let expected = empty_image(app)?
+    for i in 0..actual.len() {
+        // Only the change counter, page count, freelist, version-valid-for
+        // and last writer version are mutable. Include rollback versions,
+        // schema cookie, user/application versions and both entire b-trees.
+        if (i >= 24 && i < 40) || (i >= 92 && i < 100) { continue }
+        if actual[i] != expected[i] { fail wrong() }
+    }
 }
 
 priv fn configure(db: Db, app: stage.Stage, writable: bool, flags: i32) needs { Sql } fails { Error } {
