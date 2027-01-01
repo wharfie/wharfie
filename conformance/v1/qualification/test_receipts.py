@@ -155,7 +155,7 @@ class Fixture:
         def launch(n):
             nonlocal starts
             starts += 1
-            after_ack = elapsed * 1000 - 10000 if timer and n == 7 and name in ("before", "after") else 500
+            after_ack = elapsed * 1000 - 10000 if timer and n == 7 and name in ("before", "after") else 1500
             note("dispatch", head=n, epoch=epoch, afterAckUs=after_ack)
 
         for action in actions:
@@ -295,8 +295,8 @@ class Fixture:
             elif action == "confirm-finish" and name.startswith("owner-"):
                 note("guard-evidence", transcript=True, separateExitFacts=True)
             elif action == "watchdog":
-                note("guard-deadline", **guard_deadline())
-                facts = dict(elapsedMs=60020, releaseBracketUs=101, reapedByMs=60031)
+                note("guard-deadline", **guard_deadline(peer))
+                facts = dict(elapsedMs=60020, releaseBracketUs=101 if peer else 81, reapedByMs=60031)
             elif action == "pause-reporter":
                 hit("reporter-ready")
             elif action == "submit-stale":
@@ -360,12 +360,13 @@ class Fixture:
         return dict(row, transactions=tx, starts=starts, entries=entries)
 
 
-def guard_deadline():
+def guard_deadline(peer):
     member = dict(firstSignal=9, signalUs=60010000, signalFromGuardUs=60011000, signalAcceptedUs=60010100,
                   killUs=60010000, killFromGuardUs=60011000, killAcceptedUs=60010100, exit=-9,
                   exitUs=60020100, exitFromGuardUs=60021100)
-    return dict(releaseBracketUs=101, clockSource="send", releaseSendUs=0, releaseUpperUs=100,
-                guardUs=-1000, releaseBeginUs=-200, releaseAcceptedUs=100, releaseReceivedUs=120,
+    return dict(releaseBracketUs=101 if peer else 81, clockSource="send" if peer else "grant",
+                releaseSendUs=0 if peer else 20, releaseUpperUs=100,
+                guardUs=-1000, releaseBeginUs=-200 if peer else 10, releaseAcceptedUs=100, releaseReceivedUs=120,
                 exerciseUs=60000000, signalBoundUs=60500000, cleanupBoundUs=65000000,
                 reapedByUs=60030000, createUs=200, forkUs=250, execUs=300, reporterExitUs=60040000,
                 reporterFromGuardUs=60041000, members=[member, member.copy()])
@@ -666,6 +667,32 @@ class Receipts(unittest.TestCase):
             item(order, action="dispatch", head=7)["afterAckUs"] = 12000000 - bounds["receiptAfterInvokeUs"]
             with self.subTest(leg=leg), self.assertRaisesRegex(Rejected, "dispatch-window"):
                 receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects, pins=self.f.pins)
+
+    def test_guard_deadline_is_one_timeline(self):
+        for target, key, value in (("deadline", "reporterFromGuardUs", 1),
+                                   ("deadline", "execUs", 60015000),
+                                   ("deadline", "guardUs", -5000),
+                                   ("leader", "signalFromGuardUs", 42),
+                                   ("leader", "killAcceptedUs", 60020000),
+                                   ("helper", "exitFromGuardUs", 59000000),
+                                   ("watchdog", "elapsedMs", 64999)):
+            rows = deepcopy(self.engine)
+            order = item(rows, trial="owner-stuck")["order"]
+            deadline = item(order, action="guard-deadline")
+            targets = dict(deadline=deadline, leader=deadline["members"][0], helper=deadline["members"][1],
+                           watchdog=item(order, action="watchdog"))
+            targets[target][key] = value
+            with self.subTest(target=target, key=key), self.assertRaises(Rejected):
+                self.read(stream(rows))
+
+        rows = deepcopy(self.engine)
+        order = item(rows, trial="live-watchdog")["order"]
+        deadline = item(order, action="guard-deadline")
+        # Separate termination and escalation. A guard-relative sample may
+        # include the carry from two independently truncated intervals.
+        deadline["members"][1].update(firstSignal=15, signalUs=60008000, signalFromGuardUs=60009001,
+                                      signalAcceptedUs=60008100)
+        self.read(stream(rows))
 
     def test_known_probe_bytes(self):
         vectors = json.loads((SUITE / "vectors/ids.json").read_bytes())["vectors"]

@@ -632,32 +632,50 @@ def mapper(order, trial, accepted):
     same(observed, dict(exit=code, elapsedMs=d["exitUs"]//1000), "mapper-timeout")
 
 
-def watchdog(order):
-    order.sequence("helper-ack", "guard-deadline", "watchdog", "confirm-exit")
+def watchdog(order, peer):
+    death = ["kill-reap"] if "kill-reap" in order.actions else []
+    order.sequence("worker", "dispatch", "helper-ack", *death, "guard-deadline", "watchdog", "confirm-exit")
     d = order.one("guard-deadline", "releaseBracketUs clockSource releaseSendUs releaseUpperUs guardUs "
                   "releaseBeginUs releaseAcceptedUs releaseReceivedUs exerciseUs signalBoundUs cleanupBoundUs "
                   "reapedByUs createUs forkUs execUs reporterExitUs reporterFromGuardUs members")
     for key in d.keys() - {"clockSource", "members"}:
         integer(d[key], -60_000_000 if key in ("guardUs", "releaseBeginUs") else 0)
-    require(d["clockSource"] in ("send", "grant") and d["exerciseUs"] == 60_000_000
+    require(d["clockSource"] == ("send" if peer else "grant") and d["exerciseUs"] == 60_000_000
             and d["signalBoundUs"] == 60_500_000 and d["cleanupBoundUs"] == 65_000_000
             and d["guardUs"] <= 0 and d["guardUs"] <= d["releaseBeginUs"] <= d["releaseSendUs"]
             <= d["releaseUpperUs"] == min(d["releaseAcceptedUs"], d["releaseReceivedUs"])
             and d["releaseReceivedUs"] <= d["createUs"] <= d["forkUs"] <= d["execUs"]
             and d["reapedByUs"] <= d["reporterExitUs"] <= d["cleanupBoundUs"]
             and type(d["members"]) is list and len(d["members"]) == 2, "guard-deadline")
+
+    def from_guard(offset, reported):
+        # The observer truncates each difference separately to microseconds.
+        require(abs(reported - (offset - d["guardUs"])) <= 1, "guard-clock")
+
+    from_guard(d["reporterExitUs"], d["reporterFromGuardUs"])
+    require(order.after_ack[0] >= d["execUs"] - d["guardUs"], "guard-acquisition")
     for member in d["members"]:
         fields(member, ("firstSignal", "signalUs", "signalFromGuardUs", "signalAcceptedUs", "killUs",
                         "killFromGuardUs", "killAcceptedUs", "exit", "exitUs", "exitFromGuardUs"))
         for key in member:
             integer(member[key], -9 if key == "exit" else 0)
         require(member["firstSignal"] in (9, 15) and member["exit"] == -9
+                and d["execUs"] <= member["signalUs"]
                 and member["signalUs"] >= d["releaseUpperUs"] + 60_000_000
                 and member["signalUs"] <= member["killUs"] <= member["exitUs"] <= d["reapedByUs"]
                 and member["signalUs"] <= min(member["signalAcceptedUs"], member["exitUs"]) <= 60_500_000
                 and member["killAcceptedUs"] >= member["killUs"], "guard-member")
+        for event in ("signal", "kill", "exit"):
+            from_guard(member[event+"Us"], member[event+"FromGuardUs"])
+        if member["firstSignal"] == 9:
+            for suffix in ("Us", "FromGuardUs", "AcceptedUs"):
+                require(member["signal"+suffix] == member["kill"+suffix], "guard-kill")
     terminal = order.one("watchdog", "elapsedMs releaseBracketUs reapedByMs")
-    integer(terminal["elapsedMs"], 60000, 65000)
+    elapsed = integer(terminal["elapsedMs"], 60000, 65000)
+    # The first member is the leader. Exercise starts at the *upper*
+    # endpoint, whereas exitUs and the reaping bound use the earlier one.
+    duration = d["members"][0]["exitUs"] - d["releaseUpperUs"]
+    require(0 <= duration - elapsed*1000 <= 1000, "guard-elapsed")
     integer(d["releaseBracketUs"], 1)
     require(d["releaseBracketUs"] - (d["releaseUpperUs"] - d["releaseSendUs"]) in (0, 1)
             and (d["clockSource"] != "send" or d["releaseSendUs"] == 0), "guard-bracket")
@@ -710,13 +728,13 @@ def wire(order, trial, spec, row):
     integer(event["bytes"], 1)
 
 
-def recovery(order, case, trial):
+def recovery(order, case, trial, *, peer=False):
     if case == "drain-01":
         for name in ("takeover-idle", "takeover-older", "drain-older"):
             order.expect(name, dict(refused=1, exit=4))
     if case == "guard-01":
         if trial in ("owner-stuck", "live-watchdog"):
-            watchdog(order)
+            watchdog(order, peer)
         if trial in ("owner-finish", "owner-exit-unconfirmed"):
             order.expect("guard-evidence", dict(transcript=True, separateExitFacts=True))
         if trial.endswith("-unconfirmed"):
@@ -835,7 +853,7 @@ def observations(report, row, case, trial, order, exits, peer_race):
         order.expect("completed-copy", dict(head=8, healthy=True, exactDelta=True))
         order.sequence("physical-delta", "completed-copy")
     else:
-        return recovery(order, case, trial)
+        return recovery(order, case, trial, peer=report.complete["command"] == "controls")
     return []
 
 

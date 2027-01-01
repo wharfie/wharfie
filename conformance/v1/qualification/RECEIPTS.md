@@ -160,6 +160,13 @@ most a quarter delay and launch follows acknowledgement by at least a
 quarter delay. Check the independent 10 s dispatch watchdog from eligibility
 even in interrupted replays: a timeout cannot count as `reset-dispatch`.
 
+For `owner-stuck` and `live-watchdog`, reconcile the [guard clocks](../driver/LAUNCH.md#independent-bounds).
+Both native stages transmit a grant timestamp; the command peer uses
+send entry. Compare each signal, kill, member exit and reporter exit on
+both clocks, allowing for independent microsecond truncation. A first
+signal of SIGKILL refers to the same attempt and return as escalation.
+`elapsedMs` measures leader exit from the later release endpoint.
+
 ## Synthetic checks
 
 From the checkout root, with Python 3.10+:
