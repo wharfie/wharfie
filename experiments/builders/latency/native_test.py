@@ -183,6 +183,31 @@ class RegisteredTrials(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unrelated bill'):
             n.report(self.trials, dict(cold=bill))
 
+    def test_observed_charges_survive_failure_before_the_first_useful_edit(self):
+        trial = dict(self.cold, complete=False, edits=[])
+        bill = invoice(trial)
+        bill['totalComputeMicros'] = sum(bill['wasteMicros'].values())
+        with tempfile.TemporaryDirectory() as root:
+            bound = n.bind(trial, Path(root))
+        result = n.report([bound], dict(cold=bill))
+        self.assertEqual(result['qualification'], 'pending')
+        mode = result['modes']['cold']
+        self.assertEqual(mode['samples'], 0)
+        self.assertEqual(mode['computeMicros']['total'], 240_000)
+        self.assertIsNone(mode['computeMicrosPerUsefulEdit'])
+        self.assertIsNone(mode['targets'])
+        with self.assertRaisesRegex(ValueError, 'trial size'):
+            n.validate(dict(bound, complete=True))
+
+    def test_independent_native_only_costs_are_visible_without_dispatcher_credit(self):
+        trial = dict(self.cold, driver='native')
+        result = n.report([trial], dict(cold=invoice(trial)), self.local)
+        self.assertEqual(result['qualification'], 'pending')
+        mode = result['modes']['cold']
+        self.assertEqual(mode['computeMicros']['total'], 1_200_000)
+        self.assertIsNone(mode['computeMicrosPerUsefulEdit'])
+        self.assertIsNone(mode['targets'])
+
     def test_overlapping_dispatcher_windows_do_not_prove_parallel_cargo(self):
         for row in self.cold['edits']:
             if row['tree'] == 1 and row['edit'] >= 2:
@@ -234,9 +259,13 @@ class RegisteredTrials(unittest.TestCase):
             spans = list(trace['spans'])
             spans.remove(next(span for span in spans if span[0] == label))
             with self.subTest(op=op, label=label), patch.dict(trace, spans=spans):
-                self.assertEqual(self.report()['qualification'], 'pending')
+                report = self.report()
+                self.assertEqual(report['qualification'], 'pending')
+                self.assertIsNone(report['modes']['cold']['targets']['compute'])
         del row['native']['childCpuUs']
-        self.assertEqual(self.report()['qualification'], 'pending')
+        report = self.report()
+        self.assertEqual(report['qualification'], 'pending')
+        self.assertIsNone(report['modes']['cold']['targets']['cpu'])
         row['native']['childCpuUs'] = row['native']['cpuUs'] + 1
         with self.assertRaisesRegex(ValueError, 'child CPU'):
             self.report()

@@ -49,6 +49,12 @@ def fields(value, allowed):
     require(isinstance(value, dict) and value.keys() <= set(allowed.split()), 'unexpected evidence fields')
 
 
+def trial_size(trial):
+    rows = trial['edits']
+    require(isinstance(rows, list) and len(rows) <= 404 and (rows or trial['complete'] is False),
+            'invalid trial size')
+
+
 def exportable(trial):
     fields(trial, 'kind schemaVersion mode environment driver machine worker client registrationDigest '
                   'placement slots seed image project qualification complete edits')
@@ -98,7 +104,7 @@ def exportable(trial):
 def bind(trial, state, worker=None):
     """On the analysis machine, join only sidecars, never source or raw event logs."""
     version(trial, TRIAL)
-    require(0 < len(trial['edits']) <= 404, 'invalid trial size')
+    trial_size(trial)
     if worker:
         private(worker)
     # A later preview of the same approval replaces the plan sidecar. A
@@ -397,7 +403,7 @@ def validate(trial):
         qualification['seed'] = trial['seed']
     require(trial['qualification'] == qualification, 'missing matching offline qualification')
     rows = trial['edits']
-    require(0 < len(rows) <= 404, 'invalid trial size')
+    trial_size(trial)
     # A supplied bound file is still evidence, not a trusted validation
     # result. Apply the same sidecar and label rules as a directory join.
     exportable(trial)
@@ -572,7 +578,7 @@ def report(trials, bills=None, baseline=None):
                       warm=summarize(warm), warmCargoOverlaps=warm_cargo_overlaps(trial['edits']), targets=None)
         result['modes'][mode] = detail
         complete = paired(trial)
-        if trial['environment'] != 'independent-host' or trial['driver'] != 'marginal':
+        if trial['environment'] != 'independent-host':
             ready = False
             continue
         # Missing clocks or an incomplete sequence cannot erase a bill.
@@ -584,17 +590,18 @@ def report(trials, bills=None, baseline=None):
             total=total, useful=sum(bill['computeMicros'].values()), **bill['wasteMicros'])
         detail['otherMicros'] = bill.get('otherMicros') if bill else None
         detail['computeMicrosPerUsefulEdit'] = None
-        if not complete or not detail['warmCargoOverlaps']:
+        if trial['driver'] != 'marginal' or not complete or not detail['warmCargoOverlaps']:
             ready = False
             continue
         local, matched = reference(trial, baseline)
         detail['baseline'] = sha(encode_sorted(baseline)) if baseline else None
         remote = (sum(r['cpuUs'] for r in warm.values())
-                  if all(r.get('cpuUs') for r in warm.values()) else None)
-        # Keep the observed allocation, but do not count an unverified or
-        # undelivered diagnostic as a useful edit, including the initial pair.
+                  if detail['warm']['cpuUs'] and detail['warm']['nativeCpuUs'] else None)
+        # A direct check can have the same digest as a preview. Without
+        # explicit approval and a measured snapshot it cannot earn credit.
         priced = total is not None and matched and all(
-            detail[cohort]['diagnosticUs'] is not None for cohort in ('initial', 'warm'))
+            detail[cohort][field] is not None for cohort in ('initial', 'warm')
+            for field in ('planUs', 'approvalUs', 'captureStageUs', 'diagnosticUs'))
         detail['computeMicrosPerUsefulEdit'] = total / len(cells) if priced else None
         detail['meanWarmCpuUs'] = remote / len(warm) if remote else None
         detail['meanLimitedLocalCpuUs'] = local / len(warm) if local else None

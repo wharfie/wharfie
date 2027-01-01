@@ -193,10 +193,14 @@ For an independently observed reference and charges, add `--baseline FILE`,
   equal `totalComputeMicros` in millionths of a dollar. Report separately
   observed `storage`, `network` and `logs` in `otherMicros`; omit the object
   when unknown. A rate, quota reservation or estimate is not a bill.
-  The report retains the bound allocation even if a missing clock or
-  incomplete sequence prevents qualifying the trial. Cost per useful edit
-  and its target require matching diagnostic identities and delivery times
-  for all broken edits, including the initial pair.
+  The report retains the bound allocation for independent hosts even for
+  native-only or interrupted trials. If the first launch failed before
+  any useful edit, use `complete: false`, `edits: []`, `computeMicros: {}`
+  and allocate the full bill to waste. Cost per useful edit and its target
+  require measured previews, explicit approvals and staging for every edit,
+  plus matching diagnostic identities and delivery times for all broken
+  edits, including the initial pair. The CPU target requires attributed
+  native resource observations for every warm edit.
 
 Targets: warm p90 diagnostic ≤5 s, completion ≤10 s, warm CPU reduction
 ≥80%, and total observed compute ≤$0.05 per useful edit including the
