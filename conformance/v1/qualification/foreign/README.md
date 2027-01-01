@@ -85,7 +85,7 @@ four driver executions, candidate provenance and result aggregation in #500.
   on the binding leaf to `0`, plus Rust's external copy. Independently
   decode the changed binding and recheck the original admission.
 * `partial-marker`: start again from the original bytes. For
-  [`rust-portable-1` (102)](https://github.com/wharfie/wharfie/blob/a345a4b2/sdk/rust/resident/src/ledger/portable/root.rs)
+  [`rust-portable-1` (103)](https://github.com/wharfie/wharfie/blob/2f658c48b7cebcd1e6fcb10815fb0bae5258570e/sdk/rust/resident/src/ledger/portable/root.rs)
   truncate only `portable-rust/binding` inside `"ready"`. For
   [`blood.m1.2` (2)](https://github.com/wharfie/wharfie/blob/1d555623/engines/blood/ledger/lib/schema.blood)
   and [`blood.m1.3` (3)](https://github.com/wharfie/wharfie/blob/d2faf42b/engines/blood/transitions/lib/profile.blood)
