@@ -508,6 +508,16 @@ def guard():
         if stream.read(1) != b"R":
             return
         env = {"WHARFIE_NATIVE_MODE": "activity", setting: os.environ[setting]}
+        if FAULT == "preconnected-effect":
+            sink = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sink.bind(str(root / "effect.sock"))
+            sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sender.connect(str(root / "effect.sock"))
+            (root / "effect.sock").unlink()
+        if FAULT == "local-effect":
+            sender, sink = socket.socketpair()
+        if FAULT == "preopened-effect":
+            record = (root / "private-record").open("xb", buffering=0)
         deadline = time.monotonic() + (1 if FAULT == "early-watchdog" else 60)
         child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=sp.PIPE,
                           stdout=sp.PIPE, stderr=sp.DEVNULL)
@@ -553,6 +563,16 @@ def guard():
                         if FAULT == "external-effect" and not terminal:
                             with socket.socket(socket.AF_UNIX) as external:
                                 external.connect_ex(str(root / "absent-service"))
+                        if FAULT in ("preconnected-effect", "local-effect") and not terminal:
+                            with sender.dup() as alias:
+                                os.write(alias.fileno(), b"effect-1")
+                        if FAULT == "preopened-effect" and not terminal:
+                            record.write(b"effect-1")
+                            record.close()
+                            (root / "private-record").unlink()
+                        if FAULT == "private-effect" and not terminal:
+                            (root / "private-record").write_bytes(b"effect-1")
+                            (root / "private-record").unlink()
                         if FAULT == "replied-effect" and not terminal:
                             # A forbidden extra host frame. Even if the leader
                             # already exited, the external reader sees it.
@@ -645,7 +665,7 @@ def perform(epoch, session, i, firing=None, poll=None):
         pipe.close()
         guard_process.wait(timeout=5)
         fail(6, fault or "INTEGRITY")
-    token = secrets.token_hex(32)
+    token = "ab"*32 if FAULT == "reuse-verify-fence" and i == 2 else secrets.token_hex(32)
     with writer() as db:
         run = owner(db, epoch)
         if firing is not None:

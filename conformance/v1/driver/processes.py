@@ -302,26 +302,125 @@ def unresolved(*forbidden, rule):
     return EntryAudit((2, 4, 6, 21, 80, 81, 89, 257, 262, 267, 269, 332, 437, 439), check)
 
 
-def no_requests(observer):
-    # No external services in the ordinary component trial. Local guard
-    # pipes/socketpairs are internal; an outbound connection is not.
-    def check(pid, number, args):
-        if number in (425, 426, 427):
+class NoRequests(EntryAudit):
+    """Audit destinations, including channels opened before the request."""
+
+    WRITES = (1, 18, 20, 44, 46, 77, 296, 307, 328)
+
+    def __init__(self, observer, root):
+        self.observer = observer
+        self.root = str(root) + "/"
+        self.store = set()
+        self.pairs = {}
+        self.transcript = None
+        self.created = set()
+        super().__init__((*self.WRITES, 2, 9, 40, 41, 42, 53, 56, 57, 58, 76, 85, 206, 257,
+                          275, 276, 278, 326, 425, 426, 427, 435, 437), self.observe)
+
+    def pair(self, pid, address):
+        # A connected fd is not evidence of a local socketpair. Bind both
+        # returned kernel objects before the creating task can close either.
+        def returned(result):
+            if result == 0:
+                fds = struct.unpack("ii", sample(pid, address, 8))
+                a, b = (os.readlink(f"/proc/{pid}/fd/{n}") for n in fds)
+                self.pairs.update({a: b, b: a})
+
+        require(pid not in self.observer.io_stops, "effect-channel")
+        self.observer.io_stops[pid] = returned
+
+    def internal(self, pid, name, app):
+        other = self.observer.caller(app.parent) if thread_group(pid) == app.parent else app.parent
+        peer = self.pairs.get(name) if name.startswith("socket:") else name
+        if not peer:
+            return False
+        for path in Path(f"/proc/{other}/fd").iterdir():
+            with suppress(FileNotFoundError):
+                if os.readlink(path) == peer:
+                    return True
+        return False
+
+    def observe(self, pid, number, args):
+        obs = self.observer
+        if number in (206, 425, 426, 427):
             raise Violation("unobserved-effect-io")
-        if not observer.apps:
-            # The runtime may consult local services before activity exec.
+        if number == 53:
+            self.pair(pid, args[3])
             return
-        if number == 41:  # socket
+        if number == 9:  # only shared writable file mappings can publish
+            if not (args[2] & 2 and args[3] & 1) or args[3] & 32:
+                return
+        if not obs.apps:
+            # Learn store write destinations during acquisition/claim/start,
+            # never from an open alone. Runtime service lookups may precede exec.
+            if number in self.WRITES or number == 9:
+                fd = args[4 if number == 9 else 0]
+                name = os.readlink(f"/proc/{pid}/fd/{fd}")
+                if name.startswith(self.root) and thread_group(pid) == obs.caller(pid):
+                    self.store.add(name)
+            return
+
+        app, = obs.apps
+        if number in (56, 57, 58, 435):
+            flags = args[0] if number == 56 else 0
+            if number == 435:
+                flags, = struct.unpack("Q", sample(pid, args[0], 8))
+            require(flags & 0x10000, "effect-dispatch")  # threads only
+            return
+        if number == 41:
             require(args[0] == socket.AF_UNIX, "effect-request-socket")
-        if number == 42 or number == 44 and args[4]:  # connect or addressed sendto
+            return
+        if number == 42 or number == 44 and args[4]:
             raise Violation("effect-external-request")
-        if number in (46, 307):  # sendmsg, sendmmsg: require null msg_name
+        if number in (46, 307):
             count = 1 if number == 46 else args[2]
             require(count <= 1024, "effect-message-count")
             for i in range(count):
                 require(sample(pid, args[1]+64*i, 8) == bytes(8), "effect-external-request")
+        if number in (2, 76, 85, 257, 437):  # open*, truncate, creat
+            if number in (2, 257, 437):
+                flags = args[1 if number == 2 else 2]
+                if number == 437:
+                    flags, = struct.unpack("Q", sample(pid, flags, 8))
+                if not flags & (os.O_CREAT | os.O_TRUNC):
+                    return
+            name = lookup(pid, number, args)
+            if thread_group(pid) == app.parent and name.startswith(self.root):
+                self.created.add(name)
+            else:
+                require(name in self.store, "effect-private-file")
+            return
+        require(number in self.WRITES or number == 9, "unobserved-effect-io")
+        fd = args[4 if number == 9 else 0]
+        path = f"/proc/{pid}/fd/{fd}"
+        name = os.readlink(path)
+        if name == "/dev/null":
+            return
+        leader = thread_group(pid)
+        if leader == app.pid:
+            require(fd == 1 or name in {str(obs.witness / k) for k in
+                    ("init", "entries", "wire", "synced")}, "effect-witness-write")
+            return
+        if name.startswith(("socket:", "pipe:")):
+            if name == os.readlink(f"/proc/self/fd/{obs.inputs[app.pid]}"):
+                return  # checked byte-for-byte through EOF
+            require(self.internal(pid, name, app), "effect-external-request")
+            return
+        if leader == app.parent and name.startswith(self.root):
+            # Pin even a transient which the supervisor unlinks immediately.
+            if self.transcript is None:
+                self.transcript = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                obs.retained.append(self.transcript)
+            require(os.path.samestat(os.stat(path), os.fstat(self.transcript)), "effect-private-file")
+            self.created.discard(name)
+        else:
+            require(name in self.store, "effect-private-file")
 
-    return EntryAudit((41, 42, 44, 46, 307, 425, 426, 427), check)
+    def finish(self):
+        require(not self.created, "effect-private-file")
+        if self.transcript is not None:
+            wire = (self.observer.witness / "wire").read_bytes()
+            require(os.pread(self.transcript, len(wire)+1, 0) == wire, "effect-private-file")
 
 
 SIGNAL_CALLS = (62, 200, 234, 424)
@@ -509,6 +608,7 @@ class Observer:
         self.first_write = {}
         self.watch_input = False
         self.inputs = {}
+        self.retained = []
         self.input_fd = None
 
     def expect_stdout(self, role, raw):
@@ -896,6 +996,9 @@ class Observer:
         for fd in self.inputs.values():
             os.close(fd)
         self.inputs.clear()
+        for fd in self.retained:
+            os.close(fd)
+        self.retained.clear()
         self.input_fd = None
         commands = list(self.commands.values())
         for cmd in commands:

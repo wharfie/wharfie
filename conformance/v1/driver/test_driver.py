@@ -292,7 +292,12 @@ class Judge(unittest.TestCase):
                     self.assertEqual(t.history.current["status"], "UNCERTAIN")
                     if name == "effect-request-failed":
                         self.assertEqual(t.observer.writes, [(489, 489)])
-            for fault, rule in [("replied-effect", "host-reply"), ("external-effect", "effect-external-request")]:
+            for fault, rule in [("replied-effect", "host-reply"),
+                                ("external-effect", "effect-external-request"),
+                                ("preconnected-effect", "effect-external-request"),
+                                ("local-effect", "effect-external-request"),
+                                ("private-effect", "effect-private-file"),
+                                ("preopened-effect", "effect-private-file")]:
                 with self.subTest(name=name, fault=fault), peer(options, fault) as cfg, \
                         tempfile.TemporaryDirectory() as directory:
                     faulty = variant(cfg, Path(directory), name)

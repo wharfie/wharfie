@@ -33,9 +33,11 @@ condition; each is copied before probing. `contender` describes the other
 real engine in the same build mode: `engine`, `schema`, `program`,
 `reader`, `loaderLock`, `runtimeLock` and instrumented-only `verifier`.
 Use absolute file paths. The driver stages a separate program and the same
-witness. It queues both submitters on the root directory's `flock` in
-observed order, then releases its own lock. Repeat with the other engine
-as subject for the opposite winner. Missing inputs leave explicit missing
+witness. The joint first-use proof (`CUTS.md`) requires the subject asleep
+on the driver's root-directory lock while the contender's original `flock`
+is held at entry. Once the subject owns the lock, observe the contender
+asleep on that lock before publication. Repeat with the other engine as
+subject for the opposite winner. No FIFO assumption. Missing inputs leave explicit missing
 cells and a failing exit; development without the counterpart cannot
 produce a complete engine result.
 
@@ -206,6 +208,10 @@ and checks the final channel contents. On both ordinary-mode effect
 trials the writer emits both frames in one write, closes and exits 0.
 Reject immediately, send nothing, and finish shutdown within the original
 five seconds, preserving all bytes, EOF and the specified exit.
+The engine's own integration tests must also keep a sender open after
+the invalid request alone. Check that shutdown starts without a second
+frame or EOF, within the same five-second cleanup limit. The two prescribed
+pairs exit naturally and cannot by themselves prove this separate property.
 
 [Contract revision handoff](https://github.com/wharfie/wharfie/issues/491#issuecomment-8284990589):
 include `startDigest` and `settlement` in **every** exported attempt, null

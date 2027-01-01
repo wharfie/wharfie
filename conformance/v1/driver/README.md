@@ -109,6 +109,14 @@ and observes the locked native writer's fd 1 writes on wire probes. At
 syscall exit it compares the accepted part of each test output buffer
 directly against the independent recipe. Both `effect-request` and
 `effect-request-failed` require one accepted write of the entire pair.
+After activity exec the effect probes audit outbound calls and write
+destinations, including previously opened fds and aliases. Local socket
+traffic requires an observed socketpair and the opposite endpoint in the
+other supervisor process. Check worker store writes against destinations
+observed during admission to execution. Pin the guard's private transcript
+through unlink and compare it with actual wire bytes. A second private
+record, even one immediately discarded, fails. The engine-specific
+held-open shutdown check is separate from these natural exits.
 For pipe stdout an `O_PATH` handle pins the inode without keeping a
 reader or writer open. After group exit the observer checks for residual
 bytes and requires EOF; a retained writer fails even if the leader exited.

@@ -11,7 +11,7 @@ import time
 from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, actions, canonical, fingerprint, frames,
                       measured, packed, require, same, sha)
 from oracle import History, wire_bytes
-from processes import MODE, SETTING, MapperTimeout, no_requests, traced_child, until, wall
+from processes import MODE, SETTING, MapperTimeout, NoRequests, traced_child, until, wall
 from schedules import completion, waiting
 from trial import HISTORY, NEGATIVE, build, contents, fresh
 
@@ -211,7 +211,8 @@ def hostile(t):
     failed = name in ("failed", "protocol-failed")
     t.history.live_failure = not failed
     t.history.variant = name
-    worker = t.acquire(audit=no_requests(t.observer) if t.observer.watch_input else None)
+    effects = NoRequests(t.observer, t.root) if t.observer.watch_input else None
+    worker = t.acquire(audit=effects)
     target = "FAILED" if failed else "UNCERTAIN"
     result = t.progress(target, until())
     t.interruption = "wire"
@@ -241,6 +242,8 @@ def hostile(t):
     t.mark("inspect-failed" if failed else "inspect-blocked", bytes=len(expected), exit=code)
     t.output()
     t.drain(worker)
+    if effects:
+        effects.finish()
     t.inspect()
     t.mark("inspect-idle")
     same(t.actions, actions(recipe["actions"]), "fault-wire-order")
