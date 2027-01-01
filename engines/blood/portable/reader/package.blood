@@ -1,0 +1,9 @@
+Package {
+    name: "reader"
+    entry: "reader.main"
+    deps: [
+        Dep { name: "stage", allow_ffi: true },
+        Dep { name: "roles", allow_ffi: true },
+        Dep { name: "ledger", allow_ffi: true }
+    ]
+}
