@@ -15,10 +15,10 @@ Review each implementation against the same pinned case bundle.
 
 | Task | Owner | Depends on | Review unit | Done when |
 | --- | --- | --- | --- | --- |
-| 01 [#484](https://github.com/wharfie/wharfie/issues/484) | Contract | — | Commit `conformance/v1/` draft schemas, profile registry, repository guardrails and `timer-replay-01` below. | Every observation in this slice has an expected value or predicate. Invalid values are raw bytes. Every deferred decision has a blocking case ID. |
+| 01 [#484](https://github.com/wharfie/wharfie/issues/484) | Contract | — | Commit `conformance/v1/` draft schemas, profile registry, repository guardrails and `timer-replay-01` below. Define the [verification-only request and result schemas](#evidence-verifier-controls), including acceptance and a named `foreign-attempt` rejection. | Every observation in this slice has an expected value or predicate. Invalid values are raw bytes. Every deferred decision has a blocking case ID. |
 | 02 [#486](https://github.com/wharfie/wharfie/issues/486) | Blood | — | Pin and verify the compiler and upstream SQLite, compile on a GitHub Linux runner, link a minimal Blood-only host and exercise SQLite from two processes. | Terminate around a transaction, reopen, prove old-or-new state, contender exclusion, busy timeout and stale epoch rejection. Capture actual compiler, library and target metadata. |
 | 03 [#488](https://github.com/wharfie/wharfie/issues/488) | Blood | 02 toolchain pin | Prove supervision separately: child plus helper, partial framed I/O, bounded reads, cooperative cancel, stuck child, parent death and guard cleanup. | No inherited operator secrets, no orphan in the supervised group and no success inferred from a kill. Provide a reproducible blocker for any unsupported primitive. |
-| 04 [#491](https://github.com/wharfie/wharfie/issues/491) | Harness | 01 | Add a standalone driver, correct and deliberately faulty command peers, plus a small external mapper and handler with an independent entry journal. | Accept valid histories. Detect duplicate physical entries even with a perfect final reply, reset timers, forged replay flags and two peers returning the same incorrect result. |
+| 04 [#491](https://github.com/wharfie/wharfie/issues/491) | Harness | 01 | Add a standalone driver, correct and deliberately faulty command peers, plus a small external mapper and handler with an independent entry journal. Exercise both [verifier controls](#evidence-verifier-controls) with a correct peer and accept-all and reject-all mutants. | Accept valid histories and the correct verifier. Fail the accept-all mutant on the mismatch and the reject-all mutant on the match. Detect duplicate physical entries even with a perfect final reply, reset timers, forged replay flags and two peers returning the same incorrect result. |
 | 05 [#493](https://github.com/wharfie/wharfie/issues/493) | Rust | 04 | Adapt the resident's program launch and guard behind `Host`/`Runner`/`Launch`. Add portable commands and a read-only history exporter for tests. | Pass `timer-replay-01`, its negative cases and both [verifier controls](#evidence-verifier-controls) with the production scheduler, fencing and persistence. Existing Rust consumer and identity jobs still pass. |
 | 06 [#492](https://github.com/wharfie/wharfie/issues/492) | Blood | 01, 02 | Implement validated descriptor, revision and request identities, root ownership, transactional run history, cursor and indexed work in Blood. | Concurrent starts give one durable request; a changed request conflicts. Stale epochs and wrong roots fail. An interrupted commit cannot expose a partial run. |
 | 07 [#496](https://github.com/wharfie/wharfie/issues/496) | Blood | 03, 04, 06 | Implement claim, start, supervisor, completion, timer, explicit takeover, operator and test history exporter in Blood. | Pass the same fixtures and both [verifier controls](#evidence-verifier-controls) without loading a Rust/Node coordinator. A lost started attempt with no evidence blocks. |
@@ -59,7 +59,7 @@ recipe, target, result and smallest failure in GitHub Actions.
 | Bindings | Use C only for library calls and narrow OS wrappers. Test buffer lifetime, nulls, embedded NULs, partial I/O, error propagation, clock and integer limits. Inspect the link map and shim: ownership, retries, timeouts, SQL transitions and recovery belong in Blood. |
 | Storage | Verify actual sync and journal settings, read-only open, bounded lock waits, transactional epoch comparison with the mutation, and backup/reopen. Race two writers and kill one on both sides of commit, ten trials per cut. Every trial must retain exactly the permitted prefix. |
 | Supervision | Start trusted guard before release. Test private scratch, descriptor inheritance, restricted environment, pipes and regular files, group signals and reaping. Kill the owner with an incomplete frame, a cooperative child and an unresponsive child with a helper. Never resend a possibly delivered frame. |
-| Guard after owner death | Let an already released attempt finish under supervision. Enforce the original deadline or a subsequent cancellation, bound forced cleanup and retain evidence without granting the guard commit authority. Prove that an unconfirmed exit blocks reconciliation. |
+| Guard after owner death | Let an already released attempt finish under supervision. Enforce the original deadline or a subsequent cancellation, bound forced cleanup and retain evidence without granting the guard commit authority. Demonstrate that otherwise valid evidence cannot be accepted for reconciliation while the runner's or any supervised helper's exit is unconfirmed. Test this predicate directly; the probe needs no M2 settlement command. |
 
 Require all probes before task 07. Repeat per new compiler, SQLite build and
 target. A missing primitive needs an upstream fix, a reviewed thin binding or
@@ -116,14 +116,27 @@ are not a general exactly-once claim.
 
 ### Evidence verifier controls
 
-On each engine, exercise the same engine evidence verifier twice:
+In test builds only, copy the exact bytes of the engine-written transcript
+for the successful `capture` attempt once complete and **before normal
+cleanup**. In Rust the [scheduler](../../sdk/rust/resident/src/scheduler.rs)
+calls `runner.committed` immediately after commit and the
+[native runner](../../sdk/rust/resident/src/native.rs) removes the `.frames`
+file. Let cleanup proceed normally. Fail the test on missing, partial or
+oversized capture. Never reconstruct the transcript from the ledger, entry
+journal or expected data.
+
+Keep one bounded copy in private test storage, out of logs and published
+artifacts. Delete it after the controls. Release builds must retain their
+existing cleanup, retention and disclosure behavior without a capture hook.
+
+On each engine, exercise the same engine evidence verifier twice with that copy:
 
 1. **Match:** take the separate successful `capture` attempt from the timer
    case. Require acceptance of its complete, ordered transcript through the
    verified terminal against its own exact committed start, attempt ID and
    fence, with the runner and all supervised helpers confirmed stopped.
 2. **Mismatch:** present that same transcript against the lost attempt's
-   start. Require rejection specifically for the foreign attempt binding.
+   start. Require the named `foreign-attempt` rejection for the binding mismatch.
    Verify that the lost invocation remains `UNCERTAIN` and its run `BLOCKED`,
    with no outcome, successor or repeat entry.
 
