@@ -181,6 +181,11 @@ after `after-fire` to distinguish fire alone, fire with a claim, and fire
 with STARTED. Check the separate unreleased copy's head-3 reads around
 the physical mutation even when the completed copy passed.
 
+In the three verifier catches, the lost trial must retain both stable
+head-4 reads for each call, including the call whose verdict fails.
+Only earlier successful calls have proof marks. `mixed-admission` instead
+fails at the winner check, before any admission checkpoint.
+
 ## Synthetic checks
 
 From the checkout root, with Python 3.10+:

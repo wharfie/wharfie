@@ -1058,13 +1058,26 @@ def interrupted(report, replay, change, leg, lost):
     cuts = []
     if lost is not None:
         recovery(order, case, trial)
+        # The innermost trial records its stable read before and after
+        # *every* verifier call. Only a successful verdict adds a mark.
+        tail = []
         for proof in proofs[:first_bad]:
             order.expect(proof, dict(assertion=report.timer["verification"][proof]["assertion"]))
+            tail.extend(["checkpoint", "checkpoint", proof])
+        tail.extend(["checkpoint", "checkpoint"])
+        start = len(lost["order"])
+        same(order.names[start:], tail, "verifier-calls")
+        for event in order.records[start:]:
+            if event["action"] == "checkpoint":
+                same([event["head"], event["entries"]], [4, 1], "verifier-store")
     elif change == "mixed-admission":
         cuts = [("peer-mapped", None)]*2
+        same(order.names, ["fresh", "@peer-mapped", "@peer-mapped", "race-P-Q"], "mixed-admission")
         order.expect("race-P-Q", dict(winner=0, mapped=2))
     elif change == "same-wrong-answer":
         cuts = timer_evidence(order, case, trial, report.mode, 2000)
+        order.checkpoint("await-terminal", -1, (8,))
+        require(order.entries[-1] == 2 and order.names[-1] == "await-terminal", "interrupted-output")
     elif change in ("swapped-history", "wrong-cut"):
         # STARTED must validate before dispatch; a malformed hit is never logged.
         order.capture_prefix(["dispatch"] if change == "wrong-cut" else [])

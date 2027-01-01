@@ -414,8 +414,11 @@ def failure(change, original, timer):
     """Record exactly the interrupted prefix, including successful earlier verifier calls."""
     order, actions = deepcopy(original["order"]), original["actions"].copy()
     if original["case"] == "lost-start-01":
-        for name in {"accept-all": ["matching-proof"], "reject-all": [],
-                     "attempt-id-only": ["matching-proof", "foreign-proof"]}[change]:
+        for name in ("matching-proof", "foreign-proof", "fence-proof"):
+            for _ in range(2):
+                order.append(dict(action="checkpoint", ms=len(order), head=4, entries=1, epoch=4))
+            if timer["verification"][name]["mutant"] == change:
+                break
             actions.append(name)
             order.append(dict(action=name, ms=len(order), assertion=timer["verification"][name]["assertion"]))
     else:
@@ -1013,6 +1016,27 @@ class Receipts(unittest.TestCase):
             item(order, action="schedule-bracket").update(fields)
             with self.subTest(change=change), self.assertRaises(Rejected):
                 receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
+
+    def test_interrupted_calls_need_the_actual_failure_boundary(self):
+        for change in ("reject-all", "accept-all", "attempt-id-only"):
+            for mutation in ("missing", "advanced", "empty"):
+                rows = deepcopy(self.judge)
+                order = item(rows, change=change)["replay"]["order"]
+                self.assertEqual([r["action"] for r in order[-2:]], ["checkpoint"] * 2)
+                if mutation == "missing":
+                    order.pop()
+                elif mutation == "advanced":
+                    order[-1]["head"] = 5
+                else:
+                    order[-1]["entries"] = 0
+                with self.subTest(change=change, mutation=mutation), self.assertRaises(Rejected):
+                    receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
+
+        rows = deepcopy(self.judge)
+        order = item(rows, change="mixed-admission")["replay"]["order"]
+        order.append(dict(action="checkpoint", ms=order[-1]["ms"], head=1, entries=0, epoch=1))
+        with self.assertRaisesRegex(Rejected, "mixed-admission"):
+            receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
 
     def test_private_and_public_capture_failures_have_distinct_prefixes(self):
         rows = deepcopy(self.judge)
