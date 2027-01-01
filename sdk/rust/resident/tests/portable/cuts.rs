@@ -645,6 +645,84 @@ fn a_substitution_in_guard_resolution_is_distinct_from_a_lost_guard() -> Result<
 
 #[test]
 #[ignore = "requires the hosted native witness"]
+fn descriptor_exhaustion_during_resolution_or_recheck_is_host_io() -> Result<()> {
+    for boundary in ["guard-before-paths", "prepared"] {
+        let t = Trial::new()?;
+        let root = t.root(boundary)?;
+        t.start(&root)?;
+        let before = t.read(&root)?;
+        let key = if boundary == "prepared" {
+            key(&before["runs"][0], "pre-start-01", boundary, 2)
+        } else {
+            key(&Value::Null, "pre-start-01", boundary, 0)
+        };
+        let (mut socket, peer) = arm(None, std::slice::from_ref(&key))?;
+        let owner = t.worker(&root, None, Some(&peer))?;
+        ensure!(receive(&mut socket)?["hit"] == key);
+        let guard = child_of(owner.0.id())?;
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the test owns this waiting child; no output buffer.
+        let rc = unsafe {
+            libc::prlimit(
+                guard.try_into()?,
+                libc::RLIMIT_NOFILE,
+                &limit,
+                std::ptr::null_mut(),
+            )
+        };
+        ensure!(rc == 0, "prlimit: {}", io::Error::last_os_error());
+        send(&mut socket, &json!({"clockUnixMs":null}))?;
+        exited(owner, 6, "IO\n")?;
+        gone(guard)?;
+        let state = t.read(&root)?;
+        ensure!(state["runs"] == before["runs"] && state["work"] == before["work"]);
+        ensure!(fs::read(t.stage.path().join("witness/init"))?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn a_guard_that_dies_after_its_ack_cannot_authorize_claim_or_start() -> Result<()> {
+    for occurrence in [1, 2] {
+        let t = Trial::new()?;
+        let root = t.root("dead-after-ack")?;
+        t.start(&root)?;
+        let mut cut = key(&Value::Null, "pre-start-01", "guard-acknowledged", 0);
+        cut["occurrence"] = json!(occurrence);
+        let (mut socket, peer) = arm(None, std::slice::from_ref(&cut))?;
+        let owner = t.worker(&root, None, Some(&peer))?;
+        ensure!(receive(&mut socket)?["hit"] == cut);
+        let guard = child_of(owner.0.id())?;
+        signal(guard, rustix::process::Signal::KILL)?;
+        let start = Instant::now();
+        while !fs::read_to_string(format!("/proc/{guard}/stat"))?.contains(") Z ") {
+            ensure!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        send(&mut socket, &json!({"clockUnixMs":null}))?;
+        exited(owner, 6, "IO\n")?;
+        gone(guard)?;
+        let state = t.read(&root)?;
+        let run = &state["runs"][0];
+        ensure!(state["authority"]["state"] == "ACTIVE");
+        ensure!(run["cursor"]["current"]["status"] == "READY");
+        if occurrence == 1 {
+            ensure!(run["head"] == 1 && run["attempts"] == json!([]));
+        } else {
+            ensure!(run["head"] == 3 && run["events"][2]["body"]["started"] == false);
+            ensure!(run["attempts"][0]["startDigest"].is_null());
+        }
+        ensure!(fs::read(t.stage.path().join("witness/init"))?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
 fn preparation_failure_and_substitution_leave_the_acquired_ready_head() -> Result<()> {
     let t = Trial::new()?;
     let handler = t.stage.path().join("handler");

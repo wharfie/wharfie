@@ -82,8 +82,7 @@ impl Host for Application {
             bail!(Refusal::Unsupported)
         };
         self.stage.descriptor.definition(&self.workflow)?;
-        self.stage.recheck().context(Refusal::Integrity)?;
-        let input = guard::mapper(&self.stage, &args).context(Refusal::Mapper)?;
+        let input = guard::mapper(&self.stage, &args)?;
         self.stage.descriptor.request(name, &self.workflow, input)
     }
 

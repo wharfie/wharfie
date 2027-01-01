@@ -416,8 +416,22 @@ fn transfer(
 pub(crate) fn mapper(stage: &Stage, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Value> {
     let mut cmd = stage.command("mapper")?;
     cmd.args(args);
-    let (raw, _) = Pipes::new(cmd, false)?.run(None)?;
-    let mut reader = raw.as_slice();
+    let (raw, _) = Pipes::new(cmd, false)?.run(None).map_err(mapper_error)?;
+    mapper_reply(&raw, args).context(Refusal::Mapper)
+}
+
+fn mapper_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<Refusal>() {
+        error
+    } else if error.is::<io::Error>() || error.is::<rustix::io::Errno>() {
+        error.context(Refusal::Io)
+    } else {
+        error.context(Refusal::Mapper)
+    }
+}
+
+fn mapper_reply(raw: &[u8], args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Value> {
+    let mut reader = raw;
     let reply = codec::parse(&codec::read(&mut reader, MAX_BYTES)?)?;
     let [path] = args else {
         bail!("expected one path")
@@ -451,6 +465,10 @@ fn synchronize(channel: &mut UnixStream, child: &Child) -> Result<()> {
 }
 
 fn acknowledge(mut channel: &UnixStream) -> Result<()> {
+    read_ack(&mut channel)
+}
+
+fn read_ack(channel: &mut impl Read) -> Result<()> {
     let mut reply = [0];
     channel.read_exact(&mut reply)?;
     ensure!(reply != [2], Refusal::Integrity);
@@ -461,7 +479,7 @@ fn acknowledge(mut channel: &UnixStream) -> Result<()> {
 // Preserve a stage refusal even when no paths exist yet, or when a
 // substituted file is put back before the owner sees the guard exit.
 // Host and transport failures instead close the channel without an ACK.
-fn ready<T>(channel: &mut UnixStream, result: Result<T>) -> Result<T> {
+fn ready<T>(channel: &mut impl Write, result: Result<T>) -> Result<T> {
     match result {
         Ok(value) => {
             channel.write_all(&[1])?;
@@ -473,6 +491,58 @@ fn ready<T>(channel: &mut UnixStream, result: Result<T>) -> Result<T> {
             }
             Err(error)
         }
+    }
+}
+
+// The same absolute Linux clock is available on both sides of exec.
+// Neither a new handshake nor a queued success can restart preparation.
+fn monotonic() -> io::Result<Duration> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime fills the supplied timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+}
+
+struct Handshake<'a> {
+    channel: &'a UnixStream,
+    until: Duration,
+}
+
+impl Handshake<'_> {
+    fn left(&self) -> io::Result<Duration> {
+        let left = self.until.saturating_sub(monotonic()?);
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Handshake<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.channel.set_read_timeout(Some(self.left()?))?;
+        let n = self.channel.read(bytes)?;
+        self.left()?;
+        Ok(n)
+    }
+}
+
+impl Write for Handshake<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let timeout = self.left()?.min(GRACE);
+        self.channel.set_write_timeout(Some(timeout))?;
+        let n = self.channel.write(bytes)?;
+        self.left()?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.channel.flush()
     }
 }
 
@@ -488,13 +558,20 @@ fn delivered(channel: &UnixStream) -> Result<()> {
 
 pub(crate) fn guard() -> Result<()> {
     let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    channel.set_read_timeout(Some(PATIENCE))?;
-    channel.set_write_timeout(Some(GRACE))?;
-    acknowledge(&channel)?;
+    // The owner queues the deadline before spawning this trusted process.
+    let mut deadline = [0; 8];
+    channel.set_read_timeout(Some(GRACE))?;
+    channel.read_exact(&mut deadline)?;
+    let mut preparation = Handshake {
+        channel: &channel,
+        until: Duration::from_nanos(u64::from_be_bytes(deadline)),
+    };
+    preparation.write_all(&[1])?;
+    read_ack(&mut preparation)?;
     let (stage, mut cmd) = ready(
-        &mut channel,
+        &mut preparation,
         Stage::resolve(true).and_then(|stage| {
-            let cmd = stage.command("activity").context(Refusal::Integrity)?;
+            let cmd = stage.command("activity")?;
             Ok((stage, cmd))
         }),
     )?;
@@ -514,12 +591,13 @@ pub(crate) fn guard() -> Result<()> {
             .context("invalid temporary name")
     };
     let paths = [name(pipes.scratch.path())?, name(transcript.path())?];
-    codec::write(&mut channel, &serde_json::to_vec(&paths)?)?;
+    codec::write(&mut preparation, &serde_json::to_vec(&paths)?)?;
     for _ in 0..2 {
-        acknowledge(&channel)?;
-        ready(&mut channel, stage.recheck().context(Refusal::Integrity))?;
+        read_ack(&mut preparation)?;
+        ready(&mut preparation, stage.recheck())?;
     }
     channel.set_read_timeout(Some(GRACE))?;
+    channel.set_write_timeout(Some(GRACE))?;
     let body = codec::read(&mut channel, MAX_BYTES)?;
     let start = codec::parse(&body)?;
     let attempt = start["attemptId"].as_str().context("missing attempt ID")?;
@@ -609,6 +687,7 @@ struct Prepared<'a> {
     host: &'a External,
     child: Child,
     gate: Arc<Gate>,
+    prepare_by: Duration,
     cleanup: Option<(PathBuf, PathBuf)>,
     reaped: bool,
 }
@@ -657,6 +736,23 @@ fn reap_adopted() -> Result<bool> {
 }
 
 impl Prepared<'_> {
+    fn prepared(&self) -> Result<()> {
+        // The guard may have died after filling the socket. Its PID is
+        // still waitable; check the actual process as well as the channel.
+        let fd = pidfd_open(Pid::from_child(&self.child), PidfdFlags::empty())?;
+        let mut fds = [
+            PollFd::new(&fd, PollFlags::IN),
+            PollFd::new(&self.gate.channel, PollFlags::empty()),
+        ];
+        ensure!(
+            !self.stopped()
+                && poll(&mut fds, Some(&Timespec::default()))? == 0
+                && monotonic()? < self.prepare_by,
+            Refusal::Io
+        );
+        Ok(())
+    }
+
     fn finish(&mut self, deadline: Instant) -> Result<()> {
         let mut forced = None;
         let status = loop {
@@ -711,15 +807,16 @@ impl Drop for Prepared<'_> {
 
 impl Runner for External {
     fn launch(&self) -> Result<Box<dyn Launch + '_>> {
-        self.stage.recheck().context(Refusal::Integrity)?;
+        let prepare_by = monotonic()? + PATIENCE;
+        self.stage.recheck()?;
         stage::private(Path::new(&self.setting))?;
         stage::private(&self.directory)?;
         Attempts::check_space(&self.directory)?;
         adopt()?;
         let program = Program::open()?;
-        let (channel, peer) = UnixStream::pair()?;
-        channel.set_read_timeout(Some(PATIENCE))?;
-        channel.set_write_timeout(Some(GRACE))?;
+        let (mut channel, peer) = UnixStream::pair()?;
+        let nanos = u64::try_from(prepare_by.as_nanos())?;
+        channel.write_all(&nanos.to_be_bytes())?;
         // The native mode belongs exclusively to application processes.
         // This is an engine re-exec with a private argv[0] and control socket.
         let mut guard = program.command();
@@ -734,11 +831,14 @@ impl Runner for External {
             .stdin(OwnedFd::from(peer))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let child = program.spawn(&mut guard, program.check()?)?;
+        let file = program.check()?;
+        ensure!(monotonic()? < prepare_by, Refusal::Io);
+        let child = program.spawn(&mut guard, file)?;
         drop(guard);
         let mut launch = Prepared {
             host: self,
             child,
+            prepare_by,
             gate: Arc::new(Gate {
                 channel,
                 launched: Mutex::new(None),
@@ -746,11 +846,15 @@ impl Runner for External {
             cleanup: None,
             reaped: false,
         };
+        let mut channel = Handshake {
+            channel: &launch.gate.channel,
+            until: prepare_by,
+        };
+        read_ack(&mut channel)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         crate::portable::control::process("guard-before-paths", 0)?;
-        let mut channel = &launch.gate.channel;
         channel.write_all(&[1])?;
-        acknowledge(channel)?;
+        read_ack(&mut channel)?;
         let [scratch, unused]: [String; 2] =
             serde_json::from_slice(&codec::read(&mut channel, 512)?)?;
         ensure!(
@@ -761,7 +865,7 @@ impl Runner for External {
             "invalid guard paths"
         );
         launch.cleanup = Some((Path::new("/tmp").join(scratch), self.directory.join(unused)));
-        channel.set_read_timeout(Some(GRACE))?;
+        launch.prepared()?;
         *self.handoff.pending.lock().unwrap() = Arc::downgrade(&launch.gate);
         Ok(Box::new(launch))
     }
@@ -804,10 +908,21 @@ fn finished(directory: &Path, fence: &str, mut channel: &UnixStream) -> Result<(
 
 impl Launch for Prepared<'_> {
     fn check_ready(&self) -> Result<()> {
-        self.host.stage.recheck().context(Refusal::Integrity)?;
+        self.host.stage.recheck()?;
         stage::private(Path::new(&self.host.setting))?;
-        (&self.gate.channel).write_all(&[1])?;
-        acknowledge(&self.gate.channel)
+        self.prepared()?;
+        let mut challenge = Handshake {
+            channel: &self.gate.channel,
+            until: self.prepare_by.min(monotonic()? + GRACE),
+        };
+        challenge.write_all(&[1])?;
+        read_ack(&mut challenge)?;
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        crate::portable::control::process("guard-acknowledged", 0)?;
+        challenge.left()?;
+        self.gate.channel.set_read_timeout(Some(GRACE))?;
+        self.gate.channel.set_write_timeout(Some(GRACE))?;
+        self.prepared()
     }
 
     fn attempt(mut self: Box<Self>, start: &Value, _: Effects) -> Result<Event> {
@@ -850,6 +965,25 @@ impl Launch for Prepared<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn queued_paths_and_challenges_do_not_renew_preparation() -> Result<()> {
+        let (channel, mut guard) = UnixStream::pair()?;
+        guard.write_all(&[1])?;
+        codec::write(&mut guard, b"paths")?;
+        guard.write_all(&[1])?;
+        let mut handshake = Handshake {
+            channel: &channel,
+            until: monotonic()? + Duration::from_millis(100),
+        };
+        read_ack(&mut handshake)?;
+        thread::sleep(handshake.left()?);
+        ensure!(codec::read(&mut handshake, 512).is_err());
+        ensure!(codec::read(&mut &channel, 512)? == b"paths");
+        ensure!(read_ack(&mut handshake).is_err());
+        acknowledge(&channel)?;
+        Ok(())
+    }
 
     #[test]
     fn a_silent_mapper_gets_its_full_deadline_after_slow_child_setup() -> Result<()> {

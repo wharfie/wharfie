@@ -230,7 +230,6 @@ impl Worker {
         let mut h = checked(&tx, d, name)?;
         h.run.epoch = epoch;
         require_current(&tx, &h.run, &d.id.revision_id)?;
-        launch.check_ready()?;
         h.publish(
             &tx,
             Change::Claim { nonce: nonce(&tx)? },
@@ -238,6 +237,7 @@ impl Worker {
             epoch,
             now()?,
         )?;
+        launch.check_ready()?;
         commit(tx, &d.id, Some(&h))?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         control::hit(
@@ -261,12 +261,10 @@ impl Worker {
             commit(tx, &d.id, Some(&claim))?;
             return Ok(Work::Draining);
         }
-        if let Err(error) = launch.check_ready() {
-            claim.publish(&tx, Change::Abandon, &[], epoch, now()?)?;
-            commit(tx, &d.id, Some(&claim))?;
-            return Err(error);
-        }
+        // Verify the final ACK at the commit boundary, after constructing
+        // the tentative start. A failed challenge abandons only the claim.
         let start = claim.start()?;
+        tx.execute_batch("SAVEPOINT tentative_start")?;
         claim.publish(
             &tx,
             Change::Start {
@@ -276,6 +274,13 @@ impl Worker {
             epoch,
             now()?,
         )?;
+        if let Err(error) = launch.check_ready() {
+            tx.execute_batch("ROLLBACK TO tentative_start; RELEASE tentative_start")?;
+            h.publish(&tx, Change::Abandon, &[], epoch, now()?)?;
+            commit(tx, &d.id, Some(&h))?;
+            return Err(error);
+        }
+        tx.execute_batch("RELEASE tentative_start")?;
         commit(tx, &d.id, Some(&claim))?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         control::delivery("started", &start)?;

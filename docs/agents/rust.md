@@ -53,10 +53,15 @@ stdout and Linux process descriptor against one deadline, including EOF
 and leader exit. On timeout, stop and reap the group before `2 MAPPER`.
 
 `scheduler::coordinate` prepares a trusted guard before claim. The owner
-checks the live control channel and private settings directory before
-claim and again before STARTED. A changed stage during guard resolution
-returns `6 INTEGRITY` even before path exchange; losing the guard itself
-returns `6 IO`. Both leave the acquired epoch ACTIVE and work READY. Follow
+and guard share one 60-second monotonic preparation deadline, including
+stage verification, path exchange and the two readiness challenges.
+The owner checks the private settings directory and confirms a live
+guard and channel after each ACK, just before committing the claim and
+STARTED. A failed final challenge rolls back the tentative start and
+abandons just the claim. A changed stage returns `6 INTEGRITY` even
+before path exchange. Descriptor exhaustion, device I/O and loss of the
+guard return `6 IO`. Both failures leave the acquired epoch ACTIVE
+and work READY. Follow
 `ledger/portable/worker.rs` for epoch/session fencing, then
 `native/guard/portable.rs` for the single release after STARTED. After the
 commit and any pause, the worker rechecks the session, head and complete

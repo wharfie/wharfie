@@ -71,6 +71,25 @@ fn regular(meta: &Metadata, executable: bool) -> Result<FileId> {
     Ok(file_id(meta))
 }
 
+// A missing/replaced stage member breaks the pin. Failing to allocate a
+// descriptor or read the device is not evidence that the bytes changed.
+fn stage_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<Refusal>() {
+        return error;
+    }
+    let unavailable = error.downcast_ref::<io::Error>().is_some_and(|e| {
+        !matches!(
+            e.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EISDIR)
+        ) && e.kind() != io::ErrorKind::UnexpectedEof
+    });
+    error.context(if unavailable {
+        Refusal::Io
+    } else {
+        Refusal::Integrity
+    })
+}
+
 pub fn checksum(mut file: File) -> Result<String> {
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
@@ -101,8 +120,8 @@ impl Stage {
             Refusal::Descriptor
         );
         let dir = path.parent().context(Refusal::Descriptor)?;
-        private(dir).context(Refusal::Integrity)?;
-        let descriptor = open(&path).context(Refusal::Integrity)?;
+        private(dir).map_err(stage_error)?;
+        let descriptor = open(&path).map_err(stage_error)?;
         let initial = regular(&descriptor.metadata()?, false).context(Refusal::Integrity)?;
         if !(1..=MAX_BYTES as u64).contains(&initial.2) {
             ensure!(checksum(descriptor)? == pin, Refusal::Integrity);
@@ -124,7 +143,7 @@ impl Stage {
             );
             Ok((file, meta))
         };
-        let (resident, resident_id) = payload("engine").context(Refusal::Integrity)?;
+        let (resident, resident_id) = payload("engine").map_err(stage_error)?;
         if engine {
             ensure!(
                 resident_id == file_id(&File::open("/proc/self/exe")?.metadata()?),
@@ -135,7 +154,7 @@ impl Stage {
             descriptor.document["payloads"]["engine"]["sha256"] == checksum(resident)?,
             Refusal::Integrity
         );
-        let (handler, handler_id) = payload("handler").context(Refusal::Integrity)?;
+        let (handler, handler_id) = payload("handler").map_err(stage_error)?;
         let mut executable = File::from(memfd_create(
             "handler",
             MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
@@ -159,19 +178,19 @@ impl Stage {
             files: [initial, resident_id, handler_id],
             executable,
         };
-        stage.recheck().context(Refusal::Integrity)?;
+        stage.recheck()?;
         Ok(stage)
     }
 
     pub fn recheck(&self) -> Result<()> {
-        let dir = self.path.parent().context("missing stage")?;
-        private(dir)?;
+        let dir = self.path.parent().context(Refusal::Integrity)?;
+        private(dir).map_err(stage_error)?;
         for (name, before) in ["descriptor.json", "engine", "handler"]
             .iter()
             .zip(self.files)
         {
-            let file = open(&dir.join(name))?;
-            ensure!(file_id(&file.metadata()?) == before, "stage replaced");
+            let file = open(&dir.join(name)).map_err(stage_error)?;
+            ensure!(file_id(&file.metadata()?) == before, Refusal::Integrity);
         }
         Ok(())
     }

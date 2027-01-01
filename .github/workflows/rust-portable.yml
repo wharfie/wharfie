@@ -57,7 +57,7 @@ jobs:
         working-directory: sdk/rust
         run: |
           cargo build --locked --release -p wharfie-resident --features portable --bin wharfie-portable
-          if grep -aEq 'WHARFIE_TEST_CONTROL_FD|guard-before-paths|guard-before-sweep|drain-committed|capture-before-cleanup|verify-only|withhold-exit|fire-before-commit|takeover-observed|takeover-acquired|reporter-ready|stale-rejected|stale-head|stale-epoch|stale-session|identity-rows|stored-link|stored-facts' target/release/wharfie-portable; then
+          if grep -aEq 'WHARFIE_TEST_CONTROL_FD|guard-before-paths|guard-before-sweep|guard-acknowledged|drain-committed|capture-before-cleanup|verify-only|withhold-exit|fire-before-commit|takeover-observed|takeover-acquired|reporter-ready|stale-rejected|stale-head|stale-epoch|stale-session|identity-rows|stored-link|stored-facts' target/release/wharfie-portable; then
             exit 1
           fi
           sha256sum target/release/wharfie-portable target/debug/{wharfie-portable,portable-reader,portable-verifier,portable-probe}

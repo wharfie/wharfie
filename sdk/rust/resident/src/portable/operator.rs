@@ -123,7 +123,7 @@ pub(super) fn run(raw: &[OsString]) -> Result<()> {
                 .collect()
             else {
                 d.definition(&app.workflow)?;
-                guard::mapper(&stage, suffix).context(Refusal::Mapper)?;
+                guard::mapper(&stage, suffix)?;
                 bail!(Refusal::Mapper);
             };
             let request = app.prepare(name, Start::Arguments(mapped))?;
