@@ -153,19 +153,15 @@ function cases(text, candidate = false) {
     if (!candidate) {
       ts.forEachChild(node, visit);
       if (!ts.isCallExpression(node)) return;
-      const fn = node.arguments[1];
+      // Suites also register cases through aliases and conditional callees
+      // such as (isRoot ? test.skip : test). Changing how an existing
+      // callback is registered is not new evidence. Compare its body even
+      // when we cannot resolve the callee statically.
+      let fn = node.arguments[1];
+      while (fn && ts.isParenthesizedExpression(fn)) fn = fn.expression;
       if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)))
         return;
-      let root = node.expression;
-      while (
-        ts.isCallExpression(root) ||
-        ts.isPropertyAccessExpression(root) ||
-        ts.isElementAccessExpression(root) ||
-        ts.isTaggedTemplateExpression(root)
-      )
-        root = ts.isTaggedTemplateExpression(root) ? root.tag : root.expression;
-      if (ts.isIdentifier(root) && /^(?:[fx]?it|x?test)$/u.test(root.text))
-        found.push({ title: '', body: bodyKey(fn.body, source) });
+      found.push({ title: '', body: bodyKey(fn.body, source) });
       return;
     }
     if (

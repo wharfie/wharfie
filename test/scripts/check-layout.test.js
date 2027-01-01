@@ -72,7 +72,10 @@ describe('direct product edges', () => {
   it('flags direct SDK, engine and helper imports in portable sources', () => {
     for (const [file, text] of [
       ['probe.py', 'from sdk.python import codec'],
+      ['probe.py', 'if __name__ == "__main__": from sdk.rust import codec'],
+      ['probe.py', 'from sdk.python \\\n  import codec'],
       ['probe.py', 'import json, engines.blood as oracle'],
+      ['probe.py', 'try: import json, \\\n  engines . blood as oracle'],
       ['probe.py', 'importlib.import_module("wharfie")'],
       ['probe.py', 'from scripts.helper import encode'],
       [
@@ -107,8 +110,10 @@ describe('direct product edges', () => {
       ]);
     for (const statement of [
       'from util.shim import probe',
+      'if ready: from util . shim import probe',
       'from util import shim',
       'from util import (\n  other,\n  shim as local,\n)',
+      'from util import (  # shared (test) helpers\n  shim,\n)',
     ])
       expect(
         graph({
@@ -122,6 +127,8 @@ describe('direct product edges', () => {
     expect(
       graph({
         'conformance/v1/guest/client.py': 'import json, hashlib',
+        'conformance/v1/guest/example.py':
+          '"""Example: import sdk"""\n# import engines\nif ready: import json',
         'conformance/v1/guest/test_guest.py':
           'from unittest.mock import Mock\nfrom client import encode',
         'conformance/v1/driver/witness.go':

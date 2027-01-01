@@ -29,9 +29,10 @@ Add or change the body of one uniquely titled literal `test` or `it` with
 an inline callback, at file scope or inside plain `describe` blocks. A
 comment, renamed title, skipped case or edit to another test doesn't count.
 The router compares body tokens against all changed suites at the merge
-base, including cases from `describe.each` and `test.each`. Moving a case
-or reflowing a list with trailing commas doesn't count. Spaces inside
-literals and holes in arrays matter.
+base, including cases from `describe.each` and `test.each`. It checks
+inline second-argument callbacks even for aliases and conditional callees.
+Moving a case, enabling a skipped case or reflowing a list with trailing
+commas doesn't count. Spaces inside literals and holes in arrays matter.
 Remove focused registrations even in nested or parameterized suites.
 Check that the cited case actually runs, fails before the repair and passes
 afterward. Verify that the change restores the guarantee without adding a
