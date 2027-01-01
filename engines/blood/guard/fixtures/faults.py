@@ -18,6 +18,31 @@ if fault == "signal":
     # Linux x64: a real EINVAL on the last negative-PGID kill. The direct
     # cleanup sweep and its signals, clocks, waits and proof stay untouched.
     replace(lib / "supervise.blood", "Os.signal(-pid, 9)", "Os.signal(-pid, 65)")
+elif fault == "interrupt":
+    # Interrupt just the first peek after a successful group TERM. The
+    # observer holds the marker on the guard's null stderr across KILL time.
+    # Leave the Blood pump, clock, all subsequent peeks and waits unchanged.
+    target = lib / "linux.c"
+    replace(target, "int wf_guard_signal(int pid, int sig) { return kill(pid, sig) < 0 ? -errno : 0; }",
+            """static int interrupt_peek;
+int wf_guard_signal(int pid, int sig) {
+    if (kill(pid, sig) < 0) return -errno;
+    if (pid < 0 && sig == SIGTERM) interrupt_peek = -pid;
+    return 0;
+}""")
+    replace(target, "    siginfo_t info = {0};",
+            """    if (pid == interrupt_peek) {
+        interrupt_peek = 0;
+        if (write(2, "!", 1) != 1) return -EIO;
+        return -EINTR;
+    }
+    siginfo_t info = {0};""")
+elif fault == "suffix":
+    # A faulty recorder counts a byte after a genuine, parsed terminal.
+    # Both digests and both counts agree; only full readback can reject it.
+    site = "record(p, r, token, frame, stop, cleaned)"
+    replace(lib / "child.blood", site,
+            "p.data.push_byte(0)\n    p.received += 1\n    p.offset += 1\n    " + site)
 elif fault == "cutoff":
     # The same actual preparation deadline on both sides of the channel.
     replace(lib / "linux.blood", "PREPARATION: i64 = 60000", "PREPARATION: i64 = 3000")

@@ -135,6 +135,8 @@ priv fn deliver(fd: i32, start: [u8], limit: u64, token: Token, mut p: Pump) -> 
     true
 }
 
+priv const SWEEP_RESERVE: i64 = 1000 * MS
+
 // Pin the leader through the last group signal. A clean leader with even
 // one adopted helper is insufficient. Drain while allowing cooperative
 // close, and charge TERM, KILL, reap and EOF to the same shutdown window.
@@ -167,6 +169,11 @@ priv fn monitor(pid: i32, reader: i32, writer: i32, start: [u8], token: Token, m
                 open = false
             }
             if seen == pid || now < 0 || now >= shutdown + 400 * MS {
+                let stop = std.num.min(shutdown, nominal) + CLEANUP
+                // EINTR gives no PID observation. Retry WNOWAIT before any
+                // consuming wait, still draining and reserving the last
+                // second for the direct sweep if interruptions persist.
+                if seen == -4 && now >= 0 && now < stop - SWEEP_RESERVE { continue }
                 if seen != pid { p.forced = true }
                 // Only signal a group while its leader PID remains ours.
                 if seen == pid || seen == 0 {
@@ -174,7 +181,7 @@ priv fn monitor(pid: i32, reader: i32, writer: i32, start: [u8], token: Token, m
                     p.kill_rc = Os.signal(-pid, 9)
                     if p.kill_rc != 0 && p.kill_rc != -3 { reject(mut p, now) }
                 }
-                return std.num.min(shutdown, nominal) + CLEANUP
+                return stop
             }
             // On watchdog expiry the full 60 s from receipt have elapsed.
             // A pause before the grant consumes nominal TERM slack, never
@@ -194,7 +201,7 @@ priv fn finish(pid: i32, reader: i32, end: i64, deadline: i64, mut p: Pump) -> R
     let r = Reaps { pid }
     // Leave room for a bounded direct-child sweep, even if a group signal
     // failed. ECHILD and the group probe must both be timely.
-    let reap_end = end - 1000 * MS
+    let reap_end = end - SWEEP_RESERVE
     while before(reap_end) {
         let more = receive(reader, mut p, deadline)
         if !r.complete {

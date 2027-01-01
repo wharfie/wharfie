@@ -51,7 +51,7 @@ jobs:
           test "$(git rev-parse HEAD:experiments/blood-runtime/toolchain)" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$(git rev-parse HEAD:engines/blood/codec/lib)" = cec2615884e20bc58e9066a48e589bec00a8219d
           test "$(git rev-parse HEAD:engines/blood/stage/lib)" = 66e0001f0b44625417298ddd9cf173f7d33bbcb5
-          test "$(git rev-parse HEAD:engines/blood/guard/lib)" = e66a5b11055d9e2637c058dadf1ef1b565a564b4
+          test "$(git rev-parse HEAD:engines/blood/guard/lib)" = 7dfd6476befc00ca06faeb99f36665e39e4fbc51
           test "$(git rev-parse HEAD:engines/blood/guard/observe)" = 4633acfaeb3e89a619bbbbe865c8d9e3bbdf0137
           test "$(git rev-parse HEAD:engines/blood/guard/fixtures/control.go)" = ffaaf1ba2aa8ce6450302c97e03c676c8dca43e0
           test "$(git rev-parse HEAD:conformance/v1/driver/witness.go)" = d40a61c5762f1a5b84d301d36921c40f91b62ce0

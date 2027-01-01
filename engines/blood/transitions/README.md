@@ -24,7 +24,7 @@ The [#526 ledger](https://github.com/wharfie/wharfie/commit/748b9d8e6cc4f275199f
 includes `entry.blood` and `journal.blood`. The current stage is `66e0001f`.
 Both manifests allow the SQLite VFS and process-slot symbols. Use the
 execution manifest for all three consumers below. The guard library
-is `e66a5b11`. Use a fresh disposable database for this draft.
+is `7dfd6476`. Use a fresh disposable database for this draft.
 
 | Consumer | Additional staged files |
 | --- | --- |
@@ -294,6 +294,8 @@ At `93843322` the [integrated run](https://github.com/wharfie/wharfie/actions/ru
 checked the updated guard and M6 ledger, including recovery after denied
 SHARED access and two one-use launch permissions on one connection.
 That run predates the overflow, profile and ambiguous admission changes.
+The [93 controls on `30529db1`](https://github.com/wharfie/wharfie/actions/runs/53216997598/job/164798610477)
+include all three changes with guard `e66a5b11`.
 
 At `281e73a6` both the [push](https://github.com/wharfie/wharfie/actions/runs/53200478543/job/164746233849)
 and [PR head](https://github.com/wharfie/wharfie/actions/runs/53200483270/job/164746249866)

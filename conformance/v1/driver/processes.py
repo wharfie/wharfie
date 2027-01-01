@@ -113,12 +113,18 @@ def compose(*audits):
     return EntryAudit(set().union(*(a.numbers for a in active)), check)
 
 
+class LostEntry(Violation):
+    """The kernel reported a pre-execution stop but the task disappeared."""
+
+
 def syscall_stop(pid, audit):
     # Linux ptrace_syscall_info: u8 op, u32 arch, union at offset 24.
     info = (ctypes.c_uint64 * 12)()
     length = libc.ptrace(GET_SYSCALL_INFO, pid, ctypes.sizeof(info), ctypes.byref(info))
     if length < 0:
         error = ctypes.get_errno()
+        if audit and error == errno.ESRCH:
+            raise LostEntry("audit-stop-lost")
         reason = {errno.ESRCH: "lost", errno.EINTR: "interrupted"}.get(error, "unavailable")
         raise Violation(("audit-stop-" if audit else "writer-stop-") + reason)
     require(length >= 24, "syscall-header-short")
@@ -1500,6 +1506,8 @@ class Observer:
         self.attaching = set()
         self.early_stop = set()
         self.exiting = set()
+        self.trace_stops = {}
+        self.awaiting_exit = {}
         self.exits = {}
         self.execs = []
         self.exec_times = {}
@@ -1848,8 +1856,23 @@ class Observer:
             if transport == "file":
                 require(os.fstat(self.outputs[pid]).st_size == 0, "initial-output")
 
+    def lost_task(self, pid, rule):
+        # A sibling's exit_group or a SIGKILL can take a task away even
+        # while it is ptrace-stopped. ESRCH is ambiguous. Only after a
+        # reported, unresumed stop can we wait for proof of that death.
+        require(pid in self.live and pid in self.trace_stops, rule)
+        self.awaiting_exit[pid] = self.trace_stops.pop(pid) == EVENT_EXIT
+        self.exiting.add(pid)
+
     def event(self, pid, status):
         if not os.WIFSTOPPED(status):
+            if pid in self.awaiting_exit:
+                # TRACEEXIT is enabled for all descendants. Some kernels
+                # omit the pre-exit report on SIGKILL. Never synthesize a
+                # return value, a successful signal or a missing I/O stop.
+                require(self.awaiting_exit.pop(pid) or
+                        os.waitstatus_to_exitcode(status) == -signal.SIGKILL, "trace-exit-missing")
+            self.trace_stops.pop(pid, None)
             if pid in self.exits:
                 self.adopted.add(pid)
             self.live.discard(pid)
@@ -1871,6 +1894,10 @@ class Observer:
             return
         self.live.add(pid)
         sig, event = os.WSTOPSIG(status), status >> 16
+        if pid in self.awaiting_exit:
+            require(event == EVENT_EXIT and not self.awaiting_exit[pid], "trace-after-loss")
+            self.awaiting_exit[pid] = True
+        self.trace_stops[pid] = event
         if pid in self.initial:
             require(sig == signal.SIGTRAP, "trace-start")
             self.initial.remove(pid)
@@ -1922,7 +1949,13 @@ class Observer:
         elif event == EVENT_SECCOMP:
             audit = self.audited.get(pid)
             require(audit is not None, "audit-unbound")
-            _, info = syscall_stop(pid, True)
+            try:
+                _, info = syscall_stop(pid, True)
+            except LostEntry:
+                # This seccomp entry has never been resumed. Do not execute
+                # it. The only acceptable next reports are death reports.
+                self.lost_task(pid, "audit-stop-lost")
+                return
             require(info[3] in audit.numbers, "audit-syscall")
             result = audit.check(pid, info[3], info[4:10])
             if result is False:
@@ -1980,8 +2013,11 @@ class Observer:
     def proceed(self, pid, sig):
         observe = pid in self.writers or pid in self.io_stops
         if libc.ptrace(SYSCALL if observe else CONT, pid, 0, sig) != 0:
-            raise Violation("trace-continuation-lost" if ctypes.get_errno() == errno.ESRCH
-                            else "trace-continue")
+            if ctypes.get_errno() != errno.ESRCH:
+                raise Violation("trace-continue")
+            self.lost_task(pid, "trace-continuation-lost")
+            return
+        self.trace_stops.pop(pid, None)
 
     def unpark(self, pid):
         require(pid in self.parked, "unmatched-park")
