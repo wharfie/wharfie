@@ -152,13 +152,13 @@ class Fixture:
         proc = subprocess.run(argv, env=env, capture_output=True, timeout=TIMEOUT)
         return result(mode, proc.returncode, proc.stdout, proc.stderr, error)
 
-    def trace(self, root, mode, *, error=None, **kw):
+    def trace(self, root, mode, *, error=None, recovery=False, **kw):
         # Never print the trace. Verify actual open flags even when a write
         # would leave no lasting change (SQLite recovery or transient files).
         argv, env = self.command(root, mode, **kw)
         target = self.base / "calls"
         command = [shutil.which("strace"), "-f", "-qq", "-yy", "-s", "512",
-                   "-e", "trace=%file,flock,fsync,fdatasync", "-o", target, *argv]
+                   "-e", "trace=%file,flock,fsync,fdatasync,fcntl,pread64,close", "-o", target, *argv]
         proc = subprocess.run(command, env=env, capture_output=True, timeout=TIMEOUT)
         out = result(mode, proc.returncode, proc.stdout, proc.stderr, error)
         lines = target.read_text().splitlines()
@@ -166,12 +166,19 @@ class Fixture:
         assert len([s for s in lines if "execve(" in s or "execveat(" in s]) == 1
         # strace column-aligns return values with a variable number of spaces.
         calls = [" ".join(s.split()) for s in lines if str(root) in s]
-        if error in ("INTEGRITY", "DESCRIPTOR", "UNSUPPORTED"):
+        if recovery:
+            assert mode == "inspect" and error == "NOT_FOUND"
+            assert_prefix(root, calls, recovery=True)
+        elif error in ("INTEGRITY", "DESCRIPTOR", "UNSUPPORTED"):
             assert not calls, mode
         elif error or mode == "inspect":
             for token in ("O_CREAT", "O_WRONLY", "O_RDWR", "O_TMPFILE", " linkat(", " unlink", " rename"):
                 assert not any(token in s for s in calls), (mode, token)
         return out, calls
+
+    def refused_prefix(self, root, mode, error, **kw):
+        _, calls = self.trace(root, mode, error=error, **kw)
+        assert_prefix(root, calls, recovery=False)
 
     def receipt(self, out, replayed=None, *, name="check", epoch=1, state="IDLE", workflow="check"):
         app, rev, run, *_ = ids(self.d, name, workflow)
@@ -188,6 +195,26 @@ class Fixture:
     def start(self, root, path, replayed=False, name="check", workflow="check"):
         out = self.call(root, "start", name=name, path=path, workflow=workflow)
         self.receipt(out, replayed, name=name, workflow=workflow)
+
+
+def assert_prefix(root, calls, *, recovery):
+    # Require the raw read and close before any SQLite handle or lock. A
+    # read-only SQLite open might touch the journal too, so count all opens.
+    db = f"<{root / DB}>"
+    opens = [i for i, s in enumerate(calls) if " open" in s and db in s]
+    assert len(opens) == (2 if recovery else 1), "unexpected main-file opens"
+    first = opens[0]
+    assert "openat2(" in calls[first] and "O_RDONLY" in calls[first]
+    last = opens[-1] if recovery else len(calls)
+    prefix = calls[:last]
+    assert not any("F_SETLK" in s or (" open" in s and "-journal" in s) for s in prefix)
+    reads = [s for s in prefix if "pread64(" in s and db in s]
+    assert len(reads) == 2 and reads[0].endswith("8192, 0) = 8192") and reads[1].endswith("1, 86015) = 1")
+    assert any("close(" in s and db in s and s.endswith(" = 0") for s in prefix[first + 1:])
+    if recovery:
+        assert "O_RDWR" in calls[last]
+        assert any("F_SETLK" in s and "F_WRLCK" in s and db in s for s in calls[last:])
+        assert any(f'unlink("{root}/{DB}-journal") = 0' in s for s in calls[last:])
 
 
 def rows(root):
@@ -385,6 +412,7 @@ def header(root):
 def stop_at_page_one(root, p, rd):
     page, old, change, size = header(root)
     assert page == 4096 and size == old * page
+    original = (root / DB).read_bytes()
     go(p)
     for _ in range(128):
         assert select.select([rd], [], [], TIMEOUT)[0], "no VFS write notification"
@@ -402,10 +430,13 @@ def stop_at_page_one(root, p, rd):
     print(f"COMMIT page 1: offset=0 wrote={actual} original={old} pages header={new} "
           f"valid-for={version} expected={new * new_page} physical={length} bytes")
     assert page == new_page and change != version and old < new and size <= length < new * page
+    assert (old, new, length) == (21, 25, 86016)
     journal = (root / (DB + "-journal")).read_bytes()
     assert journal[:8] == bytes.fromhex("d9d505f920a163d7") and int.from_bytes(journal[16:20], "big") == old
     directory_lock(root, held=False)
+    assert sum(os.path.samefile(fd, root / DB) for fd in Path(f"/proc/{p.pid}/fd").iterdir()) == 1
     assert p.poll() is None
+    return original
 
 
 def concurrent_read(f, root, writer, epoch):
@@ -443,60 +474,92 @@ def concurrent_read(f, root, writer, epoch):
     print("Concurrent inspect reached SQLite read lock in growth window and saw committed READY after release")
 
 
-def growth(f, prior, crash):
-    root = private(f.base / f"growth-{prior}-{crash}")
+def damaged_hot_prefix(f, root):
+    # Change only one stable field in a copy of the interrupted image. Keep
+    # the authentic journal, page count and short physical length intact.
+    raw = (root / DB).read_bytes()
+    probes = {"rollback": 18, "application": 68,
+              "explicit": raw.index(b"CREATE INDEX eligible", 100, 4096),
+              "implicit": raw.index(b"sqlite_autoindex_work_1", 100, 4096),
+              "engine": raw.index(b"blood", 4096, 8192)}
+    for label, offset in probes.items():
+        copy = shutil.copytree(root, f.base / ("hot-" + label))
+        with (copy / DB).open("r+b") as db:
+            db.seek(offset)
+            db.write(bytes([raw[offset] ^ 1]))
+        dirty = contents(copy)
+        f.refused_prefix(copy, "inspect", "WRONG_STORE")
+        f.refused_prefix(copy, "start", "WRONG_STORE", path=f.q)
+        assert dirty == contents(copy), label
+    print("Hot copies: rollback version, application ID, explicit and implicit catalog entries and engine refused read-only")
+
+
+def growth(f, state, crash):
+    root = private(f.base / f"growth-{state}-{crash}")
+    prior = state != "fresh"
+    live = state == "ACTIVE"
     if prior:
         f.start(root, f.p)
         check(f, root, f.p)
+    if live:
+        assert f.call(root, "acquire") == b"acquired 2\n"
     previous = rows(root) if prior else None
     epoch = 2 if prior else 1
     path = "/" + "x" * 4095
     with rendezvous(f, root, "commit-write", "enter-commit", name="growth", path=path, epoch=epoch) as (p, rd):
-        stop_at_page_one(root, p, rd)
+        original = stop_at_page_one(root, p, rd)
         if crash:
             kill(p)
         else:
             concurrent_read(f, root, p, epoch)
     if crash:
         dirty = contents(root)
+        if not prior:
+            damaged_hot_prefix(f, root)
         other_revision(f, root)
         assert dirty == contents(root)
         print("SIGKILL: wrong revision refused read-only with hot journal intact")
-        try:
-            f.trace(root, "start", path="relative", name="growth", error="MAPPER")
-        finally:
-            assert dirty == contents(root)
-            f.call(root, "inspect", name="growth", error="NOT_FOUND")
+        f.refused_prefix(root, "start", "MAPPER", path="relative", name="growth")
+        assert dirty == contents(root)
+        f.trace(root, "inspect", name="growth", error="NOT_FOUND", recovery=True)
+        assert (root / DB).read_bytes() == original
         if prior:
             assert rows(root) == previous
-            check(f, root, f.p)
+            if live:
+                f.receipt(unchanged(f, root, "inspect"), state="ACTIVE", epoch=2)
+            else:
+                check(f, root, f.p)
             f.receipt(unchanged(f, root, "start", path=f.p), True)
         else:
             empty_store(f, root)
-        print("Invalid mapping left hot files untouched; recovered exact prior prefix before new work")
+        print("Read-only prefix before recovery; invalid mapping left hot files untouched; restored exact prior image")
         f.start(root, path, name="growth")
     f.receipt(unchanged(f, root, "start", name="growth", path=path), True, name="growth")
     unchanged(f, root, "start", name="growth", path=f.q, error="CONFLICT")
     data = rows(root)
-    assert data["authority"] == [(1, "IDLE", epoch, None)]
+    if live:
+        assert data["authority"] == previous["authority"] and data["acquisitions"] == previous["acquisitions"]
+    else:
+        assert data["authority"] == [(1, "IDLE", epoch, None)]
     assert len(data["acquisitions"]) == len(data["receipts"]) == len(data["work"]) == epoch
     if prior:
-        for table in set(data) - {"authority", "binding"}:
+        for table in set(data) - ({"authority", "binding", "acquisitions"} if live else {"authority", "binding"}):
             assert data[table][:-1] == previous[table], table
     receipt = data["receipts"][-1]
     assert receipt[0] == ids(f.d, "growth")[2] and receipt[4] == encode(dict(path=path))
     assert receipt[6:9] == (epoch, data["acquisitions"][-1][1], digest(receipt[7].encode()))
     assert data["events"][-1][5:7] == (epoch, receipt[7])
-    print(f"4096-byte path admitted once at IDLE {epoch}; exact replay and changed-input conflict")
+    print(f"4096-byte path admitted once at {data['authority'][0][1]} {epoch}; exact replay and changed-input conflict")
 
 
 def regressions(f):
     # Report every independent cut on a failing revision, always fail the job.
     cases = [("ordinary/explicit " + k, stale_acquisition, (k,))
              for k in ("ACTIVE", "DRAINING", "IDLE", "takeover", "drain")]
-    cases += [(f"{prefix} {cut}", growth, (prior, crash))
-              for prior, prefix in ((False, "fresh"), (True, "acknowledged"))
+    cases += [(f"{prefix} {cut}", growth, (prefix, crash))
+              for prefix in ("fresh", "acknowledged")
               for crash, cut in ((False, "concurrent"), (True, "death"))]
+    cases.append(("acknowledged with live owner death", growth, ("ACTIVE", True)))
     failed = []
     for label, trial, args in cases:
         print("Regression:", label)
@@ -607,11 +670,11 @@ def other_revision(f, root):
     assert a[2] == b[2] and a[1] != b[1] and a[3] != b[3]
     f.pin(encode(changed).encode())
     before = contents(root)
-    f.trace(root, "inspect", error="WRONG_STORE")
+    f.refused_prefix(root, "inspect", "WRONG_STORE")
     assert before == contents(root)
-    f.trace(root, "start", path=f.q, error="WRONG_STORE")
+    f.refused_prefix(root, "start", "WRONG_STORE", path=f.q)
     assert before == contents(root)
-    f.call(root, "start", raw="{", error="WRONG_STORE")
+    f.refused_prefix(root, "start", "WRONG_STORE", raw="{")
     assert before == contents(root)
     f.pin(encode(f.d).encode())
 
