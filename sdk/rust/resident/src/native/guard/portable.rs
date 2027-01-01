@@ -277,7 +277,10 @@ impl Pipes {
             command.stdin(Stdio::null());
             None
         };
-        command.process_group(0).stderr(Stdio::null()).stdout(writer);
+        command
+            .process_group(0)
+            .stderr(Stdio::null())
+            .stdout(writer);
         let cwd = scratch.dir.as_raw_fd();
         // SAFETY: the pinned descriptor stays open through spawn and is
         // CLOEXEC. The child only calls async-signal-safe fchdir here.

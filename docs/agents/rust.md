@@ -92,7 +92,8 @@ from grant receipt before group SIGTERM. Both clocks include fork and
 exec. Allow up to 250 ms for shutdown before SIGKILL, with cleanup
 still due 65 seconds from the sample. Measure terminal arrival from
 the nonblocking read, including time spent decoding or descheduled.
-Reject a log that consumes the entire raw body budget immediately.
+Reject a log immediately if the remaining space cannot fit even the
+shortest completed frame for this attempt and the next sequence.
 As soon as a complete length prefix announces more than the remaining
 9 MiB body allowance, begin shutdown even if the body never arrives.
 Unused frame prefixes contribute no body capacity.

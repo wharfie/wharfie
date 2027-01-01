@@ -37,9 +37,15 @@ impl Traffic {
         let frame = parse(body)?;
         transcript::verify_component(&frame, attempt, self.sequence)?;
         if frame["type"] == "log" {
-            // Reject a stream that cannot fit even one more body. A live
-            // writer need not close stdout or offer another length prefix.
-            ensure!(self.raw < 9 * MAX_BYTES, "no space for terminal");
+            // A completed frame with a one-byte result is the shortest
+            // possible terminal. Count the real attempt and next sequence.
+            let shortest = canonical(&json!({"protocol":"wharfie.activity",
+                "protocolVersion":1,"attemptId":attempt,"sequence":self.sequence + 1,
+                "type":"completed","result":0}));
+            ensure!(
+                shortest.len() <= 9 * MAX_BYTES - self.raw,
+                "no space for terminal"
+            );
             // An externally tagged unit variant can otherwise deserialize
             // from an object such as {"info":null}. The wire requires text.
             self.logs += canonical(&frame).len();

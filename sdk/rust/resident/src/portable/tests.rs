@@ -217,17 +217,24 @@ fn a_final_log_can_exhaust_the_raw_budget_before_eof() -> Result<()> {
 
     let start = start_frame()?;
     let attempt = start["attemptId"].as_str().unwrap();
-    let mut traffic = Traffic::default();
-    for sequence in 1..=9 {
-        let mut raw = canonical(&json!({"type":"log","protocol":"wharfie.activity",
-            "protocolVersion":1,"attemptId":attempt,"sequence":sequence,
-            "level":"info","message":"","fields":{}}));
-        raw.resize(MAX_BYTES, b' ');
-        let result = traffic.accept(attempt, &raw);
-        if sequence == 9 {
-            assert_eq!(result.unwrap_err().to_string(), "no space for terminal");
-        } else {
-            result?;
+    let done = canonical(&json!({"type":"completed","protocol":"wharfie.activity",
+        "protocolVersion":1,"attemptId":attempt,"sequence":10,"result":0}));
+    for left in [0, 1, done.len() - 1, done.len()] {
+        let mut traffic = Traffic::default();
+        for sequence in 1..=9 {
+            let mut raw = canonical(&json!({"type":"log","protocol":"wharfie.activity",
+                "protocolVersion":1,"attemptId":attempt,"sequence":sequence,
+                "level":"info","message":"","fields":{}}));
+            raw.resize(MAX_BYTES - if sequence == 9 { left } else { 0 }, b' ');
+            let result = traffic.accept(attempt, &raw);
+            if sequence == 9 && left < done.len() {
+                assert_eq!(result.unwrap_err().to_string(), "no space for terminal");
+            } else {
+                result?;
+            }
+        }
+        if left == done.len() {
+            traffic.accept(attempt, &done)?;
         }
     }
     Ok(())
