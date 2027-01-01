@@ -55,5 +55,6 @@ These records capture product-level decisions that should survive implementation
 | [0049 — Start a workflow activity worker before claiming its run](0049-worker-start-before-claim.md)                                     | Proposed; implemented in the candidate             |
 | [0050 — Let a finished attempt close on a busy host](0050-finishing-attempts-on-a-busy-host.md)                                          | Proposed; implemented in the candidate             |
 | [0051 — Rust application authoring](0051-rust-application-authoring.md)                                                                  | Accepted; amends 0005                              |
+| [0052 — Two conforming engines and five authoring front ends](0052-dual-engine-conformance.md)                                            | Proposed; would amend 0005 and 0051                |
 
 The canonical product scope is [PROJECT.md](../../../PROJECT.md). The delivery order is [ROADMAP.md](../../../ROADMAP.md).

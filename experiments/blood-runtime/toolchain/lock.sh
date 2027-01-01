@@ -4,6 +4,9 @@ blood_version=0.0.30
 blood_commit=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
 blood_url="https://github.com/anomalyco/blood/releases/download/v$blood_version/blood-$blood_version-linux-x86_64.tar.gz"
 blood_sha256=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+# Independently checked after extraction, including on every reuse.
+compiler_sha256=40aa10632fa7fbcbbbd40fef9c830db6f9e4e7b67546ec5d76a7f82db5a077d4
+sysroot_sha256=817c87a40bad99e39e4fb1c417b20254113fca61615d1fed8cbdac4a7b394ce0
 
 # Ubuntu 24.04 amd64; use the explicit baseline, never the builder's native CPU.
 target=linux-x64

@@ -11,7 +11,7 @@ It uses a fresh private directory per attempt and no service or database.
 [Blood supervision](../../../.github/workflows/blood-supervision.yml) runs
 on process, toolchain or workflow changes targeting `master`. It checks
 out the exact PR head or master push SHA on `ubuntu-24.04`. Use the
-[verified compiler recipe](../README.md#cold-compiler-check) (Blood 0.0.30,
+[verified compiler recipe](../README.md#compiler-handoff) (Blood 0.0.30,
 glibc 2.39, Clang and LLD 18.1.3, `-march=x86-64`). From the checkout root
 on a fresh runner:
 
