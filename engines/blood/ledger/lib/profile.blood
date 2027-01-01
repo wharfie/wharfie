@@ -1,0 +1,23 @@
+namespace ledger
+
+// The admission-only package has no dependency on a guard or scheduler.
+pub const SCHEMA: str = "blood.m1.1"
+priv const FORMAT: i64 = 1
+priv const PAGE: u64 = 4096
+priv const PAGES: u64 = 21
+priv const GUARD_SPOOL: bool = false
+
+priv fn extend_schema(mut _ddl: Vec<str>) {}
+
+priv fn verify_projection(db: Db, _app: stage.Stage, item: Intent) needs { Sql } fails { Error } {
+    verify_ready(db, item)?
+}
+
+priv fn verify_members(db: Db, count: i64) needs { Sql } fails { Error } {
+    // Per-receipt exact matches plus independent physical cardinality
+    // rule out orphans, duplicates and a missing row masked by an extra row.
+    let tables: Vec<str> = ["events", "runs", "plans", "cursors", "invocations", "work"]
+    for i in 0..tables.len() {
+        if scalar(db, "SELECT count(*) FROM ${tables[i]}", [])? != count { fail corrupt() }
+    }
+}

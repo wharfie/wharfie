@@ -36,8 +36,13 @@ int wf_db_bind(sqlite3_stmt *s, int i, const char *p, size_t n) {
     return sqlite3_bind_text64(s, i, n ? p : "", n, SQLITE_TRANSIENT, SQLITE_UTF8);
 }
 
+int wf_db_bind_blob(sqlite3_stmt *s, int i, const void *p, size_t n) {
+    return sqlite3_bind_blob64(s, i, p, n, SQLITE_TRANSIENT);
+}
+
 int wf_db_copy(sqlite3_stmt *s, int i, void *dst, size_t capacity) {
-    const unsigned char *p = sqlite3_column_text(s, i);
+    const void *p = sqlite3_column_type(s, i) == SQLITE_BLOB
+                        ? sqlite3_column_blob(s, i) : sqlite3_column_text(s, i);
     int n = sqlite3_column_bytes(s, i);
     if (!p || n < 0 || (size_t)n != capacity) return -1;
     if (n) memcpy(dst, p, n);

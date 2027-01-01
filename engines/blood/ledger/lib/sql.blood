@@ -22,6 +22,7 @@ pub extern service Sql {
     fn finish(s: Stmt) -> i32 = "sqlite3_finalize"
     fn changes(db: Db) -> i32 = "sqlite3_changes"
     fn bind(s: Stmt, i: i32, data: [u8]) -> i32 = "wf_db_bind"
+    fn bind_blob(s: Stmt, i: i32, data: [u8]) -> i32 = "wf_db_bind_blob"
     fn bind_int(s: Stmt, i: i32, n: i64) -> i32 = "sqlite3_bind_int64"
     fn kind(s: Stmt, i: i32) -> i32 = "sqlite3_column_type"
     fn integer(s: Stmt, i: i32) -> i64 = "sqlite3_column_int64"

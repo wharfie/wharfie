@@ -125,6 +125,7 @@ priv fn membership(dir: i32) -> Members needs { Os } fails { Error } {
     let dev: u64 = 0
     let ino: u64 = 0
     let journal = false
+    let spool_seen = false
     let rc: i32 = 0
     loop {
         let p = Os.next(d, mut rc) ?? break
@@ -137,10 +138,16 @@ priv fn membership(dir: i32) -> Members needs { Os } fails { Error } {
             present = true
         } else if name == "blood.sqlite3-journal" && !journal {
             journal = has_journal(dir)?
+        } else if GUARD_SPOOL && name == "guard" && !spool_seen {
+            let child = Os.open(dir, "guard\u{0}", DIRECTORY, 0, NO_LINKS)
+            if child < 0 { fail open_error(child) }
+            defer { let _ = Os.close(child) }
+            let _ = identity(child)?
+            spool_seen = true
         } else { fail wrong() }
     }
     if rc != 0 { fail io() }
-    if journal && !present { fail wrong() }
+    if (journal || spool_seen) && !present { fail wrong() }
     Members { present, dev, ino }
 }
 

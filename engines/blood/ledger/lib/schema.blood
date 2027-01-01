@@ -1,11 +1,9 @@
 namespace ledger
 
-pub const SCHEMA: str = "blood.m1.1"
-
 // One physical schema. Only the empty image constructor executes DDL. Compare
 // the actual catalog (including explicit indexes) on every subsequent open.
 priv fn schema() -> Vec<str> {
-    [
+    let ddl: Vec<str> = [
         "CREATE TABLE binding(engine TEXT NOT NULL, app TEXT NOT NULL, revision TEXT NOT NULL, schema_id TEXT NOT NULL, phase TEXT NOT NULL) STRICT",
         "CREATE TABLE authority(slot INTEGER PRIMARY KEY CHECK(slot=1), state TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT) STRICT",
         "CREATE TABLE acquisitions(epoch INTEGER PRIMARY KEY, session TEXT NOT NULL UNIQUE, origin TEXT NOT NULL) STRICT",
@@ -18,11 +16,13 @@ priv fn schema() -> Vec<str> {
         "CREATE TABLE work(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL, continuation TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, due INTEGER) STRICT",
         "CREATE INDEX eligible ON work(app,revision,kind,due,run)"
     ]
+    extend_schema(mut ddl)
+    move ddl
 }
 
 priv fn binding(db: Db, app: stage.Stage) needs { Sql } fails { Error } {
     if scalar(db, "PRAGMA application_id", [])? != 1464222257 ||
-        scalar(db, "PRAGMA user_version", [])? != 1 { fail wrong() }
+        scalar(db, "PRAGMA user_version", [])? != FORMAT { fail wrong() }
     let catalog = query(db, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid", [])?
     defer { let _ = Sql.finish(catalog) }
     let expected = schema()
@@ -37,31 +37,30 @@ priv fn binding(db: Db, app: stage.Stage) needs { Sql } fails { Error } {
         text(s, 4)? != "READY" || row(s)? { fail wrong() }
 }
 
-// Physical layout of blood.m1.1, constructed and checked below. No DDL,
+// Physical layout pinned per build in profile.blood. No DDL,
 // VACUUM, auto-vacuum or binding updates are allowed after publication.
-priv const PAGE: u64 = 4096
-priv const IMAGE_BYTES: u64 = 21 * PAGE
+priv const IMAGE_BYTES: u64 = PAGES * PAGE
 
 priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
     let db = database(":memory:", 6)? // CREATE applies only in memory
     defer { let _ = Sql.close(db) }
-    exec(db, "PRAGMA page_size=4096")?
+    exec(db, "PRAGMA page_size=$PAGE")?
     exec(db, "BEGIN IMMEDIATE")?
     exec(db, "PRAGMA application_id=1464222257")?
-    exec(db, "PRAGMA user_version=1")?
+    exec(db, "PRAGMA user_version=$FORMAT")?
     let declarations = schema()
     for i in 0..declarations.len() { exec(db, declarations[i])? }
     change(db, "INSERT INTO binding VALUES('blood',?1,?2,?3,'READY')",
         [t(app.app_id), t(app.revision_id), t(SCHEMA)])?
     exec(db, "COMMIT")?
     binding(db, app)?
-    // All 20 non-catalog pages are distinct roots. Thus no interior or
+    // All non-catalog pages are distinct roots. Thus no interior or
     // overflow pages can hide any part of sqlite_schema or binding elsewhere.
-    if scalar(db, "SELECT count(DISTINCT rootpage) FROM sqlite_schema WHERE rootpage BETWEEN 2 AND 21", [])? != 20 ||
+    if scalar(db, "SELECT count(DISTINCT rootpage) FROM sqlite_schema WHERE rootpage BETWEEN 2 AND $PAGES", [])? != PAGES.to_i64() - 1 ||
         scalar(db, "SELECT rootpage FROM sqlite_schema WHERE name='binding'", [])? != 2 { fail io() }
     let bytes: Vec<u8> = Vec.filled(IMAGE_BYTES, 0)
     if Sql.serialize(db, c"main", mut bytes) != IMAGE_BYTES.to_i64() ||
-        bytes[16] != 16 || bytes[17] != 0 || bytes[18] != 1 || bytes[19] != 1 ||
+        bytes[16].to_u64() * 256 != PAGE || bytes[17] != 0 || bytes[18] != 1 || bytes[19] != 1 ||
         bytes[100] != 13 || bytes[PAGE] != 13 { fail io() } // table leaves
     move bytes
 }

@@ -90,7 +90,7 @@ priv fn append(db: Db, app: stage.Stage, item: Intent, token: Owner, observed: i
 }
 
 priv fn verify_event(db: Db, item: Intent, epoch: i64, session: str, seal: str) needs { Sql } fails { Error } {
-    let s = query(db, "SELECT seq,txn,kind,observed,epoch,session,step,ordinal,body,seal FROM events WHERE run=?1 ORDER BY rowid",
+    let s = query(db, "SELECT seq,txn,kind,observed,epoch,session,step,ordinal,body,seal FROM events WHERE run=?1 ORDER BY rowid LIMIT 1",
         [t(item.run_id)])?
     defer { let _ = Sql.finish(s) }
     if !row(s)? || integer(s, 0)? != 1 || integer(s, 1)? != 1 || text(s, 2)? != "ADMITTED" ||
@@ -135,7 +135,7 @@ priv fn verify_receipt(db: Db, app: stage.Stage, s: Stmt) needs { Sql } fails { 
     if scalar(db, "SELECT count(*) FROM acquisitions WHERE epoch=?1 AND session=?2",
         [n(epoch), t(session)])? != 1 { fail corrupt() }
     verify_event(db, item, epoch, session, text(s, 9)?)?
-    verify_ready(db, item)?
+    verify_projection(db, app, item)?
 }
 
 priv fn verify_all(db: Db, app: stage.Stage) -> Owner needs { Sql } fails { Error } {
@@ -150,11 +150,6 @@ priv fn verify_all(db: Db, app: stage.Stage) -> Owner needs { Sql } fails { Erro
         verify_receipt(db, app, s)?
         count += 1
     }
-    // Per-receipt exact matches above plus independent physical cardinality
-    // rule out orphans, duplicates and a missing row masked by an extra row.
-    let tables: Vec<str> = ["events", "runs", "plans", "cursors", "invocations", "work"]
-    for i in 0..tables.len() {
-        if scalar(db, "SELECT count(*) FROM ${tables[i]}", [])? != count { fail corrupt() }
-    }
+    verify_members(db, count)?
     owner
 }

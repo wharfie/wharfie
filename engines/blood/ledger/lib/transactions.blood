@@ -21,16 +21,19 @@ pub struct Decision { pub replayed: bool, pub view: View }
 // Only after verify_all, in the very same snapshot. Fetch the current
 // projection, not the ADMITTED event's original view of the cursor.
 priv fn lookup(db: Db, name: str, owner: Owner) -> View needs { Sql } fails { Error } {
-    let s = query(db, "SELECT r.run,r.workflow,r.epoch,r.session,r.event_seal,c.head,c.continuation,c.step,c.ordinal,c.status,c.run_status,c.invocation_status,c.disposition,i.invocation FROM receipts r JOIN cursors c ON c.run=r.run JOIN invocations i ON i.run=c.run AND i.continuation=c.continuation WHERE r.name=?1",
+    let s = query(db, "SELECT r.run,r.workflow,r.epoch,r.session,r.event_seal,c.head,c.continuation,c.step,c.ordinal,c.status,c.run_status,c.invocation_status,c.disposition,i.invocation FROM receipts r JOIN cursors c ON c.run=r.run LEFT JOIN invocations i ON i.run=c.run AND i.continuation=c.continuation WHERE r.name=?1",
         [t(name)])?
     defer { let _ = Sql.finish(s) }
     if !row(s)? { fail missing() }
-    let head = Head { run_id: text(s, 0)?, sequence: integer(s, 5)?, continuation_id: text(s, 6)?, invocation_id: text(s, 13)? }
+    // Timer cursors have no invocation. Only SQL NULL maps to this sentinel.
+    let invocation = if Sql.kind(s, 13) == 5 { "" } else { text(s, 13)? }
+    let status = if Sql.kind(s, 11) == 5 { "" } else { text(s, 11)? }
+    let head = Head { run_id: text(s, 0)?, sequence: integer(s, 5)?, continuation_id: text(s, 6)?, invocation_id: move invocation }
     let view = View {
         owner: owner.clone(), head: move head, admission_epoch: integer(s, 2)?,
         admission_digest: codec.sha256_hex(text(s, 3)?), workflow: text(s, 1)?,
         step: text(s, 7)?, ordinal: integer(s, 8)?, status: text(s, 9)?,
-        run_status: text(s, 10)?, invocation_status: text(s, 11)?,
+        run_status: text(s, 10)?, invocation_status: move status,
         disposition: text(s, 12)?, seal: text(s, 4)?
     }
     if row(s)? { fail corrupt() }
