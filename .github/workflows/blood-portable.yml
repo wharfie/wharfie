@@ -45,11 +45,19 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends lld-18
           fi
-      - name: Assemble release and instrumented Blood operators
+      - name: Assemble both Blood operators and the private evidence tools
         run: bash engines/blood/portable/build.sh "$RUNNER_TEMP/blood"
       - name: Check witness and measure target inputs
         run: |
           go version
           go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
-          sha256sum "$RUNNER_TEMP/handler" "$RUNNER_TEMP/blood/"{test,release,runtime.lock,loader.lock}
+          sha256sum "$RUNNER_TEMP/handler" "$RUNNER_TEMP/blood/"{test,release,reader,verifier,runtime.lock,loader.lock}
           sha256sum --strict --quiet --check "$RUNNER_TEMP/blood/"{runtime,loader}.lock
+      - name: Check operator decisions, drain races and private verification
+        run: |
+          root="$RUNNER_TEMP/blood"
+          common=(--handler "$RUNNER_TEMP/handler" --reader "$root/reader" --runtime-lock "$root/runtime.lock" --loader-lock "$root/loader.lock")
+          instrumented=("${common[@]}" --program "$root/test" --verifier "$root/verifier")
+          python3 -I -B engines/blood/portable/tests/operator.py "${instrumented[@]}"
+          python3 -I -B engines/blood/portable/tests/operator.py "${common[@]}" --program "$root/release" --release
+          python3 -I -B engines/blood/portable/verifier/checks.py "${instrumented[@]}"

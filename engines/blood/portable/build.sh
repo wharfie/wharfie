@@ -34,7 +34,7 @@ lock() {
 # These logical locks are identical in both modes. Neither has paths to
 # built artifacts, the private judge, or the instrumented replacement files.
 lock runtime "$src"/{codec,stage,roles,guard,ledger,transitions}/lib \
-  "$src"/portable/{operator,worker,release,workspace.blood} experiments/blood-runtime/toolchain/lock.sh
+  "$src"/portable/{operator,operator-ledger,worker,release,workspace.blood} experiments/blood-runtime/toolchain/lock.sh
 lock loader "$src"/{codec,stage,roles}/lib "$src"/portable/operator
 
 extract() {
@@ -52,8 +52,22 @@ build() {
   extract ledger/lib "$unit/lib"
   extract transitions/lib "$unit/lib"
   cp "$root"/storage/sqlite3.{c,h} "$unit/lib/"
-  extract portable/operator "$unit/probe"
-  extract portable/worker "$unit/probe"
+  local symbols=(sqlite3_open_v2 sqlite3_step)
+  case $mode in
+    test|release)
+      extract portable/operator-ledger "$unit/lib"
+      extract portable/operator "$unit/probe"
+      extract portable/worker "$unit/probe"
+      symbols+=(wf_db_bind_blob wf_guard_exec wf_roles_exec)
+      ;;
+    reader|verifier)
+      extract transitions/reader-stage "$unit/stage"
+      extract transitions/reader "$unit/lib"
+      extract "portable/$mode" "$unit/probe"
+      entry="$mode.main"
+      ;;
+    *) exit 1 ;;
+  esac
   case $mode in
     release)
       extract portable/release "$unit/probe"
@@ -63,7 +77,6 @@ build() {
       extract transitions/observe "$unit/lib"
       extract portable/observe "$unit/probe"
       ;;
-    *) exit 1 ;;
   esac
   (
     cd "$unit/probe"
@@ -74,13 +87,15 @@ build() {
   sha256sum "$root/$mode"
   readelf -d "$root/$mode" | grep NEEDED
   if grep -E -- '-lsqlite3|libsqlite3\.(a|so)' "$root/$mode.trace"/link.{args,map}; then exit 1; fi
-  for symbol in sqlite3_open_v2 sqlite3_step wf_db_bind_blob wf_guard_exec wf_roles_exec; do
+  for symbol in "${symbols[@]}"; do
     grep -E "[[:space:]]$symbol\$" "$root/$mode.trace/link.map"
   done
 }
 
 build release
 build test
+build reader
+build verifier
 test ! -e "$root/unit-release/lib/armed.blood"
 test ! -e "$root/unit-release/probe/channel.blood"
 cmp "$src/guard/lib/direct.blood" "$root/unit-release/guard/direct.blood"
