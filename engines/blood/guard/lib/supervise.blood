@@ -11,11 +11,16 @@ priv struct Pump {
     received: u64 = 0
     write_end: i64 = 0
     read_end: i64 = 0
+    terminal_from: i64 = 0
+    terminal_seen: i64 = 0
     terminal_end: i64 = 0
     exit_at: i64 = 0
     eof_at: i64 = 0
     group_at: i64 = 0
     rejected: i64 = 0
+    detected: i64 = 0
+    direct_at: i64 = 0
+    direct_rc: i32 = 0
     term_at: i64 = 0
     term_rc: i32 = 0
     kill_at: i64 = 0
@@ -24,12 +29,15 @@ priv struct Pump {
     truncated: bool = false
 }
 
-priv fn reject(mut p: Pump, now: i64) {
-    if p.rejected == 0 { p.rejected = now }
+priv fn reject(mut p: Pump, at: i64) needs { Os } {
+    if p.rejected == 0 {
+        p.rejected = at
+        p.detected = Os.now()
+    }
 }
 
 // A delayed observation cannot restart the shutdown window.
-priv fn expire(mut p: Pump, now: i64, end: i64) {
+priv fn expire(mut p: Pump, now: i64, end: i64) needs { Os } {
     let cap = end
     if p.read_end > 0 && p.read_end < cap { cap = p.read_end }
     if p.write_end > 0 && p.write_end < cap { cap = p.write_end }
@@ -38,9 +46,9 @@ priv fn expire(mut p: Pump, now: i64, end: i64) {
     if now >= cap { reject(mut p, cap) }
 }
 
-priv fn parse(mut p: Pump, now: i64) fails { stage.Error } {
+priv fn parse(mut p: Pump, began: i64, observed: i64) fails { stage.Error } {
     if p.wire.terminal { fail invalid() }
-    p.read_end = now + STALL
+    p.read_end = began + STALL
     let have = p.data.len() - p.offset
     if have < p.want { return }
     if have == 4 {
@@ -52,7 +60,11 @@ priv fn parse(mut p: Pump, now: i64) fails { stage.Error } {
     let body = p.data.view_range(p.offset + 4, p.data.len())
     let v = codec.decode(body) ?? fail invalid()
     accept(mut p.wire, v, body.len(), encoded(v)?.len())?
-    if p.wire.terminal { p.terminal_end = now + STALL }
+    if p.wire.terminal {
+        p.terminal_from = began
+        p.terminal_seen = observed
+        p.terminal_end = began + STALL
+    }
     p.offset = p.data.len()
     p.want = 4
     p.read_end = 0
@@ -64,17 +76,24 @@ priv fn receive(fd: i32, mut p: Pump, end: i64) -> bool needs { Os } {
     if p.rejected == 0 { want = std.num.min(want, p.want - (p.data.len() - p.offset)) }
     let data = std.bytes.Bytes.zeroed(want)
     let buf = data.slice_mut(0, want)
+    // The kernel may already have transferred the bytes when the guard
+    // next runs. Test the previous deadline at return; start the next
+    // interval at entry, including the final terminal body read.
+    let began = Os.now()
     let n = Os.read(fd, mut buf)
     let now = Os.now()
+    if began < 0 || now < began { reject(mut p, began) }
     expire(mut p, now, end)
-    if n == -11 || n == -4 { return false }
+    if n == -11 { return false }
+    if n == -4 { return true } // retry, including in the bounded final drain
     if n == 0 {
         p.eof_at = now
-        if !p.wire.terminal || p.data.len() != p.offset { reject(mut p, now) }
+        if !p.wire.terminal || p.data.len() != p.offset { reject(mut p, began) }
         return false
     }
     if n < 0 {
-        reject(mut p, now)
+        p.truncated = true
+        reject(mut p, began)
         return false
     }
     p.received += n.to_u64()
@@ -82,10 +101,11 @@ priv fn receive(fd: i32, mut p: Pump, end: i64) -> bool needs { Os } {
     p.data.push_bytes(data.view_range(0, take))
     if take < n.to_u64() {
         p.truncated = true
-        reject(mut p, now)
+        reject(mut p, began)
     }
     if p.rejected == 0 {
-        if p.write_end != 0 || (try parse(mut p, now)).is_err() { reject(mut p, now) }
+        if p.write_end != 0 || (try parse(mut p, began, now)).is_err() { reject(mut p, began) }
+        expire(mut p, Os.now(), end)
     }
     true
 }
@@ -93,20 +113,20 @@ priv fn receive(fd: i32, mut p: Pump, end: i64) -> bool needs { Os } {
 priv fn deliver(fd: i32, start: [u8], limit: u64, token: Token, mut p: Pump) -> bool needs { Os } {
     if p.write_end == 0 || p.rejected != 0 { return false }
     let now = Os.now()
-    let end = token.since + EXERCISE
+    let end = token.upper + EXERCISE
     expire(mut p, now, end)
     if p.rejected != 0 { return false }
     if p.sent < limit {
         let n = Os.write(fd, start[p.sent..limit])
         let observed = Os.now()
+        expire(mut p, observed, end)
         if n == -11 || n == -4 { return false }
         if n <= 0 {
-            reject(mut p, observed)
+            reject(mut p, now)
             return false
         }
         p.sent += n.to_u64()
-        expire(mut p, observed, end)
-        p.write_end = observed + STALL
+        p.write_end = now + STALL
     }
     if p.sent == limit && p.rejected == 0 {
         p.write_end = 0
@@ -119,7 +139,8 @@ priv fn deliver(fd: i32, start: [u8], limit: u64, token: Token, mut p: Pump) -> 
 // one adopted helper is insufficient. Drain while allowing cooperative
 // close, and charge TERM, KILL, reap and EOF to the same shutdown window.
 priv fn monitor(pid: i32, reader: i32, writer: i32, start: [u8], token: Token, mut p: Pump) -> i64 needs { Os } {
-    let end = token.since + EXERCISE
+    let end = token.upper + EXERCISE
+    let nominal = token.since + EXERCISE
     let limit = delivery_size(token, start.len())
     let open = true
     let shutdown: i64 = 0
@@ -153,9 +174,13 @@ priv fn monitor(pid: i32, reader: i32, writer: i32, start: [u8], token: Token, m
                     p.kill_rc = Os.signal(-pid, 9)
                     if p.kill_rc != 0 && p.kill_rc != -3 { reject(mut p, now) }
                 }
-                return shutdown + CLEANUP
+                return std.num.min(shutdown, nominal) + CLEANUP
             }
-            if p.term_at == 0 && now >= shutdown + 200 * MS && seen == 0 {
+            // On watchdog expiry the full 60 s from receipt have elapsed.
+            // A pause before the grant consumes nominal TERM slack, never
+            // exercise time. Do not slide the outer deadline with it.
+            let term_due = std.num.min(shutdown + 200 * MS, nominal + 400 * MS)
+            if p.term_at == 0 && now >= term_due && seen == 0 {
                 p.forced = true
                 p.term_at = Os.now()
                 p.term_rc = Os.signal(-pid, 15)
@@ -193,12 +218,20 @@ priv fn finish(pid: i32, reader: i32, end: i64, deadline: i64, mut p: Pump) -> R
         if p.group_at == 0 && r.complete && r.status >= 0 && Os.signal(-pid, 0) == -3 {
             p.group_at = Os.now()
         }
-    }
-    // A failed proof cannot authorize any new parsing, but preserve queued
-    // bytes even when a previously live direct child closed in the sweep.
-    if !r.timely {
+        // No new parsing or proof after a miss. Even if both timed loops
+        // were skipped, drain the already queued suffix and observe EOF.
+        // A separate byte/turn bound limits a still-live writer.
         reject(mut p, Os.now())
         while before(end) && receive(reader, mut p, deadline) {}
+        if p.eof_at == 0 {
+            let start = p.received
+            let turns: i32 = 256
+            while turns > 0 && p.received - start <= MAX_TRANSCRIPT {
+                if !receive(reader, mut p, deadline) { return r }
+                turns -= 1
+            }
+            p.truncated = true
+        }
     }
     r
 }

@@ -1,12 +1,26 @@
 """Independent verifier controls. Keep all raw records in anonymous pipes."""
+import os
 from pathlib import Path
 import secrets
 import subprocess
 import sys
+import traceback
 
 sys.path.insert(0, str(Path("conformance/v1/driver").resolve()))
-from contract import (CALLER, IDs, MIB, SCHEDULES, canonical, inventory,
+from contract import (CALLER, IDs, MIB, SCHEDULES, Violation, canonical, inventory,
                       read, require, sha)
+
+
+def annotate(kind, error, tb):
+    # Only assertion IDs and source locations in public check annotations.
+    where = " > ".join(f"{Path(f.filename).name}:{f.lineno}" for f in traceback.extract_tb(tb))
+    label = str(error) if kind is Violation else kind.__name__
+    print(f"::error title=Guard control::{where} {label}", flush=True)
+    sys.__excepthook__(kind, error, tb)
+
+
+if os.environ.get("GITHUB_ACTIONS"):
+    sys.excepthook = annotate
 
 
 def frame(body):
@@ -28,7 +42,7 @@ def digests(start, bodies):
 
 
 def controls(program):
-    print(inventory(), flush=True)
+    print("::notice title=Guard oracle::", inventory(), flush=True)
     d = read("descriptor.json")
     d["engine"] = "blood"
     ids = IDs(d, "check")
@@ -91,9 +105,9 @@ def controls(program):
     check("log-overflow", large+[logs[8], dict(term, sequence=10)])
     padded = b"".join(frame(canonical(row).ljust(MIB)) for row in logs[:8]+[tail])
     check("9MiB", logs[:8]+[tail], 0, stream=padded)
-    # The ninth log fits; only the raw total of all ten frames overflows.
-    check("raw-overflow", [], stream=padded[:8*(MIB+4)] +
-          frame(canonical(logs[8]).ljust(MIB))+frame(canonical(dict(term, sequence=10))))
+    exhausted = padded[:8*(MIB+4)] + frame(canonical(logs[8]).ljust(MIB))
+    check("raw-no-terminal-space", [], stream=exhausted)
+    check("raw-overflow", [], stream=exhausted+frame(canonical(dict(term, sequence=10))))
     print(f"private readback: {calls} checks; full 8 MiB canonical log and 9 MiB raw boundaries", flush=True)
 
 

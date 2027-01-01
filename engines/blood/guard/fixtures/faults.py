@@ -1,4 +1,4 @@
-"""Two isolated compile-time fault builds; no test branches in either library."""
+"""Isolated compile-time fault builds; no test branches in either library."""
 from pathlib import Path
 import sys
 
@@ -13,11 +13,31 @@ def replace(path, original, replacement):
 lib = Path(sys.argv[1]).resolve()
 if lib.is_relative_to(Path(__file__).resolve().parents[1]):
     raise ValueError("use a disposable build")
-if sys.argv[2] == "signal":
+fault = sys.argv[2]
+if fault == "signal":
     # Linux x64: a real EINVAL on the last negative-PGID kill. The direct
     # cleanup sweep and its signals, clocks, waits and proof stay untouched.
     replace(lib / "supervise.blood", "Os.signal(-pid, 9)", "Os.signal(-pid, 65)")
-elif sys.argv[2] == "wait":
+elif fault == "cutoff":
+    # The same actual preparation deadline on both sides of the channel.
+    replace(lib / "linux.blood", "PREPARATION: i64 = 60000", "PREPARATION: i64 = 3000")
+elif fault == "transfer":
+    # Delay observing an already accepted terminal body, leaving the writer,
+    # clocks, headers, deadlines and exit checks unchanged.
+    read = "let n = Os.read(fd, mut buf)"
+    replace(lib / "supervise.blood", read, read + "\n    if n > 4 { let _ = Os.sleep_us(400000) }")
+elif fault in ("setup", "setup-error"):
+    target = lib / "child.blood"
+    # Make both sides' group setup fail (EINVAL). Keep the child alive long
+    # enough to observe the guard's direct attempt on the still-pinned PID.
+    replace(target, "Os.setpgid(pid, pid)", "Os.setpgid(pid, -1)")
+    replace(target, "Os.setpgid(0, 0)", "Os.setpgid(0, -1)")
+    site = "activity(options, input, output, end)"
+    replace(target, site, "let _ = Os.sleep_us(100000)\n        " + site)
+    replace(target, "close(IMAGE)", "close(IMAGE)\n    let _ = Os.sleep_us(10000)")
+    if fault == "setup-error":
+        replace(target, "Os.signal(pid, 9)", "Os.signal(pid, 65)")
+elif fault == "wait":
     # Only shorten the owner's primary wait. The independent guard, exercise,
     # secondary wait and adoption budget keep their real clocks. Pause the
     # caller at a write *after* sampling each of the latter two deadlines.

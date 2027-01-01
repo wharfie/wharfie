@@ -9,7 +9,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from live import (EntryAudit, canonical, compose, config, evidence, frame, guard_image,
                   journal, launch, make_start, ordinary, require, sample, sha, trial)
-from processes import SETTING, guard_signals, until
+from processes import LaunchAudit, SETTING, guard_signals, until
 
 
 def barrier(t):
@@ -195,6 +195,29 @@ def hold(t, start, *, helper=True, audit=None, argv=()):
     return cmd, app
 
 
+def after_entry(options):
+    with trial(options, "after-entry") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        cmd, app = hold(t, start, helper=False, audit=files)
+        raw = frame(canonical(start))
+        killed(cmd)
+        require({app.parent, app.pid} <= obs.live, "guard-survival")
+        obs.check_no_reply(app, raw, held=True)
+        os.killpg(app.group, signal.SIGKILL)
+        obs.wait(lambda: not obs.live, time.monotonic()+5, "after-entry-reap")
+        obs.stopped(app, -9)
+        obs.ordinary_output(app, b"")
+        obs.check_no_reply(app, raw)
+        journal(t, start, app, b"")
+        facts = evidence(files.match(app, raw, retained="guard-evidence"), raw, len(raw))
+        cmd.release.confirm(app, facts)
+        require(facts["status"] == 9 and facts["ended"] and facts["group"] and facts["cleaned"]
+                and not facts["eligible"] and not app.scratch.exists(), "after-entry-evidence")
+        print(f"{options.program.name} after-entry: one synced entry, owner then group killed, "
+              "only start retained, no resend", flush=True)
+
+
 def completion(options, name):
     with trial(options, name) as (t, files):
         obs = t.observer
@@ -241,13 +264,24 @@ def completion(options, name):
         print(f"{name}: physical exit 0, EOF, reaped, retained={not live}, confirmation={not withheld}", flush=True)
 
 
-def watchdog(options, live):
-    name = "live-watchdog" if live else "owner-stuck"
+def watchdog(options, live, delayed=False):
+    name = "paused-send" if delayed else "live-watchdog" if live else "owner-stuck"
     with trial(options, name) as (t, files):
         obs = t.observer
         start = make_start(t.ids, t.path)
         raw = frame(canonical(start))
-        cmd, app = hold(t, start, audit=compose(files, guard_signals(obs)))
+
+        def delay(pid, number, args):
+            # LaunchAudit has observed the syscall arguments and the worker
+            # is still stopped before its irreversible write. Separately
+            # hold creation, after receipt, to exclude a fresh fork clock.
+            if number == 1 and pid in obs.commands and obs.pending_release:
+                time.sleep(.32)
+            elif number in LaunchAudit.CREATE and obs.pending_launch and obs.pending_launch[0] == pid:
+                time.sleep(.60)
+
+        pause = EntryAudit((1, *LaunchAudit.CREATE), delay) if delayed else None
+        cmd, app = hold(t, start, audit=compose(files, guard_signals(obs), pause))
         child, = obs.helpers
         if not live:
             killed(cmd)
@@ -263,8 +297,15 @@ def watchdog(options, live):
         fd = files.match(app, raw, retained=None if live else "guard-evidence")
         facts = evidence(fd, raw, len(raw))
         cmd.release.confirm(app, facts)
+        grant = obs.release_info[app.pid]
+        upper = int(facts["grantUpper"])
+        if delayed:
+            require(grant.at >= grant.grant_ns/1e9+.30 and obs.fork_times[app.pid] >= upper/1e9+.59,
+                    "grant-and-fork-delay")
         require(not facts["eligible"] and facts["forced"] and facts["status"] == 9
                 and facts["empty"] and facts["group"] and facts["groupExited"] and facts["cleaned"]
+                and int(facts["rejected"]) == upper+60_000_000_000 <= int(facts["term"])
+                <= cmd.release.since+60_500_000_000
                 and int(facts["groupAt"]) < int(facts["shutdownBy"]) == cmd.release.since+65_000_000_000
                 and facts["killed"] == facts["adopted"] == 1 and not app.scratch.exists(),
                 "watchdog-facts")
@@ -274,7 +315,10 @@ def watchdog(options, live):
                     cmd.release.accepted/1e9+60 <= int(facts["term"])/1e9 <= times[15]
                     < int(facts["kill"])/1e9 <= times[9]
                     <= obs.exit_times[member.pid] <= cmd.release.since/1e9+65, "original-watchdog")
-        print(name, result, "no terminal, independent group reap", flush=True)
+        result.update(writeBracketUs=(cmd.release.accepted-cmd.release.entered)//1000+1,
+                      termAfterWriteUs=(int(facts["term"])-cmd.release.accepted)//1000,
+                      reapedFromWriteUs=(int(facts["groupAt"])-cmd.release.entered)//1000+1)
+        print(f"::notice title={name}::", result, "no terminal, independent group reap", flush=True)
 
 
 def controls(root):
@@ -293,6 +337,8 @@ def controls(root):
         before(observed, cut, action)
     interrupted(observed, "released", 0)
     interrupted(observed, "mid-header", 2)
+    for options in (plain, observed):
+        after_entry(options)
     capture(observed)
     capture(observed, mismatch=True)
     completion(plain, "owner-finish")
@@ -305,4 +351,4 @@ if __name__ == "__main__":
     if len(sys.argv) == 2:
         controls(root)
     else:
-        watchdog(config(root), sys.argv[2] == "live")
+        watchdog(config(root), sys.argv[2] != "dead", sys.argv[2] == "paused")

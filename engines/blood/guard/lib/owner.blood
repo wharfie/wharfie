@@ -25,6 +25,7 @@ pub struct Handle {
     priv spool: i32 = -1
     priv dir: i32 = -1
     priv frames: i32 = -1
+    priv scratch: i32 = -1
     priv start: i32 = -1
     priv writer: i32 = -1
     priv reader: i32 = -1
@@ -62,15 +63,15 @@ priv fn bootstrap_child(fds: Vec<i32>) needs { Os } {
     // occupies a destination. No inherited DB, control or operator channel.
     let copies: Vec<i32> = []
     for i in 0..fds.len() {
-        let fd = Os.fcntl(fds[i], 1030, 11) // F_DUPFD_CLOEXEC
-        if fd < 11 { return }
+        let fd = Os.fcntl(fds[i], 1030, 12) // F_DUPFD_CLOEXEC
+        if fd < 12 { return }
         copies.push(fd)
     }
     for i in 0..copies.len() {
         let slot = 3 + i.to_i32()
         if Os.dup2(copies[i], slot) != slot { return }
     }
-    if Os.close_range(11, std.u32.MAX, 0) != 0 { return }
+    if Os.close_range(12, std.u32.MAX, 0) != 0 { return }
     let sink = Os.open(-100, "/dev/null\u{0}", 2, 0)
     if sink < 0 || Os.dup2(sink, 0) != 0 || Os.dup2(sink, 1) != 1 || Os.dup2(sink, 2) != 2 { return }
     if sink > 2 { close(sink) }
@@ -89,7 +90,7 @@ priv fn start_guard(mut h: Handle, config: i32, image: i32) needs { Os } fails {
     let pid = Os.fork()
     if pid < 0 { fail io() }
     if pid == 0 {
-        bootstrap_child([h.spool, h.dir, config, image, h.start, control, proof, h.frames])
+        bootstrap_child([h.spool, h.dir, config, image, h.start, control, proof, h.frames, h.scratch])
         Os.exit(120)
     }
     h.pid = pid
@@ -119,7 +120,9 @@ priv fn setup(mut h: Handle, spool: str, config: Settings) needs { Os, stage.Fil
     h.frames = Os.open(h.dir, "frames\u{0}", 0xa00c2, 384) // RDWR | EXCL | CREAT | NOFOLLOW | CLOEXEC
     // A host without usable user xattrs cannot retain exit evidence. Probe
     // the receipt's full capacity on this inode before declaring readiness.
-    if h.frames < 0 || Os.attach(h.frames, c"user.wharfie.guard", std.bytes.Bytes.zeroed(2048), 1) != 0 ||
+    if h.frames < 0 || Os.mkdir(h.dir, "scratch\u{0}", 448) != 0 { fail io() }
+    h.scratch = Os.open(h.dir, "scratch\u{0}", DIRECTORY, 0)
+    if !private_dir(h.scratch) || Os.attach(h.frames, c"user.wharfie.guard", std.bytes.Bytes.zeroed(2048), 1) != 0 ||
         Os.detach(h.frames, c"user.wharfie.guard") != 0 || Os.fsync(h.frames) != 0 ||
         Os.fsync(h.dir) != 0 || Os.fsync(h.spool) != 0 { fail io() }
     let payload = stage.recheck(h.app)?
@@ -168,7 +171,8 @@ priv fn ready(h: Handle) -> bool needs { Os } {
 /// Recheck after the prepared barrier and immediately before claim.
 pub fn check(h: Handle) needs { Os, stage.Files } fails { stage.Error } {
     let _ = stage.recheck(h.app)?
-    if !linked(h.spool, h.name, h.dir, h.frames) || !ready(h) { fail io() }
+    if !linked(h.spool, h.name, h.dir, h.frames) || !fresh(h.dir, h.scratch, h.until) ||
+        !ready(h) { fail io() }
 }
 
 /// Supply the exact durable STARTED value off-channel. No app execution or

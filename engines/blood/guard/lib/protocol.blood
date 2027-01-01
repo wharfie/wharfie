@@ -129,7 +129,9 @@ priv fn accept(mut q: Sequence, v: codec.Value, raw: u64, size: u64) fails { sta
     number(v, "sequence", q.count + 1)?
     match text(v, "type")? {
         "log" => {
-            if object(v)? != 8 || q.count >= 256 || size > 8388608 - q.logs { fail invalid() }
+            // A log cannot consume the last byte needed for a terminal.
+            if object(v)? != 8 || q.count >= 256 || size > 8388608 - q.logs ||
+                raw == 9437184 - q.raw { fail invalid() }
             match text(v, "level")? {
                 "trace" | "debug" | "info" | "warn" | "error" => ()
                 _ => fail invalid()
