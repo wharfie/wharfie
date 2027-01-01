@@ -358,9 +358,18 @@ def codec_controls(f, recipe, lines):
         data = b'"' + b"x" * (n - 2) + b'"'
         offline(["canonical"], data, data if n <= LIMIT else None, 2 if n > LIMIT else 0)
         f.check(f"descriptor-{n}", f.raw.ljust(n), "DESCRIPTOR" if n > LIMIT else None)
+    # Keep all three requests well below the input cap. Each 1e15 plus
+    # comma expands to 17 bytes, so only the final number crosses the cap.
+    for exponent, n in zip((12, 13, 14), (LIMIT - 1, LIMIT, LIMIT + 1), strict=True):
+        raw = b"[" + b"1e15," * 61_680 + f"1e{exponent}]".encode()
+        canonical = b"[" + b"1000000000000000," * 61_680 + b"1" + b"0" * exponent + b"]"
+        assert len(raw) < LIMIT and len(canonical) == n
+        offline(["decode"], raw, None)
+        offline(["canonical"], raw, canonical if n <= LIMIT else None, 2 if n > LIMIT else 0)
     f.check("empty", b"", "DESCRIPTOR")
     print("codec-01: 4 raw + embedded positives, 14 paired refusals, matched [] suffix, "
-          "authored 63/64/65, document 127/128/129, descriptor/frame byte limits", flush=True)
+          "authored 63/64/65, document 127/128/129, descriptor/frame byte limits, "
+          "independent canonical replies 1048575/1048576/1048577", flush=True)
 
 
 STEPS = "contract.workflows.check.steps"

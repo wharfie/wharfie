@@ -129,7 +129,10 @@ python3 -I engines/blood/stage/checks.py "$root/probe" conformance/v1
 
 The [external checks](checks.py) pin the exact raw inputs and compare all
 13 byte/digest/ID triples for the anchor, six changed chains and signing
-control. Each wrong link is checked in isolation on synthetic and real
+control. Three compact arrays decode successfully and expand to canonical
+bodies of 1,048,575, 1,048,576 and 1,048,577 bytes. Only the last reply
+must be refused, with empty output. This exercises the reply limit even
+when the request fits. Each wrong link is checked in isolation on synthetic and real
 parents. No expected answer enters Blood. The test compares the logical
 inputs to the archived build workspace. The dependencies lock covers
 `workspace.blood`, the fixture, probe and codec package manifests, and the
