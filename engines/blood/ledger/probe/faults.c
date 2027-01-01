@@ -36,7 +36,16 @@ int __wrap_wf_dir_open(int dir, const char *path, size_t n, int flags, int mode,
         report('E');
         return -EIO;
     }
-    return __real_wf_dir_open(dir, path, n, flags, mode, resolve);
+    int fd = __real_wf_dir_open(dir, path, n, flags, mode, resolve);
+    if (fd >= 0 && (flags & O_TMPFILE) == O_TMPFILE && fault("journal-temp")) pause_at('T');
+    return fd;
+}
+
+int __real_wf_dir_link(int, const char *, size_t, int, const char *, int);
+int __wrap_wf_dir_link(int from, const char *path, size_t n, int to, const char *name, int flags) {
+    int rc = __real_wf_dir_link(from, path, n, to, name, flags);
+    if (!rc && fault("journal-link") && !strcmp(name, "blood.sqlite3-journal")) pause_at('P');
+    return rc;
 }
 
 ssize_t __real_pread(int, void *, size_t, off_t);

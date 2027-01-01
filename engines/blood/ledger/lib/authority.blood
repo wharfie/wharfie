@@ -62,13 +62,14 @@ priv fn check_authority(db: Db) -> Owner needs { Sql } fails { Error } {
     owner
 }
 
-priv fn install(db: Db, prior: Owner, origin: str, replacing: bool) -> Owner needs { Sql, Os } fails { Error } {
-    require_writer(db)?
+priv fn install(store: Store, prior: Owner, origin: str, replacing: bool) -> Owner needs { Sql, Os } fails { Error } {
+    let db = store.db
     if prior.epoch >= MAX_SAFE { fail stale() }
     let bytes: Vec<u8> = Vec.filled(32, 0)
     if Os.random(mut bytes) != 32 { fail io() }
     let session = std.enc.hex_str(bytes)
     let epoch = prior.epoch + 1
+    prepare_journal(store)?
     if replacing {
         if origin != "WORKER" || (prior.state != "ACTIVE" && prior.state != "DRAINING") { fail stale() }
         change(db, "UPDATE authority SET state='ACTIVE',epoch=epoch+1,session=?4 WHERE slot=1 AND state=?1 AND epoch=?2 AND session=?3",
@@ -109,8 +110,10 @@ priv fn ready_fence(db: Db, app: stage.Stage, token: Owner, head: Head) needs { 
         [t(head.run_id), t(head.invocation_id), t(head.continuation_id)])? != 1 { fail stale() }
 }
 
-priv fn relinquish(db: Db, app: stage.Stage, token: Owner, head: Head) needs { Sql } fails { Error } {
+priv fn relinquish(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
+    let db = store.db
     ready_fence(db, app, token, head)?
+    prepare_journal(store)?
     change(db, "UPDATE authority SET state='IDLE',session=NULL WHERE slot=1 AND state=?3 AND epoch=?1 AND session=?2",
         [n(token.epoch), t(token.session), t(token.state)])?
 }

@@ -102,7 +102,8 @@ pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Os, 
     Ready { head: move head, plan_id: text(s, 4)?, step_id: text(s, 5)?, activity_id: text(s, 6)?, selected_json: text(s, 7)? }
 }
 
-priv fn decide(db: Db, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
+priv fn decide(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
+    let db = store.db
     let owner = verify_all(db, app)?
     if scalar(db, "SELECT count(*) FROM receipts WHERE name=?1", [t(item.name)])? != 0 {
         // Receipt resolution precedes stale-owner classification. No time,
@@ -116,11 +117,14 @@ priv fn decide(db: Db, app: stage.Stage, item: Intent, prior: Owner) -> Decision
     if !same_owner(owner, prior) { fail stale() }
     if owner.state == "DRAINING" { fail Error { code: "OWNER_ACTIVE" } }
     let offline = prior.state != "ACTIVE"
-    let token = if offline { install(db, prior, "OFFLINE", false)? } else { prior.clone() }
     let observed = std.sys.Clock.wall().ns / 1000000
     if observed < 0 || observed > MAX_SAFE { fail io() }
+    let token = if offline { install(store, prior, "OFFLINE", false)? } else {
+        prepare_journal(store)?
+        prior.clone()
+    }
     let head = append(db, app, item, token, observed)?
-    if offline { relinquish(db, app, token, head)? }
+    if offline { relinquish(store, app, token, head)? }
     let actual = verify_all(db, app)?
     let view = lookup(db, item.name, actual)?
     if view.admission_epoch != token.epoch || view.admission_digest != codec.sha256_hex(token.session) {
@@ -134,7 +138,7 @@ pub fn begin_admission(store: Store, app: stage.Stage, item: Intent, prior: Owne
     check_scope(app, item)?
     begin_write(store)?
     try {
-        decide(store.db, app, item, prior)?
+        decide(store, app, item, prior)?
     } catch {
         e => {
             rollback(store.db)
@@ -221,7 +225,7 @@ pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Opti
     // Publication alone has no head against which a worker could release.
     // Only the first offline admission can consume ABSENT and install epoch 1.
     if owner.state == "ABSENT" { fail missing() }
-    let token = install(db, prior, "WORKER", held)?
+    let token = install(store, prior, "WORKER", held)?
     if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
     commit_owner(store, app, token)?
     move token
@@ -237,6 +241,7 @@ pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs 
     let _ = verify_all(db, app)?
     if token.state != "ACTIVE" { fail stale() }
     ready_fence(db, app, token, head)?
+    prepare_journal(store)?
     change(db, "UPDATE authority SET state='DRAINING' WHERE slot=1 AND state='ACTIVE' AND epoch=?1 AND session=?2",
         [n(token.epoch), t(token.session)])?
     let wanted = Owner { state: "DRAINING", epoch: token.epoch, session: token.session.clone() }
@@ -252,7 +257,7 @@ pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs {
     begin_write(store)?
     defer { rollback(db) }
     let _ = verify_all(db, app)?
-    relinquish(db, app, token, head)?
+    relinquish(store, app, token, head)?
     let released = Owner { state: "IDLE", epoch: token.epoch, session: "" }
     if !same_owner(verify_all(db, app)?, released) { fail corrupt() }
     commit_owner(store, app, released)?

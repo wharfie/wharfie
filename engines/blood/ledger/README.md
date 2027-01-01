@@ -75,14 +75,25 @@ and external driver are test inputs only.
   Death leaves no name or a complete resumable binding, with no authority.
   The host must support `openat2`, anonymous files, `/proc/self/fd`, directory
   sync and local SQLite locks. There is no fallback to a partial live file.
+- A restrictive umask also affects SQLite's journal between `open` and
+  `fchmod`. After `BEGIN IMMEDIATE`, membership and the decision fences,
+  the writer publishes a zero-byte 0600 journal using the same anonymous
+  file and no-replace link, before its first mutation. SQLite reuses that
+  inode and owns the journal writes, sync and DELETE. Death can leave an
+  empty private journal: reads still see the preceding decision and the
+  next writer can reuse it. Never repair a named file's permissions. The
+  same type, owner, mode and link-count checks apply regardless of size.
 - Identify an existing store with a bounded read-only `pread` before
   opening it through SQLite. Check the fd and directory entry against the
   enumerated device and inode. Close the fd before SQLite takes POSIX locks:
   closing a second fd for that inode could drop the process's locks. No
   filesystem connection requests `CREATE`. Only a verified binding permits
   `SQLITE_OPEN_READWRITE`. Even a reader opened without a journal needs
-  pager recovery if a writer dies before a later snapshot. Set and verify
-  `PRAGMA query_only=ON` for those readers. Preflight never opens a SQLite
+  pager recovery if a writer dies before a later snapshot. `observe`,
+  `inspect` and `ready` require `Os` and `Sql`. Recheck the root, membership
+  and main inode before each new read transaction, including lost-result
+  readback. Set and verify `PRAGMA query_only=ON` for logical readers.
+  Preflight never opens a SQLite
   connection to the file, including when a journal is hot.
   Recheck the binding and DDL through SQLite, DELETE journaling, FULL sync
   and the 1500 ms busy timeout. This assumes private storage shared by
@@ -162,6 +173,8 @@ No header is rewritten. The normal locked snapshot validates the entire
 history. An unprovable partial marker or a binding mismatch gives
 `WRONG_STORE`. Once both identity pages match, a missing base tail gives
 `INTEGRITY`. The transient 25/21 growth window still has its entire base.
+Short positive `pread` results advance the buffer and file offsets together.
+Retry `EINTR`. Only EOF proves a short prefix or a missing base tail.
 Storage errors on open, stat or `pread` give `IO`. SQLite `CORRUPT` (11)
 and `NOTADB` (26) give `INTEGRITY` at prepare as well as step.
 

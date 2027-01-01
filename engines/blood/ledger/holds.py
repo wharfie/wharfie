@@ -38,7 +38,7 @@ def instrument(base):
                 path = base / f"link-{i}.o"
                 path.write_bytes(archive.extractfile(objects[arg]).read())
                 args[i] = str(path)
-    wraps = ("wf_dir_open", "wf_dir_stat", "pread", "wf_db_prepare", "sqlite3_step")
+    wraps = ("wf_dir_open", "wf_dir_link", "wf_dir_stat", "pread", "wf_db_prepare", "sqlite3_step")
     subprocess.run([llvm / "ld.lld", *args, obj, *("--wrap=" + fn for fn in wraps), "-o", control], check=True)
     assert control.read_bytes() != ENGINE.read_bytes()
     print("Test-only wrapped link SHA-256:", digest(control.read_bytes()))
@@ -124,32 +124,53 @@ def split_identity(f, kind, markers, error):
     print(f"Identity 19 + 4096 + {error or '4077 bytes'}: inspect and start unchanged")
 
 
-def journal_creation(f, bits):
-    root = private(f.base / f"creation-{bits}")
+def journal_creation(f, bits, cut):
+    root = private(f.base / f"creation-{bits}-{cut}")
     f.start(root, f.p)
     original = (root / DB).read_bytes()
     journal = root / (DB + "-journal")
     assert not journal.exists()
-    with fault(f, root, "journal-open", "start", path=f.q, name="next", umask=bits) as (p, expect):
-        expect(b"J")
-        st = journal.lstat()
-        assert stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size == 0 and st.st_uid == os.getuid()
-        assert sum(os.path.samefile(fd, journal) for fd in Path(f"/proc/{p.pid}/fd").iterdir()) == 1
+    with fault(f, root, "journal-" + cut, "start", path=f.q, name="next", umask=bits) as (p, expect):
+        expect({"temp": b"T", "link": b"P", "open": b"J"}[cut])
+        fds = Path(f"/proc/{p.pid}/fd")
+        assert f"Umask:\t{bits:04o}" in Path(f"/proc/{p.pid}/status").read_text().splitlines()
+        if cut == "temp":
+            [st] = [fd.stat() for fd in fds.iterdir() if str(root) + "/" in os.readlink(fd) and not fd.stat().st_nlink]
+            assert stat.S_IMODE(st.st_mode) == 0o600 & ~bits and not journal.exists()
+        else:
+            st = journal.lstat()
+            assert st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
+            assert sum(os.path.samefile(fd, journal) for fd in fds.iterdir()) == 1
+        assert stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_uid == os.getuid()
         assert (root / DB).read_bytes() == original
-        print(f"umask {bits:04o}: journal open before SQLite chmod, mode={stat.S_IMODE(st.st_mode):04o}, bytes=0")
+        print(f"umask {bits:04o}: journal {cut}, mode={stat.S_IMODE(st.st_mode):04o}, links={st.st_nlink}, bytes=0")
         kill(p)
-    assert journal.lstat().st_ino == st.st_ino and (root / DB).read_bytes() == original
-    if stat.S_IMODE(st.st_mode) != 0o600:
-        f.call(root, "inspect", error="WRONG_STORE")
-        assert journal.lstat().st_mode == st.st_mode
-        raise AssertionError("earliest SIGKILL stranded the previous decision")
+    if cut == "temp":
+        assert not journal.exists()
+    else:
+        assert journal.lstat().st_ino == st.st_ino and journal.lstat().st_size == 0
+    assert (root / DB).read_bytes() == original
     f.receipt(f.call(root, "inspect"))
     f.call(root, "inspect", name="next", error="NOT_FOUND")
     assert (root / DB).read_bytes() == original
     f.start(root, f.q, name="next")
     f.receipt(unchanged(f, root, "start", path=f.q, name="next"), True, name="next")
     assert len(rows(root)["events"]) == 2
-    print("SIGKILL at journal open: exact prior DB readable; next admission and replay succeeded")
+    print(f"SIGKILL at journal {cut}: exact prior DB readable; next admission and replay succeeded")
+
+
+def invalid_journal(f, mode):
+    root = private(f.base / f"wrong-journal-{mode}")
+    f.start(root, f.p)
+    original = contents(root)
+    journal = root / (DB + "-journal")
+    journal.touch()
+    journal.chmod(mode)
+    st = journal.lstat()
+    for op, kw in (("inspect", {}), ("start", dict(path=f.q, name="next"))):
+        f.trace(root, op, error="WRONG_STORE", **kw)
+        assert journal.lstat() == st and (root / DB).read_bytes() == original[DB][-1]
+    print(f"Preexisting empty {mode:04o} journal: read-only WRONG_STORE; no chmod or unlink")
 
 
 def unlink(f, replacement):
@@ -449,7 +470,9 @@ def main(base):
     cases += [(split_identity, wrapped, "short", b"123", None),
               (split_identity, wrapped, "short-eof", b"12F", "WRONG_STORE"),
               (split_identity, wrapped, "short-error", b"12E", "IO")]
-    cases += [(journal_creation, wrapped, bits) for bits in (0o277, 0o777, 0)]
+    cases += [(journal_creation, wrapped, bits, cut) for bits in (0o277, 0o777, 0)
+              for cut in ("temp", "link", "open")]
+    cases += [(invalid_journal, normal, mode) for mode in (0o400, 0, 0o644)]
     cases += [(unlink, wrapped, foreign) for foreign in (False, True)]
     cases += [(mask, normal, bits) for bits in (0o277, 0o777, 0)]
     cases += [(absent, normal), (truncated, normal), (index_only, normal), (explicit_abort, normal)]
