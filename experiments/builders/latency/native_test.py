@@ -52,7 +52,9 @@ def trial(mode):
                                         queueUs=1, completionUs=elapsed, diagnosticUs=5_000_000 if broken else None,
                                         cpuUs=10, maxRssBytes=100, check=receipt, certified=True, stale=False,
                                         outcome='compile-error' if broken else 'success', state='complete',
-                                        releases=1, exitCode=code, native=client, plan=dict(**trace, operation='plan'),
+                                        releases=1, exitCode=code, native=client,
+                                        plan=dict(**trace, operation='plan', sourceDigest=source,
+                                                  requestDigest=ids['requestDigest']),
                                         admit=admit, execute=execution))
     return result
 
