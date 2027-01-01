@@ -1,27 +1,42 @@
 //! For external programs the guard is the parent, outside the application's
 //! group. It owns both pipes, the immutable executable and the watchdog.
 //! Unlike an SDK role, even loading the program counts as an activity start.
-use super::{Input, Watch, GRACE, share};
+use super::{GRACE, Input, Watch, share};
 use crate::{
     Effects, Launch, Runner,
     ledger::Event,
-    native::{Attempts, program::{Program, reap_group, running}, transcript_name, watch::PATIENCE},
+    native::{
+        Attempts,
+        program::{Program, reap_group, running},
+        transcript_name,
+        watch::PATIENCE,
+    },
     portable::{
-        codec, descriptor::SETTING, evidence,
-        stage::{self, Stage, DESCRIPTOR, PIN},
+        codec,
+        descriptor::SETTING,
+        evidence,
+        stage::{self, DESCRIPTOR, PIN, Stage},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-use rustix::{fs::{OFlags, fcntl_getfl, fcntl_setfl}, process::Pid};
+use rustix::{
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    process::Pid,
+};
 use serde_json::{Value, json};
 use std::{
-    env, fs::{self, File},
+    env,
+    fs::{self, File},
     io::{self, Read, Write},
-    os::{fd::{AsFd, OwnedFd}, unix::{net::UnixStream, process::CommandExt}},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
-    thread, time::{Duration, Instant},
+    thread,
+    time::{Duration, Instant},
 };
 use wharfie_app::host::{MAX_BYTES, MODE};
 
@@ -52,7 +67,9 @@ struct Pipes {
 impl Pipes {
     fn new(mut command: Command, activity: bool) -> Result<Self> {
         adopt()?;
-        let scratch = tempfile::Builder::new().prefix("wharfie-").tempdir_in("/tmp")?;
+        let scratch = tempfile::Builder::new()
+            .prefix("wharfie-")
+            .tempdir_in("/tmp")?;
         let (out, writer) = io::pipe()?;
         nonblocking(&out)?;
         let input = if activity {
@@ -64,12 +81,26 @@ impl Pipes {
             command.stdin(Stdio::null());
             None
         };
-        command.process_group(0).current_dir(scratch.path()).stderr(Stdio::null()).stdout(writer);
-        Ok(Self { input, output:File::from(OwnedFd::from(out)), command, scratch })
+        command
+            .process_group(0)
+            .current_dir(scratch.path())
+            .stderr(Stdio::null())
+            .stdout(writer);
+        Ok(Self {
+            input,
+            output: File::from(OwnedFd::from(out)),
+            command,
+            scratch,
+        })
     }
 
     fn run(self, delivery: Option<Delivery<'_>>) -> Result<(Vec<u8>, Value)> {
-        let Self { input, mut output, mut command, scratch } = self;
+        let Self {
+            input,
+            mut output,
+            mut command,
+            scratch,
+        } = self;
         let mut child = command.spawn()?;
         drop(command);
         let result = exchange(&child, input, &mut output, delivery);
@@ -77,14 +108,17 @@ impl Pipes {
             Ok(group) => group,
             Err(error) => {
                 // Scratch may still be live. Never remove it under a helper.
-                scratch.keep();
+                let _ = scratch.keep();
                 return Err(error);
             }
         };
         scratch.close()?;
         let (bytes, eof) = result?;
         ensure!(alone && status.success() && eof, "unclean activity exit");
-        Ok((bytes, json!({"leaderExitCode":status.code(),"stdoutEnded":eof,"groupExited":alone})))
+        Ok((
+            bytes,
+            json!({"leaderExitCode":status.code(),"stdoutEnded":eof,"groupExited":alone}),
+        ))
     }
 }
 
@@ -115,6 +149,7 @@ fn exchange(
     let mut terminal = None;
     let mut eof = false;
     let mut progress = started;
+    let mut leader_exited = false;
     let mut watch = if let Some(d) = &mut delivery {
         synchronize(d.channel)?;
         Some(Watch::observing(&pipe, d.attempt, None, || false))
@@ -123,17 +158,17 @@ fn exchange(
     };
     let mut buffer = [0; 16384];
     loop {
-        ensure!(started.elapsed() < limit && terminal.is_none_or(|at: Instant| at.elapsed() < GRACE),
-            "supervision timeout");
+        ensure!(
+            started.elapsed() < limit && terminal.is_none_or(|at: Instant| at.elapsed() < GRACE),
+            "supervision timeout"
+        );
         if let Some(watch) = &mut watch {
             ensure!(watch.look().is_none(), "watchdog expired");
         }
         if let (Some(d), Some(mut writer)) = (&mut delivery, input.take()) {
-            let mut rest = &d.frame[sent..];
+            let rest = &d.frame[sent..];
             #[cfg(all(feature = "portable-test", debug_assertions))]
-            if sent < 2 {
-                rest = &rest[..2-sent];
-            }
+            let rest = if sent < 2 { &rest[..2-sent] } else { rest };
             match writer.write(rest) {
                 Ok(0) => bail!("closed input"),
                 Ok(n) => {
@@ -155,7 +190,10 @@ fn exchange(
             }
         }
         let read = match output.read(&mut buffer) {
-            Ok(0) => { eof = true; 0 }
+            Ok(0) => {
+                eof = true;
+                0
+            }
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
             Err(e) => return Err(e.into()),
@@ -167,7 +205,15 @@ fn exchange(
             }
             progress = Instant::now();
             received.extend_from_slice(&buffer[..read]);
-            ensure!(received.len() <= if activity {9*MAX_BYTES + 257*4} else {MAX_BYTES+4}, "excess output");
+            ensure!(
+                received.len()
+                    <= if activity {
+                        9 * MAX_BYTES + 257 * 4
+                    } else {
+                        MAX_BYTES + 4
+                    },
+                "excess output"
+            );
             while let Some((header, _)) = received[end..].split_first_chunk() {
                 let size = u32::from_be_bytes(*header) as usize;
                 ensure!((1..=MAX_BYTES).contains(&size), "bad header");
@@ -175,7 +221,7 @@ fn exchange(
                 if next > received.len() {
                     break;
                 }
-                let frame = codec::parse(&received[end+4..next])?;
+                let frame = codec::parse(&received[end + 4..next])?;
                 end = next;
                 if !activity || frame["type"] != "log" {
                     terminal = Some(Instant::now());
@@ -185,14 +231,26 @@ fn exchange(
             }
             continue;
         }
-        if eof && !running(Pid::from_child(child)) {
-            break;
+        if !running(Pid::from_child(child)) {
+            if eof {
+                break;
+            }
+            // Drain once more after observing exit: the writer can close
+            // between a WouldBlock and the check for the leader's zombie.
+            ensure!(!leader_exited,"helper kept output open");
+            leader_exited = true;
+            continue;
         }
-        ensure!(running(Pid::from_child(child)) || eof, "helper kept output open");
-        ensure!((input.is_none() && end == received.len()) || progress.elapsed() < GRACE, "stalled transfer");
+        ensure!(
+            (input.is_none() && end == received.len()) || progress.elapsed() < GRACE,
+            "stalled transfer"
+        );
         thread::sleep(TICK);
     }
-    ensure!(input.is_none() && end == received.len() && terminal.is_some(), "incomplete exchange");
+    ensure!(
+        input.is_none() && end == received.len() && terminal.is_some(),
+        "incomplete exchange"
+    );
     Ok((received, eof))
 }
 
@@ -202,9 +260,16 @@ pub(crate) fn mapper(stage: &Stage, args: &[String]) -> Result<Value> {
     let (raw, _) = Pipes::new(cmd, false)?.run(None)?;
     let mut reader = raw.as_slice();
     let reply = codec::parse(&codec::read(&mut reader, MAX_BYTES)?)?;
-    let [path] = args else { bail!("expected one path") };
-    ensure!(reader.is_empty() && Path::new(path).is_absolute() && path.len() <= 4096
-        && reply == json!({"processVersion":1, "input":{"path":path}}), "wrong mapper answer");
+    let [path] = args else {
+        bail!("expected one path")
+    };
+    ensure!(
+        reader.is_empty()
+            && Path::new(path).is_absolute()
+            && path.len() <= 4096
+            && reply == json!({"processVersion":1, "input":{"path":path}}),
+        "wrong mapper answer"
+    );
     Ok(reply["input"].clone())
 }
 
@@ -227,7 +292,9 @@ pub(crate) fn guard() -> Result<()> {
     let mut cmd = stage.command("activity")?;
     cmd.env(SETTING, env::var(SETTING)?);
     let pipes = Pipes::new(cmd, true)?;
-    let mut transcript = tempfile::Builder::new().prefix("unclaimed-").tempfile_in(".")?;
+    let transcript = tempfile::Builder::new()
+        .prefix("unclaimed-")
+        .tempfile_in(".")?;
     share(transcript.as_file());
     // Only trusted code, empty scratch and unused pipes exist at this point.
     channel.write_all(&[1])?;
@@ -235,13 +302,23 @@ pub(crate) fn guard() -> Result<()> {
     let start = codec::parse(&body)?;
     let attempt = start["attemptId"].as_str().context("missing attempt ID")?;
     let fence = start["fencingToken"].as_str().context("missing fence")?;
-    ensure!(fence.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b':'|b'-'|b'_')), "bad fence");
+    ensure!(
+        fence
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_')),
+        "bad fence"
+    );
     let path = PathBuf::from(transcript_name(fence));
     let mut transcript = transcript.persist_noclobber(&path)?;
     let mut frame = Vec::new();
     codec::write(&mut frame, &body)?;
     stage.recheck()?;
-    let result = pipes.run(Some(Delivery { channel:&mut channel, frame, transcript:&mut transcript, attempt }));
+    let result = pipes.run(Some(Delivery {
+        channel: &mut channel,
+        frame,
+        transcript: &mut transcript,
+        attempt,
+    }));
     transcript.sync_all()?;
     let (_, exit) = result?;
     let mut receipt = File::create_new(path.with_extension("exit"))?;
@@ -272,7 +349,7 @@ impl Drop for Prepared<'_> {
 
 impl Runner for External {
     fn launch(&self) -> Result<Box<dyn Launch + '_>> {
-        self.stage.recheck()?;
+        self.stage.recheck().context(crate::portable::Refusal::Integrity)?;
         stage::private(Path::new(&self.setting))?;
         stage::private(&self.directory)?;
         Attempts::check_space(&self.directory)?;
@@ -281,12 +358,23 @@ impl Runner for External {
         channel.set_read_timeout(Some(PATIENCE))?;
         channel.set_write_timeout(Some(GRACE))?;
         let mut guard = program.role(ROLE);
-        guard.env_clear().env(MODE, ROLE).env(DESCRIPTOR, &self.stage.path)
-            .env(PIN, &self.stage.pin).env(SETTING, &self.setting)
-            .current_dir(&self.directory).process_group(0)
-            .stdin(OwnedFd::from(peer)).stdout(Stdio::null()).stderr(Stdio::null());
+        guard.arg0(ROLE)
+            .env_clear()
+            .env(MODE, ROLE)
+            .env(DESCRIPTOR, &self.stage.path)
+            .env(PIN, &self.stage.pin)
+            .env(SETTING, &self.setting)
+            .current_dir(&self.directory)
+            .process_group(0)
+            .stdin(OwnedFd::from(peer))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let child = program.spawn(&mut guard, program.check()?)?;
-        let mut launch = Prepared { host:self, child, channel };
+        let mut launch = Prepared {
+            host: self,
+            child,
+            channel,
+        };
         acknowledge(&mut launch.channel)?;
         Ok(Box::new(launch))
     }
@@ -303,13 +391,16 @@ pub(crate) fn finished(directory: &Path, fence: &str) -> Result<(Vec<u8>, Value)
     let file = stage::open(&path)?;
     ensure!(super::is_released(&file), "busy reporter");
     let mut bytes = Vec::new();
-    file.take(evidence::MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
+    file.take(evidence::MAX_FILE as u64 + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= evidence::MAX_FILE, "oversized transcript");
     let mut facts = Vec::new();
-    stage::open(&path.with_extension("exit"))?.take(1025).read_to_end(&mut facts)?;
+    stage::open(&path.with_extension("exit"))?
+        .take(1025)
+        .read_to_end(&mut facts)?;
     ensure!(facts.len() <= 1024, "oversized receipt");
     let mut exit = codec::parse(&facts)?;
-    codec::keys(&exit,&["leaderExitCode","stdoutEnded","groupExited"])?;
+    codec::keys(&exit, &["leaderExitCode", "stdoutEnded", "groupExited"])?;
     // Only reached after a successful wait for this attempt's own guard.
     exit["reporterStopped"] = json!(true);
     Ok((bytes, exit))
@@ -329,9 +420,15 @@ impl Launch for Prepared<'_> {
             crate::portable::control::delivery("mid-header", start)?;
             self.channel.write_all(&[1])?;
         }
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        let withheld = crate::portable::control::withhold(start)?;
         ensure!(self.child.wait()?.success(), "guard failed");
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        ensure!(!withheld, "unconfirmed exit");
         let fence = start["fencingToken"].as_str().context("missing fence")?;
         let (bytes, exit) = finished(&self.host.directory, fence)?;
-        Ok(evidence::verify(start, &bytes, &exit)?.context("foreign evidence")?.event)
+        Ok(evidence::verify(start, &bytes, &exit)?
+            .context("foreign evidence")?
+            .event)
     }
 }

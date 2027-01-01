@@ -17,6 +17,14 @@ portable-test = ["portable"]
 name = "wharfie-portable"
 required-features = ["portable"]
 
+[[bin]]
+name = "portable-reader"
+required-features = ["portable-test"]
+
+[[bin]]
+name = "portable-verifier"
+required-features = ["portable-test"]
+
 [[example]]
 name = "mcp-greetings"
 required-features = ["mcp"]

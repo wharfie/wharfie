@@ -36,7 +36,9 @@ fn decimal(text: &str) -> Result<(String, i64)> {
     let scale = (digits.len() - trimmed.len()) as i64 - fraction as i64;
     Ok((
         trimmed.to_owned(),
-        scale.checked_add(exponent.parse()?).context("exponent overflow")?,
+        scale
+            .checked_add(exponent.parse()?)
+            .context("exponent overflow")?,
     ))
 }
 
@@ -56,7 +58,10 @@ pub fn parse(bytes: &[u8]) -> Result<Value> {
             }
             b'0'..=b'9' => {
                 let begin = i;
-                while bytes.get(i).is_some_and(|b| matches!(b, b'0'..=b'9' | b'E' | b'e' | b'.' | b'-' | b'+')) {
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| matches!(b, b'0'..=b'9' | b'E' | b'e' | b'.' | b'-' | b'+'))
+                {
                     i += 1;
                 }
                 let token = std::str::from_utf8(&bytes[begin..i])?;
@@ -90,8 +95,9 @@ pub fn write(out: &mut impl Write, body: &[u8]) -> Result<()> {
 
 pub fn keys(value: &Value, fields: &[&str]) -> Result<()> {
     ensure!(
-        value.as_object().is_some_and(|obj| obj.len() == fields.len()
-            && fields.iter().all(|key| obj.contains_key(*key))),
+        value.as_object().is_some_and(
+            |obj| obj.len() == fields.len() && fields.iter().all(|key| obj.contains_key(*key))
+        ),
         "unexpected fields"
     );
     Ok(())
@@ -100,11 +106,18 @@ pub fn keys(value: &Value, fields: &[&str]) -> Result<()> {
 pub fn identifier(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name.as_bytes()[0].is_ascii_lowercase()
-        && name.split('-').all(|word| !word.is_empty()
-            && word.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+        && name.split('-').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
 }
 
 pub fn hash(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| s.len() == 64
-        && s.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+    value.as_str().is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
 }

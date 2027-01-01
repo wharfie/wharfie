@@ -5,7 +5,10 @@ use super::{Refusal, codec, descriptor::Descriptor};
 use crate::native::program::{FileId, file_id};
 use anyhow::{Context, Result, ensure};
 use rustix::{
-    fs::{MemfdFlags, Mode, OFlags, ResolveFlags, SealFlags, fcntl_add_seals, memfd_create, openat2, CWD},
+    fs::{
+        CWD, MemfdFlags, Mode, OFlags, ResolveFlags, SealFlags, fcntl_add_seals, memfd_create,
+        openat2,
+    },
     process::geteuid,
 };
 use sha2::{Digest, Sha256};
@@ -13,7 +16,10 @@ use std::{
     env,
     fs::{File, Metadata},
     io::{self, Read, Seek},
-    os::{fd::AsRawFd, unix::{fs::MetadataExt, process::CommandExt}},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -23,24 +29,44 @@ pub const DESCRIPTOR: &str = "WHARFIE_PORTABLE_DESCRIPTOR";
 pub const PIN: &str = "WHARFIE_PORTABLE_DESCRIPTOR_SHA256";
 
 pub fn open(path: &Path) -> Result<File> {
+    open_with(path,OFlags::NONBLOCK)
+}
+
+fn open_with(path: &Path, flags:OFlags) -> Result<File> {
     ensure!(path.is_absolute(), "absolute path required");
-    let fd = openat2(CWD, path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+    let fd = openat2(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
     let file = File::from(fd);
-    ensure!(file.metadata()?.uid() == geteuid().as_raw(), "foreign owner");
+    ensure!(
+        file.metadata()?.uid() == geteuid().as_raw(),
+        "foreign owner"
+    );
     Ok(file)
 }
 
 pub fn private(path: &Path) -> Result<File> {
-    let dir = open(path)?;
+    let dir = open_with(path,OFlags::DIRECTORY)?;
     let meta = dir.metadata()?;
-    ensure!(meta.is_dir() && meta.mode() & 0o777 == 0o700, "private directory required");
+    ensure!(
+        meta.is_dir() && meta.mode() & 0o777 == 0o700,
+        "private directory required"
+    );
     Ok(dir)
 }
 
 fn regular(meta: &Metadata, executable: bool) -> Result<FileId> {
-    ensure!(meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o6022 == 0
-        && (!executable || meta.mode() & 0o100 != 0), "invalid staged file");
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.mode() & 0o6022 == 0
+            && (!executable || meta.mode() & 0o100 != 0),
+        "invalid staged file"
+    );
     Ok(file_id(meta))
 }
 
@@ -61,36 +87,69 @@ pub struct Stage {
 impl Stage {
     pub fn resolve(engine: bool) -> Result<Self> {
         let path = PathBuf::from(env::var_os(DESCRIPTOR).context(Refusal::Descriptor)?);
-        ensure!(path.file_name().is_some_and(|n| n == "descriptor.json"), Refusal::Descriptor);
+        ensure!(
+            path.file_name().is_some_and(|n| n == "descriptor.json"),
+            Refusal::Descriptor
+        );
         let dir = path.parent().context(Refusal::Descriptor)?;
         private(dir).context(Refusal::Integrity)?;
         let pin = env::var(PIN).context(Refusal::Integrity)?;
         let descriptor = open(&path).context(Refusal::Integrity)?;
         let initial = regular(&descriptor.metadata()?, false).context(Refusal::Integrity)?;
-        ensure!((1..=MAX_BYTES as u64).contains(&initial.2), Refusal::Descriptor);
+        ensure!(
+            (1..=MAX_BYTES as u64).contains(&initial.2),
+            Refusal::Descriptor
+        );
         let mut bytes = Vec::new();
-        descriptor.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        descriptor
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
         ensure!(codec::sha(&bytes) == pin, Refusal::Integrity);
         let descriptor = Descriptor::new(&bytes)?;
-        let payload = |name:&str| -> Result<(File, FileId)> {
+        let payload = |name: &str| -> Result<(File, FileId)> {
             let file = open(&dir.join(name))?;
             let meta = regular(&file.metadata()?, true)?;
-            ensure!(descriptor.document["payloads"][name]["bytes"] == meta.2, "changed length");
+            ensure!(
+                descriptor.document["payloads"][name]["bytes"] == meta.2,
+                "changed length"
+            );
             Ok((file, meta))
         };
         let (resident, resident_id) = payload("engine").context(Refusal::Integrity)?;
         if engine {
-            ensure!(resident_id == file_id(&File::open("/proc/self/exe")?.metadata()?), Refusal::Integrity);
+            ensure!(
+                resident_id == file_id(&File::open("/proc/self/exe")?.metadata()?),
+                Refusal::Integrity
+            );
         }
-        ensure!(descriptor.document["payloads"]["engine"]["sha256"] == checksum(resident)?, Refusal::Integrity);
+        ensure!(
+            descriptor.document["payloads"]["engine"]["sha256"] == checksum(resident)?,
+            Refusal::Integrity
+        );
         let (handler, handler_id) = payload("handler").context(Refusal::Integrity)?;
-        let mut executable = File::from(memfd_create("handler", MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC)?);
+        let mut executable = File::from(memfd_create(
+            "handler",
+            MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
+        )?);
         io::copy(&mut handler.take(handler_id.2 + 1), &mut executable)?;
-        fcntl_add_seals(&executable, SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
+        fcntl_add_seals(
+            &executable,
+            SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
+        )?;
         executable.rewind()?;
-        ensure!(executable.metadata()?.len() == handler_id.2
-            && descriptor.document["payloads"]["handler"]["sha256"] == checksum(executable.try_clone()?)?, Refusal::Integrity);
-        let stage = Self { descriptor, path, pin, files:[initial, resident_id, handler_id], executable };
+        ensure!(
+            executable.metadata()?.len() == handler_id.2
+                && descriptor.document["payloads"]["handler"]["sha256"]
+                    == checksum(executable.try_clone()?)?,
+            Refusal::Integrity
+        );
+        let stage = Self {
+            descriptor,
+            path,
+            pin,
+            files: [initial, resident_id, handler_id],
+            executable,
+        };
         stage.recheck().context(Refusal::Integrity)?;
         Ok(stage)
     }
@@ -98,7 +157,10 @@ impl Stage {
     pub fn recheck(&self) -> Result<()> {
         let dir = self.path.parent().context("missing stage")?;
         private(dir)?;
-        for (name, before) in ["descriptor.json", "engine", "handler"].iter().zip(self.files) {
+        for (name, before) in ["descriptor.json", "engine", "handler"]
+            .iter()
+            .zip(self.files)
+        {
             let file = open(&dir.join(name))?;
             ensure!(file_id(&file.metadata()?) == before, "stage replaced");
         }
@@ -108,7 +170,9 @@ impl Stage {
     pub fn command(&self, mode: &str) -> Result<Command> {
         self.recheck()?;
         let mut cmd = Command::new(format!("/proc/self/fd/{}", self.executable.as_raw_fd()));
-        cmd.arg0(self.path.with_file_name("handler")).env_clear().env(MODE, mode);
+        cmd.arg0(self.path.with_file_name("handler"))
+            .env_clear()
+            .env(MODE, mode);
         Ok(cmd)
     }
 }

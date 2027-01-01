@@ -29,14 +29,14 @@ impl Exchange<'_> {
 }
 
 impl Read for Exchange<'_> {
-    fn read(&mut self, buf:&mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.set_read_timeout(self.left()?)?;
         self.0.read(buf)
     }
 }
 
 impl Write for Exchange<'_> {
-    fn write(&mut self, buf:&[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0.set_write_timeout(self.left()?)?;
         self.0.write(buf)
     }
@@ -51,6 +51,8 @@ struct Control {
     clock: Option<u64>,
     cuts: VecDeque<Value>,
     counts: BTreeMap<String, u64>,
+    capture: Option<Value>,
+    injection: Option<String>,
     failed: bool,
 }
 
@@ -60,29 +62,61 @@ fn clock(value: &Value) -> Result<Option<u64>> {
     if value.is_null() {
         Ok(None)
     } else {
-        Ok(Some(value.as_u64().filter(|t| *t <= MAX).context("invalid clock")?))
+        Ok(Some(
+            value
+                .as_u64()
+                .filter(|t| *t <= MAX)
+                .context("invalid clock")?,
+        ))
     }
 }
 
 pub fn init() -> Result<()> {
-    let Some(fd) = env::var_os("WHARFIE_TEST_CONTROL_FD") else {return Ok(())};
+    let Some(fd) = env::var_os("WHARFIE_TEST_CONTROL_FD") else {
+        return Ok(());
+    };
     let fd = fd.to_str().context("bad fd")?.parse::<i32>()?;
     // Only an inherited, already-open fd, before opening stage or storage.
     // SAFETY: fcntl with F_GETFD reads a scalar, and the launcher gives this
     // command exclusive ownership of the checked, non-stdio descriptor.
-    ensure!(fd > 2 && unsafe {libc::fcntl(fd,libc::F_GETFD)} >= 0, "invalid control fd");
-    let mut stream = unsafe {UnixStream::from_raw_fd(fd)};
+    ensure!(
+        fd > 2 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
+        "invalid control fd"
+    );
+    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
     stream.peer_addr()?;
     let initial = Exchange(&mut stream, Instant::now()).receive()?;
-    keys(&initial, &["version","clockUnixMs","cuts"])?;
+    keys(&initial, &["version", "clockUnixMs", "cuts"])?;
     ensure!(initial["version"] == 1, "invalid protocol");
     let cuts = initial["cuts"].as_array().context("missing cuts")?;
     for key in cuts {
-        keys(key, &["case","boundary","occurrence","runId","attemptId","epoch"])?;
-        ensure!(key["case"].is_string() && key["boundary"].is_string()
-            && key["occurrence"].as_u64().is_some_and(|n| n>0), "invalid cut");
+        keys(
+            key,
+            &[
+                "case",
+                "boundary",
+                "occurrence",
+                "runId",
+                "attemptId",
+                "epoch",
+            ],
+        )?;
+        ensure!(
+            key["case"].is_string()
+                && key["boundary"].is_string()
+                && key["occurrence"].as_u64().is_some_and(|n| n > 0),
+            "invalid cut"
+        );
     }
-    let state = Control { stream, clock:clock(&initial["clockUnixMs"])?, cuts:cuts.clone().into(), counts:BTreeMap::new(), failed:false };
+    let state = Control {
+        stream,
+        clock: clock(&initial["clockUnixMs"])?,
+        cuts: cuts.clone().into(),
+        counts: BTreeMap::new(),
+        capture: None,
+        injection: None,
+        failed: false,
+    };
     ensure!(CONTROL.set(Mutex::new(state)).is_ok(), "repeated control");
     Ok(())
 }
@@ -106,14 +140,29 @@ pub fn finish() -> Result<()> {
     Ok(())
 }
 
-pub fn hit(boundary:&str, run:&str, attempt:Option<&str>, epoch:i64, now:u64, bytes:&[u8]) -> Result<()> {
-    let Some(state) = CONTROL.get() else {return Ok(())};
+pub fn injection() -> Option<String> {
+    CONTROL.get()?.lock().unwrap().injection.take()
+}
+
+pub fn hit(
+    boundary: &str,
+    run: &str,
+    attempt: Option<&str>,
+    epoch: i64,
+    now: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    let Some(state) = CONTROL.get() else {
+        return Ok(());
+    };
     let mut state = state.lock().unwrap();
     ensure!(!state.failed, "failed barrier");
     let occurrence = state.counts.entry(boundary.into()).or_default();
     *occurrence += 1;
     let occurrence = *occurrence;
-    let Some(key) = state.cuts.front() else {return Ok(())};
+    let Some(key) = state.cuts.front() else {
+        return Ok(());
+    };
     if key["boundary"] != boundary || key["occurrence"] != occurrence {
         return Ok(());
     }
@@ -123,22 +172,61 @@ pub fn hit(boundary:&str, run:&str, attempt:Option<&str>, epoch:i64, now:u64, by
         key["epoch"] = json!(epoch);
     }
     let actual = json!({"case":key["case"],"boundary":boundary,"occurrence":occurrence,
-        "runId":run,"attemptId":attempt,"epoch":epoch});
+        "runId":run,"attemptId":attempt,"epoch":(epoch>0).then_some(epoch)});
     ensure!(key == actual, "wrong boundary context");
+    let mut header = json!({"hit":actual,"nowUnixMs":now,"bytes":bytes.len()});
     if boundary == "capture-before-cleanup" {
         ensure!((1..=2097160).contains(&bytes.len()), "invalid capture");
+        header["sha256"] = json!(codec::sha(bytes));
+    } else if boundary=="wait-committed" && let Some(capture) = state.capture.take() {
+        header["cleaned"] = capture;
+    } else if state.clock.is_some() && matches!(boundary,"fire-committed"|"poll-empty")
+        && matches!(key["case"].as_str(),Some("timer-replay-01"|"timer-replay-60")) {
+        header["pass"] = json!(["poll-empty","fire-committed"].iter()
+            .filter_map(|k|state.counts.get(*k)).sum::<u64>());
     }
     let mut channel = Exchange(&mut state.stream, Instant::now());
-    codec::write(&mut channel,&serde_json::to_vec(&json!({"hit":actual,"nowUnixMs":now,"bytes":bytes.len()}))?)?;
+    let body = serde_json::to_vec(&header)?;
+    ensure!(body.len()<=65536,"oversized hit");
+    codec::write(&mut channel, &body)?;
     channel.write_all(bytes)?;
     let reply = channel.receive()?;
-    keys(&reply,&["clockUnixMs"])?;
+    if boundary=="capture-before-cleanup" {
+        keys(&reply,&["clockUnixMs","release"])?;
+        ensure!(reply["release"]==actual,"wrong release");
+        state.capture=Some(actual);
+    } else if boundary=="prepared" && reply==json!({"clockUnixMs":null,"inject":"IO"}) {
+        return Err(super::Refusal::Io.into());
+    } else if boundary=="reporter-ready" && reply.get("inject").is_some() {
+        keys(&reply,&["clockUnixMs","inject"])?;
+        state.injection=Some(reply["inject"].as_str().context("bad injection")?.into());
+    } else {
+        keys(&reply, &["clockUnixMs"])?;
+    }
     state.clock = clock(&reply["clockUnixMs"])?;
     state.failed = false;
     Ok(())
 }
 
-pub fn delivery(boundary:&str, start:&Value) -> Result<()> {
-    let (epoch,_) = start["fencingToken"].as_str().and_then(|v| v.split_once(':')).context("invalid fence")?;
-    hit(boundary,start["runId"].as_str().context("missing run")?,start["attemptId"].as_str(),epoch.parse()?,now()?,&[])
+pub fn withhold(start:&Value) -> Result<bool> {
+    let armed = CONTROL.get().is_some_and(|state| {
+        state.lock().unwrap().cuts.front().is_some_and(|key|key["boundary"]=="withhold-exit")
+    });
+    delivery("withhold-exit",start)?;
+    Ok(armed)
+}
+
+pub fn delivery(boundary: &str, start: &Value) -> Result<()> {
+    let (epoch, _) = start["fencingToken"]
+        .as_str()
+        .and_then(|v| v.split_once(':'))
+        .context("invalid fence")?;
+    hit(
+        boundary,
+        start["runId"].as_str().context("missing run")?,
+        start["attemptId"].as_str(),
+        epoch.parse()?,
+        now()?,
+        &[],
+    )
 }

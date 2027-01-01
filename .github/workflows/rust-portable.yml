@@ -48,6 +48,11 @@ jobs:
       - name: Check instrumented resident
         working-directory: sdk/rust
         run: cargo test --locked -p wharfie-resident --features portable-test
+      - name: Drive the staged executable and private peers
+        working-directory: sdk/rust
+        env:
+          PORTABLE_HANDLER: ${{ runner.temp }}/handler
+        run: timeout 180 cargo test --locked -p wharfie-resident --features portable-test --test portable -- --ignored
       - name: Check staged release
         working-directory: sdk/rust
         run: cargo build --locked --release -p wharfie-resident --features portable --bin wharfie-portable
