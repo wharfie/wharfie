@@ -23,7 +23,153 @@ from trial import create, fresh
 from wire import hostile, variant
 
 
+def park_mapper_removals(obs, commands):
+    # These start commands have only the scratch audit. Hold the original
+    # rmdir calls after it has armed their returns, before ptrace resumes.
+    callers = {c.proc.pid for c in commands}
+    proceed = obs.proceed
+
+    def hold(pid, sig):
+        if pid in callers and pid in obs.io_stops:
+            obs.parked.add(pid)
+        else:
+            proceed(pid, sig)
+
+    with patch.object(obs, "proceed", hold):
+        obs.wait(lambda: obs.parked == callers, until())
+
+
 class Cuts(unittest.TestCase):
+    def test_drain_requires_a_live_owner_and_release_before_reply(self):
+        for fault, rule in [("exit-before-drain", "drain-worker"), ("early-drain", "drain-release"),
+                            ("early-drain-prefix", "drain-release")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"), \
+                        fresh(cfg, "timer-replay-01", "due") as t:
+                    t.admit()
+                    worker = t.acquire(clock=1)
+                    t.progress("WAITING", until())
+                    if fault == "exit-before-drain":
+                        t.observer.wait(lambda: worker.proc.returncode is not None, until())
+                        self.assertEqual(worker.proc.returncode, 0)
+                    t.drain(worker)
+                self.assertNotIn("drain", t.actions)
+                self.assertEqual(t.history.anchor["authority"]["state"], "ACTIVE")
+
+    def test_drain_can_answer_while_released_worker_is_still_alive(self):
+        with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:
+            obs = t.observer
+
+            def delay_exit(pid, number, args):
+                if pid in obs.commands:
+                    return False
+
+            t.admit()
+            worker = t.acquire(clock=1, audit=EntryAudit((231,), delay_exit))
+            t.progress("WAITING", until())
+            stop = t.stop
+
+            def after_reply(command, code):
+                obs.wait(lambda: worker.proc.pid in obs.parked, until())
+                self.assertIsNone(worker.proc.returncode)
+                self.assertEqual(t.history.anchor["authority"],
+                                 dict(epoch=worker.epoch, state="IDLE", sessionDigest=None))
+                obs.unpark(worker.proc.pid)
+                stop(command, code)
+
+            with patch.object(t, "stop", after_reply):
+                t.drain(worker)
+            self.assertEqual(worker.proc.returncode, 0)
+
+    def test_scratch_needs_ordered_removal_of_the_actual_directory(self):
+        # WNOWAIT leaves a zombie in the early removals. The link control
+        # reaps first but reaches the directory through a symlink.
+        for fault in ("mapper-before-reap", "activity-before-reap", "mapper-cleanup-link", "retained-scratch"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, "^scratch-reap-order$"), \
+                        fresh(cfg, "timer-replay-01", "due") as t:
+                    if fault == "retained-scratch":
+                        worker, app = held(t)
+                        t.kill(worker)
+                        finish_app(t, app)
+                        self.assertTrue((t.base / "moved").is_dir())
+                        self.assertFalse(os.path.lexists(app.scratch))
+                    else:
+                        t.admit()
+                        worker = t.acquire(clock=1)
+                        t.progress("WAITING", until())
+                        t.drain(worker)
+                obs = t.observer
+                if fault.startswith("mapper-"):
+                    app, = obs.mappers
+                    self.assertIn(app.pid, obs.mapper_reaped)
+                else:
+                    app, = obs.apps
+                    self.assertIn(app.pid, obs.guard_reaped)
+                self.assertEqual(obs.exits[app.pid], 0)
+                # Even after TemporaryDirectory has removed a hidden inode,
+                # replay must not award cleanup to the engine.
+                self.assertFalse(os.path.lexists(app.scratch))
+                with self.assertRaisesRegex(Violation, "^scratch-reap-order$"):
+                    obs.scratch.verify(app)
+
+    def test_scratch_waits_for_the_last_helper(self):
+        for fault in ("none", "helper-before-reap"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg, \
+                    tempfile.TemporaryDirectory() as directory:
+                selected = variant(cfg, Path(directory), "helper")
+                if fault == "none":
+                    with fresh(selected, "wire-01", "helper") as t:
+                        hostile(t)
+                else:
+                    with self.assertRaisesRegex(Violation, "^scratch-reap-order$"), \
+                            fresh(selected, "wire-01", "helper") as t:
+                        hostile(t)
+                obs = t.observer
+                app, = obs.apps
+                helper, = obs.helpers
+                self.assertIn(app.pid, obs.guard_reaped)
+                self.assertEqual((obs.exits[app.pid], obs.exits[helper.pid]), (0, -9))
+                self.assertEqual(app.pid in obs.scratch.cleaned, fault == "none")
+
+    def test_killed_remover_cannot_get_credit_for_judge_cleanup(self):
+        with peer(options) as cfg, self.assertRaisesRegex(Violation, "^io-exit-missing$"), \
+                fresh(cfg, "admission-01", "same-race") as t:
+            t.write("A")
+            obs = t.observer
+            cmd = t.command("start")
+            park_mapper_removals(obs, [cmd])
+            mapper, = obs.mappers
+            self.assertTrue(obs.group_reaped(mapper))
+            mapper.scratch.rmdir()
+            cmd.kill()  # no resume, hence no observed return from the remover
+            t.finish(cmd, expected=-9)
+            self.assertIn(cmd.proc.pid, obs.io_stops)
+            with self.assertRaisesRegex(Violation, "^scratch-reap-order$"):
+                obs.stopped(mapper, 0)
+
+    def test_concurrent_mapper_removals_and_dangling_replacement(self):
+        with peer(options) as cfg, fresh(cfg, "admission-01", "same-race") as t:
+            t.write("A")
+            obs = t.observer
+            commands = [t.command("start"), t.command("start")]
+            park_mapper_removals(obs, commands)
+            self.assertEqual(len(obs.scratch.pending), 2)
+            for cmd in commands:
+                obs.unpark(cmd.proc.pid)
+            for cmd in commands:
+                t.finish(cmd)
+                obs.mapped_by(cmd, t.path)
+            self.assertEqual(obs.scratch.cleaned, {m.pid for m in obs.mappers})
+            mapper = obs.mappers[0]
+            mapper.scratch.symlink_to(t.base / "absent")
+            try:
+                with self.assertRaisesRegex(Violation, "^scratch-cleanup$"):
+                    obs.stopped(mapper, 0)
+                self.assertTrue(mapper.scratch.is_symlink())
+            finally:
+                mapper.scratch.unlink()
+
     def test_prepared_exit_after_owner_reap(self):
         with peer(options) as cfg, fresh(cfg, "pre-start-01", "claimed") as t:
             t.admit()
