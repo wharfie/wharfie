@@ -53,6 +53,7 @@ jobs:
         working-directory: sdk/rust
         run: cargo test --locked -p wharfie-resident --features portable-test
       - name: Check staged release
+        id: builds
         working-directory: sdk/rust
         run: |
           cargo build --locked --release -p wharfie-resident --features portable --bin wharfie-portable
@@ -94,21 +95,17 @@ jobs:
         run: |
           cargo clippy --locked -p wharfie-resident --features portable-test --all-targets -- -D warnings
           cargo clippy --locked -p wharfie-resident --features portable --all-targets -- -D warnings
-      - name: Check formatting
-        if: always()
-        working-directory: sdk/rust
-        run: |
-          cargo fmt -p wharfie-resident
-          git diff --exit-code -- resident
       # Draft integration preflight. Use only the checked-out driver and
       # witness. The joint gate owns the other engine and foreign fixtures;
       # keep the driver's missing-cell report and failure without them.
       - name: Drive both Rust builds with the integrated independent judge
-        if: github.head_ref == 'dual/493-rust-portable' && hashFiles('conformance/v1/driver/run.py') != ''
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' && github.head_ref == 'dual/493-rust-portable' }}
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          git diff --exit-code HEAD -- conformance/v1
+          git diff --exit-code HEAD -- conformance/v1 sdk/rust
+          sha256sum --strict --quiet --check "$RUNNER_TEMP/locks/"{runtime,loader}.lock
+          echo 'Preflight without #500 root inputs: first-use-race, other-engine, legacy-node, legacy-cargo, other-schema and partial-marker are unavailable on each build.'
           target="$GITHUB_WORKSPACE/sdk/rust/target"
           common=(
             --engine rust --schema rust-portable-1
@@ -117,11 +114,17 @@ jobs:
             --runtime-lock "$RUNNER_TEMP/locks/runtime.lock"
             --loader-lock "$RUNNER_TEMP/locks/loader.lock"
           )
-          status=0
+          instrumented=0
+          release=0
           python3 -B conformance/v1/driver/run.py engine "${common[@]}" \
             --program "$target/debug/wharfie-portable" \
             --verifier "$target/debug/portable-verifier" \
-            --probe "$target/debug/portable-probe" || status=$?
+            --probe "$target/debug/portable-probe" || instrumented=$?
           python3 -B conformance/v1/driver/run.py engine "${common[@]}" \
-            --program "$target/release/wharfie-portable" --release || status=$?
-          exit "$status"
+            --program "$target/release/wharfie-portable" --release || release=$?
+          echo "Independent judge exits: instrumented=$instrumented release=$release"
+          test "$instrumented" = 0 && test "$release" = 0
+      - name: Check formatting
+        if: always()
+        working-directory: sdk/rust
+        run: cargo fmt -p wharfie-resident --check

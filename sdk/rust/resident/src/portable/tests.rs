@@ -175,9 +175,11 @@ fn ordinary_traffic_cannot_request_an_effect_then_complete_or_fail() -> Result<(
     );
     for terminal in [completed, failed] {
         let mut bytes = Vec::new();
-        for frame in [&start, &request, &terminal] {
-            write(&mut bytes, &canonical(frame))?;
-        }
+        write(&mut bytes, &canonical(&start))?;
+        let offset = bytes.len();
+        write(&mut bytes, &canonical(&request))?;
+        write(&mut bytes, &canonical(&terminal))?;
+        super::guard::tests::rejected_exchange(&start, &bytes[offset..])?;
         assert!(decode(&bytes).is_err());
         let mut alone = terminal;
         alone["sequence"] = json!(1);

@@ -698,7 +698,7 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
                 orphan["invocationId"] = json!("orphan");
                 expected.as_array_mut().unwrap().push(orphan);
             }
-            "duplicate-receipt" => expected = json!([run["receipt"],run["receipt"]]),
+            "duplicate-receipt" => expected = json!([run["receipt"], run["receipt"]]),
             "extra-work" => expected = before["work"].clone(),
             _ => unreachable!(),
         }

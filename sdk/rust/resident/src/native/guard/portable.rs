@@ -657,8 +657,64 @@ impl Launch for Prepared<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Give a sender time to finish its own shutdown after writing a
+    /// forbidden component. Observe the exit, not just a rejected decoder.
+    pub(crate) fn rejected_exchange(start: &Value, traffic: &[u8]) -> Result<()> {
+        use std::io::Seek;
+
+        let mut reply = tempfile::NamedTempFile::new()?;
+        reply.write_all(traffic)?;
+        let mut frame = Vec::new();
+        codec::write(&mut frame, &codec::canonical(start))?;
+        let (mut controller, mut channel) = UnixStream::pair()?;
+        controller.write_all(&[1, 1])?;
+        let (reader, input) = io::pipe()?;
+        let mut remaining = reader.try_clone()?;
+        let (out, writer) = io::pipe()?;
+        nonblocking(&input)?;
+        nonblocking(&out)?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-ec")
+            .arg(
+                r#"dd bs="$1" count=1 iflag=fullblock of=/dev/null status=none
+                   cat "$2"
+                   sleep 0.1"#,
+            )
+            .arg("orderly-sender")
+            .arg(frame.len().to_string())
+            .arg(reply.path())
+            .stdin(reader)
+            .stdout(writer)
+            .process_group(0);
+        let mut transcript = tempfile::tempfile()?;
+        let started = Instant::now();
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+        let result = exchange(
+            &child,
+            Some(File::from(OwnedFd::from(input))),
+            &mut File::from(OwnedFd::from(out)),
+            Some(Delivery {
+                channel: &mut channel,
+                frame,
+                transcript: &mut transcript,
+                attempt: start["attemptId"].as_str().unwrap(),
+            }),
+        );
+        let (status, alone) = reap_group(&mut child, GRACE)?;
+        ensure!(result.is_err() && alone && status.code() == Some(0));
+        ensure!(started.elapsed() < GRACE && remaining.read(&mut [0])? == 0);
+        transcript.rewind()?;
+        let mut observed = Vec::new();
+        transcript.read_to_end(&mut observed)?;
+        let mut raw = observed.as_slice();
+        ensure!(codec::read(&mut raw, MAX_BYTES)? == codec::canonical(start));
+        ensure!(raw == traffic);
+        Ok(())
+    }
 
     #[cfg(all(feature = "portable-test", debug_assertions))]
     #[test]
