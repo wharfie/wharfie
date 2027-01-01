@@ -23,8 +23,8 @@ manual runs, managed effects or existing 250 ms and 5 s host behavior.
    claim increments generation. Changed bytes before claim leave it untouched.
 2. At durable STARTED only, record original Unix ms `S` and (timed step
    only) `D=S+timeoutMs`, rejecting unsafe addition **before** STARTED,
-   release or any initializer. Overflow leaves the proven unstarted claim
-   recoverable; never wrap, clamp or substitute an untimed start. Bind the
+   release or any initializer. On overflow [release the unstarted claim](operator.md#dispatch-stops);
+   never wrap, clamp or substitute an untimed start. Bind the
    same D to retained expected start and actual start. Replay re-derives D
    from S and the pinned step; no fresh time, release or delivery. Release
    exactly once after commit. Startup consumes deadline budget. Probe all
@@ -36,7 +36,8 @@ manual runs, managed effects or existing 250 ms and 5 s host behavior.
    Only the authorized session or its already entrusted guard may deliver.
    Serialize delivery acceptance with observed complete frames. Record C
    before writing, stop sending on ambiguous write, never resend. Require
-   exact host cancel bytes in the proof; neither R nor C proves delivery.
+   the exact host cancel bytes **and** observed complete write W before
+   the terminal in the proof; neither R nor C proves delivery.
    If the terminal was already accepted, send nothing.
 4. Observation `T` is host/guard acceptance of a **complete** ordered frame,
    not handler timestamp, first byte, log timestamp, exit, ledger commit or
@@ -66,26 +67,46 @@ by order even for equal clocks. Repeat refusals with otherwise perfect
 exit evidence; for begun unsafe work **no proof** means no outcome, no
 successor, block as below. The wire and the ledger are separate assertions.
 
-[orders.raw](orders.raw) contains space-delimited examples:
-`trial R C logTime terminal T A commitOrVerificationTime wireCheck proofCheck`.
-Dash means absent; a named lowercase error is the required refusal, `ok`
-passes the physical check, uppercase denotes the proved **invocation**
-outcome. On equal arrival/abandonment times the positive observation is
-ordered first; reverse that order as a negative. Test both a wrong host
-reason and unconfirmed group exit with an otherwise valid proof.
+[orders.raw](orders.raw) contains 65 space-delimited trials:
+`trial D terminal chronologyCheck proofCheck orderedMarks…`. Dash means
+untimed (direct `single`) or no possible proof. `ok` passes the interruption
+chronology only. A lowercase error names the required refusal; uppercase
+denotes the proved **invocation** outcome, not the run outcome.
+
+Each mark is `letter<UnixMs>:<monotonicMs>` in independent **evidence
+order**, not timestamp order. S is durable start, B complete start write,
+R request commit, G guard entrusted with that committed request, A original
+abandonment, C host cancel acceptance, W complete cancel write, L accepted
+log, T terminal observation and K commit or later verification. K and A
+are never substitute arrival times. This is a projection of the ordered
+journal and committed facts; no public event for B/G/C/W/L/T. Check the
+attempt and journal binding of each mark, complete coverage and causality.
+No sorting, presumed tie winner or inference from timestamps or frame
+presence. Require independent order even when **both** clocks tie. Missing,
+repeated, ambiguous, reset or contradictory observations fail closed.
+
+For these paired clocks, use `mono(T)−mono(C)` or
+`mono(T)−(mono(S)+timeoutMs)` for grace, never Unix subtraction.
+`monotonic-cancel` and `monotonic-deadline` show only 4999 ms on the wall
+but 5000 ms elapsed. In real trials pin the original deadline's monotonic
+correlation at S, check both clocks through the attempt and apply the
+worst-case bound including sampling error. No fresh anchor on restart.
 
 [cancel.raw](cancel.raw) fixes the frame bodies for three alternate endings
 of the same `write` attempt in [the receipt example](operator.md#immutable-decision-vs-present-observation).
 Split each LF-delimited line at the first ASCII space into type and exact
 body. Prefix each body with its four-byte length. Send `start` (S=90,
 epoch 2, generation 1, synthetic fence), retain R=97, then `cancel` at 98.
-Observe `log` at 101 then **one** terminal at 102. `cancelled` proves
+Complete the writes at 91 and 99 respectively. Observe `log` at 101
+then **one** terminal at 102. `cancelled` proves
 cancellation, `protocol-failed` passes the wire only, `failed` fails the
 wire. Repeat with abandonment at 103 and reconciliation at 200. Compare
 the captured bytes to their original retained digest and the decoded start
 and host cancel to the independently retained bindings by canonical bytes.
 Alter only the reason, generation, input or component attempt. Separately
-omit, truncate or repeat the cancel. None can establish a cancelled outcome.
+omit, truncate or repeat the cancel; report unknown or short writes despite
+having a complete local copy; alter a captured body under its old hash;
+reject the log at the sink. None can establish a cancelled outcome.
 
 | Trial | Physical facts, in order | Required result |
 | --- | --- | --- |
@@ -121,6 +142,7 @@ the independent outer watchdog.
   wins, no fire or consumption; a declared signal arriving after that is
   late. If consumption wins, retain that one output and acceptance. A new
   cancellation acts on the resulting successor or conflicts on terminal.
+  The losing stale cancel returns [4 `CONFLICT`](operator.md#dispatch-stops).
   Never apply a stale mutation to a different cursor. A winning no-continuation
   decision suppresses even attempted materialization of a nonfinal successor.
 * At STARTED, R alone leaves the attempt STARTED and invocation/run RUNNING.
@@ -133,7 +155,12 @@ the independent outer watchdog.
   retains its value but cannot continue past that fence.
 * The guard survives owner death, can finish draining and enforce the original
   D, and may relay a **previously authorized** R once, including after owner
-  death. Kill before signal, then again after possible delivery: exactly
+  death. Require R before C and, if abandoned, R on the attempt **before
+  A**. `A96 R97 C98` cannot settle, even with a later matching write.
+  `R96 G96 A97 C98 W99` can: the live owner already entrusted the exact
+  request, fence, attempt and reason to this guard before dying. Missing
+  or late entrustment is insufficient. G never grants ledger authority.
+  Kill before signal, then again after possible delivery: exactly
   one complete host frame in the former, no retransmit in the latter. Missing
   delivery proof blocks cancelled settlement. Fresh cancel through a dead
   ACTIVE owner: `OWNER_ACTIVE`, no unfenced fallback. After takeover and
@@ -142,7 +169,8 @@ the independent outer watchdog.
   The guard cannot create a request, commit an outcome or release a hold.
 * Before **any** settlement require full verified host-owned start and
   transcript, exact ordered bytes and time evidence through the sole terminal,
-  clean leader exit and stdout end, stopped runner and all supervised helpers.
+  [log acceptance or verified readback](limits.md#ordinary-wire-and-logs),
+  clean leader exit and stdout end, stopped reporter, runner and all supervised helpers.
   Confirm helper status independently, including on busy finish or watchdog.
   No new release on lost start, kill, watchdog, missing terminal or live
   helper. For `cancelled` require prior R retained on that very attempt,

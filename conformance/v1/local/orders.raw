@@ -1,35 +1,65 @@
-before-expiry - - - completed 99 - 110 ok COMPLETED
-intent-first 97 - - completed 99 - 110 ok COMPLETED
-intent-later 99 - - completed 98 - 101 ok COMPLETED
-failed 97 - - failed 98 - 110 ok FAILED
-protocol 97 - - protocol-failed 98 - 110 ok FAILED
-cancel-grace 97 98 101 cancelled 5097 - 5100 ok CANCELLED
-cancel-limit 97 98 101 cancelled 5098 - 5100 grace -
-cancel-over 97 98 5097 cancelled 5099 - 5100 grace -
-crossed-success 97 98 - completed 99 - 110 crossed -
-crossed-failure 97 98 - failed 100 - 110 crossed -
-crossed-expiry 97 98 - deadline-exceeded 100 - 110 crossed -
-cancel-fault 97 98 - protocol-failed 101 - 110 ok insufficient
-cancel-fault-recovered 97 98 - protocol-failed 101 102 200 ok insufficient
-cancel-recovered 97 98 - cancelled 101 102 200 ok CANCELLED
-cancel-no-intent - 98 - cancelled 101 102 200 ok intent
-cancel-late-intent 103 98 - cancelled 101 102 200 ok intent
-cancel-no-frame 97 - - cancelled 98 102 200 no-cancel -
-deadline-early - - - deadline-exceeded 99 - 110 early -
-deadline-equal - - - deadline-exceeded 100 - 110 ok FAILED
-deadline-later - - - deadline-exceeded 101 - 110 ok FAILED
-deadline-minus - - - deadline-exceeded 5099 - 5200 ok FAILED
-deadline-limit - - - deadline-exceeded 5100 - 5200 grace -
-deadline-over - - - deadline-exceeded 5101 - 5200 grace -
-expiry-wins 99 - - deadline-exceeded 100 - 110 ok FAILED
-cancel-at-expiry 99 100 - cancelled 101 - 110 precedence -
-later-request 101 - - deadline-exceeded 102 - 110 ok FAILED
-expired-log - - 100 deadline-exceeded 101 - 110 expired-log -
-expired-success - - - completed 100 - 110 expired -
-expired-error - - - failed 100 - 110 expired -
-expired-protocol - - - protocol-failed 100 - 110 expired -
-recovered - - - deadline-exceeded 100 101 200 ok FAILED
-recovered-equal - - - deadline-exceeded 101 101 200 ok FAILED
-recovered-late - - - deadline-exceeded 102 101 200 ok observation
-abandoned-early - - - deadline-exceeded 100 99 200 ok observation
-operator-only - - - deadline-exceeded - 101 200 missing-time -
+before-expiry 100 completed ok COMPLETED S90:0 B91:1 T99:9 K110:20
+intent-first 100 completed ok COMPLETED S90:0 B91:1 R97:7 T99:9 K110:20
+intent-later 100 completed ok COMPLETED S90:0 B91:1 T98:8 R99:9 K101:11
+failed 100 failed ok FAILED S90:0 B91:1 R97:7 T98:8 K110:20
+protocol 100 protocol-failed ok FAILED S90:0 B91:1 R97:7 T98:8 K110:20
+cancel-grace 100 cancelled ok CANCELLED S90:0 B91:1 R97:7 C98:8 W99:9 L101:11 T5097:5007 K5100:5010
+cancel-limit 100 cancelled grace - S90:0 B91:1 R97:7 C98:8 W99:9 L101:11 T5098:5008 K5100:5010
+cancel-over 100 cancelled grace - S90:0 B91:1 R97:7 C98:8 W99:9 L5097:5007 T5099:5009 K5100:5010
+crossed-success 100 completed crossed - S90:0 B91:1 R97:7 C98:8 W99:9 T99:9 K110:20
+crossed-failure 100 failed crossed - S90:0 B91:1 R97:7 C98:8 W99:9 T100:10 K110:20
+crossed-expiry 100 deadline-exceeded crossed - S90:0 B91:1 R97:7 C98:8 W99:9 T100:10 K110:20
+cancel-fault 100 protocol-failed ok insufficient S90:0 B91:1 R97:7 C98:8 W99:9 T101:11 K110:20
+cancel-fault-recovered 100 protocol-failed ok insufficient S90:0 B91:1 R97:7 C98:8 W99:9 T101:11 A102:12 K200:110
+cancel-recovered 100 cancelled ok CANCELLED S90:0 B91:1 R97:7 C98:8 W99:9 T101:11 A102:12 K200:110
+cancel-no-intent 100 cancelled ok intent S90:0 B91:1 C98:8 W99:9 T101:11 A102:12 K200:110
+cancel-late-intent 100 cancelled ok intent S90:0 B91:1 C98:8 W99:9 T101:11 A102:12 R103:13 K200:110
+cancel-no-frame 100 cancelled no-cancel - S90:0 B91:1 R97:7 T98:8 A102:12 K200:110
+deadline-early 100 deadline-exceeded early - S90:0 B91:1 T99:9 K110:20
+deadline-equal 100 deadline-exceeded ok FAILED S90:0 B91:1 T100:10 K110:20
+deadline-later 100 deadline-exceeded ok FAILED S90:0 B91:1 T101:11 K110:20
+deadline-minus 100 deadline-exceeded ok FAILED S90:0 B91:1 T5099:5009 K5200:5110
+deadline-limit 100 deadline-exceeded grace - S90:0 B91:1 T5100:5010 K5200:5110
+deadline-over 100 deadline-exceeded grace - S90:0 B91:1 T5101:5011 K5200:5110
+expiry-wins 100 deadline-exceeded ok FAILED S90:0 B91:1 R99:9 T100:10 K110:20
+cancel-at-expiry 100 cancelled precedence - S90:0 B91:1 R99:9 C100:10 W100:10 T101:11 K110:20
+later-request 100 deadline-exceeded ok FAILED S90:0 B91:1 R101:11 T102:12 K110:20
+expired-log 100 deadline-exceeded expired-log - S90:0 B91:1 L100:10 T101:11 K110:20
+expired-success 100 completed expired - S90:0 B91:1 T100:10 K110:20
+expired-error 100 failed expired - S90:0 B91:1 T100:10 K110:20
+expired-protocol 100 protocol-failed expired - S90:0 B91:1 T100:10 K110:20
+recovered 100 deadline-exceeded ok FAILED S90:0 B91:1 T100:10 A101:11 K200:110
+recovered-equal 100 deadline-exceeded ok FAILED S90:0 B91:1 T101:11 A101:11 K200:110
+recovered-late 100 deadline-exceeded ok observation S90:0 B91:1 A101:11 T102:12 K200:110
+abandoned-early 100 deadline-exceeded ok observation S90:0 B91:1 A99:9 T100:10 K200:110
+operator-only 100 deadline-exceeded missing-time - S90:0 B91:1 A101:11 K200:110
+abandoned-first 100 cancelled ok intent S90:0 B91:1 A96:6 R97:7 C98:8 W99:9 T101:11 K200:110
+guard-relay 100 cancelled ok CANCELLED S90:0 B91:1 R96:6 G96:6 A97:7 C98:8 W99:9 T101:11 K200:110
+guard-unbound 100 cancelled ok relay S90:0 B91:1 R96:6 A97:7 C98:8 W99:9 T101:11 K200:110
+guard-late 100 cancelled ok relay S90:0 B91:1 R96:6 A97:7 G97:7 C98:8 W99:9 T101:11 K200:110
+tie-fenced 100 cancelled ok intent S90:0 B91:1 A97:7 R97:7 C98:8 W99:9 T101:11 K200:110
+tie-authorized 100 cancelled ok CANCELLED S90:0 B91:1 R97:7 G97:7 A97:7 C98:8 W99:9 T101:11 K200:110
+tie-intent 100 cancelled ok intent S90:0 B91:1 C98:8 R98:8 W98:8 T98:8 K110:20
+tie-delivered 100 cancelled ok CANCELLED S90:0 B91:1 R98:8 C98:8 W98:8 T98:8 K110:20
+tie-incomplete 100 cancelled ok delivery S90:0 B91:1 R98:8 C98:8 T98:8 W98:8 K110:20
+tie-crossed 100 completed crossed - S90:0 B91:1 R98:8 C98:8 W98:8 T98:8 K110:20
+tie-terminal 100 completed ok COMPLETED S90:0 B91:1 R98:8 T98:8 K110:20
+tie-terminal-then-send 100 completed precedence - S90:0 B91:1 R98:8 T98:8 C98:8 W98:8 K110:20
+tie-uncertain 100 deadline-exceeded ok observation S90:0 B91:1 A101:11 T101:11 K200:110
+tie-cleanup 100 cancelled ok CANCELLED S90:0 B91:1 R97:7 C98:8 W98:8 L98:8 T98:8 K110:20
+tie-trailing 100 cancelled order - S90:0 B91:1 R97:7 C98:8 W98:8 T98:8 L98:8 K110:20
+no-delivery 100 cancelled ok delivery S90:0 B91:1 R97:7 C98:8 T101:11 K110:20
+no-start-write 100 completed ok delivery S90:0 T99:9 K110:20
+monotonic-cancel 100 cancelled grace - S90:500 B91:501 R97:507 C98:508 W99:509 T5097:5508 K5100:5510
+monotonic-deadline 100 deadline-exceeded grace - S90:500 B91:501 T5099:5510 K5200:5610
+reset-clock 100 cancelled clock - S90:500 B91:501 R97:507 A97:507 C98:508 W99:509 T101:11 K200:110
+recovered-success 100 completed ok COMPLETED S90:0 B91:1 T99:9 A101:11 K200:110
+recovered-failure 100 failed ok FAILED S90:0 B91:1 T99:9 A101:11 K200:110
+recovered-fenced 100 completed ok COMPLETED S90:0 B91:1 A96:6 R97:7 T99:9 K200:110
+untimed-normal - completed ok COMPLETED S90:0 B91:1 L100:10 T101:11 K110:20
+untimed-recovered - completed ok COMPLETED S90:0 B91:1 L98:8 A99:9 T101:11 K200:110
+untimed-error - failed ok FAILED S90:0 B91:1 T101:11 A102:12 K200:110
+untimed-protocol - protocol-failed ok FAILED S90:0 B91:1 T101:11 K110:20
+untimed-cancel - cancelled ok CANCELLED S90:0 B91:1 R97:7 C98:8 W99:9 L101:11 T102:12 K200:110
+untimed-fault - protocol-failed ok insufficient S90:0 B91:1 R97:7 C98:8 W99:9 T102:12 K200:110
+untimed-expiry - deadline-exceeded untimed - S90:0 B91:1 T101:11 K110:20
