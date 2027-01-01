@@ -58,7 +58,7 @@ describe('live docs verification transport and evidence', () => {
     await rm(bundleDir, { recursive: true, force: true });
   });
 
-  /** @param {{oversize?: boolean, redirect?: boolean, cacheable?: boolean, compressedProvider?: boolean, throwSynchronously?: boolean, stall?: boolean}} [fault] */
+  /** @param {{oversize?: boolean, redirect?: boolean, cacheable?: boolean, compressedProvider?: boolean, throwSynchronously?: boolean, stall?: boolean, oldWorker?: boolean}} [fault] */
   function transport(fault = {}) {
     let active = 0;
     let peak = 0;
@@ -156,7 +156,9 @@ describe('live docs verification transport and evidence', () => {
                       : '<html>Bad request</html>'
                     : landing
                       ? index
-                      : routed.body?.data,
+                      : fault.oldWorker && options.path === '/service-worker.js'
+                        ? 'self.addEventListener("fetch", () => {});'
+                        : routed.body?.data,
             );
           });
         },
@@ -183,8 +185,8 @@ describe('live docs verification transport and evidence', () => {
     );
 
     expect(report.success).toBe(true);
-    expect(report.checks).toHaveLength(37);
-    expect(mock.calls).toHaveLength(37);
+    expect(report.checks).toHaveLength(39);
+    expect(mock.calls).toHaveLength(39);
     expect(mock.peak()).toBeLessThanOrEqual(4);
     expect(mock.peak()).toBeGreaterThan(1);
     expect(
@@ -225,10 +227,25 @@ describe('live docs verification transport and evidence', () => {
     expect(
       report.checks.some((check) => check.failure === 'unexpected-status'),
     ).toBe(true);
-    expect(mock.calls).toHaveLength(37);
+    expect(mock.calls).toHaveLength(39);
     expect(JSON.stringify(report)).not.toMatch(
       /evil\.example|private-location-detail/,
     );
+  });
+
+  it('rejects a stale service worker even when the HTML matches', async () => {
+    const report = await verifyDocsSite(
+      { url: 'https://docs.wharfie.dev/', bundleDir },
+      transport({ oldWorker: true }).request,
+    );
+    expect(report.success).toBe(false);
+    expect(report.checks.filter((check) => !check.success)).toEqual([
+      expect.objectContaining({
+        method: 'GET',
+        path: '/service-worker.js',
+        failure: 'unexpected-retirement-worker',
+      }),
+    ]);
   });
 
   it('requires the cutover no-store policy on HTML GET and HEAD responses', async () => {
@@ -285,7 +302,7 @@ describe('live docs verification transport and evidence', () => {
       },
     ]);
     expect(mock.responses.every((response) => response.destroyed)).toBe(true);
-    expect(mock.calls).toHaveLength(37);
+    expect(mock.calls).toHaveLength(39);
     expect(Buffer.byteLength(JSON.stringify(report))).toBeLessThan(16 * 1024);
   });
 

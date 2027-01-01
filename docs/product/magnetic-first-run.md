@@ -1,13 +1,12 @@
 # Magnetic first-run experience
 
-**Status:** Versioned release candidate · **Last updated:** 2026-08-06
+**Status:** Published preview · **Last updated:** 2026-12-30
 
-This note defines Wharfie's north-star promise as a concrete first-run
-experience. The authoring, packaging, storage, and foreground-resume surfaces,
-canonical starter, and complete copied-starter harness are versioned here. The
-repository gate runs them against Wharfie's packed npm tarball. Release
-acceptance remains open until that same gate passes against the published
-preview package.
+The [JS quickstart](../guides/quickstart.md) includes the resumable demo.
+The [v0.0.20 release workflow](https://github.com/wharfie/wharfie/actions/runs/52797952341)
+passed the copied-starter check against both the candidate and the published
+npm package. This is automated evidence. The [uncoached trials](../../ROADMAP.md#next-test-the-handoff-under-load)
+will measure where new developers need help.
 
 ## The product moment
 
@@ -87,8 +86,9 @@ npm ci
 npm run verify:magnetic-first-run
 ```
 
-A copied or published starter exposes its product journey from the starter
-directory:
+For the [published starter](../guides/quickstart.md), run these commands in
+the copied starter directory. For an unpublished candidate, use the
+[matching tarball](../../README.md#try-it) in place of `npm install`.
 
 ```bash
 npm install
@@ -268,10 +268,6 @@ pinning an npm patch. The
 canonical app, polished showcase, hidden harness, and explicitly noncanonical
 playground now have separate in-repository boundaries.
 
-The versioned path is an **A- / 9 out of 10 release candidate**: the beginner
-path preserves the small application and adds the polished
-interruption-and-resumption moment without presenting harness machinery as
-application architecture. It earns that grade as a shipped experience only
-after the same gate passes against the published preview.
-The other main first-run objection is weight: this candidate installed 205 npm
-packages and produced a 148.5 MiB Darwin executable.
+The July and August measurements above describe earlier builds. Measure
+installation size, artifact size and time to the first resumed result again
+before drawing conclusions about the current preview.

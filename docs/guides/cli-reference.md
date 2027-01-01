@@ -21,6 +21,11 @@ belong to your application. `<app> wharfie …` selects its operator commands.
 
 ## Run from source
 
+[Set up the pinned toolchain](../../contributing/contributing.md#set-up-the-pinned-toolchain)
+before `npm ci`. A checkout requires the exact `.nvmrc` Node and
+`package.json#packageManager` npm versions. The wider Node range in
+`package.json#engines` is for the installed package.
+
 ```bash
 git clone https://github.com/wharfie/wharfie.git
 cd wharfie
@@ -28,9 +33,7 @@ npm ci
 node ./bin/wharfie --help
 ```
 
-Use the supported Node range in `package.json#engines`; contributors use the
-exact `.nvmrc` Node and `package.json#packageManager` npm pins. Tagged previews
-are deliberately kept off `latest`; see the
+Tagged previews are deliberately kept off `latest`; see the
 [preview release guide](preview-release.md). The CLI examples use `wharfie`
 as shorthand for `node ./bin/wharfie` from the repository root.
 

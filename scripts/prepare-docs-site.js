@@ -55,7 +55,17 @@ export function prepareDocsSite({ outputDir, repoRoot = REPO_ROOT }) {
   const statusArgs = ['status', '--porcelain', '--untracked-files=normal'];
   const status = readGit(repoRoot, statusArgs);
   const source = path.join(repoRoot, 'docs', 'site');
-  const index = readFileSync(path.join(source, 'index.html'));
+  // Keep the source directly previewable, but ship one self-contained object.
+  let html = readFileSync(path.join(source, 'index.html'), 'utf8');
+  const logo = '../assets/beanie.svg';
+  if (html.includes(`src="${logo}"`)) {
+    const image = readFileSync(path.join(source, logo), 'base64');
+    html = html.replaceAll(
+      `src="${logo}"`,
+      `src="data:image/svg+xml;base64,${image}"`,
+    );
+  }
+  const index = Buffer.from(html);
   const edge = readFileSync(path.join(source, 'edge-router.js'), 'utf8');
   const template = JSON.parse(
     readFileSync(path.join(source, 'hosting.template.json'), 'utf8'),

@@ -2,7 +2,7 @@
 
 **Release state updated 2026-12-30 · Proposed delivery order**
 
-Package a JavaScript or TypeScript CLI, leave work running on a trusted Linux
+Package a JavaScript, TypeScript or Rust CLI, leave work running on a trusted
 host, then reconnect with the same executable to see what happened and change
 what runs next. That's the [product goal](PROJECT.md).
 
@@ -16,16 +16,18 @@ update on AWS and Hetzner.
   (`84bd9bc39e03fbf713055a4a59081c3283abb229`), December 30, 2026. Use
   `@wharfie/wharfie@0.0.20` on npm (`preview`, not `latest`); the AWS companion
   is a GitHub download only.
-  [Hosted checks only](docs/guides/recipient-preview.md#release-evidence):
-  no live AWS or Hetzner checks, operational soak or in-place upgrade from
-  v0.0.19. Start with a fresh data root or new deployment.
-- **On `master`, not in v0.0.20:** [local MCP usage](docs/guides/rust-operations.md#inspect-local-mcp-usage)
-  (#412) and [schedule failure checks](docs/guides/rust-operations.md#find-a-schedule-that-keeps-failing)
-  (#421) for the Rust resident.
+  [Hosted checks](docs/guides/recipient-preview.md#release-evidence) covered
+  public downloads, a disposable Linux service account and an external
+  Cargo project including result replay. No live AWS or Hetzner checks,
+  operational soak or in-place upgrade from v0.0.19. Start with a fresh
+  data root or new deployment.
+- **[0.0.21 candidate](docs/guides/preview-release.md#check-the-0021-candidate) on `master`, not in v0.0.20:** [local MCP usage](docs/guides/rust/mcp.md#inspect-local-mcp-usage)
+  (#412) and [schedule failure checks](docs/guides/rust/health.md#find-a-schedule-that-keeps-failing)
+  (#421) for the Rust resident. Rebuild with the candidate commit to try them.
 - **Previous preview: [v0.0.19](https://github.com/wharfie/wharfie/releases/tag/v0.0.19)**
   (`f1c396428850b2c00190f431dba2e8acb0d7d942`). [Hosted checks only](docs/guides/recipient-preview.md#release-evidence).
   It was the first published preview to include the [#183 fix](https://github.com/wharfie/wharfie/issues/183)
-  for operator reads during writes and to [require confirmation](docs/guides/cli-reference.md#confirm-cloud-data-loss)
+  for operator reads during writes and to [require confirmation](docs/guides/cli/deployment.md#confirm-cloud-data-loss)
   for the exact host incarnation before destroy ([#128](https://github.com/wharfie/wharfie/issues/128)).
 - **Tagged, unpublished: v0.0.18** (`8402c4cc`). On December 5, 2026,
   publication stopped at the
@@ -37,11 +39,22 @@ update on AWS and Hetzner.
 
 <a id="current-truth"></a>
 
-## Merged in source
+<a id="merged-in-source"></a>
 
-Use the [v0.0.20 builder](docs/guides/installation.md) and package fresh
-executables to try these changes. Installing a newer builder doesn't change
-commands embedded in an existing app.
+## What you can run today
+
+[Rust applications](docs/guides/rust-applications.md) can use the
+`v0.0.20` Git tag for both SDK crates. Cargo links the app, resident and
+SQLite without Node. The [Rust operator](docs/guides/rust-operations.md)
+supports named runs, runtime jobs, schedules, webhooks, local MCP tools,
+Linux systemd and macOS login services, backups and revision handoff.
+[ADR 0051](docs/architecture/decisions/0051-rust-application-authoring.md)
+defines the two hosts and the remaining service validation criteria.
+
+The [v0.0.20 Node builder](docs/guides/installation.md) packages JS/TS or
+[compiled programs](docs/guides/native-applications.md), including mixed
+native and JS/TS activities. Node and Rust stores aren't interchangeable.
+Rebuild the application to pick up new packaged commands.
 
 - **Bring your CLI.** [`wharfie app init`](docs/guides/existing-cli.md) creates
   a manifest for an existing ESM project. Opt one exported operation into a
@@ -49,14 +62,14 @@ commands embedded in an existing app.
   from [authenticated webhooks](docs/guides/workflow-webhooks.md) (#211).
 - **Supervise local work.** #215 adds optional workflow activity deadlines,
   supervised helpers, writer groups,
-  [packaged same-parent worker replacement](docs/guides/cli-reference.md#supervise-one-packaged-worker)
-  and [scheduled revision handoff](docs/guides/cli-reference.md#pause-drain-and-switch-revisions).
+  [packaged same-parent worker replacement](docs/guides/cli/resident.md#supervise-one-packaged-worker)
+  and [scheduled revision handoff](docs/guides/cli/resident.md#pause-drain-and-switch-revisions).
   Schedules can [use a time zone, coalesce overlapping runs and start at macOS
   login](docs/guides/application-structure.md#choose-a-calendar-and-login-behavior).
-  [`retire-unknown`](docs/guides/cli-reference.md#retire-an-unknown-workflow-outcome)
+  [`retire-unknown`](docs/guides/cli/recovery.md#retire-an-unknown-workflow-outcome)
   ends scheduling for a blocked run without claiming how it finished.
   Inspected takeover remains the default after a crash with active authority.
-  [ADRs 0043–0049](docs/architecture/decisions/README.md) are still proposed.
+  [ADRs 0043–0050](docs/architecture/decisions/README.md) are still proposed.
 - **Diagnose a resident.** [`status`](docs/guides/operator-status.md) shows
   the serving revision, blocked work and schedule progress (#218).
   [`doctor`](docs/guides/operator-status.md#check-an-unattended-worker)
@@ -79,11 +92,13 @@ commands embedded in an existing app.
   Draining needs support in the installed release, and rollback needs it in
   the retained one. v0.0.17 has neither.
 
-Two opt-in checkout experiments also merged (neither is generally available or
-part of any preview release): the [Rust resident](#in-parallel-measure-the-rust-resident)
-(#214) with shared Node images and a Linux comparison (#219), and a
-[trusted-node proof](#later-recover-on-a-second-trusted-machine) on one host
-(#222).
+**Checkout experiments:** [hosting JS/TS on the Rust resident](#in-parallel-measure-the-rust-resident),
+[trusted-node recovery on one host](#later-recover-on-a-second-trusted-machine)
+and [remote Rust builds](experiments/builders/README.md) are outside the
+preview. The [native check client](experiments/builders/candidate.md) runs
+checks on a named SSH host. The [Hetzner pilot](experiments/builders/hetzner/README.md)
+is specific to Marginal; live [CodeBuild operations](experiments/builders/serverless/README.md)
+are disabled.
 
 <a id="outcome-1-a-local-cli-becomes-a-durable-portable-service"></a>
 <a id="work-next"></a>
@@ -92,19 +107,17 @@ part of any preview release): the [Rust resident](#in-parallel-measure-the-rust-
 
 These are goals for the **next candidate**, not results for v0.0.20.
 
-1. **Check the consumer audit before handoff.** Reuse the
-   [publisher's check](scripts/publish-preview-release.js) in
-   [CI](.github/workflows/ci.yml) and the
-   [tag build](.github/workflows/release-preview.yml) before attestation.
-   Install the exact core tarball alone with isolated npm settings and no
-   inherited lockfile or overrides. Verify its integrity and run
-   `npm audit --workspaces=false --omit=dev --audit-level=moderate`.
-   Prove a failing consumer stops the build even when the checkout audit
-   passes. Repeat at publication because resolution and advisories can change.
+1. **Keep the consumer audit green.** [CI](.github/workflows/ci.yml) and the
+   [tag build](.github/workflows/release-preview.yml) now
+   [audit the exact core tarball](docs/guides/development-validation.md#production-dependency-audit)
+   in a fresh consumer before handoff. Check that the candidate and release
+   tarballs match byte for byte. Repeat the audit at publication because
+   resolution and advisories can change.
 2. **Freeze one candidate.** Align core, the AWS companion, peer versions,
    lockfile and `hello-world` dependency. Pass the full CI suite
    ([development checks](docs/guides/development-validation.md), Linux
-   single-executable application (SEA), `remote-recovery`, `magnetic-first-run`
+   single-executable application (SEA), `node-free`, `rust-runtime`,
+   `remote-recovery`, `magnetic-first-run`
    with `verify-app-init`, `replacement-recovery` and recipient/consumer proofs)
    and the [Hetzner contract check](docs/guides/live-deployment-acceptance.md#prepare-the-controller).
    Archive the full tag commit and six attested files together. Allow time for
@@ -149,7 +162,7 @@ files. The runner defines the test; a pass requires receipts for this candidate.
    return the same request ID and keep A selected; replaying A's
    `deployment recover` must return `repair`. Verify both histories and outputs,
    destroy only owned resources with A's
-   [confirmed `deployment destroy`](docs/guides/cli-reference.md#confirm-cloud-data-loss)
+   [confirmed `deployment destroy`](docs/guides/cli/deployment.md#confirm-cloud-data-loss)
    and independently confirm their absence.
 
 **Run endurance separately.** Use the [same candidate](docs/guides/operational-soak.md#rehearse-then-run)
@@ -195,17 +208,17 @@ prerelease and check anonymous downloads. Update the public entry points
   create, upload, activation and deletion. Reject conflicting ownership or
   credential scope. Missing controller state alone cannot prove cleanup, and
   the proof must clean its own generated keys, temporary SEAs and caches.
-  Measure interrupted updates and rollbacks against the [4,096-record journal
-  limit](docs/guides/deployment-journal-capacity.md) before designing rollover;
-  retain the 32-record recovery reserve. Until rollover exists, a deployment
-  can accept only a finite number of updates. Delete or quarantine legacy AWS
-  abstractions that don't serve this lifecycle before adding another provider
-  or topology.
-- **Report a rejected AWS launch.** [Provisioning](src/deployment/providers/aws/single-node-provisioning.js)
-  treats every EC2 launch error as a possible lost reply. A definite refusal,
-  such as a quota or permission error, therefore ends as a timeout, and
-  `destroy` can request the launch again. Surface the refusal without
-  weakening recovery from a real lost reply.
+  The [journal capacity proof](docs/guides/deployment-journal-capacity.md)
+  counts three records per settled update or rollback, including recovery
+  after a lost activation reply. Track extra drain renewals against the
+  4,096-record limit and preserve the 32-record recovery reserve. Delete
+  or quarantine legacy AWS abstractions that don't serve this lifecycle
+  before adding another provider or topology.
+- **Verify AWS launch recovery.** [Provisioning](src/deployment/providers/aws/single-node-provisioning.js)
+  reports a [recognized first-request refusal](docs/guides/installation.md#recovering-an-interrupted-first-apply)
+  after checking inventory. Exercise cleanup
+  without a new launch, and separately verify that an earlier lost reply
+  still requires reconciliation even if a later request is refused.
 - **Let data outlive a cloud host.** A destroyed or lost host takes its root
   disk with it, and `deployment exec` can't run the [cold backup](docs/guides/backup-restore.md)
   because it requires a running service. Design and prove a retained-data
@@ -215,29 +228,31 @@ prerelease and check anonymous downloads. Update the public entry points
   was 205 npm packages and a 148.5 MiB macOS executable. Measure the next
   candidate, then reduce both.
 
-## In parallel: measure the Rust resident
+<a id="in-parallel-measure-the-rust-resident"></a>
 
-This checkout [experiment](experiments/rust-runtime/README.md) is not generally
-available or part of any preview release. It runs JS/TS in Node children and
-keeps one revision per SQLite app database. Trusted apps under
+## In parallel: evaluate the JS/TS bridge
+
+The [bridge](experiments/rust-runtime/README.md#build-and-run-a-javascript-application)
+runs JS/TS in Node children under the Rust resident. It is separate from
+the supported Cargo path for Rust apps. Trusted apps under
 one Unix user can [share a verified Node image](experiments/rust-runtime/README.md#node-image-reuse)
-across data roots. The builder now rejects unsupported schedules, webhooks,
+across data roots. The bridge builder rejects schedules, webhooks, MCP,
 external activity packages, step deadlines and uncertainty policies.
 
-**Five full Linux x64 pairs remain outstanding.** CI runs one short pair.
-Run the [full comparison](experiments/rust-runtime/README.md#paired-linux-proof)
-on a quiet cgroup v2 host, alternating order. Check timer and signal recovery
-and managed writes; the crash tests around destination commit are separate.
-Compare cold start, idle memory with 32 waits, 100 serial and 100 queued
-workflows, recovery time, CPU and installed size for one and two apps.
+**[Five full Linux x64 trials](experiments/rust-runtime/README.md#linux-results)
+ran on December 26** at `43f0b944` on one shared GitHub runner. With 32
+waiting runs, median idle proportional set size (PSS) was 188 MiB for Node SEA
+and 3.7 MiB for both the bridge and native Rust. The bridge still starts
+Node for each activity. It took 15.4 seconds to drain 100 runs versus
+14.9 for SEA and 5.2 for native Rust. These are fixture results, not
+measurements of the v0.0.20 release.
 
-**Proposed decision rule:** require correct behavior first. Across five
-pairs, use median Rust/SEA ratios: halve both total and anonymous idle
-proportional set size, with at most 20% higher p95 serial latency and 5%
-higher warm cgroup peak. Report ranges and file-cache charges; that peak
-isn't total footprint. Even a pass leaves multi-revision recovery, service
-updates and rollback, storage compatibility and operator parity to prove
-before reconsidering the [Node default](docs/architecture/decisions/0005-typescript-and-component-boundary.md).
+Both Rust configurations met the proposed thresholds on that runner:
+halve total and anonymous idle PSS, allow at most 20% higher p95 serial
+latency and 5% higher warm cgroup peak. [Repeat the comparison](experiments/rust-runtime/README.md#paired-linux-proof)
+on representative hardware. Before reconsidering the JS/TS default, prove
+the bridge can handle multi-revision recovery, service updates and rollback,
+storage compatibility and the same operator commands as the Node host.
 
 <a id="outcome-2-a-failed-coordinator-can-be-safely-replaced"></a>
 <a id="work-next-1"></a>
@@ -246,7 +261,9 @@ before reconsidering the [Node default](docs/architecture/decisions/0005-typescr
 
 The [trusted-node proof](docs/guides/trusted-node-proof.md) exercises enrollment,
 revocation, exact revision and capability checks, mutual TLS, single-use
-leases and recovery under a newer coordinator epoch. It uses independent
+leases and recovery under a newer coordinator epoch. It now covers worker
+outage and rejoin: unrelated work proceeds, but a lost connection after
+activity entry leaves that run blocked for reconciliation. It uses independent
 processes on **one host**, a provider-shaped test client and local payload
 and snapshot fixtures. The [live DynamoDB supervisor proof](llm/checkpoints/2026-08-28-resident-dynamodb-authority-supervisor.md)
 is separate. The activation-readiness decision remains **NO-GO**: the public

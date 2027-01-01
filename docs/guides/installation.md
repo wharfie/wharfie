@@ -2,9 +2,18 @@
 
 Wharfie **v0.0.20** is published for evaluation on npm's `preview` channel and
 as a [GitHub prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.20).
-It is experimental and not ready for production use. Start with the
-[quickstart](quickstart.md) or install the exact Node-hosted builder in your
-own npm project:
+It is experimental and not ready for production use.
+
+**Rust without Node:** [build with Cargo](rust-applications.md). Pin both
+`wharfie-app` and `wharfie-resident` to the `v0.0.20` Git tag. Use Rust
+1.100.1 and a C toolchain on the target platform: macOS on Apple silicon or
+glibc Linux on x64 or arm64. Skip the npm steps below.
+
+**JS/TS or a [compiled program](native-applications.md):** the npm builder
+requires Node `>=24.13.1 <25`. The [JS/TS quickstart](quickstart.md) builds
+for the current machine: macOS or glibc Linux on x64 or arm64. For a compiled
+program, build on the target platform; on macOS, only arm64 is supported.
+Install the exact builder version in your npm project:
 
 ```bash
 npm install --save-dev @wharfie/wharfie@0.0.20 --save-exact
@@ -29,7 +38,11 @@ binary release contract is documented in
 [Preview releases](./preview-release.md). v0.0.20 records source commit
 `84bd9bc39e03fbf713055a4a59081c3283abb229`; later changes on `master` are not
 part of those published bytes.
-For development against current source instead:
+
+For development against current source, clone the repository and
+[set up the pinned toolchain](../../contributing/contributing.md#set-up-the-pinned-toolchain).
+In a checkout, `npm ci` stops with `EBADDEVENGINES` unless you use exactly
+Node 24.13.1 and npm 11.12.0:
 
 ```bash
 git clone https://github.com/wharfie/wharfie.git
@@ -38,10 +51,9 @@ npm ci
 node ./bin/wharfie --help
 ```
 
-The npm builder requires Node `>=24.13.1 <25`. The handoff recipe and
-contributors use Node 24.13.1 and npm 11.12.0, the exact toolchain pins declared
-by this release. Recipients of generated application executables do not need
-Node, npm, a source checkout, or the builder's dependencies.
+The handoff recipe and contributors use Node 24.13.1 and npm 11.12.0.
+Recipients of generated application executables do not need Node, npm,
+a source checkout, or the builder's dependencies.
 
 The Node-hosted builder can be installed from the published package, verified
 release tarball, or a development checkout. The separate provider-free
@@ -54,21 +66,11 @@ The [quickstart](quickstart.md) copies it from the release tag and installs
 its pinned npm dependency. For a service on a separate Linux host, follow the
 [recipient handoff guide](recipient-preview.md).
 
-The deeper tarball-based workflow for the completed service preview is the
-[single-host developer preview](./developer-preview.md). The tarball also
-includes the supported `examples/steady-file` starter and can be installed into
-a clean builder workspace without using the checkout as application runtime
-authority. Its accepted split builder/clean-target run is recorded in the
-[checksummed checkpoint](../../llm/checkpoints/2026-07-29-single-host-developer-preview.md).
-
-Ordinary `npm test` is coverage-free. The runner places its default Jest cache
-and any default coverage output in one owned OS-temporary root and removes it
-after success, failure, or a child signal. Use `npm run test:coverage` when
-coverage is wanted explicitly. The clean-install path `npm run test:ci` invokes
-that coverage run, along with lint and type checks, package-tarball
-verification, the provider-boundary receipt, and a production dependency audit.
-Native LMDB and generated-SEA proofs are separate because they exercise host
-file-locking and platform packaging behavior.
+To test a development checkout, follow the
+[single-host developer preview](developer-preview.md). It packages the
+`steady-file` starter from a local tarball and runs it on a separate Linux
+target. See [development validation](development-validation.md) for the
+checkout's test, coverage and packaging checks.
 
 ## AWS deployment companion
 
@@ -121,7 +123,7 @@ dependency and 85 MiB limits, and runs a provider-enabled SEA after hiding its
 source install and clearing `PATH`.
 
 With v0.0.20, `wharfie app package --self-deployable`
-creates an application SEA with [deployment preview and apply](cli-reference.md#try-the-experimental-deployment-lifecycle)
+creates an application SEA with [deployment preview and apply](cli/deployment.md)
 and the commands below, including
 [managed drain](graceful-updates.md) and
 [deployment rollback](remote-recovery.md#roll-back-a-settled-deployment).
@@ -167,7 +169,7 @@ The AWS path requires suitable default-VPC public-network prerequisites;
 Hetzner uses its public network and Wharfie creates no private network. Destroy
 removes the bounded resources Wharfie created, including the node and its
 root-disk data. Use `journal.incarnationId` from
-`deployment status --json` to [confirm permanent data loss](cli-reference.md#confirm-cloud-data-loss).
+`deployment status --json` to [confirm permanent data loss](cli/deployment.md#confirm-cloud-data-loss).
 An unconfirmed destroy refuses to start. Packaged `deployment inspect` and `deployment reconcile` are
 not exposed yet.
 The [live provider results](recipient-preview.md#release-evidence) are for

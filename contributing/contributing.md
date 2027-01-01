@@ -4,6 +4,23 @@ Work in a Git checkout. Start with [PROJECT.md](../PROJECT.md) for the product
 contract and [ROADMAP.md](../ROADMAP.md) for current priorities. Preserve any
 unrelated changes already in the working tree.
 
+## Choose a toolchain
+
+For the Node builder and runtime, use the [pinned toolchain](#set-up-the-pinned-toolchain).
+For the [Rust SDK and resident](../sdk/rust/), use Rust 1.100.1 and a C
+toolchain. With rustup installed, you can run the resident tests from the
+repository root without Node:
+
+```sh
+rustup toolchain install 1.100.1 --profile minimal
+cargo +1.100.1 test --locked --manifest-path sdk/rust/Cargo.toml --release -p wharfie-resident
+```
+
+The `node-free` job in [CI](../.github/workflows/ci.yml) also runs consumer
+and recovery checks with Node blocked. See the [Rust test guide](../docs/guides/rust-applications.md#test-your-program)
+for the separate SDK and native fixture commands. The experimental
+[JS/TS bridge](../experiments/rust-runtime/README.md) uses both toolchains.
+
 ## Set up the pinned toolchain
 
 Contributors use the exact Node version in `.nvmrc` and npm version in
@@ -40,7 +57,11 @@ AWS and Hetzner when the selected artifact carries the needed capability.
 ## Validate a change
 
 Start with the [task index](../AGENTS.md) and the card for the decision
-you are changing. Stage new files so the offline layout check can see them.
+you are changing. The [source layout](../src/README.md) maps each decision
+to a directory in `src/` and its tests in `test/`. Process-death tests
+live in [`test/recovery/`](../test/recovery/).
+
+Stage new files so the offline layout check can see them.
 For example, to change signal delivery:
 
 ```sh
@@ -48,7 +69,7 @@ npm test -- --runInBand --runTestsByPath test/ledger/execution-ledger-workflow-l
 node scripts/check-layout.js
 ```
 
-The complete ordinary merge gate is:
+For the Node builder and runtime, the full local check is:
 
 ```sh
 npm run test:ci

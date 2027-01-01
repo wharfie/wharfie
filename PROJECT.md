@@ -1,10 +1,28 @@
 # Wharfie project charter
 
-**Status:** active project reset · **Last updated:** 2026-12-26
+**Status:** experimental single-host preview · **Last updated:** 2026-12-30
 
 ## One sentence
 
 Wharfie turns an ordinary TypeScript, JavaScript or Rust CLI into a portable executable that can run locally or become a durable, observable service on trusted machines.
+
+## What works today
+
+The [published preview](ROADMAP.md#release-state) operates on one trusted
+host. The [Node builder](docs/guides/installation.md) packages JS/TS and
+compiled programs. [Cargo](docs/guides/rust-applications.md) can build a
+Rust app and its workflow engine without Node. Both support local work,
+scheduled runs and Linux user services. The Rust executable can also install
+a [macOS login worker](docs/guides/rust/upgrade.md#run-at-login-on-macos).
+Each runtime has its own store and recovery commands.
+
+The [release evidence](docs/guides/recipient-preview.md#release-evidence)
+records what was exercised for each version. Rust is supported in source;
+v0.0.20 verified Cargo result replay but didn't run the
+[48-hour Rust service test](docs/architecture/decisions/0051-rust-application-authoring.md#consequences).
+The trusted-node work below describes the design and
+[one-host experiments](docs/guides/trusted-node-proof.md).
+Automatic failover between machines is still a goal.
 
 ## Why Wharfie exists
 
@@ -87,11 +105,17 @@ Wharfie is not:
 - an agent framework, prompt store, or chat-session persistence layer; or
 - a promise that arbitrary user code physically executes exactly once.
 
-Breaking changes are expected during the reset. There are no current downstream users to preserve, so the repository should optimize for a coherent eventual design and fast learning rather than compatibility with v1 or incidental internal APIs.
+Breaking changes are expected during the preview. Document the compatibility
+limits of each release, especially for retained work and backups. There is
+no compatibility commitment to v1 or incidental internal APIs.
 
 ## Key semantics
 
 ### Trusted mesh and coordinator recovery
+
+This section describes the Node runtime and its internal distributed
+experiments. For a Cargo-built executable, see the Rust resident's
+[local coordinator recovery procedure](docs/guides/rust-operations.md#recover-a-stopped-coordinator).
 
 All enrolled nodes are trusted. The first distributed design has one coordinator that is authoritative at the durable-store boundary, not one irreplaceable coordinator machine. A partitioned process can continue believing it is leader and issuing messages, so correctness cannot depend on stopping stale processes. One durable authority record per application is co-located with its execution ledger. Initial acquisition and deliberate, caller-confirmed takeover are linearizable conditional transitions; takeover increments a monotonic epoch. The production operator path owns that confirmation, and control-store authoritative writers bind to the current tuple. New physical assignments carry its epoch, while each attempt additionally carries a per-invocation generation; storage rejects stale fencing values.
 
@@ -107,7 +131,15 @@ The DynamoDB primitive and internal resident supervisor have deterministic and l
 
 [ADR 0041](docs/architecture/decisions/0041-sealed-lmdb-application-state-snapshot-transport.md) advances the receipt to version 2 and adds the bounded internal application-state transport. Under settled exact application-state history and the exact durable `CLOSED` barrier, publication writes a marker and seals the whole physical LMDB store before reading its bounded `data.mdb`; every ordinary mutation in every namespace sharing that store then fails until exact selected retained activation removes the seal, while an unselected source remains sealed. The provider publication call is not trusted as evidence: exact immediate readback and a final authority-and-barrier-fenced central publication record are required. Replacement validates an exact retained copy or durably claims a truly absent store root, creates `lmdb` exclusively, and hard-links privately staged `data.mdb` before snapshot-scoped evidence makes hydration logically committed. A central create-or-exact-replay activation binds the transport, the exact current `CLOSED` replacement barrier and authority, a `wasr1` physical replica, and `RETAINED` or `HYDRATED` status before destination-local activation and ordinary readiness. LMDB roots should remain dedicated to one application even though the physical seal correctly fences all namespaces in a shared file.
 
-The receipt, payload distribution, sealed snapshot transport, and [explicit successor-authority repair](docs/architecture/decisions/0042-successor-authority-partial-hydration-repair.md) for one stale incomplete hydration-recovery receipt are complete internal slices. The repair retains the old receipt unchanged, records one stable repair plus append-only exact-current authorizations, and remains resumable across another takeover without creating repair-of-repair. The wrapper still has no production call site, and current resident product gates remain local/LMDB-only. Product activation, multi-node service recovery, arbitrary crash-time consistency, recovery after loss of every sealed copy, trusted-node authorization and placement, the remaining system crash matrix, and multi-Region behavior remain open. Local development may exercise explicit authority through LMDB, but a local-only store cannot provide automatic failover after loss of its host. Other providers and a later peer-quorum store need their own certified profile without changing the public model.
+The receipt, payload distribution, sealed snapshot transport, and [explicit successor-authority repair](docs/architecture/decisions/0042-successor-authority-partial-hydration-repair.md) for one stale incomplete hydration-recovery receipt are complete internal slices. The repair retains the old receipt unchanged, records one stable repair plus append-only exact-current authorizations, and remains resumable across another takeover without creating repair-of-repair.
+
+The [trusted-node proof](docs/guides/trusted-node-proof.md) exercises grants,
+placement, worker rejoin and coordinator replacement in separate processes
+on one host. It uses a test client and local copies of payloads and snapshots.
+The public Node resident still uses local LMDB. Cross-host authorization,
+storage and service recovery, arbitrary crash-time consistency, loss of all
+sealed copies and multi-Region behavior remain open. Other providers and a
+later peer-quorum store need their own certified profile.
 
 ### Committed outcomes and effects
 

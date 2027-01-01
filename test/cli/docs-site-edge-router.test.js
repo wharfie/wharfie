@@ -169,8 +169,38 @@ describe('documentation CloudFront viewer-request routing', () => {
     },
   );
 
+  it('retires the old worker without intercepting fetches or reloading tabs', async () => {
+    const result = handler(createEvent('/service-worker.js'));
+    expect(result.statusCode).toBe(200);
+    expect(result.headers['content-type'].value).toBe(
+      'text/javascript; charset=utf-8',
+    );
+    expect(result.headers['cache-control'].value).toBe('no-store');
+    expect(JSON.stringify(result)).not.toContain('private-');
+
+    const listeners = new Map();
+    /** @type {string[]} */
+    const actions = [];
+    runInNewContext(result.body.data, {
+      self: {
+        addEventListener: listeners.set.bind(listeners),
+        skipWaiting: async () => actions.push('skipWaiting'),
+        registration: { unregister: async () => actions.push('unregister') },
+      },
+    });
+    expect(listeners.has('fetch')).toBe(false);
+    for (const name of ['install', 'activate']) {
+      await new Promise((resolve) =>
+        listeners.get(name)({ waitUntil: resolve }),
+      );
+    }
+    expect(actions).toEqual(['skipWaiting', 'unregister']);
+  });
+
   it.each([
     '/unknown',
+    '/service-worker.js/',
+    '/sub/service-worker.js',
     '/favicon.ico',
     '/INSTALL',
     '/install//',
@@ -229,7 +259,13 @@ describe('documentation CloudFront viewer-request routing', () => {
   ])(
     'refuses unsupported method %s before any route reaches the origin',
     (method) => {
-      for (const uri of ['/', '/install', '/install.sh', '/unknown']) {
+      for (const uri of [
+        '/',
+        '/install',
+        '/install.sh',
+        '/service-worker.js',
+        '/unknown',
+      ]) {
         const result = handler(createEvent(uri, method));
 
         expect(result.statusCode).toBe(405);
@@ -249,6 +285,7 @@ describe('documentation CloudFront viewer-request routing', () => {
     ...redirectRoutes.map(([uri]) => uri),
     '/install.sh',
     '/install.ps1',
+    '/service-worker.js',
     '/unknown',
   ])('returns the same headers and no generated body for HEAD %s', (uri) => {
     const getResult = handler(createEvent(uri));

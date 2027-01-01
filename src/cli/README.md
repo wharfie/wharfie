@@ -1,8 +1,14 @@
 # CLI
 
-The shipped Wharfie source CLI lives here. Its top-level command groups are
-`app` and `ops`. Durable source workflow
-creation is the flat command
+For the Node host, [source commands](entry.js) start here and
+[packaged commands](packaged/) run inside the application executable.
+See the [CLI reference](../../docs/guides/cli-reference.md) for both.
+For an executable built with `wharfie-resident` and Cargo, use the
+[Rust operator guide](../../docs/guides/rust-operations.md). It addresses
+runs by name and uses a separate SQLite store.
+
+The source CLI has two command groups: `app` and `ops`. To
+[start a workflow](../../docs/guides/cli/workflows.md) from source, use
 `wharfie ops start --workflow <workflow-id> --idempotency-key <stable-key>`;
 the packaged equivalent is `<app> wharfie start ...` and deliberately has no
 `--dir` override. A bounded linear plan may contain ordinary activity,
@@ -10,7 +16,7 @@ persisted timer, and current-wait signal steps. The exact-revision resident
 executes activities and fires due timers as framework work; there is no public
 timer-fire command.
 
-Deliver a signal with
+[Deliver a signal](../../docs/guides/cli/signals.md) with
 `wharfie ops signal --run-id <run-id> --signal <signal-step-id> --delivery-id <stable-delivery-id> --payload <json>`
 or packaged `<app> wharfie signal ...`. All four values are required. Reuse the
 same delivery ID and exact request after response loss. Only the signal named
@@ -264,9 +270,11 @@ and run-level `cancel` are workflow-aware. JSON inspection uses the schema-v8
 redacted view with safe timer, signal-wait, and signal-delivery lifecycle state,
 whose dedicated projection rows omit signal payloads, payload references,
 digests, and actor fields. The existing event history retains its safe actor
-metadata. Branches, loops, parallel workflow steps, an early-signal inbox,
-managed-effect workflow successors, schedule pause/resume controls, and public
-log tail/search remain unsupported.
+metadata. [Pausing admission](../../docs/guides/cli/resident.md#pause-drain-and-switch-revisions)
+blocks new runs across the application. The worker continues to process
+work it already accepted. Per-schedule pause, branches, loops,
+parallel workflow steps, an early-signal inbox, managed-effect workflow
+successors and public log tail/search remain unsupported.
 
 ## Cloud deployment
 
@@ -356,7 +364,7 @@ IPv4, and server. Destroy deletes those resources and the application/control
 data currently held on the node's root disk. Confirm permanent loss with the
 exact `journal.incarnationId` from `deployment status --json`. Destroy refuses
 to start without it. Recovery resumes only a journaled purge decision; see
-[confirm cloud data loss](../../docs/guides/cli-reference.md#confirm-cloud-data-loss).
+[confirm cloud data loss](../../docs/guides/cli/deployment.md#confirm-cloud-data-loss).
 
 Packaged `deployment inspect` and `deployment reconcile` are not exposed yet.
 The live packaged apply/activate/adopt/restart/destroy checks on AWS and

@@ -315,12 +315,19 @@ check can report a public-distribution failure, but it does not undo publication
 or move an npm dist-tag.
 
 After the public download and [Git tag checks](#check-the-0021-candidate)
-pass, update the installation examples, roadmap, separately published site
-and the `publishedVersion` in `test/cli/docs-command-surface.test.js`.
+pass, update the installation examples and the `publishedVersion` in
+`test/cli/docs-command-surface.test.js`.
 Use that same release tag for [both Cargo dependencies](rust-applications.md#write-the-program)
 and the [MCP example](rust/mcp.md). Build the example from outside
 the Wharfie checkout and check that `Cargo.lock` pins both crates to the
-released commit.
+released commit. Record the checks that ran for this tag in the
+[recipient guide](recipient-preview.md#release-evidence), README, docs
+index and [roadmap](../../ROADMAP.md#release-state).
+
+Once those guides land, [update the docs site](docs-site.md#update-content-or-roll-it-back).
+Pin walkthroughs to the **reviewed guide commit** and the source link to
+the **release commit**. The release tag may still contain the previous
+preview's documentation. Publishing the site is a separate operation.
 
 A rerun resumes a matching draft, accepts a matching npm publication when an
 earlier command response was lost, and treats an already finalized exact
