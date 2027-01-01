@@ -43,7 +43,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           tools=$(git rev-parse HEAD:experiments/blood-runtime/toolchain)
           codec=$(git rev-parse HEAD:engines/blood/codec/lib)
-          echo "source=$HEAD_SHA tools=$tools codec=$codec runner=$ImageVersion"
+          stage=$(git rev-parse HEAD:engines/blood/stage/lib)
+          echo "source=$HEAD_SHA tools=$tools codec=$codec stage=$stage runner=$ImageVersion"
           test "$tools" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$codec" = cec2615884e20bc58e9066a48e589bec00a8219d
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld || ! -x /usr/bin/strace ]]; then
@@ -80,6 +81,5 @@ jobs:
             echo "Unexpectedly replaced the stage snapshot"
             exit 1
           fi
-          cat diagnostic
-          grep -Fq snapshot diagnostic
-          grep -Eiq 'private|inaccessible|visibility|not (public|accessible|visible)' diagnostic
+          grep -F 'rejected sealed_field_write: snapshot is sealed to its own package and namespace' diagnostic
+          test ! -e "$root/unexpected"

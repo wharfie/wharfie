@@ -4,6 +4,7 @@ pub extern service Files {
     fn env(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "wf_stage_env"
     fn uid() -> u32 = "wf_stage_uid"
     fn directory(path: [u8]) -> i32 = "wf_stage_dir"
+    fn lookup(dir: i32, leaf: std.ffi.CStr) -> i32 = "wf_stage_lookup"
     fn open(dir: i32, leaf: std.ffi.CStr) -> i32 = "wf_stage_open"
     fn running() -> i32 = "wf_stage_self"
     fn stat(fd: i32, mut dev: u64, mut ino: u64, mut size: u64, mut mode: u32,
@@ -54,18 +55,37 @@ priv fn directory(path: str) -> i32 needs { Files } fails { Error } {
     fd
 }
 
-priv fn leaf(dir: i32, name: std.ffi.CStr) -> i32 needs { Files } fails { Error } {
-    let fd = Files.open(dir, name)
+priv fn lookup(dir: i32, name: std.ffi.CStr) -> i32 needs { Files } fails { Error } {
+    let fd = Files.lookup(dir, name)
     if fd < 0 { fail integrity() }
     fd
 }
 
-priv fn file_stamp(fd: i32, executable: bool) -> Stamp needs { Files } fails { Error } {
-    let s = stamp(fd)?
+priv struct OpenFile {
+    fd: i32
+    info: Stamp
+}
+
+priv fn check_stamp(fd: i32, expected: Stamp) needs { Files } fails { Error } {
+    unchanged(expected, stamp(fd)?)?
+}
+
+// O_PATH lets us check the owner and reject links and special files before
+// any data open. Hold the reference until the read fd names that same inode.
+priv fn leaf(dir: i32, name: std.ffi.CStr, executable: bool) -> OpenFile needs { Files } fails { Error } {
+    let reference = lookup(dir, name)?
+    defer { let _ = Files.close(reference) }
+    let info = stamp(reference)?
     // S_IFREG | 0500 or 0400, owned and without writable aliases.
     let required: u32 = if executable { 0x8140 } else { 0x8100 }
-    if s.mode != required || s.links != 1 { fail integrity() }
-    s
+    if info.mode != required || info.links != 1 { fail integrity() }
+    let fd = Files.open(dir, name)
+    if fd < 0 { fail integrity() }
+    if (try check_stamp(fd, info)).is_err() {
+        let _ = Files.close(fd)
+        fail integrity()
+    }
+    OpenFile { fd, info }
 }
 
 priv fn read_exact(fd: i32, size: u64) -> Vec<u8> needs { Files } fails { Error } {
@@ -82,7 +102,7 @@ priv fn read_exact(fd: i32, size: u64) -> Vec<u8> needs { Files } fails { Error 
 priv fn eof(fd: i32, before: Stamp) needs { Files } fails { Error } {
     let extra: Vec<u8> = [0]
     if Files.read(fd, mut extra, 0) != 0 { fail integrity() }
-    unchanged(before, stamp(fd)?)?
+    check_stamp(fd, before)?
 }
 
 // Admission needs a measurement, not an in-memory executable. Keep even
@@ -119,33 +139,31 @@ priv fn payload(fd: i32, info: Stamp, lock: Lock) needs { Files } fails { Error 
 }
 
 priv fn verify_engine(dir: i32, lock: Lock, executing: bool) -> Stamp needs { Files } fails { Error } {
-    let fd = leaf(dir, c"engine")?
-    defer { let _ = Files.close(fd) }
-    let info = file_stamp(fd, true)?
+    let file = leaf(dir, c"engine", true)?
+    defer { let _ = Files.close(file.fd) }
     if executing {
         // Neither argv[0] nor another copy with identical bytes is the
         // staged executable. Compare the actual running inode.
         let current = Files.running()
         if current < 0 { fail integrity() }
         defer { let _ = Files.close(current) }
-        unchanged(info, stamp(current)?)?
+        check_stamp(current, file.info)?
     }
-    payload(fd, info, lock)?
-    info
+    payload(file.fd, file.info, lock)?
+    file.info
 }
 
 priv fn verify_handler(dir: i32, lock: Lock) -> Stamp needs { Files } fails { Error } {
-    let fd = leaf(dir, c"handler")?
-    defer { let _ = Files.close(fd) }
-    let info = file_stamp(fd, true)?
-    payload(fd, info, lock)?
-    info
+    let file = leaf(dir, c"handler", true)?
+    defer { let _ = Files.close(file.fd) }
+    payload(file.fd, file.info, lock)?
+    file.info
 }
 
 priv fn check_leaf(dir: i32, name: std.ffi.CStr, info: Stamp) needs { Files } fails { Error } {
-    let fd = leaf(dir, name)?
+    let fd = lookup(dir, name)?
     defer { let _ = Files.close(fd) }
-    unchanged(info, stamp(fd)?)?
+    check_stamp(fd, info)?
 }
 
 priv fn control(key: std.ffi.CStr) -> str needs { Files } fails { Error } {
@@ -212,16 +230,15 @@ priv fn verify(executing: bool) -> Stage needs { Files } fails { Error } {
     let root = stamp(dir)?
     // Private directory, 0700 or read-only 0500.
     if root.mode != 0x41c0 && root.mode != 0x4140 { fail integrity() }
-    let fd = leaf(dir, c"descriptor.json")?
-    defer { let _ = Files.close(fd) }
-    let descriptor = file_stamp(fd, false)?
-    let d = pinned(fd, descriptor, pin)?
+    let file = leaf(dir, c"descriptor.json", false)?
+    defer { let _ = Files.close(file.fd) }
+    let d = pinned(file.fd, file.info, pin)?
     if d.engine != "blood" { fail integrity() }
     let program = verify_engine(dir, d.program, executing)?
     let handler = verify_handler(dir, d.handler)?
     let s = Stage {
         app_id: d.app_id.clone(), revision_id: d.revision.id.clone(), snapshot: move d,
-        pin: move pin, path: move path, dir: root, descriptor, program, handler
+        pin: move pin, path: move path, dir: root, descriptor: file.info, program, handler
     }
     check_names(dir, s)?
     s
@@ -239,11 +256,11 @@ pub fn inspect() -> Declaration needs { Files } fails { Error } {
     declaration(s)?
 }
 
-priv fn remeasure(dir: i32, name: std.ffi.CStr, info: Stamp, digest: str) needs { Files } fails { Error } {
-    let fd = leaf(dir, name)?
-    defer { let _ = Files.close(fd) }
-    unchanged(info, stamp(fd)?)?
-    check_digest(fd, info, digest)?
+priv fn remeasure(dir: i32, name: std.ffi.CStr, executable: bool, info: Stamp, digest: str) needs { Files } fails { Error } {
+    let file = leaf(dir, name, executable)?
+    defer { let _ = Files.close(file.fd) }
+    unchanged(info, file.info)?
+    check_digest(file.fd, info, digest)?
 }
 
 /// Pre-claim handoff: check against the original binding, never a fresh
@@ -253,14 +270,14 @@ pub fn recheck(s: Stage) -> Vec<u8> needs { Files } fails { Error } {
     let dir = directory(s.path)?
     defer { let _ = Files.close(dir) }
     same_directory(s.dir, stamp(dir)?)?
-    remeasure(dir, c"descriptor.json", s.descriptor, s.pin)?
-    remeasure(dir, c"engine", s.program, s.snapshot.program.digest)?
-    let fd = leaf(dir, c"handler")?
-    defer { let _ = Files.close(fd) }
-    unchanged(s.handler, file_stamp(fd, true)?)?
-    let bytes = read_exact(fd, s.handler.size)?
+    remeasure(dir, c"descriptor.json", false, s.descriptor, s.pin)?
+    remeasure(dir, c"engine", true, s.program, s.snapshot.program.digest)?
+    let file = leaf(dir, c"handler", true)?
+    defer { let _ = Files.close(file.fd) }
+    unchanged(s.handler, file.info)?
+    let bytes = read_exact(file.fd, s.handler.size)?
     if codec.sha256_hex(bytes) != s.snapshot.handler.digest { fail integrity() }
-    eof(fd, s.handler)?
+    eof(file.fd, s.handler)?
     check_names(dir, s)?
     bytes
 }

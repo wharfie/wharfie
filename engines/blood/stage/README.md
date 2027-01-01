@@ -34,9 +34,10 @@ Every failure is `stage.Error { code: str }`, with just the uppercase class.
 3. [File checks](lib/files.blood) use an absolute, link-free path to
    `descriptor.json` (0400) under an owned private directory (0700 or 0500).
    Siblings `engine` and `handler` are 0500. All three must be owned,
-   single-link regular files. Check the actual running inode via
-   `/proc/self/exe`, lengths, exact SHA-256s, EOF, metadata and directory
-   identity. Bind the directory by owner, device, inode and mode. Its size,
+   single-link regular files. Use `O_PATH` to check ownership and type
+   before opening for data; keep the reference until the read fd matches.
+   Check the running inode via `/proc/self/exe`, lengths, exact SHA-256s,
+   EOF and metadata. Bind the directory by owner, device, inode and mode. Its size,
    link count and ctime may change for unrelated entries. Bind **each**
    selected file by its own identity, size, mode, link count and ctime.
    File measurements stream in ≤1 MiB blocks. The
@@ -76,8 +77,8 @@ infer the scheme from a prefix.
 
 - `stage.declaration(s)?` exports a detached copy. Edits cannot replace the
   authenticated snapshot. `stage.workflow(stage.declaration(s)?, workflow, name)`
-  gives `plan`, `run`,
-  `definition` and `count`. Run binds app and name only. For any in-range
+  gives `plan`, `run`, `definition` and `count`. Run binds app and name only.
+  For any in-range
   ordinal `stage.activate(w, index)` gives `step_id`, `continuation` and
   `target`: the timer for positive `delay_ms`, otherwise the invocation
   with `activity_id`. `stage.attempt(a, generation)` accepts only activities
@@ -133,17 +134,19 @@ host, target flags and executable hashes stay outside that lock.
 The driver compares each launch inode byte-for-byte with the separately
 built probe before execution via its open fd. Deliberate engine substitutions
 are inspected by the trusted external reader. Only temporary owner changes
-use `sudo chown`; the probe runs as the ordinary runner. A separate negative
-build must reject direct snapshot replacement. Runtime controls try changing
-both labels, each independently and together, and editing an exported copy.
+use `sudo chown`; the probe runs as the ordinary runner. Require successful
+metadata lookup and refusal before a read could fail on permissions.
+A separate negative build must reject direct snapshot replacement with
+`sealed_field_write`. Runtime controls change the labels independently and
+together, and edit an exported copy.
 
 The request probe hashes the definition separately and emits the exact
 selected value and binding. It admits compact `1e15` literals of 56,000
 and 145,000 items even when a duplicate selection would push the report
 past 4 MiB. Other controls check exact refusal streams, all descriptor
 trials, raw and embedded codec cases, live in-place changes, identical-byte
-replacements, unrelated sibling changes and both 256 MiB file boundaries. Private syscall
-traces check absence of app launch, store access and file writes on the
+replacements, unrelated sibling changes and both 256 MiB file boundaries.
+Private syscall traces check absence of app launch, store access and file writes on the
 descriptor trials. Temporary files and traces are discarded. Successful
 validation ends at the library boundary; the `NOT_FOUND` lookup, actual
 store corruption probes, mapping process, dispatch and qualification are

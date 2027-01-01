@@ -21,10 +21,14 @@ int wf_stage_dir(const char *data, size_t len) {
     memcpy(path, data, len);
     path[len] = 0;
     const struct open_how how = {
-        .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+        .flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
         .resolve = RESOLVE_NO_SYMLINKS,
     };
     return syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+}
+
+int wf_stage_lookup(int dir, const char *leaf) {
+    return openat(dir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC);
 }
 
 int wf_stage_open(int dir, const char *leaf) {

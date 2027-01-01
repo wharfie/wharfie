@@ -114,7 +114,8 @@ def verified_program(path):
         yield f"/proc/{os.getpid()}/fd/{fd}"
 
 
-def invoke(label, program, args, env, data=b"", error=None, trace=False):
+def invoke(label, program, args, env, data=b"", error=None, trace=False, foreign=None):
+    trace = trace or foreign is not None
     with verified_program(program) as executable:
         cmd = [executable, *args]
         if trace:
@@ -130,6 +131,15 @@ def invoke(label, program, args, env, data=b"", error=None, trace=False):
         assert calls.count(b"execve(") == 1 and b"execveat(" not in calls, label
         assert b"empty-store" not in calls and b"private-input" not in calls, label
         assert b"O_CREAT" not in calls and b"O_RDWR" not in calls and b"O_WRONLY" not in calls, label
+        if foreign is not None:
+            # A permission error on an ordinary read would mask a missing
+            # owner check. Require one successful metadata lookup and stop.
+            directory = foreign == Path(env[PATH]).parent
+            quoted = b'"' + os.fsencode(foreign if directory else foreign.name) + b'"'
+            opens = [line for line in calls.splitlines()
+                     if quoted in line and (b"openat(" in line or b"openat2(" in line)]
+            assert len(opens) == 1 and b"O_PATH" in opens[0] and opens[0].split()[-1].isdigit(), label
+            assert not directory or b'"descriptor.json"' not in calls, label
         log.unlink()
     return p.stdout
 
@@ -617,11 +627,12 @@ def owners(f):
         try:
             after = path.lstat()
             assert after.st_uid == 0 and after.st_mode == before.st_mode and os.path.samestat(before, after)
-            invoke("wrong owner " + path.name, PROBE, ["inspect"], env, error="INTEGRITY", trace=True)
+            invoke("wrong owner " + path.name, PROBE, ["inspect"], env, error="INTEGRITY", foreign=path)
         finally:
             subprocess.run([*chown, str(uid), path], check=True, timeout=10)
         assert invoke("owner restored", PROBE, ["inspect"], env) == token
-    print("ownership: directory and each selected leaf refused separately; each restored stage accepted", flush=True)
+    print("ownership: directory and each leaf refused after successful O_PATH, before read; "
+          "each restored stage accepted", flush=True)
 
 
 def recheck(f):
