@@ -15,7 +15,7 @@ import stat
 import struct
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 
 PROBE, CONTRACT = map(Path, sys.argv[1:])
@@ -130,10 +130,10 @@ def verified_program(path, *, image=None):
         yield f"/proc/{os.getpid()}/fd/{fd}"
 
 
-def invoke(label, program, args, env, data=b"", error=None, trace=False, foreign=None):
-    trace = trace or foreign is not None
+def invoke(label, program, args, env, data=b"", error=None, trace=False, metadata_only=None, tracer=()):
+    trace = trace or metadata_only is not None
     with verified_program(program) as executable:
-        cmd = [executable, *args]
+        cmd = [*tracer, executable, *args]
         if trace:
             log = Path(env["WHARFIE_DATA_ROOT"]).parent / "trace"
             cmd = ["/usr/bin/strace", "-qq", "-f", "-s", "4096", "-e", "trace=%file,%process",
@@ -147,14 +147,14 @@ def invoke(label, program, args, env, data=b"", error=None, trace=False, foreign
         assert calls.count(b"execve(") == 1 and b"execveat(" not in calls, label
         assert b"empty-store" not in calls and b"private-input" not in calls, label
         assert b"O_CREAT" not in calls and b"O_RDWR" not in calls and b"O_WRONLY" not in calls, label
-        if foreign is not None:
-            # A permission error on an ordinary read would mask a missing
-            # owner check. Require one successful metadata lookup and stop.
-            directory = foreign == Path(env[PATH]).parent
-            quoted = b'"' + os.fsencode(foreign if directory else foreign.name) + b'"'
+        if metadata_only is not None:
+            # A permission error could mask a missing owner check. Even
+            # readable wrong modes must stop at a successful metadata open.
+            directory = metadata_only == Path(env[PATH]).parent
+            quoted = b'"' + os.fsencode(metadata_only if directory else metadata_only.name) + b'"'
             opens = [line for line in calls.splitlines()
                      if b"openat(" in line or b"openat2(" in line or b"open(" in line]
-            # The data open would now use a procfs name, not the leaf.
+            # Require the last open of ANY name, including /proc/self/fd/N.
             assert [line for line in opens if quoted in line] == [opens[-1]], label
             assert b"O_PATH" in opens[-1] and opens[-1].split()[-1].isdigit(), label
             assert not directory or b'"descriptor.json"' not in calls, label
@@ -579,7 +579,7 @@ def paths(f):
     invoke("wrong executing inode", PROBE, ["load"], env, error="INTEGRITY")
     assert invoke("offline reader", PROBE, ["inspect"], env) == token
     f.folder.chmod(0o750)
-    invoke("not private", f.engine, ["load"], env, error="INTEGRITY")
+    invoke("not private", f.engine, ["load"], env, error="INTEGRITY", metadata_only=f.folder)
     f.folder.chmod(0o700)
     alias = f.folder.parent / "alias"
     for path in (f.folder, f.folder.parent):
@@ -604,7 +604,15 @@ def paths(f):
                 path.mkdir()
             elif fault == "fifo":
                 os.mkfifo(path, mode)
-            invoke(f"{path.name} {fault}", PROBE, ["inspect"], env, error="INTEGRITY")
+            readable = fault in ("writable", "wrong-mode")
+            if readable:
+                reference = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+                try:
+                    assert Path(f"/proc/self/fd/{reference}").read_bytes() == data
+                finally:
+                    os.close(reference)
+            invoke(f"{path.name} {fault}", PROBE, ["inspect"], env, error="INTEGRITY",
+                   metadata_only=path if readable else None)
             if fault == "directory":
                 path.rmdir()
             else:
@@ -626,6 +634,8 @@ def paths(f):
     assert invoke("signed engine", PROBE, ["inspect"], controls) == token
     put(f.engine, f.program, 0o500)
     f.check("restored", f.raw)
+    print("modes: directory and six readable leaf modes refused at O_PATH before any data open, "
+          "including procfs reopen", flush=True)
     print("files: driver rejected changed engine before exec; trusted reader checked inode, modes, links "
           "including ancestors, dirs, FIFOs, absence, substitution and signing", flush=True)
 
@@ -645,7 +655,7 @@ def owners(f):
         try:
             after = path.lstat()
             assert after.st_uid == 0 and after.st_mode == before.st_mode and os.path.samestat(before, after)
-            invoke("wrong owner " + path.name, PROBE, ["inspect"], env, error="INTEGRITY", foreign=path)
+            invoke("wrong owner " + path.name, PROBE, ["inspect"], env, error="INTEGRITY", metadata_only=path)
         finally:
             subprocess.run([*chown, str(uid), path], check=True, timeout=10)
         assert invoke("owner restored", PROBE, ["inspect"], env) == token
@@ -653,13 +663,18 @@ def owners(f):
           "each restored stage accepted", flush=True)
 
 
+def build_shim(root, name):
+    shim = root / (name + ".so")
+    subprocess.run(["/usr/lib/llvm-18/bin/clang", "-shared", "-fPIC", "-Wall", "-Werror",
+                    Path(__file__).with_name(name + ".c"), "-o", shim], check=True, timeout=30)
+    return shim
+
+
 def interpose(f):
     # Only the offline reader loads the interposer. The driver watches the
     # two inodes independently of both the reader's result and the shim.
     env = f.stage(f.raw)
-    shim = f.folder.parent / "swap.so"
-    subprocess.run(["/usr/lib/llvm-18/bin/clang", "-shared", "-fPIC", "-Wall", "-Werror",
-                    Path(__file__).with_name("swap.c"), "-o", shim], check=True, timeout=30)
+    shim = build_shim(f.folder.parent, "swap")
     libc = ctypes.CDLL(None)
     IN_OPEN, IN_MOVE_SELF = 0x20, 0x800
     for target in (f.file, f.engine, f.handler):
@@ -696,10 +711,10 @@ def interpose(f):
 
 
 @contextmanager
-def after_load(f, env, *, image=None, tracer=()):
+def after_load(f, env, *, image=None, tracer=(), pass_fds=()):
     # The gate is after load and before recheck in one live consumer.
     with verified_program(f.engine, image=image) as executable, subprocess.Popen(
-            [*tracer, executable, "recheck"], env=env, bufsize=0,
+            [*tracer, executable, "recheck"], env=env, bufsize=0, pass_fds=pass_fds,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         try:
             assert select([p.stdout], [], [], 10)[0] and p.stdout.read(6) == b"ready\n"
@@ -707,6 +722,104 @@ def after_load(f, env, *, image=None, tracer=()):
         finally:
             if p.poll() is None:
                 p.kill()
+
+
+def exchange_order(lines, phase, trigger, prior):
+    # Trace the kernel order independently of the shim. Data opens go
+    # through /proc/self/fd; -y identifies the actual inode's path.
+    def read(path, result):
+        return rb"read\(\d+<" + re.escape(os.fsencode(path)) + rb">, " + result
+
+    if phase == "recheck":
+        gate, = [i for i, line in enumerate(lines) if line.startswith(b"read(0<") and b'"G"' in line]
+        lines = lines[gate + 1:]
+    swap, = [i for i, line in enumerate(lines) if line.startswith(b"renameat2(")]
+    assert b"RENAME_EXCHANGE" in lines[swap] and lines[swap].endswith(b"= 0")
+    assert swap > 0 and re.fullmatch(read(trigger, rb".*\)\s+= [1-9]\d*"), lines[swap - 1])
+    if prior is not None:
+        # An earlier swap could fail on that open fd's own stamp check
+        # even with check_names removed. Require the last lookup as well.
+        eof = rb'"", 1\)\s+= 0'
+        assert any(re.fullmatch(read(prior, eof), line) for line in lines[:swap - 1]), prior.name
+        final, = [i for i, line in enumerate(lines) if i > swap and line.startswith(b"openat(")
+                  and b'"' + os.fsencode(prior.name) + b'"' in line]
+        assert any(re.fullmatch(read(trigger, eof), line) for line in lines[swap + 1:final]), trigger.name
+        assert b"O_PATH" in lines[final] and lines[final].endswith(b"<" + os.fsencode(prior) + b">")
+
+
+def late_names(f, shim):
+    # Only the consumer gets LD_PRELOAD. Exchange identical bytes and
+    # mode during the next read, with an unrelated sibling as a control.
+    root = f.folder.parent
+    arm, spare, log = root / "arm", root / "spare", root / "order"
+    tracer = ["/usr/bin/strace", "-qq", "-y", "-s", "256", "-e", "trace=read,renameat2,openat",
+              "-E", f"LD_PRELOAD={shim}", "-o", log]
+    sibling = f.folder / "unselected"
+    put(sibling, b"unselected", 0o400)
+    env = f.stage(f.raw)
+    for phase in ("load", "recheck"):
+        for prior, trigger in [(f.file, f.engine), (f.engine, f.handler), (sibling, f.handler)]:
+            before = prior.lstat()
+            put(spare, prior.read_bytes(), stat.S_IMODE(before.st_mode))
+            replacement = spare.lstat()
+            controls = dict(env, READ_ARM=str(arm), READ_EXCHANGE=str(prior), READ_SPARE=str(spare))
+            reject = prior != sibling
+            if phase == "load":
+                arm.symlink_to(trigger)
+                out = invoke("late " + prior.name, f.engine, ["load"], controls, tracer=tracer,
+                             error="INTEGRITY" if reject else None)
+                if not reject:
+                    assert out == (revision(f.descriptor)["id"] + "\n").encode()
+            else:
+                with after_load(f, controls, tracer=tracer) as p:
+                    arm.symlink_to(trigger)
+                    out, err = p.communicate(b"G", timeout=10)
+                expected = (6, b"", b"INTEGRITY\n") if reject else (0, sha256(f.app).hexdigest().encode(), b"")
+                assert (p.returncode, out, err) == expected, prior.name
+            arm.unlink()
+            assert os.path.samestat(before, spare.lstat()) and os.path.samestat(replacement, prior.lstat())
+            assert prior.read_bytes() == spare.read_bytes()
+            exchange_order(log.read_bytes().splitlines(), phase, trigger, prior if reject else None)
+            log.unlink()
+            spare.replace(prior)
+        print(f"late {phase}: descriptor during engine read and engine during handler read exchanged "
+              "after EOF; final O_PATH lookups refused both, unselected exchange accepted", flush=True)
+    sibling.unlink()
+
+
+def live_bytes(f, shim):
+    # For the descriptor, change only JSON whitespace. Even parsing and
+    # comparing the whole declaration again would miss this substitution.
+    raw = f.raw + b"\n"
+    arm = f.folder.parent / "arm"
+    env = dict(f.stage(raw), LD_PRELOAD=str(shim), READ_ARM=str(arm))
+    files = {f.file: raw, f.engine: f.program, f.handler: f.app}
+
+    def stamp(path):
+        s = path.lstat()
+        return s.st_dev, s.st_ino, s.st_size, s.st_mode, s.st_uid, s.st_nlink, s.st_ctime_ns
+
+    stamps = [stamp(path) for path in files]
+    for target, data in files.items():
+        for flip in (False, True):
+            with TemporaryFile(buffering=0) as mirror:
+                controls = dict(env, READ_COPY=str(mirror.fileno()))
+                if flip:
+                    controls["READ_FLIP"] = "1"
+                with after_load(f, controls, pass_fds=(mirror.fileno(),)) as p:
+                    assert mirror.tell() == 0
+                    arm.symlink_to(target)
+                    out, err = p.communicate(b"G", timeout=10)
+                arm.unlink()
+                mirror.seek(0)
+                expected = data[:-1] + bytes([data[-1] ^ 3]) if flip else data
+                assert mirror.read() == expected, (target.name, flip)
+            assert [stamp(path) for path in files] == stamps
+            assert all(path.read_bytes() == original for path, original in files.items())
+            result = (6, b"", b"INTEGRITY\n") if flip else (0, sha256(f.app).hexdigest().encode(), b"")
+            assert (p.returncode, out, err) == result, (target.name, flip)
+        print(f"live {target.name}: exact post-gate copy accepted, final byte changed in memory "
+              "gave INTEGRITY with all stamps and staged bytes intact", flush=True)
 
 
 def recheck(f):
@@ -1009,5 +1122,8 @@ if __name__ == "__main__":
         interpose(fixture)
         recheck(fixture)
         recheck_reads(fixture)
+        shim = build_shim(Path(temp), "read")
+        late_names(fixture, shim)
+        live_bytes(fixture, shim)
         payload_limits(fixture)
         assert not any(fixture.store.iterdir())
