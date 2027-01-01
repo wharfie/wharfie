@@ -1,0 +1,123 @@
+# Validate M1 driver reports
+
+Use [receipts.py](receipts.py) in the trusted coordinator after preparing
+the [batch](README.md#use-in-the-trusted-gate). Each call takes the entire
+stdout of one successful driver process. A `compare.Rejected` exception
+invalidates the report. Discard all results for the attempt on any error.
+
+```python
+import receipts
+
+groups = receipts.engine(raw, info, batch, engine, build_kind, subjects)
+selected = receipts.controls(judge_raw, judge_info, batch, peer_subjects)
+```
+
+Both functions also accept `pins=measurements` as a keyword argument.
+**Supply it for independent verification of every setup descriptor and
+the substituted handler.** The two calls have separate expected headers
+and subject collections. Construct those inputs before reading stdout.
+
+## Inputs
+
+- `raw` and `judge_raw` are `bytes`: UTF-8 JSON objects, one per LF,
+  including a final LF. The limits are 8 MiB per report, 512 records and
+  256 KiB per record including its LF. Reject blank lines, CR, BOM, invalid
+  UTF-8, duplicate keys at any depth, floats, exponents, nonfinite numbers,
+  negative zero and integers outside ±(2⁵³ − 1). Only process exit codes
+  and signed timing offsets can be negative. The caller must bound capture
+  and check process status separately.
+- `info` is the independently expected **whole** first object: `commit`,
+  `caseBundleCommit`, `caseBundleSha256`, `driverSha256`, `caseBundleFiles`,
+  `target`, `profile`, `command`, `delayMs`, `promotion`, `platform`, `python`,
+  `go` and `witnessSha256`. `target` is `linux-glibc-x64`; `platform` is
+  the producer's glibc version string. `witnessSha256` measures the ordinary
+  handler executable. Use `command="engine"` and the batch's promotion flag
+  for a build. Use `command="controls"` and `promotion=False` for the judge
+  in both modes. The completion record must repeat the five inventory
+  fields and command, and report the exact number of passing cells.
+- `batch` is the unmodified result of `batch.bind(...)` for this workflow
+  attempt. Keep the reviewed suite and trusted inputs immutable for the
+  entire comparison. `engine` is `rust` or `blood`; `build_kind` is `test`
+  (driver `instrumented`) or `release`.
+- Engine `subjects` is a dictionary keyed by **every inventory filename**
+  in `batch.subjects`, including the wire and timeout variants. Each value
+  is the expected `run.identify` object for this engine and build, even
+  when the driver emits only a trial for that stage. The ordinary identify
+  line opens the 2000 ms group. Promotion adds another identify line before
+  the 60000 ms trials.
+- `peer_subjects` is a list of all 22 independently staged identify objects
+  in driver order: `role-peer`, `separate-peer`, `combined-peer`, then the
+  19 fault subjects. Preserve repeated labels, in particular both
+  `reset-dispatch` legs and both `same-wrong-answer` writers. The
+  `disposition-drift` subject uses `protocol-failed`. Use the original role
+  peer for the final recovery exercises; there is no extra identify line.
+
+An identify object contains exactly `subject`, `payloads`, `descriptorSha256`,
+`sourceLocks`, `seed` (integer 1) and `buildMode`. `sourceLocks` is the
+staged descriptor's `inputs`. `payloads` contains `engine`, `handler` and
+`reader`, plus `probe` and `verifier` on instrumented builds. Each payload
+measurement has exactly `bytes` (positive size) and `sha256` (lowercase hex).
+
+### Additional measurements
+
+Pass the following trusted measurements to both calls for the strongest
+checks. The values use the same `{bytes, sha256}` shape as a payload.
+
+```python
+measurements = {
+    "witness": witness_source,          # exact driver/witness.go bytes
+    "variants": compiled_handlers,      # all 26 variant names, including ordinary
+    "changedHandler": extended_handler, # ordinary executable followed by one NUL
+}
+```
+
+The adapter checks the handler digests against the bound candidates and
+derives the source locks and descriptors for all variants. Both authored
+delays use the same ordinary handler.
+
+With identify records alone, every engine primary and announced peer is
+still checked against the trusted record. The two substitution probes must
+agree on a distinct handler one byte longer than the ordinary executable;
+their descriptor bytes, digests, retained pins and exits must match the
+respective recipes. Only `changedHandler` can independently establish the
+digest of that extra byte appended to the binary. For the 24 unannounced
+setup variants without size and source measurements, the adapter checks
+the bound handler digest, peer image, variant, delay, format and uniqueness
+of the descriptor and revision. It cannot recompute those two identifiers
+without the measurements. These exercises never contribute engine results.
+
+## Outputs and responsibilities
+
+`engine` returns `{inventory_filename: [result_v1, ...]}` for one build.
+It requires each scheduled trial exactly once, checks the primary stage,
+probe evidence, action and observation order, transaction groups, launch
+counts and timing, then builds [flat results](README.md#version-1) from
+trusted inventory and candidate fields. The counts are 183 test and 129
+release per engine for PRs, or 188 and 131 for promotion.
+
+`controls` checks all setup exercises, both real takeover legs for each
+writer, the verifier, admission winners, retimed dispatch controls, caught
+assertions, interrupted replays and variant summaries. It calls
+`batch.check_controls` and returns the 43 selected rows in stream order:
+22 passes, 19 catches and two retimed exercises.
+
+The adapter uses the standard library, local qualification modules and
+reviewed case files. It launches no processes and writes no files. A
+consistent report alone cannot establish producer identity or prove that
+observations occurred. The coordinator verifies the checkout, toolchains,
+job and artifact provenance, run and attempt, process success and complete
+suite digest. It combines the four builds per filename, writes result JSONL
+and calls `batch.check(control_scope, selected, partitions)` once for the
+whole attempt. Expect 624 engine results for PRs or 638 for promotion.
+
+## Synthetic checks
+
+From the checkout root, with Python 3.10+:
+
+```sh
+python3 -I -B -S conformance/v1/qualification/test_receipts.py -v
+```
+
+The tests use temporary inventories and synthetic reports, including a
+four-build comparison and rejection cases. They require no engine, driver
+process or Go toolchain.
