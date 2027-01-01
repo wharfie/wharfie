@@ -68,6 +68,13 @@ jobs:
           sha256sum "$root/probe" "$root/fixture"
       - name: Check exact file bindings, refusals and portable identities
         run: python3 -I engines/blood/stage/checks.py "$RUNNER_TEMP/blood/probe" conformance/v1
+      - name: Retain the four logical inputs and descriptor for each build
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: blood-stage-locks-${{ env.HEAD_SHA }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/blood/stage-locks/
+          if-no-files-found: error
+          retention-days: 14
       - name: Confirm a consumer cannot replace the trusted declaration
         shell: bash
         run: |

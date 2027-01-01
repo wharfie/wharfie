@@ -89,6 +89,40 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
         let value = row(stage.attempt(a, generation)?)?
         let bytes = codec.canonical(value) ?? fail stage.Error { code: "INTEGRITY" }
         std.sys.Stdio.write_out(bytes)?
+    } else if args.len() == 2 && args[0] == "edit-activation" {
+        let d = stage.declaration(s)?
+        let w = stage.workflow(d, "check", "check")?
+        let capture = stage.activate(w, 0)?
+        let timer = stage.activate(w, 1)?
+        let verify = stage.activate(w, 2)?
+        let a = capture.clone()
+        match args[1] {
+            "timer" => { a.target = timer.target.clone() }
+            "sibling" => { a.target = verify.target.clone() }
+            "foreign" => {
+                let other = stage.workflow(d, "check", "other")?
+                let first = stage.activate(other, 0)?
+                a.target = first.target.clone()
+                a.continuation = first.continuation.clone()
+            }
+            "disguised-timer" => {
+                a = timer.clone()
+                a.delay_ms = 0
+                a.activity_id = capture.activity_id.clone()
+                a.step_id = capture.step_id.clone()
+                a.target = capture.target.clone()
+                a.continuation = capture.continuation.clone()
+            }
+            "continuation" => { a.continuation = verify.continuation.clone() }
+            "preimage" => { a.target.value = verify.target.value.clone() }
+            "digest" => { a.target.sha256 = verify.target.sha256.clone() }
+            "id" => { a.target.id = timer.target.id.clone() }
+            "step" => { a.step_id = verify.step_id.clone() }
+            "activity" => { a.activity_id = verify.activity_id.clone() }
+            _ => fail stage.Error { code: "USAGE" }
+        }
+        let result = stage.attempt(a, 1)?
+        std.sys.Stdio.write_out(result.id)?
     } else if args.len() == 2 && args[0] == "select" {
         let w = stage.workflow(stage.declaration(s)?, "check", "check")?
         let index = std.num.parse_u64(args[1]) ?? fail stage.Error { code: "USAGE" }
