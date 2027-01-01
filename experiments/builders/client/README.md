@@ -221,7 +221,7 @@ on stderr and just the final object on stdout.
 | `ssh plan check` | `wharfie.builder.ssh.plan`: `digest` for `--plan`, `requestDigest`, `sourceDigest`, `host`, `registrationDigest`, `plan` (including `expires`, Unix seconds, and `manifest.files`), `localExclusions`, `computeMicros`. |
 | `ssh list` | `wharfie.builder.ssh.list`: `jobs[]` with `submission`, `placement`, `digest`, nullable `attempt`, `cancelRequested`. |
 | `ssh check` / `inspect` / `cancel` | `wharfie.builder.ssh`: `action`, `event`, `submission`, `placement`, `planDigest`, `digest` (the exact protocol request hash), nullable `attempt`. |
-| Refusal before a job is available | `wharfie.builder.error`: `event: "result"`, `exitCode: 1`, bounded `error`. |
+| Error without a job-specific result | `wharfie.builder.error`: `event: "result"`, `exitCode: 1`, bounded `error`. |
 
 `host` in the plan envelope is the full portable configuration, without
 the private identity path. For protocol 2, `host.project` and `plan.project`
@@ -254,6 +254,11 @@ For inspect/cancel, 0 means a validated known row, **not a check pass**;
 3 means unresolved/unknown. Other commands exit 0 on success, 1 on refusal.
 For integration, test the check process exit code and the final result,
 not an intermediate status or an inspection's exit code.
+
+Follow `recovery` even on exit 1 from a new protocol 1 check or an older
+client. A generic error or missing `recorded` event does not prove that
+publication failed. Once the sender has stopped, compare `ssh list` with
+the original send intent and reconcile by ID before releasing a permit.
 
 ## Offline recorder
 

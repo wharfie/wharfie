@@ -29,6 +29,8 @@ or an arbitrary pattern. Keep protocol 1 unchanged.
   `releases: 1`, `outcome: null`; empty diagnostics on inspect or cancel,
   never a check receipt). Persist no packet. Same-ID replay, cancel and
   inspection see the same row, never a new admission. Native check exits 1.
+- If SSH preflight refuses a new check after `recorded`, v2 exits 3
+  instead of v1's 1. Recover by the original ID in either case.
   Otherwise retain the v1 uncertainty, recovery and cancellation rules.
 - New submissions use the native ten-minute expiry. The worker permits up
   to 15 seconds of positive clock skew and rejects longer requests before
