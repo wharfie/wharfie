@@ -52,6 +52,7 @@ class Launch:
     at: float
     unix_ms: int
     scratch: Path
+    transport: str
 
 
 class Observer:
@@ -78,7 +79,7 @@ class Observer:
         self.execs.append(pid)
         env = (proc / "environ").read_bytes().split(b"\0")[:-1]
         settings = dict(pair.decode().split("=", 1) for pair in env)
-        argv = (proc / "cmdline").read_bytes().decode().split("\0")[:-1]
+        argv = os.fsdecode((proc / "cmdline").read_bytes()).split("\0")[:-1]
         if MODE not in settings and argv[:1] != [str(self.handler)] and not (proc / "exe").samefile(self.handler):
             return
         # The resident may execute a sealed memfd instead of the staged inode.
@@ -87,8 +88,10 @@ class Observer:
         status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
         mode = settings[MODE]
         scratch = (proc / "cwd").resolve(strict=True)
+        output = (proc / "fd/1").stat().st_mode
+        transport = "file" if stat.S_ISREG(output) else "pipe" if stat.S_ISFIFO(output) else "other"
         app = Launch(pid, int(status["PPid"]), os.getpgid(pid), mode,
-                     argv, now, ms, scratch)
+                     argv, now, ms, scratch, transport)
         if mode == "helper":
             require(self.apps and app.group == self.apps[-1].group, "helper-group")
             self.helpers.append(app)
@@ -105,6 +108,7 @@ class Observer:
         expected = {MODE: mode}
         if mode == "activity":
             expected[SETTING] = str(self.witness)
+            require(transport in ("file", "pipe"), "activity-output")
             require(len(argv) == 1 and app.parent in self.live and
                     app.parent not in self.commands, "guard-parent")
             self.apps.append(app)

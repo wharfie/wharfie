@@ -13,7 +13,9 @@ import time
 
 from contract import (CALLER, HERE, TRIALS, canonical, fingerprint, frames,
                       measured, packed, require, same, sha)
+from oracle import History
 from processes import MODE, SETTING, until
+from schedules import completion, waiting
 from trial import HISTORY, NEGATIVE, build, fresh
 
 
@@ -95,6 +97,38 @@ def direct(t):
             and (t.witness / "init").read_bytes() == canonical(dict(pid=p.pid)) + b"\n",
             "direct-journal")
     t.mark(t.trial, bytes=len(raw))
+    return dict(kind=t.trial, bytes=len(raw), entry=True)
+
+
+def good_wire(t):
+    t.admit()
+    fragment = t.trial in ("split", "regular-file")
+    if fragment:
+        for n in range(3):
+            (t.witness / f"pause-{n}").touch(0o600)
+    worker = t.acquire()
+    if fragment:
+        for n, size in enumerate([1, 4, 5]):
+            parts = t.witness / "fragments"
+            t.observer.wait(lambda: parts.stat().st_size == n+1, until(), "partial-write")
+            require(parts.read_bytes() == b"\1\3\1"[:n+1], "fragment-order")
+            app, = t.observer.apps
+            if app.transport == "file":
+                require(Path(f"/proc/{app.pid}/fd/1").stat().st_size == size, "temporary-eof")
+            t.check(t.authority, HISTORY[:3], [t.admission, t.epoch, t.epoch], [0], held=True)
+            t.inspect(held=True)
+            t.mark("fragment", bytes=size, transport=app.transport)
+            (t.witness / f"pause-{n}").unlink()
+    result = t.progress("WAITING", until())
+    waiting(t, t.epoch)
+    same(result, t.history.inspect(t.authority), "wire-wait")
+    t.write("B")
+    result = t.progress("COMPLETED", until()+t.ids.delay/1000)
+    completion(t, t.epoch)
+    same(result, t.history.inspect(t.authority), "wire-complete")
+    t.output()
+    t.drain(worker)
+    t.mark("transport", observed=[app.transport for app in t.observer.apps])
 
 
 def hostile(t):
@@ -136,10 +170,50 @@ def wire_checks(config):
     with tempfile.TemporaryDirectory() as directory:
         for name in TRIALS["cases"]["wire-01"]["both"]:
             valid = name in ("split", "regular-file", "backpressure")
-            selected = config if valid else variant(config, Path(directory), name)
+            selected = config if name == "backpressure" else variant(config, Path(directory), name)
+            if valid:
+                with fresh(selected, "wire-01", name) as t:
+                    observed = direct(t)
             with fresh(selected, "wire-01", name) as t:
                 if valid:
-                    direct(t)
+                    good_wire(t)
                 else:
                     hostile(t)
+                row = dict(t.trace(), witnessSha256=selected.locks["handler"]["sha256"])
+                if valid:
+                    row["direct"] = observed
+                yield row
+
+
+def mapper_checks(config):
+    with tempfile.TemporaryDirectory() as directory:
+        for name in ("zero", "multiple", "empty", "relative", "path-4095", "path-4096",
+                     "path-4097", "invalid-utf8", "timeout"):
+            selected = variant(config, Path(directory), "mapper-timeout") if name == "timeout" else config
+            with fresh(selected, "mapper-01", name) as t:
+                args = {"zero": [], "multiple": [str(t.path), str(t.other)], "empty": [""],
+                        "relative": ["relative"], "timeout": [str(t.path)],
+                        "invalid-utf8": [os.fsdecode(b"/\xff")]}
+                suffix = ["/"+"x"*(int(name[-4:])-1)] if name.startswith("path-") else args[name]
+                argv = ["wharfie", "start", "check", "--name", t.ids.name, "--json", "--", *suffix]
+                cmd = t.command("start", argv=argv)
+                t.mapper_count = 1
+                if name in ("path-4095", "path-4096"):
+                    t.path = suffix[0]
+                    t.history = History(t.ids, t.path, config.engine, config.schema)
+                    t.admitted(t.finish(cmd))
+                    t.inspect()
+                else:
+                    t.finish(cmd, expected=2, error="MAPPER")
+                    t.check()
+                    require(not any(t.root.iterdir()), "mapper-mutation")
+                mapper, = t.observer.mappers
+                require(mapper.argv[1:] == suffix, "mapper-argv")
+                elapsed = t.observer.exit_times[mapper.pid] - mapper.at
+                code = t.observer.exits[mapper.pid]
+                if name == "timeout":
+                    require(code < 0 and 4.95 <= elapsed < 6, "mapper-timeout")
+                else:
+                    require(code == (0 if t.history.prefix else 2) and elapsed < 5, "mapper-exit")
+                t.mark(name, exit=code, elapsedMs=int(elapsed*1000))
                 yield dict(t.trace(), witnessSha256=selected.locks["handler"]["sha256"])

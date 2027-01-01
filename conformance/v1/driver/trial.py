@@ -79,7 +79,8 @@ class Trial:
         self.root, self.stage = base / "root", base / "stage"
         for folder in (self.witness, self.root, self.stage):
             folder.mkdir(0o700)
-        for name_of_log in ("init", "entries", "wire", "synced", "helpers", "helper-ready", "header"):
+        for name_of_log in ("init", "entries", "wire", "synced", "helpers", "helper-ready",
+                            "header", "fragments"):
             (self.witness / name_of_log).touch(0o600)
         for source, target in ((build.program, "engine"), (build.handler, "handler")):
             shutil.copyfile(source, self.stage / target)
@@ -258,6 +259,7 @@ class Trial:
         line = bytes(worker.out)
         same(self.read_public(worker, line), document("worker", epoch=self.epoch), "worker-epoch")
         worker.line = line
+        self.history.authority(self.snapshot(), self.authority)
         self.mark(op, epoch=self.epoch, bracket=[worker.unix_ms, worker.receipt_ms])
         return worker
 
@@ -291,7 +293,9 @@ class Trial:
     def progress(self, target, end, *, after_fire=False):
         allowed = {"WAITING": [("READY", 0), ("CLAIMED", 0), ("STARTED", 0)],
                    "COMPLETED": [("WAITING", 1), ("READY", 2), ("CLAIMED", 2), ("STARTED", 2)],
-                   "UNCERTAIN": [("STARTED", 2 if self.history.timer else 0)],
+                   "UNCERTAIN": ([("READY", 0), ("CLAIMED", 0), ("STARTED", 0)]
+                                 if self.history.current["status"] == "READY" else
+                                 [("STARTED", 2 if self.history.timer else 0)]),
                    "FAILED": [("READY", 0), ("CLAIMED", 0), ("STARTED", 0)]}[target]
         last = -1
         while True:

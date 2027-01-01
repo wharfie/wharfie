@@ -13,17 +13,19 @@ import traceback
 
 from contract import (HERE, MANIFEST, PROFILE, TRIALS, VERIFICATION, Violation, canonical,
                       inventory, matrix, measured, require, same, validate_inputs)
-from boundaries import admission_checks, stage_checks
+from boundaries import admission_checks, stage_checks, usage_checks
 from probes import consent_checks, corruption_checks, identity_checks, settings_checks
 from roots import root_checks
 from schedules import blocked, lose, success, verify
 from recovery import fire_cut, recovery_checks
 from trial import build, fresh
-from wire import wire_checks
+from wire import mapper_checks, wire_checks
 
 MUTANTS = {
     "duplicate-entry": "entry-bijection",
     "reset-timer": "original-due",
+    "reset-dispatch": "original-dispatch",
+    "session-drift": "authority-session",
     "forged-replay": "creation-replay",
     "same-wrong-answer": "fingerprint-b",
     "leaked-fence": "redaction",
@@ -139,7 +141,7 @@ def run_engine(config):
     if not config.release:
         for trial in MANIFEST["trials"][2:]:
             one(config, trial, cells.accept)
-    for checks in (stage_checks, admission_checks, root_checks, settings_checks,
+    for checks in (stage_checks, usage_checks, mapper_checks, admission_checks, root_checks, settings_checks,
                    consent_checks, wire_checks, recovery_checks, identity_checks, corruption_checks):
         if checks in (identity_checks, corruption_checks) and not config.probe:
             continue
@@ -160,7 +162,8 @@ def controls(args):
     cells = Inventory((case, trial) for case, trials in TRIALS["controls"].items() for trial in trials)
     with peer(args) as valid:
         identify(valid, "role-peer")
-        for checks in (wire_checks, stage_checks, admission_checks, settings_checks, consent_checks):
+        for checks in (wire_checks, stage_checks, usage_checks, mapper_checks,
+                       admission_checks, settings_checks, consent_checks):
             for row in checks(valid):
                 exercise(row)
     for combined in [False, True]:
@@ -174,6 +177,8 @@ def controls(args):
                     require(len(set(transactions[4:7])) == (1 if combined else 3), "peer-ordering")
                     name = row["trial"] + ("-combined" if combined else "-separate")
                     cells.accept(dict(row, case="valid-orderings", trial=name))
+                    if not combined and "dispatch-"+row["trial"] in TRIALS["controls"]["valid-orderings"]:
+                        cells.accept(dict(row, case="valid-orderings", trial="dispatch-"+row["trial"]))
 
             if not combined:
                 paired(valid, ordering)
@@ -192,19 +197,25 @@ def controls(args):
                         exercise(t.trace())
     for fault, expected in MUTANTS.items():
         variants = []
-        for combined in ([False, True] if fault == "same-wrong-answer" else [False]):
+        variants_to_run = [(False, "before")]
+        if fault == "same-wrong-answer":
+            variants_to_run.append((True, "before"))
+        if fault == "reset-dispatch":
+            variants_to_run.append((False, "after"))
+        for combined, trial in variants_to_run:
             with peer(args, fault, combined) as mutant:
                 identify(mutant, fault)
                 try:
                     if expected.startswith("evidence-"):
                         paired(mutant)
                     else:
-                        one(mutant, "before")
+                        one(mutant, trial)
                 except Violation as failure:
                     if str(failure) != expected:
                         raise
-                    variants.append(dict(combined=combined, descriptorSha256=mutant.descriptor_hash))
-                    emit(control=fault, assertion=expected, result="caught", combined=combined)
+                    variants.append(dict(combined=combined, trial=trial, descriptorSha256=mutant.descriptor_hash))
+                    emit(control=fault, assertion=expected, result="caught", combined=combined,
+                         timing=trial, matrix=fault in TRIALS["controls"])
                 else:
                     raise Violation("mutant-escaped")
         if fault in TRIALS["controls"]:

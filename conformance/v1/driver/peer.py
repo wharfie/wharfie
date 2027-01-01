@@ -58,9 +58,13 @@ def reject_untrusted():
         json.dumps(doc, ensure_ascii=False).encode()
         contract = doc["contract"]
         plan = contract["workflows"]["check"]["steps"]
+        caps = contract["capabilities"]
+        supported = ["linear", "timer", "unsafe-activity"]
         if (doc["descriptorVersion"] != 1 or "workloads" in contract
                 or not contract["profile"]
                 or len(set(contract["capabilities"])) != len(contract["capabilities"])
+                or contract["activities"] != sorted(contract["activities"])
+                or (set(caps) <= set(supported) and caps != supported)
                 or any(contract[k] != 1 for k in ["operatorVersion", "processVersion", "protocolVersion"])
                 or contract["interpreterPrefix"] or contract["roles"]["mapper"] != "handler"
                 or not 1 <= len(plan) <= 64 or len({s["id"] for s in plan}) != len(plan)
@@ -273,10 +277,13 @@ def ready(db, i, value):
 
 
 def start(args):
-    with tempfile.TemporaryDirectory() as cwd:
-        result = sp.run([handler, *args[args.index("--")+1:]], cwd=cwd, timeout=5,
-                        env={"WHARFIE_NATIVE_MODE": "mapper"}, start_new_session=True,
-                        stdin=sp.DEVNULL, stderr=sp.DEVNULL, stdout=sp.PIPE)
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            result = sp.run([handler, *args[args.index("--")+1:]], cwd=cwd, timeout=5,
+                            env={"WHARFIE_NATIVE_MODE": "mapper"}, start_new_session=True,
+                            stdin=sp.DEVNULL, stderr=sp.DEVNULL, stdout=sp.PIPE)
+    except sp.TimeoutExpired:
+        fail(2, "MAPPER")
     if result.returncode or len(result.stdout) != 4 + int.from_bytes(result.stdout[:4]):
         fail(2, "MAPPER")
     try:
@@ -300,7 +307,7 @@ def start(args):
             if run["receipt"]["input"] != value:
                 fail(4, "CONFLICT")
         else:
-            db["authority"] = dict(epoch=1, state="IDLE")
+            db["authority"] = dict(epoch=1, state="IDLE", sessionDigest=None)
             admission = dict(input=value, name=name, workflowId="check", caller=caller)
             run = dict(scope=scope,
                        definition=definition, planId=plan, receipt=dict(**admission, admissionEpoch=1),
@@ -330,7 +337,8 @@ def show(args):
         extra = {}
         if FAULT == "leaked-fence" and run["attempts"]:
             extra["fence"] = json.loads((root / "start").read_bytes())["fencingToken"]
-        emit("inspect", scope=run["scope"], current=current, authority=db["authority"],
+        authority = {key: db["authority"][key] for key in ("epoch", "state")}
+        emit("inspect", scope=run["scope"], current=current, authority=authority,
              timer=timer, **extra)
     else:
         terminal = None
@@ -412,7 +420,7 @@ def guard():
 
 
 def owner(db, epoch):
-    if db["authority"] != dict(epoch=epoch, state="ACTIVE"):
+    if db["authority"]["epoch"] != epoch or db["authority"]["state"] != "ACTIVE":
         fail(4, "STALE_EPOCH")
     return db["runs"][0]
 
@@ -547,6 +555,8 @@ def perform(epoch, i, firing=None, poll=None):
         at = observe()
         timer = None
         if i == 0 and kind == "completed":
+            if FAULT == "session-drift":
+                db["authority"]["sessionDigest"] = sha(secrets.token_bytes(32))
             timer = dict(timerId=workflow("t", "timer", **activation(run, 1)),
                          scheduledAtUnixMs=at, dueAtUnixMs=at+definition["steps"][1]["delayMs"],
                          firedAtUnixMs=None)
@@ -595,7 +605,7 @@ def worker(args):
         elif auth["state"] != "IDLE":
             fail(4, "OWNER_ACTIVE")
         epoch = auth["epoch"] + 1
-        auth.update(epoch=epoch, state="ACTIVE")
+        auth.update(epoch=epoch, state="ACTIVE", sessionDigest=sha(secrets.token_bytes(32)))
         run = db["runs"][0]
         current = run["cursor"]["current"]
         if current["status"] in ("STARTED", "CLAIMED"):
@@ -603,13 +613,15 @@ def worker(args):
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
     emit("worker", epoch=epoch)
+    if FAULT == "reset-dispatch" and "--takeover" in args:
+        time.sleep(definition["steps"][1]["delayMs"]/1000)
     poll = 0
     while True:
         db = load()
-        if db["authority"] == dict(epoch=epoch, state="DRAINING"):
+        if db["authority"]["epoch"] == epoch and db["authority"]["state"] == "DRAINING":
             with writer() as latest:
                 if latest["authority"] == db["authority"]:
-                    latest["authority"]["state"] = "IDLE"
+                    latest["authority"].update(state="IDLE", sessionDigest=None)
             return
         run = owner(db, epoch)
         cur = run["cursor"]["current"]
@@ -686,16 +698,29 @@ def main():
         arm()
         args = sys.argv[2:]
         if args[0] == "start":
+            if (len(args) < 6 or args[:3] != ["start", "check", "--name"]
+                    or args[4:6] != ["--json", "--"]):
+                fail(2, "USAGE")
+        elif args[0] == "worker":
+            if (args[1:3] != ["--slots", "1"] or args[-1] != "--json"
+                    or not (len(args) == 4 or len(args) == 6 and args[3] == "--takeover"
+                            and args[4].isdigit() and not args[4].startswith("0"))):
+                fail(2, "USAGE")
+        elif args[0] == "inspect" and (len(args) != 4 or args[1] != "--name" or args[3] != "--json"):
+            fail(2, "USAGE")
+        elif args[0] == "drain" and (len(args) != 4 or args[2].startswith("0")):
+            fail(2, "USAGE")
+        if args[0] == "start":
             start(args)
         elif args[0] == "worker":
             worker(args)
         elif args[0] == "drain":
             epoch = int(args[2])
             with writer() as db:
-                if db["authority"] != dict(epoch=epoch, state="ACTIVE"):
+                if db["authority"]["epoch"] != epoch or db["authority"]["state"] != "ACTIVE":
                     fail(4, "STALE_EPOCH")
                 db["authority"]["state"] = "DRAINING"
-            while load()["authority"] != dict(epoch=epoch, state="IDLE"):
+            while load()["authority"] != dict(epoch=epoch, state="IDLE", sessionDigest=None):
                 time.sleep(.002)
             emit("drain", epoch=epoch)
         else:

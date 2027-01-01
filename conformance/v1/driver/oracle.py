@@ -71,6 +71,26 @@ class History:
         self.eligible = None
         self.variant = None
         self.live_failure = False
+        self.sessions = {}
+
+    def authority(self, snapshot, public):
+        stored = snapshot["authority"]
+        if public is None:
+            same(stored, None, "authority")
+            return None
+        digest = stored.get("sessionDigest")
+        if public["state"] == "IDLE":
+            require(digest is None, "authority-session")
+        else:
+            require(type(digest) is str and re.fullmatch("[a-f0-9]{64}", digest), "authority-session")
+            epoch = public["epoch"]
+            if epoch not in self.sessions:
+                require(digest not in self.sessions.values(), "authority-session")
+                self.sessions[epoch] = digest
+            require(self.sessions[epoch] == digest, "authority-session")
+        expected = dict(public, sessionDigest=digest)
+        same(stored, expected, "authority")
+        return expected
 
     def check(self, snapshot, authority, history, epochs):
         ids = self.ids
@@ -85,7 +105,7 @@ class History:
         same(events[:len(self.prefix)], self.prefix, "immutable-prefix")
         same(epochs[:len(self.epochs)], self.epochs, "epoch-prefix")
         require(len(epochs) == len(events), "epoch-count")
-        same(snapshot["authority"], authority, "authority")
+        stored_authority = self.authority(snapshot, authority)
         self.admission = integer(epochs[0], "admission-epoch")
         receipt = dict(name=ids.name, workflowId="check", caller=CALLER,
                        input={"path": str(self.path)})
@@ -212,7 +232,7 @@ class History:
                           events=events, cursor=dict(continuationId=ids.cont[index], current=self.current),
                           invocations=invocations, attempts=attempts, timer=timer, outputs=outputs)
         same(run["timer"], timer, "original-due")
-        same(snapshot, dict(observationVersion=1, store=self.store, authority=authority,
+        same(snapshot, dict(observationVersion=1, store=self.store, authority=stored_authority,
                             runs=[projection], work=work, holds=[]), "projection")
         self.prefix, self.epochs = events, epochs
 

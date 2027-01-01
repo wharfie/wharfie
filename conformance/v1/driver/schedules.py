@@ -1,6 +1,7 @@
 """Concrete first-proof orders. Every cut is a real live-process boundary."""
 import os
 import signal
+import socket
 import time
 
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, canonical, frames, measured,
@@ -33,13 +34,16 @@ def capture(t, worker, end):
         require(raw == t.history.physical(t.observer, [0]), "capture-bytes")
         require(wall() < t.history.timer["dueAtUnixMs"], "capture-late")
         t.mark("capture-ack")
-    finally:
-        # Allow ordinary cleanup on a failed evidence check too.
-        worker.resume(release=header["hit"])
-        t.mark("release-capture")
-        t.hit(worker, end=end)
-        require(not t.observer.apps[0].scratch.exists(), "scratch-cleanup")
-        t.mark("cleanup-ack")
+    except Exception:
+        # EOF triggers ordinary cleanup, never an acknowledgement of invalid bytes.
+        worker.control.shutdown(socket.SHUT_WR)
+        t.observer.wait(lambda: worker.control_end, end, "capture-abort")
+        raise
+    worker.resume(release=header["hit"])
+    t.mark("release-capture")
+    t.hit(worker, end=end)
+    require(not t.observer.apps[0].scratch.exists(), "scratch-cleanup")
+    t.mark("cleanup-ack")
     return raw
 
 
@@ -88,13 +92,15 @@ def success(t, *, collect=False):
     t.mark("owner-active")
     t.inspect()
     t.mark("reinspect-owner")
-    if trial == "after":
-        remaining = (due - wall() + 2) / 1000
+    if not controlled:
+        target = due - t.ids.delay//2 if trial == "before" else due + 2
+        remaining = (target - wall()) / 1000
         require(remaining <= t.ids.delay / 1000 + .01, "wall-jump")
         if remaining > 0:
             time.sleep(remaining)
-        require(wall() > due, "late-takeover")
-        t.inspect()
+        if trial == "after":
+            require(wall() > due, "late-takeover")
+            t.inspect()
     cuts = []
     now = eligible = None
     if controlled:
@@ -106,7 +112,7 @@ def success(t, *, collect=False):
         cuts.append(t.cut("fire-committed", epoch + 1))
     worker = t.acquire(takeover=True, cuts=cuts, clock=now)
     if trial == "before":
-        require(worker.receipt_ms < due, "takeover-before")
+        require(target <= worker.unix_ms <= worker.receipt_ms <= due - t.ids.delay//4, "takeover-before")
     if trial == "after":
         require(worker.unix_ms > due, "takeover-after")
     dispatch_from = worker.begin
@@ -133,6 +139,9 @@ def success(t, *, collect=False):
     t.observer.wait(lambda: len(t.observer.apps) >= 2, end, "dispatch-watchdog")
     release = t.observer.apps[1]
     require(dispatch_from - .002 <= release.at <= end, "dispatch-bound")
+    elapsed = release.at - worker.begin
+    if not controlled:
+        require(release.unix_ms >= due and 0 <= elapsed < t.ids.delay / 1000, "original-dispatch")
     result = t.progress("COMPLETED", release.at + WATCHDOG, after_fire=controlled)
     completion(t, epoch)
     same(result, t.history.inspect(t.authority), "completed")
@@ -140,6 +149,7 @@ def success(t, *, collect=False):
     if not controlled:
         require(worker.unix_ms <= fired <= started <= release.unix_ms, "dispatch-wall-order")
     t.mark("await-terminal", fired=fired, started=started,
+           takeoverToExecMs=int(elapsed*1000),
            releaseAfterEligibilityMs=int((release.at-dispatch_from)*1000))
     output = t.output()
     t.drain(worker)

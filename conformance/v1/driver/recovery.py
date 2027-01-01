@@ -197,7 +197,7 @@ def guard(t):
 def delayed_reporter(t):
     old, app = held(t)
     successor = t.acquire(takeover=True)
-    same(t.snapshot()["authority"], t.authority, "winner-authority")
+    t.history.authority(t.snapshot(), t.authority)
     t.mark("ack-winner")
     observe_blocked(t, successor, held=True)
     require(old.proc.returncode is None, "stale-owner-alive")
@@ -318,7 +318,7 @@ def fire_cut(t, *, after, live):
     else:
         worker = t.acquire(takeover=True, clock=due+1)
     if live:
-        same(t.snapshot()["authority"], t.authority, "winner-authority")
+        t.history.authority(t.snapshot(), t.authority)
         if not after:
             t.mark("ack-winner")
         require(old.proc.returncode is None, "stale-owner-alive")

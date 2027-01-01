@@ -193,7 +193,20 @@ func activity() {
 	}
 	reply := terminal(start.AttemptID, result)
 	fmt.Fprintln(os.Stderr, "private-witness-sentinel")
-	send(reply)
+	if variant == "split" || variant == "regular-file" {
+		// Acknowledged pauses make the short writes observable even on
+		// transports that coalesce writes or report temporary EOF.
+		for i, piece := range [][]byte{reply[:1], reply[1:4], reply[4:5]} {
+			send(piece)
+			journal("fragments", []byte{byte(len(piece))})
+			for gate(fmt.Sprintf("pause-%d", i)) {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		send(reply[5:])
+	} else {
+		send(reply)
+	}
 	journal("wire", reply)
 	if variant == "bad-exit" {
 		os.Exit(1)
@@ -210,6 +223,10 @@ func main() {
 		os.Exit(7)
 	case "mapper":
 		require(len(os.Args) == 2)
+		if variant == "mapper-timeout" {
+			time.Sleep(30 * time.Second)
+			os.Exit(2)
+		}
 		p := os.Args[1]
 		require(filepath.IsAbs(p) && len(p) <= 4096 && utf8.ValidString(p))
 		reply := frame(map[string]any{"processVersion": 1, "input": map[string]string{"path": p}})

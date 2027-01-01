@@ -31,6 +31,12 @@ def declarations(template):
             caps.append("signals")
         elif change == "duplicate-capability":
             caps.append(caps[0])
+        elif change == "unsorted-activities":
+            contract["activities"].reverse()
+        elif change == "reordered-capabilities":
+            caps.reverse()
+        elif change == "missing-capability":
+            caps.pop()
         elif change == "invalid-profile":
             contract["profile"] = None
         elif change in ("profile", "profile-and-workloads"):
@@ -134,6 +140,28 @@ def inspect_stage(t, raw, code, reason):
         t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = config.descriptor_hash
         if code == 6:
             replace(handler, config.handler.read_bytes())
+
+
+def usage_checks(config):
+    for trial in ("flag-order", "duplicate-name", "duplicate-json", "duplicate-slots",
+                  "name-alias", "unknown-flag", "missing-separator", "padded-epoch"):
+        with fresh(config, "usage-01", trial) as t:
+            name = t.ids.name
+            args = {
+                "flag-order": ["inspect", "--json", "--name", name],
+                "duplicate-name": ["inspect", "--name", name, "--name", name, "--json"],
+                "duplicate-json": ["inspect", "--name", name, "--json", "--json"],
+                "duplicate-slots": ["worker", "--slots", "1", "--slots", "1", "--json"],
+                "name-alias": ["inspect", "-n", name, "--json"],
+                "unknown-flag": ["inspect", "--name", name, "--unknown", "--json"],
+                "missing-separator": ["start", "check", "--name", name, "--json", str(t.path)],
+                "padded-epoch": ["drain", "--epoch", "01", "--json"],
+            }[trial]
+            t.call("usage", argv=["wharfie", *args], expected=2, error="USAGE")
+            require(not any(t.root.iterdir()), "usage-mutation")
+            t.check()
+            t.mark(trial, exit=2)
+            yield t.trace()
 
 
 def race(t, conflict):
