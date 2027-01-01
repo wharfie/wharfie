@@ -92,6 +92,27 @@ function jestRegistration(source) {
   const checker = program.getTypeChecker();
 
   /**
+   * In JS the checker can synthesize a declaration from the assignment
+   * itself. Only a real lexical binding makes a write local.
+   * @param {ts.Identifier} name - Reference to check.
+   * @returns {boolean} Bound independently of the assignment.
+   */
+  function local(name) {
+    const declarations = checker.getSymbolAtLocation(name)?.declarations;
+    return !!declarations?.some(
+      (d) =>
+        ts.isParameter(d) ||
+        ts.isVariableDeclaration(d) ||
+        ts.isBindingElement(d) ||
+        ts.isFunctionDeclaration(d) ||
+        ts.isClassDeclaration(d) ||
+        ts.isImportSpecifier(d) ||
+        ts.isNamespaceImport(d) ||
+        ts.isImportClause(d),
+    );
+  }
+
+  /**
    * Follow simple aliases for focus detection only. A local alias still
    * cannot be cited as a direct Jest registration.
    * @param {ts.Node} node - Callee or reference.
@@ -115,7 +136,7 @@ function jestRegistration(source) {
     }
     if (!ts.isIdentifier(node)) return '';
     const binding = checker.getSymbolAtLocation(node)?.declarations?.[0];
-    if (!binding)
+    if (!binding || !local(node))
       return /^(?:global|globalThis)$/u.test(node.text) ? '*' : node.text;
     if (ts.isVariableDeclaration(binding) && binding.initializer)
       return origin(binding.initializer, seen);
@@ -139,10 +160,7 @@ function jestRegistration(source) {
    */
   function writes(node) {
     if (ts.isIdentifier(node))
-      return (
-        registration.test(node.text) &&
-        !checker.getSymbolAtLocation(node)?.declarations
-      );
+      return registration.test(node.text) && !local(node);
     if (
       ts.isPropertyAccessExpression(node) ||
       ts.isElementAccessExpression(node)

@@ -221,18 +221,20 @@ describe('Node orchestration review', () => {
     expect(route(paths, maintenance, unrelated)).toBe('maintenance');
   });
 
-  it('distinguishes registration writes from unrelated local assignments', () => {
+  it.each([
+    'it &&= test.skip;',
+    '({ skip: it } = test);',
+    "globalThis['it'] = test.skip;",
+    'global.describe = xdescribe;',
+    '[it] = [test.skip];',
+  ])('rejects a global registration write: %s', (write) => {
     const paths = ['src/ledger/execution-ledger.js', suite];
-    for (const write of [
-      'it &&= test.skip;',
-      '({ skip: it } = test);',
-      "globalThis['it'] = test.skip;",
-      'global.describe = xdescribe;',
-      '[it] = [test.skip];',
-    ]) {
-      const head = `${write} describe('outer', () => { ${source} });`;
-      expect(() => route(paths, maintenance, head)).toThrow(/reassign/);
-    }
+    const head = `${write} describe('outer', () => { ${source} });`;
+    expect(() => route(paths, maintenance, head)).toThrow(/reassign/);
+  });
+
+  it('allows assignments to unrelated local parameters', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
     const helper = 'function normalize(it) { it = it.trim(); return it; }';
     for (const prefix of ['', "import { it } from '@jest/globals';"])
       expect(route(paths, maintenance, `${prefix} ${helper} ${source}`)).toBe(
