@@ -381,6 +381,9 @@ impl Response {
         while let Some((header, _)) = self.bytes[self.end..].split_first_chunk() {
             let size = u32::from_be_bytes(*header) as usize;
             ensure!((1..=MAX_BYTES).contains(&size), "bad header");
+            if attempt.is_some() {
+                self.traffic.check_length(size)?;
+            }
             let next = self.end + 4 + size;
             if next > self.bytes.len() {
                 break;
@@ -1307,6 +1310,27 @@ pub(crate) mod tests {
         assert!(fs::read_dir(&scratch.path)?.next().is_none());
         assert!(scratch.remove().is_err());
         fs::remove_dir(&scratch.path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_header_byte_must_fit_the_remaining_raw_budget() -> Result<()> {
+        let mut response = Response::default();
+        let mut send = |bytes: &[u8]| response.append(bytes, Some("a"), Instant::now());
+        for sequence in 1..=9 {
+            let mut body = codec::canonical(&json!({"protocol":"wharfie.activity",
+                "protocolVersion":1,"attemptId":"a","type":"log","sequence":sequence,
+                "level":"info","message":"","fields":{}}));
+            body.resize(MAX_BYTES - if sequence == 9 { 512 } else { 0 }, b' ');
+            send(&(body.len() as u32).to_be_bytes())?;
+            send(&body)?;
+        }
+        // A partial prefix is inconclusive. Once the length is known, even
+        // a sender that withholds the entire body must start shutdown.
+        let prefix = 513_u32.to_be_bytes();
+        send(&prefix[..3])?;
+        let error = send(&prefix[3..]).unwrap_err();
+        assert_eq!(error.to_string(), "excess traffic");
         Ok(())
     }
 

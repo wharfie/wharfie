@@ -22,13 +22,18 @@ pub(crate) struct Traffic {
 }
 
 impl Traffic {
+    /// Check the announced body as soon as its header is complete. Spare
+    /// framing bytes in the transcript buffer cannot pay for raw output.
+    pub(crate) fn check_length(&self, size: usize) -> Result<()> {
+        ensure!(size <= 9 * MAX_BYTES - self.raw, "excess traffic");
+        Ok(())
+    }
+
     pub fn accept(&mut self, attempt: &str, body: &[u8]) -> Result<Value> {
+        self.check_length(body.len())?;
         self.raw += body.len();
         self.sequence += 1;
-        ensure!(
-            !self.terminal && self.sequence <= 257 && self.raw <= 9 * MAX_BYTES,
-            "excess traffic"
-        );
+        ensure!(!self.terminal && self.sequence <= 257, "excess traffic");
         let frame = parse(body)?;
         transcript::verify_component(&frame, attempt, self.sequence)?;
         if frame["type"] == "log" {
