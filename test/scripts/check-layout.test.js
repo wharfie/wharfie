@@ -98,6 +98,8 @@ describe('direct product edges', () => {
       ['probe.rs', '#[path = r#"../../sdk/rust/src/finite.rs"#] mod finite;'],
       ['probe.rs', 'include!(r##"../../sdk/rust/src/json.rs"##);'],
       ['probe.rs', 'include_bytes!(r"../../sdk/rust/src/json.rs");'],
+      ['probe.rs', 'include! { "../../sdk/rust/src/json.rs" }'],
+      ['probe.rs', 'include_str!["../../sdk/rust/src/json.rs"];'],
       ['Cargo.toml', 'codec = { path = "../../sdk/rust" }'],
       ['Cargo.toml', 'resident = { package = "wharfie-resident" }'],
       ['probe.blood', 'import engines.blood.codec'],
@@ -121,6 +123,22 @@ describe('direct product edges', () => {
           'util/shim.py': 'from engines import probe',
         }),
       ).toEqual([expect.stringContaining('dependency')]);
+  });
+
+  it('checks conditional Rust module paths without choosing a target', () => {
+    expect(
+      graph({
+        'conformance/v1/probe.rs': `#[cfg_attr(target_os = "linux",
+          path = "../../sdk/rust/src/json.rs")]
+          #[cfg_attr(unix, cfg_attr(test, path = r#"../../sdk/rust/src/finite.rs"#))]
+          #[cfg_attr(windows, path = "local.rs")]
+          mod codec;`,
+        'conformance/v1/local.rs': '',
+      }),
+    ).toEqual([
+      'conformance/v1/probe.rs:2 dependency ../../sdk/rust/src/json.rs',
+      'conformance/v1/probe.rs:3 dependency ../../sdk/rust/src/finite.rs',
+    ]);
   });
 
   it('allows standard libraries and independent guest and witness modules', () => {

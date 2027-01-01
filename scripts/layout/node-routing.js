@@ -66,9 +66,26 @@ function declarations(body) {
  * Scan even inside suites we would not accept as evidence, e.g. describe.each.
  * @param {ts.Node} node - Candidate suite syntax.
  */
-function rejectFocus(node) {
-  if (ts.isCallExpression(node) || ts.isTaggedTemplateExpression(node)) {
-    let root = ts.isCallExpression(node) ? node.expression : node.tag;
+function checkRegistrations(node) {
+  if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    /^(?:(?:global|globalThis)\.)?(?:test|it|describe)$/u.test(
+      node.left.getText(),
+    )
+  )
+    throw new Error('Do not reassign Jest registrations in a regression.');
+  if (
+    ts.isCallExpression(node) ||
+    ts.isTaggedTemplateExpression(node) ||
+    ts.isPropertyAccessExpression(node) ||
+    ts.isElementAccessExpression(node)
+  ) {
+    let root = ts.isTaggedTemplateExpression(node)
+      ? node.tag
+      : ts.isCallExpression(node)
+        ? node.expression
+        : node;
     let only = false;
     while (
       ts.isPropertyAccessExpression(root) ||
@@ -91,7 +108,39 @@ function rejectFocus(node) {
     )
       throw new Error('Remove focused tests before citing a regression.');
   }
-  ts.forEachChild(node, rejectFocus);
+  ts.forEachChild(node, checkRegistrations);
+}
+
+/**
+ * Resolve lexical shadowing using only this blob. No project files, ambient
+ * declarations or dependencies participate in checking a PR's evidence.
+ * @param {ts.SourceFile} source - Candidate suite.
+ * @returns {(name:ts.Identifier) => boolean} Global or direct Jest import.
+ */
+function jestRegistration(source) {
+  checkRegistrations(source);
+  const options = { allowJs: true, noLib: true, noResolve: true, types: [] };
+  const program = ts.createProgram([source.fileName], options, {
+    ...ts.createCompilerHost(options),
+    getSourceFile: (file) => (file === source.fileName ? source : undefined),
+    fileExists: (file) => file === source.fileName,
+    readFile: () => undefined,
+    directoryExists: () => false,
+  });
+  const checker = program.getTypeChecker();
+  return (name) => {
+    const declarations = checker.getSymbolAtLocation(name)?.declarations;
+    if (!declarations) return true;
+    const [binding] = declarations;
+    if (
+      declarations.length !== 1 ||
+      !ts.isImportSpecifier(binding) ||
+      binding.propertyName
+    )
+      return false;
+    const from = binding.parent.parent.parent.moduleSpecifier;
+    return ts.isStringLiteral(from) && from.text === '@jest/globals';
+  };
 }
 
 /**
@@ -134,8 +183,13 @@ function bodyKey(body, source) {
  * @returns {{title:string, body:string}[]} Literal cases with executable calls.
  */
 function cases(text, candidate = false) {
-  const source = ts.createSourceFile('test.js', text, ts.ScriptTarget.Latest);
-  if (candidate) rejectFocus(source);
+  const source = ts.createSourceFile(
+    '/test.js',
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const registered = candidate ? jestRegistration(source) : undefined;
   /** @type {{title:string, body:string}[]} */
   const found = [];
   /**
@@ -173,8 +227,9 @@ function cases(text, candidate = false) {
       return;
     }
     if (!ts.isCallExpression(node) || node.questionDotToken) return;
-    const name = node.expression.getText(source);
-    if (!ts.isIdentifier(node.expression)) return;
+    if (!ts.isIdentifier(node.expression) || !registered?.(node.expression))
+      return;
+    const name = node.expression.text;
     const [title, fn] = node.arguments;
     if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) return;
     if (name === 'describe') visit(fn.body);

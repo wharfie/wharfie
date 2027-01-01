@@ -26,8 +26,11 @@ Node-Release: <affected releases, retained state and compatibility impact>
 Quote `PROJECT.md` or a `docs/` Markdown file **at the merge base** verbatim
 (at least four words and 20 characters; join wrapped lines with spaces).
 Add or change the body of one uniquely titled literal `test` or `it` with
-an inline callback, at file scope or inside plain `describe` blocks. A
-comment, renamed title, skipped case or edit to another test doesn't count.
+an inline callback, at file scope or inside plain `describe` blocks.
+Use the Jest globals or import those names directly from `@jest/globals`.
+Local aliases and shadowed registrations, including a skipped enclosing
+suite, do not count. Neither does a comment, renamed title or edit to
+another test.
 The router compares body tokens against all changed suites at the merge
 base, including cases from `describe.each` and `test.each`. It checks
 inline second-argument callbacks even for aliases and conditional callees.

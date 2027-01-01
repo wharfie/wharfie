@@ -202,6 +202,25 @@ describe('Node orchestration review', () => {
     expect(check(source.replace('stale', 'olderEpoch'))).toBe('maintenance');
   });
 
+  it('checks the binding of a cited case and every enclosing suite', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    const group = `describe('ledger', () => { ${source} });`;
+    for (const head of [
+      `const it = test.skip; ${source}`,
+      `const { skip: it } = test; ${source}`,
+      `import { xit as it } from '@jest/globals'; ${source}`,
+      `import { it } from './shim.js'; ${source}`,
+      `describe('outer', () => { const describe = xdescribe; ${group} });`,
+      `it = test.skip; ${source}`,
+      `${source} const focused = test.only; focused('other', run);`,
+    ])
+      expect(() => route(paths, maintenance, head)).toThrow(/regression/);
+    const direct = `import { describe, it } from '@jest/globals'; ${group}`;
+    expect(route(paths, maintenance, direct)).toBe('maintenance');
+    const unrelated = `function helper(it) { return it; } ${source}`;
+    expect(route(paths, maintenance, unrelated)).toBe('maintenance');
+  });
+
   it('ignores reflow commas without dropping sparse array elements', () => {
     const paths = ['src/ledger/execution-ledger.js', suite];
     const before = source.replace('stale', '\n  { keys: [stale,], },\n');
