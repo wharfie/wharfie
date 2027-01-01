@@ -1076,6 +1076,7 @@ mod tests {
         h: &mut History,
         start: &Value,
         reply: &Value,
+        observed: u64,
     ) -> Result<()> {
         let mut bytes = Vec::new();
         for frame in [start, reply] {
@@ -1084,8 +1085,115 @@ mod tests {
         let exit = json!({"leaderExitCode":0,"groupExited":true,
             "stdoutEnded":true,"reporterStopped":true});
         let tx = store.0.transaction_with_behavior(Immediate)?;
-        h.publish(&tx, Change::Settle { exit }, &bytes, h.run.epoch, 3)?;
+        h.publish(&tx, Change::Settle { exit }, &bytes, h.run.epoch, observed)?;
         commit(tx, &store.1, Some(h))
+    }
+
+    #[test]
+    fn capture_commits_at_both_sides_of_the_safe_timer_limit() -> Result<()> {
+        let max = 9_007_199_254_740_991_u64;
+        for at in [max - 2001, max - 2000, max - 1999] {
+            let root = tempfile::tempdir()?;
+            let (d, mut store, active) = active_store(root.path())?;
+            let (mut h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
+            let capture = h.data["cursor"]["continuationId"].clone();
+            let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+                "attemptId":start["attemptId"],"type":"completed","result":"ok"});
+            settle_attempt(&mut store, &mut h, &start, &reply, at)?;
+
+            let retained = checked(&store.0, &d, "run")?;
+            let cursor = &retained.data["cursor"];
+            let attempt = &retained.data["attempts"][0];
+            assert_eq!(retained.run.seq, 4);
+            assert_eq!(attempt["status"], "COMPLETED");
+            assert_eq!(
+                attempt["settlement"]["terminalDigest"],
+                codec::digest(&reply)
+            );
+            assert_eq!(retained.data["invocations"][0]["status"], "COMPLETED");
+            let replay = admit(&mut store, &d, "run", h.run.request)?;
+            assert_eq!(replay["replayed"], true);
+            assert_eq!(replay["current"], cursor["current"]);
+            let output = read(&mut store, &d, "run", true)?;
+            assert_eq!(
+                output["outputs"],
+                json!([{"stepId":"capture","stepIndex":0,"value":"ok"}])
+            );
+            if at + 2000 <= max {
+                assert_eq!(cursor["disposition"], "TIMER_WAITING");
+                assert_eq!(cursor["current"]["stepId"], "wait");
+                assert_eq!(retained.data["timer"]["scheduledAtUnixMs"], at);
+                assert_eq!(retained.run.due_ms(), Some(at + 2000));
+                assert!(output["terminal"].is_null());
+            } else {
+                assert_eq!(cursor["continuationId"], capture);
+                assert_eq!(cursor["disposition"], "ACTIVITY_SUCCESSOR_FAILED");
+                assert_eq!(
+                    cursor["current"],
+                    json!({"status":"FAILED","runStatus":"FAILED","invocationStatus":"COMPLETED",
+                        "stepId":"capture","stepIndex":0})
+                );
+                assert!(retained.data["timer"].is_null());
+                assert!(!store.0.prepare("SELECT 1 FROM pending")?.exists([])?);
+                assert_eq!(
+                    output["terminal"],
+                    json!({"type":"failed","error":{"name":"WorkflowError",
+                        "code":"workflow-activity-successor-failed",
+                        "message":"Cannot materialize successor.","details":{"stepId":"wait"}}})
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timer_overflow_requires_a_committed_settlement_at_the_retained_time() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let (mut h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
+        let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+            "attemptId":start["attemptId"],"type":"completed","result":"ok"});
+        let at = codec::MAX - 1999;
+        let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+        let lock = peer.transaction()?;
+        let before = checked(&lock, &d, "run")?;
+        let error = settle_attempt(&mut store, &mut h, &start, &reply, at).unwrap_err();
+        assert_busy_abort(error);
+        drop(lock);
+        let mut h = checked(&store.0, &d, "run")?;
+        assert_eq!(h.data, before.data);
+        assert_eq!(h.status(), "STARTED");
+        settle_attempt(&mut store, &mut h, &start, &reply, at)?;
+
+        // Reseal an earlier completion while keeping the failed projection
+        // and timer:null. Replay must now require a timer at the safe limit.
+        let (raw, private, bytes): (String, String, Vec<u8>) = store.0.query_row(
+            "SELECT event,private,transcript FROM events WHERE seq=4",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut event: Value = serde_json::from_str(&raw)?;
+        let change: Change = serde_json::from_str(&private)?;
+        let seal = |event: &Value| -> Result<String> {
+            let record = (&before.chain, event, &change, codec::sha(&bytes));
+            Ok(codec::sha(&serde_json::to_vec(&record)?))
+        };
+        assert_eq!(seal(&event)?, h.chain);
+        event["observedAtUnixMs"] = json!(at - 1);
+        let chain = seal(&event)?;
+        store.0.execute(
+            "UPDATE events SET observed_ms=?1,event=?2,chain=?3 WHERE seq=4",
+            params![at - 1, event.to_string(), chain],
+        )?;
+        store.0.execute("UPDATE projections SET chain=?1", [chain])?;
+        for error in [
+            read(&mut store, &d, "run", true).unwrap_err(),
+            admit(&mut store, &d, "run", h.run.request).unwrap_err(),
+        ] {
+            assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
+            assert_eq!(error.root_cause().to_string(), "changed history");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1096,7 +1204,7 @@ mod tests {
         let (mut h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
         let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
             "attemptId":start["attemptId"],"type":"completed","result":"ok"});
-        settle_attempt(&mut store, &mut h, &start, &reply)?;
+        settle_attempt(&mut store, &mut h, &start, &reply, 3)?;
         store.0.execute(
             "UPDATE events SET transcript=x'00' WHERE name='run' AND seq=?1",
             [h.run.seq],
@@ -1120,7 +1228,7 @@ mod tests {
             let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
                 "attemptId":start["attemptId"],"type":"completed","result":"ok"});
             if !outstanding {
-                settle_attempt(&mut store, &mut h, &start, &reply)?;
+                settle_attempt(&mut store, &mut h, &start, &reply, 3)?;
             }
             let tx = store.0.transaction_with_behavior(Immediate)?;
             active.transition(&tx, "DRAINING")?;
@@ -1135,7 +1243,7 @@ mod tests {
             }
             drop(read);
             if outstanding {
-                settle_attempt(&mut store, &mut h, &start, &reply)?;
+                settle_attempt(&mut store, &mut h, &start, &reply, 3)?;
             }
             let tx = store.0.transaction_with_behavior(Immediate)?;
             assert_eq!(checked(&tx, &d, "run")?.status(), "WAITING");
@@ -1161,7 +1269,7 @@ mod tests {
             let error = json!({"code":"probe","name":"Probe","message":"failed","details":{}});
             let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
                 "attemptId":start["attemptId"],"type":kind,"error":error});
-            settle_attempt(&mut store, &mut h, &start, &reply)?;
+            settle_attempt(&mut store, &mut h, &start, &reply, 3)?;
             let retained = checked(&store.0, &d, "run")?;
             assert_eq!(retained.data["cursor"]["disposition"], disposition);
             let output = read(&mut store, &d, "run", true)?;
