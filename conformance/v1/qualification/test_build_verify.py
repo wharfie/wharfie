@@ -210,10 +210,13 @@ class Builds(unittest.TestCase):
         rust = json.loads(self.files[name])
         for change in (dict(rustc=rust["rustc"] + ["host: aarch64-unknown-linux-gnu"]),
                        dict(cargo=["cargo 1.100.1"]), dict(rustc=[{}]), dict(cargoLockSha256=bad),
+                       dict(rustcSha256=self.timing["sha256"]["rust/test"]),
                        dict(cargoSha256=rust["rustcSha256"]), dict(sysrootLibSha256="X"*64)):
             self.tamper(name, encode(rust | change))
         name = "blood/toolchain.json"
         blood = json.loads(self.files[name])
+        pins = blood["verifiedSha256"] | {"clang": self.timing["sha256"]["blood/release"]}
+        self.tamper(name, encode(blood | {"verifiedSha256": pins}))
         for key in ("archiveSha256", "assemblySha256", "sqliteCSha3", "sqliteZipSha3"):
             self.tamper(name, encode(blood | {key: bad}))
         for key in ("blood", "sysroot.k2", "lock.sh", "unexpected"):

@@ -219,6 +219,17 @@ class Paired(unittest.TestCase):
                 ctx = origin(mode)
                 index, files = prepare(mode)
                 inputs, measured, _ = paired.measure(fixture.root, self.path, ctx, index)
+                for alias in (inputs["timing"]["sha256"]["fixture-steady-file"],
+                              inputs["timing"]["sha256"]["blood/probe"],
+                              inputs["tools"]["rust"]["goSha256"], ctx["scope"]["suiteSha256"],
+                              inputs["pins"]["witness"]["sha256"], index["partitions"][0]["inventorySha256"]):
+                    bad = inputs | {"node": node | {"sha256": alias}}
+                    with self.assertRaisesRegex(Rejected, "digest-role"):
+                        paired.restore(ctx, index, bad)
+                bad = deepcopy(inputs)
+                bad["payloads"]["blood-release"]["reader"]["bytes"] += 1
+                with self.assertRaisesRegex(Rejected, "shared-reader"):
+                    paired.restore(ctx, index, bad)
                 f = Streams(mode, measured)
                 reports = {"controls": stream(peers(f)[0])}
                 reports.update({f"{e}-{k}": stream(f.engine_rows(e, k)) for e, k in BUILDS})

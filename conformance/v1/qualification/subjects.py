@@ -196,7 +196,7 @@ def restore(index, timing, pins, payloads):
     require(lock(pins["changedHandler"])["bytes"] == pins["variants"]["ordinary"]["bytes"] + 1,
             "source-substitution")
     fields(payloads, {f"{engine}-{kind}" for engine, kind in BUILDS})
-    images, tools = {}, {}
+    images, tools, readers = {}, {}, {}
     for engine, kind in BUILDS:
         roles = payloads[f"{engine}-{kind}"]
         expected = {"engine": kind, "reader": "reader"}
@@ -205,6 +205,10 @@ def restore(index, timing, pins, payloads):
         fields(roles, expected)
         for role, filename in expected.items():
             require(lock(roles[role])["sha256"] == hashes[f"{engine}/{filename}"], "source-payload")
+        # Both modes use the same retained <engine>/reader. A shared
+        # digest cannot describe two byte lengths, even if both reports agree
+        # with their own identify lines.
+        require(readers.setdefault(engine, roles["reader"]) == roles["reader"], "shared-reader")
         images[engine, kind] = _Build(engine, kind, roles, hashes[f"{engine}/runtime.lock"],
                                       hashes[f"{engine}/loader.lock"])
         tools[engine, kind] = hashes[f"{engine}/toolchain.json"]

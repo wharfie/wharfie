@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch
 import build_verify
-from compare import ENGINES, Rejected, fields, matches, read_input, require
+from compare import ENGINES, Rejected, distinct_roles, fields, matches, read_input, require
 from plan import CASE_SHA, PROFILE, SUITE, encode, prepare, sha
 from provenance import REPORTS, context, namespace, seal, unseal
 import receipts
@@ -81,14 +81,24 @@ def measure(root, node, origin, index):
 
 def restore(origin, index, inputs):
     fields(inputs, ("timing", "tools", "pins", "payloads", "python", "node"))
-    build_verify.check_records(index, origin["scope"]["candidateSha"], inputs["timing"], inputs["tools"])
+    tools = build_verify.check_records(index, origin["scope"]["candidateSha"], inputs["timing"], inputs["tools"])
     node = inputs["node"]
     fields(node, ("version", "sha256", "packageLockSha256"))
     require(node["version"] == "v" + (REPO / ".nvmrc").read_text().strip().removeprefix("v")
             and matches(node["sha256"], "[0-9a-f]{64}")
             and node["packageLockSha256"] == sha(read_input(REPO / "package-lock.json", 16 << 20)),
             "node-dependencies")
-    return subjects.restore(index, inputs["timing"], inputs["pins"], inputs["payloads"])
+    measured = subjects.restore(index, inputs["timing"], inputs["pins"], inputs["payloads"])
+    # Node and the legacy fixture are outside the engine descriptor. Check
+    # those roles at the paired boundary where both measurements are known.
+    distinct_roles({node["sha256"]}, {node["packageLockSha256"]}, tools,
+                   set(inputs["timing"]["sha256"].values()), {origin["scope"]["suiteSha256"]},
+                   {origin["source"]["driverSha256"]}, {measured.pins["changedHandler"]["sha256"]},
+                   {CASE_SHA}, {origin["indexSha256"]}, {p["inventorySha256"] for p in index["partitions"]},
+                   {r["sourceLocks"][k] for stages in measured.engine.values() for r in stages.values()
+                    for k in ("source", "dependencies")},
+                   {p["payloads"]["engine"]["sha256"] for p in measured.peers})
+    return measured
 
 
 def read_report(name, data, origin, inputs, measured, bound):

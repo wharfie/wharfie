@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import stat
 
-from compare import (ENGINES, Rejected, fields, matches, number, read_input,
+from compare import (ENGINES, Rejected, distinct_roles, fields, matches, number, read_input,
                      regular_file, require, unique_object)
 from plan import SUITE, encode, prepare, sha
 from subjects import BUILDS, SCHEMAS
@@ -198,6 +198,12 @@ def _tools(tools, timing):
     _digests([tools["rust"][k] for k in (*go, *rust)])
     _rust(tools["rust"])
     _blood(tools["blood"])
+    # Both records intentionally share the Go tools. None of the installed
+    # tools can double as a retained build output, even in a rehashed record.
+    components = {tools["rust"][k] for k in (*go, *rust)}
+    components.update(tools["blood"]["verifiedSha256"].values())
+    distinct_roles(components, set(timing["sha256"].values()))
+    return components
 
 
 def check_records(index, candidate, timing, tools):
@@ -213,9 +219,10 @@ def check_records(index, candidate, timing, tools):
         raw = encode(tools[engine])
         _record(raw)
         require(sha(raw) == hashes[f"{engine}/toolchain.json"], "toolchain-digest")
-    _tools(tools, timing)
+    components = _tools(tools, timing)
     for name, sources in SOURCES.items():
         require(hashes[name] == sha(_manifest(sources)), "build-source-lock")
+    return components
 
 
 def verify(root: Path, candidate: str, mode: str) -> tuple[

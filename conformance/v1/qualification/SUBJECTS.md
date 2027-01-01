@@ -18,7 +18,10 @@ bound = batch.bind(mode, directory, scope, expected.handlers, expected.stages)
 
 # After successful, bounded capture and independent provenance checks:
 key = (engine, build_kind)
-groups = receipts.engine(raw, info, bound, *key, expected.engine[key], pins=expected.pins)
+other = "blood" if engine == "rust" else "rust"
+opposite = expected.engine[other, build_kind]["ordinary-2000.json"]["payloads"]["engine"]
+groups = receipts.engine(raw, info, bound, *key, expected.engine[key],
+                         pins=expected.pins, contender_payload=opposite)
 selected = receipts.controls(judge_raw, judge_info, bound, expected.peers, pins=expected.pins)
 ```
 
@@ -56,6 +59,8 @@ engine choice, source locks and authored delay. Identify records also pin
 the reader and any probe and verifier outside the descriptor. The four
 engine artifacts and 26 handlers must be distinct. Digest roles are disjoint,
 including auxiliary programs, source locks, toolchains and synthetic peers.
+The paired build retains one reader per engine. Its byte count and digest
+must match in both build modes when restoring the sealed measurements.
 
 `pins` supplies the [additional measurements](RECEIPTS.md#additional-measurements)
 for both adapters. The ordinary source digest covers the exact

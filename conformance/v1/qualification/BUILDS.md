@@ -150,7 +150,10 @@ lock covers eight selected files. Each engine shares its locks across modes.
 The toolchain checks cover versions, fingerprint fields, agreement on Go
 tools, the paired recipe, Cargo lock, Blood assembly and locked compiler,
 sysroot, archive and SQLite digests. The trusted build measures installed
-tools and elapsed time. The verifier cannot authenticate the runner or
+tools and elapsed time. The same Go tools serve both builds, but installed
+tool fingerprints must be distinct from all 43 retained files. The paired
+check also separates Node from the legacy Cargo fixture, built images,
+tool components and judge programs. The verifier cannot authenticate the runner or
 recover deleted compiler installations. The coordinator must tie the
 successful build to the checkout and workflow attempt and recheck the
 inputs after collection. Keep driver reports separate from these checks.
