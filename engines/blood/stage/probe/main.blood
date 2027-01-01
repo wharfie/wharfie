@@ -66,6 +66,60 @@ priv fn transplant(s: stage.Stage, field: str, operation: str) needs { stage.Fil
     }
 }
 
+priv fn edit_parent(s: stage.Stage, edit: str, operation: str) needs { std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+    let other = stage.declare(bytes)?
+    let d = stage.declaration(s)?
+    if operation == "workflow" {
+        match edit {
+            "app" => { d.app_id = other.app_id.clone() }
+            "engine" => { d.engine = other.engine.clone() }
+            "preimage" => { d.revision.value = other.revision.value.clone() }
+            "digest" => { d.revision.sha256 = other.revision.sha256.clone() }
+            "id" => { d.revision.id = other.revision.id.clone() }
+            "revision" => { d.revision = other.revision.clone() }
+            "all" => {
+                d.app_id = other.app_id.clone()
+                d.engine = other.engine.clone()
+                d.revision = other.revision.clone()
+            }
+            _ => fail stage.Error { code: "USAGE" }
+        }
+        let result = stage.workflow(d, "check", "check")?
+        std.sys.Stdio.write_out(result.plan.id)?
+        return
+    }
+    let w = stage.workflow(d, "check", "check")?
+    let foreign = stage.workflow(other, "check", "other")?
+    match edit {
+        "plan" => { w.plan = foreign.plan.clone() }
+        "plan-preimage" => { w.plan.value = foreign.plan.value.clone() }
+        "plan-digest" => { w.plan.sha256 = foreign.plan.sha256.clone() }
+        "plan-id" => { w.plan.id = foreign.plan.id.clone() }
+        "run" => { w.run = foreign.run.clone() }
+        "run-preimage" => { w.run.value = foreign.run.value.clone() }
+        "run-digest" => { w.run.sha256 = foreign.run.sha256.clone() }
+        "run-id" => { w.run.id = foreign.run.id.clone() }
+        "count" => { w.count = w.count + 1 }
+        "definition" => { w.definition = foreign.definition.clone() }
+        "all" => {
+            w.plan = foreign.plan.clone()
+            w.run = foreign.run.clone()
+            w.definition = foreign.definition.clone()
+            w.count = foreign.count
+        }
+        _ => fail stage.Error { code: "USAGE" }
+    }
+    if operation == "activate" {
+        let a = stage.activate(w, 0)?
+        std.sys.Stdio.write_out(a.target.id)?
+    } else if operation == "select" {
+        let v = stage.select_input(w, 0, .Boolean(true), [])?
+        let out = codec.canonical(v) ?? fail stage.Error { code: "USAGE" }
+        std.sys.Stdio.write_out(out)?
+    } else { fail stage.Error { code: "USAGE" } }
+}
+
 priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
     if args.len() == 1 && args[0] == "inspect" {
         let d = stage.inspect()?
@@ -77,6 +131,8 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
         std.sys.Stdio.write_out("${s.revision_id}\n")?
     } else if args.len() == 3 && args[0] == "transplant" {
         transplant(s, args[1], args[2])?
+    } else if args.len() == 3 && args[0] == "edit-parent" {
+        edit_parent(s, args[1], args[2])?
     } else if args.len() == 2 && args[0] == "stage-rows" {
         let result = rows(stage.declaration(s)?, args[1])?
         let bytes = codec.canonical(result) ?? fail stage.Error { code: "INTEGRITY" }
@@ -99,6 +155,12 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
         match args[1] {
             "timer" => { a.target = timer.target.clone() }
             "sibling" => { a.target = verify.target.clone() }
+            "delay" => { a.delay_ms = timer.delay_ms }
+            "foreign-target" => {
+                let other = stage.workflow(d, "check", "other")?
+                let first = stage.activate(other, 0)?
+                a.target = first.target.clone()
+            }
             "foreign" => {
                 let other = stage.workflow(d, "check", "other")?
                 let first = stage.activate(other, 0)?
