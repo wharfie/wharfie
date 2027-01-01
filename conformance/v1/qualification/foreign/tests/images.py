@@ -6,6 +6,10 @@ import json
 import sqlite3
 
 
+RUST_SESSION = "a" * 32
+RUST_NONCE = "b" * 32
+
+
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
@@ -18,10 +22,10 @@ def selection(schema, path):
     rust = schema == "rust-portable-1"
     return dict(engine="rust" if rust else "blood", schema=schema, app="steady-file",
                 revision="wrv1_" + ("A" if rust else "E") * 43,
-                run="wfr_" + "B" * 43, plan="wfp_" + "C" * 43, path=str(path))
+                run="wfr_" + "B" * 42 + "A", plan="wfp_" + "C" * 42 + "A", path=str(path))
 
 
-def image(a, mutation=None):
+def image(a, mutation=None, parameters=()):
     body = dict(name="check", workflowId="check", planId=a["plan"],
                 caller=dict(metadata={}), input=dict(path=a["path"]))
     with closing(sqlite3.connect(":memory:")) as db:
@@ -30,7 +34,7 @@ def image(a, mutation=None):
         else:
             blood(db, a, body)
         if mutation:
-            db.execute(mutation)
+            db.execute(mutation, parameters)
         db.commit()
         raw = db.serialize()
     if a["engine"] == "rust":
@@ -75,13 +79,13 @@ def rust(db, a, body):
     db.execute("INSERT INTO runs VALUES('check',?)", (encode(request),))
     event = dict(sequence=1, transaction=1, type="ADMITTED", observedAtUnixMs=123,
                  epoch=1, stepId="capture", stepIndex=0, body=body)
-    private = dict(action="Admit", session="a"*32, nonce="b"*32, store=store)
+    private = dict(action="Admit", session=RUST_SESSION, nonce=RUST_NONCE, store=store)
     db.execute("INSERT INTO events VALUES('check',1,1,0,123,?,?,X'','sample')",
                (encode(event), encode(private)))
     current = dict(status="READY", runStatus="RUNNING", invocationStatus="RUNNABLE",
                    stepId="capture", stepIndex=0)
     receipt = dict(name="check", workflowId="check", input=body["input"], caller=body["caller"],
-                   admissionSessionDigest=digest(b"a"*32), admissionEpoch=1)
+                   admissionSessionDigest=digest(RUST_SESSION.encode()), admissionEpoch=1)
     projection = dict(scope=scope, planId=a["plan"], head=1, receipt=receipt, attempts=[],
                       invocations=[invocation], outputs=[], timer=None,
                       cursor=dict(current=current, continuationId="first", disposition="ACTIVITY_RUNNABLE"))

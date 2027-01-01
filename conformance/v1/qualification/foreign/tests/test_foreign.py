@@ -18,7 +18,7 @@ from foreign import prepare
 from foreign.files import capture, materialize
 from foreign.legacy import CARGO_DB, DATA
 from foreign.portable import Admission, variants
-from foreign.tests.images import digest, image, selection
+from foreign.tests.images import RUST_NONCE, RUST_SESSION, digest, image, selection
 
 
 SCHEMAS = ("rust-portable-1", "blood.m1.2", "blood.m1.3")
@@ -41,6 +41,55 @@ def rows(raw):
         db.deserialize(raw)
         tables = [r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")]
         return {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
+
+
+class AdmissionControls(unittest.TestCase):
+    def setUp(self):
+        self.values = selection("rust-portable-1", "/input")
+        self.admission = Admission(**self.values)
+
+    def test_canonical_identity_endings(self):
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        for key in ("revision", "run", "plan"):
+            value = self.values[key]
+            for index, last in enumerate(alphabet):
+                with self.subTest(key=key, last=last):
+                    changed = self.values | {key: value[:-1] + last}
+                    if index % 4 == 0:
+                        Admission(**changed)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "^invalid identity$"):
+                            Admission(**changed)
+            for bad in (None, value[:-1], value + "=", "x" + value[1:]):
+                with self.subTest(key=key, bad=bad):
+                    with self.assertRaisesRegex(ValueError, "^invalid identity$"):
+                        Admission(**(self.values | {key: bad}))
+
+    def reject(self, reason, sql, *parameters):
+        with self.subTest(mutation=sql, parameters=parameters):
+            files = image(self.values, sql, parameters)
+            with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                variants(files, self.admission)
+
+    def test_rust_requires_exact_version_103(self):
+        for version in (102, 104):
+            self.reject("Rust version", f"PRAGMA user_version={version}")
+
+    def test_rust_private_admission_fields(self):
+        change = "UPDATE events SET private=json_set(private,?,?)"
+        self.reject("Rust admission", change, "$.extra", 1)
+        self.reject("Rust admission", change, "$.action", "Claim")
+        self.reject("Rust admission", change, "$.store.schema", "rust-portable-0")
+        self.reject("Rust admission", change, "$.nonce", RUST_SESSION)
+        for field in ("$.nonce", "$.session"):
+            self.reject("Rust admission", "UPDATE events SET private=json_remove(private,?)", field)
+            for bad in ("c" * 31, "c" * 33, "C" * 32, "g" * 32, 42, None):
+                self.reject("Rust admission", change, field, bad)
+
+    def test_rust_receipt_requires_the_session_digest(self):
+        change = "UPDATE projections SET data=json_set(data,'$.receipt.admissionSessionDigest',?)"
+        self.reject("Rust projection", change, digest(RUST_NONCE.encode()))
+        self.reject("Rust projection", change, digest(b"unrelated"))
 
 
 class Producer(unittest.TestCase):
@@ -141,11 +190,20 @@ class Producer(unittest.TestCase):
     def test_identity_is_independent_of_the_supplied_tree(self):
         for schema in SCHEMAS:
             args = self.inputs(schema)
-            for key, bad in dict(engine="peer", schema="future", app="foreign",
-                                 revision="wrv1_"+"X"*43, run="wfr_"+"Y"*43,
-                                 plan="wfp_"+"Z"*43, path="/other").items():
+            rust = args["engine"] == "rust"
+            scope = "Rust request" if rust else "Blood scope"
+            # Canonical alternatives must reach the store comparison.
+            for key, bad, reason in (
+                ("engine", "peer", "unsupported layout"),
+                ("schema", "future", "unsupported layout"),
+                ("app", "foreign", "unexpected application"),
+                ("revision", args["revision"][:-1] + "Q", "Rust marker" if rust else "Blood binding"),
+                ("run", args["run"][:-1] + "U", scope),
+                ("plan", args["plan"][:-1] + "Y", scope),
+                ("path", "/other", "Rust request" if rust else "Blood admission"),
+            ):
                 with self.subTest(schema=schema, key=key):
-                    with self.assertRaises(ValueError), prepare(**dict(args, **{key: bad})):
+                    with self.assertRaisesRegex(ValueError, reason), prepare(**(args | {key: bad})):
                         self.fail("wrong selection")
             self.assertFalse(args["out"].exists())
 
@@ -155,9 +213,7 @@ class Producer(unittest.TestCase):
             a = Admission(**values)
             bad = ["UPDATE authority SET epoch=2", "DELETE FROM events", "PRAGMA user_version=1"]
             if a.engine == "rust":
-                bad += ["PRAGMA user_version=102", "UPDATE events SET private=json_remove(private,'$.nonce')",
-                        "UPDATE events SET private=json_set(private,'$.nonce',json_extract(private,'$.session'))",
-                        "UPDATE pending SET phase='STARTED'", "UPDATE binding SET identity='{}'",
+                bad += ["UPDATE pending SET phase='STARTED'", "UPDATE binding SET identity='{}'",
                         "UPDATE events SET private='{}'", "UPDATE runs SET name='other'",
                         "INSERT INTO worker_releases VALUES(1)"]
             else:

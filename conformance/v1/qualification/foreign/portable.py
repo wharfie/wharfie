@@ -35,7 +35,10 @@ class Admission:
                 or (self.engine == "blood" and self.schema in PROFILES), "unsupported layout")
         require(self.app == "steady-file", "unexpected application")
         for prefix, value in (("wrv1", self.revision), ("wfr", self.run), ("wfp", self.plan)):
-            require(re.fullmatch(prefix + r"_[A-Za-z0-9_-]{43}", value), "invalid identity")
+            # A 32-byte digest leaves two zero pad bits in the last base64url character.
+            require(isinstance(value, str)
+                    and re.fullmatch(prefix + r"_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", value),
+                    "invalid identity")
         absolute(self.path)
 
     @property

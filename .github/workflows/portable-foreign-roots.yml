@@ -6,7 +6,8 @@ on:
     paths: &fixture-inputs
       - 'conformance/v1/qualification/foreign/**'
       - '.github/workflows/portable-foreign-roots.yml'
-      - 'src/host/local-app-storage.js'
+      - 'src/contracts/**'
+      - 'src/host/**'
       - 'src/storage/**'
       - 'test/fixtures/local-store-host-*.js'
       - 'test/fixtures/lmdb-open-recorder.cjs'
