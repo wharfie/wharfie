@@ -1,0 +1,148 @@
+namespace codec
+
+/// One descriptor or frame body, before any schema or role checks.
+pub fn decode(bytes: [u8]) -> Value fails { Invalid } {
+    if bytes.len() == 0 || bytes.len() > MAX_BYTES { fail Invalid {} }
+    let s = std.text.from_utf8_slice(bytes) ?? fail Invalid {}
+    let at: u64 = 0
+    let value = read_value(s, mut at, DOCUMENT_DEPTH)?
+    space(s, mut at)
+    if at != s.len() { fail Invalid {} }
+    value
+}
+
+// No grammar production matches a raw NUL, including inside a string.
+priv fn peek(s: str, at: u64) -> u8 {
+    if at < s.len() { s.byte(at) } else { 0 }
+}
+
+priv fn take(s: str, mut at: u64, c: u8) -> bool {
+    if peek(s, at) != c { return false }
+    at += 1
+    true
+}
+
+priv fn space(s: str, mut at: u64) {
+    while at < s.len() {
+        match s.byte(at) {
+            ' ' | '\t' | '\n' | '\r' => at += 1
+            _ => return
+        }
+    }
+}
+
+priv fn word(s: str, mut at: u64, expected: str) fails { Invalid } {
+    for i in 0..expected.len() {
+        if !take(s, mut at, expected.byte(i)) { fail Invalid {} }
+    }
+}
+
+priv fn read_value(s: str, mut at: u64, left: u64) -> Value fails { Invalid } {
+    space(s, mut at)
+    match peek(s, at) {
+        'n' => {
+            word(s, mut at, "null")?
+            .Null
+        }
+        'f' => {
+            word(s, mut at, "false")?
+            .Boolean(false)
+        }
+        't' => {
+            word(s, mut at, "true")?
+            .Boolean(true)
+        }
+        '"' => .String(read_string(s, mut at)?)
+        '[' => {
+            if left == 0 { fail Invalid {} }
+            at += 1
+            space(s, mut at)
+            let items: Vec<Value> = []
+            if !take(s, mut at, ']') {
+                loop {
+                    items.push(read_value(s, mut at, left - 1)?)
+                    space(s, mut at)
+                    if take(s, mut at, ']') { break }
+                    if !take(s, mut at, ',') { fail Invalid {} }
+                }
+            }
+            .Array(move items)
+        }
+        '{' => {
+            if left == 0 { fail Invalid {} }
+            at += 1
+            space(s, mut at)
+            let fields: Vec<Member> = []
+            if !take(s, mut at, '}') {
+                loop {
+                    let key = read_string(s, mut at)?
+                    space(s, mut at)
+                    if !take(s, mut at, ':') { fail Invalid {} }
+                    let value = read_value(s, mut at, left - 1)?
+                    fields.push(Member { key: move key, value: move value })
+                    space(s, mut at)
+                    if take(s, mut at, '}') { break }
+                    if !take(s, mut at, ',') { fail Invalid {} }
+                    space(s, mut at)
+                }
+                let _ = order(fields)?
+            }
+            .Object(move fields)
+        }
+        _ => .Number(read_number(s, mut at)?)
+    }
+}
+
+priv fn hex_quad(s: str, mut at: u64) -> u32 fails { Invalid } {
+    let n: u32 = 0
+    for _ in 0..4 {
+        let c = peek(s, at)
+        let d: u8 = if digit(c) { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { fail Invalid {} }
+        n = n * 16 + d.to_u32()
+        at += 1
+    }
+    n
+}
+
+priv fn escaped_scalar(s: str, mut at: u64) -> u32 fails { Invalid } {
+    let high = hex_quad(s, mut at)?
+    if high < 0xd800 || high > 0xdfff { return high }
+    if high >= 0xdc00 || !take(s, mut at, '\\') || !take(s, mut at, 'u') {
+        fail Invalid {}
+    }
+    let low = hex_quad(s, mut at)?
+    if low < 0xdc00 || low > 0xdfff { fail Invalid {} }
+    0x10000 + (high - 0xd800) * 1024 + (low - 0xdc00)
+}
+
+priv fn read_string(s: str, mut at: u64) -> str fails { Invalid } {
+    if !take(s, mut at, '"') { fail Invalid {} }
+    let out = std.bytes.Bytes.new()
+    while !take(s, mut at, '"') {
+        let c = peek(s, at)
+        if c < 32 { fail Invalid {} }
+        at += 1
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        let esc = peek(s, at)
+        at += 1
+        match esc {
+            '"' | '\\' | '/' => out.push_byte(esc)
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let _ = out.push_scalar(escaped_scalar(s, mut at)?)
+            }
+            _ => fail Invalid {}
+        }
+    }
+    out.to_str() ?? fail Invalid {}
+}
