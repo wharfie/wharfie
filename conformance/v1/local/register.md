@@ -1,14 +1,46 @@
 # Discrepancy register · local.v1 candidate 2
 
 Baseline: `2830ea99`, [accepted decisions](../../../docs/architecture/decisions/README.md),
-and [M1 draft `dc3567bb`](README.md#m1-handoff). **Keep** carries the named invariant; **isolate**
-puts a different interface or limit behind the new profile; **extend**
+and [M1 draft `dc3567bb`](README.md#m1-handoff). **Keep** carries the named
+invariant; **isolate** puts a different interface or limit behind the new profile; **extend**
 requires explicit portable-profile approval before enabling it. Existing
 versions never acquire these extensions. A `P` denotes a proposal, not
 accepted authority. The last column names the assertion for the bad peer
-and the fact to change. Cases use the exact additional trials in
+and the fact to change. Cases use the proposed additional recipes in
 [profile](profile.md), [operator](operator.md), [interruption](interruption.md)
 and [limits](limits.md).
+
+## Assertions and inventory
+
+**No local trial inventory is sealed.** The 27 pairs are proposed case
+families. The [#494 driver](https://github.com/wharfie/wharfie/issues/494)
+must expand all variants and cuts into explicit trial keys, pin the complete
+inventory and faulty peers, and obtain contract, Rust and Blood owner
+sign-off. Counts of fixture rows, files or passing checks cannot fill that
+gate or `inventorySha256`.
+
+For each local `/reject` the exact **judge assertion** is the first code
+in the last column of its row. First accept the corresponding good peer.
+Then isolate the indicated fault and require that assertion as the first
+failure. The **fixture reason** is the lower-level check inside a recipe;
+the **operator diagnostic** describes the product's own response. Neither
+can substitute for the judge assertion. Map by case, never by global
+string replacement. For example:
+
+* `identity-lock-02/reject` → `lock-link`, including `path-order`,
+  `closure`, `lock-path`, `lock-bytes` and `scheme` in the fixture.
+* `successor-02/reject` → `successor-atomic` for `fire-prefix`,
+  `activity-locator`, `activation`, `pre-release` or `fire-time`.
+* `cancel-02/reject` → `intent-order` for a second decision or missing
+  intent, even if a receipt comparison detects it. A malformed foreground
+  receipt in `operator-02/reject` instead maps to `receipt-shape`.
+* `relay-02/reject` → `relay-once` for `relay` or late `intent`;
+  `cancel-proof-02/reject` → `cancel-evidence` for `cancel-link`,
+  `delivery`, `abandoned-request` or `insufficient`. A wrong disclosed
+  reason goes to `disclosure-02/reject` → `confirmed-read`.
+* Inherited M1 controls keep their [own first failures](../trials.json),
+  including `projection`, `authority-session` and `original-dispatch`.
+  Only the corresponding **local** `observe-02/reject` uses `independent-facts`.
 
 | Blocker | Baseline → candidate and compatibility | /accept | /reject · named assertion and mutant |
 | --- | --- | --- | --- |
@@ -52,8 +84,8 @@ against the combined M1 evidence. No baseline reader gains a new interpretation.
 * **Operator:** approve schema 2's app-wide key scopes, event granularity,
   foreground exit 1 `IN_PROGRESS` on post-claim overflow, stale conflicts
   and no second cancellation decision even after abandonment. In particular,
-  the retained Node
-  ledger [direct](../../../src/ledger/execution/workflow-activities.js#L1529-L1536)
+  the retained Node ledger
+  [direct](../../../src/ledger/execution/workflow-activities.js#L1529-L1536)
   and [reconciled](../../../src/ledger/execution/workflow-activities.js#L2115-L2124)
   branches suppress **both** continuation and the new workflow-output
   reference on cancelled nonfinal success. The invocation can be COMPLETED

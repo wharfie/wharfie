@@ -292,7 +292,7 @@ epoch, locator and zero new initializers/entries after restart.
   before admission, empty stdout, no head or new epoch.
 * **Stale cancel.** Pause after binding cancellation to the waiting head.
   Commit timer fire or accepted signal first, including final, successor
-   failure, combined-claim and combined-start variants. The losing conditional cancel rereads
+  failure, combined-claim and combined-start variants. The losing conditional cancel rereads
   the winner and returns 4 `CONFLICT`, empty stdout, **no** receipt, ID
   consumption, new epoch, host frame or mutation of the winning prefix.
   Do not retry on the advanced cursor. A separately invoked fresh cancellation
@@ -312,8 +312,8 @@ rows give the output fields for a workflow with nonfinal `p` returning 1,
 no successor. Require actual REQUESTED at 4 on direct `nonfinal` and
 `nonfinal-prior` (rejection at 5, U=6); require FENCED at 5 after U=4 on
 `nonfinal-recovered`. Replacing the decision with `SIGNAL_REJECTED` keeps
-the count but **cannot** justify this cancelled prefix. Neither a private observation wrapper
-nor an event list belongs on stdout.
+the count but **cannot** justify this cancelled prefix. Neither a private
+observation wrapper nor an event list belongs on stdout.
 
 ## Sensitive reads
 

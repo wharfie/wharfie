@@ -16,12 +16,15 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    `m1.timer.v1` schema 1 documents remain closed.
    Select `local.v1` explicitly for **additional** trials. Its descriptor,
    mapper/process and operator versions are 2. Its Activity Protocol is 1.
-2. Use the [discrepancy register](register.md) as the case index. Each row
+2. Use the [discrepancy register](register.md) as the proposed case index.
+   **No sealed local trial inventory exists** pending #494 expansion and
+   contract and both engine owners' sign-off. Each row
    expands to the literal blocking ID plus `/accept` and `/reject`. Run
    **every** listed variant; suffix trial keys with the concrete cut, order,
    size, role and transport when applicable. `/accept` means a correct
    observation, including a correct refusal. `/reject` changes one fact at a
-   time. Require the named assertion, not just any failed run. Run both
+   time. Require the [mapped assertion](register.md#assertions-and-inventory)
+   for that row; the Python fixture reasons are internal. Run both
    permitted serializations of each race. No combining fields across them.
 3. Build the [sealed inputs and histories](profile.md) and observe the
    [operator](operator.md), [physical evidence](interruption.md) and
@@ -32,8 +35,9 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    writes after **every** refusal, crash and lost reply.
 4. The [hosted check](../../../.github/workflows/portable-local-rules.yml)
    runs `python3 -EsB checks.py` here with only the standard library. It
-   checks fixture integrity, exact projections, named counterexamples and
-   generated envelope boundaries. It neither runs an engine nor judges a
+   checks fixture integrity, 24 run histories, 101 ordered interruption
+   examples, exact projections and generated envelope boundaries. It
+   neither runs an engine nor judges a
    product pass. The [independent driver](https://github.com/wharfie/wharfie/issues/494)
    owns real I/O, crash injection, independent history folds and faulty peers.
    Do not import the checks into a product, SDK or exporter.
@@ -86,7 +90,7 @@ Cargo path; never apply this profile to retained legacy work. Services,
 distribution, deployment and the other [separate profiles](../decisions.md#separately-gated-profiles)
 keep their own gates. Refuse requests for those capabilities before mutation.
 
-Qualification requires every cell of the pinned inventory on **each** engine
+Once sealed, qualification requires every inventory cell on **each** engine
 at the same commit, not engine agreement or the intersection of capabilities.
 See [#479](https://github.com/wharfie/wharfie/issues/479) and
 [#508](https://github.com/wharfie/wharfie/issues/508). No shared decisions,

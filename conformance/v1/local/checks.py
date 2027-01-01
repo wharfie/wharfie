@@ -35,7 +35,16 @@ def inventory():
     rows = re.findall(r"^\| `([\w-]+-02)` \| ([^|]+) \| ([^|]+) \| `([\w-]+)`: (.+) \|$",
                       (LOCAL / "register.md").read_text(), re.M)
     require([row[0] for row in rows] == local["blockedBy"] and len(rows) == 27, "register")
-    require(len({row[3] for row in rows}) == len(rows), "named-assertions")
+    # One judge name in registry order per proposed blocker, independent
+    # of Python's per-recipe Refusal reasons. These are not trial keys.
+    assertions = """
+        lock-link strict-value root-binding decision-scope receipt-shape confirmed-read
+        cursor-work delivery-once log-commit stdout-envelope intent-order deadline-clock
+        first-interrupt cancel-evidence relay-once observation-window stopped-group
+        first-side-effect exact-envelope successor-atomic writer-hold anchored-proof
+        quiescent whole-prefix current-fence durable-readback independent-facts
+    """.split()
+    require([row[3] for row in rows] == assertions, "named-assertions")
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "vectors", "local"], cwd=M1)
     paths = set(tracked.decode().rstrip("\0").split("\0"))
     vectors = {p for p in paths if p.startswith("vectors/")}

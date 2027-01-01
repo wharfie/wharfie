@@ -91,7 +91,8 @@ one LF). Build one canonical lock per role, including empty `entries`.
 
 After the common `text/` bytes, `ee 80 80` **precedes** `f0 90 80 80`.
 Sorting paths as JSON keys places `d800 dc00` before `e000` and must
-fail `path-order` even with matching hashes. Reject an extra or omitted
+fail the fixture's `path-order` check (judge assertion `lock-link`) even
+with matching hashes. Reject an extra or omitted
 asset, repeated/escaping path, changed byte count or policy, target field,
 or a trailing LF in a hashed lock. [locks.raw](locks.raw) fixes the four
 answers in table order: lowercase SHA-256, space, exact canonical lock
