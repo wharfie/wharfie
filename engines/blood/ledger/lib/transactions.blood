@@ -217,19 +217,6 @@ priv fn predecessor(db: Db, app: stage.Stage, prior: Owner, replace_epoch: Optio
     held
 }
 
-/// Dispatch-disabled acquisition from an exact observed predecessor.
-/// Only an explicit matching epoch permits replacement. verify_all accepts
-/// solely the READY prefix: no attempt or interrupted work can be taken over.
-pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> Owner needs { Sql, Os } fails { Error } {
-    validate_stage(app)?
-    let db = store.db
-    begin_write(store)?
-    defer { rollback(db) }
-    let held = predecessor(db, app, prior, replace_epoch)?
-    let token = install(store, prior, "WORKER", held)?
-    commit_acquisition(store, app, token)?
-}
-
 priv fn commit_acquisition(store: Store, app: stage.Stage, token: Owner) -> Owner needs { Sql, Os } fails { Error } {
     let db = store.db
     if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
@@ -271,19 +258,6 @@ priv fn commit_change(store: Store, app: stage.Stage, token: Owner, transition: 
     if !proved { fail io() }
 }
 
-/// Preserve the active session while closing admission. No in-flight work
-/// exists in this prefix; the supervisor will own the eventual release.
-pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
-    validate_stage(app)?
-    let db = store.db
-    begin_write(store)?
-    defer { rollback(db) }
-    let _ = verify_all(db, app)?
-    if token.state != "ACTIVE" { fail stale() }
-    ready_fence(db, app, token, head)?
-    enter_drain(store, app, token)?
-}
-
 priv fn enter_drain(store: Store, app: stage.Stage, token: Owner) needs { Os, Sql } fails { Error } {
     let db = store.db
     let id = fresh_id()?
@@ -295,18 +269,4 @@ priv fn enter_drain(store: Store, app: stage.Stage, token: Owner) needs { Os, Sq
     let wanted = Owner { state: "DRAINING", epoch: token.epoch, session: token.session.clone() }
     if !same_owner(verify_all(db, app)?, wanted) { fail corrupt() }
     commit_change(store, app, token, .Drain(move id))?
-}
-
-/// Conditional release while work is still READY. Shares the real offline
-/// release fence; no takeover, attempt transition or dispatch is implied.
-pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
-    validate_stage(app)?
-    let db = store.db
-    begin_write(store)?
-    defer { rollback(db) }
-    let _ = verify_all(db, app)?
-    let id = relinquish(store, app, token, head)?
-    let released = Owner { state: "IDLE", epoch: token.epoch, session: "" }
-    if !same_owner(verify_all(db, app)?, released) { fail corrupt() }
-    commit_change(store, app, token, .Release(move id))?
 }
