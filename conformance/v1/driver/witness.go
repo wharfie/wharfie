@@ -9,13 +9,19 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 	"unicode/utf8"
 )
 
 const mode = "WHARFIE_NATIVE_MODE"
+
+// Only the wire probes link nonempty variants (-X main.variant=...). No
+// engine, argument, setting or incoming message selects a faulty program.
+var variant string
 
 func require(ok bool) {
 	if !ok {
@@ -54,8 +60,32 @@ func journal(name string, b []byte) {
 // on rehearsal, truncated delivery or a host that never writes anything.
 func init() {
 	if os.Getenv(mode) == "activity" {
+		if fragmented() {
+			runtime.LockOSThread()
+		}
 		require(filepath.IsAbs(os.Getenv("WHARFIE_SETTING_WITNESS")))
 		journal("init", []byte(fmt.Sprintf("{\"pid\":%d}\n", os.Getpid())))
+	}
+}
+
+func fragmented() bool {
+	return variant == "split" || variant == "regular-file" || variant == "backpressure"
+}
+
+func remainder(raw []byte) {
+	if variant != "backpressure" {
+		send(raw)
+		return
+	}
+	require(syscall.SetNonblock(1, true) == nil)
+	for len(raw) > 0 {
+		n, err := syscall.Write(1, raw)
+		if err == syscall.EAGAIN || err == syscall.EINTR {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		require(err == nil && n > 0)
+		raw = raw[n:]
 	}
 }
 
@@ -65,9 +95,75 @@ func gate(name string) bool {
 	return err == nil
 }
 
+func waitGate() {
+	for gate("hold-entry") {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func helper() {
+	signal.Ignore(syscall.SIGTERM)
+	journal("helpers", append(encode(map[string]any{
+		"attemptId": os.Args[1], "pid": os.Getpid(), "pgid": syscall.Getpgrp(),
+	}), '\n'))
+	journal("helper-ready", []byte{1})
+	if variant == "helper" {
+		for {
+			time.Sleep(time.Second)
+		}
+	}
+	waitGate()
+}
+
+func terminal(id string, result any) []byte {
+	doc := map[string]any{"protocol": "wharfie.activity", "protocolVersion": 1,
+		"type": "completed", "attemptId": id, "sequence": 1, "result": result}
+	switch variant {
+	case "failed", "protocol-failed":
+		delete(doc, "result")
+		doc["type"] = variant
+		doc["error"] = map[string]any{"code": "probe", "name": "Probe", "message": "failed", "details": map[string]any{}}
+	case "zero-length":
+		return []byte{0, 0, 0, 0}
+	case "oversize":
+		return []byte{0, 16, 0, 1}
+	case "short-header":
+		return []byte{0, 0}
+	case "short-body":
+		return []byte{0, 0, 0, 2, '{'}
+	case "bad-value":
+		return []byte{0, 0, 0, 1, '{'}
+	case "extra-key":
+		doc["unknown"] = true
+	case "wrong-version":
+		doc["protocolVersion"] = 2
+	case "wrong-attempt":
+		doc["attemptId"] = "wla_kCO8msYh1a2x1G5IofEFtGROAS0Ro77QCD2YtF81xJI"
+	case "effect":
+		doc["type"] = "effect"
+	case "sequence-gap":
+		doc["sequence"] = 2
+	case "two-terminals":
+		first := frame(doc)
+		doc["sequence"] = 2
+		return append(first, frame(doc)...)
+	case "trailing-byte":
+		return append(frame(doc), 0)
+	}
+	return frame(doc)
+}
+
 func activity() {
+	if variant != "" && !fragmented() {
+		runtime.LockOSThread()
+	}
 	var header [4]byte
-	_, err := io.ReadFull(os.Stdin, header[:])
+	_, err := io.ReadFull(os.Stdin, header[:2])
+	require(err == nil)
+	if gate("observe-header") {
+		journal("header", header[:2])
+	}
+	_, err = io.ReadFull(os.Stdin, header[2:])
 	size := binary.BigEndian.Uint32(header[:])
 	require(err == nil && size > 0 && size <= 1<<20)
 	body := make([]byte, size)
@@ -84,15 +180,25 @@ func activity() {
 	journal("entries", append(encode(entry), '\n'))
 	// A visible append alone is not an acknowledgement of fsync.
 	journal("synced", []byte{1})
-	if gate("hold-helper") {
-		cmd := exec.Command("/proc/self/exe")
-		cmd.Env = []string{mode + "=helper"}
+	if gate("spawn-helper") || variant == "helper" {
+		signal.Ignore(syscall.SIGTERM)
+		cmd := exec.Command("/proc/self/exe", start.AttemptID)
+		cmd.Env = []string{mode + "=helper", "WHARFIE_SETTING_WITNESS=" + os.Getenv("WHARFIE_SETTING_WITNESS")}
 		require(cmd.Start() == nil)
-		journal("helpers", []byte(fmt.Sprintf("%d\n", cmd.Process.Pid)))
+		if variant == "helper" {
+			for {
+				info, err := os.Stat(filepath.Join(os.Getenv("WHARFIE_SETTING_WITNESS"), "helper-ready"))
+				require(err == nil)
+				if info.Size() == 1 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+		} else {
+			require(cmd.Wait() == nil)
+		}
 	}
-	for gate("hold-entry") {
-		time.Sleep(time.Millisecond)
-	}
+	waitGate()
 
 	var in struct {
 		Path   string `json:"path"`
@@ -113,10 +219,36 @@ func activity() {
 	} else {
 		require(start.ActivityID == "capture")
 	}
-	reply := frame(map[string]any{"protocol": "wharfie.activity", "protocolVersion": 1,
-		"type": "completed", "attemptId": start.AttemptID, "sequence": 1, "result": result})
-	send(reply)
+	reply := terminal(start.AttemptID, result)
+	fmt.Fprintln(os.Stderr, "private-witness-sentinel")
+	if fragmented() && start.ActivityID == "capture" {
+		if variant == "backpressure" {
+			large := make([]byte, 4+1<<20)
+			binary.BigEndian.PutUint32(large, 1<<20)
+			large[4] = '{'
+			for i := 5; i < len(large); i++ {
+				large[i] = ' '
+			}
+			copy(large[len(large)-len(reply)+5:], reply[5:])
+			reply = large
+		}
+		// Acknowledged pauses make the short writes observable even on
+		// transports that coalesce writes or report temporary EOF.
+		for i, piece := range [][]byte{reply[:1], reply[1:4], reply[4:5]} {
+			send(piece)
+			journal("fragments", []byte{byte(len(piece))})
+			for gate(fmt.Sprintf("pause-%d", i)) {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		remainder(reply[5:])
+	} else {
+		send(reply)
+	}
 	journal("wire", reply)
+	if variant == "bad-exit" {
+		os.Exit(1)
+	}
 }
 
 func main() {
@@ -128,17 +260,32 @@ func main() {
 		fmt.Fprintln(os.Stderr, "cli")
 		os.Exit(7)
 	case "mapper":
+		if variant != "" {
+			runtime.LockOSThread()
+		}
 		require(len(os.Args) == 2)
+		if variant == "mapper-timeout" {
+			time.Sleep(30 * time.Second)
+			os.Exit(2)
+		}
 		p := os.Args[1]
 		require(filepath.IsAbs(p) && len(p) <= 4096 && utf8.ValidString(p))
-		send(frame(map[string]any{"processVersion": 1, "input": map[string]string{"path": p}}))
+		reply := frame(map[string]any{"processVersion": 1, "input": map[string]string{"path": p}})
+		switch variant {
+		case "mapper-malformed":
+			reply = []byte{0, 0, 0, 1, '{'}
+		case "mapper-trailing":
+			reply = append(reply, 0)
+		}
+		send(reply)
+		if variant == "mapper-exit" {
+			os.Exit(1)
+		}
 	case "activity":
 		require(len(os.Args) == 1)
 		activity()
 	case "helper":
-		for {
-			time.Sleep(time.Second)
-		}
+		helper()
 	default:
 		os.Exit(2)
 	}

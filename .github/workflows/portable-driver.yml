@@ -2,7 +2,7 @@ name: Portable driver
 
 on:
   push:
-    branches: [master, dual/491-engine-driver]
+    branches: [master]
   pull_request:
     branches: [master]
 
@@ -12,7 +12,7 @@ permissions:
 jobs:
   witness:
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       GOTOOLCHAIN: local
@@ -29,9 +29,36 @@ jobs:
           getconf GNU_LIBC_VERSION | grep '^glibc '
           python3 --version
           go version
+      # Stacked draft only. Use the candidate's own contract once integrated.
+      - name: Stage the revised contract while stacked on the earlier draft
+        if: github.event.pull_request.number == 517 && hashFiles('conformance/v1/trials.json') == ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: dc3567bb75ee44874b5d5167a68fdfac5b0dfff5
+          path: contract-input
+          persist-credentials: false
+      - name: Assert the separate draft input
+        if: github.event.pull_request.number == 517 && hashFiles('conformance/v1/trials.json') == ''
+        run: |
+          test "$(git -C contract-input rev-parse HEAD)" = dc3567bb75ee44874b5d5167a68fdfac5b0dfff5
+          echo "DRIVER_DRAFT_SUITE=$GITHUB_WORKSPACE/contract-input/conformance/v1" >> "$GITHUB_ENV"
       - name: Build the SDK-independent witness
         run: |
           go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
           sha256sum "$RUNNER_TEMP/handler"
       - name: Witness process controls
         run: python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
+      - name: Check whole-store, reply and inventory rejection
+        run: python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
+      - name: Exercise the independent driver and command peers
+        id: controls
+        shell: bash
+        run: |
+          python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler" | tee "$RUNNER_TEMP/portable-driver.jsonl"
+      - name: Retain redacted schedules and assertion IDs only
+        if: ${{ !cancelled() && steps.controls.outcome != 'skipped' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: portable-driver-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/portable-driver.jsonl
+          if-no-files-found: error

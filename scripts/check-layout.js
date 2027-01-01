@@ -8,7 +8,11 @@ import {
   checkLaunchers,
   domain,
 } from './layout/dependencies.js';
-import { checkPaths } from './layout/paths.js';
+import { checkPaths, portableTree } from './layout/paths.js';
+
+// ELF, thin/universal Mach-O (both byte orders), PE, wasm and ar archives.
+const binaryHeader =
+  /^(?:7f454c46|feedfac[ef]|c[ef]faedfe|cafebab[ef]|b[ef]bafeca|4d5a|0061736d|213c6172)/u;
 
 /**
  * Use the index for membership and the working tree for contents. Neither
@@ -52,10 +56,14 @@ function inventory(root, report) {
       if (/^conformance\/.*\.(?:raw|json)$/u.test(file) && stat.size > 65536)
         report(file, 1, 'fixture-size', 'generate large cases from recipes');
       const text =
-        /\.(?:[cm]?[jt]s|md|json|ya?ml|py|sh|rs|toml|html|txt|ps1|bash|blood|go|mod|sum|c|h|cc|cpp|hpp|sql)$/iu.test(
+        /\.(?:[cm][jt]s|[jt]sx?|md|json|ya?ml|py|sh|rs|toml|html|txt|ps1|bash|blood|go|mod|sum|c|h|cc|cpp|hpp|sql)$/iu.test(
           file,
         ) || file === 'bin/wharfie';
-      files.set(file, text ? readFileSync(dir, 'utf8') : '');
+      const portable = portableTree.test(file);
+      const bytes = text || portable ? readFileSync(dir) : undefined;
+      if (portable && bytes && binaryHeader.test(bytes.toString('hex', 0, 4)))
+        report(file, 1, 'portable-output', 'binary signature');
+      files.set(file, text && bytes ? bytes.toString('utf8') : '');
     } catch (error) {
       report(file, 1, 'tracked-file', String(error));
     }

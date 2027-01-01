@@ -10,6 +10,75 @@
   "delayMs": 2000,
   "promotionDelayMs": 60000,
   "watchdogMs": 10000,
+  "authority": {
+    "public": ["state", "epoch"],
+    "committed": ["state", "epoch", "sessionDigest"],
+    "sessionDigest": {
+      "algorithm": "sha256",
+      "input": "exact-nonempty-session-bytes",
+      "textEncoding": "utf8",
+      "encoding": "lowercase-hex",
+      "present": ["ACTIVE", "DRAINING"],
+      "null": ["IDLE"],
+      "rotate": ["worker", "takeover"]
+    }
+  },
+  "projection": {
+    "compare": "stored-against-folded-history",
+    "cursor": ["continuationId", "current", "disposition"],
+    "disposition": {
+      "READY": "ACTIVITY_RUNNABLE",
+      "CLAIMED": "ACTIVITY_RUNNING",
+      "STARTED": "ACTIVITY_RUNNING",
+      "WAITING": "TIMER_WAITING",
+      "UNCERTAIN": "ACTIVITY_UNCERTAIN",
+      "COMPLETED": "COMPLETED",
+      "FAILED": { "failed": "FAILED", "protocol-failed": "PROTOCOL_FAILED" }
+    },
+    "receipt": [
+      "name",
+      "workflowId",
+      "input",
+      "caller",
+      "admissionEpoch",
+      "admissionSessionDigest"
+    ],
+    "admissionSessionDigest": {
+      "source": "retained-admitting-session",
+      "admissionEpoch": "ADMITTED.epoch",
+      "digestRule": "authority.sessionDigest",
+      "nullable": false,
+      "immutable": true,
+      "offline": "present-at-idle",
+      "live": "equal-at-admission",
+      "replacement": "distinct-from-new-session"
+    },
+    "controls": {
+      "projection-drift": {
+        "assertion": "projection",
+        "subprobes": [
+          {
+            "at": "timer-replay-01/before/wait-committed",
+            "field": "invocations[0].generation",
+            "from": 1,
+            "to": 2
+          },
+          {
+            "at": "wire-01/protocol-failed/inspect-failed",
+            "field": "cursor.disposition",
+            "from": "PROTOCOL_FAILED",
+            "to": "FAILED"
+          },
+          {
+            "at": "timer-replay-01/before/await-terminal",
+            "field": "receipt.admissionSessionDigest",
+            "from": "original-admission",
+            "to": "authority.sessionDigest"
+          }
+        ]
+      }
+    }
+  },
   "files": {
     "A": {
       "utf8": "alpha\n",
@@ -45,7 +114,75 @@
       "--json"
     ]
   },
+  "consent": {
+    "command": "output",
+    "replace": "--confirm-sensitive-output",
+    "variants": {
+      "omit": [],
+      "double": ["--confirm-sensitive-output", "--confirm-sensitive-output"],
+      "value": ["--confirm-sensitive-output=true"],
+      "abbreviate": ["--confirm-sensitive"],
+      "after-separator": ["--", "--confirm-sensitive-output"]
+    }
+  },
+  "admission": {
+    "case": "admission-01",
+    "trial": "conflict-race",
+    "callers": ["P", "Q"],
+    "created": {
+      "exit": 0,
+      "stderr": "",
+      "replayed": false,
+      "current": {
+        "stepId": "capture",
+        "stepIndex": 0,
+        "status": "READY",
+        "runStatus": "RUNNING",
+        "invocationStatus": "RUNNABLE"
+      }
+    },
+    "conflict": { "exit": 4, "stdout": "", "stderr": "CONFLICT\n" },
+    "retainedInputs": [
+      "events[0].body.input",
+      "receipt.input",
+      "invocations[0].input"
+    ],
+    "controls": {
+      "admission-p": { "created": "P", "conflict": "Q", "retained": "P" },
+      "admission-q": { "created": "Q", "conflict": "P", "retained": "Q" },
+      "mixed-admission": {
+        "from": "admission-p",
+        "retained": "Q",
+        "assertion": "admission-winner",
+        "before": "projection"
+      }
+    }
+  },
   "trials": ["before", "after", "due-minus-one", "due", "due-plus-one"],
+  "timing": {
+    "before": { "clock": "real", "takeover": "<D" },
+    "after": { "clock": "real", "takeover": ">D" },
+    "due-minus-one": { "clock": "controlled", "passesFromDueMs": [-1, 0] },
+    "due": { "clock": "controlled", "passesFromDueMs": [0] },
+    "due-plus-one": { "clock": "controlled", "passesFromDueMs": [1] }
+  },
+  "dispatch": {
+    "firstEligible": "fire",
+    "real": {
+      "from": "before-takeover-invocation",
+      "to": "verify-exec",
+      "before": { "invokeAtOrAfter": "S+L/2", "ackBy": "D-L/4" },
+      "after": { "invokeAfter": "D" },
+      "earliest": "D",
+      "elapsed": "<L"
+    },
+    "controls": {
+      "offsetsFromS": ["invoke", "ack", "fire", "start", "exec"],
+      "dispatch-before": [1100, 1250, 2020, 2040, 2100],
+      "dispatch-after": [2500, 2650, 2670, 2690, 2750],
+      "reset-dispatch": { "fire": "ack+L", "assertion": "original-dispatch" }
+    }
+  },
   "actions": [
     "fresh",
     "inspect-missing",
@@ -60,10 +197,14 @@
     "replace-B",
     "inspect-wait",
     "wrong-epoch",
+    "reinspect-wait",
+    "owner-active",
+    "reinspect-owner",
     "takeover",
     "await-terminal",
     "output",
     "drain",
+    "inspect-idle",
     "delete",
     "start-replay",
     "inspect-final",
@@ -81,6 +222,39 @@
     "COMPLETED"
   ],
   "entries": ["capture", "verify"],
+  "releaseProbe": {
+    "case": "timer-replay-01",
+    "trial": "before",
+    "build": "release",
+    "armBefore": "worker",
+    "env": "WHARFIE_TEST_CONTROL_FD",
+    "transport": "unix-stream",
+    "length": "uint32be",
+    "body": "canonical-utf8",
+    "arm": {
+      "version": 1,
+      "clockUnixMs": null,
+      "cuts": [
+        {
+          "case": "timer-replay-01",
+          "boundary": "capture-before-cleanup",
+          "occurrence": 1,
+          "runId": "runId",
+          "attemptId": "capture.attemptId",
+          "epoch": 2
+        }
+      ]
+    },
+    "expect": {
+      "reads": 0,
+      "responseBytes": 0,
+      "unread": "entire-arm",
+      "activated": false,
+      "privateCaptures": 0,
+      "stalls": 0,
+      "cleanupBefore": "kill-reap"
+    }
+  },
   "verification": {
     "case": "evidence-pair-01",
     "verificationVersion": 1,
@@ -89,6 +263,26 @@
     "boundary": "capture-before-cleanup",
     "maxTranscriptBytes": 2097160,
     "maxControlBytes": 65536,
+    "capture": {
+      "armBefore": "worker",
+      "insertBefore": "kill-reap",
+      "actions": ["capture-ack", "release-capture", "cleanup-ack"]
+    },
+    "fenceControl": {
+      "case": "timer-replay-01",
+      "trial": "after",
+      "samePath": true,
+      "distinctRoot": true,
+      "distinctFence": true
+    },
+    "actions": [
+      "matching-proof",
+      "foreign-proof",
+      "fence-proof",
+      "inspect-blocked",
+      "output",
+      "discard-capture"
+    ],
     "matching-proof": {
       "status": "VERIFIED",
       "assertion": "evidence-match",
@@ -96,9 +290,15 @@
     },
     "foreign-proof": {
       "status": "REJECTED",
-      "reason": "START_MISMATCH",
+      "reason": "foreign-attempt",
       "assertion": "evidence-foreign",
       "mutant": "accept-all"
+    },
+    "fence-proof": {
+      "status": "REJECTED",
+      "reason": "foreign-attempt",
+      "assertion": "evidence-fence",
+      "mutant": "attempt-id-only"
     }
   },
   "negative": {
@@ -114,14 +314,15 @@
       "kill-reap",
       "kill-group",
       "confirm-exit",
+      "inspect-abandoned",
       "takeover",
       "inspect-blocked",
+      "remove-gate",
       "drain",
       "worker",
       "start-replay",
+      "watch-no-retry",
       "drain",
-      "matching-proof",
-      "foreign-proof",
       "inspect-blocked",
       "output"
     ],

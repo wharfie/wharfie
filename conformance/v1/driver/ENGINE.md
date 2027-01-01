@@ -11,7 +11,8 @@ From the repository root on a GitHub Linux runner:
 CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
 python3 -B conformance/v1/driver/run.py engine \
   --engine rust --program "$ENGINE" --reader "$READER" --verifier "$VERIFIER" \
-  --handler "$RUNNER_TEMP/handler" --schema "$SCHEMA" \
+  --handler "$RUNNER_TEMP/handler" --schema "$SCHEMA" --probe "$PROBE" \
+  --root-inputs "$ROOT_INPUTS" \
   --runtime-lock "$RUNTIME_LOCK" --loader-lock "$LOADER_LOCK"
 ```
 
@@ -21,34 +22,84 @@ documents are trusted target-free source locks for runtime and loader from
 the build, not executable hashes. The driver locks the witness source and
 its standard-library toolchain, measures the payloads, selects the engine
 and creates fresh stages per trial. For the separate uninstrumented run use
-`--release` and omit `--verifier`. `--promotion` changes the delay to 60000.
+`--release` and omit `--verifier` and `--probe`. `--promotion` adds a
+separate delay-60000 plan and revision, keeping the ordinary 2 s trials.
 
-## Three entry points
+`ROOT_INPUTS` is an absolute path to a private JSON file supplied by the
+two-engine gate. `fixtures` maps `legacy-node`, `legacy-cargo`,
+`other-schema` and `partial-marker` to **absolute paths to fixture
+directories**. Supply fresh, nonempty synthetic stores for the declared
+condition; each is copied before probing. `contender` describes the other
+real engine in the same build mode: `engine`, `schema`, `program`,
+`reader`, `loaderLock`, `runtimeLock` and instrumented-only `verifier`.
+Use absolute file paths. The driver stages a separate program and the same
+witness. It queues both submitters on the root directory's `flock` in
+observed order, then releases its own lock. Repeat with the other engine
+as subject for the opposite winner. Missing inputs leave explicit missing
+cells and a failing exit; development without the counterpart cannot
+produce a complete engine result.
+
+## Entry points
 
 * `program`: copied as `engine` alongside `descriptor.json` and `handler`.
-  The driver sets `WHARFIE_PORTABLE_DESCRIPTOR`, `WHARFIE_DATA_ROOT` and
-  `WHARFIE_SETTING_WITNESS` per trial. Invoke the absolute `handler` directly
+  The driver sets `WHARFIE_PORTABLE_DESCRIPTOR`, `WHARFIE_DATA_ROOT`,
+  `WHARFIE_PORTABLE_DESCRIPTOR_SHA256` and `WHARFIE_SETTING_WITNESS` per
+  trial. The trusted SHA-256 (64 lowercase hex) is pinned over the exact
+  intended descriptor bytes **before staging**. Check that pin, the selected
+  engine and both measured payloads before use. Simultaneous handler and
+  descriptor substitution with the original pin must return `INTEGRITY`;
+  isolated descriptor rejections use matched pins. Invoke the absolute `handler` directly
   in each specified mode. Isolate it from the operator environment and all
   extra fds. The driver observes the process tree, so use real processes,
   an independent surviving guard, a private app group and a foreground
   worker. Flush the acquisition line before dispatch. Close inherited
   operator streams in the guard. The witness owns its journals and gates;
   engines must never read or write them.
-* `reader`: no arguments, null stdin, descriptor and root environment
+* `reader`: no arguments, null stdin, descriptor, pin and root environment
   variables as above. Exit 0, empty stderr, stdout one strict UTF-8
   [Observation 1](../observations.md#committed) document ≤16 MiB, EOF.
-  Include the null-store snapshot on absence. One stable read, whole store,
-  real values. `definition` is `contract.workflows.check`. Use public
+  Include the null-store snapshot on absence. Private `authority` adds
+  `sessionDigest` (null at IDLE, hash of the exact private session bytes
+  otherwise). `receipt.admissionSessionDigest` is the hash of the original
+  admitting session, including after offline release, takeover and replay.
+  Neither digest is public. Export `cursor.disposition` from the stored
+  activation, including the distinction between FAILED and PROTOCOL_FAILED.
+  One stable read, whole store, real values. `definition` is
+  `contract.workflows.check`. Use public
   `invocationStatus` spellings for the invocation projection, e.g.
   `RUNNABLE` for READY. Return rows in creation order. Report the whole
   retained prefix on replay, including transaction ordinals.
-* `verifier`: no arguments, same two environment variables. stdin and
+* `verifier`: no arguments, same three environment variables. stdin and
   stdout are exactly [verification-only v1](../observations.md#verification-only-v1),
   including lengths and EOF. Use the actual verifier executable's SHA-256
   in the reply. The only accepted negative reply has `status:"REJECTED"`
   and `reason:"foreign-attempt"` (assertion `evidence-foreign`).
-  No expected verdict is supplied. The reader and
+  The same bytes also target a separate completed run with identical IDs,
+  input and generation but a different fence (`evidence-fence`). Resolve
+  each start in its selected root. No expected verdict is supplied. The reader and
   verifier can be separate test builds, never release operator verbs.
+* `--probe "$PROBE"` (additional instrumented-only probes): same environment
+  as the reader. `mutate TRIAL` injects only the named corruption from
+  `observation-01`, `consent-01` or `identity-01` into a private offline
+  copy, exits 0 with empty streams. For identity use `swapped-domain`,
+  `sibling-step` and `stale-generation` on separate completed copies.
+  Reader refusal: 6, empty stdout and `INTEGRITY` plus LF on stderr.
+  Unrepresentable extra rows may instead name the exact trial plus LF.
+  `decode` tests the framed body decoder
+  alone, one length-prefixed body on stdin, empty streams, exit 0 or 2.
+  `identity-rows TRIAL` takes one length-framed synthetic descriptor and
+  returns one framed array of 13 `{canonicalHex,sha256,id}` records in
+  vector order (`check`, generation 1, both codec vectors). Both hex
+  strings are lowercase. `canonicalHex` encodes just the canonical preimage;
+  `sha256` hashes domain, NUL and preimage. The driver supplies the changed
+  descriptor for engine/locks/delay/signing. For a retained-link trial
+  independently apply the named overlay to its single indicated vector
+  row, without propagation. The existing `identity` array of ID strings
+  alone is insufficient. `stored-link TRIAL` takes no stdin data and
+  returns one framed JSON string: the actual selected ID read directly
+  from the offline copy's stored projection. Use it read-only, even on
+  the corrupted copy. No expected ID is supplied. Both commands exit 0,
+  empty stderr. No signing or stage paths enter the IDs.
 
 ## Instrumented program only
 
@@ -74,6 +125,28 @@ watchdog per exchange. Missing, extra, repeated or mismatched hits fail.
    on capture error. Close the channel at command exit or after the last
    release. An aborted exchange is not authority to publish anything.
 
+The following are the only extensions to that closed exchange:
+
+* `capture-ack`: add `sha256` (lowercase hex over B) to the
+  `capture-before-cleanup` hit before the raw bytes. The driver inspects
+  WAITING, validates B, then responds `{clockUnixMs:null,release:key}`
+  (`release-capture`). On failure/EOF still clean up. `cleanup-ack` is
+  the following `wait-committed` hit with `cleaned:key` added, repeating
+  the **capture** key. Send it after removing the transient transcript
+  and scratch. Only the 2 s instrumented `before` trial arms capture.
+* On **all** instrumented `timer-replay-01` or `timer-replay-60` takeovers
+  `poll-empty` and `fire-committed` hits add `pass` (one-based eligibility
+  poll number since takeover), `timerId`, `head:4` (retained wait) and
+  `decisions` (cumulative array, length `pass`). Append one tuple per
+  actual scheduling decision: `[sampleUnixMs,D,D,null]` for a defer to
+  original D, `[sampleUnixMs,D,null,5]` for fire at sequence 5. The last
+  sample equals `nowUnixMs`. Keep the 65536-byte bound. For controlled
+  time `pass` is 1 at D−1 then 2 at D, or 1 on either directly eligible
+  trial. For real time arm only `fire-committed`; never freeze the clock.
+* `prepared` may receive `{clockUnixMs:null,inject:"IO"}` instead of
+  normal release. Fail preparation before claim. After either post-ack
+  failure leave ACTIVE at the acquired epoch, unchanged READY.
+
 | Case | Boundary | Observation at pause |
 | --- | --- | --- |
 | `timer-replay-01` | `capture-before-cleanup` | Capture attempt and worker epoch. Complete successful commit, leader exit 0, stdout end, stopped reporter and whole group reaped. Follow the hit immediately by `bytes` raw bytes from the engine's finished transcript (1..2097160), **before** ordinary removal. |
@@ -81,13 +154,17 @@ watchdog per exchange. Missing, extra, repeated or mismatched hits fail.
 | `timer-replay-01` | `poll-empty` | Null attempt, replacement epoch. First completed timer eligibility pass with a free slot at D−1, unchanged WAITING. Resume at D. |
 | `timer-replay-01` | `fire-committed` | Null attempt (timer boundary), replacement epoch. First eligible pass has committed the fire; before releasing verify. `nowUnixMs` is the sampled eligibility time. Keep clock fixed through dispatch. |
 | `admission-01` | `admission-before-commit`, `admission-committed` | Null attempt. Before durable decision / after durable decision before reply. Offline admission epoch is bound at acquisition (see below). |
+| `root-01` | `root-before-publication`, `root-published` | Admission run, null attempt and epoch. Immediately before publishing a binding / immediately after publication before admission. |
 | `timer-consumed-01`, `stale-owner-01` | `fire-before-commit`, `fire-committed` | Null attempt, acting worker epoch. Before the fenced decision, outside any lock that would exclude takeover / after commit before any release. |
+| `stale-owner-01` | `takeover-observed` | Null attempt, **predecessor** epoch. Pause the contender after observation but before the writer lock, then recheck the predecessor under lock. |
+| `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation` or `stale-fence`. Change only that field in a one-shot commit submission. Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
 | `pre-start-01` | `prepared`, `claimed` | Before claim with trusted guard ready (null attempt) / after claim before STARTED (capture attempt). Acting worker epoch. |
 | `lost-start-01` | `started`, `released`, `mid-header` | Capture attempt, acting epoch. After fenced commit before release / after release before delivery / after two header bytes. Serialize the delivery cut with the supervisor. |
+| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held. Withhold the guard's exit confirmation even if the real group exits. Keep supervision running. |
 
 For the first offline admission only, the arm has `epoch:null` because no
 authority has yet been assigned. Return a positive acquired epoch in the
-hit; it must match the retained authority. All worker arms use the exact
+hit; only a committed admission retains that epoch (IDLE). All worker arms use the exact
 next epoch from the preceding snapshot. Identities are independently
 derived; the arm is never a source of ledger IDs.
 
@@ -97,3 +174,10 @@ owner, kills the still-held app group separately and checks guard cleanup.
 Release executables must have no control reader, test clock, capture,
 export or verification-only surface. Repeat real-time public and physical
 cuts with the release program and an external test reader.
+
+[Contract revision handoff](https://github.com/wharfie/wharfie/issues/491#issuecomment-8284990589):
+include `startDigest` and `settlement` in **every** exported attempt, null
+before the respective facts exist. Retain the start at STARTED before
+release. Preserve the committed evidence after reporter scratch cleanup.
+Pause stale observations before the writer lock. Takeover compares the full
+observed ACTIVE or DRAINING predecessor at the supplied epoch.

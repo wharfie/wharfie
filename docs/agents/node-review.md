@@ -7,24 +7,36 @@ decisions go to the [portable contract](../../conformance/v1/README.md) and
 both engines. Split mixed work. A PR label, unchanged file location or
 passing compatibility test never authorizes a feature.
 
-`src/{ledger,application-state,storage,service,execution}` is frozen by
-default, including internal mesh work. For a documented guarantee,
-integrity, security, compatibility or supported-release repair, put one of
-each of these fields on separate lines in the PR body:
+`src/{ledger,application-state,storage,service,execution}` and
+`src/operator/operations/` are frozen by default, including internal mesh,
+retry and settlement policy. For an integrity, security, compatibility or
+supported-release repair, cite the existing guarantee. Put each field once
+at the start of its own plain line in the PR body. Omit the example fences,
+indentation, HTML, comments and fields for other routes.
 
 ```text
 Node-Behavior: maintenance
 Node-Reason: <what violated the existing behavior and why this is the smallest repair>
-Node-Guarantee: PROJECT.md :: <existing rule or clause>
+Node-Guarantee: PROJECT.md :: Only the current fenced attempt can commit Wharfie-managed state.
 Node-Regression: test/<domain>/<suite>.test.js :: <literal regression case title>
 Node-Owner: <responsible maintainer>
 Node-Release: <affected releases, retained state and compatibility impact>
 ```
 
-Use `PROJECT.md` or a `docs/` Markdown path present at the merge base.
-Add or change the cited test in the PR. Verify the regression fails before
-the repair, passes afterward and adds no capability. Preserve current Node
-checks, recovery paths, package and operator behavior.
+Quote `PROJECT.md` or a `docs/` Markdown file **at the merge base** verbatim
+(at least four words and 20 characters; join wrapped lines with spaces).
+Add or change the body of one uniquely titled literal `test` or `it` with
+an inline callback, at file scope or inside plain `describe` blocks. A
+comment, renamed title, skipped case or edit to another test doesn't count.
+The router compares body tokens against all changed suites at the merge
+base, including cases from `describe.each` and `test.each`. It checks
+inline second-argument callbacks even for aliases and conditional callees.
+Moving a case, enabling a skipped case or reflowing a list with trailing
+commas doesn't count. Spaces inside literals and holes in arrays matter.
+Remove focused registrations even in nested or parameterized suites.
+Check that the cited case actually runs, fails before the repair and passes
+afterward. Verify that the change restores the guarantee without adding a
+capability. Preserve Node checks, recovery paths and package behavior.
 
 For active authoring, transport, CLI, builder or existing provider work with
 **no** changed Node orchestration decision:
@@ -36,17 +48,30 @@ Node-Evidence: <specific comparison or test and why the same decisions result>
 ```
 
 Trace callers across `operator`, `contracts`, `host`, `cli`, `packaging`,
-`deployment` and worker adapters. The only adapter-only exception inside
-the frozen trees is `src/execution/activities/` transport; any policy change
-there still needs maintenance evidence. Check generated code and both sides
-of moves. Keep portable descriptors out of legacy acceptance.
+`deployment` and worker adapters. The sole exception inside the frozen trees
+is [`native-cli.js`](../../src/execution/activities/native-cli.js): e.g.,
+passing developer argv and stdio through unchanged before admission. In
+contrast, [`NativeActivityWire.settle`](../../src/execution/activities/native-activity-wire.js)
+decides an outcome. Check generated code and both sides of moves. Keep
+portable descriptors out of legacy acceptance.
+
+Split edits to the router, its test, this card or the portable workflow
+from changes to Node product paths. Declare the review separately:
+
+```text
+Node-Behavior: guardrails
+Node-Reason: <review rule being introduced or changed>
+Node-Evidence: <positive and negative controls and why no runtime decision changes>
+```
 
 [Hosted routing](../../scripts/layout/node-routing.js) checks the PR's
 merge-base diff, including deletions, for all `src/`, `bin/`, `packages/`,
-root package manifests and JS/TS outside tests, docs, scripts and the
-conformance tree. Explicit declarations are checked anywhere. It checks
-evidence **presence**, not truth: review the cited guarantee, actual
+root package manifests and JS/TS (including JSX/TSX) outside tests, docs,
+scripts and the conformance tree. Explicit declarations are checked
+anywhere. Matching
+text and syntax cannot prove behavior: review the cited guarantee, actual
 regression and downstream effects even when automatic routing is silent.
+Check the [CI trust boundary](../guides/development-validation.md#portable-guardrails).
 The [guardrail lane](../../.github/workflows/portable-contract.yml) also
 reports exact whole-tree snapshot headroom. Keep compilers, downloaded
 SQLite, SDKs, caches, binaries and generated fixtures outside Git. Budget

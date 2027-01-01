@@ -1,0 +1,675 @@
+{
+  "probes": {
+    "descriptor-01": {
+      "contract": {
+        "unsorted-activities": { "activities": ["verify", "capture"] },
+        "reordered-capabilities": {
+          "capabilities": ["timer", "linear", "unsafe-activity"]
+        },
+        "missing-capability": { "capabilities": ["linear", "unsafe-activity"] }
+      },
+      "actions": ["fresh", "pin-mutant", "inspect", "check-unchanged"],
+      "refusal": "DESCRIPTOR"
+    },
+    "identity-01": {
+      "fixed-vectors": {
+        "descriptor": "descriptor.json",
+        "canonical": "vectors/canonical.raw",
+        "answers": "vectors/ids.json",
+        "rows": 13,
+        "match": ["canonicalBytes", "sha256", "id"]
+      },
+      "changes": {
+        "engine": { "engine": "blood" },
+        "source": { "lockUtf8": "source-v2\n" },
+        "loader": { "lockUtf8": "loader-v2\n" },
+        "dependencies": { "lockUtf8": "dependencies-v2\n" },
+        "runtime": { "lockUtf8": "runtime-v2\n" },
+        "delay": { "stepIndex": 1, "delayMs": 60000 }
+      },
+      "changedRows": [1, 2, 4, 5, 6, 7, 8, 9, 10, 11],
+      "sameRows": [3, 12, 13],
+      "signing": {
+        "payload": "engine",
+        "beforeUtf8": "engine\n",
+        "afterUtf8": "engine\nsignature\n",
+        "sameRows": "all"
+      },
+      "changedRequestRevision": "root-01/other-revision",
+      "links": {
+        "swapped-domain": {
+          "field": "timer.timerId",
+          "row": 8,
+          "domain": "wharfie:workflow-continuation:v1",
+          "prefix": "wft",
+          "replace": {}
+        },
+        "sibling-step": {
+          "field": "cursor.continuationId",
+          "row": 9,
+          "domain": "wharfie:workflow-continuation:v1",
+          "prefix": "wfc",
+          "replace": { "stepId": "capture" }
+        },
+        "stale-generation": {
+          "field": "attempts[0].attemptId",
+          "row": 6,
+          "domain": "wharfie:execution-ledger-attempt:v10",
+          "prefix": "wla",
+          "replace": { "generation": 2 }
+        }
+      },
+      "linkProbe": {
+        "source": [
+          "@waiting",
+          "set-due",
+          "inspect-completed",
+          "output",
+          "drain",
+          "inspect-idle"
+        ],
+        "sourceExpect": {
+          "head": 8,
+          "status": "COMPLETED",
+          "authority": { "state": "IDLE", "epoch": 2, "sessionDigest": null },
+          "outputs": ["A(P)", "T", "V"],
+          "fire": "D",
+          "verifyStart": "D"
+        },
+        "actions": [
+          "check-source",
+          "copy-store",
+          "check-copy",
+          "replace-link",
+          "export",
+          "output",
+          "check-unchanged",
+          "check-source"
+        ],
+        "expect": {
+          "digest": "different",
+          "id": "different",
+          "export": "failed",
+          "snapshotEmitted": false,
+          "output": { "exit": 6, "stdout": "", "stderr": "INTEGRITY\n" },
+          "unchanged": ["mutated-copy", "clean-source", "journals"]
+        }
+      }
+    },
+    "root-01": {
+      "other-revision": {
+        "actions": [
+          "@ready",
+          "pin-delay",
+          "inspect",
+          "start-Q",
+          "check-unchanged"
+        ],
+        "delayMs": 60000,
+        "expectEach": { "exit": 5, "stdout": "", "stderr": "WRONG_STORE\n" },
+        "mapperLaunchesAfterPin": 0
+      }
+    },
+    "usage-01": {
+      "argv": {
+        "flag-order": ["wharfie", "inspect", "--json", "--name", "N"],
+        "duplicate-name": [
+          "wharfie",
+          "inspect",
+          "--name",
+          "N",
+          "--name",
+          "N",
+          "--json"
+        ],
+        "duplicate-json": [
+          "wharfie",
+          "inspect",
+          "--name",
+          "N",
+          "--json",
+          "--json"
+        ],
+        "duplicate-slots": [
+          "wharfie",
+          "worker",
+          "--slots",
+          "1",
+          "--slots",
+          "1",
+          "--json"
+        ],
+        "name-alias": ["wharfie", "inspect", "-n", "N", "--json"],
+        "unknown-flag": [
+          "wharfie",
+          "worker",
+          "--slots",
+          "1",
+          "--other",
+          "--json"
+        ],
+        "missing-separator": [
+          "wharfie",
+          "start",
+          "check",
+          "--name",
+          "N",
+          "--json",
+          "P"
+        ],
+        "padded-epoch": ["wharfie", "drain", "--epoch", "01", "--json"]
+      },
+      "actions": ["fresh", "invoke", "check-unchanged"],
+      "refusal": "USAGE"
+    },
+    "mapper-01": {
+      "suffix": {
+        "zero": [],
+        "multiple": ["P", "Q"],
+        "empty": [""],
+        "relative": ["relative"],
+        "path-4095": ["path:4095"],
+        "path-4096": ["path:4096"],
+        "path-4097": ["path:4097"],
+        "invalid-utf8": ["hex:2fc328"],
+        "timeout": ["P"]
+      },
+      "timeoutMs": 5000,
+      "accept": ["path-4095", "path-4096"],
+      "acceptActions": ["fresh", "invoke", "inspect-ready"],
+      "refuseActions": ["fresh", "invoke", "check-unchanged"],
+      "refusal": "MAPPER"
+    },
+    "consent-01": {
+      "states": ["missing", "present"],
+      "argv": {
+        "omit": ["wharfie", "output", "--name", "N", "--json"],
+        "double": [
+          "wharfie",
+          "output",
+          "--name",
+          "N",
+          "--confirm-sensitive-output",
+          "--confirm-sensitive-output",
+          "--json"
+        ],
+        "value": [
+          "wharfie",
+          "output",
+          "--name",
+          "N",
+          "--confirm-sensitive-output=true",
+          "--json"
+        ],
+        "abbreviate": [
+          "wharfie",
+          "output",
+          "--name",
+          "N",
+          "--confirm-sensitive",
+          "--json"
+        ],
+        "after-separator": [
+          "wharfie",
+          "output",
+          "--name",
+          "N",
+          "--",
+          "--confirm-sensitive-output",
+          "--json"
+        ]
+      },
+      "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr": "CONSENT\n",
+        "resolverCalls": 0
+      }
+    },
+    "drain-01": {
+      "interrupted": {
+        "refusals": {
+          "takeover-idle": {
+            "command": "takeover",
+            "epoch": 1,
+            "state": "IDLE",
+            "currentEpoch": 1,
+            "head": 1
+          },
+          "takeover-older": {
+            "command": "takeover",
+            "epoch": 1,
+            "state": "ACTIVE",
+            "currentEpoch": 2,
+            "head": 3
+          },
+          "drain-older": {
+            "command": "drain",
+            "epoch": 1,
+            "state": "ACTIVE",
+            "currentEpoch": 2,
+            "head": 3
+          }
+        },
+        "expect": {
+          "exit": 4,
+          "stdout": "",
+          "stderr": "STALE_EPOCH\n",
+          "unchanged": ["inspect", "snapshot", "journals", "activity-group"]
+        }
+      }
+    },
+    "stale-owner-01": {
+      "stale-head": {
+        "at": "submit-stale",
+        "field": "expectedHead",
+        "from": 3,
+        "to": 2,
+        "expect": {
+          "rejected": true,
+          "head": 3,
+          "status": "STARTED",
+          "unchanged": ["authority", "snapshot", "journals"],
+          "authenticCommits": 1
+        }
+      }
+    },
+    "wire-01": {
+      "directStdout": {
+        "split": "pipe",
+        "regular-file": "regular-file",
+        "backpressure": "saturated-pipe"
+      },
+      "engineStdout": "selected",
+      "headerChunks": [1, 3],
+      "minBodyChunks": 2,
+      "pressureBodyBytes": 1048576,
+      "actions": [
+        "direct-handler",
+        "fresh",
+        "write-A",
+        "start",
+        "worker",
+        "wait-committed",
+        "replace-B",
+        "inspect-completed",
+        "output",
+        "drain",
+        "inspect-idle"
+      ],
+      "framing": {
+        "length": "uint32be",
+        "body": "canonical-utf8",
+        "completed": {
+          "attemptId": "capture.attemptId",
+          "protocol": "wharfie.activity",
+          "protocolVersion": 1,
+          "result": { "bytes": 6, "path": "P", "sha256": "A.sha256" },
+          "sequence": 1,
+          "type": "completed"
+        },
+        "mapper": { "input": { "path": "P" }, "processVersion": 1 }
+      },
+      "failures": {
+        "error": {
+          "code": "probe",
+          "name": "Probe",
+          "message": "failed",
+          "details": {}
+        },
+        "trials": {
+          "failed": "FAILED",
+          "protocol-failed": "PROTOCOL_FAILED"
+        },
+        "exit": 0,
+        "actions": [
+          "@ready",
+          "worker",
+          "inspect-failed",
+          "output",
+          "drain",
+          "inspect-idle"
+        ],
+        "expect": {
+          "history": ["ADMITTED", "CLAIMED", "STARTED", "FAILED"],
+          "status": "FAILED",
+          "runStatus": "FAILED",
+          "settlement": "verified",
+          "outputs": [],
+          "terminal": { "type": "trial", "error": "failures.error" },
+          "work": []
+        }
+      },
+      "malformed": {
+        "trials": {
+          "zero-length": { "hex": "00000000", "exit": 0 },
+          "oversize": { "hex": "00100001", "exit": 0 },
+          "short-header": { "hex": "0000", "exit": 0 },
+          "short-body": { "hex": "000000027b", "exit": 0 },
+          "bad-value": { "hex": "000000017b", "exit": 0 },
+          "extra-key": { "frames": [{ "unknown": true }], "exit": 0 },
+          "wrong-version": { "frames": [{ "protocolVersion": 2 }], "exit": 0 },
+          "wrong-attempt": {
+            "frames": [
+              {
+                "attemptId": "wla_kCO8msYh1a2x1G5IofEFtGROAS0Ro77QCD2YtF81xJI"
+              }
+            ],
+            "exit": 0
+          },
+          "effect": { "frames": [{ "type": "effect" }], "exit": 0 },
+          "effect-request": {
+            "prependBody": {
+              "attemptId": "capture.attemptId",
+              "capability": "store",
+              "effectId": "effect-1",
+              "input": {},
+              "operation": "write",
+              "protocol": "wharfie.activity",
+              "protocolVersion": 1,
+              "requestedReplayProperties": ["idempotent"],
+              "sequence": 1,
+              "type": "effect-request"
+            },
+            "frames": [{ "sequence": 2 }],
+            "exit": 0,
+            "expect": {
+              "hostFrames": ["start"],
+              "effectDispatches": 0,
+              "effectRecords": 0,
+              "externalRequests": 0
+            }
+          },
+          "sequence-gap": { "frames": [{ "sequence": 2 }], "exit": 0 },
+          "two-terminals": { "frames": [{}, { "sequence": 2 }], "exit": 0 },
+          "trailing-byte": { "frames": [{}], "suffixHex": "00", "exit": 0 },
+          "bad-exit": { "frames": [{}], "exit": 1 },
+          "helper": { "frames": [{}], "exit": 0, "liveHelperAtExit": true }
+        },
+        "actions": [
+          "@ready",
+          "worker",
+          "inspect-blocked",
+          "output",
+          "drain",
+          "inspect-idle"
+        ],
+        "expect": {
+          "history": ["ADMITTED", "CLAIMED", "STARTED", "ABANDONED"],
+          "started": true,
+          "status": "UNCERTAIN",
+          "runStatus": "BLOCKED",
+          "disposition": "ACTIVITY_UNCERTAIN",
+          "settlement": null,
+          "outputs": [],
+          "terminal": null,
+          "work": []
+        }
+      },
+      "mapperFaults": {
+        "trials": {
+          "mapper-malformed": { "hex": "000000017b", "exit": 0 },
+          "mapper-trailing": { "frames": [{}], "suffixHex": "00", "exit": 0 },
+          "mapper-exit": { "frames": [{}], "exit": 1 }
+        },
+        "actions": ["fresh", "start", "check-unchanged"],
+        "expect": { "exit": 2, "stdout": "", "stderr": "MAPPER\n" }
+      }
+    }
+  },
+  "sequences": {
+    "ready": ["fresh", "write-A", "start"],
+    "held": ["@ready", "hold-entry", "worker", "await-entry"],
+    "waiting": ["@ready", "worker", "wait-committed", "replace-B"],
+    "interrupted": ["kill-reap", "kill-group", "confirm-exit"],
+    "recover": ["inspect-abandoned", "takeover", "inspect-blocked"],
+    "blocked": ["watch-no-retry", "drain", "inspect-blocked", "output"],
+    "helper": ["@ready", "hold-entry", "spawn-helper", "worker", "helper-ack"],
+    "stale": [
+      "@waiting",
+      "set-due",
+      "pause-before-writer",
+      "takeover",
+      "ack-winner",
+      "resume-loser",
+      "stale-exit",
+      "await-terminal",
+      "output",
+      "drain"
+    ],
+    "stale-binding": [
+      "@held",
+      "remove-gate",
+      "pause-reporter",
+      "submit-stale",
+      "inspect-started",
+      "resume-reporter",
+      "wait-committed",
+      "drain"
+    ]
+  },
+  "cuts": {
+    "root-01": {
+      "before-publication": [
+        "fresh",
+        "start-to-cut",
+        "kill-submitter",
+        "inspect-missing",
+        "start",
+        "inspect-ready"
+      ],
+      "after-publication": [
+        "fresh",
+        "start-to-cut",
+        "kill-submitter",
+        "inspect-missing",
+        "start",
+        "inspect-ready"
+      ]
+    },
+    "admission-01": {
+      "before-commit": [
+        "fresh",
+        "start-to-cut",
+        "kill-submitter",
+        "inspect-missing",
+        "start-Q",
+        "replay-Q",
+        "conflict-P",
+        "inspect-ready"
+      ],
+      "after-commit": [
+        "fresh",
+        "start-to-cut",
+        "kill-submitter",
+        "inspect-ready",
+        "start-replay",
+        "conflict",
+        "inspect-ready"
+      ],
+      "same-race": ["fresh", "race-P-P", "inspect-ready"],
+      "conflict-race": ["fresh", "race-P-Q", "inspect-ready"]
+    },
+    "drain-01": {
+      "interrupted": [
+        "@ready",
+        "takeover-idle",
+        "inspect-ready",
+        "hold-entry",
+        "worker",
+        "await-entry",
+        "takeover-older",
+        "inspect-held",
+        "drain-older",
+        "inspect-held",
+        "request-drain",
+        "inspect-draining",
+        "kill-drainer",
+        "@interrupted",
+        "inspect-draining",
+        "wrong-epoch",
+        "inspect-draining",
+        "owner-active",
+        "inspect-draining",
+        "takeover",
+        "inspect-blocked",
+        "remove-gate",
+        "@blocked"
+      ]
+    },
+    "timer-consumed-01": {
+      "before-fire": [
+        "@waiting",
+        "set-due",
+        "before-fire",
+        "kill-reap",
+        "inspect-wait",
+        "takeover",
+        "await-terminal",
+        "output",
+        "drain"
+      ],
+      "after-fire": [
+        "@waiting",
+        "set-due",
+        "after-fire",
+        "kill-reap",
+        "inspect-fired",
+        "takeover",
+        "check-fired-prefix",
+        "output",
+        "drain"
+      ]
+    },
+    "stale-owner-01": {
+      "takeover-first": ["@stale"],
+      "fire-first": [
+        "@waiting",
+        "pause-takeover",
+        "set-due",
+        "after-fire",
+        "ack-winner",
+        "resume-takeover",
+        "ack-takeover",
+        "resume-old",
+        "stale-exit",
+        "check-fired-prefix",
+        "output",
+        "drain"
+      ],
+      "delayed-reporter": [
+        "@held",
+        "takeover",
+        "ack-winner",
+        "inspect-blocked",
+        "remove-gate",
+        "confirm-finish",
+        "stale-exit",
+        "@blocked"
+      ],
+      "stale-attempt": ["@stale-binding"],
+      "stale-generation": ["@stale-binding"],
+      "stale-fence": ["@stale-binding"],
+      "stale-head": ["@stale-binding"]
+    },
+    "pre-start-01": {
+      "prepare": [
+        "@ready",
+        "worker",
+        "fail-prepare",
+        "io-exit",
+        "inspect-ready"
+      ],
+      "substitution": [
+        "@ready",
+        "worker",
+        "substitute-handler",
+        "integrity-exit",
+        "restore-handler",
+        "inspect-ready"
+      ],
+      "claimed": [
+        "@ready",
+        "worker",
+        "after-claim",
+        "kill-reap",
+        "inspect-claimed",
+        "takeover",
+        "check-requeue",
+        "wait-committed",
+        "drain"
+      ]
+    },
+    "lost-start-01": {
+      "before-release": [
+        "@ready",
+        "worker",
+        "before-release",
+        "kill-reap",
+        "confirm-exit",
+        "@recover",
+        "@blocked"
+      ],
+      "before-delivery": [
+        "@ready",
+        "worker",
+        "before-delivery",
+        "@interrupted",
+        "@recover",
+        "@blocked"
+      ],
+      "mid-header": [
+        "@ready",
+        "worker",
+        "mid-header",
+        "@interrupted",
+        "@recover",
+        "@blocked"
+      ]
+    },
+    "guard-01": {
+      "owner-finish": [
+        "@held",
+        "kill-reap",
+        "remove-gate",
+        "confirm-finish",
+        "@recover",
+        "@blocked"
+      ],
+      "owner-stuck": [
+        "@helper",
+        "kill-reap",
+        "watchdog",
+        "confirm-exit",
+        "@recover",
+        "remove-gate",
+        "@blocked"
+      ],
+      "live-watchdog": [
+        "@helper",
+        "watchdog",
+        "confirm-exit",
+        "inspect-blocked",
+        "remove-gate",
+        "@blocked"
+      ],
+      "owner-exit-unconfirmed": [
+        "@helper",
+        "withhold-exit",
+        "kill-reap",
+        "remove-gate",
+        "confirm-finish",
+        "@recover",
+        "@blocked"
+      ],
+      "live-exit-unconfirmed": [
+        "@helper",
+        "withhold-exit",
+        "remove-gate",
+        "confirm-finish",
+        "inspect-blocked",
+        "@blocked"
+      ]
+    }
+  }
+}
