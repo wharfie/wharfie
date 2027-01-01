@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install in a new, private directory outside the checkout. No global shim.
 set -euo pipefail
+export LC_ALL=C
 here=$(dirname "$(realpath "$0")")
 source "$here/lock.sh"
 root=${1:?pass a new absolute installation directory}
@@ -14,7 +15,6 @@ echo "Blood $blood_version ($blood_commit), $target, -march=$cpu, $(getconf GNU_
 "$llvm/ld.lld" --version | tee linker.version
 grep -F "clang version $llvm_version" clang.version
 grep -F "LLD $llvm_version" linker.version
-sha256sum "$here/lock.sh" "$llvm/clang" "$llvm/ld.lld"
 
 verify() {
   printf '%s  %s\n' "$1" blood.tar.gz | sha256sum --check -
@@ -31,9 +31,8 @@ fi
 grep -Fx 'blood.tar.gz: FAILED' negative.log
 echo "Bad digest rejected before extraction; verified SHA-256: $blood_sha256"
 tar -xzf blood.tar.gz --no-same-owner -C bin
-test -x bin/blood
-test -s bin/std-store/sysroot.k2
-sha256sum bin/blood bin/std-store/sysroot.k2
+bash "$here/receipt.sh" "$root" | tee receipt.tmp
 env -i PATH=/usr/bin:/bin HOME="$root/home" BLOOD_TOOLCHAIN=local \
   "$root/bin/blood" --version | tee blood.version
 grep -F "$blood_version" blood.version
+mv receipt.tmp verified

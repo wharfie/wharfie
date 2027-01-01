@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(dirname "$(realpath "$0")")
+if [[ " $* " == *" -Wl,--gc-sections "* ]]; then
+  set -- "$@" "-Wl,-Map=$dir/link.map"
+fi
+printf '%s\n' "$@" >"$dir/argv.$BASHPID"
+exec "$(realpath "$dir/llvm/clang")" "$@"
