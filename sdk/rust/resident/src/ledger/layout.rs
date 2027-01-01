@@ -43,8 +43,9 @@ impl Layout {
     /// application's store or a cached runtime in either directory says
     /// nothing about this one. Creates nothing. `root` must be canonical.
     pub fn find(root: &Path, app: &str) -> Result<Self> {
+        let portable = root.join("portable-rust");
         ensure!(
-            !exists(&root.join("portable-rust"))?,
+            !exists(&portable.join("binding"))? && !exists(&portable.join("ledger"))?,
             "portable store: use its staged engine"
         );
         let legacy = Self::Legacy.directory(root);
@@ -130,6 +131,20 @@ mod tests {
         names.retain(|name| !name.ends_with("-journal"));
         names.sort();
         Ok(names)
+    }
+
+    #[test]
+    fn a_portable_store_is_distinct_from_an_unrelated_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("portable-rust");
+        fs::write(&path, "unrelated")?;
+        create(root.path(), "words")?;
+        assert_eq!(fs::read(&path)?, b"unrelated");
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        fs::write(path.join("binding"), "partial")?;
+        assert!(create(root.path(), "words").is_err());
+        Ok(())
     }
 
     #[test]

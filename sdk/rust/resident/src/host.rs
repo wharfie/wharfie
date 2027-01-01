@@ -115,6 +115,13 @@ pub trait Runner: Sync {
 
 /// A launch that has no run yet. Dropping it runs no handler.
 pub trait Launch: Send {
+    /// Reconfirm an external guard after a scheduling pause, while release
+    /// is still forbidden. Embedded launches need no extra round trip.
+    #[cfg(all(feature = "portable", target_os = "linux"))]
+    fn check_ready(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Run the claimed attempt until its terminal. After an error nobody
     /// knows what the handler did.
     fn attempt(self: Box<Self>, start: &Value, effects: Effects) -> Result<Event>;

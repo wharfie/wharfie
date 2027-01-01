@@ -11,6 +11,47 @@ use wharfie_app::host::MAX_BYTES;
 
 pub const MAX_FILE: usize = 10 * MAX_BYTES + 258 * 4;
 
+/// Check the exact same boundaries on arrival and on retained readback.
+/// In particular, a complete malformed log is not silence while computing.
+#[derive(Default)]
+pub(crate) struct Traffic {
+    sequence: usize,
+    raw: usize,
+    logs: usize,
+    terminal: bool,
+}
+
+impl Traffic {
+    pub fn accept(&mut self, attempt: &str, body: &[u8]) -> Result<Value> {
+        self.raw += body.len();
+        self.sequence += 1;
+        ensure!(
+            !self.terminal && self.sequence <= 257 && self.raw <= 9 * MAX_BYTES,
+            "excess traffic"
+        );
+        let frame = parse(body)?;
+        transcript::verify_component(&frame, attempt, self.sequence)?;
+        if frame["type"] == "log" {
+            // An externally tagged unit variant can otherwise deserialize
+            // from an object such as {"info":null}. The wire requires text.
+            self.logs += canonical(&frame).len();
+            ensure!(
+                frame["level"].is_string() && self.sequence <= 256 && self.logs <= 8 * MAX_BYTES,
+                "invalid log"
+            );
+        } else {
+            ensure!(
+                frame["type"] == "completed"
+                    || (matches!(frame["type"].as_str(), Some("failed" | "protocol-failed"))
+                        && frame["error"]["code"].as_str().is_some_and(identifier)),
+                "invalid terminal"
+            );
+            self.terminal = true;
+        }
+        Ok(frame)
+    }
+}
+
 pub fn start_digest(start: &Value) -> Result<String> {
     let mut public = start.clone();
     let fields = public.as_object_mut().context("missing start")?;
@@ -73,32 +114,11 @@ pub fn decode(mut bytes: &[u8]) -> Result<Value> {
     let start = parse(&read(&mut bytes, MAX_BYTES)?)?;
     check_start(&start)?;
     let mut frames = vec![start.clone()];
-    let (mut raw, mut logs) = (0, 0);
+    let mut traffic = Traffic::default();
+    let attempt = start["attemptId"].as_str().context("missing attempt")?;
     while !bytes.is_empty() {
-        ensure!(frames.len() <= 257, "too many frames");
         let body = read(&mut bytes, MAX_BYTES)?;
-        raw += body.len();
-        ensure!(raw <= 9 * MAX_BYTES, "oversized response");
-        let frame = parse(&body)?;
-        if frame["type"] == "log" {
-            logs += canonical(&frame).len();
-            ensure!(logs <= 8 * MAX_BYTES, "oversized logs");
-        } else {
-            ensure!(
-                matches!(
-                    frame["type"].as_str(),
-                    Some("completed" | "failed" | "protocol-failed")
-                ) && bytes.is_empty(),
-                "invalid terminal"
-            );
-            if frame["type"] != "completed" {
-                ensure!(
-                    frame["error"]["code"].as_str().is_some_and(identifier),
-                    "invalid code"
-                );
-            }
-        }
-        frames.push(frame);
+        frames.push(traffic.accept(attempt, &body)?);
     }
     transcript::verify_evidence(&start, &frames[1..])?;
     let terminal = frames.last().context("missing terminal")?;

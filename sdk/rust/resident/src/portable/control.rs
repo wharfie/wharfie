@@ -175,11 +175,17 @@ pub fn decision(wait: &Value, epoch: i64, sampled: u64, outcome: Decision) -> Re
         &[],
         Some(wait),
     )
+    .map(drop)
 }
 
 fn timer_trace(key: &Value) -> bool {
-    matches!(key["case"].as_str(), Some("timer-replay-01" | "timer-replay-60"))
-        && matches!(key["boundary"].as_str(), Some("fire-committed" | "poll-empty"))
+    matches!(
+        key["case"].as_str(),
+        Some("timer-replay-01" | "timer-replay-60")
+    ) && matches!(
+        key["boundary"].as_str(),
+        Some("fire-committed" | "poll-empty")
+    )
 }
 
 pub fn hit(
@@ -190,7 +196,7 @@ pub fn hit(
     now: u64,
     bytes: &[u8],
 ) -> Result<()> {
-    exchange(boundary, run, attempt, epoch, now, bytes, None)
+    exchange(boundary, run, attempt, epoch, now, bytes, None).map(drop)
 }
 
 fn exchange(
@@ -201,9 +207,9 @@ fn exchange(
     now: u64,
     bytes: &[u8],
     wait: Option<&Value>,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(state) = CONTROL.get() else {
-        return Ok(());
+        return Ok(false);
     };
     let mut state = state.lock().unwrap();
     ensure!(!state.failed, "failed barrier");
@@ -211,10 +217,10 @@ fn exchange(
     *occurrence += 1;
     let occurrence = *occurrence;
     let Some(key) = state.cuts.front() else {
-        return Ok(());
+        return Ok(false);
     };
     if key["boundary"] != boundary || key["occurrence"] != occurrence {
-        return Ok(());
+        return Ok(false);
     }
     let mut key = state.cuts.pop_front().unwrap();
     state.failed = true;
@@ -259,33 +265,25 @@ fn exchange(
     }
     state.clock = clock(&reply["clockUnixMs"])?;
     state.failed = false;
-    Ok(())
+    Ok(true)
 }
 
 pub fn withhold(start: &Value) -> Result<bool> {
-    let armed = CONTROL.get().is_some_and(|state| {
-        state
-            .lock()
-            .unwrap()
-            .cuts
-            .front()
-            .is_some_and(|key| key["boundary"] == "withhold-exit")
-    });
-    delivery("withhold-exit", start)?;
-    Ok(armed)
+    delivery("withhold-exit", start)
 }
 
-pub fn delivery(boundary: &str, start: &Value) -> Result<()> {
+pub fn delivery(boundary: &str, start: &Value) -> Result<bool> {
     let (epoch, _) = start["fencingToken"]
         .as_str()
         .and_then(|v| v.split_once(':'))
         .context("invalid fence")?;
-    hit(
+    exchange(
         boundary,
         start["runId"].as_str().context("missing run")?,
         start["attemptId"].as_str(),
         epoch.parse()?,
         now()?,
         &[],
+        None,
     )
 }

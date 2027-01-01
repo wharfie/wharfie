@@ -265,7 +265,10 @@ mod tests {
     #[cfg(all(feature = "portable", target_os = "linux"))]
     #[test]
     fn a_reaped_helper_still_prevents_clean_portable_settlement() -> Result<()> {
-        let mut leader = Command::new("/bin/sleep").arg("30").process_group(0).spawn()?;
+        let mut leader = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()?;
         let group = Pid::from_child(&leader);
         let mut helper = Command::new("/bin/sleep")
             .arg("30")
@@ -275,7 +278,10 @@ mod tests {
         assert!(!alone);
         assert_eq!(test_kill_process_group(group), Err(Errno::SRCH));
         // waitpgid consumed this child's actual exit, not just its leader's.
-        assert_eq!(helper.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        assert_eq!(
+            helper.wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
         Ok(())
     }
 

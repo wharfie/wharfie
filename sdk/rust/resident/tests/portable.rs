@@ -46,7 +46,11 @@ fn session(root: &Path) -> Result<Option<String>> {
         root.join("portable-rust/ledger"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    Ok(db.query_row("SELECT session FROM authority WHERE slot=1", [], |r| r.get(0))?)
+    Ok(
+        db.query_row("SELECT session FROM authority WHERE slot=1", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 struct Trial {
@@ -212,7 +216,13 @@ impl Trial {
         Ok(())
     }
 
-    fn verify(&self, root: &Path, original: &Value, bytes: &[u8]) -> Result<Value> {
+    fn verify(
+        &self,
+        root: &Path,
+        original: &Value,
+        bytes: &[u8],
+        result: Option<Value>,
+    ) -> Result<()> {
         let mut process = self
             .command(root, Path::new(VERIFIER))
             .stdin(Stdio::piped())
@@ -235,13 +245,17 @@ impl Trial {
         );
         let mut rest = output.stdout.as_slice();
         let reply = receive(&mut rest)?;
-        ensure!(
-            rest.is_empty()
-                && reply["transcriptSha256"] == sha(bytes)
-                && reply["verifierSha256"] == sha(&fs::read(VERIFIER)?),
-            "bad verifier binding"
-        );
-        Ok(reply)
+        let mut expected = json!({"verificationVersion":1,"transcriptSha256":sha(bytes),
+            "verifierSha256":sha(&fs::read(VERIFIER)?)});
+        if let Some(value) = result {
+            expected["status"] = json!("VERIFIED");
+            expected["terminal"] = json!({"type":"completed","result":value});
+        } else {
+            expected["status"] = json!("REJECTED");
+            expected["reason"] = json!("foreign-attempt");
+        }
+        ensure!(rest.is_empty() && reply == expected, "wrong verifier answer");
+        Ok(())
     }
 }
 
@@ -311,7 +325,10 @@ fn framed_peer_checks_boundaries_and_the_portable_identity_chain() -> Result<()>
         assert_eq!(out.status.code(), Some(if n <= 128 { 0 } else { 2 }));
         ensure!(out.stdout.is_empty() && out.stderr.is_empty());
     }
-    let out = probe("identity", include_bytes!("../../../../conformance/v1/descriptor.json"))?;
+    let out = probe(
+        "identity",
+        include_bytes!("../../../../conformance/v1/descriptor.json"),
+    )?;
     ensure!(out.status.success() && out.stderr.is_empty());
     let mut input = out.stdout.as_slice();
     let ids = receive(&mut input)?;
@@ -338,7 +355,11 @@ fn only_the_mapper_owns_the_opaque_suffix() -> Result<()> {
     for suffix in [vec![], vec!["/a", "/b"], vec![""], vec!["--name"]] {
         refused(start().args(suffix), 2, "MAPPER")?;
     }
-    refused(start().arg(std::ffi::OsStr::from_bytes(b"/\xc3(")), 2, "MAPPER")?;
+    refused(
+        start().arg(std::ffi::OsStr::from_bytes(b"/\xc3(")),
+        2,
+        "MAPPER",
+    )?;
     refused(start().arg(format!("/{}é", "x".repeat(4094))), 2, "MAPPER")?;
     refused(
         &mut t.engine(&root, &["start", "check", "--name", "run", "--json"]),
@@ -348,7 +369,7 @@ fn only_the_mapper_owns_the_opaque_suffix() -> Result<()> {
     ensure!(fs::read_dir(&root)?.next().is_none());
     for n in [4095, 4096] {
         let dir = t.root(&format!("path-{n}"))?;
-        let path = format!("/{}é", "x".repeat(n-3));
+        let path = format!("/{}é", "x".repeat(n - 3));
         let receipt = doc(start().env("WHARFIE_DATA_ROOT", &dir).arg(&path))?;
         assert_eq!(receipt["current"]["status"], "READY");
         ensure!(t.read(&dir)?["runs"][0]["receipt"]["input"]["path"] == path);
@@ -472,7 +493,9 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
         output["terminal"]["result"]["current"]["sha256"],
         sha(b"bravo\n")
     );
-    assert_eq!(t.verify(&root, first, &bytes)?["status"], "VERIFIED");
+    let alpha = json!({"bytes":6,"path":t.input,"sha256":sha(b"alpha\n")});
+    t.verify(&root, first, &bytes, Some(alpha))?;
+    ensure!(t.output(&root)? == output, "verifier changed completion");
     let second = t.root("second")?;
     fs::write(&t.input, b"alpha\n")?;
     t.start(&second)?;
@@ -489,10 +512,7 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
         first["attempts"][0]["fenceDigest"],
         other["attempts"][0]["fenceDigest"]
     );
-    assert_eq!(
-        t.verify(&second, other, &bytes)?["reason"],
-        "foreign-attempt"
-    );
+    t.verify(&second, other, &bytes, None)?;
     ensure!(t.read(&second)? == snapshot, "verifier mutated the ledger");
     let third = t.root("lost")?;
     doc(&mut t.submit(&third, "lost-start"))?;
@@ -510,11 +530,9 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
         blocked["runs"][0]["cursor"]["current"]["status"],
         "UNCERTAIN"
     );
-    assert_eq!(
-        t.verify(&third, &blocked["runs"][0], &bytes)?["reason"],
-        "foreign-attempt"
-    );
+    t.verify(&third, &blocked["runs"][0], &bytes, None)?;
     ensure!(t.read(&third)? == blocked, "verifier changed uncertainty");
+    cuts::after_entry(&t, &bytes)?;
     fs::remove_file(&t.input)?;
     assert_eq!(t.start(&root)?["current"]["status"], "COMPLETED");
     ensure!(t.output(&root)? == output, "changed after input deletion");
@@ -531,6 +549,9 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
         "orphan-attempt",
         "duplicate-receipt",
         "extra-work",
+        "swapped-domain",
+        "sibling-step",
+        "stale-generation",
     ] {
         let copy = t.root(trial)?;
         let private = copy.join("portable-rust");
@@ -547,13 +568,17 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
             probe.status.success() && probe.stdout.is_empty() && probe.stderr.is_empty(),
             "mutation failed: {trial}"
         );
+        let changed = fs::read(private.join("ledger"))?;
+        ensure!(changed != fs::read(root.join("portable-rust/ledger"))?);
         refused(&mut t.command(&copy, Path::new(READER)), 6, "INTEGRITY")?;
         refused(
             &mut t.engine(&copy, &["output", "--name", "run", CONFIRM, "--json"]),
             6,
             "INTEGRITY",
         )?;
+        ensure!(changed == fs::read(private.join("ledger"))?);
     }
+    ensure!(t.output(&root)? == output, "probe changed source");
     Ok(())
 }
 

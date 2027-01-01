@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use wharfie_app::host::{MAX_BYTES, decode, encode};
+use wharfie_app::host::{MAX_BYTES, decode};
 
 pub const MAX: u64 = (1 << 53) - 1;
 
@@ -45,7 +45,7 @@ fn decimal(text: &str) -> Result<(String, i64)> {
 pub fn parse(bytes: &[u8]) -> Result<Value> {
     // The SDK handles UTF-8, syntax, duplicate decoded keys, nesting, signed
     // zero, non-finite numbers and safe integers before we look at lexemes.
-    let value = decode(bytes).context("invalid document")?;
+    let mut value = decode(bytes).context("invalid document")?;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -71,8 +71,10 @@ pub fn parse(bytes: &[u8]) -> Result<Value> {
             _ => i += 1,
         }
     }
-    // 1.0 and 1 denote the same value, including in version fields.
-    decode(&encode(&value).context("oversized document")?).context("invalid document")
+    // 1.0 and 1 denote the same value. The frame limit applies to the
+    // received bytes, not to a longer normalized spelling (e.g. 1e-6).
+    crate::ledger::normalize_numbers(&mut value)?;
+    Ok(value)
 }
 
 pub fn read(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {

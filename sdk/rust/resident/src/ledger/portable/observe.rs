@@ -41,8 +41,7 @@ fn snapshot(tx: &Connection, d: &Descriptor) -> Result<Value> {
     let owner = Authority::read(tx, &d.id)?;
     let mut authority = owner.public();
     if !authority.is_null() {
-        authority["sessionDigest"] =
-            json!(owner.session.map(|s| codec::sha(s.as_bytes())));
+        authority["sessionDigest"] = json!(owner.session.map(|s| codec::sha(s.as_bytes())));
     }
     Ok(
         json!({"observationVersion":1,"store":codec::parse(identity.as_bytes())?,
@@ -138,7 +137,7 @@ pub(crate) fn run(verification: bool) -> Result<()> {
     let d = Stage::resolve(false)?.descriptor;
     let path = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context("missing root")?);
     ensure!(path.is_absolute(), "invalid root");
-    let doc = match root::open(&path, &d.id, false, false)? {
+    let doc = match root::open(&path, &d.id, root::Access::Observer, false)? {
         Some(mut ledger) => {
             let tx = ledger.0.transaction()?;
             if verification {

@@ -102,6 +102,11 @@ pub fn verify_log(raw: &Value, attempt_id: &str, sequence: usize) -> Result<()> 
     Ok(())
 }
 
+#[cfg(all(feature = "portable", target_os = "linux"))]
+pub(crate) fn verify_component(raw: &Value, attempt_id: &str, sequence: usize) -> Result<()> {
+    component(raw.clone(), attempt_id, sequence).map(drop)
+}
+
 fn check_effect_input_depth(input: &Value) -> Result<()> {
     // A `put-if-absent` input wraps the user's `value` in `{"key", "value"}`.
     // Check `value` directly so depth-64 managed writes remain reconcilable.

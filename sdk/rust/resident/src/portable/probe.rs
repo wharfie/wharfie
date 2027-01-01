@@ -103,15 +103,56 @@ fn protocol(db: &Connection, trial: &str) -> Result<()> {
     Ok(())
 }
 
+fn change_link(db: &Connection, trial: &str) -> Result<()> {
+    let raw: String = db.query_row("SELECT data FROM projections", [], |r| r.get(0))?;
+    let mut run: Value = serde_json::from_str(&raw)?;
+    let run_id = run["scope"]["runId"].as_str().context("missing run")?;
+    let plan_id = run["planId"].as_str().context("missing plan")?;
+    let steps = &run["definition"]["steps"];
+    let capture = &run["attempts"][0];
+    let (link, replacement) = match trial {
+        "swapped-domain" => {
+            let wait = ids::Activation {
+                run_id,
+                plan_id,
+                step_id: steps[1]["id"].as_str().context("missing wait")?,
+                step_index: 1,
+            };
+            ("/timer/timerId", wait.continuation().replacen("wfc_", "wft_", 1))
+        }
+        "sibling-step" => {
+            let sibling = ids::Activation {
+                run_id,
+                plan_id,
+                step_id: steps[0]["id"].as_str().context("missing capture")?,
+                step_index: 2,
+            };
+            ("/cursor/continuationId", sibling.continuation())
+        }
+        "stale-generation" => (
+            "/attempts/0/attemptId",
+            ids::repeated_attempt(run_id, capture["invocationId"].as_str().context("missing invocation")?, 2),
+        ),
+        _ => bail!("invalid identity probe"),
+    };
+    let target = run.pointer_mut(link).context("missing link")?;
+    ensure!(target.is_string() && *target != replacement, "unchanged link");
+    *target = Value::String(replacement);
+    ensure!(db.execute("UPDATE projections SET data=?1", [run.to_string()])? == 1);
+    Ok(())
+}
+
 fn mutate(trial: &str) -> Result<()> {
     let descriptor = Stage::resolve(false)?.descriptor;
     let path = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context("missing root")?);
-    let mut store = root::open(&path, &descriptor.id, true, false)?.context("missing copy")?;
+    let mut store = root::open(&path, &descriptor.id, root::Access::Writer, false)?
+        .context("missing copy")?;
     if trial == "extra-work" {
         store.0.execute_batch("PRAGMA foreign_keys=OFF")?;
     }
     let tx = store.0.transaction()?;
     match trial {
+        "swapped-domain" | "sibling-step" | "stale-generation" => change_link(&tx, trial)?,
         "missing-output" => one(
             &tx,
             "UPDATE projections SET data=json_remove(data,'$.outputs[0]')",

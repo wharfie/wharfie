@@ -1,5 +1,5 @@
 use super::*;
-use crate::ledger::portable::{self as store, root};
+use crate::ledger::portable::{self as store, root, root::Access};
 use serde_json::json;
 use std::{
     ffi::OsString,
@@ -107,15 +107,15 @@ pub(super) fn run(raw: &[OsString]) -> Result<()> {
             _ => String::new(),
         },
     };
-    let existing = |write| root::open(&root, &d.id, write, false);
+    let existing = |access| root::open(&root, &d.id, access, false);
     match action {
         Action::Inspect(name) | Action::Output(name) => {
-            let mut db = existing(false)?.context(Refusal::NotFound)?;
+            let mut db = existing(Access::Query)?.context(Refusal::NotFound)?;
             let doc = store::read(&mut db, d, name, matches!(action, Action::Output(_)))?;
             reply(args[0], doc)?;
         }
         Action::Start(_, name) => {
-            drop(existing(false)?);
+            drop(existing(Access::Query)?);
             let Some(mapped) = suffix
                 .iter()
                 .map(|s| s.to_str().map(str::to_owned))
@@ -131,14 +131,14 @@ pub(super) fn run(raw: &[OsString]) -> Result<()> {
             reply("start", doc)?;
         }
         Action::Drain(epoch) => {
-            let mut db = existing(true)?.context(Refusal::Stale)?;
+            let mut db = existing(Access::Writer)?.context(Refusal::Stale)?;
             store::drain(&mut db, epoch)?;
             reply("drain", json!({"epoch":epoch}))?;
         }
         Action::Worker(takeover) => {
             let runner = app.runner(&directory)?;
-            let mut db =
-                root::open(&root, &d.id, true, takeover.is_none())?.context(Refusal::Stale)?;
+            let mut db = root::open(&root, &d.id, Access::Writer, takeover.is_none())?
+                .context(Refusal::Stale)?;
             let worker = store::Worker::acquire(
                 &mut db,
                 stage.clone(),

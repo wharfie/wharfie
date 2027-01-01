@@ -131,7 +131,10 @@ fn probe(dir: &Path, id: &Identity) -> Result<()> {
         .take(4097)
         .read_to_end(&mut marker)?;
     let record = codec::parse(&marker)?;
-    ensure!(record["identity"] == identity(id) && record["state"] == "ready", Refusal::Store);
+    ensure!(
+        record["identity"] == identity(id) && record["state"] == "ready",
+        Refusal::Store
+    );
     let path = dir.join("ledger");
     regular(&path)?;
     // The ownership and DDL pages are immutable for this schema. Probe
@@ -179,23 +182,30 @@ pub(super) fn check(db: &Connection, id: &Identity) -> Result<()> {
     Ok(())
 }
 
+pub(crate) enum Access {
+    Query,
+    Writer,
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    Observer,
+}
+
 pub(crate) fn open(
     root: &Path,
     id: &Identity,
-    write: bool,
+    access: Access,
     create: bool,
 ) -> Result<Option<Ledger>> {
-    connect(root, id, write, create, None)
+    connect(root, id, access, create, None)
 }
 
 pub(crate) fn submit(root: &Path, id: &Identity, run_id: &str) -> Result<Ledger> {
-    connect(root, id, true, true, Some(run_id))?.context(Refusal::Io)
+    connect(root, id, Access::Writer, true, Some(run_id))?.context(Refusal::Io)
 }
 
 fn connect(
     root: &Path,
     id: &Identity,
-    write: bool,
+    access: Access,
     create: bool,
     admission: Option<&str>,
 ) -> Result<Option<Ledger>> {
@@ -223,7 +233,7 @@ fn connect(
             entry?.file_name() == "portable-rust" && entries.next().is_none(),
             Refusal::Store
         );
-    } else if create && write {
+    } else if create && matches!(access, Access::Writer) {
         initialize(root, id, admission)?;
     } else {
         return Ok(None);
@@ -231,20 +241,32 @@ fn connect(
     let dir = directory(root);
     probe(&dir, id).context(Refusal::Store)?;
     drop(guard);
-    let access = if write {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
+    let path = dir.join("ledger");
+    // Only the already-proven owner's operator can recover a hot journal.
+    // External observation must instead refuse if a write would be needed.
+    let db = match access {
+        Access::Query => open_query_only(&path, WAIT)?,
+        Access::Writer => {
+            let db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.busy_timeout(WAIT)?;
+            configure_writer(&db)?;
+            db.execute_batch("PRAGMA foreign_keys=ON")?;
+            db
+        }
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        Access::Observer => {
+            let db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.busy_timeout(WAIT)?;
+            db.execute_batch("PRAGMA query_only=ON")?;
+            db
+        }
     };
-    let db =
-        Connection::open_with_flags(dir.join("ledger"), access | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-    db.busy_timeout(WAIT)?;
-    if write {
-        configure_writer(&db)?;
-        db.execute_batch("PRAGMA foreign_keys=ON")?;
-    } else {
-        db.execute_batch("PRAGMA query_only=ON")?;
-    }
-    check(&db, id).context(Refusal::Store)?;
+    check(&db, id)?;
     Ok(Some(Ledger(db, id.clone(), None, Default::default())))
 }

@@ -55,6 +55,20 @@ impl Authority {
         json!({"state":state,"epoch":self.row.epoch})
     }
 
+    fn check_history(&self, h: &History) -> Result<()> {
+        ensure!(h.run.epoch <= self.row.epoch, Refusal::Integrity);
+        let receipt = &h.data["receipt"];
+        if receipt["admissionEpoch"] == self.row.epoch
+            && let Some(session) = &self.session
+        {
+            ensure!(
+                receipt["admissionSessionDigest"] == codec::sha(session.as_bytes()),
+                Refusal::Integrity
+            );
+        }
+        Ok(())
+    }
+
     fn acquire(&self, db: &Connection) -> Result<Self> {
         ensure!(self.row.epoch < codec::MAX as i64, Refusal::Stale);
         let session = nonce(db)?;
@@ -78,7 +92,13 @@ impl Authority {
         self.replace(db, mode, session, false)
     }
 
-    fn replace(&self, db: &Connection, mode: &str, session: Option<&str>, increment: bool) -> Result<()> {
+    fn replace(
+        &self,
+        db: &Connection,
+        mode: &str,
+        session: Option<&str>,
+        increment: bool,
+    ) -> Result<()> {
         let rows = db.execute(
             "UPDATE authority SET mode=?1,epoch=epoch+?2,session=?6
             WHERE slot=1 AND revision=?3 AND mode=?4 AND epoch=?5 AND owner IS NULL AND session IS ?7",
@@ -95,6 +115,39 @@ impl Authority {
         ensure!(rows == 1, Refusal::Stale);
         Ok(())
     }
+}
+
+// On an ambiguous COMMIT never repeat a mutation or release an application
+// on the strength of an in-memory claim. End any still-open transaction,
+// then compare the durable session and the exact sealed decision. Acquisition
+// and drain are themselves CAS decisions on the authority row.
+fn commit(tx: rusqlite::Transaction<'_>, id: &Identity, head: Option<&History>) -> Result<()> {
+    let expected = Authority::read(&tx, id)?;
+    if tx.execute_batch("COMMIT").is_err() {
+        if !tx.is_autocommit() {
+            tx.execute_batch("ROLLBACK")?;
+        }
+        let read = tx.unchecked_transaction()?;
+        confirm(&read, id, &expected, head)?;
+    }
+    Ok(())
+}
+
+fn confirm(db: &Connection, id: &Identity, owner: &Authority, head: Option<&History>) -> Result<()> {
+    let actual = Authority::read(db, id)?;
+    if actual.row.epoch > owner.row.epoch {
+        bail!(Refusal::Stale);
+    }
+    ensure!(&actual == owner, Refusal::Io);
+    if let Some(h) = head {
+        let present: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE name=?1 AND seq=?2 AND chain=?3)",
+            params![h.run.name(), h.run.seq, h.chain],
+            |r| r.get(0),
+        )?;
+        ensure!(present, Refusal::Io);
+    }
+    Ok(())
 }
 
 fn members(db: &Connection) -> Result<Vec<String>> {
@@ -120,8 +173,7 @@ fn checked(db: &Connection, d: &Descriptor, name: &str) -> Result<History> {
     let h = History::load(db, d, name)
         .context(Refusal::Integrity)?
         .context(Refusal::NotFound)?;
-    let owner = Authority::read(db, &d.id)?;
-    ensure!(h.run.epoch <= owner.row.epoch, Refusal::Integrity);
+    Authority::read(db, &d.id)?.check_history(&h)?;
     Ok(h)
 }
 
@@ -137,7 +189,7 @@ pub(crate) fn admit(
     let existing = History::load(&tx, d, name).context(Refusal::Integrity)?;
     let replayed = existing.is_some();
     let h = if let Some(h) = existing {
-        ensure!(h.run.epoch <= prior.row.epoch, Refusal::Integrity);
+        prior.check_history(&h)?;
         ensure!(h.run.request == request, Refusal::Conflict);
         h
     } else {
@@ -148,7 +200,11 @@ pub(crate) fn admit(
         let mut h = History::new(name, request, d)?;
         save_request(&tx, &h.run)?;
         let time = now()?;
-        h.publish(&tx, Change::Admit, &[], epoch, time)?;
+        let admission = Change::Admit {
+            store: root::identity(&d.id),
+            session: acting.session.clone().context(Refusal::Integrity)?,
+        };
+        h.publish(&tx, admission, &[], epoch, time)?;
         if offline {
             acting.transition(&tx, "IDLE")?;
         }
@@ -161,7 +217,7 @@ pub(crate) fn admit(
             time,
             &[],
         )?;
-        tx.commit()?;
+        commit(tx, &d.id, Some(&h))?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         control::hit(
             "admission-committed",
@@ -210,7 +266,7 @@ pub(crate) fn drain(db: &mut Ledger, epoch: i64) -> Result<()> {
         Refusal::Stale
     );
     owner.transition(&tx, "DRAINING")?;
-    tx.commit()?;
+    commit(tx, &db.1, None)?;
     let start = Instant::now();
     loop {
         let tx = db.0.transaction()?;

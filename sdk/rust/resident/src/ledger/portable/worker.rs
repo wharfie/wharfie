@@ -30,33 +30,38 @@ impl Worker {
         takeover: Option<i64>,
     ) -> Result<Self> {
         let d = &stage.descriptor;
-        let tx = db.0.transaction()?;
-        let observed = Authority::read(&tx, &d.id)?;
-        if let Some(epoch) = takeover {
+        let observed = if let Some(epoch) = takeover {
+            let tx = db.0.transaction()?;
+            let observed = Authority::read(&tx, &d.id)?;
             ensure!(
                 observed.row.epoch == epoch && !observed.row.is_idle(),
                 Refusal::Stale
             );
+            #[cfg(all(feature = "portable-test", debug_assertions))]
+            let first = members(&tx)?
+                .first()
+                .map(|name| ids::workflow_run(&d.id.app_id, name));
+            drop(tx);
+            #[cfg(all(feature = "portable-test", debug_assertions))]
+            if let Some(run) = first {
+                control::hit("takeover-observed", &run, None, epoch, now()?, &[])?;
+            }
+            Some(observed)
         } else {
-            ensure!(observed.row.is_idle(), Refusal::Active);
-        }
-        #[cfg(all(feature = "portable-test", debug_assertions))]
-        let first = members(&tx)?
-            .first()
-            .map(|name| ids::workflow_run(&d.id.app_id, name));
-        drop(tx);
-        #[cfg(all(feature = "portable-test", debug_assertions))]
-        if let (Some(epoch), Some(run)) = (takeover, first) {
-            control::hit("takeover-observed", &run, None, epoch, now()?, &[])?;
-        }
+            None
+        };
         let tx = db.0.transaction_with_behavior(Immediate)?;
         let prior = Authority::read(&tx, &d.id)?;
-        ensure!(prior == observed, Refusal::Stale);
+        if let Some(observed) = observed {
+            ensure!(prior == observed, Refusal::Stale);
+        } else {
+            ensure!(prior.row.is_idle(), Refusal::Active);
+        }
         let runs = members(&tx).context(Refusal::Integrity)?;
         let owner = prior.acquire(&tx)?;
         for name in runs {
             let mut h = checked(&tx, d, &name)?;
-            ensure!(h.run.epoch <= prior.row.epoch, Refusal::Integrity);
+            prior.check_history(&h)?;
             if h.claimed || matches!(h.run.phase, Phase::Started) {
                 ensure!(
                     h.run.epoch == prior.row.epoch && !prior.row.is_idle(),
@@ -65,7 +70,7 @@ impl Worker {
                 h.publish(&tx, Change::Abandon, &[], owner.row.epoch, now()?)?;
             }
         }
-        tx.commit()?;
+        commit(tx, &d.id, None)?;
         Ok(Self {
             owner,
             stage,
@@ -94,7 +99,7 @@ impl Worker {
         if actual.row.mode == "RUNNING" {
             actual.transition(&tx, "DRAINING")?;
         }
-        tx.commit()?;
+        commit(tx, &db.1, None)?;
         Ok(())
     }
 
@@ -108,14 +113,14 @@ impl Worker {
             Refusal::Integrity
         );
         actual.transition(&tx, "IDLE")?;
-        tx.commit()?;
+        commit(tx, &db.1, None)?;
         Ok(())
     }
 
     // Observe eligibility without occupying the writer slot. Takeover can
     // win here. On return, under BEGIN IMMEDIATE, compare the exact head,
     // activation, due time and owner again before committing the fire.
-    pub fn next(&self, db: &mut Ledger, capacity: bool) -> Result<Work> {
+    pub fn next(&self, db: &mut Ledger, launch: Option<&mut dyn crate::Launch>) -> Result<Work> {
         let d = &self.stage.descriptor;
         let epoch = self.epoch();
         let tx = db.0.transaction()?;
@@ -151,7 +156,7 @@ impl Worker {
                 h.run.epoch = epoch;
                 require_current(&tx, &h.run, &d.id.revision_id)?;
                 h.publish(&tx, Change::Fire, &[], epoch, time)?;
-                tx.commit()?;
+                commit(tx, &d.id, Some(&h))?;
                 #[cfg(all(feature = "portable-test", debug_assertions))]
                 control::decision(
                     &observed.data,
@@ -166,15 +171,17 @@ impl Worker {
         } else {
             drop(tx);
         }
-        if capacity && let Some(name) = writers::ready(&db.0, epoch, &d.id.revision_id, &db.3)? {
-            return self.claim(db, &name);
+        if let Some(launch) = launch
+            && let Some(name) = writers::ready(&db.0, epoch, &d.id.revision_id, &db.3)?
+        {
+            return self.claim(db, &name, launch);
         }
         Ok(Work::Idle {
             next_due: timer.map(|(_, due)| due),
         })
     }
 
-    fn claim(&self, db: &mut Ledger, name: &str) -> Result<Work> {
+    fn claim(&self, db: &mut Ledger, name: &str, launch: &mut dyn crate::Launch) -> Result<Work> {
         let d = &self.stage.descriptor;
         let epoch = self.epoch();
         #[cfg(all(feature = "portable-test", debug_assertions))]
@@ -186,7 +193,6 @@ impl Worker {
             now()?,
             &[],
         )?;
-        self.stage.recheck().context(Refusal::Integrity)?;
         let tx = db.0.transaction_with_behavior(Immediate)?;
         if self.require(&tx)?.row.mode == "DRAINING" {
             return Ok(Work::Draining);
@@ -198,6 +204,7 @@ impl Worker {
         let mut h = checked(&tx, d, name)?;
         h.run.epoch = epoch;
         require_current(&tx, &h.run, &d.id.revision_id)?;
+        launch.check_ready()?;
         h.publish(
             &tx,
             Change::Claim { nonce: nonce(&tx)? },
@@ -205,7 +212,7 @@ impl Worker {
             epoch,
             now()?,
         )?;
-        tx.commit()?;
+        commit(tx, &d.id, Some(&h))?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         control::hit(
             "claimed",
@@ -225,8 +232,13 @@ impl Worker {
         );
         if actual.row.mode == "DRAINING" {
             claim.publish(&tx, Change::Abandon, &[], epoch, now()?)?;
-            tx.commit()?;
+            commit(tx, &d.id, Some(&claim))?;
             return Ok(Work::Draining);
+        }
+        if let Err(error) = launch.check_ready() {
+            claim.publish(&tx, Change::Abandon, &[], epoch, now()?)?;
+            commit(tx, &d.id, Some(&claim))?;
+            return Err(error);
         }
         let start = claim.start()?;
         claim.publish(
@@ -238,7 +250,7 @@ impl Worker {
             epoch,
             now()?,
         )?;
-        tx.commit()?;
+        commit(tx, &d.id, Some(&claim))?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         control::delivery("started", &start)?;
         Ok(Work::Attempt(Box::new(Session { run: claim.run }), start))
@@ -277,7 +289,7 @@ impl Worker {
             )?,
             None => h.publish(&tx, Change::Abandon, &[], self.epoch(), now()?)?,
         }
-        tx.commit()?;
+        commit(tx, &db.1, Some(&h))?;
         Ok(h)
     }
 

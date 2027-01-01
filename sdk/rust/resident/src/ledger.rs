@@ -366,7 +366,7 @@ pub fn normalize_payload(value: &mut Value) -> Result<()> {
 }
 
 // A durable input must survive the JS boundary without changing its identity.
-fn normalize_numbers(value: &mut Value) -> Result<()> {
+pub(crate) fn normalize_numbers(value: &mut Value) -> Result<()> {
     match value {
         Value::Array(items) => {
             for item in items {

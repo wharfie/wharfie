@@ -67,3 +67,55 @@ fn portable_codec_keeps_the_original_decimal() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn the_body_limit_counts_wire_bytes_before_decimal_normalization() -> Result<()> {
+    let mut body = br#"[1e-6,""#.to_vec();
+    body.resize(wharfie_app::host::MAX_BYTES - 2, b'x');
+    body.extend_from_slice(br#""]"#);
+    assert_eq!(canonical(&parse(&body)?).len(), body.len() + 4);
+    body.push(b' ');
+    assert!(parse(&body).is_err());
+    Ok(())
+}
+
+#[test]
+fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
+    use super::evidence::{Traffic, decode};
+    let d = Descriptor::new(FIXTURE)?;
+    let request = d.request("check", "check", Value::Null)?;
+    let Step::Activity { invocation_id, attempt_id, .. } = &request.steps[0] else {
+        panic!()
+    };
+    let start = json!({"type":"start","protocol":"wharfie.activity","protocolVersion":1,
+        "attemptId":attempt_id,"invocationId":invocation_id,"activityId":"capture",
+        "runId":request.run_id,"revisionId":request.revision_id,"fencingToken":"one",
+        "caller":{"metadata":{}},"input":null});
+    let log = json!({"type":"log","protocol":"wharfie.activity","protocolVersion":1,
+        "attemptId":attempt_id,"sequence":1,"level":"info","message":"test","fields":{}});
+    let done = json!({"type":"completed","protocol":"wharfie.activity","protocolVersion":1,
+        "attemptId":attempt_id,"sequence":2,"result":null});
+    let check = |log: &Value| -> Result<()> {
+        let mut bytes = Vec::new();
+        for frame in [&start, log, &done] {
+            write(&mut bytes, &canonical(frame))?;
+        }
+        decode(&bytes)?;
+        Ok(())
+    };
+    check(&log)?;
+    for (key, value) in [
+        ("level", json!({"info":null})),
+        ("level", json!("unknown")),
+        ("sequence", json!(2)),
+        ("protocolVersion", json!(2)),
+        ("attemptId", json!("other")),
+        ("extra", json!(null)),
+    ] {
+        let mut bad = log.clone();
+        bad[key] = value;
+        assert!(Traffic::default().accept(attempt_id, &canonical(&bad)).is_err());
+        assert!(check(&bad).is_err());
+    }
+    Ok(())
+}

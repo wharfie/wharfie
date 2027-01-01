@@ -8,7 +8,7 @@ use crate::portable::evidence;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", deny_unknown_fields)]
 pub(super) enum Change {
-    Admit,
+    Admit { store: Value, session: String },
     Claim { nonce: String },
     Start { start: Value },
     Settle { exit: Value },
@@ -21,7 +21,7 @@ pub(super) struct History {
     pub data: Value,
     pub terminal: Value,
     pub claimed: bool,
-    chain: String,
+    pub(super) chain: String,
 }
 
 fn step_id(step: &Step) -> &str {
@@ -101,8 +101,19 @@ impl History {
             Phase::Uncertain => "BLOCKED",
             _ => "RUNNING",
         };
+        let disposition = match run.phase {
+            Phase::Ready if self.claimed => "ACTIVITY_RUNNING",
+            Phase::Ready => "ACTIVITY_RUNNABLE",
+            Phase::Started => "ACTIVITY_RUNNING",
+            Phase::Waiting { .. } => "TIMER_WAITING",
+            Phase::Uncertain => "ACTIVITY_UNCERTAIN",
+            Phase::Completed => "COMPLETED",
+            Phase::Failed { .. } if self.terminal["type"] == "protocol-failed" => "PROTOCOL_FAILED",
+            Phase::Failed { .. } => "FAILED",
+            _ => bail!("invalid portable disposition"),
+        };
         self.data["head"] = json!(run.seq);
-        self.data["cursor"] = json!({"continuationId":continuation,"current":{
+        self.data["cursor"] = json!({"continuationId":continuation,"disposition":disposition,"current":{
             "status":self.status(),"runStatus":run_status,"invocationStatus":invocation,
             "stepId":step_id,"stepIndex":index
         }});
@@ -135,7 +146,10 @@ impl History {
             }) => {
                 let input = run.resolve(input)?;
                 let selected = json!({"input":input,"caller":{"metadata":{}}});
-                ensure!(codec::canonical(&selected).len() <= 983040, "input too large");
+                ensure!(
+                    codec::canonical(&selected).len() <= 983040,
+                    "input too large"
+                );
                 push(
                     &mut self.data,
                     "invocations",
@@ -198,12 +212,23 @@ impl History {
         let owner = run.epoch;
         run.epoch = epoch;
         let (kind, body) = match change {
-            Change::Admit => {
-                ensure!(sequence == 1, "duplicate admission");
+            Change::Admit { store, session } => {
+                let id = Identity {
+                    app_id: run.request.app_id.clone(),
+                    revision_id: run.request.revision_id.clone(),
+                };
+                ensure!(
+                    sequence == 1
+                        && *store == root::identity(&id)
+                        && session.len() == 32
+                        && session.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                    "invalid admission authority"
+                );
                 let mut receipt = json!({"name":run.name,"workflowId":run.request.workflow_id,
-                    "input":run.request.input,"caller":{"metadata":{}},"admissionEpoch":epoch});
+                    "input":run.request.input,"caller":{"metadata":{}}});
                 self.data["receipt"] = receipt.clone();
-                receipt.as_object_mut().unwrap().remove("admissionEpoch");
+                self.data["receipt"]["admissionEpoch"] = json!(epoch);
+                self.data["receipt"]["admissionSessionDigest"] = json!(codec::sha(session.as_bytes()));
                 receipt["planId"] = json!(run.request.plan_id);
                 self.activate(now)?;
                 ("ADMITTED", receipt)
@@ -461,5 +486,42 @@ impl History {
             "changed locator"
         );
         Ok(Some(h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAN: &[u8] = include_bytes!("../../../../../../conformance/v1/descriptor.json");
+
+    #[test]
+    fn selected_budget_includes_the_canonical_caller_and_wrapper() -> Result<()> {
+        let d = Descriptor::new(PLAN)?;
+        let overhead = codec::canonical(&json!({"input":"","caller":{"metadata":{}}})).len();
+        for size in [983039, 983040, 983041] {
+            let input = json!("x".repeat(size - overhead));
+            let request = d.request("run", "check", input)?;
+            let mut h = History::new("run", request, &d)?;
+            assert_eq!(h.activate(1).is_ok(), size <= 983040);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn portable_timer_checks_the_real_sum_without_relaxing_embedded_limits() -> Result<()> {
+        let mut doc = codec::parse(PLAN)?;
+        let delay = 4_503_599_627_370_497_u64;
+        doc["contract"]["workflows"]["check"]["steps"] =
+            json!([{"id":"wait","kind":"timer","delayMs":delay}]);
+        let d = Descriptor::new(&codec::canonical(&doc))?;
+        let request = d.request("run", "check", Value::Null)?;
+        assert!(Run::new("run", request.clone(), &d.id).is_err());
+        let mut safe = History::new("run", request.clone(), &d)?;
+        safe.activate(codec::MAX - delay)?;
+        assert_eq!(safe.run.due_ms(), Some(codec::MAX));
+        let mut overflow = History::new("run", request, &d)?;
+        assert!(overflow.activate(codec::MAX - delay + 1).is_err());
+        Ok(())
     }
 }
