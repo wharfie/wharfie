@@ -1,0 +1,176 @@
+namespace portable
+
+// Only the instrumented build links this private operator channel. The
+// control clock applies to ledger observations, never an I/O deadline.
+priv struct Control {
+    fd: i32 = -1
+    frozen: i64 = -1
+    cuts: Vec<codec.Value> = []
+    next: u64 = 0
+    captured: str = ""
+    inject: str = ""
+    decisions: str = ""
+    passes: u64 = 0
+    timer: str = ""
+}
+
+priv fn sample(c: Control) -> i64 needs { std.sys.Clock } fails { stage.Error } {
+    if c.frozen >= 0 { return c.frozen }
+    wall_ms()?
+}
+
+priv fn limit() -> i64 needs { guard.Os } fails { stage.Error } {
+    let now = guard.Os.now()
+    if now < 0 { fail worker_io() }
+    now + 10000000000
+}
+
+priv fn timely(end: i64) needs { guard.Os } fails { stage.Error } {
+    let now = guard.Os.now()
+    if now < 0 || now >= end { fail worker_io() }
+}
+
+priv fn receive(fd: i32, size: u64, end: i64) -> std.bytes.Bytes needs { guard.Os } fails { stage.Error } {
+    let data = std.bytes.Bytes.zeroed(size)
+    let pos: u64 = 0
+    while pos < size {
+        timely(end)?
+        let buf = data.slice_mut(pos, size)
+        let n = guard.Os.read(fd, mut buf)
+        if n == -11 || n == -4 {
+            sleep_ms(1)
+            continue
+        }
+        if n <= 0 { fail worker_io() }
+        pos += n.to_u64()
+    }
+    data
+}
+
+priv fn message(fd: i32, end: i64) -> codec.Value needs { guard.Os } fails { stage.Error } {
+    let size = std.bytes.load_u32_be(receive(fd, 4, end)?, 0).to_u64()
+    if size == 0 || size > 65536 { fail worker_io() }
+    let value = codec.decode(receive(fd, size, end)?) ?? fail worker_io()
+    timely(end)?
+    move value
+}
+
+priv fn transmit(fd: i32, header: str, data: [u8], end: i64) needs { guard.Os } fails { stage.Error } {
+    if header.is_empty() || header.len() > 65536 || data.len() > 2097160 { fail worker_io() }
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_be(header.len().to_u32())
+    packet.push_bytes(header)
+    packet.push_bytes(data)
+    let pos: u64 = 0
+    while pos < packet.len() {
+        timely(end)?
+        let n = guard.Os.write(fd, packet.view_range(pos, packet.len()))
+        if n == -11 || n == -4 {
+            sleep_ms(1)
+            continue
+        }
+        if n <= 0 { fail worker_io() }
+        pos += n.to_u64()
+    }
+}
+
+priv fn field_count(v: codec.Value) -> u64 fails { stage.Error } {
+    if v is .Object(entries) { return entries.len() }
+    fail worker_io()
+}
+priv fn field(v: codec.Value, name: str) -> codec.Value fails { stage.Error } {
+    if v is .Object(entries) {
+        for i in 0..entries.len() {
+            if entries[i].key == name { return entries[i].value.clone() }
+        }
+    }
+    fail worker_io()
+}
+priv fn label(v: codec.Value, name: str) -> str fails { stage.Error } {
+    let value = field(v, name)?
+    if value is .String(s) { return s.clone() }
+    fail worker_io()
+}
+priv fn as_json(v: codec.Value) -> str fails { stage.Error } {
+    let bytes = codec.canonical(v) ?? fail worker_io()
+    std.text.from_utf8_slice(bytes) ?? fail worker_io()
+}
+priv fn clock_value(v: codec.Value) -> i64 fails { stage.Error } {
+    let value = field(v, "clockUnixMs")?
+    if value is .Null { return -1 }
+    if value is .Number(n) {
+        if n >= 0.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n { return n.to_i64() }
+    }
+    fail worker_io()
+}
+
+priv fn control() -> Control needs { stage.Files, guard.Os } fails { stage.Error } {
+    let path = stage.Files.env(c"WHARFIE_TEST_CONTROL_FD") ?? return Control {}
+    let text = path.to_str() ?? fail worker_io()
+    let number = std.num.parse_u64(text) ?? fail worker_io()
+    if number <= 2 || number > 2147483647 || "$number" != text { fail worker_io() }
+    let fd = number.to_i32()
+    if guard.Os.fcntl(fd, 2, 1) != 0 || guard.Os.fcntl(fd, 4, 2048) != 0 ||
+        guard.Os.disposition(13, 1) != 0 { fail worker_io() }
+    let arm = message(fd, limit()?)?
+    if field_count(arm)? != 3 || as_json(field(arm, "version")?)? != "1" { fail worker_io() }
+    let cuts = field(arm, "cuts")?
+    if cuts is .Array(items) {
+        for i in 0..items.len() {
+            let key = items[i]
+            if field_count(key)? != 6 || !stage.valid_id(label(key, "case")?) ||
+                !stage.valid_id(label(key, "boundary")?) || as_json(field(key, "occurrence")?)? != "1" {
+                fail worker_io()
+            }
+            for j in 0..i {
+                if label(items[j], "boundary")? == label(key, "boundary")? { fail worker_io() }
+            }
+        }
+        return Control { fd, frozen: clock_value(arm)?, cuts: items.clone() }
+    }
+    fail worker_io()
+}
+
+priv fn armed(c: Control, boundary: str) -> bool fails { stage.Error } {
+    c.next < c.cuts.len() && label(c.cuts[c.next], "boundary")? == boundary
+}
+
+// Only the case label comes from the arm. Run, epoch, attempt and the
+// timer decision come from the actual operation. Admission assigns its
+// epoch after the arm, so the incoming epoch is null for that cut.
+priv fn exchange(mut c: Control, boundary: str, run: str, epoch: i64, attempt: str, now: i64, extra: str, data: [u8], end: i64) needs { guard.Os } fails { stage.Error } {
+    let key = c.cuts[c.next]
+    let trial = label(key, "case")?
+    let owner = if epoch == 0 { "null" } else { "$epoch" }
+    let expected = if boundary == "admission-before-commit" || boundary == "admission-committed" { "null" } else { owner.clone() }
+    let id = if attempt.is_empty() { "null" } else { "\"$attempt\"" }
+    if label(key, "runId")? != run || as_json(field(key, "epoch")?)? != expected ||
+        as_json(field(key, "attemptId")?)? != id { fail worker_io() }
+    let actual = "{\"attemptId\":$id,\"boundary\":\"$boundary\",\"case\":\"$trial\",\"epoch\":$owner,\"occurrence\":1,\"runId\":\"$run\"}"
+    let header = "{\"hit\":$actual,\"nowUnixMs\":$now,\"bytes\":${data.len()}$extra}"
+    transmit(c.fd, header, data, end)?
+    let reply = message(c.fd, end)?
+    let count = field_count(reply)?
+    c.frozen = clock_value(reply)?
+    if boundary == "capture-before-cleanup" {
+        if count != 2 || c.frozen != -1 || as_json(field(reply, "release")?)? != actual { fail worker_io() }
+        c.captured = actual.clone()
+    } else if boundary == "reporter-ready" {
+        if count != 2 { fail worker_io() }
+        c.inject = label(reply, "inject")?
+    } else if boundary == "prepared" && count == 2 {
+        if label(reply, "inject")? != "IO" || c.frozen != -1 { fail worker_io() }
+        fail worker_io()
+    } else if count != 1 { fail worker_io() }
+    timely(end)?
+    c.next += 1
+}
+
+priv fn hit(mut c: Control, boundary: str, run: str, epoch: i64, attempt: str) needs { guard.Os, std.sys.Clock } fails { stage.Error } {
+    if !armed(c, boundary)? { return }
+    let extra = if boundary == "wait-committed" && !c.captured.is_empty() {
+        ",\"cleaned\":${c.captured}"
+    } else { "" }
+    let now = sample(c)?
+    exchange(mut c, boundary, run, epoch, attempt, now, extra, "", limit()?)?
+}

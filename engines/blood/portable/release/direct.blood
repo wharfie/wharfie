@@ -1,0 +1,16 @@
+namespace portable
+
+// The uninstrumented package has no environment lookup, control transport,
+// clock override, alternate launch, private reader or captured transcript.
+priv struct Control {}
+priv fn control() -> Control fails { stage.Error } { Control {} }
+priv fn sample(c: Control) -> i64 needs { std.sys.Clock } fails { stage.Error } { wall_ms()? }
+priv fn hit(mut c: Control, boundary: str, run: str, epoch: i64, attempt: str) fails { stage.Error } {}
+priv fn takeover_cut(mut c: Control, store: ledger.Store, app: stage.Stage, owner: ledger.Owner, boundary: str) fails { stage.Error } {}
+priv fn timer_decision(mut c: Control, work: ledger.Work, epoch: i64, now: i64, fired: bool) fails { stage.Error } {}
+priv fn before_settle(mut c: Control, store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report) fails { stage.Error } {}
+priv fn capture_wait(mut c: Control, ticket: ledger.Ticket, mut h: guard.Handle) fails { stage.Error } {}
+
+priv fn dispatch(mut c: Control, store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, mut h: guard.Handle) -> bool needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error, stage.Error } {
+    ledger.launch(store, app, ticket, mut h)?
+}

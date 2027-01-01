@@ -1,0 +1,43 @@
+namespace portable
+
+// A declaration can be inspected even if its workflow cannot be started.
+// The execution ledger admits an activity first and retains one timer.
+priv fn check_startable(app: stage.Stage, name: str) fails { stage.Error } {
+    let workflow = stage.workflow(stage.declaration(app)?, "check", name)?
+    let timer = false
+    for i in 0..workflow.count {
+        if stage.activate(workflow, i)?.delay_ms != 0 {
+            if i == 0 || timer { fail stage.Error { code: "UNSUPPORTED" } }
+            timer = true
+        }
+    }
+}
+
+// Scope the directory flock to publication. Even the first writer must
+// release it before observing authority or waiting at an admission cut.
+priv fn publish_root(mut c: Control, root: str, app: stage.Stage, item: ledger.Intent) needs { ledger.Os, ledger.Sql, guard.Os, std.sys.Clock } fails { ledger.Error, stage.Error } {
+    let p = ledger.initialize(root, app, item)?
+    defer { ledger.unlock(p) }
+    if p.fresh { hit(mut c, "root-before-publication", item.run_id, 0, "")? }
+    ledger.publish(p, app)?
+    if p.fresh { hit(mut c, "root-published", item.run_id, 0, "")? }
+}
+
+priv fn start_command(mut c: Control, root: str, app: stage.Stage, name: str) -> str needs { roles.Os, stage.Files, guard.Os, ledger.Os, ledger.Sql, std.sys.Clock } fails { stage.Error, ledger.Error } {
+    let _ = ledger.preflight(root, app)?
+    let input = roles.mapper(app, MAPPER_FIRST)?
+    let item = ledger.prepare(app, "check", name, input)?
+    publish_root(mut c, root, app, item)?
+
+    let store = ledger.open(root, app, true)?
+    defer { ledger.close(store) }
+    let prior = ledger.observe(store, app)?
+    let decision = ledger.begin_admission(store, app, item, prior)?
+    let epoch = decision.view.admission_epoch
+    if !decision.replayed { hit(mut c, "admission-before-commit", item.run_id, epoch, "")? }
+    // Commit owns rollback and ambiguous-result readback. Never remap or
+    // repeat a decision on contention, a lost commit result or a lost reply.
+    ledger.commit(store, app, item, decision)?
+    if !decision.replayed { hit(mut c, "admission-committed", item.run_id, epoch, "")? }
+    ledger.start_json(app, name, decision)?
+}

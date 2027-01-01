@@ -1,0 +1,37 @@
+namespace probe
+
+// Private process consumer only. No store, operator or admission receipt.
+priv fn run() -> u8 needs { roles.Os, stage.Files, std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    let first = roles.arg(0) ?? ""
+    if first != "wharfie" { return roles.cli(stage.load()?)? }
+    let prefix: Vec<str> = ["wharfie", "start", "check", "--name", "check", "--json", "--"]
+    for i in 0..prefix.len() {
+        let token = roles.arg(i) ?? fail stage.Error { code: "USAGE" }
+        if token != prefix[i] { fail stage.Error { code: "USAGE" } }
+    }
+    let app = stage.load()?
+    let input = roles.mapper(app, prefix.len())?
+    let _ = stage.request(app, "check", "check", input)?
+    let bytes = codec.canonical(input) ?? fail stage.Error { code: "MAPPER" }
+    std.sys.Stdio.write_out(bytes)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { roles.Os, stage.Files } {
+        try {
+            run()?
+        } catch {
+            stage.Error { code } => {
+                std.sys.Stdio.write_err_bytes("$code\n")?
+                match code {
+                    "USAGE" | "MAPPER" | "DESCRIPTOR" => 2u8
+                    "UNSUPPORTED" => 5u8
+                    "IO" | "INTEGRITY" => 6u8
+                    _ => 1u8
+                }
+            }
+            _ => ?
+        }
+    }
+}

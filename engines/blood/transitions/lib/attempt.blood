@@ -1,0 +1,152 @@
+namespace ledger
+
+/// Private comparison fields, never a public reply. A claimed ticket has a
+/// null start. A STARTED ticket names the exact retained launch envelope.
+pub struct Ticket {
+    pub owner: Owner
+    pub head: Head
+    pub attempt_id: str
+    pub generation: i64
+    pub fence: str
+    pub start: codec.Value
+    priv revision: str
+    priv seal: str
+}
+
+priv fn ticket(s: Track, owner: Owner) -> Ticket fails { Error } {
+    let a = current_attempt(s)?
+    let start = if s.status == "CLAIMED" { codec.Value.Null } else { codec.decode(a.start) ?? fail corrupt() }
+    Ticket {
+        owner: owner.clone(), head: cursor_head(s), attempt_id: a.id.clone(), generation: a.generation,
+        fence: a.fence.clone(), start: move start, revision: s.revision.clone(), seal: s.seal.clone()
+    }
+}
+
+priv fn pending(db: Db, app: stage.Stage, given: Ticket, status: str) -> Selected needs { Sql } fails { Error } {
+    let owner = verify_all(db, app)?
+    serving(owner, given.owner)?
+    let item = selected(db, app, given.head.run_id)?
+    if given.owner.state != "ACTIVE" || given.revision != app.revision_id || item.track.status != status ||
+        !same_head(cursor_head(item.track), given.head) { fail stale() }
+    let expected = ticket(item.track, given.owner)?
+    if given.seal != expected.seal || given.attempt_id != expected.attempt_id || given.generation != expected.generation ||
+        given.fence != expected.fence || canonical(given.start)? != canonical(expected.start)? { fail stale() }
+    move item
+}
+
+/// Preparation, including the recheck after a prepared cut, precedes even
+/// obtaining the SQLite writer. A failed preparation consumes no generation.
+pub fn claim(store: Store, app: stage.Stage, token: Owner, work: Work, h: guard.Handle, now: i64) -> Ticket needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
+    validate_stage(app)?
+    owned(store)?
+    try {
+        guard.check(h)?
+    } catch {
+        stage.Error { code } => fail Error { code: code.clone() }
+    }
+    begin_write(store)?
+    defer { rollback(store.db) }
+    let item = candidate(store.db, app, token, work, "ACTIVITY")?
+    let fact = Fact { kind: "CLAIMED", owner: token.clone(), now, random: fresh_id()? }
+    prepare_journal(store)?
+    record(store.db, app, mut item.track, fact)?
+    let result = ticket(item.track, token)?
+    commit_event(store, app, item.track)?
+    move result
+}
+
+pub fn start_attempt(store: Store, app: stage.Stage, claim: Ticket, now: i64) -> Ticket needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    begin_write(store)?
+    defer { rollback(store.db) }
+    let item = pending(store.db, app, claim, "CLAIMED")?
+    // A copied ticket must not authorize a second guard. Keep one volatile
+    // send right on this connection only. Closing it loses the right; a
+    // reopened STARTED row can never mint one. No change to the main schema.
+    if scalar(store.db, "PRAGMA temp_store", [])? != 2 { fail io() }
+    exec(store.db, "CREATE TEMP TABLE IF NOT EXISTS permission(slot INTEGER PRIMARY KEY, seal TEXT NOT NULL) STRICT")?
+    let fact = Fact { kind: "STARTED", owner: current(store.db)?, now }
+    prepare_journal(store)?
+    record(store.db, app, mut item.track, fact)?
+    let result = ticket(item.track, claim.owner)?
+    change(store.db, "INSERT OR REPLACE INTO temp.permission VALUES(1,?1)", [t(result.seal)])?
+    commit_event(store, app, item.track)?
+    move result
+}
+
+// Even TEMP statements may consult the main schema. Enter a checked main
+// snapshot first. Commit only the in-memory spend, independently of the
+// rollback-only writer at release. Any uncertain result forbids sending.
+priv fn spend(store: Store, app: stage.Stage, given: Ticket) needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    let db = store.db
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    if scalar(db, "SELECT count(*) FROM temp.sqlite_schema WHERE name='permission'", [])? != 1 { fail stale() }
+    change(db, "DELETE FROM temp.permission WHERE slot=1 AND seal=?1", [t(given.seal)])?
+    same_store(store)?
+    if Sql.state(db, c"main") != 1 || Sql.state(db, c"temp") != 2 ||
+        commit_result_lost(db)? || Sql.state(db, c"temp") != 0 { fail io() }
+}
+
+priv fn bind_start(store: Store, app: stage.Stage, given: Ticket, mut h: guard.Handle) needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
+    spend(store, app, given)?
+    try {
+        guard.bind(mut h, given.start)?
+    } catch {
+        stage.Error { code } => fail Error { code: code.clone() }
+    }
+}
+
+// The only release site. No fork, staging, supervision, control transport
+// or evidence collection in this critical section. Roll back the read-only
+// writer immediately after the single nonblocking permission write.
+priv fn release_once(store: Store, app: stage.Stage, given: Ticket, mut h: guard.Handle) -> bool needs { Os, Sql, guard.Os } fails { Error } {
+    validate_stage(app)?
+    begin_write(store)?
+    defer { rollback(store.db) }
+    let _ = pending(store.db, app, given, "STARTED")?
+    same_store(store)?
+    let sent = guard.release(mut h)
+    abort(store)?
+    sent
+}
+
+/// Supply the same unbound guard used for claim. A false or ambiguous
+/// result never authorizes retry. The caller joins and cleans up outside.
+pub fn launch(store: Store, app: stage.Stage, given: Ticket, mut h: guard.Handle) -> bool needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
+    bind_start(store, app, given, mut h)?
+    release_once(store, app, given, mut h)?
+}
+
+priv fn resolve(store: Store, app: stage.Stage, given: Ticket, report: Option<guard.Report>, now: i64) -> View needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    begin_write(store)?
+    let db = store.db
+    defer { rollback(db) }
+    let item = pending(db, app, given, "STARTED")?
+    let owner = current(db)?
+    let fact = Fact { kind: "ABANDONED", owner: owner.clone(), now }
+    prepare_journal(store)?
+    if report is .Some(r) {
+        if r.verified is .Some(_) {
+            let a = current_attempt(item.track)?
+            let checked = retain(db, given.head.run_id, a.id, r, a.start)?
+            let terminal = label(checked.proof.terminal, "type")?
+            fact.kind = if terminal == "completed" { "COMPLETED" } else { "FAILED" }
+            fact.evidence = .Some(move checked)
+        }
+    }
+    record(db, app, mut item.track, fact)?
+    let view = lookup(db, item.name, owner)?
+    commit_event(store, app, item.track)?
+    move view
+}
+
+pub fn settle(store: Store, app: stage.Stage, given: Ticket, report: guard.Report, now: i64) -> View needs { Os, Sql } fails { Error } {
+    resolve(store, app, given, .Some(report.clone()), now)?
+}
+
+pub fn abandon(store: Store, app: stage.Stage, given: Ticket, now: i64) -> View needs { Os, Sql } fails { Error } {
+    resolve(store, app, given, .None, now)?
+}

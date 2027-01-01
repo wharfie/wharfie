@@ -1,0 +1,67 @@
+namespace portable
+
+priv fn read_run(root: str, app: stage.Stage, name: str, output: bool) -> str needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    let store = ledger.open(root, app, false)?
+    defer { ledger.close(store) }
+    if output { return ledger.output_json(store, app, name)? }
+    ledger.inspect_json(store, app, name)?
+}
+
+priv fn run_operator() -> u8 needs { roles.Os, stage.Files, guard.Os, ledger.Os, ledger.Sql, std.sys.Stdio, std.sys.Clock } fails { stage.Error, ledger.Error, std.sys.IoError } {
+    if !token(0, "wharfie") { return roles.cli(stage.load()?)? }
+    let command = parse_command()?
+    let app = stage.load()?
+    let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail ledger.Error { code: "IO" }
+    let root = path.to_str() ?? fail ledger.Error { code: "IO" }
+    let limit: u64 = if command is .Output(_) { 67108864 } else { 65536 }
+    let document = match command {
+        .Start(name) => {
+            check_startable(app, name)?
+            let c = control()?
+            start_command(mut c, root, app, name)?
+        }
+        .Worker(replace) => {
+            let c = control()?
+            // serve validates settings and owns the only acquisition line.
+            serve(mut c, root, app, replace)?
+            return 0
+        }
+        .Drain(epoch) => drain_command(root, app, epoch)?
+        .Inspect(name) => read_run(root, app, name, false)?
+        .Output(name) => read_run(root, app, name, true)?
+    }
+    if document.is_empty() || document.len() > limit { fail ledger.Error { code: "INTEGRITY" } }
+    std.sys.Stdio.write_out("$document\n")?
+    0
+}
+
+priv fn refuse_operator(code: str) -> u8 needs { std.sys.Stdio } {
+    let status = match code {
+        "USAGE" | "CONSENT" | "MAPPER" | "DESCRIPTOR" | "SETTINGS" => 2u8
+        "NOT_FOUND" => 3u8
+        "CONFLICT" | "STALE_EPOCH" | "OWNER_ACTIVE" => 4u8
+        "UNSUPPORTED" | "WRONG_STORE" => 5u8
+        "INTEGRITY" => 6u8
+        _ => {
+            // IO includes exhausted SQLite waits. Keep private errors private.
+            let _ = try std.sys.Stdio.write_err_bytes("IO\n")
+            return 6
+        }
+    }
+    let _ = try std.sys.Stdio.write_err_bytes("$code\n")
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    provide { roles.Os, stage.Files, guard.Os, ledger.Os, ledger.Sql } {
+        guard.bootstrap()
+        try {
+            run_operator()?
+        } catch {
+            stage.Error { code } => refuse_operator(code)
+            ledger.Error { code } => refuse_operator(code)
+            // A failed stdout write loses the reply. Never emit another one.
+            _ => 6u8
+        }
+    }
+}

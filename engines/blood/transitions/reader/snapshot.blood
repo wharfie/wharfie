@@ -1,0 +1,178 @@
+namespace ledger
+
+// Observation 1. Validate before serializing. Every exported field comes
+// from stored rows in this snapshot, with only the specified redactions.
+priv const LIMIT: u64 = 16777216
+
+pub fn absent_json() -> str {
+    r#"{"observationVersion":1,"store":null,"authority":null,"runs":[],"work":[],"holds":[]}"#
+}
+
+priv fn authority_json(owner: Owner) -> str {
+    if owner.state == "ABSENT" { return "null" }
+    let digest = if owner.state == "IDLE" { "null" } else { quoted_or_null(codec.sha256_hex(owner.session)) }
+    "{\"state\":\"${owner.state}\",\"epoch\":${owner.epoch},\"sessionDigest\":$digest}"
+}
+
+priv fn element(mut b: std.bytes.Bytes, data: str) fails { Error } {
+    if b.len() + data.len() + 2 > LIMIT { fail corrupt() }
+    if b.len() > 1 { b.push_byte(',') }
+    b.push_str(data)
+}
+
+priv fn events_json(db: Db, run: str) -> str needs { Sql } fails { Error } {
+    let q = query(db, "SELECT seq,txn,kind,observed,epoch,step,ordinal,body FROM events WHERE run=?1 ORDER BY rowid", [t(run)])?
+    defer { let _ = Sql.finish(q) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    while row(q)? {
+        let seq = integer(q, 0)?
+        let txn = integer(q, 1)?
+        let kind = text(q, 2)?
+        let observed = integer(q, 3)?
+        let epoch = integer(q, 4)?
+        let step = text(q, 5)?
+        let ordinal = integer(q, 6)?
+        let body = text(q, 7)?
+        element(mut b, "{\"sequence\":$seq,\"transaction\":$txn,\"type\":\"$kind\",\"observedAtUnixMs\":$observed,\"epoch\":$epoch,\"stepId\":\"$step\",\"stepIndex\":$ordinal,\"body\":$body}")?
+    }
+    b.push_byte(']')
+    b.to_str() ?? fail corrupt()
+}
+
+priv fn calls_json(db: Db, run: str) -> str needs { Sql } fails { Error } {
+    let q = query(db, "SELECT invocation,activity,step,input,status,generation FROM invocations WHERE run=?1 ORDER BY rowid", [t(run)])?
+    defer { let _ = Sql.finish(q) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    while row(q)? {
+        let invocation = text(q, 0)?
+        let activity = text(q, 1)?
+        let step = text(q, 2)?
+        let input = text(q, 3)?
+        let status = text(q, 4)?
+        let generation = integer(q, 5)?
+        element(mut b, "{\"invocationId\":\"$invocation\",\"activityId\":\"$activity\",\"stepId\":\"$step\",\"input\":$input,\"status\":\"$status\",\"generation\":$generation}")?
+    }
+    b.push_byte(']')
+    b.to_str() ?? fail corrupt()
+}
+
+priv fn attempts_json(db: Db, run: str) -> str needs { Sql } fails { Error } {
+    let q = query(db, "SELECT invocation,attempt,generation,epoch,fence_digest,status,start_digest,coalesce(settlement,'null') FROM attempts WHERE run=?1 ORDER BY rowid", [t(run)])?
+    defer { let _ = Sql.finish(q) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    while row(q)? {
+        let invocation = text(q, 0)?
+        let attempt = text(q, 1)?
+        let generation = integer(q, 2)?
+        let epoch = integer(q, 3)?
+        let fence = text(q, 4)?
+        let status = text(q, 5)?
+        let start = quoted_or_null(optional_text(q, 6)?)
+        let settlement = text(q, 7)?
+        element(mut b, "{\"invocationId\":\"$invocation\",\"attemptId\":\"$attempt\",\"generation\":$generation,\"epoch\":$epoch,\"fenceDigest\":\"$fence\",\"status\":\"$status\",\"startDigest\":$start,\"settlement\":$settlement}")?
+    }
+    b.push_byte(']')
+    b.to_str() ?? fail corrupt()
+}
+
+priv fn stored_timer(db: Db, run: str) -> str needs { Sql } fails { Error } {
+    let q = query(db, "SELECT timer,scheduled,due,fired FROM timers WHERE run=?1", [t(run)])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { return "null" }
+    timer_json(Timer {
+        id: text(q, 0)?, scheduled: integer(q, 1)?, due: integer(q, 2)?, fired: optional_time(q, 3)?
+    })
+}
+
+priv fn runs_json(db: Db, app: stage.Stage, owner: Owner) -> str needs { Sql } fails { Error } {
+    let q = query(db, "SELECT run,name,workflow,input,caller,epoch,session FROM receipts ORDER BY rowid", [])?
+    defer { let _ = Sql.finish(q) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    while row(q)? {
+        let run = text(q, 0)?
+        let name = text(q, 1)?
+        let workflow = text(q, 2)?
+        let input = text(q, 3)?
+        let caller = text(q, 4)?
+        let epoch = integer(q, 5)?
+        let digest = codec.sha256_hex(text(q, 6)?)
+        let receipt = "{\"name\":\"$name\",\"workflowId\":\"$workflow\",\"input\":$input,\"caller\":$caller,\"admissionEpoch\":$epoch,\"admissionSessionDigest\":\"$digest\"}"
+        let p = query(db, "SELECT plan,definition FROM plans WHERE run=?1", [t(run)])?
+        defer { let _ = Sql.finish(p) }
+        if !row(p)? { fail corrupt() }
+        let plan = text(p, 0)?
+        let definition = text(p, 1)?
+        let head = scalar(db, "SELECT head FROM runs WHERE run=?1", [t(run)])?
+        let v = lookup(db, name, owner)?
+        let position = current_json(v)
+        let cursor = "{\"continuationId\":\"${v.head.continuation_id}\",\"current\":$position,\"disposition\":\"${v.disposition}\"}"
+        let scope = scope_json(app, run)
+        let history = events_json(db, run)?
+        let calls = calls_json(db, run)?
+        let attempts = attempts_json(db, run)?
+        let timer = stored_timer(db, run)?
+        let outputs = outputs_json(db, run)?
+        element(mut b, "{\"scope\":$scope,\"planId\":\"$plan\",\"definition\":$definition,\"receipt\":$receipt,\"head\":$head,\"events\":$history,\"cursor\":$cursor,\"invocations\":$calls,\"attempts\":$attempts,\"timer\":$timer,\"outputs\":$outputs}")?
+    }
+    b.push_byte(']')
+    b.to_str() ?? fail corrupt()
+}
+
+priv fn work_json(db: Db) -> str needs { Sql } fails { Error } {
+    let q = query(db, "SELECT run,revision,head,continuation,kind,target,due FROM work ORDER BY rowid", [])?
+    defer { let _ = Sql.finish(q) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    while row(q)? {
+        let run = text(q, 0)?
+        let revision = text(q, 1)?
+        let head = integer(q, 2)?
+        let continuation = text(q, 3)?
+        let kind = text(q, 4)?
+        let target = text(q, 5)?
+        let time = optional_time(q, 6)?
+        let due = if time < 0 { "null" } else { "$time" }
+        element(mut b, "{\"runId\":\"$run\",\"revisionId\":\"$revision\",\"head\":$head,\"continuationId\":\"$continuation\",\"kind\":\"$kind\",\"targetId\":\"$target\",\"dueAtUnixMs\":$due}")?
+    }
+    b.push_byte(']')
+    b.to_str() ?? fail corrupt()
+}
+
+pub fn snapshot_json(store: Store, app: stage.Stage) -> str needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    defer { rollback(store.db) }
+    let owner = verify_all(store.db, app)?
+    let q = query(store.db, "SELECT engine,app,revision,schema_id FROM binding", [])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { fail corrupt() }
+    let engine = text(q, 0)?
+    let name = text(q, 1)?
+    let revision = text(q, 2)?
+    let schema_id = text(q, 3)?
+    let root = "{\"engine\":\"$engine\",\"appId\":\"$name\",\"revisionId\":\"$revision\",\"schema\":\"$schema_id\"}"
+    let authority = authority_json(owner)
+    let runs = runs_json(store.db, app, owner)?
+    let work = work_json(store.db)?
+    let result = "{\"observationVersion\":1,\"store\":$root,\"authority\":$authority,\"runs\":$runs,\"work\":$work,\"holds\":[]}"
+    if result.len() > LIMIT { fail corrupt() }
+    move result
+}
+
+/// A missing or ambiguous comparison anchor is a failed probe. Only
+/// guard.verify can classify an otherwise valid transcript as foreign.
+pub fn anchor(store: Store, app: stage.Stage, run_id: str, invocation_id: str, attempt_id: str, generation: i64) -> codec.Value needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    defer { rollback(store.db) }
+    let _ = verify_all(store.db, app)?
+    let q = query(store.db, "SELECT start FROM attempts WHERE run=?1 AND invocation=?2 AND attempt=?3 AND generation=?4 AND start IS NOT NULL",
+        [t(run_id), t(invocation_id), t(attempt_id), n(generation)])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { fail missing() }
+    let start = codec.decode(text(q, 0)?) ?? fail corrupt()
+    if row(q)? { fail corrupt() }
+    move start
+}

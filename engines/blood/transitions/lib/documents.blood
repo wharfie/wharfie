@@ -1,0 +1,138 @@
+namespace ledger
+
+// Only checked ASCII identifiers and enum names are interpolated inside
+// quotes. Application values enter as whole, already verified JSON tokens.
+priv fn quoted_or_null(s: str) -> str {
+    if s == "" { return "null" }
+    "\"$s\""
+}
+
+priv fn scope_json(app: stage.Stage, run: str) -> str {
+    "{\"appId\":\"${app.app_id}\",\"revisionId\":\"${app.revision_id}\",\"runId\":\"$run\"}"
+}
+
+priv fn current_json(v: View) -> str {
+    let status = quoted_or_null(v.invocation_status)
+    "{\"stepId\":\"${v.step}\",\"stepIndex\":${v.ordinal},\"status\":\"${v.status}\",\"runStatus\":\"${v.run_status}\",\"invocationStatus\":$status}"
+}
+
+pub fn start_json(app: stage.Stage, name: str, decision: Decision) -> str fails { Error } {
+    let d = stage.declaration(app) ?? fail corrupt()
+    let w = stage.workflow(d, decision.view.workflow, name) ?? fail corrupt()
+    if w.run.id != decision.view.head.run_id { fail corrupt() }
+    let scope = scope_json(app, decision.view.head.run_id)
+    let position = current_json(decision.view)
+    "{\"kind\":\"wharfie.portable.start\",\"schemaVersion\":1,\"scope\":$scope,\"name\":\"$name\",\"workflowId\":\"${decision.view.workflow}\",\"replayed\":${decision.replayed},\"current\":$position}"
+}
+
+pub fn inspect_json(store: Store, app: stage.Stage, name: str) -> str needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    defer { rollback(store.db) }
+    let owner = verify_all(store.db, app)?
+    let v = lookup(store.db, name, owner)?
+    let scope = scope_json(app, v.head.run_id)
+    let position = current_json(v)
+    let timer = "null"
+    if v.status == "WAITING" {
+        let q = query(store.db, "SELECT timer,due FROM timers WHERE run=?1 AND fired IS NULL", [t(v.head.run_id)])?
+        defer { let _ = Sql.finish(q) }
+        if !row(q)? { fail corrupt() }
+        let id = text(q, 0)?
+        let due = integer(q, 1)?
+        timer = "{\"timerId\":\"$id\",\"dueAtUnixMs\":$due}"
+    }
+    "{\"kind\":\"wharfie.portable.inspect\",\"schemaVersion\":1,\"scope\":$scope,\"current\":$position,\"authority\":{\"state\":\"${owner.state}\",\"epoch\":${owner.epoch}},\"timer\":$timer}"
+}
+
+priv fn outputs_json(db: Db, run: str) -> str needs { Sql } fails { Error } {
+    let q = query(db, "SELECT step,ordinal,value FROM outputs WHERE run=?1 ORDER BY rowid", [t(run)])?
+    defer { let _ = Sql.finish(q) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    while row(q)? {
+        let step = text(q, 0)?
+        let ordinal = integer(q, 1)?
+        let raw = text(q, 2)?
+        if b.len() > 1 { b.push_byte(',') }
+        b.push_str("{\"stepId\":\"$step\",\"stepIndex\":$ordinal,\"value\":$raw}")
+        if b.len() > 67108864 { fail corrupt() }
+    }
+    b.push_byte(']')
+    b.to_str() ?? fail corrupt()
+}
+
+priv fn terminal_json(db: Db, v: View) -> str needs { Sql } fails { Error } {
+    let run = v.head.run_id.clone()
+    if v.status == "COMPLETED" {
+        let q = query(db, "SELECT value FROM outputs WHERE run=?1 AND ordinal=?2", [t(run), n(v.ordinal)])?
+        defer { let _ = Sql.finish(q) }
+        if !row(q)? { fail corrupt() }
+        let raw = text(q, 0)?
+        return "{\"type\":\"completed\",\"result\":$raw}"
+    }
+    if v.status == "FAILED" {
+        let q = query(db, "SELECT attempt,start FROM attempts WHERE run=?1 AND status='FAILED'", [t(run)])?
+        defer { let _ = Sql.finish(q) }
+        if !row(q)? { fail corrupt() }
+        let checked = evidence(db, run, text(q, 0)?, text(q, 1)?)?
+        let kind = label(checked.proof.terminal, "type")?
+        let error = canonical(field(checked.proof.terminal, "error")?)?
+        return "{\"type\":\"$kind\",\"error\":$error}"
+    }
+    "null"
+}
+
+priv fn escape_unit(mut b: std.bytes.Bytes, unit: u64) {
+    let hex = "0123456789abcdef"
+    b.push_str("\\u")
+    b.push_byte(hex.byte(unit / 4096))
+    b.push_byte(hex.byte(unit / 256 % 16))
+    b.push_byte(hex.byte(unit / 16 % 16))
+    b.push_byte(hex.byte(unit % 16))
+}
+
+// Canonical JSON has already escaped C0 controls. Encode DEL and all
+// non-ASCII scalars as JSON escapes, including every Unicode format control.
+priv fn safe_output(raw: str) -> str fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let byte = raw.byte(i)
+        i += 1
+        if byte < 32 || b.len() >= 67108864 { fail corrupt() }
+        if byte < 127 {
+            b.push_byte(byte)
+            continue
+        }
+        let width: u64 = if byte == 127 { 0 } else if byte < 224 { 1 } else if byte < 240 { 2 } else { 3 }
+        let mask: u64 = if width == 0 { 128 } else if width == 1 { 32 } else if width == 2 { 16 } else { 8 }
+        let code = byte.to_u64() % mask
+        for _ in 0..width {
+            code = code * 64 + raw.byte(i).to_u64() % 64
+            i += 1
+        }
+        if code < 65536 {
+            escape_unit(mut b, code)
+        } else {
+            escape_unit(mut b, 55296 + (code - 65536) / 1024)
+            escape_unit(mut b, 56320 + (code - 65536) % 1024)
+        }
+    }
+    if b.len() > 67108864 { fail corrupt() }
+    b.to_str() ?? fail corrupt()
+}
+
+/// Called only after operator consent. Materialize the entire checked
+/// document before the caller writes the first byte.
+pub fn output_json(store: Store, app: stage.Stage, name: str) -> str needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    defer { rollback(store.db) }
+    let owner = verify_all(store.db, app)?
+    let v = lookup(store.db, name, owner)?
+    let scope = scope_json(app, v.head.run_id)
+    let outputs = outputs_json(store.db, v.head.run_id)?
+    let terminal = terminal_json(store.db, v)?
+    let marker = r#""authority":"none","authoritative":false,"disclosure":"application-sensitive-unredacted","integrity":{"verified":true}"#
+    let snap = "{\"runKind\":\"workflow\",\"status\":\"${v.run_status}\",\"lastSequence\":${v.head.sequence}}"
+    safe_output("{\"kind\":\"wharfie.portable.output\",\"schemaVersion\":1,\"scope\":$scope,$marker,\"snapshot\":$snap,\"outputs\":$outputs,\"terminal\":$terminal}")?
+}

@@ -1,0 +1,8 @@
+namespace stage
+
+/// Only for the independent private reader and verifier executables.
+/// Check the pin, descriptor and both payloads as inspect() does, without
+/// requiring the reader itself to be the staged worker inode.
+pub fn offline() -> Stage needs { Files } fails { Error } {
+    verify(false)?
+}

@@ -1,0 +1,75 @@
+namespace portable
+
+// Positions exclude the executable. Never decode the application suffix.
+priv const MAPPER_FIRST: u64 = 7
+priv const CONFIRM: str = "--confirm-sensitive-output"
+
+priv enum OperatorCommand {
+    Start(str)
+    Inspect(str)
+    Output(str)
+    Worker(Option<i64>)
+    Drain(i64)
+}
+
+priv fn bad_argv() -> stage.Error { stage.Error { code: "USAGE" } }
+
+priv fn token(i: u64, expected: str) -> bool needs { roles.Os } {
+    roles.Os.equal(i, expected) == 1
+}
+
+priv fn request_name(i: u64) -> str needs { roles.Os } fails { stage.Error } {
+    let name = roles.arg(i) ?? fail bad_argv()
+    if !stage.valid_id(name) { fail bad_argv() }
+    move name
+}
+
+priv fn expected_epoch(i: u64) -> i64 needs { roles.Os } fails { stage.Error } {
+    let text = roles.arg(i) ?? fail bad_argv()
+    if text.len() > 16 { fail bad_argv() }
+    let epoch = std.num.parse_u64(text) ?? fail bad_argv()
+    if epoch == 0 || epoch > 9007199254740991 || "$epoch" != text { fail bad_argv() }
+    epoch.to_i64()
+}
+
+// Consent has its own refusal even when a different token is malformed.
+priv fn require_consent() needs { roles.Os } fails { stage.Error } {
+    if !token(4, CONFIRM) { fail stage.Error { code: "CONSENT" } }
+    for i in 2..roles.argc() {
+        if (i != 4 && token(i, CONFIRM)) || (i < 4 && token(i, "--")) {
+            fail stage.Error { code: "CONSENT" }
+        }
+    }
+}
+
+priv fn parse_command() -> OperatorCommand needs { roles.Os } fails { stage.Error } {
+    let count = roles.argc()
+    let verb = roles.arg(1) ?? fail bad_argv()
+    match verb {
+        "output" => {
+            require_consent()?
+            if count != 6 || !token(2, "--name") || !token(5, "--json") { fail bad_argv() }
+            OperatorCommand.Output(request_name(3)?)
+        }
+        "inspect" => {
+            if count != 5 || !token(2, "--name") || !token(4, "--json") { fail bad_argv() }
+            OperatorCommand.Inspect(request_name(3)?)
+        }
+        "start" => {
+            if count < MAPPER_FIRST || !token(2, "check") || !token(3, "--name") ||
+                !token(5, "--json") || !token(6, "--") { fail bad_argv() }
+            OperatorCommand.Start(request_name(4)?)
+        }
+        "worker" => {
+            if !token(2, "--slots") || !token(3, "1") { fail bad_argv() }
+            if count == 5 && token(4, "--json") { return .Worker(.None) }
+            if count != 7 || !token(4, "--takeover") || !token(6, "--json") { fail bad_argv() }
+            OperatorCommand.Worker(.Some(expected_epoch(5)?))
+        }
+        "drain" => {
+            if count != 5 || !token(2, "--epoch") || !token(4, "--json") { fail bad_argv() }
+            OperatorCommand.Drain(expected_epoch(3)?)
+        }
+        _ => fail bad_argv()
+    }
+}

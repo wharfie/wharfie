@@ -1,0 +1,24 @@
+namespace ledger
+
+/// Poll only after request_drain committed against this ACTIVE predecessor.
+/// Keep the private session and both write-once IDs inside the ledger.
+pub fn drain_released(store: Store, app: stage.Stage, prior: Owner) -> bool needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    let db = store.db
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    if prior.state != "ACTIVE" { fail stale() }
+
+    // The verified acquisition chain proves whether a later worker acquired
+    // from IDLE or took over directly. Read the original row in that snapshot.
+    let q = query(db, "SELECT drain_id,release_id FROM acquisitions WHERE epoch=?1 AND session=?2 AND origin='WORKER'",
+        [n(prior.epoch), t(prior.session)])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? || optional_id(q, 0)? == "" { fail stale() }
+    if optional_id(q, 1)? != "" { return true }
+
+    // Without a release only the same, still-draining session can finish.
+    if owner.state != "DRAINING" { fail stale() }
+    serving(owner, prior)?
+    false
+}

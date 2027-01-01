@@ -1,0 +1,4 @@
+Workspace {
+    members: ["codec", "stage", "lib", "probe", "sentinel"]
+    toolchain: "0.0.30"
+}

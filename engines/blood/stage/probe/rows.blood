@@ -1,0 +1,103 @@
+namespace probe
+
+priv fn triple(v: codec.Value, sha: str, id: str) -> codec.Value fails { stage.Error } {
+    let bytes = codec.canonical(v) ?? fail stage.Error { code: "DESCRIPTOR" }
+    let fields: Vec<codec.Member> = [
+        codec.Member { key: "canonicalHex", value: .String(std.enc.hex_str(bytes)) },
+        codec.Member { key: "sha256", value: .String(sha.clone()) },
+        codec.Member { key: "id", value: .String(id.clone()) }
+    ]
+    codec.Value.Object(move fields)
+}
+
+priv fn row(p: stage.Projection) -> codec.Value fails { stage.Error } {
+    triple(p.value, p.sha256, p.id)?
+}
+
+// The two codec inputs and the three deliberate single-row corruptions
+// belong exclusively to this consumer, never the admission library.
+priv fn overlay(value: codec.Value, domain: str, prefix: str) -> codec.Value fails { stage.Error } {
+    let h = codec.identity(domain, prefix, value) ?? fail stage.Error { code: "DESCRIPTOR" }
+    triple(value, h.sha256, h.id)?
+}
+
+priv fn codec_row(raw: str) -> codec.Value fails { stage.Error } {
+    let input = codec.decode(raw) ?? fail stage.Error { code: "DESCRIPTOR" }
+    overlay(input, "wharfie:codec-vector:v1", "wcv")?
+}
+
+priv fn sibling(value: codec.Value, other: str) -> codec.Value fails { stage.Error } {
+    if value is .Object(fields) {
+        let changed = fields.clone()
+        for i in 0..changed.len() {
+            if changed[i].key == "stepId" {
+                changed[i].value = .String(other.clone())
+                return overlay(.Object(move changed), "wharfie:workflow-continuation:v1", "wfc")?
+            }
+        }
+    }
+    fail stage.Error { code: "INTEGRITY" }
+}
+
+priv fn rows(d: stage.Declaration, trial: str) -> codec.Value fails { stage.Error } {
+    let w = stage.workflow(d, "check", "check")?
+    let out: Vec<codec.Value> = [row(d.revision)?, row(w.plan)?, row(w.run)?]
+    for i in 0..w.count {
+        let a = stage.activate(w, i)?
+        if i == 2 && trial == "sibling-step" {
+            let first = stage.activate(w, 0)?
+            out.push(sibling(a.continuation.value, first.step_id)?)
+        } else {
+            out.push(row(a.continuation)?)
+        }
+        if i == 1 && trial == "swapped-domain" {
+            out.push(overlay(a.target.value, "wharfie:workflow-continuation:v1", "wft")?)
+        } else {
+            out.push(row(a.target)?)
+        }
+        if a.delay_ms == 0 {
+            let generation: u64 = if i == 0 && trial == "stale-generation" { 2 } else { 1 }
+            out.push(row(stage.attempt(a, generation)?)?)
+        }
+    }
+    // Raw, unsorted, escaped source spellings of order.raw and escapes.raw.
+    out.push(codec_row("{\"\\ue000\":0.1,\"\\ud800\\udc00\":[1e-7,0.000001],\"10\":true,\"01\":9007199254740991,\"2\":false,\"4294967295\":null,\"4294967294\":\"a\\n\\\"b\"}\n")?)
+    out.push(codec_row("\"\\u0000\\u0008\\u0009\\u000a\\u000c\\u000d\\u001f\\u0022\\u005c\\u2028\"\n")?)
+    codec.Value.Array(move out)
+}
+
+priv fn framed(out: Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = out.len()
+    let size: Vec<u8> = [
+        (n / 16777216).to_u8(), (n / 65536 % 256).to_u8(),
+        (n / 256 % 256).to_u8(), (n % 256).to_u8()
+    ]
+    std.sys.Stdio.write_out(size)?
+    std.sys.Stdio.write_out(out)?
+}
+
+// Offline #491 transport: one bounded uint32be frame and EOF. No descriptor
+// environment or measurement of the synthetic engine/handler placeholders.
+priv fn offline(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 5) ?? return 2
+    if input.len() < 5 { return 2 }
+    let n: u64 = 0
+    for i in 0..4 { n = n * 256 + input.byte(i).to_u64() }
+    if n > codec.MAX_BYTES || n + 4 != input.len() { return 2 }
+    let body = input.view_of()[4..input.len()]
+    if args[0] == "identity-rows" && args.len() == 2 {
+        let d = stage.declare(body) ?? return 2
+        let result = rows(d, args[1]) ?? return 2
+        let encoded = codec.canonical(result) ?? return 2
+        if encoded.len() > codec.MAX_BYTES { return 2 }
+        framed(encoded)?
+        return 0
+    }
+    if args.len() != 1 { return 2 }
+    let value = codec.decode(body) ?? return 2
+    if args[0] == "decode" { return 0 }
+    let out = codec.canonical(value) ?? return 2
+    if out.len() > codec.MAX_BYTES { return 2 }
+    framed(out)?
+    0
+}
