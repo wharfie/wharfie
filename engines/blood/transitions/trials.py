@@ -433,19 +433,132 @@ def backward(c):
     assert c.snapshot()["timer"]["firedAtUnixMs"] == D + 1
 
 
-def overflow(c):
+def overflow_boundary(c, delta):
+    due = 2**53 - 1 + delta
+    observed = due - (D - S)
     c.ready()
-    with c.paused("reported", (2**53 - 1) - 1999) as resume:
-        assert c.call("inspect") == "STARTED 3 ACTIVE 2"
-        before = c.db.read_bytes()
-        resume("INTEGRITY")  # settlement is in range, original due would exceed MAX_SAFE
-        assert c.db.read_bytes() == before
-    assert not c.rows("SELECT * FROM settlements")
-    assert c.call("replace") == "ACTIVE 3"
+    assert c.call("run", observed) == "WAITING 4"
     run = c.snapshot()
-    assert run["cursor"]["current"]["status"] == "UNCERTAIN"
-    assert not run["outputs"] and run["timer"] is None and run["attempts"][0]["settlement"] is None
+    [(timer,)] = c.rows("SELECT timer FROM timers")
+    assert run["timer"] == dict(timerId=timer, scheduledAtUnixMs=observed, dueAtUnixMs=due, firedAtUnixMs=None)
+    assert run["events"][-1]["body"]["timer"] == run["timer"]
+    assert run["cursor"]["disposition"] == "TIMER_WAITING"
+    assert run["cursor"]["current"] == dict(stepId="wait", stepIndex=1, status="WAITING",
+                                            runStatus="RUNNING", invocationStatus=None)
+    assert json.loads(c.call("output"))["terminal"] is None
+    assert c.rows("SELECT head,continuation,kind,target,due FROM work") == [
+        (4, run["cursor"]["continuationId"], "TIMER", timer, due)]
+    c.refused("fire", due - 1)
+    # A fresh interval at takeover would overflow in both passing cases.
+    assert c.call("replace", due) == "ACTIVE 3"
+    assert c.admit() == "true WAITING" and c.snapshot() == run
+    assert c.call("work") == f"TIMER 4 {due}"
+    c.write("B")
+    c.call("fire", due)
+    assert c.call("run", due) == "COMPLETED 8"
+    assert c.snapshot()["outputs"][1]["value"] == dict(scheduledAt=observed, dueAt=due, firedAt=due)
+
+
+def overflow_damage(c, observed, wire):
+    # Keep the seal consistent with each changed observation. Only folding
+    # the verified completion against the plan can rule out the earlier cut.
+    [(previous,)] = c.rows("SELECT seal FROM events WHERE seq=3")
+    [(session, body, seal)] = c.rows("SELECT session,body,seal FROM events WHERE seq=4")
+    operation = seal.split(":")[0]
+
+    def reseal(at):
+        fields = (previous, operation, "4", "COMPLETED", str(at), "2", session, "capture", "0", body, digest(wire))
+        return operation + ":" + digest("\0".join(fields).encode())
+
+    assert reseal(observed) == seal
+    change_time = "UPDATE events SET observed=?,seal=? WHERE seq=4"
+    damage(c, [
+        ("sum-fits", change_time, (observed - 1, reseal(observed - 1))),
+        ("unsafe-observation", change_time, (2**53, reseal(2**53))),
+        ("lost-prefix", "DELETE FROM outputs", ()),
+        ("changed-prefix", "UPDATE outputs SET value='null',digest=?", (digest(b"null"),)),
+        ("truncated-proof", "UPDATE settlements SET transcript=?", (wire[:-1],)),
+        ("missing-exit", "UPDATE settlements SET exit=NULL", ()),
+        ("missing-settlement", "UPDATE attempts SET settlement=NULL", ()),
+        ("failed-invocation", "UPDATE invocations SET status='FAILED'", ()),
+        ("failed-projection", "UPDATE cursors SET invocation_status='FAILED'", ()),
+        ("ordinary-failure", "UPDATE cursors SET disposition='FAILED'", ()),
+        ("advanced", "UPDATE cursors SET step='wait',ordinal=1", ()),
+        ("extra-timer", "INSERT INTO timers SELECT run,'x','y',?,?,NULL FROM runs", (S, D)),
+        ("extra-work", "INSERT INTO work SELECT run,app,revision,head,'x','TIMER','y',? FROM runs", (D,)),
+    ])
+
+
+def overflow(c, mode="reported"):
+    observed = 2**53 - (D - S)  # valid completion, due one above MAX_SAFE
+    c.ready()
+    with c.paused(mode, observed) as resume:
+        # In the stale and mismatches variants the probe has already
+        # rejected every altered submission at this same instant.
+        before = c.snapshot()
+        assert before["head"] == 3 and before["cursor"]["current"]["status"] == "STARTED"
+        assert not before["outputs"] and before["timer"] is None
+        assert not c.rows("SELECT * FROM settlements")
+        assert c.rows("SELECT kind,head FROM work") == [("RECOVERY", 3)]
+        assert resume() == "FAILED 4"
+
+    [attempt] = before["attempts"]
+    [call] = before["invocations"]
+    assert attempt["status"] == "STARTED" and attempt["settlement"] is None
+    value = dict(path=str(c.path), bytes=6, sha256=FILES["A"]["sha256"])
+    wire = (c.witness / "wire").read_bytes()
+    assert c.rows("SELECT transcript FROM settlements") == [(wire,)]
+    frame = json.loads(wire[8 + int.from_bytes(wire[:4], "big"):])
+    assert frame == dict(protocol="wharfie.activity", protocolVersion=1, type="completed",
+                         attemptId=attempt["attemptId"], sequence=1, result=value)
+    proof = dict(startDigest=attempt["startDigest"], framesDigest=digest(encode([frame]).encode()),
+                 terminalDigest=digest(encode(frame).encode()), leaderExitCode=0, stdoutEnded=True,
+                 groupExited=True, reporterStopped=True)
+    assert not list((c.root / "guard").iterdir())
+    run = c.snapshot()
+    assert run["head"] == 4 and run["events"][:-1] == before["events"]
+    assert run["events"][-1] == dict(sequence=4, transaction=4, type="COMPLETED", observedAtUnixMs=observed,
+                                     epoch=2, stepId="capture", stepIndex=0, body=dict(
+                                         invocationId=call["invocationId"], attemptId=attempt["attemptId"],
+                                         value=value, timer=None))
+    assert run["attempts"] == [dict(attempt, status="COMPLETED", settlement=proof)]
+    assert run["invocations"] == [dict(call, status="COMPLETED")]
+    assert run["cursor"] == dict(continuationId=ids(c.spec)[4], disposition="ACTIVITY_SUCCESSOR_FAILED",
+                                 current=dict(stepId="capture", stepIndex=0, status="FAILED",
+                                              runStatus="FAILED", invocationStatus="COMPLETED"))
+    assert run["outputs"] == [dict(stepId="capture", stepIndex=0, value=value)]
+    assert run["timer"] is None and not c.rows("SELECT * FROM timers") and not c.rows("SELECT * FROM work")
+    output = c.call("output")
+    assert json.loads(output)["terminal"] == dict(type="failed", error=dict(
+        name="WorkflowError", code="workflow-activity-successor-failed",
+        message="Cannot materialize successor.", details=dict(stepId="wait")))
+
+    c.path.unlink()
+    sync_parent(c.path)
+    assert c.call("replace", S) == "ACTIVE 3"  # an interval at this sample would fit
+    assert c.call("work") == "EMPTY 0 -1"
+    c.refused("fire", 2**53 - 1)
+    c.call("drain", 3)
+    c.call("finish")
+    assert c.admit() == "true FAILED" and c.call("inspect") == "FAILED 4 IDLE 3"
+    assert c.snapshot() == run and c.call("output") == output
+    assert c.rows("SELECT transcript FROM settlements") == [(wire,)]
+    assert len((c.witness / "init").read_text().splitlines()) == 1
+    assert json.loads((c.witness / "entries").read_bytes()) == dict(activityId="capture", attemptId=attempt["attemptId"])
     assert (c.witness / "synced").read_bytes() == b"\1"
+    if mode == "reported":
+        overflow_damage(c, observed, wire)
+
+
+def overflow_unverified(c):
+    c.ready()
+    assert c.call("withhold-exit", 2**53 - 1) == "UNCERTAIN 4"
+    wire = (c.witness / "wire").read_bytes()
+    assert json.loads(wire[8 + int.from_bytes(wire[:4], "big"):])["type"] == "completed"
+    run = c.snapshot()
+    assert run["cursor"]["disposition"] == "ACTIVITY_UNCERTAIN"
+    assert run["events"][-1]["type"] == "ABANDONED" and run["attempts"][0]["settlement"] is None
+    assert run["timer"] is None and not run["outputs"] and json.loads(c.call("output"))["terminal"] is None
 
 
 def drain(c):
@@ -1158,7 +1271,12 @@ if __name__ == "__main__":
     exercise("eight stale comparisons then exact settlement", stale)
     exercise("seven inconsistent reports then exact settlement", mismatches)
     exercise("backward STARTED sample after late fire", backward)
-    exercise("timer due overflow rolls back evidence and settlement", overflow)
+    for delta in (-1, 0):
+        exercise(f"timer due at MAX_SAFE{delta:+d} survives takeover and fires", overflow_boundary, delta)
+    for mode in ("reported", "stale", "mismatches"):
+        exercise(f"timer overflow retains verified capture ({mode})", overflow, mode)
+    exercise("unconfirmed capture stays uncertain at timer overflow", overflow_unverified,
+             engine=ENGINE.with_name("observer"))
     exercise("drain at preparation, claim and eligibility; lost drain receipt", drain)
     exercise("no repeat permission for another prepared guard", duplicate)
     exercise("no permission on reopen with the original ticket and guard", reopened)
