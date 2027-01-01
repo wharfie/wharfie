@@ -12,6 +12,7 @@ import select
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -267,9 +268,12 @@ def basic(f):
 
 
 @contextmanager
-def paused(f, root, mode, boundary, *, path=None, epoch=None, name="check"):
+def rendezvous(f, root, mode, boundary, *, path=None, epoch=None, name="check", replace=None):
     """Associate one process and request with one dedicated notification pipe."""
-    argv, env = f.command(root, mode, name=name, path=path or f.p)
+    if mode in ("acquire", "draining"):
+        argv, env = f.command(root, mode, name=name, replace=replace or "-")
+    else:
+        argv, env = f.command(root, mode, name=name, path=path or f.p)
     rd, wr = os.pipe()
     try:
         p = subprocess.Popen([*argv, str(wr)], env=env, pass_fds=(wr,),
@@ -284,7 +288,7 @@ def paused(f, root, mode, boundary, *, path=None, epoch=None, name="check"):
         run = ids(f.d, name)[2]
         assert line == f"{boundary} 1 {run} null {epoch or 'null'}\n".encode(), mode
         assert p.poll() is None and not select.select([p.stdout, p.stderr], [], [], 0)[0]
-        yield p
+        yield p, rd
     finally:
         os.close(rd)
         if p.poll() is None:
@@ -292,8 +296,14 @@ def paused(f, root, mode, boundary, *, path=None, epoch=None, name="check"):
         p.communicate(timeout=TIMEOUT)
 
 
-def go(p):
-    p.stdin.write(b"G")
+@contextmanager
+def paused(*args, **kw):
+    with rendezvous(*args, **kw) as (p, _):
+        yield p
+
+
+def go(p, command=b"G"):
+    p.stdin.write(command)
     p.stdin.flush()
 
 
@@ -318,6 +328,182 @@ def directory_lock(root, *, held):
         assert not held
     finally:
         os.close(fd)
+
+
+def stale_acquisition(f, scenario):
+    root = private(f.base / ("prior-" + scenario))
+    f.start(root, f.p)
+    if scenario in ("ACTIVE", "DRAINING"):
+        # Both processes observed exactly IDLE 1. Select the first winner
+        # only after both have finished their read transactions.
+        with paused(f, root, "acquire", "before-acquire-IDLE", epoch=1) as loser, \
+                paused(f, root, "acquire", "before-acquire-IDLE", epoch=1) as winner:
+            directory_lock(root, held=False)
+            assert winner.pid != loser.pid and rows(root)["authority"] == [(1, "IDLE", 1, None)]
+            go(winner)
+            assert finish(winner, "acquire") == b"acquired 2\n"
+            if scenario == "DRAINING":
+                assert f.call(root, "draining") == b"draining 2\n"
+            f.receipt(unchanged(f, root, "inspect"), state=scenario, epoch=2)
+            resume_refused(root, loser, "acquire", "OWNER_ACTIVE")
+    else:
+        assert f.call(root, "acquire") == b"acquired 2\n"
+        mode = "draining" if scenario == "drain" else "acquire"
+        expected = 2 if mode == "acquire" else None
+        with paused(f, root, mode, "before-" + mode + "-ACTIVE", epoch=2, replace=expected) as loser:
+            directory_lock(root, held=False)
+            if mode == "draining":
+                assert f.call(root, "acquire", replace=2) == b"acquired 3\n"
+            else:
+                # Same epoch and session; the predecessor state alone changed.
+                assert f.call(root, "draining") == b"draining 2\n"
+            resume_refused(root, loser, mode, "STALE_EPOCH")
+
+
+def resume_refused(root, p, mode, expected):
+    before, image = rows(root), contents(root)
+    go(p)
+    out, err = p.communicate(timeout=TIMEOUT)
+    after = rows(root)
+    assert before["authority"] == after["authority"] and before["receipts"] == after["receipts"]
+    assert before == after and image == contents(root)
+    result(mode, p.returncode, out, err, expected)
+    print(f"{mode} against {before['authority'][0][1]}: {expected}, authority, receipts and full store unchanged")
+
+
+def header(root):
+    with (root / DB).open("rb") as db:
+        raw = db.read(100)
+        length = os.fstat(db.fileno()).st_size
+    assert raw[:16] == b"SQLite format 3\0" and raw[24:28] == raw[92:96]
+    return (int.from_bytes(raw[16:18], "big"), int.from_bytes(raw[28:32], "big"),
+            int.from_bytes(raw[24:28], "big"), length)
+
+
+def stop_at_page_one(root, p, rd):
+    page, old, change, size = header(root)
+    assert page == 4096 and size == old * page
+    go(p)
+    for _ in range(128):
+        assert select.select([rd], [], [], TIMEOUT)[0], "no VFS write notification"
+        record = os.read(rd, 32)
+        assert len(record) == 32, "writer exited before page 1"
+        fd, offset, requested, actual = struct.unpack("<4q", record)
+        if os.path.samefile(f"/proc/{p.pid}/fd/{fd}", root / DB):
+            assert requested == actual == page
+            if offset == 0:
+                break
+        go(p, b"N")
+    else:
+        raise AssertionError("no main page-1 write")
+    new_page, new, version, length = header(root)
+    print(f"COMMIT page 1: offset=0 wrote={actual} original={old} pages header={new} "
+          f"valid-for={version} expected={new * new_page} physical={length} bytes")
+    assert page == new_page and change != version and old < new and size <= length < new * page
+    journal = (root / (DB + "-journal")).read_bytes()
+    assert journal[:8] == bytes.fromhex("d9d505f920a163d7") and int.from_bytes(journal[16:20], "big") == old
+    directory_lock(root, held=False)
+    assert p.poll() is None
+
+
+def concurrent_read(f, root, writer, epoch):
+    # Release only after a real SQLite read lock was denied by this writer.
+    # Early WRONG_STORE must fail even if a retry after COMMIT would succeed.
+    argv, env = f.command(root, "inspect", name="growth")
+    rd, wr = os.pipe()
+    try:
+        proc = subprocess.Popen([shutil.which("strace"), "-qq", "-yy", "-e", "trace=fcntl",
+                                 "-o", f"/dev/fd/{wr}", *argv], env=env, pass_fds=(wr,),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    finally:
+        os.close(wr)
+    try:
+        blocked = False
+        buf = b""
+        while not blocked:
+            assert select.select([rd], [], [], TIMEOUT)[0], "no read-lock evidence"
+            data = os.read(rd, 4096)
+            if not data:
+                break
+            *lines, buf = (buf + data).split(b"\n")
+            blocked = any(str(root / DB).encode() in s and b"F_SETLK" in s and b"F_RDLCK" in s
+                          and (b"EAGAIN" in s or b"EACCES" in s) for s in lines)
+        go(writer)
+        f.receipt(finish(writer, "commit-write"), False, name="growth")
+        out = finish(proc, "concurrent inspect")
+        assert blocked, "inspect did not contend with page-1 writer"
+        f.receipt(out, name="growth", epoch=epoch)
+    finally:
+        os.close(rd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=TIMEOUT)
+    print("Concurrent inspect reached SQLite read lock in growth window and saw committed READY after release")
+
+
+def growth(f, prior, crash):
+    root = private(f.base / f"growth-{prior}-{crash}")
+    if prior:
+        f.start(root, f.p)
+        check(f, root, f.p)
+    previous = rows(root) if prior else None
+    epoch = 2 if prior else 1
+    path = "/" + "x" * 4095
+    with rendezvous(f, root, "commit-write", "enter-commit", name="growth", path=path, epoch=epoch) as (p, rd):
+        stop_at_page_one(root, p, rd)
+        if crash:
+            kill(p)
+        else:
+            concurrent_read(f, root, p, epoch)
+    if crash:
+        dirty = contents(root)
+        other_revision(f, root)
+        assert dirty == contents(root)
+        print("SIGKILL: wrong revision refused read-only with hot journal intact")
+        try:
+            f.trace(root, "start", path="relative", name="growth", error="MAPPER")
+        finally:
+            assert dirty == contents(root)
+            f.call(root, "inspect", name="growth", error="NOT_FOUND")
+        if prior:
+            assert rows(root) == previous
+            check(f, root, f.p)
+            f.receipt(unchanged(f, root, "start", path=f.p), True)
+        else:
+            empty_store(f, root)
+        print("Invalid mapping left hot files untouched; recovered exact prior prefix before new work")
+        f.start(root, path, name="growth")
+    f.receipt(unchanged(f, root, "start", name="growth", path=path), True, name="growth")
+    unchanged(f, root, "start", name="growth", path=f.q, error="CONFLICT")
+    data = rows(root)
+    assert data["authority"] == [(1, "IDLE", epoch, None)]
+    assert len(data["acquisitions"]) == len(data["receipts"]) == len(data["work"]) == epoch
+    if prior:
+        for table in set(data) - {"authority", "binding"}:
+            assert data[table][:-1] == previous[table], table
+    receipt = data["receipts"][-1]
+    assert receipt[0] == ids(f.d, "growth")[2] and receipt[4] == encode(dict(path=path))
+    assert receipt[6:9] == (epoch, data["acquisitions"][-1][1], digest(receipt[7].encode()))
+    assert data["events"][-1][5:7] == (epoch, receipt[7])
+    print(f"4096-byte path admitted once at IDLE {epoch}; exact replay and changed-input conflict")
+
+
+def regressions(f):
+    # Report every independent cut on a failing revision, always fail the job.
+    cases = [("ordinary/explicit " + k, stale_acquisition, (k,))
+             for k in ("ACTIVE", "DRAINING", "takeover", "drain")]
+    cases += [(f"{prefix} {cut}", growth, (prior, crash))
+              for prior, prefix in ((False, "fresh"), (True, "acknowledged"))
+              for crash, cut in ((False, "concurrent"), (True, "death"))]
+    failed = []
+    for label, trial, args in cases:
+        print("Regression:", label)
+        try:
+            trial(f, *args)
+        except AssertionError as error:
+            print("FAILED:", label, error)
+            failed.append(label)
+    assert not failed, failed
 
 
 def races(f):
@@ -790,6 +976,7 @@ if __name__ == "__main__":
     check_bundle()
     with TemporaryDirectory() as tmp:
         fixture = Fixture(Path(tmp))
+        regressions(fixture)
         basic(fixture)
         validation(fixture)
         races(fixture)

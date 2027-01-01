@@ -3,6 +3,7 @@ namespace admission
 // Private, dispatch-disabled consumer. Cuts live outside the library.
 priv extern service Gate {
     fn wait(fd: i32, ms: i32) -> i32 = "wf_probe_wait"
+    fn writes(fd: i32) -> i32 = "wf_probe_writes"
 }
 
 priv fn fault() -> ledger.Error { ledger.Error { code: "IO" } }
@@ -56,6 +57,10 @@ priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate
         ledger.flush(store)?
         gate(fd, "before-commit", item.run_id, epoch)?
     }
+    if args[0] == "commit-write" {
+        gate(fd, "enter-commit", item.run_id, epoch)?
+        if Gate.writes(fd) != 0 { fail fault() }
+    }
     ledger.commit(store, app, item, result)?
     if args[0] == "after-commit" { gate(fd, "after-commit", item.run_id, epoch)? }
     let run = run_scope(app, result.view)
@@ -63,10 +68,11 @@ priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate
     std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.start\",\"schemaVersion\":1,\"scope\":$run,\"name\":\"${args[1]}\",\"workflowId\":\"${result.view.workflow}\",\"replayed\":${result.replayed},\"current\":$now}\n")?
 }
 
-priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Option<i64>) needs { ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Option<i64>, fd: i32) needs { Gate, ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
     let store = ledger.open(root, app, mode != "inspect" && mode != "audit" && mode != "ready")?
     defer { ledger.close(store) }
     let view = ledger.inspect(store, app, name)?
+    if fd >= 0 { gate(fd, "before-$mode-${view.owner.state}", view.head.run_id, view.owner.epoch)? }
     if mode == "inspect" {
         let run = run_scope(app, view)
         let now = current(view)
@@ -103,22 +109,29 @@ priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Opt
     }
 }
 
+priv fn channel(arg: str) -> i32 fails { ledger.Error } {
+    let number = std.num.parse_u64(arg) ?? fail fault()
+    if number < 3 || number > 65535 { fail fault() }
+    number.to_i32()
+}
+
 priv fn run(args: Vec<str>) needs { Gate, stage.Files, ledger.Os, ledger.Sql, std.sys.Stdio, std.sys.Clock } fails { stage.Error, ledger.Error, std.sys.IoError } {
     let app = stage.load()?
     let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail fault()
     let root = path.to_str() ?? fail fault()
-    if args.len() == 2 {
-        control(root, app, args[0], args[1], .None)?
+    if args.len() == 4 && (args[0] == "acquire" || args[0] == "draining") {
+        let expected: Option<i64> = if args[2] == "-" { .None } else {
+            .Some((std.num.parse_u64(args[2]) ?? fail fault()).to_i64())
+        }
+        control(root, app, args[0], args[1], expected, channel(args[3])?)?
+    } else if args.len() == 2 {
+        control(root, app, args[0], args[1], .None, -1)?
     } else if args.len() == 3 && args[0] == "acquire" {
         let number = std.num.parse_u64(args[2]) ?? fail ledger.Error { code: "USAGE" }
         if number == 0 || number > 9007199254740991 || "$number" != args[2] { fail ledger.Error { code: "USAGE" } }
-        control(root, app, args[0], args[1], .Some(number.to_i64()))?
+        control(root, app, args[0], args[1], .Some(number.to_i64()), -1)?
     } else if args.len() == 4 || args.len() == 5 {
-        let fd: i32 = if args.len() == 5 {
-            let number = std.num.parse_u64(args[4]) ?? fail fault()
-            if number > 65535 { fail fault() }
-            number.to_i32()
-        } else { -1 }
+        let fd: i32 = if args.len() == 5 { channel(args[4])? } else { -1 }
         start(root, app, args, fd)?
     } else { fail ledger.Error { code: "USAGE" } }
 }
