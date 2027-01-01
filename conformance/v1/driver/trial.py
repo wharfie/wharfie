@@ -263,11 +263,15 @@ class Trial:
         self.history.observe(snapshot, self.authority, stable=stable)
         return snapshot
 
-    def check_start(self, worker):
+    def check_start(self, worker, *, with_digest=False):
         require(worker.epoch == self.epoch and worker.line == worker.out, "dispatch-owner")
         self.observe()
         last = self.history.prefix[-1]
         require(last["type"] == "STARTED" and last["epoch"] == worker.epoch, "dispatch-start")
+        if with_digest:
+            # History has independently derived the complete masked start
+            # and matched it against the reader's authenticated attempt.
+            return last["body"]["attemptId"], self.history.attempts[-1]["startDigest"]
         return last["body"]["attemptId"]
 
     def dispatch(self, app, worker):
