@@ -13,7 +13,7 @@ BUILDERS = 'experiments/builders'
 STARTER = 'test/fixtures/apps/builder-count-words'
 MTIME = 946684800  # 2000-01-01 UTC, also representable in ZIP archives.
 MODULES = ('artifact/receive.py', 'benchmark.py', 'dispatch.py', 'supervisor.py', 'worker.py',
-           'host/placement.py', 'host/bundle.py', 'host/prepare.py', 'host/register.py',
+           'host/placement.py', 'host/bundle.py', 'host/prepare.py', 'host/register.py', 'host/timing.py',
            'host/Hostfile', 'host/wharfie-builder.service')
 # Network approval is for these two exact files, not whatever lock is in the
 # working tree at packaging time. Changing either requires a new review.

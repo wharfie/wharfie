@@ -18,16 +18,16 @@ from worker import FIXTURE
 @contextmanager
 def bridge():
     name = 'trial-' + uuid.uuid4().hex
-    subprocess.check_call(['docker', 'network', 'create', '--internal', name])
+    subprocess.check_call(['docker', 'network', 'create', '--internal', name], timeout=30)
     try:
         gateway = subprocess.check_output(['docker', 'network', 'inspect', name, '--format',
-                                           '{{(index .IPAM.Config 0).Gateway}}'], text=True).strip()
+                                           '{{(index .IPAM.Config 0).Gateway}}'], text=True, timeout=30).strip()
         address = ipaddress.IPv4Address(gateway)
         require(address.is_private and not address.is_unspecified and not address.is_loopback,
                 'expected a private bridge')
         yield name, gateway
     finally:
-        subprocess.check_call(['docker', 'network', 'rm', name])
+        subprocess.check_call(['docker', 'network', 'rm', name], timeout=30)
 
 
 def controller(context, client, *, native=False):
@@ -40,7 +40,7 @@ def controller(context, client, *, native=False):
     subprocess.check_call(['docker', 'build', '--build-arg', f'CONTROLLER_UID={os.getuid()}',
                            '--target', 'native' if native else 'recording',
                            '--iidfile', context.parent / 'controller.id',
-                           '--file', HERE / 'Controllerfile', context])
+                           '--file', HERE / 'Controllerfile', context], timeout=600)
     return (context.parent / 'controller.id').read_text().strip()
 
 

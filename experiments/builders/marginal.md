@@ -175,6 +175,13 @@ Keep builder evidence separate from the review verdict and grade.
 
 Release a permit exactly once on proven non-send or validated terminal
 release. Neither elapsed time nor absence from `ssh list` proves a non-send.
+An SSH `result` error with `recovery` is outstanding even before transfer
+(including exit 1 from older clients). New v2 clients exit 3 here. A generic
+error, missing `recorded` event or driver crash can straddle publication:
+join the sender, compare `ssh list` to the dispatcher even on failed grants,
+and recover by original ID. A listed recording still needs inspect or an
+explicit cancel fence, even when dispatcher status says settled. Keep any
+discrepancy visible to the owner and block retirement until reconciled.
 Bound foreground recovery; keep unresolved work visible after review finish.
 Preserve control through settlement and retention, clean private staging
 when no sender needs it, and retain the existing dirty/ignored and bundle
@@ -258,3 +265,41 @@ an edit changed at commit, a missed helper call, bundle checks and transport
 loss during cancellation. The [candidate workflow](../../.github/workflows/builder-client.yml)
 exercises real Cargo in Linux containers on both fixture layouts. Neither
 test measures independent-host latency or cost.
+
+## Installed two-slot acceptance
+
+The isolated bridge trial runs both protocols. For the interrupted
+`count-words` check it requires a `stopping` reply with capacity held,
+then inspects the same ID after release. In both runs it checks the native
+settlement markers against the worker ledger, an empty `ssh list` and
+removal of staged source before discarding the paired HOME.
+
+The candidate workflow also runs [registered_proof.py](registered_proof.py)
+against the installed Linux binary and verified kit. It registers a distinct
+cold service on the image that passed both offline qualifications. After
+the first daemon heartbeat it probes the service, then cuts SSH before
+acknowledgement and before delivery of a claimed inspection reply. It
+observes both Cargo checks with live rustc children and distinct write
+locks before pausing either container. It freezes the same Cargo processes,
+matches the mounted edits to linked Git worktrees (including shared
+exclusions) and compares the actual
+target, home, scratch and Cargo directories. It observes occupancy
+on every ledger transition and counts sends before reservation deduplication,
+including a same-ID check retry with intact blobs and no known attempt.
+A third attempt must be durably busy while the first is uncertain, stopping
+and removed but not cleaned. It loses a cancellation reply, repeats the
+original fence and checks a late cancel against a certified winner.
+Restart must reconcile lost remove and create
+replies before reuse. Revocation, a pre-transfer fence, source removal and
+the retention hold are checked on the original IDs. This is a destructive
+hosted fixture with test-only gates; never use its timings for latency.
+
+## Dispatcher timing handoff
+
+For private CI, [registered native trials](latency/native.md) describes
+the installed candidate entry point, paired workloads, sidecars and offline
+join. The driver supplies the two edit clocks, reviewer delivery, CPU and
+queue evidence. Keep Git selection, enrollment, permits, send intents,
+helper joins, final verification and sealed feedback in Marginal. Propagate
+`WHARFIE_BUILDER_TIMING=1` only for an opted-in measurement. No changes to
+the JSON event parser, check receipt or SSH profile are needed.

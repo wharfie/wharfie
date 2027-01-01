@@ -421,13 +421,28 @@ clock, private capture or verification-only entry point.
 
 For instrumented trials use a private, bounded barrier separate from app
 I/O, keyed by `(case, boundary, occurrence, runId, attemptId?, epoch?)`.
-Occurrence starts at 1. Null only before assignment. Require an exact
-match; pause until release, kill or a 10 s monotonic watchdog. Inject once,
-confirm death or transaction abort then reopen normally. Record the actual
-order. The eligibility clock cannot advance the watchdog. Missed cuts,
-timeouts and ambiguous observations fail the trial. Release executables
-ignore test controls; repeat public cuts using actual process death,
-handler acknowledgements and public state. A process kill isn't a power cut.
+Occurrence starts at 1 per boundary in a command. Use `epoch:null` only
+before assignment; `attemptId:null` only when there is no applicable
+attempt (e.g. a timer or takeover cut).
+Require an exact match; pause until release, kill or a 10 s monotonic
+watchdog. Inject once, confirm death or transaction abort then reopen
+normally. Record the actual order. The eligibility clock cannot advance
+the watchdog. Missed cuts, timeouts and ambiguous observations fail the
+trial. Release executables ignore test controls; repeat public cuts using
+actual process death, handler acknowledgements and public state. A process
+kill isn't a power cut.
+
+For the instrumented [stale-owner cuts](timer-replay-01.md#timer-consumed-01-and-stale-owner-01)
+use the same framed private socket and version 1 arm as the
+[release probe](#release-control-probe), with the specified clock and
+ordered keys for **that command**. Replace S, D and D+1 by numeric Unix ms.
+Require each hit exactly `{hit:key,nowUnixMs,bytes:0}` with the observed
+key and time. Release with `{clockUnixMs}` except for the one-shot
+`reporter-ready` injection, which adds only `inject` set to the trial
+name. Use the same framing for every control document. No session material,
+fence, extra hit or payload. The `passes:0` predicate at `takeover-acquired`
+describes the required position before the first scheduling pass, not a
+field on the wire. No barrier may reset a timer or extend a watchdog.
 
 `valid-orderings` must accept all four combinations of separate/combined
 fire and start with before/after takeover, the correct three-call

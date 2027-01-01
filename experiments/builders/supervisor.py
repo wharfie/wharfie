@@ -17,10 +17,12 @@ import uuid
 from dispatch import (BUILD, MAX_PACKET, capabilities, check_host_policy, check_kind, decode,
                       encode, identity, job_path, private, unpack)
 from host.placement import PROBE
+from host.timing import Timeline
 from worker import Ledger, qualify, reconcile, regular, require, run, sha
 
 
 LAUNCH_LABEL = 'sh.wharfie.builder.launch'
+INSPECT_WAIT = 4.0
 
 
 class Supervisor:
@@ -94,7 +96,10 @@ class Supervisor:
         return job, packet, receipt, plan
 
     def admit(self, payload):
+        trace = Timeline(self.root, self.project is not None)
+        trace('admit')
         _, _, receipt, plan = self.unpack(payload)
+        trace('validated')
 
         def validate():
             # Called inside reserve's write transaction, after the replay
@@ -110,14 +115,20 @@ class Supervisor:
 
         def persist(db, row):
             db.execute('INSERT INTO payloads(attempt,packet) VALUES(?,?)', (row['attempt'], payload))
+            trace('reserved')
 
-        return self.ledger.reserve(receipt, plan['expires'], persist, validate=validate,
-                                   fence_busy=self.project is not None)
+        row = self.ledger.reserve(receipt, plan['expires'], persist, validate=validate,
+                                  fence_busy=self.project is not None)
+        if 'reserved' in trace.points:
+            trace('admitted')
+            trace.save('admit', row, plan)
+        return row
 
     def inspect(self, key, digest, cancel=False):
         job_path(self.root, key)
         require(re.fullmatch('[0-9a-f]{64}', digest), 'invalid digest')
-        with self.ledger.write():
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE' if cancel else 'BEGIN')
             row = reconcile(self.ledger, key, digest)
             if cancel and row['state'] == 'unknown':
                 # A concurrent SSH upload may still be in flight. Fence it even
@@ -146,6 +157,17 @@ class Supervisor:
                         row['artifact'] = receipt
             return row
 
+    def wait_inspect(self, key, digest):
+        """One bounded v2 exchange. Every read snapshot ends before sleep."""
+        end = time.monotonic() + INSPECT_WAIT
+        while True:
+            row = self.inspect(key, digest)
+            left = end - time.monotonic()
+            if (left <= 0 or row['state'] not in ('queued', 'claimed')
+                    or row['diagnostics']):
+                return row
+            time.sleep(min(.05, left))
+
     def engine(self):
         return subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
                                        text=True, timeout=30).strip()
@@ -154,6 +176,8 @@ class Supervisor:
         return sha(encode([engine, self.placement, attempt, digest, str(source)]))
 
     def execute(self, attempt):
+        trace = Timeline(self.root, self.project is not None)
+        trace('dispatch')
         row = self.db.execute('SELECT packet FROM payloads WHERE attempt=?', (attempt,)).fetchone()
         if not row or not row[0]:
             return
@@ -176,6 +200,7 @@ class Supervisor:
                             (container, engine, attempt))
 
         def emit(event):
+            trace('diagnostic')
             self.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, encode(event)))
 
         def publish(db, winner, evidence):
@@ -198,9 +223,14 @@ class Supervisor:
             db.execute('UPDATE payloads SET artifact=?,receipt=?,expires=? WHERE attempt=?',
                        (data, encode(result), expires, attempt))
 
-        return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
-                   packet=packet, project=self.project, workspace=self.root,
-                   launching=launching, created=created, publish=publish)
+        try:
+            return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
+                       packet=packet, project=self.project, workspace=self.root,
+                       launching=launching, created=created, publish=publish,
+                       timing=trace if trace.directory else None)
+        finally:
+            if 'claimed' in trace.points:
+                trace.save('execute', dict(receipt, attempt=attempt), plan)
 
     def held(self):
         return [dict(row) for row in self.db.execute('''
@@ -321,7 +351,10 @@ class Supervisor:
             if self.project is not None:
                 require(op != 'download' and set(command) - {'attempt'} == {'op', 'submission', 'digest'}
                         and command.get('attempt') is None, 'invalid check control')
-            result = self.inspect(command['submission'], command['digest'], op == 'cancel')
+            if op == 'inspect' and self.project is not None:
+                result = self.wait_inspect(command['submission'], command['digest'])
+            else:
+                result = self.inspect(command['submission'], command['digest'], op == 'cancel')
             if op == 'download':
                 require('artifact' in result and result['attempt'] == command['attempt'],
                         'artifact unavailable')
