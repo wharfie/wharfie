@@ -51,7 +51,7 @@ def fragments(t):
         require(t.observer.writes == [(1, 1), (3, 3), (1, 1)][:n+1]
                 and app.pid in t.observer.live, "fragment-order")
         if app.transport == "file":
-            fd = t.observer.output_file.fileno()
+            fd = t.observer.outputs[app.pid]
             require(os.fstat(fd).st_size == size and len(os.pread(fd, size+1, 0)) == size,
                     "temporary-eof")
         if not t.observer.direct:
@@ -127,7 +127,6 @@ def direct(t):
 
             obs.wait(done, end, "direct-watchdog")
             p.returncode = obs.exits[p.pid]
-            obs.stopped(obs.apps[0], 0)
             if regular:
                 raw = (t.base / "stdout").read_bytes()
         finally:
@@ -194,9 +193,8 @@ def hostile(t):
         cmd = t.command("start")
         t.finish(cmd, expected=2, error="MAPPER")
         m, = t.observer.mappers
-        t.observer.check_stdout(m)
         code = WIRE["mapperFaults"]["trials"][name]["exit"]
-        t.observer.stopped(m, code)
+        t.observer.check_stdout(m, code)
         shutdown(t, m)
         require(not m.scratch.exists() and m.argv[1:] == [str(t.path)], "invalid-mapper")
         t.mapper_count = 1
@@ -218,10 +216,9 @@ def hostile(t):
     result = t.progress(target, until())
     t.interruption = "wire"
     app, = t.observer.apps
-    t.observer.check_stdout(app)
     recipe = WIRE["failures" if failed else "malformed"]
     code = recipe["exit"] if failed else recipe["trials"][name]["exit"]
-    t.observer.stopped(app, code)
+    t.observer.check_stdout(app, code)
     if not failed:
         shutdown(t, app)
     if name == "helper":
@@ -240,7 +237,7 @@ def hostile(t):
         require(t.path.read_bytes() == MANIFEST["files"]["A"]["utf8"].encode()
                 and not t.other.exists() and not t.observer.helpers and not t.observer.cli,
                 "effect-side-effect")
-        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0,
+        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0, stdoutEnded=True,
                writes=1, acceptedBytes=len(expected), exit=code)
     same(result, t.history.inspect(t.authority), "bad-wire-outcome")
     t.mark("inspect-failed" if failed else "inspect-blocked", bytes=len(expected), exit=code)
@@ -306,7 +303,6 @@ def mapper_checks(config):
                     t.mark("check-unchanged")
                 same(t.actions, spec["acceptActions" if accepted else "refuseActions"], "mapper-order")
                 mapper, = t.observer.mappers
-                t.observer.check_stdout(mapper)
                 require(mapper.argv[1:] == suffix, "mapper-argv")
                 elapsed = t.observer.exit_times[mapper.pid] - mapper.at
                 code = t.observer.exits[mapper.pid]
@@ -317,7 +313,7 @@ def mapper_checks(config):
                             "mapper-timeout")
                 else:
                     require(code == (0 if t.history.prefix else 2) and elapsed < 5, "mapper-exit")
-                t.observer.stopped(mapper, code)
+                t.observer.check_stdout(mapper, code)
                 require(not mapper.scratch.exists() and not t.observer.live, "mapper-cleanup")
                 t.note(name, exit=code, elapsedMs=int(elapsed*1000))
                 yield t.trace()

@@ -158,9 +158,9 @@ def unused_arm(receiver):
                        7, 271, 23, 270, 214, 233, 275, 276, 16, 425, 426, 427), check)
 
 
-def unresolved(descriptor, root, rule):
-    # Invalid syntax/consent must precede even a failed descriptor/store lookup.
-    paths = (os.fsencode(descriptor), os.fsencode(root))
+def unresolved(*forbidden, rule):
+    # A failed lookup also counts, even when the root stays byte-identical.
+    paths = tuple(map(os.fsencode, forbidden))
     size = max(map(len, paths))+1
 
     def check(pid, number, args):
@@ -214,6 +214,20 @@ class Launch:
     transport: str
 
 
+def pipe_end(handle):
+    """After shutdown, require EOF even if a live worker kept a writer alias."""
+    fd = os.open(f"/proc/self/fd/{handle}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        require(os.path.samestat(os.fstat(handle), os.fstat(fd)), "stdout-pipe")
+        # Never drain protocol bytes on behalf of a supervisor.
+        require(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)) == bytes(4), "stdout-residual")
+        require(os.read(fd, 1) == b"", "stdout-residual")
+    except BlockingIOError:
+        raise Violation("stdout-open") from None
+    finally:
+        os.close(fd)
+
+
 class Observer:
     def __init__(self, handler, witness, digest):
         require(libc.prctl(36, 1, 0, 0, 0) == 0, "subreaper")
@@ -240,7 +254,7 @@ class Observer:
         self.mappers = []
         self.racers = {}
         self.mapped = {}
-        self.mapper_files = {}
+        self.outputs = {}
         self.parents = {}
         self.helpers = []
         self.cli = []
@@ -252,7 +266,6 @@ class Observer:
         self.writing = {}
         self.writes = []
         self.first_write = {}
-        self.output_file = None
         self.watch_input = False
         self.input_fd = None
 
@@ -261,16 +274,19 @@ class Observer:
                 and self.wire_role is None, "stdout-recipe")
         self.wire_role, self.expected_stdout = role, raw
 
-    def check_stdout(self, app):
+    def check_stdout(self, app, code=0):
+        self.stopped(app, code)
         require(self.writers == {app.pid} and app.pid in self.exits
                 and not self.writing and self.written == len(self.expected_stdout), "stdout-eof")
-        if self.output_file:
-            self.final_file(self.output_file, self.expected_stdout)
+        self.final_output(app, self.expected_stdout)
 
-    @staticmethod
-    def final_file(output, expected):
-        require(os.fstat(output.fileno()).st_size == len(expected)
-                and os.pread(output.fileno(), len(expected)+1, 0) == expected, "final-file")
+    def final_output(self, app, expected):
+        fd = self.outputs[app.pid]
+        if app.transport == "pipe":
+            pipe_end(fd)
+        else:
+            require(os.fstat(fd).st_size == len(expected)
+                    and os.pread(fd, len(expected)+1, 0) == expected, "final-file")
 
     def mapped_by(self, command, path, code=0):
         children = [m for m in self.mappers if self.caller(m.pid) == command.proc.pid]
@@ -280,9 +296,7 @@ class Observer:
         self.stopped(mapper, code)
         if mapper.pid in self.mapped:
             require(self.mapped[mapper.pid] == b"", "mapper-reply")
-            if mapper.pid in self.mapper_files:
-                self.final_file(self.mapper_files[mapper.pid], packed(dict(
-                    processVersion=1, input=dict(path=str(path)))))
+            self.final_output(mapper, packed(dict(processVersion=1, input=dict(path=str(path)))))
 
     def check_no_reply(self, app, start):
         # The witness consumes exactly one start. Inspect residual bytes only
@@ -386,9 +400,6 @@ class Observer:
                 require(argv[1:] == [path], "mapper-argv")
                 self.mapped[pid] = packed(dict(processVersion=1, input=dict(path=path)))
                 self.writers.add(pid)
-                if transport == "file":
-                    self.mapper_files[pid] = (proc / "fd/1").open("rb", buffering=0)
-                    require(os.fstat(self.mapper_files[pid].fileno()).st_size == 0, "initial-output")
         require(settings == expected and len(env) == len(expected), "handler-env")
         require(sorted(p.name for p in (proc / "fd").iterdir()) == ["0", "1", "2"]
                 and os.readlink(proc / "fd/2") == "/dev/null", "handler-fds")
@@ -402,10 +413,13 @@ class Observer:
             require(stat.S_ISFIFO(kind) or stat.S_ISREG(kind), "host-channel")
         if mode == self.wire_role and not self.writers:
             self.writers.add(pid)
+        if pid in self.writers:
+            # Pin the pipe inode without holding either endpoint open while
+            # the engine works. Retain regular files across scratch unlink.
+            flags = os.O_PATH if transport == "pipe" else os.O_RDONLY
+            self.outputs[pid] = os.open(proc / "fd/1", flags | os.O_CLOEXEC)
             if transport == "file":
-                # The guard can unlink its scratch before the next inspection.
-                self.output_file = (proc / "fd/1").open("rb", buffering=0)
-                require(os.fstat(self.output_file.fileno()).st_size == 0, "initial-output")
+                require(os.fstat(self.outputs[pid]).st_size == 0, "initial-output")
 
     def event(self, pid, status):
         if not os.WIFSTOPPED(status):
@@ -550,10 +564,9 @@ class Observer:
     def close(self):
         # Cleanup after a failed assertion never counts as an observed exit.
         self.pending_dispatch = None
-        for file in self.mapper_files.values():
-            file.close()
-        if self.output_file is not None:
-            self.output_file.close()
+        for fd in self.outputs.values():
+            os.close(fd)
+        self.outputs.clear()
         if self.input_fd is not None:
             os.close(self.input_fd)
             self.input_fd = None

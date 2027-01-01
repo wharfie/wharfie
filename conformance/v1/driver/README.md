@@ -101,6 +101,10 @@ and observes the locked native writer's fd 1 writes on wire probes. At
 syscall exit it compares the accepted part of each test output buffer
 directly against the independent recipe. Both `effect-request` and
 `effect-request-failed` require one accepted write of the entire pair.
+For pipe stdout an `O_PATH` handle pins the inode without keeping a
+reader or writer open. After group exit the observer checks for residual
+bytes and requires EOF; a retained writer fails even if the leader exited.
+For file stdout it compares the final size and bytes after shutdown.
 The driver checks the input channel after both sides exit for any additional
 host bytes. Inherited Linux syscall-entry filters cover the worker and
 descendants; incomplete stops fail the exercise.
@@ -122,5 +126,8 @@ interrupted drain and live/dead owner watchdogs. `boundaries.py`, `wire.py`,
 `probes.py` and `roots.py` drive admission, launch, corruption and ownership
 probes. `peer.py` is a synthetic command executable with its own
 serialization and transitions; it imports none of the judge.
+Negative controls include a read-only store lookup before a stage refusal
+and a live guard reporting preparation only after a claim. Preparation
+must preserve the original READY decision through either failure.
 See [ENGINE.md](ENGINE.md) for staging, test-only seams and gate inputs.
 A process kill tests recovery from process death, not a power cut.

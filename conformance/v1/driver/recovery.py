@@ -12,10 +12,17 @@ from trial import HISTORY, NEGATIVE, auth, contents, fresh
 
 def preparation(t, change):
     t.admit()
+    ready = t.stable()
+    journals = contents(t.witness)
     worker = t.acquire(cuts=[t.cut("prepared", t.epoch + 1)])
     t.hit(worker)
     guard = t.observer.prepared(worker)
-    t.inspect()
+    # The first post-ACK read might already include an illicit claim.
+    # Only acquisition may distinguish this cut from the offline receipt.
+    prepared = t.snapshot()
+    same(prepared, dict(ready, authority=prepared["authority"]), "preparation-ready")
+    t.check(t.authority, HISTORY[:1], [t.admission], snapshot=prepared)
+    t.inspect(before=prepared)
     require(t.observer.prepared(worker) == guard, "prepared-guard")
     if change:
         handler = t.stage / "handler"
@@ -35,7 +42,8 @@ def preparation(t, change):
         t.stop(worker, 6, "IO")
         t.mark("io-exit")
     require(guard in t.observer.exits, "prepared-guard-exit")
-    t.inspect()
+    same(t.inspect(), prepared, "preparation-ready")
+    require(contents(t.witness) == journals, "preparation-journal")
     t.mark("inspect-ready", exit=6)
 
 

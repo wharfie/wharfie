@@ -94,6 +94,8 @@ if Path(sys.argv[0]).name == "probe" and sys.argv[1:] in (["canonical"], ["decod
 
 def reject_untrusted():
     raw = descriptor.read_bytes()
+    if FAULT == "premature-store":
+        root.exists()
     if hashlib.sha256(raw).hexdigest() != os.environ["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"]:
         sys.exit(integrity())
     try:
@@ -595,7 +597,7 @@ def perform(epoch, session, i, firing=None, poll=None):
     pipe = guard_process.stdin
     if guard_process.stdout.read(1) != b"P":
         sys.exit(1)
-    fault = barrier("prepared", load()["runs"][0], epoch)
+    fault = None if FAULT == "early-claim" else barrier("prepared", load()["runs"][0], epoch)
     if fault == "IO" or sha(Path(handler).read_bytes()) != spec["payloads"]["handler"]["sha256"]:
         pipe.close()
         guard_process.wait(timeout=5)
@@ -628,6 +630,11 @@ def perform(epoch, session, i, firing=None, poll=None):
             append(db, i, "STARTED", claim, merge=True)
             cursor(db, i, "STARTED")
     if firing is None:
+        if FAULT == "early-claim":
+            fault = barrier("prepared", run, epoch)
+            pipe.close()
+            guard_process.wait(timeout=5)
+            fail(6, fault or "INTEGRITY")
         barrier("claimed", run, epoch, aid)
         if FAULT == "early-verify" and i == 2:
             # Let the app execute after CLAIMED but before durable STARTED.

@@ -86,7 +86,7 @@ def consent_checks(config):
                     before = contents(t.root), contents(t.witness), len(t.observer.execs)
                     t.call("output", argv=argv, expected=2, error="CONSENT",
                            overrides={"WHARFIE_PORTABLE_DESCRIPTOR": str(descriptor)},
-                           audit=unresolved(descriptor, t.root, "consent-resolution"), caller_observes=True)
+                           audit=unresolved(descriptor, t.root, rule="consent-resolution"), caller_observes=True)
                     require(before == (contents(t.root), contents(t.witness), len(t.observer.execs)-1),
                             "consent-before-read")
                     same(t.stable() if present else t.check(), snapshot, "consent-mutation")

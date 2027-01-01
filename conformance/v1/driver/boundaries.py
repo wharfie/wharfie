@@ -171,7 +171,9 @@ def inspect_stage(t, raw, code, reason):
             bytes=len(raw), sha256=sha(raw), pin=t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"],
             handler=measured(handler)))
         count = len(t.observer.execs)
-        cmd = t.command("inspect")
+        # Only a valid stage can reach the lookup that returns NOT_FOUND.
+        audit = None if code == 3 else unresolved(t.root, rule="descriptor-store")
+        cmd = t.command("inspect", audit=audit)
         t.finish(cmd, expected=code, error=reason)
         if ordered:
             t.mark("inspect")
@@ -197,7 +199,7 @@ def usage_checks(config):
             before = t.check(), contents(t.root), contents(t.witness)
             tokens = dict(N=t.ids.name, P=str(t.path))
             t.call("usage", argv=[tokens.get(a, a) for a in args], expected=2, error=probes["refusal"],
-                   audit=unresolved(t.descriptor, t.root, "usage-resolution"))
+                   audit=unresolved(t.descriptor, t.root, rule="usage-resolution"))
             t.mark("invoke", exit=2)
             require((t.check(), contents(t.root), contents(t.witness)) == before
                     and not t.observer.cli, "usage-mutation")

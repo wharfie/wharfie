@@ -13,10 +13,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from boundaries import admission, codec_inputs, private_codec, race as admit_race
+from boundaries import admission, codec_inputs, inspect_stage, private_codec, race as admit_race
 from contract import TRIALS, Violation, canonical, identity, matrix, packed
 from probes import IDENTITY, consent_checks, extra_rows, mutation, retained_link, vector_trial
-from processes import syscall_stop, until
+from processes import pipe_end, syscall_stop, until
 from recovery import delayed_reporter, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
@@ -129,10 +129,31 @@ class Judge(unittest.TestCase):
                 with self.assertRaisesRegex(Violation, "^syscall-header-short$"):
                     syscall_stop(1, audit)
 
+    def test_pipe_end_requires_the_last_writer_to_close(self):
+        reader, writer = os.pipe()
+        handle = os.open(f"/proc/self/fd/{writer}", os.O_PATH | os.O_CLOEXEC)
+        self.addCleanup(os.close, handle)
+        with os.fdopen(reader, "rb") as engine, os.fdopen(os.dup(writer), "wb"):
+            with os.fdopen(writer, "wb") as leader:
+                leader.write(b"reply")
+            with self.assertRaisesRegex(Violation, "^stdout-residual$"):
+                pipe_end(handle)
+            self.assertEqual(engine.read(5), b"reply")
+            with self.assertRaisesRegex(Violation, "^stdout-open$"):
+                pipe_end(handle)
+        pipe_end(handle)
+
     def test_early_resolution_despite_consent_refusal(self):
         with peer(options, "premature-resolution") as cfg:
             with self.assertRaisesRegex(Violation, "^consent-resolution$"):
                 next(consent_checks(cfg))
+
+    def test_integrity_before_store_lookup(self):
+        with peer(options, "premature-store") as cfg:
+            for trial in ("changed-handler", "stale-pin"):
+                with self.subTest(trial=trial), self.assertRaisesRegex(Violation, "^descriptor-store$"):
+                    with fresh(cfg, "descriptor-01", trial) as t:
+                        inspect_stage(t, None, 6, "INTEGRITY")
 
     def test_physical_cuts_precede_application_code(self):
         for fault, rule in [("no-receipt", "dispatch-before-ack"), ("real-stop", "unexpected-stop"),
@@ -141,9 +162,11 @@ class Judge(unittest.TestCase):
                 with self.assertRaisesRegex(Violation, f"^{rule}$"):
                     with fresh(cfg, "timer-replay-01", "before" if fault == "uncleaned" else "due") as t:
                         success(t, collect=fault == "uncleaned")
-        with peer(options, "no-guard") as cfg, self.assertRaisesRegex(Violation, "^prepared-guard$"):
-            with fresh(cfg, "pre-start-01", "prepare") as t:
-                preparation(t, False)
+        for fault, rule in [("no-guard", "prepared-guard"), ("early-claim", "preparation-ready")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(cfg, "pre-start-01", "prepare") as t:
+                        preparation(t, False)
 
     def test_interrupted_delivery_is_exact(self):
         for name, cut in [("before-delivery", "released"), ("mid-header", "mid-header")]:
