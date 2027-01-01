@@ -95,7 +95,18 @@ impl Authority {
         } else {
             self.session.as_deref()
         };
-        self.replace(db, mode, session, false)
+        self.replace(db, mode, session, false)?;
+        if mode == "DRAINING" {
+            // Two drainers (or a signal and a drainer) can target the very
+            // same worker. Its session identifies the release, not which
+            // caller won RUNNING -> DRAINING. Seal that CAS separately.
+            let (epoch, digest) = self.release_key()?;
+            db.execute(
+                "INSERT INTO drain_requests(epoch,session_digest,nonce) VALUES(?1,?2,?3)",
+                (epoch, digest, nonce(db)?),
+            )?;
+        }
+        Ok(())
     }
 
     fn release_key(&self) -> Result<(i64, String)> {
@@ -103,10 +114,34 @@ impl Authority {
         Ok((self.row.epoch, codec::sha(session.as_bytes())))
     }
 
-    fn released(&self, db: &Connection) -> Result<bool> {
+    fn drain_nonce(&self, db: &Connection) -> Result<Option<String>> {
         Ok(db
+            .query_row(
+                "SELECT nonce FROM drain_requests WHERE epoch=?1 AND session_digest=?2",
+                self.release_key()?,
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn draining(&self, state: &Self) -> bool {
+        state.row.epoch == self.row.epoch
+            && state.session == self.session
+            && state.row.mode == "DRAINING"
+    }
+
+    fn released(&self, db: &Connection, state: &Self) -> Result<bool> {
+        let released = db
             .prepare("SELECT 1 FROM worker_releases WHERE epoch=?1 AND session_digest=?2")?
-            .exists(self.release_key()?)?)
+            .exists(self.release_key()?)?;
+        if released {
+            ensure!(
+                state.row.epoch > self.row.epoch
+                    || (state.row.epoch == self.row.epoch && state.row.is_idle()),
+                Refusal::Integrity
+            );
+        }
+        Ok(released)
     }
 
     fn replace(
@@ -135,9 +170,8 @@ impl Authority {
 }
 
 // On an ambiguous COMMIT never repeat a mutation or release an application
-// on the strength of an in-memory claim. End any still-open transaction,
-// then compare the durable session and the exact sealed decision. Acquisition
-// and drain are themselves CAS decisions on the authority row.
+// on the strength of an in-memory claim. Compare the durable session and
+// the exact sealed decision in one fresh snapshot.
 fn commit(tx: rusqlite::Transaction<'_>, id: &Identity, head: Option<&History>) -> Result<()> {
     commit_checked(tx, id, head, None)
 }
@@ -149,20 +183,66 @@ fn commit_checked(
     draining: Option<&Authority>,
 ) -> Result<()> {
     let expected = Authority::read(&tx, id)?;
-    if tx.execute_batch("COMMIT").is_err() {
+    let request = match draining {
+        Some(owner) if owner.row.mode == "RUNNING" => {
+            ensure!(owner.draining(&expected), Refusal::Integrity);
+            Some(owner.drain_nonce(&tx)?.context(Refusal::Integrity)?)
+        }
+        Some(worker) => {
+            ensure!(
+                worker.row.mode == "DRAINING"
+                    && expected.row.epoch == worker.row.epoch
+                    && expected.row.is_idle()
+                    && worker.released(&tx, &expected)?,
+                Refusal::Integrity
+            );
+            None
+        }
+        None => None,
+    };
+    if let Err(error) = tx.execute_batch("COMMIT") {
         if !tx.is_autocommit() {
-            tx.execute_batch("ROLLBACK")?;
+            // BUSY can leave the transaction open. Once we abort it, no
+            // subsequent writer's decision can make this COMMIT succeed.
+            tx.rollback().context(Refusal::Io)?;
+            return Err(error).context(Refusal::Io);
         }
         let read = tx.unchecked_transaction()?;
         if let Some(owner) = draining {
-            root::check(&read, id)?;
-            if owner.released(&read)? {
-                return Ok(());
-            }
-            ensure!(!expected.row.is_idle(), Refusal::Io);
+            return confirm_drain(&read, id, owner, request.as_deref());
         }
         confirm(&read, id, &expected, head)?;
     }
+    Ok(())
+}
+
+// A drainer needs its own request receipt; a releasing worker needs the
+// release of its exact predecessor session, since IDLE clears the session.
+fn confirm_drain(
+    db: &Connection,
+    id: &Identity,
+    owner: &Authority,
+    request: Option<&str>,
+) -> Result<()> {
+    let state = Authority::read(db, id)?;
+    if let Some(nonce) = request {
+        ensure!(&state != owner, Refusal::Io);
+        ensure!(
+            owner.drain_nonce(db)?.as_deref() == Some(nonce),
+            Refusal::Stale
+        );
+    }
+    // A later acquisition does not undo a release. Without that fact,
+    // though, takeover fenced this worker before it could release.
+    if owner.released(db, &state)? {
+        return Ok(());
+    }
+    ensure!(
+        state.row.epoch == owner.row.epoch
+            && (state.row.is_idle() || state.session == owner.session),
+        Refusal::Stale
+    );
+    ensure!(request.is_some() && owner.draining(&state), Refusal::Io);
     Ok(())
 }
 
@@ -317,19 +397,10 @@ pub(crate) fn drain(db: &mut Ledger, epoch: i64) -> Result<()> {
         let state = Authority::read(&tx, &db.1)?;
         // The IDLE interval can be shorter than one poll. The matching
         // worker's release survives any number of subsequent acquisitions.
-        if owner.released(&tx)? {
-            ensure!(
-                state.row.epoch > epoch || (state.row.epoch == epoch && state.row.is_idle()),
-                Refusal::Integrity
-            );
+        if owner.released(&tx, &state)? {
             return Ok(());
         }
-        ensure!(
-            state.row.epoch == epoch
-                && state.session == owner.session
-                && state.row.mode == "DRAINING",
-            Refusal::Stale
-        );
+        ensure!(owner.draining(&state), Refusal::Stale);
         drop(tx);
         ensure!(start.elapsed() < Duration::from_secs(75), Refusal::Io);
         thread::sleep(Duration::from_millis(10));

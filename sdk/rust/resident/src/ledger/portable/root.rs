@@ -15,8 +15,10 @@ use std::{
 
 const VERSION: &str = "rust-portable-1";
 const WAIT: Duration = Duration::from_secs(5);
+// Earlier draft databases cannot prove which drainer won. Reject them
+// during the read-only ownership check rather than inventing receipts.
 const SCHEMA_EXTENSION: &str = "
-    PRAGMA user_version=101;
+    PRAGMA user_version=102;
     PRAGMA application_id=1464881744;
     CREATE TABLE binding(
         slot INTEGER PRIMARY KEY CHECK(slot=1), identity TEXT NOT NULL
@@ -25,6 +27,11 @@ const SCHEMA_EXTENSION: &str = "
         (mode='IDLE' AND session IS NULL) OR
         (mode!='IDLE' AND session IS NOT NULL AND length(session)=32
          AND session NOT GLOB '*[^0-9a-f]*'));
+    CREATE TABLE drain_requests(
+        epoch INTEGER PRIMARY KEY CHECK(epoch>0),
+        session_digest TEXT NOT NULL CHECK(length(session_digest)=64),
+        nonce TEXT NOT NULL CHECK(length(nonce)=32)
+    ) STRICT;
     CREATE TABLE worker_releases(
         epoch INTEGER PRIMARY KEY CHECK(epoch>0),
         session_digest TEXT NOT NULL CHECK(length(session_digest)=64)
@@ -114,20 +121,22 @@ fn schema(db: &Connection) -> Result<String> {
     Ok(codec::sha(sql.as_bytes()))
 }
 
-fn check_file(meta: &fs::Metadata) -> Result<()> {
+// Both fstat and the no-follow path lookup can sample the inode just
+// after unlink. Only a private, owned, regular file can count as deleted.
+fn linked_file(meta: &fs::Metadata) -> Result<bool> {
     ensure!(
         meta.is_file()
-            && meta.nlink() == 1
+            && meta.nlink() <= 1
             && meta.uid() == rustix::process::geteuid().as_raw()
             && meta.mode() & 0o077 == 0,
         Refusal::Store
     );
-    Ok(())
+    Ok(meta.nlink() == 1)
 }
 
 fn regular(path: &Path) -> Result<File> {
     let file = stage::open(path)?;
-    check_file(&file.metadata()?)?;
+    ensure!(linked_file(&file.metadata()?)?, Refusal::Store);
     Ok(file)
 }
 
@@ -142,24 +151,38 @@ fn fresh_journal(path: &Path, mut opened: Result<File>) -> Result<Option<File>> 
     loop {
         match opened {
             Ok(file) => {
-                let meta = file.metadata()?;
-                if meta.nlink() != 0 {
-                    check_file(&meta)?;
+                if linked_file(&file.metadata()?)? {
                     return Ok(Some(file));
                 }
-                ensure!(meta.is_file() && meta.mode() & 0o077 == 0, Refusal::Store);
             }
             Err(e) if missing(&e) => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                // A socket, for example, fails open with ENXIO before
+                // fstat. Reject invalid membership, but preserve the open
+                // error for unavailable storage. Never retry this failure.
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    linked_file(&meta)?;
+                }
+                return Err(e);
+            }
         }
-        match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(meta) => check_file(&meta)?,
+        if !retry_journal(fs::symlink_metadata(path), start.elapsed())? {
+            return Ok(None);
         }
-        ensure!(start.elapsed() < WAIT, Refusal::Io);
         opened = stage::open(path);
     }
+}
+
+// Only a missing name confirms absence. Reopen a replacement (one link)
+// or re-observe another unlink (zero links) under the original deadline.
+fn retry_journal(observed: io::Result<fs::Metadata>, elapsed: Duration) -> Result<bool> {
+    let meta = match observed {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    linked_file(&meta)?;
+    ensure!(elapsed < WAIT, Refusal::Io);
+    Ok(true)
 }
 
 fn missing(error: &anyhow::Error) -> bool {
@@ -314,7 +337,8 @@ fn preview_rollback(dir: &Path, id: &Identity, record: &Value) -> Result<bool> {
 fn bound(db: &Connection, id: &Identity) -> Result<()> {
     let matches: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM binding, pragma_application_id, pragma_user_version
-         WHERE application_id=1464881744 AND user_version=101 AND identity=?1 AND slot=1
+         WHERE application_id=1464881744 AND user_version=102 AND identity=?1 AND slot=1
+         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='drain_requests')
          AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_releases'))",
         [identity(id).to_string()],
         |r| r.get(0),
@@ -421,10 +445,10 @@ fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_republished_journal_must_be_opened_and_checked_afresh() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir()?;
         let (_, store, _) = active_store(root.path())?;
         let path = directory(root.path()).join("ledger-journal");
@@ -435,6 +459,12 @@ mod tests {
         let old = stage::open(&path)?;
         store.0.execute_batch("ROLLBACK")?;
         assert_eq!(old.metadata()?.nlink(), 0);
+        // Feed the inode of a real deletion to the path-lookup branch too.
+        assert!(retry_journal(old.metadata(), Duration::ZERO)?);
+        let timeout = retry_journal(old.metadata(), WAIT).unwrap_err();
+        let refusal = timeout.downcast_ref::<Refusal>();
+        assert!(matches!(refusal, Some(Refusal::Io)));
+        let unlinked = old.try_clone()?;
         let absent = stage::open(&path);
         assert!(absent.as_ref().is_err_and(missing));
         store.0.execute_batch(begin)?;
@@ -444,7 +474,46 @@ mod tests {
             let reopened = fresh_journal(&path, observed)?.unwrap();
             assert_eq!(reopened.metadata()?.ino(), current);
         }
+        // An open failure on a valid replacement is neither proof of
+        // deletion nor proof of a foreign object, even for ENXIO.
+        for errno in [libc::EIO, libc::ENXIO] {
+            let failed = Err(io::Error::from_raw_os_error(errno).into());
+            let error = probe_error(fresh_journal(&path, failed).unwrap_err());
+            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        }
+        unlinked.set_permissions(fs::Permissions::from_mode(0o644))?;
+        for error in [
+            retry_journal(unlinked.metadata(), Duration::ZERO).unwrap_err(),
+            fresh_journal(&path, Ok(unlinked)).unwrap_err(),
+        ] {
+            let refusal = error.downcast_ref::<Refusal>();
+            assert!(matches!(refusal, Some(Refusal::Store)));
+        }
         store.0.execute_batch("ROLLBACK")?;
+        assert!(journal(&path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_rollback_loop_can_unlink_during_either_journal_lookup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, store, _) = active_store(root.path())?;
+        let path = directory(root.path()).join("ledger-journal");
+        let ledger = path.with_file_name("ledger");
+        fs::set_permissions(ledger, fs::Permissions::from_mode(0o600))?;
+        thread::scope(|scope| -> Result<()> {
+            let reader = scope.spawn(|| -> Result<()> {
+                for _ in 0..4096 {
+                    drop(journal(&path)?);
+                }
+                Ok(())
+            });
+            let churn = "BEGIN IMMEDIATE; UPDATE authority SET epoch=epoch+1; ROLLBACK";
+            for _ in 0..256 {
+                store.0.execute_batch(churn)?;
+            }
+            reader.join().unwrap()
+        })?;
         assert!(journal(&path)?.is_none());
         Ok(())
     }
@@ -473,6 +542,136 @@ mod tests {
         let active = Authority::read(&tx, &d.id)?.acquire(&tx)?;
         commit(tx, &d.id, None)?;
         Ok((d, store, active))
+    }
+
+    fn assert_busy_abort(error: anyhow::Error) {
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+    }
+
+    fn stage_release(tx: &Connection, worker: &Authority) -> Result<()> {
+        worker.transition(tx, "IDLE")?;
+        tx.execute(
+            "INSERT INTO worker_releases(epoch,session_digest) VALUES(?1,?2)",
+            worker.release_key()?,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_drain_cannot_borrow_a_competitors_transition_or_release() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+        let read = peer.transaction()?;
+        assert!(Authority::read(&read, &d.id)? == active);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        active.transition(&tx, "DRAINING")?;
+        let lost = active.drain_nonce(&tx)?.unwrap();
+        assert_busy_abort(commit_checked(tx, &d.id, None, Some(&active)).unwrap_err());
+        assert!(store.0.is_autocommit());
+        assert!(Authority::read(&store.0, &d.id)? == active);
+        assert!(active.drain_nonce(&store.0)?.is_none());
+        let error = confirm_drain(&read, &d.id, &active, Some(&lost)).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+        drop(read);
+
+        // A second connection now wins the identical CAS. Challenge the
+        // ambiguous-outcome path with both callers' actual transaction IDs.
+        let tx = peer.transaction_with_behavior(Immediate)?;
+        active.transition(&tx, "DRAINING")?;
+        let winner = active.drain_nonce(&tx)?.unwrap();
+        let worker = Authority::read(&tx, &d.id)?;
+        commit_checked(tx, &d.id, None, Some(&active))?;
+        let check = || -> Result<()> {
+            let read = store.0.unchecked_transaction()?;
+            confirm_drain(&read, &d.id, &active, Some(&winner))?;
+            let error = confirm_drain(&read, &d.id, &active, Some(&lost)).unwrap_err();
+            let refusal = error.downcast_ref::<Refusal>();
+            assert!(matches!(refusal, Some(Refusal::Stale)));
+            Ok(())
+        };
+        check()?;
+        let tx = peer.transaction_with_behavior(Immediate)?;
+        stage_release(&tx, &worker)?;
+        commit_checked(tx, &d.id, None, Some(&worker))?;
+        check()
+    }
+
+    #[test]
+    fn ambiguous_release_distinguishes_takeover_from_acquisition_after_idle() -> Result<()> {
+        for takeover in [false, true] {
+            let root = tempfile::tempdir()?;
+            let (d, mut store, active) = active_store(root.path())?;
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            active.transition(&tx, "DRAINING")?;
+            let request = active.drain_nonce(&tx)?.unwrap();
+            let worker = Authority::read(&tx, &d.id)?;
+            commit_checked(tx, &d.id, None, Some(&active))?;
+            let mut peer = Connection::open(directory(root.path()).join("ledger"))?;
+            let read = peer.transaction()?;
+            let error = confirm_drain(&read, &d.id, &worker, None).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+            let tx = store.0.transaction_with_behavior(Immediate)?;
+            stage_release(&tx, &worker)?;
+            if takeover {
+                assert_busy_abort(commit_checked(tx, &d.id, None, Some(&worker)).unwrap_err());
+                drop(read);
+            } else {
+                drop(read);
+                commit_checked(tx, &d.id, None, Some(&worker))?;
+            }
+
+            let tx = peer.transaction_with_behavior(Immediate)?;
+            let prior = Authority::read(&tx, &d.id)?;
+            let mut other = worker.clone();
+            other.session = Some(nonce(&tx)?);
+            if takeover {
+                assert!(prior == worker);
+            } else {
+                assert!(prior.row.is_idle());
+                confirm_drain(&tx, &d.id, &worker, None)?;
+                assert!(confirm_drain(&tx, &d.id, &other, None).is_err());
+            }
+            let next = prior.acquire(&tx)?;
+            commit(tx, &d.id, None)?;
+            let check = || -> Result<()> {
+                let read = store.0.unchecked_transaction()?;
+                let error = confirm_drain(&read, &d.id, &other, None).unwrap_err();
+                let refusal = error.downcast_ref::<Refusal>();
+                assert!(matches!(refusal, Some(Refusal::Stale)));
+                for result in [
+                    confirm_drain(&read, &d.id, &worker, None),
+                    confirm_drain(&read, &d.id, &active, Some(&request)),
+                ] {
+                    if takeover {
+                        let error = result.unwrap_err();
+                        let refusal = error.downcast_ref::<Refusal>();
+                        assert!(matches!(refusal, Some(Refusal::Stale)));
+                    } else {
+                        result?;
+                    }
+                }
+                Ok(())
+            };
+            check()?;
+            // Even the successor's own IDLE receipt proves nothing about
+            // the previous session if it was directly replaced.
+            let tx = peer.transaction_with_behavior(Immediate)?;
+            next.transition(&tx, "DRAINING")?;
+            commit_checked(tx, &d.id, None, Some(&next))?;
+            let tx = peer.transaction_with_behavior(Immediate)?;
+            let later = Authority::read(&tx, &d.id)?;
+            stage_release(&tx, &later)?;
+            commit_checked(tx, &d.id, None, Some(&later))?;
+            check()?;
+        }
+        Ok(())
     }
 
     #[test]
