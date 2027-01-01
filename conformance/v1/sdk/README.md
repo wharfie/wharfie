@@ -41,8 +41,8 @@ and the direct `sdk/` files ending in `.md`, `.py`, `.json`, `.raw` plus
 framing. The second must match the 32-member M1 case bundle:
 `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`. Review
 changes before updating either pin. [CI](../../../.github/workflows/portable-sdk-kit.yml)
-checks out the exact candidate. All **160** [declaration](scenarios.py) and
-[process](probes.py) cases run before the [98 named mutants](controls.py)
+checks out the exact candidate. All **191** [declaration](scenarios.py) and
+[process](probes.py) cases run before the [107 named mutants](controls.py)
 and two additional valid padding peers. Only `self-test` stages private Python
 scripts with the judge's interpreter. Each mutant needs a passing counterpart,
 the named rejection **and** evidence of the specific fault: actual wait
@@ -51,6 +51,8 @@ good echo is distinct from exit 9. Timeouts never count.
 
 The [external check](external.py) repeats the same ordered inventory on
 the native fixtures, once dynamically linked and once statically linked.
+Build each role in a separate directory with the same [fixture decoder](native/json.go).
+Only the handler includes activity initialization. The judge has its own decoder.
 Use `readelf` to check both allowed glibc paths against actual `PT_INTERP`
 segments, one per role, and their absence in both static files. Nine refusals cover
 three altered pins, a reused path, identical bytes, and a script and
@@ -81,7 +83,12 @@ never private paths, frames, journals, fences or process diagnostics.
    unsupported declarations with empty stdout and exit **64**, including
    `workloads.fresh` referring to `capture` or `check`, unknown fields,
    invalid bindings, zero delay/timeout, repeated step IDs, forward/self
-   selectors and a 65th step. Require an object with 1–64 workflows.
+   selectors and a 65th step. Require an object with 1–64 workflows;
+   compare a complete 64-workflow declaration before rejecting 65.
+   Validate `delayMs` and local `timeoutMs` as positive safe integers.
+   Send the original tokens: `1.0` must become 1, but `1.0000000000000001`
+   must fail before rounding. Reject fractions, negatives, nulls, booleans,
+   strings and unsafe integers. Accept the exact safe maximum.
    Refuse malformed plans, steps and selectors, including nulls, wrong
    field types and unknown siblings at each level. Local steps extend the M1 shapes only with
    `{id,kind:"signal"}` and optional positive integer activity `timeoutMs`.
@@ -153,7 +160,10 @@ a real fenced STARTED before process launch requires the engine tests.
    length from the prefix alone. Normally stdin stays open through exit.
    In `echo-eof`, the complete start and clean EOF are present at launch:
    enter once and echo normally. EOF alone is neither a cancel nor a
-   partial frame. EOF within a declared frame is a truncation.
+   partial frame. EOF within a declared frame is a truncation, even if
+   only a trailing space is missing and the received JSON is complete.
+   Check the positive integer `deadlineUnixMs` constraint separately from
+   the number codec, including zero, fractions and non-numbers.
 
 ## Activity answers
 
@@ -208,7 +218,8 @@ in nested details or keys. Compare decoded strings including JSON escapes.
 * Invalid control confers no cancellation grace. After `ready`, require
   `protocol-failed` at sequence 2, exit **0**, no cleanup and the **last
   terminal byte strictly before expiry**. Exercise duplicate decoded
-  keys, invalid UTF-8, a second JSON value, a rounded decimal, array
+  keys, wrong protocol, wrong or boolean version, an unknown envelope field
+  independently of a reason sibling, invalid UTF-8, a second JSON value, a rounded decimal, array
   `details`, and a truncated body (valid JSON missing a declared trailing
   space, then EOF), as well as foreign, repeated or extra control, zero
   length, effect traffic and duplicate and distinct second starts. The

@@ -26,6 +26,10 @@ MUTANTS = {
     "literal-over": ("literal-depth-65", "compiler-refusal", 0),
     "forward": ("plan-forward", "compiler-refusal", 0),
     "timeout": ("local-timeout", "compiler-refusal", 0),
+    "workflow-cap": ("workflow-64", "compiler-exit", REFUSAL),
+    "activity-sibling": ("plan-unknown-activity", "compiler-refusal", 0),
+    "declaration-round": ("delayMs-rounded", "compiler-refusal", 0),
+    "delay-fraction": ("delayMs-fraction", "compiler-refusal", 0),
     "drop-workloads": ("workload-activity", "compiler-refusal", 0),
     "panic-compiler": ("reject-unknown", "compiler-refusal", 2),
     "early-init": ("mapper", "early-init", 0),
@@ -63,6 +67,8 @@ MUTANTS = {
     "round": ("invalid-rounded", "entry-on-invalid", 0),
     "envelope": ("duplicate-envelope", "entry-on-invalid", 0),
     "trailing-value": ("two-values", "entry-on-invalid", 0),
+    "start-truncated": ("short-valid-start", "entry-on-invalid", 0),
+    "zero-deadline": ("bad-deadline-zero", "entry-on-invalid", 0),
     "cancel-first": ("cancel-first", "invalid-start", 0),
     "panic-exit": ("invalid-underflow", "invalid-start", 2),
     "order": ("order", "canonical-value", 0),
@@ -103,6 +109,9 @@ MUTANTS = {
     "control-rounded": ("cancel-rounded", "bad-interruption", 0),
     "control-truncated": ("cancel-truncated", "bad-interruption", 0),
     "control-array": ("cancel-details-array", "bad-interruption", 0),
+    "control-sibling": ("cancel-sibling", "bad-interruption", 0),
+    "control-protocol": ("cancel-protocol", "bad-interruption", 0),
+    "control-version": ("cancel-version", "bad-interruption", 0),
     "control-json-exit": ("cancel-utf8", "activity-exit", REFUSAL),
     "control-panic": ("cancel-truncated", "activity-exit", 2),
     "control-refusal": ("cancel-extra", "activity-exit", REFUSAL),
@@ -132,7 +141,7 @@ def verify(candidate, fault, code):
     elif fault == "stat":
         require(not raw and job.mapping == (b"alpha", b"bravo", None), "control-deleted")
         print("evidence", fault, "verified-mappings", len(job.mapping) - 1, "deleted")
-    elif fault in ("panic-compiler", "roles-order", "activities-type"):
+    elif fault in ("panic-compiler", "roles-order", "activities-type", "workflow-cap"):
         require(not raw, "control-refusal")
     elif fault == "mapper-utf8":
         same(bodies(raw), [{"processVersion": 1, "input": {"path": "/invalid-�("}}],
@@ -147,6 +156,8 @@ def verify(candidate, fault, code):
             contract["capabilities"].pop()
         elif fault == "plan":
             contract["workflows"]["check"]["steps"][1]["delayMs"] = 2001
+        elif fault == "activity-sibling":
+            del contract["workflows"]["check"]["steps"][0]["retry"]
         elif fault in ("drop-workloads", "ignore-plan"):
             expected = M1
         same(decode(raw), expected, "control-declaration")
@@ -163,9 +174,11 @@ def verify(candidate, fault, code):
 
 
 BAD_INPUT = {"duplicates": {"2": 2}, "round": 0.1, "utf8": "�(",
+             "start-truncated": "𐀀", "zero-deadline": 0,
              "envelope": "𐀀", "trailing-value": "𐀀"}
+BAD_ENVELOPE = {"control-sibling", "control-protocol", "control-version"}
 BAD_CONTROL = {"control-duplicate", "control-utf8", "control-trailing", "control-rounded",
-               "control-truncated", "control-array"}
+               "control-truncated", "control-array"} | BAD_ENVELOPE
 BEFORE_CONTROL = {"delayed-init", "delayed-entry", "delayed-pressure", "ready-write"}
 
 
@@ -263,6 +276,10 @@ def timing(job, fault):
         require("deadlineUnixMs" not in job.request, "control-untimed")
     elif fault in ("eof-cancel", "eof-protocol"):
         require(job.proc.stdin is None, "control-eof")
+    elif fault == "zero-deadline":
+        # This malformed start has no valid time window. Prove the mutant
+        # entered and completed despite the invalid field.
+        require(type(due) is int and due == 0 and job.last_ms is not None, "control-zero-deadline")
     elif due is not None and job.last_ms is not None:
         require(job.last_ms < due, "control-unexpected-expiry")
     if fault in ("early-deadline", "relative", "late-control", "expired-success", "future-expired"):
@@ -338,6 +355,8 @@ def activity(job, fault, raw):
         expected = [record(request, 1, "cancelled", error=stopped) if fault == "eof-cancel"
                     else record(request, 1, "protocol-failed", error=protocol)]
     elif fault in BAD_CONTROL:
+        if fault in BAD_ENVELOPE:
+            require(job.unread == 0 and job.last_ms < request["deadlineUnixMs"], "control-envelope")
         expected.extend([log(request, 2, "cleanup"), record(request, 3, "cancelled", error=stopped)])
     elif fault in ("partial-cancel", "early-foreign"):
         require(job.unread == 0, "control-consumed")

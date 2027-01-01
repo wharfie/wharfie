@@ -1,4 +1,4 @@
-// Small independent codec for the external process fixture.
+// Strict input codec for both external fixtures, independent of the judge.
 package main
 
 import (

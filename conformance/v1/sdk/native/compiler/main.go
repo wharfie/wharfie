@@ -10,8 +10,6 @@ import (
 	"slices"
 )
 
-type object = map[string]any
-
 func check(ok bool) {
 	if !ok {
 		os.Exit(64)
@@ -96,9 +94,12 @@ func validate(plan object, activities []any, local bool) {
 
 func main() {
 	check(len(os.Environ()) == 0 && len(os.Args) == 2)
-	var changes object
-	decoder := json.NewDecoder(os.Stdin)
-	check(decoder.Decode(&changes) == nil && changes != nil && decoder.Decode(new(any)) == io.EOF)
+	// Check the original decimal tokens before testing integer fields. A
+	// default float64 decode would turn 1.0000000000000001 into a valid 1.
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, (1<<20)+1))
+	check(err == nil && len(raw) <= 1<<20)
+	changes := parse(raw)
+	check(changes != nil)
 	local := os.Args[1] == "local"
 	check(local || os.Args[1] == "m1")
 

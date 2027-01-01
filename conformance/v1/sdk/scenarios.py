@@ -15,7 +15,7 @@ import time
 
 from process import SETTING
 from wire import (
-    PROTOCOL, REQUEST, Violation, bodies, canonical, decode, frame, require,
+    PROTOCOL, REQUEST, SAFE, Violation, bodies, canonical, decode, frame, require,
     same, transcript,
 )
 
@@ -38,12 +38,12 @@ def exited(status, expected, name):
     require(status == expected, name)
 
 
-def declaration(compiler, profile, change, accept):
+def declaration(compiler, profile, change, accept, encoded=None):
     expected = M1 if profile == "m1" else LOCAL
     contract = expected["contract"] | change
     with compiler.run("compiler", [profile]) as job:
         job.expected = expected | {"contract": contract}
-        job.write(canonical(change), eof=True)
+        job.write(canonical(change) if encoded is None else encoded, eof=True)
         status, raw, _ = job.finish()
         if not accept:
             exited(status, REFUSAL, "compiler-refusal")
@@ -77,6 +77,8 @@ def declarations(compiler):
     }.items():
         yield "reject-" + key, partial(declaration, compiler, "m1", {key: value}, False)
     capture, wait, verify = M1["contract"]["workflows"]["check"]["steps"]
+    full = {"workflows": {f"w{i}": {"steps": [capture]} for i in range(64)}}
+    yield "workflow-64", partial(declaration, compiler, "m1", full, True)
     for label, overlay in (
         ("app-id-type", {"appId": None}),
         ("empty", {"workflows": {}}),
@@ -106,6 +108,7 @@ def declarations(compiler):
         ("null-selector", [capture | {"input": None}], False),
         ("bad-step-ref", [capture, verify | {"input": {"kind": "step-output", "step": []}}], False),
         ("unknown-timer", [wait | {"retry": {}}], False),
+        ("unknown-activity", [capture | {"retry": {}}], False),
         ("unknown-input", [capture | {"input": capture["input"] | {"extra": 1}}], False),
         ("unknown-output", [capture, verify | {"input": verify["input"] | {"extra": 1}}], False),
         ("activity-type", [capture | {"activity": {}}], False),
@@ -122,6 +125,21 @@ def declarations(compiler):
     local = LOCAL["contract"]
     flows = local["workflows"]
     pause = flows["interrupt"]["steps"][0]
+    for profile, key, step in (("m1", "delayMs", wait), ("local", "timeoutMs", pause)):
+        for label, value in (("boolean", True), ("string", "1"), ("fraction", 1.5),
+                             ("null", None), ("negative", -1), ("max", SAFE), ("over", SAFE + 1)):
+            change = {"workflows": {"check": {"steps": [step | {key: value}]}}}
+            yield f"{key}-{label}", partial(declaration, compiler, profile, change, label == "max")
+        # Both inputs round to the same binary64. Only the first is exactly
+        # equivalent to the canonical integer. Do not parse the probe first.
+        change = {"workflows": {"check": {"steps": [step | {key: 1}]}}}
+        token = canonical(key) + b":1"
+        body = canonical(change)
+        require(body.count(token) == 1, "duration-recipe")
+        for suffix, accept in ((b".0", True), (b".0000000000000001", False)):
+            raw = body.replace(token, token + suffix)
+            label = "equivalent" if accept else "rounded"
+            yield f"{key}-{label}", partial(declaration, compiler, profile, change, accept, raw)
     for label, change, accept in (
         ("varied", {"workflows": flows | {"interrupt": {"steps": [
             wait | {"delayMs": 17}, pause | {"timeoutMs": 2100, "input": literal},
@@ -388,6 +406,12 @@ def control_bytes(request, variant):
         cancel["attemptId"] = IDS["verify-attempt"]
     elif variant == "extra":
         cancel["reason"] = CANCEL | {"extra": 0}
+    elif variant == "sibling":
+        cancel["extra"] = 0
+    elif variant == "protocol":
+        cancel["protocol"] = "other"
+    elif variant in ("version", "boolean"):
+        cancel["protocolVersion"] = 2 if variant == "version" else True
     elif variant == "effect":
         cancel["type"] = "effect-result"
     elif variant == "second-start":
@@ -515,7 +539,7 @@ def cancellation(handler, variant):
             if deadline is not None and variant != "prior":
                 require(job.control_sent < deadline, "missed-cancel")
             job.finish()
-            if valid or variant == "early-foreign":
+            if valid or variant in ("early-foreign", "sibling", "version", "protocol"):
                 job.control_size = len(control)
                 job.unread = job.pending_input()
     if variant == "split":

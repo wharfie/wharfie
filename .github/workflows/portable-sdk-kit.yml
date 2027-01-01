@@ -30,8 +30,8 @@ jobs:
         run: |
           python3 -ISB conformance/v1/sdk/kit.py self-test \
             --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" | tee "$RUNNER_TEMP/sdk-results"
-          grep -Fx 'ok 160 cases; 98 mutants' "$RUNNER_TEMP/sdk-results"
-          test "$(grep -c '^reject ' "$RUNNER_TEMP/sdk-results")" = 98
+          grep -Fx 'ok 191 cases; 107 mutants' "$RUNNER_TEMP/sdk-results"
+          test "$(grep -c '^reject ' "$RUNNER_TEMP/sdk-results")" = 107
           test "$(grep -c '^accept pad-' "$RUNNER_TEMP/sdk-results")" = 2
           sed 's/^/    /' "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
       - name: Check the public two-file command, locks and glibc interpreters
@@ -43,18 +43,22 @@ jobs:
         run: |
           go version | tee -a "$GITHUB_STEP_SUMMARY"
           src=conformance/v1/sdk/native
+          for role in compiler handler; do
+            mkdir "$RUNNER_TEMP/src-$role"
+            cp "$src/json.go" "$src/$role/"*.go "$RUNNER_TEMP/src-$role/"
+          done
           go build -trimpath -o "$RUNNER_TEMP/compiler" \
             -ldflags='-linkmode=external -extldflags=-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2' \
-            "$src"/compiler/*.go
+            "$RUNNER_TEMP"/src-compiler/*.go
           go build -trimpath -o "$RUNNER_TEMP/handler" \
             -ldflags='-linkmode=external -extldflags=-Wl,--dynamic-linker=/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2' \
-            "$src"/handler/*.go
-          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/static-compiler" "$src"/compiler/*.go
-          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/static-handler" "$src"/handler/*.go
+            "$RUNNER_TEMP"/src-handler/*.go
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/static-compiler" "$RUNNER_TEMP"/src-compiler/*.go
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/static-handler" "$RUNNER_TEMP"/src-handler/*.go
           python3 -ISB conformance/v1/sdk/external.py "$RUNNER_TEMP/compiler" \
             "$RUNNER_TEMP/handler" "$RUNNER_TEMP/sdk-results" \
             "$RUNNER_TEMP/static-compiler" "$RUNNER_TEMP/static-handler" | tee "$RUNNER_TEMP/external-results"
-          test "$(grep -Fxc 'ok 160 cases; 0 mutants' "$RUNNER_TEMP/external-results")" = 2
+          test "$(grep -Fxc 'ok 191 cases; 0 mutants' "$RUNNER_TEMP/external-results")" = 2
           test "$(grep -c '^accept-static ' "$RUNNER_TEMP/external-results")" = 2
           test "$(grep -c '^accept-loader ' "$RUNNER_TEMP/external-results")" = 2
           test "$(grep -c '^reject-external ' "$RUNNER_TEMP/external-results")" = 9

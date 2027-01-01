@@ -120,7 +120,8 @@ def probes(handler):
         yield "large-" + suffix, partial(echo, handler, "é" * 65536, regular=regular,
                                         pressure=not regular)
     for variant in ("split", "file", "pressure", "coalesced", "absent", "prior", "across",
-                    "foreign", "extra", "duplicate-start", "second-start", "duplicate",
+                    "foreign", "extra", "sibling", "protocol", "version", "boolean",
+                    "duplicate-start", "second-start", "duplicate",
                     "zero", "effect", "untimed", "number", "duplicate-key", "utf8",
                     "two-values", "rounded", "truncated", "details-array", "early-foreign"):
         yield "cancel-" + variant, partial(cancellation, handler, variant)
@@ -144,6 +145,11 @@ def probes(handler):
         "fence": {"fencingToken": ""}, "fence-bytes": {"fencingToken": "é" * 256 + "x"},
     }.items():
         yield "bad-" + label, partial(bad_start, handler, frame(canonical(start("echo", 0) | fields)))
+    for label, value in (("zero", 0), ("negative", -1), ("fraction", 1.5),
+                         ("null", None), ("boolean", True), ("string", "1")):
+        request = start("echo", 0, deadlineUnixMs=value)
+        yield "bad-deadline-" + label, partial(bad_start, handler, frame(canonical(request)),
+                                              request=request)
     request = start("echo", "𐀀")
     body = canonical(request)
     cancel = PROTOCOL | {"type": "cancel", "attemptId": request["attemptId"], "reason": CANCEL}
@@ -153,6 +159,8 @@ def probes(handler):
         ("unsigned", b"\xff" * 4, False),
         ("short-header", frame(body)[:2], True),
         ("short-body", frame(body)[:-1], True),
+        # Isolate framing from JSON validity: only trailing space is absent.
+        ("short-valid-start", frame(body + b" ")[:-1], True),
         ("bom", frame(b"\xef\xbb\xbf" + body), False),
         ("cancel-first", frame(canonical(cancel)), False),
         ("duplicate-envelope", frame(b'{"ty\\u0070e":"start",' + body[1:]), False),

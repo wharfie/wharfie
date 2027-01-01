@@ -121,7 +121,8 @@ def number(text):
     real = float(text)
     check(math.isfinite(real))
     check(real != 0 or not text.startswith("-"))
-    check(FAULT in ("round", "control-rounded") or Decimal(str(real)) == Decimal(text))
+    check(FAULT in ("round", "control-rounded", "declaration-round")
+          or Decimal(str(real)) == Decimal(text))
     if real.is_integer():
         check(abs(real) < 2 ** 53)
         return int(real)
@@ -161,6 +162,7 @@ def positive(value):
 
 def validate(workflows, activities, local):
     check(isinstance(workflows, dict) and 1 <= len(workflows) <= 64)
+    check(FAULT != "workflow-cap" or len(workflows) < 64)
     for key, plan in workflows.items():
         check(identifier(key) and isinstance(plan, dict) and set(plan) == {"steps"})
         steps = plan["steps"]
@@ -172,12 +174,17 @@ def validate(workflows, activities, local):
             check(identifier(name) and name not in seen)
             if kind == "timer":
                 check(set(step) == {"id", "kind", "delayMs"})
-                positive(step["delayMs"])
+                if FAULT == "delay-fraction":
+                    check(step["delayMs"] > 0)
+                else:
+                    positive(step["delayMs"])
             elif kind == "signal":
                 check((local or FAULT == "profile-signal") and set(step) == {"id", "kind"})
             else:
                 check(kind == "activity" and step.get("activity") in activities)
                 fields = {"id", "kind", "activity", "input"}
+                if FAULT == "activity-sibling":
+                    step.pop("retry", None)
                 if (local or FAULT == "profile-timeout") and "timeoutMs" in step:
                     fields.add("timeoutMs")
                     if FAULT != "timeout":
@@ -293,7 +300,7 @@ def read(count):
     data = bytearray()
     while len(data) < count:
         block = os.read(0, count - len(data))
-        if not block and FAULT == "control-truncated":
+        if not block and FAULT in ("control-truncated", "start-truncated"):
             break
         check(block)
         data.extend(block)
@@ -316,8 +323,10 @@ def read_frame():
     check(0 < n <= LIMIT)
     body = read(n)
     message = parse(body)
-    check(message.get("protocol") == "wharfie.activity"
-          and type(message.get("protocolVersion")) is int and message["protocolVersion"] == 1)
+    control = message.get("type") == "cancel"
+    check((control and FAULT == "control-protocol") or message.get("protocol") == "wharfie.activity")
+    check((control and FAULT == "control-version")
+          or (type(message.get("protocolVersion")) is int and message["protocolVersion"] == 1))
     return message
 
 
@@ -339,7 +348,7 @@ def receive():
     check(isinstance(fence, str) and 1 <= len(fence.encode()) <= 512)
     check(identifier(request["activityId"]))
     due = request.get("deadlineUnixMs", 1)
-    check(type(due) is int and 1 <= due < 2 ** 53)
+    check(type(due) is int and (0 if FAULT == "zero-deadline" else 1) <= due < 2 ** 53)
     return request
 
 
@@ -349,6 +358,8 @@ def control(request):
         PROTOCOL_ERROR["details"] = {"rejected": cancel["fencingToken"]}
     if FAULT == "rewrite":
         os.pwrite(1, b"!", 0)
+    if FAULT == "control-sibling":
+        cancel.pop("extra", None)
     check(set(cancel) == set("protocol protocolVersion type attemptId reason".split()))
     check(cancel["type"] == "cancel" and request["attemptId"] == cancel["attemptId"])
     error = cancel["reason"]
