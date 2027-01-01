@@ -78,7 +78,8 @@ def cutoff(options, queued):
         require(published == [(stamp, stamp)] and cmd.release.accepted <= stamp < end < int(facts["grantUpper"])
                 and facts["eligible"]
                 and not list(t.root.iterdir()), "cutoff-release")
-        print("grant queued before preparation cutoff, consumed afterwards: one verified entry", flush=True)
+        print(f"grant queued by {(end-stamp)/1e6:.1f} ms before cutoff, "
+              f"consumed {(int(facts['grantUpper'])-end)/1e6:.1f} ms after: one verified entry", flush=True)
 
 
 def refused(t, start, delay, signals):
@@ -198,6 +199,9 @@ def before_exec(options, action):
                     grant = cmd.release
                     require(grant.since <= grant.entered < cmd.end < grant.resumed <= grant.accepted <= read_at,
                             "grant-did-not-cross-cutoff")
+                    print(f"sample {(cmd.end-grant.since)/1e6:.1f} ms before cutoff, "
+                          f"write resumed {(grant.resumed-cmd.end)/1e6:.1f} ms after, "
+                          f"receipt {(read_at-cmd.end)/1e6:.1f} ms after", flush=True)
                 require((read_at-cmd.release.since >= 500_000_000) == wide
                         and obs.exits[guard] == (110 if wide or action == "late" else 112)
                         and list(obs.parents) == [guard]
@@ -244,7 +248,8 @@ def removal_race(options, action):
             if abort:
                 if pid not in obs.commands or not cmd.release.guard:
                     return
-                path, = t.root.glob("*/scratch") if not hidden else [hidden[0].with_name("scratch")]
+                directory, = t.root.iterdir()
+                path = directory / "scratch"
             else:
                 if not obs.apps or pid != obs.apps[0].parent:
                     return
@@ -264,7 +269,7 @@ def removal_race(options, action):
                 require(sample(pid, args[1], 8) != b"scratch\0", "published-rmdir")
                 if action != "recreate":
                     return
-                require(hidden and hidden[0].samefile(files.scratch) and not path.exists(), "late-detach")
+                require(hidden and os.path.samefile(hidden[0], files.scratch) and not path.exists(), "late-detach")
             else:
                 return
             path.mkdir(0o700)
@@ -291,7 +296,7 @@ def removal_race(options, action):
                     "race-ack")
             if action == "swap":
                 moved = app.scratch.with_name("moved")
-                require(moved.samefile(files.scratch) and (moved/"original").read_bytes() == b"keep",
+                require(os.path.samefile(moved, files.scratch) and (moved/"original").read_bytes() == b"keep",
                         "moved-contents")
             else:
                 require(os.fstat(files.scratch).st_nlink == 0, "lost-original")

@@ -18,6 +18,7 @@ from processes import EntryAudit, NoRequests, compose, sample
 from schedules import Transcripts
 from trial import Trial, build
 from wire import pressure, variant
+from private_facts import attached_exit
 
 
 WIRE = SCHEDULES["probes"]["wire-01"]
@@ -221,6 +222,7 @@ def wire(options, name):
                 and facts["cleaned"] and facts["eligible"] == (not malformed), "exit-bindings")
         if effects:
             effects.check_guard(raw)
+            require(attached_exit(fd, app, raw, rejected=True), "guard-request-receipt")
             require(obs.writes == [(len(expected), len(expected))] and
                     t.path.read_bytes() == b"alpha\n" and not t.other.exists(), "pair")
         if malformed:

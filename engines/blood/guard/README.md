@@ -42,9 +42,9 @@ and makes the owner a subreaper for the lifetime of the process.
    that same value off-channel, checks revision and remeasures the stage.
    Under a short writer, recheck authority, session, epoch, head, attempt,
    generation, fence and start. Only if current, call `guard.release(mut h)`
-    once. This performs one nonblocking permission write. In the final 500 ms
-    of preparation it also samples the return time and records an in-time
-    bound with one `lseek` on the launch memfd. Drop the writer immediately.
+   once. This performs one nonblocking permission write. In the final 500 ms
+   of preparation it also samples the return time and records an in-time
+   bound with one `lseek` on the launch memfd. Drop the writer immediately.
    A false return, interrupted caller or ambiguous send never permits retry.
 5. With no writer held, `guard.collect(mut h)` joins the guard and checks
    its receipt and original bytes. Only `report.verified is .Some(proof)`
@@ -231,7 +231,9 @@ or private transcripts are checked in or uploaded.
 The standalone worker probe supplies the complete fixture body on stdin
 without an epoch. The driver matches its digest to the sealed start. Return
 observers compose at the same syscall stop. `NoRequests` checks the sole
-guard transcript against the entire wire. Supplemental pre-exec refusals
+guard transcript against the entire wire. The driver's `attached_exit`
+checks the complete receipt on both request pairs and clean completions,
+including owner loss and withheld confirmation. Supplemental pre-exec refusals
 trace both token endpoints and require zero handler execs. [Fault copies](fixtures/faults.py)
 change one exercise at a time: a shorter preparation or primary owner wait,
 a delayed read observation, or real invalid syscall arguments during
