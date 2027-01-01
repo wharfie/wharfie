@@ -33,7 +33,7 @@ condition; each is copied before probing. `contender` describes the other
 real engine in the same build mode: `engine`, `schema`, `program`,
 `reader`, `loaderLock`, `runtimeLock` and instrumented-only `verifier`.
 Use absolute file paths. The driver stages a separate program and the same
-witness. The joint first-use proof (`CUTS.md`) requires the subject asleep
+witness. The [joint first-use proof](CUTS.md) requires the subject asleep
 on the driver's root-directory lock while the contender's original `flock`
 is held at entry. Once the subject owns the lock, observe the contender
 asleep on that lock before publication. Repeat with the other engine as

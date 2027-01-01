@@ -24,12 +24,15 @@ go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driv
 python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_continuity.py
 python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
+python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler"
 ```
 
 Use a single clean checkout. `contract.py` verifies the candidate's 32
 case-bundle files against the reviewed SHA-256
 `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
+The [schedule controls](CUTS.md) check guard exit, capture retention,
+timer observations and both first-use lock orders before the peer run.
 
 ## Replay a result
 
