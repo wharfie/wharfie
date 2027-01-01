@@ -3,7 +3,6 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -28,6 +27,7 @@ def config(root, consumer="plain", handler="handler"):
     go = subprocess.check_output(["go", "version"], text=True).strip()
     program = root / consumer
     return build(SimpleNamespace(engine="blood", go=go, release=True, program=program,
+                                 instrumented=consumer != "plain",
                                  reader=program, handler=root / handler, schema="guard-probe",
                                  runtime_lock=HERE / "lib/package.blood",
                                  loader_lock=HERE / "workspace.blood"))
@@ -107,7 +107,7 @@ class Release(EntryAudit):
 
 def launch(t, start, *, audit=None, offer=False, cuts=(), argv=()):
     obs = t.observer
-    release = Release(t, bool(argv or cuts))
+    release = Release(t, t.build.instrumented)
 
     def fork(owner):
         guard_image(t, obs.guards[owner.proc.pid])
@@ -179,7 +179,8 @@ def wire(options, name):
         variant_run = getattr(options, "handler_variant", None)
         if variant_run:
             obs.expect_stdout("activity", expected)
-        cmd = launch(t, start, audit=compose(files, effects), offer=name == "capture")
+        offer = name == "capture" and not options.instrumented
+        cmd = launch(t, start, audit=compose(files, effects), offer=offer)
         if fragmented:
             for part in range(3):
                 obs.wait(lambda: (t.witness / "fragments").stat().st_size == part+1,
@@ -190,6 +191,9 @@ def wire(options, name):
         code, out, err = cmd.finish()
         require(code == (10 if malformed else 0) and out == b"ready\n" and not err,
                 f"{name}: owner={code}, children={sorted(obs.exits.values())}, stderr={len(err)}")
+        if offer:
+            require(cmd.unread is None and not cmd.pending, "release-arm")
+            print("plain capture: offered the valid arm, no control operations, full arm still queued", flush=True)
         app, = obs.apps
         exit_code = WIRE["malformed"]["trials"][name]["exit"] if malformed else 0
         if variant_run:
@@ -220,21 +224,30 @@ def wire(options, name):
                     "surviving-helper")
         if name == "backpressure":
             require(pressure(obs), "short-write")
-        print(f"{name}: eligible={facts['eligible']} exit={exit_code} "
+        print(f"{options.program.name} {name}: eligible={facts['eligible']} exit={exit_code} "
               f"sent={facts['sent']} accepted={facts['received']} "
               f"writes={len(obs.writes) if variant_run else 'all-threads'} EOF, reaped, cleaned", flush=True)
 
 
 def wire_cases(root):
-    options = config(root)
-    print("pins", options.go, options.locks["handler"], options.descriptor_hash, flush=True)
-    for name in ["capture", "verify", "large-start"]:
-        wire(options, name)
     cases = [*WIRE["directStdout"], *WIRE["failures"]["trials"], *WIRE["malformed"]["trials"]]
     require(len(cases) == len(set(cases)) == 21, "wire-inventory")
-    with tempfile.TemporaryDirectory() as binaries:
-        for name in cases:
-            wire(variant(options, Path(binaries), name), name)
+    locked = {}
+    for consumer in ["plain", "probe"]:
+        options = config(root, consumer)
+        print("pins", consumer, options.go, options.locks["handler"], options.descriptor_hash, flush=True)
+        for name in ["capture", "verify", "large-start"]:
+            wire(options, name)
+        with tempfile.TemporaryDirectory() as binaries:
+            for name in cases:
+                item = variant(options, Path(binaries), name)
+                digest = item.locks["handler"]["sha256"]
+                if options.instrumented:
+                    require(locked[name] == digest, "variant-drift")
+                else:
+                    locked[name] = digest
+                    print("variant", name, digest, flush=True)
+                wire(item, name)
 
 
 if __name__ == "__main__":

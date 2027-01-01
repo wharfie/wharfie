@@ -39,6 +39,12 @@ priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio, std.
             return 0
         }
         let r = report.owner
+        if trial == "" {
+            if !guard.cleanup(mut h) { return 9 }
+            if r.status != 0 || !r.complete { return 11 }
+            if report.verified is .Some(_) { return 0 }
+            return 10
+        }
         std.sys.Stdio.write_out("${r.status} ${r.adopted} ${r.killed} ${r.signalled} ${r.complete} ${r.timely} ${r.secondary} ${r.fallback} ${r.extra}\n")?
         if report.verified is .None { return 10 }
         if trial == "logs" {
