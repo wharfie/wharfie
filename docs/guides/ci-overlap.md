@@ -102,10 +102,93 @@ which in turn gates the recipient proof.
 | `rust-runtime` | Native compilation, bridge tests and delegated cgroup measurement. Moving one compiler command does not replace this job. |
 | `preview-candidate`, `preview-self-host`, `preview-recipient`, two `preview-consumer` jobs | No-root-install candidate audit, exact bytes, separate account and two Node versions. Preserve the chain. Release attestations and publishing remain separate. |
 
+## Measure superseded RWX runs
+
+How often is an old head's RWX run still going when its successor's starts,
+and for how long? This measures it without cancelling anything. No result is
+recorded here yet; the rows above are separate evidence and do not answer it.
+
+```sh
+python3 scripts/ci-superseded.py --input "$ROWS"      # offline report
+python3 -I -B -S scripts/test_ci_superseded.py -v     # offline, synthetic rows
+# Optional: collect through authenticated gh, using GET requests only.
+python3 scripts/ci-superseded.py --collect \
+  --since 2026-12-28T00:00:00Z --until 2027-01-01T00:00:00Z > "$ROWS"
+```
+
+The CSV has exactly this header and 20 rows, newest `new_created` first:
+
+```text
+pr,branch,old_run,old_head,old_created,new_run,new_head,new_created,old_rwx,old_start,old_end,new_rwx,new_start
+```
+
+Each row is one **transition**: two consecutive, distinct heads of one
+same-repository PR to master. `run` and `created` are the Actions `ci.yml`
+run ID and creation time. `rwx` is the 32-digit hex ID from
+`https://cloud.rwx.com/wharfie/runs/ID`. `start` and `end` are when the
+`RWX: push.yaml (push)` status became pending and terminal. Times are
+`YYYY-MM-DDTHH:MM:SSZ`. Forks, tags, releases, merge queue and manual runs
+are out of scope. The file cannot prove the event type, so whoever collects
+it must.
+
+Fix the window first, then take its latest 20 transitions, whether or not
+they overlap. Fix or recollect refused input; never swap in another
+transition. The report refuses any other count, malformed values, an ID
+shared by two heads, a PR whose rows do not join up and impossible event
+order, including a successor whose RWX run was pending before its
+predecessor's. It cannot see an omitted PR, or an omitted transition before
+or after the ones listed for a PR.
+
+The collector also refuses incomplete listings, a head without exactly one
+RWX run, an unclear PR and a PR whose earlier head may predate the window.
+Its tests use synthetic responses, not GitHub.
+
+A row overlaps when `old_start <= new_start < old_end`. The share is out of
+all 20, including runs that had finished. The median and sum of
+`old_end - new_start` cover overlapping rows only. The decision is **go** at
+20% or more overlapping **and** a median of at least 180 seconds, otherwise
+**hold**. Go means a prototype is worth proposing, not that it may cancel.
+
+Limits:
+
+- Twenty recent transitions are not a random sample, and a busy PR can
+  supply many of them.
+- Status times include posting delay. The sum is elapsed time, not compute,
+  cost or a promised saving.
+- A status names a commit, not a branch. A large `gap_s` can mean that the
+  RWX run came from another branch or from before the PR was reopened.
+- A head pushed while the PR conflicts with master gets no Actions run, so
+  it is missing here even if RWX tested it.
+
+Before cancelling any run, a prototype must positively prove all of these,
+then check them again immediately before the request:
+
+1. RWX itself reports this repository, branch and commit for the run, and a
+   push as its trigger. A commit status is not enough.
+2. Exactly one open, same-repository PR to master has that branch as its head.
+3. That PR's current head SHA, read from GitHub, differs from the run's SHA
+   and has its own RWX run.
+
+If anything is unknown, closed, reused or ambiguous, leave the run alone.
+
+To see one run's slowest Actions jobs, a separate question from RWX overlap:
+
+```sh
+gh api --paginate "repos/wharfie/wharfie/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+  --jq '.jobs[] | select(.started_at and .completed_at and (.steps | length > 0))
+    | [((.completed_at | fromdate) - (.started_at | fromdate)), .conclusion, .name] | @tsv' \
+  | sort -rn | head
+```
+
+This prints elapsed seconds, conclusion and name, leaving out jobs that never
+got a runner. The slowest job is not necessarily what delayed the result:
+queueing and job dependencies also count.
+
 ## Decision and rollback
 
 Actions already cancels superseded PR runs. First measure how often an RWX
-head is still running when its successor starts. Prototype cancelling only
+head is still running when its successor starts, using
+[the method above](#measure-superseded-rwx-runs). Prototype cancelling only
 that obsolete PR-head work if the current head still has an independent
 check. Keep master, release, manual and unrelated branches intact. A missing
 or cancelled result cannot count as a pass. Roll back if a live head loses
