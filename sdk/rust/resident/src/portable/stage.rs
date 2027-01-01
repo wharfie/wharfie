@@ -29,10 +29,10 @@ pub const DESCRIPTOR: &str = "WHARFIE_PORTABLE_DESCRIPTOR";
 pub const PIN: &str = "WHARFIE_PORTABLE_DESCRIPTOR_SHA256";
 
 pub fn open(path: &Path) -> Result<File> {
-    open_with(path,OFlags::NONBLOCK)
+    open_with(path, OFlags::NONBLOCK)
 }
 
-fn open_with(path: &Path, flags:OFlags) -> Result<File> {
+fn open_with(path: &Path, flags: OFlags) -> Result<File> {
     ensure!(path.is_absolute(), "absolute path required");
     let fd = openat2(
         CWD,
@@ -50,7 +50,7 @@ fn open_with(path: &Path, flags:OFlags) -> Result<File> {
 }
 
 pub fn private(path: &Path) -> Result<File> {
-    let dir = open_with(path,OFlags::DIRECTORY)?;
+    let dir = open_with(path, OFlags::DIRECTORY)?;
     let meta = dir.metadata()?;
     ensure!(
         meta.is_dir() && meta.mode() & 0o777 == 0o700,
@@ -87,7 +87,13 @@ pub struct Stage {
 impl Stage {
     pub fn resolve(engine: bool) -> Result<Self> {
         let pin = env::var(PIN).context(Refusal::Integrity)?;
-        ensure!(pin.len()==64 && pin.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), Refusal::Integrity);
+        ensure!(
+            pin.len() == 64
+                && pin
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            Refusal::Integrity
+        );
         let path = PathBuf::from(env::var_os(DESCRIPTOR).context(Refusal::Descriptor)?);
         ensure!(
             path.file_name().is_some_and(|n| n == "descriptor.json"),
@@ -98,7 +104,7 @@ impl Stage {
         let descriptor = open(&path).context(Refusal::Integrity)?;
         let initial = regular(&descriptor.metadata()?, false).context(Refusal::Integrity)?;
         if !(1..=MAX_BYTES as u64).contains(&initial.2) {
-            ensure!(checksum(descriptor)?==pin, Refusal::Integrity);
+            ensure!(checksum(descriptor)? == pin, Refusal::Integrity);
             return Err(Refusal::Descriptor.into());
         }
         let mut bytes = Vec::new();
@@ -107,7 +113,7 @@ impl Stage {
             .read_to_end(&mut bytes)?;
         ensure!(codec::sha(&bytes) == pin, Refusal::Integrity);
         let descriptor = Descriptor::new(&bytes)?;
-        ensure!(descriptor.document["engine"]=="rust",Refusal::Integrity);
+        ensure!(descriptor.document["engine"] == "rust", Refusal::Integrity);
         let payload = |name: &str| -> Result<(File, FileId)> {
             let file = open(&dir.join(name))?;
             let meta = regular(&file.metadata()?, true)?;

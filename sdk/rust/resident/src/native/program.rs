@@ -262,6 +262,23 @@ pub fn running(process: Pid) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "portable", target_os = "linux"))]
+    #[test]
+    fn a_reaped_helper_still_prevents_clean_portable_settlement() -> Result<()> {
+        let mut leader = Command::new("/bin/sleep").arg("30").process_group(0).spawn()?;
+        let group = Pid::from_child(&leader);
+        let mut helper = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(leader.id().try_into()?)
+            .spawn()?;
+        let (_, alone) = reap_group(&mut leader, Duration::from_secs(5))?;
+        assert!(!alone);
+        assert_eq!(test_kill_process_group(group), Err(Errno::SRCH));
+        // waitpgid consumed this child's actual exit, not just its leader's.
+        assert_eq!(helper.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        Ok(())
+    }
+
     #[test]
     fn a_group_has_ended_only_once_all_of_it_has() -> Result<()> {
         let sleep = |group: i32| {

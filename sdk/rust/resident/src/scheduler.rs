@@ -346,7 +346,11 @@ fn coordinate<'scope>(
                 50
             }
             Work::Idle { next_due } => {
-                let now = now_ms()?;
+                let now = match &profile {
+                    #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+                    Profile::Portable(_) if next_due.is_some() => crate::portable::control::now()?,
+                    _ => now_ms()?,
+                };
                 let poll = if active.is_empty() { 200 } else { 50 };
                 next_due.map_or(poll, |due| due.saturating_sub(now).min(poll))
             }

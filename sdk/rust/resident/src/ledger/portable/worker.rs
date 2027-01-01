@@ -122,14 +122,14 @@ impl Worker {
         if self.require(&tx)?.row.mode == "DRAINING" {
             return Ok(Work::Draining);
         }
-        let time = now()?;
         let timer = tx.query_row("SELECT name,due_ms FROM pending WHERE phase='WAITING' ORDER BY due_ms,rowid LIMIT 1",
             [],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?))).optional()?;
         if let Some((name, due)) = &timer {
             let observed = checked(&tx, d, name)?;
             ensure!(observed.run.due_ms() == Some(*due), Refusal::Integrity);
+            drop(tx);
+            let time = now()?;
             if time >= *due {
-                drop(tx);
                 #[cfg(all(feature = "portable-test", debug_assertions))]
                 control::hit(
                     "fire-before-commit",
@@ -153,24 +153,16 @@ impl Worker {
                 h.publish(&tx, Change::Fire, &[], epoch, time)?;
                 tx.commit()?;
                 #[cfg(all(feature = "portable-test", debug_assertions))]
-                control::hit(
-                    "fire-committed",
-                    &h.run.request.run_id,
-                    None,
+                control::decision(
+                    &observed.data,
                     epoch,
                     time,
-                    &[],
+                    control::Decision::Fired(h.run.seq),
                 )?;
                 return Ok(Work::TimerFired);
             }
             #[cfg(all(feature = "portable-test", debug_assertions))]
-            {
-                let run_id = observed.run.request.run_id;
-                drop(tx);
-                control::hit("poll-empty", &run_id, None, epoch, time, &[])?;
-            }
-            #[cfg(not(all(feature = "portable-test", debug_assertions)))]
-            drop(tx);
+            control::decision(&observed.data, epoch, time, control::Decision::Defer(*due))?;
         } else {
             drop(tx);
         }

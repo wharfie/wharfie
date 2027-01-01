@@ -46,7 +46,10 @@ fn push(data: &mut Value, table: &str, row: Value) -> Result<()> {
 }
 
 impl History {
-    pub(super) fn new(run: Run, descriptor: &Descriptor) -> Result<Self> {
+    pub(super) fn new(name: &str, request: Request, descriptor: &Descriptor) -> Result<Self> {
+        // Portable declarations allow the full safe-integer range. The
+        // actual schedule sum is checked at activation by Run::apply.
+        let run = Run::validated(name, request, &descriptor.id.app_id, codec::MAX)?;
         let request = &run.request;
         let workflow = request.workflow_id.as_deref().context("missing workflow")?;
         ensure!(
@@ -131,10 +134,8 @@ impl History {
                 ..
             }) => {
                 let input = run.resolve(input)?;
-                ensure!(
-                    codec::canonical(input).len() + b"{}".len() <= 983040,
-                    "input too large"
-                );
+                let selected = json!({"input":input,"caller":{"metadata":{}}});
+                ensure!(codec::canonical(&selected).len() <= 983040, "input too large");
                 push(
                     &mut self.data,
                     "invocations",
@@ -396,7 +397,7 @@ impl History {
         let Some(raw) = raw else { return Ok(None) };
         let request: Request = serde_json::from_str(&raw)?;
         ensure!(serde_json::to_string(&request)? == raw, "changed request");
-        let mut h = Self::new(Run::new(name, request, &descriptor.id)?, descriptor)?;
+        let mut h = Self::new(name, request, descriptor)?;
         let mut statement = db.prepare(
             "SELECT seq,epoch,step,observed_ms,event,private,transcript,chain
             FROM events WHERE name=?1 ORDER BY rowid",

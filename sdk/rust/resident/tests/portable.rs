@@ -41,6 +41,14 @@ fn mkdir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn session(root: &Path) -> Result<Option<String>> {
+    let db = rusqlite::Connection::open_with_flags(
+        root.join("portable-rust/ledger"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    Ok(db.query_row("SELECT session FROM authority WHERE slot=1", [], |r| r.get(0))?)
+}
+
 struct Trial {
     stage: tempfile::TempDir,
     pin: String,
@@ -82,7 +90,13 @@ impl Trial {
         let witness = stage.path().join("witness");
         mkdir(&witness)?;
         for name in [
-            "entries", "init", "wire", "synced", "helpers", "helper-ready", "header",
+            "entries",
+            "init",
+            "wire",
+            "synced",
+            "helpers",
+            "helper-ready",
+            "header",
         ] {
             let file = File::create_new(witness.join(name))?;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -129,7 +143,15 @@ impl Trial {
     fn submit(&self, root: &Path, name: &str) -> Command {
         self.engine(
             root,
-            &["start", "check", "--name", name, "--json", "--", &self.input],
+            &[
+                "start",
+                "check",
+                "--name",
+                name,
+                "--json",
+                "--",
+                &self.input,
+            ],
         )
     }
 
@@ -186,6 +208,7 @@ impl Trial {
         owner.0.stdout.take().unwrap().read_to_end(&mut extra)?;
         owner.0.stderr.take().unwrap().read_to_end(&mut extra)?;
         ensure!(extra.is_empty(), "extra worker output");
+        ensure!(session(root)?.is_none(), "retained an idle session");
         Ok(())
     }
 
@@ -267,6 +290,73 @@ fn refused(command: &mut Command, code: i32, class: &str) -> Result<()> {
 }
 
 #[test]
+fn framed_peer_checks_boundaries_and_the_portable_identity_chain() -> Result<()> {
+    fn probe(operation: &str, body: &[u8]) -> Result<std::process::Output> {
+        let mut child = Command::new(PROBE)
+            .arg(operation)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&(body.len() as u32).to_be_bytes())?;
+        stdin.write_all(body)?;
+        drop(stdin);
+        Ok(child.wait_with_output()?)
+    }
+    for n in [127, 128, 129] {
+        let raw = format!("{}0{}", "[".repeat(n), "]".repeat(n));
+        let out = probe("decode", raw.as_bytes())?;
+        assert_eq!(out.status.code(), Some(if n <= 128 { 0 } else { 2 }));
+        ensure!(out.stdout.is_empty() && out.stderr.is_empty());
+    }
+    let out = probe("identity", include_bytes!("../../../../conformance/v1/descriptor.json"))?;
+    ensure!(out.status.success() && out.stderr.is_empty());
+    let mut input = out.stdout.as_slice();
+    let ids = receive(&mut input)?;
+    ensure!(input.is_empty());
+    let vectors: Value = serde_json::from_slice(include_bytes!(
+        "../../../../conformance/v1/vectors/ids.json"
+    ))?;
+    assert_eq!(ids.as_array().unwrap().len(), 13);
+    for (index, row) in vectors["vectors"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(ids[index], row["id"]);
+    }
+    // The escape vector joins the checked-in inputs with the contract handoff.
+    assert_eq!(ids[12], "wcv_3RgzDDbxRCkaAThAUEYGai-nKFT8kOELHcZBCm0l8rM");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn only_the_mapper_owns_the_opaque_suffix() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let t = Trial::new()?;
+    let root = t.root("mapper")?;
+    let start = || t.engine(&root, &["start", "check", "--name", "run", "--json", "--"]);
+    for suffix in [vec![], vec!["/a", "/b"], vec![""], vec!["--name"]] {
+        refused(start().args(suffix), 2, "MAPPER")?;
+    }
+    refused(start().arg(std::ffi::OsStr::from_bytes(b"/\xc3(")), 2, "MAPPER")?;
+    refused(start().arg(format!("/{}é", "x".repeat(4094))), 2, "MAPPER")?;
+    refused(
+        &mut t.engine(&root, &["start", "check", "--name", "run", "--json"]),
+        2,
+        "USAGE",
+    )?;
+    ensure!(fs::read_dir(&root)?.next().is_none());
+    for n in [4095, 4096] {
+        let dir = t.root(&format!("path-{n}"))?;
+        let path = format!("/{}é", "x".repeat(n-3));
+        let receipt = doc(start().env("WHARFIE_DATA_ROOT", &dir).arg(&path))?;
+        assert_eq!(receipt["current"]["status"], "READY");
+        ensure!(t.read(&dir)?["runs"][0]["receipt"]["input"]["path"] == path);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the hosted native witness"]
 fn consent_pin_and_root_checks_precede_any_app_or_recovery() -> Result<()> {
     let t = Trial::new()?;
@@ -326,6 +416,7 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
     let t = Trial::new()?;
     let root = t.root("first")?;
     let receipt = t.start(&root)?;
+    ensure!(session(&root)?.is_none(), "retained an admission session");
     assert_eq!(receipt["replayed"], false);
     assert_eq!(t.start(&root)?["replayed"], true);
     let before = t.read(&root)?;
@@ -347,6 +438,8 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
     ensure!(cleanup["cleaned"] == capture, "missing cleanup");
     drop(owner);
     let waiting = t.read(&root)?;
+    let secret = session(&root)?.context("missing active session")?;
+    ensure!(waiting["authority"]["sessionDigest"] == sha(secret.as_bytes()));
     let first = &waiting["runs"][0];
     assert_eq!(first["head"], 4);
     assert_eq!(
@@ -408,33 +501,58 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
     let (mut socket, peer) = cuts::arm(None, &[cut])?;
     let owner = t.worker(&third, None, Some(&peer))?;
     drop(peer);
-    ensure!(receive(&mut socket)?["hit"]["boundary"]=="started");
+    ensure!(receive(&mut socket)?["hit"]["boundary"] == "started");
     drop(owner);
-    let owner = t.worker(&third,Some(2),None)?;
-    t.drain(&third,owner,3)?;
+    let owner = t.worker(&third, Some(2), None)?;
+    t.drain(&third, owner, 3)?;
     let blocked = t.read(&third)?;
-    assert_eq!(blocked["runs"][0]["cursor"]["current"]["status"], "UNCERTAIN");
-    assert_eq!(t.verify(&third,&blocked["runs"][0],&bytes)?["reason"],"foreign-attempt");
-    ensure!(t.read(&third)?==blocked, "verifier changed uncertainty");
+    assert_eq!(
+        blocked["runs"][0]["cursor"]["current"]["status"],
+        "UNCERTAIN"
+    );
+    assert_eq!(
+        t.verify(&third, &blocked["runs"][0], &bytes)?["reason"],
+        "foreign-attempt"
+    );
+    ensure!(t.read(&third)? == blocked, "verifier changed uncertainty");
     fs::remove_file(&t.input)?;
     assert_eq!(t.start(&root)?["current"]["status"], "COMPLETED");
-    ensure!(t.output(&root)? == output,"changed after input deletion");
+    ensure!(t.output(&root)? == output, "changed after input deletion");
     for trial in [
-        "missing-output","changed-output","missing-exit","changed-exit","missing-protocol",
-        "changed-protocol","missing-start","changed-start","changed-settlement","orphan-attempt",
-        "duplicate-receipt","extra-work"
+        "missing-output",
+        "changed-output",
+        "missing-exit",
+        "changed-exit",
+        "missing-protocol",
+        "changed-protocol",
+        "missing-start",
+        "changed-start",
+        "changed-settlement",
+        "orphan-attempt",
+        "duplicate-receipt",
+        "extra-work",
     ] {
         let copy = t.root(trial)?;
         let private = copy.join("portable-rust");
         mkdir(&private)?;
         mkdir(&private.join("attempts"))?;
-        for file in ["binding","ledger"] {
-            fs::copy(root.join("portable-rust").join(file),private.join(file))?;
+        for file in ["binding", "ledger"] {
+            fs::copy(root.join("portable-rust").join(file), private.join(file))?;
         }
-        let probe = t.command(&copy,Path::new(PROBE)).args(["mutate",trial]).output()?;
-        ensure!(probe.status.success() && probe.stdout.is_empty() && probe.stderr.is_empty(), "mutation failed: {trial}");
-        refused(&mut t.command(&copy,Path::new(READER)),6,"INTEGRITY")?;
-        refused(&mut t.engine(&copy,&["output","--name","run",CONFIRM,"--json"]),6,"INTEGRITY")?;
+        let probe = t
+            .command(&copy, Path::new(PROBE))
+            .args(["mutate", trial])
+            .output()?;
+        ensure!(
+            probe.status.success() && probe.stdout.is_empty() && probe.stderr.is_empty(),
+            "mutation failed: {trial}"
+        );
+        refused(&mut t.command(&copy, Path::new(READER)), 6, "INTEGRITY")?;
+        refused(
+            &mut t.engine(&copy, &["output", "--name", "run", CONFIRM, "--json"]),
+            6,
+            "INTEGRITY",
+        )?;
     }
     Ok(())
 }
@@ -444,26 +562,29 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
 fn release_cli_and_restart_use_the_public_surface() -> Result<()> {
     let t = Trial::stage(&env::var("PORTABLE_RELEASE")?)?;
     let root = t.root("release")?;
-    let mut child = t.command(&root,&t.stage.path().join("engine"))
-        .args(["ctl","","--"]).stdin(Stdio::piped()).spawn()?;
+    let mut child = t
+        .command(&root, &t.stage.path().join("engine"))
+        .args(["ctl", "", "--"])
+        .stdin(Stdio::piped())
+        .spawn()?;
     child.stdin.take().unwrap().write_all(b"ping\n")?;
-    let output=child.wait_with_output()?;
-    assert_eq!(output.status.code(),Some(7));
-    assert_eq!(output.stdout,b"[\"ctl\",\"\",\"--\"]\nping\n");
-    assert_eq!(output.stderr,b"cli\n");
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"[\"ctl\",\"\",\"--\"]\nping\n");
+    assert_eq!(output.stderr, b"cli\n");
     ensure!(fs::read_dir(&root)?.next().is_none());
-    let start=t.start(&root)?;
-    let owner=t.worker(&root,None,None)?;
-    wait_for(&t,&root,"WAITING")?;
+    let start = t.start(&root)?;
+    let owner = t.worker(&root, None, None)?;
+    wait_for(&t, &root, "WAITING")?;
     drop(owner);
-    fs::write(&t.input,b"bravo\n")?;
-    let owner=t.worker(&root,Some(2),None)?;
-    wait_for(&t,&root,"COMPLETED")?;
-    t.drain(&root,owner,3)?;
+    fs::write(&t.input, b"bravo\n")?;
+    let owner = t.worker(&root, Some(2), None)?;
+    wait_for(&t, &root, "COMPLETED")?;
+    t.drain(&root, owner, 3)?;
     fs::remove_file(&t.input)?;
-    assert_eq!(t.start(&root)?["scope"],start["scope"]);
-    assert_eq!(t.output(&root)?["terminal"]["result"]["stable"],false);
-    assert_eq!(t.read(&root)?["runs"][0]["head"],8);
+    assert_eq!(t.start(&root)?["scope"], start["scope"]);
+    assert_eq!(t.output(&root)?["terminal"]["result"]["stable"], false);
+    assert_eq!(t.read(&root)?["runs"][0]["head"], 8);
     Ok(())
 }
 

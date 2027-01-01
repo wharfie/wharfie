@@ -4,15 +4,13 @@ use super::*;
 use crate::portable::stage;
 use rustix::{
     fs::{FlockOperation, flock},
-    io::Errno,
+    io::retry_on_intr,
 };
 use std::{
     fs::File,
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::PathBuf,
-    thread,
-    time::Instant,
 };
 
 const VERSION: &str = "rust-portable-1";
@@ -23,7 +21,10 @@ const SCHEMA_EXTENSION: &str = "
     CREATE TABLE binding(
         slot INTEGER PRIMARY KEY CHECK(slot=1), identity TEXT NOT NULL
     ) STRICT;
-    ALTER TABLE authority ADD COLUMN session TEXT NOT NULL;
+    ALTER TABLE authority ADD COLUMN session TEXT CHECK(
+        (mode='IDLE' AND session IS NULL) OR
+        (mode!='IDLE' AND session IS NOT NULL AND length(session)=32
+         AND session NOT GLOB '*[^0-9a-f]*'));
     CREATE TABLE projections(
         name TEXT PRIMARY KEY REFERENCES runs(name), data TEXT NOT NULL,
         chain TEXT NOT NULL
@@ -60,8 +61,8 @@ fn initialize(root: &Path, id: &Identity, _admission: Option<&str>) -> Result<()
     let manifest = identity(id).to_string();
     tx.execute("INSERT INTO binding VALUES(1,?1)", [manifest])?;
     tx.execute(
-        "INSERT INTO authority VALUES(1,?1,0,'IDLE',NULL,?2)",
-        params![id.revision_id, nonce(&tx)?],
+        "INSERT INTO authority VALUES(1,?1,0,'IDLE',NULL,NULL)",
+        [&id.revision_id],
     )?;
     tx.commit()?;
     let seal =
@@ -115,7 +116,7 @@ fn probe(dir: &Path, id: &Identity) -> Result<()> {
             Some("ledger-journal") => {
                 // A concurrent commit may have removed the rollback journal.
                 if let Err(e) = regular(&entry.path())
-                    && entry.path().try_exists()?
+                    && !matches!(fs::symlink_metadata(entry.path()), Err(ref err) if err.kind() == io::ErrorKind::NotFound)
                 {
                     return Err(e);
                 }
@@ -130,6 +131,7 @@ fn probe(dir: &Path, id: &Identity) -> Result<()> {
         .take(4097)
         .read_to_end(&mut marker)?;
     let record = codec::parse(&marker)?;
+    ensure!(record["identity"] == identity(id) && record["state"] == "ready", Refusal::Store);
     let path = dir.join("ledger");
     regular(&path)?;
     // The ownership and DDL pages are immutable for this schema. Probe
@@ -167,25 +169,14 @@ pub(super) fn check(db: &Connection, id: &Identity) -> Result<()> {
     bound(db, id)?;
     let matches: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM authority WHERE slot=1 AND revision=?1
-           AND owner IS NULL AND length(session)=32 AND session NOT GLOB '*[^0-9a-f]*')",
+           AND owner IS NULL AND ((mode='IDLE' AND session IS NULL) OR
+           (mode IN ('RUNNING','DRAINING') AND length(session)=32
+            AND session NOT GLOB '*[^0-9a-f]*')))",
         [&id.revision_id],
         |r| r.get(0),
     )?;
     ensure!(matches, Refusal::Store);
     Ok(())
-}
-
-fn lock(dir: &File) -> Result<()> {
-    let start = Instant::now();
-    loop {
-        match flock(dir, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(()),
-            Err(Errno::WOULDBLOCK) if start.elapsed() < WAIT => {
-                thread::sleep(Duration::from_millis(5))
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
 }
 
 pub(crate) fn open(
@@ -216,7 +207,9 @@ fn connect(
     }
     let guard = stage::private(root).context(Refusal::Store)?;
     if create {
-        lock(&guard)?;
+        // Join the kernel's queue with every other first-use contender.
+        // The lock covers publication only, never an admission decision.
+        retry_on_intr(|| flock(&guard, FlockOperation::LockExclusive))?;
     }
     let meta = guard.metadata()?;
     let current = stage::private(root).context(Refusal::Store)?.metadata()?;

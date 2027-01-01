@@ -29,7 +29,8 @@ fn epoch(text: &str) -> Result<i64> {
 fn parse<'a>(args: &'a [&'a str]) -> Result<Action<'a>> {
     Ok(match args {
         ["start", workflow, "--name", name, "--json", "--"]
-            if codec::identifier(workflow) && codec::identifier(name) => {
+            if codec::identifier(workflow) && codec::identifier(name) =>
+        {
             Action::Start(workflow, name)
         }
         ["inspect", "--name", name, "--json"] if codec::identifier(name) => Action::Inspect(name),
@@ -94,11 +95,6 @@ pub(super) fn run(raw: &[OsString]) -> Result<()> {
     let action = parse(&args)?;
     #[cfg(all(feature = "portable-test", debug_assertions))]
     super::control::init()?;
-    #[cfg(not(all(feature = "portable-test", debug_assertions)))]
-    ensure!(
-        !env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"WHARFIE_TEST_")),
-        Refusal::Unsupported
-    );
     let stage = Arc::new(Stage::resolve(true)?);
     let d = &stage.descriptor;
     let root = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context(Refusal::Store)?);
@@ -120,7 +116,11 @@ pub(super) fn run(raw: &[OsString]) -> Result<()> {
         }
         Action::Start(_, name) => {
             drop(existing(false)?);
-            let Some(mapped) = suffix.iter().map(|s| s.to_str().map(str::to_owned)).collect() else {
+            let Some(mapped) = suffix
+                .iter()
+                .map(|s| s.to_str().map(str::to_owned))
+                .collect()
+            else {
                 d.definition(&app.workflow)?;
                 guard::mapper(&stage, suffix).context(Refusal::Mapper)?;
                 bail!(Refusal::Mapper);

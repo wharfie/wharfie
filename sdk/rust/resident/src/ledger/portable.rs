@@ -26,7 +26,7 @@ use crate::portable::control::{self, now};
 #[derive(Clone, PartialEq)]
 struct Authority {
     row: AuthoritySnapshot,
-    session: String,
+    session: Option<String>,
 }
 
 impl Authority {
@@ -37,7 +37,9 @@ impl Authority {
             row.epoch <= codec::MAX as i64 && (row.epoch != 0 || row.is_idle()),
             Refusal::Integrity
         );
-        let session = db.query_row("SELECT session FROM authority WHERE slot=1", [], |r| r.get(0))?;
+        let session = db.query_row("SELECT session FROM authority WHERE slot=1", [], |r| {
+            r.get(0)
+        })?;
         Ok(Self { row, session })
     }
 
@@ -56,9 +58,9 @@ impl Authority {
     fn acquire(&self, db: &Connection) -> Result<Self> {
         ensure!(self.row.epoch < codec::MAX as i64, Refusal::Stale);
         let session = nonce(db)?;
-        self.replace(db, "RUNNING", &session, true)?;
+        self.replace(db, "RUNNING", Some(&session), true)?;
         Ok(Self {
-            session,
+            session: Some(session),
             row: AuthoritySnapshot {
                 mode: "RUNNING".into(),
                 epoch: self.row.epoch + 1,
@@ -68,13 +70,18 @@ impl Authority {
     }
 
     fn transition(&self, db: &Connection, mode: &str) -> Result<()> {
-        self.replace(db, mode, &self.session, false)
+        let session = if mode == "IDLE" {
+            None
+        } else {
+            self.session.as_deref()
+        };
+        self.replace(db, mode, session, false)
     }
 
-    fn replace(&self, db: &Connection, mode: &str, session: &str, increment: bool) -> Result<()> {
+    fn replace(&self, db: &Connection, mode: &str, session: Option<&str>, increment: bool) -> Result<()> {
         let rows = db.execute(
             "UPDATE authority SET mode=?1,epoch=epoch+?2,session=?6
-            WHERE slot=1 AND revision=?3 AND mode=?4 AND epoch=?5 AND owner IS NULL AND session=?7",
+            WHERE slot=1 AND revision=?3 AND mode=?4 AND epoch=?5 AND owner IS NULL AND session IS ?7",
             params![
                 mode,
                 increment,
@@ -138,8 +145,8 @@ pub(crate) fn admit(
         let acting = if offline { prior.acquire(&tx)? } else { prior };
         ensure!(acting.row.mode == "RUNNING", Refusal::Active);
         let epoch = acting.row.epoch;
-        let run = create(&tx, name, request, &d.id)?;
-        let mut h = History::new(run, d)?;
+        let mut h = History::new(name, request, d)?;
+        save_request(&tx, &h.run)?;
         let time = now()?;
         h.publish(&tx, Change::Admit, &[], epoch, time)?;
         if offline {
@@ -208,13 +215,14 @@ pub(crate) fn drain(db: &mut Ledger, epoch: i64) -> Result<()> {
     loop {
         let tx = db.0.transaction()?;
         let state = Authority::read(&tx, &db.1)?;
-        ensure!(
-            state.session == owner.session && state.row.epoch == epoch,
-            Refusal::Stale
-        );
+        ensure!(state.row.epoch == epoch, Refusal::Stale);
         if state.row.is_idle() {
             return Ok(());
         }
+        ensure!(
+            state.session == owner.session && state.row.mode == "DRAINING",
+            Refusal::Stale
+        );
         drop(tx);
         ensure!(start.elapsed() < Duration::from_secs(75), Refusal::Io);
         thread::sleep(Duration::from_millis(10));

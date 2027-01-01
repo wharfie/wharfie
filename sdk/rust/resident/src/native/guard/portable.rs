@@ -146,6 +146,7 @@ fn exchange(
     let mut sent = 0;
     let mut received = Vec::new();
     let mut end = 0;
+    let mut frames = 0;
     let mut terminal = None;
     let mut eof = false;
     let mut progress = started;
@@ -195,6 +196,7 @@ fn exchange(
         }
         let read = match output.read(&mut buffer) {
             Ok(0) => {
+                ensure!(terminal.is_some(), "premature stdout end");
                 eof = true;
                 0
             }
@@ -225,6 +227,8 @@ fn exchange(
                 if next > received.len() {
                     break;
                 }
+                frames += 1;
+                ensure!(frames <= 257 && next - 4 * frames <= 9 * MAX_BYTES, "excess traffic");
                 let frame = codec::parse(&received[end + 4..next])?;
                 end = next;
                 if !activity || frame["type"] != "log" {

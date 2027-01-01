@@ -51,6 +51,7 @@ struct Control {
     clock: Option<u64>,
     cuts: VecDeque<Value>,
     counts: BTreeMap<String, u64>,
+    decisions: Vec<Value>,
     capture: Option<Value>,
     injection: Option<String>,
     failed: bool,
@@ -113,6 +114,7 @@ pub fn init() -> Result<()> {
         clock: clock(&initial["clockUnixMs"])?,
         cuts: cuts.clone().into(),
         counts: BTreeMap::new(),
+        decisions: Vec::new(),
         capture: None,
         injection: None,
         failed: false,
@@ -144,6 +146,42 @@ pub fn injection() -> Option<String> {
     CONTROL.get()?.lock().unwrap().injection.take()
 }
 
+pub enum Decision {
+    Defer(u64),
+    Fired(usize),
+}
+
+/// Keep every actual pass, including unarmed early polls. The retained
+/// projection supplies the original schedule, not the control request.
+pub fn decision(wait: &Value, epoch: i64, sampled: u64, outcome: Decision) -> Result<()> {
+    let (boundary, wake, fire) = match outcome {
+        Decision::Defer(target) => ("poll-empty", Some(target), None),
+        Decision::Fired(sequence) => ("fire-committed", None, Some(sequence)),
+    };
+    if let Some(state) = CONTROL.get() {
+        let mut state = state.lock().unwrap();
+        if state.cuts.front().is_some_and(timer_trace) {
+            let due = &wait["timer"]["dueAtUnixMs"];
+            ensure!(state.decisions.len() < 2048, "too many timer decisions");
+            state.decisions.push(json!([sampled, due, wake, fire]));
+        }
+    }
+    exchange(
+        boundary,
+        wait["scope"]["runId"].as_str().context("missing run")?,
+        None,
+        epoch,
+        sampled,
+        &[],
+        Some(wait),
+    )
+}
+
+fn timer_trace(key: &Value) -> bool {
+    matches!(key["case"].as_str(), Some("timer-replay-01" | "timer-replay-60"))
+        && matches!(key["boundary"].as_str(), Some("fire-committed" | "poll-empty"))
+}
+
 pub fn hit(
     boundary: &str,
     run: &str,
@@ -151,6 +189,18 @@ pub fn hit(
     epoch: i64,
     now: u64,
     bytes: &[u8],
+) -> Result<()> {
+    exchange(boundary, run, attempt, epoch, now, bytes, None)
+}
+
+fn exchange(
+    boundary: &str,
+    run: &str,
+    attempt: Option<&str>,
+    epoch: i64,
+    now: u64,
+    bytes: &[u8],
+    wait: Option<&Value>,
 ) -> Result<()> {
     let Some(state) = CONTROL.get() else {
         return Ok(());
@@ -182,19 +232,12 @@ pub fn hit(
         && let Some(capture) = state.capture.take()
     {
         header["cleaned"] = capture;
-    } else if state.clock.is_some()
-        && matches!(boundary, "fire-committed" | "poll-empty")
-        && matches!(
-            key["case"].as_str(),
-            Some("timer-replay-01" | "timer-replay-60")
-        )
-    {
-        header["pass"] = json!(
-            ["poll-empty", "fire-committed"]
-                .iter()
-                .filter_map(|k| state.counts.get(*k))
-                .sum::<u64>()
-        );
+    } else if timer_trace(&key) {
+        let wait = wait.context("missing timer observation")?;
+        header["timerId"] = wait["timer"]["timerId"].clone();
+        header["head"] = wait["head"].clone();
+        header["pass"] = json!(state.decisions.len());
+        header["decisions"] = json!(state.decisions);
     }
     let mut channel = Exchange(&mut state.stream, Instant::now());
     let body = serde_json::to_vec(&header)?;

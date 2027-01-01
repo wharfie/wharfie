@@ -398,7 +398,16 @@ fn normalize_numbers(value: &mut Value) -> Result<()> {
 }
 
 impl Run {
-    fn from_stored(name: &str, mut request: Request, expected_app_id: &str) -> Result<Self> {
+    fn from_stored(name: &str, request: Request, expected_app_id: &str) -> Result<Self> {
+        Self::validated(name, request, expected_app_id, MAX_DELAY_MS)
+    }
+
+    fn validated(
+        name: &str,
+        mut request: Request,
+        expected_app_id: &str,
+        max_delay: u64,
+    ) -> Result<Self> {
         // Includes input from the application's durable CLI mapper.
         normalize_payload(&mut request.input)?;
         ensure!(
@@ -422,8 +431,8 @@ impl Run {
                     ..
                 } => check_depth(value)?,
                 Step::Timer { id, delay_ms, .. } => ensure!(
-                    (1..=MAX_DELAY_MS).contains(delay_ms),
-                    "step {id}: delayMs must be from 1 to {MAX_DELAY_MS}"
+                    (1..=max_delay).contains(delay_ms),
+                    "step {id}: delayMs must be from 1 to {max_delay}"
                 ),
                 _ => {}
             }
@@ -982,6 +991,12 @@ fn append(db: &Connection, run: &mut Run, event: Event, now: u64) -> Result<()> 
 /// step in the same transaction.
 fn create(db: &Connection, name: &str, request: Request, expected: &Identity) -> Result<Run> {
     let run = Run::new(name, request, expected)?;
+    save_request(db, &run)?;
+    Ok(run)
+}
+
+fn save_request(db: &Connection, run: &Run) -> Result<()> {
+    let name = run.name();
     db.execute(
         "INSERT INTO runs VALUES (?1, ?2)",
         params![name, serde_json::to_string(&run.request)?],
@@ -989,8 +1004,7 @@ fn create(db: &Connection, name: &str, request: Request, expected: &Identity) ->
     if let Some(caller) = &run.request.mcp_caller {
         caller.save(db, name)?;
     }
-    retries::save(db, name, &run.request)?;
-    Ok(run)
+    retries::save(db, name, &run.request)
 }
 
 // The cursor, activation of a successor wait, and the indexed queue entry

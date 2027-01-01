@@ -42,7 +42,7 @@ fn snapshot(tx: &Connection, d: &Descriptor) -> Result<Value> {
     let mut authority = owner.public();
     if !authority.is_null() {
         authority["sessionDigest"] =
-            json!((!owner.row.is_idle()).then(|| codec::sha(owner.session.as_bytes())));
+            json!(owner.session.map(|s| codec::sha(s.as_bytes())));
     }
     Ok(
         json!({"observationVersion":1,"store":codec::parse(identity.as_bytes())?,

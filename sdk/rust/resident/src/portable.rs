@@ -20,9 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use descriptor::SETTING;
 use serde_json::Value;
 use stage::Stage;
-use std::{
-    env, fmt, fs, os::unix::process::CommandExt, path::Path, process::ExitCode, sync::Arc,
-};
+use std::{env, fmt, fs, os::unix::process::CommandExt, path::Path, process::ExitCode, sync::Arc};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Refusal {
@@ -172,7 +170,7 @@ pub fn probe() -> ExitCode {
 }
 
 #[cfg(all(feature = "portable-test", debug_assertions))]
-pub fn observe(verify:bool) -> ExitCode {
+pub fn observe(verify: bool) -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
     match isolate().and_then(|()| crate::ledger::portable::observe::run(verify)) {
         Ok(()) => ExitCode::SUCCESS,

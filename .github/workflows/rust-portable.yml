@@ -63,6 +63,13 @@ jobs:
           PORTABLE_HANDLER: ${{ runner.temp }}/handler
           PORTABLE_RELEASE: ${{ github.workspace }}/sdk/rust/target/release/wharfie-portable
         run: timeout 240 cargo test --locked -p wharfie-resident --features portable-test --test portable -- --ignored
+      - name: Check the existing Cargo consumer without portable features
+        working-directory: sdk/rust
+        run: |
+          cargo test --locked --release -p resident-apps --test native -- \
+            recovery::a_timer_and_a_signal_survive_crashes_with_one_entry_per_step \
+            recovery::a_live_takeover_turns_the_old_outcome_into_evidence_only \
+            activities::an_external_key_separates_direct_runs_and_steps_but_not_replays
       - name: Lint both paths
         if: ${{ !cancelled() }}
         working-directory: sdk/rust
