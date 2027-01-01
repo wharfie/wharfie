@@ -33,7 +33,11 @@ def wire_bytes(trial, path, attempt):
                     and attempt != VECTORS[10]["id"], "foreign-attempt-vector")
     if "hex" in fault:
         return bytes.fromhex(fault["hex"])
-    return (b"".join(packed({**base, **change}) for change in fault["frames"])
+    prefix = b""
+    if trial == "effect-request":
+        prefix = packed(dict(fault["prependBody"], attemptId=attempt))
+        require(prefix[:4] == b"\x00\x00\x01\x0b", "effect-request-length")
+    return (prefix + b"".join(packed({**base, **change}) for change in fault["frames"])
             + bytes.fromhex(fault.get("suffixHex", "")))
 
 
@@ -121,6 +125,13 @@ class History:
             require(self.sessions[epoch] == digest, "authority-session")
         expected = dict(public, sessionDigest=digest)
         same(stored, expected, "authority")
+        if self.admission_session is not None:
+            # Even a sample bracketing a concurrent public call cannot lose
+            # or replace the already observed offline admission.
+            require(len(snapshot["runs"]) == 1, "run-membership")
+            receipt = snapshot["runs"][0]["receipt"]
+            same([receipt.get("admissionEpoch"), receipt.get("admissionSessionDigest")],
+                 [self.admission, self.admission_session], "projection")
         return expected
 
     def check(self, snapshot, authority, history, epochs):

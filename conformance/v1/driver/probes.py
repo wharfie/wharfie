@@ -1,9 +1,9 @@
 """Role isolation, settings, disclosure and deliberately corrupt private copies."""
 import shutil
 
-from contract import (IDs, MIB, SCHEDULES, TRIALS, Violation, actions, decoded,
+from contract import (IDs, MANIFEST, MIB, SCHEDULES, TRIALS, Violation, actions, decoded,
                       frames, packed, read, require, same, sha)
-from processes import Command, SETTING, until, wall
+from processes import Command, SETTING, unresolved, until, wall
 from schedules import completion, first_worker, waiting
 from trial import HISTORY, NEGATIVE, contents, fresh, sync_dir
 
@@ -50,9 +50,8 @@ def settings_checks(config):
 
 
 def consent_checks(config):
-    flag = "--confirm-sensitive-output"
-    variants = {"omit": [], "double": [flag, flag], "value": [flag+"=true"],
-                "abbreviate": ["--confirm-sensitive"], "after-separator": ["--", flag]}
+    consent = MANIFEST["consent"]
+    probe = SCHEDULES["probes"]["consent-01"]
     for trial in TRIALS["cases"]["consent-01"]["both"]:
         with fresh(config, "consent-01", trial) as t:
             present = trial.startswith("present-") or trial in ("confirmed-cleanup", "redaction")
@@ -74,13 +73,21 @@ def consent_checks(config):
                 t.call("start", path="private-witness-sentinel", expected=2, error="MAPPER")
                 t.conflict()
             else:
-                variant = variants[trial.split("-", 1)[1]]
-                argv = ["wharfie", "output", "--name", t.ids.name, *variant, "--json"]
-                before = contents(t.root)
-                # A resolver that tries the stage before consent would fail.
+                state, variant = trial.split("-", 1)
+                require(state in probe["states"], "consent-state")
+                tokens = MANIFEST["commands"][consent["command"]].copy()
+                index = tokens.index(consent["replace"])
+                tokens[index:index+1] = consent["variants"][variant]
+                same(tokens, probe["argv"][variant], "consent-argv")
+                argv = [t.ids.name if arg == "N" else arg for arg in tokens]
+                before = contents(t.root), contents(t.witness), len(t.observer.execs)
+                missing = t.base / "missing"
                 t.call("output", argv=argv, expected=2, error="CONSENT",
-                       overrides={"WHARFIE_PORTABLE_DESCRIPTOR": str(t.base/"missing")})
-                require(contents(t.root) == before, "consent-before-read")
+                       overrides={"WHARFIE_PORTABLE_DESCRIPTOR": str(missing)},
+                       audit=unresolved(missing, t.root, "consent-resolution"), caller_observes=True)
+                require(before == (contents(t.root), contents(t.witness), len(t.observer.execs)-1),
+                        "consent-before-read")
+                t.note("consent-refused", resolverCalls=0)
             if present:
                 t.stable()
             else:

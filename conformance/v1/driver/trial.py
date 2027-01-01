@@ -64,6 +64,10 @@ def fresh(build, case, trial, *, name="check", path=None):
         try:
             yield t
             require(not t.observer.commands and not t.observer.live, "live-processes")
+            helper = (case == "guard-01" and trial != "owner-finish"
+                      or (case, trial) == ("wire-01", "helper"))
+            require(len(t.observer.helpers) == int(helper) and
+                    len(t.observer.cli) == int(case == "cli-01"), "role-count")
             t.verify_stage()
         except Exception as failure:
             # Keep the innermost interrupted order, not argv, data or replies.
@@ -140,8 +144,16 @@ class Trial:
         sync_dir(self.path.parent)
         require(self.path.read_bytes() == raw, "fixture-content")
 
+    def select_other(self):
+        require(not self.history.prefix, "changed-admission")
+        self.path, self.other = self.other, self.path
+        self.history = History(self.ids, self.path, self.build.engine, self.build.schema)
+
     def cut(self, boundary, epoch, attempt=None):
         require(not self.build.release, "release-control")
+        return self.key(boundary, epoch, attempt)
+
+    def key(self, boundary, epoch, attempt=None):
         return dict(case=self.case, boundary=boundary, runId=self.ids.run,
                     occurrence=1, attemptId=attempt, epoch=epoch)
 
@@ -196,9 +208,9 @@ class Trial:
             self.mapper_count += 1
             require(len(self.observer.mappers) == self.mapper_count, "map-once")
             mapper = self.observer.mappers[-1]
-            require(mapper.argv[1:] == cmd.argv[cmd.argv.index("--")+1:]
-                    and self.observer.exits.get(mapper.pid) == (2 if error == "MAPPER" else 0),
-                    "mapper")
+            require(mapper.argv[1:] == cmd.argv[cmd.argv.index("--")+1:], "mapper")
+            self.observer.stopped(mapper, 2 if error == "MAPPER" else 0)
+            require(not mapper.scratch.exists(), "mapper-cleanup")
         return reply
 
     def snapshot(self, env=None):
@@ -235,8 +247,9 @@ class Trial:
             self.replay()
             self.conflict()
 
-    def admitted(self, response):
-        snapshot = self.snapshot()
+    def admitted(self, response, *, snapshot=None):
+        if snapshot is None:
+            snapshot = self.snapshot()
         self.admission = integer(snapshot["authority"]["epoch"], "offline-epoch", high=1)
         self.epoch = self.admission
         self.authority = auth(self.epoch, "IDLE")
@@ -261,9 +274,9 @@ class Trial:
         return self.check(self.authority, [e["type"] for e in self.history.prefix],
                           self.history.epochs, starts, **kwargs)
 
-    def acquire(self, *, takeover=False, cuts=(), clock=None):
+    def acquire(self, *, takeover=False, cuts=(), clock=None, offer=(), audit=None):
         op = "takeover" if takeover else "worker"
-        worker = self.command(op, epoch=self.epoch, cuts=cuts, clock=clock)
+        worker = self.command(op, epoch=self.epoch, cuts=cuts, clock=clock, offer=offer, audit=audit)
         return self.receipt(worker, op)
 
     def receipt(self, worker, op):
@@ -353,14 +366,18 @@ class Trial:
         self.mark("output")
         return response
 
-    def trace(self):
-        if self.trial in SCHEDULES["cuts"].get(self.case, {}):
-            same(self.actions, schedule(self.case, self.trial), "cut-order")
-        return dict(case=self.case, trial=self.trial, revision=self.ids.revision, seed=1,
+    def subject(self):
+        return dict(revision=self.ids.revision, delayMs=self.ids.delay,
+                    stagedVariant=getattr(self.build, "handler_variant", "ordinary"),
                     engine=self.build.engine, buildMode="release" if self.build.release else "instrumented",
                     descriptorSha256=self.build.descriptor_hash,
                     engineSha256=self.build.locks["engine"]["sha256"],
-                    witnessSha256=self.build.locks["handler"]["sha256"],
+                    witnessSha256=self.build.locks["handler"]["sha256"])
+
+    def trace(self):
+        if self.trial in SCHEDULES["cuts"].get(self.case, {}):
+            same(self.actions, schedule(self.case, self.trial), "cut-order")
+        return dict(case=self.case, trial=self.trial, seed=1, **self.subject(),
                     probes=self.binding.copy(),
                     starts=len(self.observer.apps), entries=(self.witness / "synced").stat().st_size,
                     transactions=[e["transaction"] for e in self.history.prefix],

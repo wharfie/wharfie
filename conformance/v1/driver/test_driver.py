@@ -7,20 +7,28 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 from contract import TRIALS, Violation, identity, matrix, packed
-from probes import IDENTITY, retained_link, vector_trial
+from probes import IDENTITY, consent_checks, retained_link, vector_trial
+from recovery import delayed_reporter, stale_binding
 from roots import other_revision, race
 from run import Inventory, peer, run_engine
-from schedules import success, verdict
+from schedules import first_worker, success, verdict
 from trial import fresh
+from wire import hostile, variant
 
 
 class Judge(unittest.TestCase):
     def test_exact_cells(self):
         ordinary = matrix(False, False)
         release = matrix(True, False)
+        self.assertEqual((len(ordinary), len(release)), (179, 127))
+        self.assertIn(("stale-owner-01", "delayed-reporter"), release)
+        self.assertIn(("stale-owner-01", "stale-head"), ordinary-release)
+        self.assertIn(("wire-01", "effect-request"), release)
+        self.assertIn(("codec-01", "exponent-upper"), release)
         self.assertLess(release, ordinary)
         self.assertIn(("timer-replay-01", "after"), release)
         self.assertFalse(any(case == "evidence-pair-01" for case, _ in release))
@@ -59,18 +67,59 @@ class Judge(unittest.TestCase):
             check(reply, 5)
 
     def test_public_only_takeovers(self):
-        # Exercise the external timing proof with no socket and no controlled
-        # clock. The synthetic executable itself must fail the release gate.
+        # No barrier or clock handling. Offer a real arm in the before trial.
+        # The synthetic executable itself must fail the release binary gate.
         with peer(options) as cfg:
             cfg.release = True
             cfg.promotion = False
             with self.assertRaisesRegex(Violation, "^release-control$"):
                 run_engine(cfg)
+        with peer(options, "ignore-arm") as cfg:
+            cfg.release = True
             for timing in ("before", "after"):
                 with self.subTest(timing=timing), fresh(cfg, "timer-replay-01", timing) as t:
                     self.assertIsNone(success(t))
                     self.assertFalse(any("occurrence" in entry for entry in t.log))
+                    self.assertEqual(sum(e["action"] == "release-arm-ignored" for e in t.log),
+                                     int(timing == "before"))
                     self.assertEqual(t.history.current["status"], "COMPLETED")
+
+    def test_silent_release_reader(self):
+        for fault, rule in [("consume-arm", "read"), ("peek-arm", "read"), ("poll-arm", "wait")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                cfg.release = True
+                with self.assertRaisesRegex(Violation, f"^release-arm-{rule}$"):
+                    with fresh(cfg, "timer-replay-01", "before") as t:
+                        t.admit()
+                        first_worker(t, None, False)
+
+    def test_early_resolution_despite_consent_refusal(self):
+        with peer(options, "premature-resolution") as cfg:
+            with self.assertRaisesRegex(Violation, "^consent-resolution$"):
+                next(consent_checks(cfg))
+
+    def test_forbidden_effect_response(self):
+        with peer(options) as cfg, tempfile.TemporaryDirectory() as directory:
+            ordinary = variant(cfg, Path(directory), "effect-request")
+            with fresh(ordinary, "wire-01", "effect-request") as t:
+                hostile(t)
+                self.assertEqual(t.history.current["status"], "UNCERTAIN")
+        with peer(options, "replied-effect") as cfg, tempfile.TemporaryDirectory() as directory:
+            faulty = variant(cfg, Path(directory), "effect-request")
+            with self.assertRaisesRegex(Violation, "^host-reply$"):
+                with fresh(faulty, "wire-01", "effect-request") as t:
+                    hostile(t)
+
+    def test_stale_head_and_release_reporter(self):
+        with peer(options) as cfg, fresh(cfg, "stale-owner-01", "stale-head") as t:
+            stale_binding(t)
+            self.assertEqual(t.history.current["status"], "WAITING")
+        with peer(options, "ignore-arm") as cfg:
+            cfg.release = True
+            with fresh(cfg, "stale-owner-01", "delayed-reporter") as t:
+                delayed_reporter(t)
+                self.assertFalse(any("occurrence" in entry for entry in t.log))
+                self.assertEqual(t.history.current["status"], "UNCERTAIN")
 
     def test_first_use_waiters(self):
         # Test the driver's lock queue and membership observation with two

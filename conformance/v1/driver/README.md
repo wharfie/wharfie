@@ -4,8 +4,7 @@
 tests **one** supplied engine build. The [two-engine gate](https://github.com/wharfie/wharfie/issues/500)
 owns building, comparing and aggregating both builds of both engines.
 The [suite](../README.md), [manifest](../timer-replay-01.json) and
-[cut sequences](https://github.com/wharfie/wharfie/blob/dc3567bb75ee44874b5d5167a68fdfac5b0dfff5/conformance/v1/schedules.json)
-are inputs. A peer pass is not an
+[cut sequences](../schedules.json) are inputs. A peer pass is not an
 engine result.
 
 ## Reproduce on GitHub Actions
@@ -27,17 +26,14 @@ python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler"
 ```
 
-While stacked on the earlier #515 tree, the workflow checks out the
-updated inputs separately, asserts the exact second SHA and sets
-`DRIVER_DRAFT_SUITE` to its absolute `conformance/v1` directory. After
-integration the command reads the candidate's own suite. Both modes require
-the pinned suite digest in `contract.py`. A split checkout cannot establish
-single-candidate qualification.
+Use a single clean checkout. `contract.py` verifies the candidate's 31
+case-bundle files against the reviewed SHA-256
+`b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f`.
 
 ## Replay a result
 
 Download `portable-driver-<head SHA>` from the run. The artifact contains
-one JSONL stream. Use those exact checkouts, toolchains, build flags and
+one JSONL stream. Use that exact checkout, toolchains, build flags and
 command. Trial names select deterministic orders (seed 1). Run the
 whole command, including the fresh-root setup that precedes a fault.
 
@@ -64,16 +60,28 @@ whole command, including the fresh-root setup that precedes a fault.
   Both wrong-answer peers together fill one cell, as do both restart-delay
   trials. `projection-drift` requires all three changes separately:
   generation, protocol-failure disposition and original admission session.
-  Require exactly **19** `pass` keys for controls, exit 0 and the
+  The admission controls hold both peers after mapping, release each
+  winner first in turn, then test public P against a private Q decision.
+  Require exactly **22** `pass` keys (9 valid, 13 mutant), exit 0 and the
   matching final `complete` record. A missing cut, timeout, malformed
   transport, different first failure, duplicate or unexpected cell fails.
-* For each engine and seed the required inventory is **176 instrumented**
-  and **124 release** cells; with promotion 181 and 126. A missing
+* For each engine and seed the required inventory is **179 instrumented**
+  and **127 release** cells; with promotion 184 and 129. A missing
   dependency leaves missing cells and a failing exit. `failed` includes
   an assertion and source locations without operands. Reproduce against
   that revision. Never publish private paths, journals, copied stores,
   snapshots, operator streams, start bytes, verifier frames or authority
   material.
+
+For #500, run controls once per suite, seed and attempt. Partition engine
+results by `stagedVariant`, `witnessSha256` (the compiled handler) and
+`delayMs`. The common `ordinary` witness,
+`mapper-timeout` and each named wire variant have separate byte locks.
+Each partition must bind its own `witnessSha256`, revision and measured
+builds and compare both engines. Independently check disjoint membership
+and the complete union against the pinned matrix. The JSONL evidence is
+input to the gate; [qualification receipts](../qualification/README.md)
+have their own closed schema.
 
 ## What is independent
 
@@ -85,8 +93,9 @@ exact shape and every stored projection, including work, holds, starts and
 settlement. `processes.py` observes launches, process groups and exits,
 and observes the locked native writer's fd 1 writes on wire probes. At
 syscall exit it compares the accepted part of each test output buffer
-directly against the independent recipe. It leaves the engine's endpoint
-to the engine. The native program syncs its initializer and entry journals
+directly against the independent recipe. For `effect-request` it checks
+the input channel after both sides exit for any additional host bytes.
+The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.
 The controlled clock cannot advance the monotonic watchdog.
 

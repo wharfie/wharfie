@@ -59,10 +59,13 @@ func journal(name string, b []byte) {
 // Separate from main and before the first byte of the start, including
 // on rehearsal, truncated delivery or a host that never writes anything.
 func init() {
-	if os.Getenv(mode) == "activity" {
-		if fragmented() {
-			runtime.LockOSThread()
-		}
+	role := os.Getenv(mode)
+	if role == "mapper" || (role == "activity" && variant != "") {
+		// Keep all observed stdout writes on the initial exec thread,
+		// including after the initializer's blocking journal sync.
+		runtime.LockOSThread()
+	}
+	if role == "activity" {
 		require(filepath.IsAbs(os.Getenv("WHARFIE_SETTING_WITNESS")))
 		journal("init", []byte(fmt.Sprintf("{\"pid\":%d}\n", os.Getpid())))
 	}
@@ -141,6 +144,15 @@ func terminal(id string, result any) []byte {
 		doc["attemptId"] = "wla_kCO8msYh1a2x1G5IofEFtGROAS0Ro77QCD2YtF81xJI"
 	case "effect":
 		doc["type"] = "effect"
+	case "effect-request":
+		request := map[string]any{
+			"protocol": "wharfie.activity", "protocolVersion": 1,
+			"type": "effect-request", "attemptId": id, "sequence": 1,
+			"effectId": "effect-1", "capability": "store", "operation": "write",
+			"input": map[string]any{}, "requestedReplayProperties": []string{"idempotent"},
+		}
+		doc["sequence"] = 2
+		return append(frame(request), frame(doc)...)
 	case "sequence-gap":
 		doc["sequence"] = 2
 	case "two-terminals":
@@ -154,9 +166,6 @@ func terminal(id string, result any) []byte {
 }
 
 func activity() {
-	if variant != "" && !fragmented() {
-		runtime.LockOSThread()
-	}
 	var header [4]byte
 	_, err := io.ReadFull(os.Stdin, header[:2])
 	require(err == nil)
@@ -260,9 +269,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "cli")
 		os.Exit(7)
 	case "mapper":
-		if variant != "" {
-			runtime.LockOSThread()
-		}
 		require(len(os.Args) == 2)
 		if variant == "mapper-timeout" {
 			time.Sleep(30 * time.Second)

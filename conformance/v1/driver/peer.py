@@ -101,6 +101,8 @@ def integrity():
 
 if (sys.argv[1:3] == ["wharfie", "output"]
         and sys.argv[5:] != ["--confirm-sensitive-output", "--json"]):
+    if FAULT == "premature-resolution":
+        descriptor.exists()
     print("CONSENT", file=sys.stderr)
     sys.exit(2)
 
@@ -146,8 +148,19 @@ def observe():
 
 def arm():
     global clock, cuts, control
+    if FAULT == "ignore-arm":
+        return
     if "WHARFIE_TEST_CONTROL_FD" in os.environ:
         channel = socket.socket(fileno=int(os.environ.pop("WHARFIE_TEST_CONTROL_FD")))
+        if FAULT in ("consume-arm", "peek-arm", "poll-arm"):
+            with channel.dup() as alias:
+                if FAULT == "poll-arm":
+                    poll = select.poll()
+                    poll.register(alias, select.POLLIN)
+                    poll.poll(0)
+                else:
+                    alias.recv(1, socket.MSG_PEEK if FAULT == "peek-arm" else 0)
+            return
         channel.settimeout(10)
         control = channel.makefile("rwb")
         config = unpack(control, 65536)
@@ -311,6 +324,7 @@ def start(args):
     name = args[args.index("--name")+1]
     rid = workflow("r", "run", appId="steady-file", idempotencyKey=name)
     scope = dict(appId="steady-file", revisionId=revision, runId=rid)
+    barrier("peer-mapped", dict(scope=scope), None)
     if load()["store"] is None:
         with writer() as db:
             if db["store"] is None:
@@ -422,6 +436,11 @@ def guard():
                         piece = os.read(child.stdout.fileno(), 65536)
                         if not piece:
                             break
+                        if FAULT == "replied-effect" and not terminal:
+                            # A forbidden extra host frame. Even if the leader
+                            # already exited, the external reader sees it.
+                            child.stdin.write(pack(dict(type="reply", effectId="effect-1")))
+                            child.stdin.flush()
                         terminal.extend(piece)
                         if len(terminal) > 2*1048580:
                             sys.exit(1)
@@ -465,8 +484,8 @@ def fire(db, epoch, at):
     ready(db, 2, run["outputs"][0]["value"])
 
 
-def valid_binding(run, binding):
-    return all(run["attempts"][-1][k] == v for k, v in binding.items())
+def valid_binding(run, binding, head):
+    return run["head"] == head and all(run["attempts"][-1][k] == v for k, v in binding.items())
 
 
 def abandon(db, index):
@@ -567,20 +586,25 @@ def perform(epoch, i, firing=None, poll=None):
             owner(db, epoch)
             abandon(db, i)
         return
+    head = run["head"]
     inject = barrier("reporter-ready", run, epoch, aid)
     if inject:
         changed = claim.copy()
-        key = {"stale-attempt": "attemptId", "stale-generation": "generation",
-               "stale-fence": "fenceDigest"}[inject]
-        changed[key] = {"attemptId": aid + "x", "generation": generation + 1,
-                        "fenceDigest": sha(b"unrelated")}[key]
+        stale_head = head
+        if inject == "stale-head":
+            stale_head = 2
+        else:
+            key = {"stale-attempt": "attemptId", "stale-generation": "generation",
+                   "stale-fence": "fenceDigest"}[inject]
+            changed[key] = {"attemptId": aid + "x", "generation": generation + 1,
+                            "fenceDigest": sha(b"unrelated")}[key]
         with writer() as db:
-            if valid_binding(owner(db, epoch), changed):
+            if valid_binding(owner(db, epoch), changed, stale_head):
                 sys.exit(1)
         barrier("stale-rejected", run, epoch, aid)
     with writer() as db:
         run = owner(db, epoch)
-        if not valid_binding(run, claim):
+        if not valid_binding(run, claim, head):
             sys.exit(1)
         at = observe()
         timer = None
@@ -758,6 +782,13 @@ def main():
             events = run["events"]
             if FAULT == "swapped-history" and len(events) >= 3:
                 events[1], events[2] = events[2], events[1]
+            if FAULT == "mixed-admission" and run["head"] == 1:
+                # P won publicly. Present the other complete, internally
+                # consistent Q decision to the independent reader instead.
+                other = dict(path=str(root.parent / "other"))
+                events[0]["body"]["input"] = other
+                run["receipt"]["input"] = other
+                run["invocations"][0]["input"] = other
             # Mutate one field in a fresh private observation of the precise
             # accepted head. Leave public commands and all stored inputs alone.
             if FAULT == "projection-drift" and run["head"] == 4:

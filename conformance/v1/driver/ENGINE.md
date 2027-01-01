@@ -157,7 +157,7 @@ The following are the only extensions to that closed exchange:
 | `root-01` | `root-before-publication`, `root-published` | Admission run, null attempt and epoch. Immediately before publishing a binding / immediately after publication before admission. |
 | `timer-consumed-01`, `stale-owner-01` | `fire-before-commit`, `fire-committed` | Null attempt, acting worker epoch. Before the fenced decision, outside any lock that would exclude takeover / after commit before any release. |
 | `stale-owner-01` | `takeover-observed` | Null attempt, **predecessor** epoch. Pause the contender after observation but before the writer lock, then recheck the predecessor under lock. |
-| `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation` or `stale-fence`. Change only that field in a one-shot commit submission. Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
+| `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation`, `stale-fence` or `stale-head`. Change only that field in a one-shot commit submission (`stale-head`: expected 2 at actual head 3). Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
 | `pre-start-01` | `prepared`, `claimed` | Before claim with trusted guard ready (null attempt) / after claim before STARTED (capture attempt). Acting worker epoch. |
 | `lost-start-01` | `started`, `released`, `mid-header` | Capture attempt, acting epoch. After fenced commit before release / after release before delivery / after two header bytes. Serialize the delivery cut with the supervisor. |
 | `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held. Withhold the guard's exit confirmation even if the real group exits. Keep supervision running. |
@@ -172,8 +172,14 @@ The lost **after-entry** cut uses no private engine control. The witness
 syncs its marker then waits on `hold-entry`. The driver kills and reaps the
 owner, kills the still-held app group separately and checks guard cleanup.
 Release executables must have no control reader, test clock, capture,
-export or verification-only surface. Repeat real-time public and physical
-cuts with the release program and an external test reader.
+export or verification-only surface. On the 2 s release `before` trial the
+driver offers just the occurrence-1 capture key to the first worker with
+epoch 2 and a null clock. Ignore the entire private FD, including its
+environment variable. The driver requires no reads, peeks or waits,
+the complete arm to remain unread and the reverse stream empty
+through worker death. Repeat real-time public and physical cuts with the
+release program and an external test reader. Run `delayed-reporter` on
+both builds with the witness entry gate and ordinary public commands only.
 
 [Contract revision handoff](https://github.com/wharfie/wharfie/issues/491#issuecomment-8284990589):
 include `startDigest` and `settlement` in **every** exported attempt, null

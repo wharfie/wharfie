@@ -98,11 +98,19 @@ def capture(t, worker, end):
 def first_worker(t, clock, collect):
     t.history.schedule = clock
     cuts = []
+    offer = []
+    if t.build.release and (t.case, t.trial) == ("timer-replay-01", "before"):
+        offer = [t.key(VERIFICATION["boundary"], t.epoch+1, t.ids.attempt(0))]
+        recipe = MANIFEST["releaseProbe"]["arm"]
+        key, = recipe["cuts"]
+        same(dict(version=1, clockUnixMs=clock, cuts=offer),
+             dict(recipe, cuts=[dict(key, runId=t.ids.run, attemptId=t.ids.attempt(0))]),
+             "release-arm")
     if not t.build.release:
         if collect:
             cuts.append(t.cut(VERIFICATION["boundary"], t.epoch + 1, t.ids.attempt(0)))
         cuts.append(t.cut("wait-committed", t.epoch + 1, t.ids.attempt(0)))
-    worker = t.acquire(cuts=cuts, clock=clock)
+    worker = t.acquire(cuts=cuts, clock=clock, offer=offer)
     end = worker.begin + WATCHDOG
     proof = capture(t, worker, end) if collect else None
     if not collect:
@@ -116,7 +124,16 @@ def first_worker(t, clock, collect):
     require(clock is not None or worker.unix_ms <= scheduled <= wall() < due, "wait-order")
     if not collect:
         t.mark("wait-committed", scheduled=scheduled, due=due)
+    if offer:
+        attempt, = t.history.attempts
+        same(offer, [t.key(VERIFICATION["boundary"], attempt["epoch"], attempt["attemptId"])],
+             "release-key")
+        require(attempt["epoch"] == t.epoch and not t.observer.apps[0].scratch.exists(),
+                "release-cleanup")
     t.kill(worker)
+    if offer:
+        require(worker.control_end and worker.unread is None and not worker.pending, "release-arm")
+        t.note("release-arm-ignored", unread=True, replyBytes=0)
     require(clock is not None or wall() < due, "missed-wait")
     return proof, waiting(t, t.epoch)
 
@@ -195,12 +212,12 @@ def success(t, *, collect=False):
         final = correlate()
         lo, hi = min(offset[0], final[0]), max(offset[1], final[1])
         require(hi-lo <= 2+t.ids.delay*.0005, "clock-step")
-        # Include millisecond storage precision and the full clock brackets.
-        dispatch(trial, t.ids.delay, due-hi-1, due-lo+1, worker.begin*1000,
-                 worker.ack*1000, release.at*1000)
         t.note("dispatch-bracket", uncertaintyUs=int((hi-lo+2)*1000)+1,
                receiptAfterInvokeUs=int((worker.ack-worker.begin)*1e6),
                execAfterInvokeUs=int(elapsed*1e6))
+        # Include millisecond storage precision and the full clock brackets.
+        dispatch(trial, t.ids.delay, due-hi-1, due-lo+1, worker.begin*1000,
+                 worker.ack*1000, release.at*1000)
     if cuts:
         check_samples(t, worker, header, due)
         require(worker.samples[-1][0] == t.history.timer["firedAtUnixMs"], "sampled-fire")
