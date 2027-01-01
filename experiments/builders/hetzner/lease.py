@@ -115,7 +115,8 @@ def progress(state, host, cloud, close=False):
     if 'moving' in state:
         cloud.move_source(state['moving'])
     if draining:
-        require(drained['state'] == 'draining' and drained['outstanding'] == 0
+        require(drained['state'] in ('draining', 'revoked')
+                and type(drained['outstanding']) is int and drained['outstanding'] == 0
                 and drained['placement'] == 'host-' + state['plan']['name'], 'wrong drain evidence')
         until = drained['last_receipt_expiry']
         require(until is None or type(until) is int and until > 0, 'invalid receipt expiry')

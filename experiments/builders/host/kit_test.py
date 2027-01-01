@@ -252,6 +252,38 @@ class Installed(unittest.TestCase):
         ready = json.loads(self.cli(self.register, 'drained', '--root', self.root))
         self.assertEqual(ready['last_receipt_expiry'], deadline + 86400)
 
+    def test_revocation_stays_revoked_and_requires_physical_settlement_and_retention(self):
+        for name, data in MI_FILES.items():
+            (self.home / name).write_bytes(data)
+        self.init('--marginal', self.home)
+        service = Supervisor(self.root)
+        drain = (self.register, 'drained', '--root', self.root)
+        with closing(service.db):
+            deadline = int(time.time()) + 600
+            for key in ('done', 'live'):
+                row = service.ledger.reserve(dict(submission=key, digest=sha(key.encode()),
+                                                  placement=service.placement), deadline)
+                self.assertTrue(service.ledger.claim(key, row['attempt']))
+            done = service.ledger.inspect('done')['attempt']
+            service.ledger.settle('done', done, 'success', stopped=True)
+            service.db.execute('INSERT INTO payloads(attempt,receipt,expires) VALUES(?,?,?)',
+                               (done, b'receipt', deadline + 86400))
+            service.ledger.retire(revoke=True)
+            service.ledger.retire()
+            self.assertIsNone(service.db.execute('SELECT receipt FROM payloads').fetchone()[0])
+            self.cli(*drain, refused=True)
+            service.ledger.settle('live', row['attempt'], 'worker-error', stopped=True)
+            left = self.root / 'source-left'
+            left.mkdir()
+            self.cli(*drain, refused=True)
+            left.rmdir()
+            for _ in range(2):
+                service.ledger.retire()
+                self.assertEqual(json.loads(self.cli(*drain)), dict(
+                    placement=service.placement, state='revoked', outstanding=0,
+                    last_receipt_expiry=deadline + 86400))
+                self.assertEqual(service.ledger.inspect('live')['state'], 'cancelled')
+
     def test_wrong_key_endpoint_limits_and_unapproved_cargo_never_initialize(self):
         for flag, bad in [('--fingerprint', 'SHA256:' + sha(KEY)), ('--fingerprint', PIN + '='),
                           ('--host', '127.0.0.999'), ('--host', 'host..example'), ('--port', '65536'),

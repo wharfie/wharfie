@@ -163,6 +163,13 @@ recorded server, IP, firewall and public key, in order. `closed` requires a
 final inventory showing all four absent. Local keys and records remain in
 the private session directory.
 
+Emergency revocation does not bypass retirement checks. `down` accepts
+`revoked` from the matched kit after physical settlement and observes the
+same check deadline plus one day even when receipts have been invalidated.
+If an older client's list misses retained `blobs/`, archive refuses: inspect
+the original ID again with the paired client. Investigate `stage-` leftovers
+only with all senders stopped. Re-run `down` on the same journal.
+
 For a lease created before the worker cutoff was introduced, keep the original
 `profile.json`, native state and installed binaries. The operator can use that
 pairing for retirement only. Start a new lease for any new work.

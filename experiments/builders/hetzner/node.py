@@ -13,7 +13,7 @@ import time
 from dispatch import check_host_policy, decode, encode, job_path, private
 from host.placement import connection
 from host.register import endpoint
-from worker import MARGINAL, marginal_project, read_marginal, regular, require, sha
+from worker import MARGINAL, marginal_project, read_marginal, regular, require, sha, withdrawal_requested
 
 
 HERE = Path(__file__).resolve().parent
@@ -158,6 +158,7 @@ class Host:
         root = private(self.paired / '.wharfie-builder' / 'ssh-v1')
         records = {}
         for path in root.iterdir():
+            require(not path.name.startswith('stage-'), 'inspect unfinished native staging before retiring')
             if path.name.startswith('job-'):
                 record = decode(regular(private(path) / 'record', 16384))
                 key = record['submission']
@@ -319,7 +320,11 @@ print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER 
                 'missing native settlement or worker job in pilot archive')
         root = self.paired / '.wharfie-builder' / 'ssh-v1'
         for key, record in records.items():
-            settled = decode(regular(job_path(root, key) / 'settled', 4096))
+            job = job_path(root, key)
+            # Earlier clients could publish settled and crash with source
+            # still present. Their empty list is insufficient for deletion.
+            require(not withdrawal_requested(job / 'blobs'), 'inspect retained native blobs before retiring')
+            settled = decode(regular(job / 'settled', 4096))
             require(archived[key]['digest'] == record['digest']
                     and settled == {k: archived[key][k] for k in
                                     ('attempt', 'digest', 'submission', 'state', 'outcome', 'deadline')},

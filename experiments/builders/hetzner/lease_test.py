@@ -143,7 +143,7 @@ class LeaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unresolved'):
                 lease.progress(self.state, machine, self.cloud)
             machine.retire.side_effect = None
-            machine.retire.return_value = dict(placement='host-' + self.plan['name'], state='draining',
+            machine.retire.return_value = dict(placement='host-' + self.plan['name'], state='revoked',
                                                outstanding=0, last_receipt_expiry=95000)
             self.assertEqual(lease.progress(self.state, machine, self.cloud)['phase'], 'retaining')
             lease.progress(self.state, machine, self.cloud, close=True)
@@ -270,10 +270,18 @@ class LeaseTests(unittest.TestCase):
         lease.write(job / 'settled', settled)
         row = dict(settled, releases=1, placement=self.state['registration']['placement'])
         host.operator = Mock(side_effect=[[], [dict(row, attempt='c' * 32)],
-                                          [row, dict(row, submission='missing')], [row]])
+                                          [row, dict(row, submission='missing')], [row], [row], [row]])
         for _ in range(3):
             with self.assertRaisesRegex(ValueError, 'native settlement'):
                 host.archive()
+        (job / 'blobs').mkdir()
+        with self.assertRaisesRegex(ValueError, 'retained native'):
+            host.archive()
+        (job / 'blobs').rmdir()
+        (root / 'stage-orphan').mkdir()
+        with self.assertRaisesRegex(ValueError, 'unfinished native'):
+            host.archive()
+        (root / 'stage-orphan').rmdir()
         self.assertEqual(host.archive(), [row])
 
     def test_existing_resources_never_become_deletion_targets(self):

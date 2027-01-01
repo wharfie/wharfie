@@ -339,4 +339,6 @@ qualification and registration. Use the approved pair for the successor's
    After retention and reconciliation retire the old key and unit explicitly
    and preserve the ledger. Emergency `supervisor.py ROOT revoke` also
    requests stops **and immediately destroys retained receipts**; it is not
-   an upgrade step. Keep supervision running until cleanup is confirmed.
+    an upgrade step. Keep supervision running until cleanup is confirmed.
+    `drained` also accepts a settled revoked ledger and reports `revoked`;
+    repeating `drain` never restores access or shortens the v2 retention hold.
