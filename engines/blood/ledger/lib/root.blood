@@ -14,7 +14,7 @@ pub extern service Os {
     fn close(fd: i32) -> i32 = "close"
     fn fsync(fd: i32) -> i32 = "fsync"
     fn chmod(fd: i32, mode: u32) -> i32 = "fchmod"
-    fn pread(fd: i32, mut bytes: [u8], offset: i64) -> i64 = "pread"
+    fn pread(fd: i32, mut bytes: [u8], used: u64, offset: i64) -> i64 = "wf_dir_pread"
     fn write(fd: i32, data: [u8]) -> i64 = "wf_dir_write"
     fn link(from: i32, src: [u8], to: i32, dst: std.ffi.CStr, flags: i32) -> i32 = "wf_dir_link"
     fn random(mut bytes: [u8]) -> i64 = "wf_dir_random"

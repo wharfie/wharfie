@@ -73,12 +73,19 @@ priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
 priv fn identify(fd: i32, app: stage.Stage) needs { Os, Sql } fails { Error } {
     let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
     let last: Vec<u8> = [0]
-    let count = Os.pread(fd, mut actual, 0)
-    if count < 0 { fail io() }
-    // A partial marker cannot prove ownership. Once both identity pages
-    // match, a missing byte of the immutable base extent is corruption.
-    if count != actual.len().to_i64() { fail wrong() }
-    let tail = Os.pread(fd, mut last, IMAGE_BYTES.to_i64() - 1)
+    // Only EOF proves a partial marker. Advance both the destination and
+    // file offset on every positive read, including across page boundaries.
+    let used: u64 = 0
+    while used < actual.len() {
+        let count = Os.pread(fd, mut actual, used, used.to_i64())
+        if count == -4 { continue }
+        if count < 0 { fail io() }
+        if count == 0 { fail wrong() }
+        used += count.to_u64()
+    }
+    // After both identity pages match, a missing base tail is corruption.
+    let tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1)
+    while tail == -4 { tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1) }
     if tail < 0 { fail io() }
     let expected = empty_image(app)?
     for i in 0..actual.len() {

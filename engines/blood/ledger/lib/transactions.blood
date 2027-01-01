@@ -55,18 +55,24 @@ priv fn begin_write(store: Store) needs { Os, Sql } fails { Error } {
     }
 }
 
-pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Sql } fails { Error } {
+// A fresh read can recover a journal left after open. Recheck the directory,
+// main inode and every member before SQLite can touch that journal.
+priv fn begin_read(store: Store, app: stage.Stage) needs { Os, Sql } fails { Error } {
     validate_stage(app)?
+    same_store(store)?
+    exec(store.db, "BEGIN")?
+}
+
+pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     let db = store.db
-    exec(db, "BEGIN")?
     defer { rollback(db) }
     verify_all(db, app)?
 }
 
-pub fn inspect(store: Store, app: stage.Stage, name: str) -> View needs { Sql } fails { Error } {
-    validate_stage(app)?
+pub fn inspect(store: Store, app: stage.Stage, name: str) -> View needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     let db = store.db
-    exec(db, "BEGIN")?
     defer { rollback(db) }
     let owner = verify_all(db, app)?
     lookup(db, name, owner)?
@@ -82,10 +88,9 @@ pub struct Ready {
     pub selected_json: str
 }
 
-pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Sql } fails { Error } {
-    validate_stage(app)?
+pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     let db = store.db
-    exec(db, "BEGIN")?
     defer { rollback(db) }
     let owner = verify_all(db, app)?
     if owner.state != "ACTIVE" || !same_owner(owner, token) { fail stale() }
@@ -176,7 +181,6 @@ pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) 
     same_store(store)?
     binding(store.db, app)?
     if needs_readback(store.db)? {
-        same_store(store)?
         let check = try {
             inspect(store, app, item.name)?
         } catch {
@@ -192,7 +196,6 @@ pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) 
 priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Os, Sql } fails { Error } {
     same_store(store)?
     if needs_readback(store.db)? {
-        same_store(store)?
         let actual = observe(store, app)?
         if !same_owner(actual, wanted) { fail io() }
     }
