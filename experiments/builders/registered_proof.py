@@ -76,6 +76,8 @@ class Clients:
             with (root / name / 'dispatcher/src/plan.rs').open('a') as f:
                 f.write(f'\n// {name}\n')
         self.run('host', 'import', 'cold', '--profile', root / 'profile', '--identity', root / 'client')
+
+    def probe(self):
         cap = self.run('host', 'probe', 'cold')['capabilities']
         require(cap['protocol'] == cap['slots'] == 2 and cap['seed'] is None,
                 'not a registered two-slot cold worker')
@@ -143,6 +145,7 @@ def faults(root, tools, service, gates, command, db, clients):
     for gate in ('acknowledgement', 'removing', 'removed'):
         (gates / gate).touch()
     with daemon(command, db, root), ExitStack() as paused:
+        clients.probe()
         first = clients.send('alpha')
         a = until(lambda: clients.row('alpha'))['attempt']
         with frozen('wf-' + a, require_lock=True) as left:
