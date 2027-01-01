@@ -97,7 +97,8 @@ priv fn commit_event(store: Store, app: stage.Stage, s: Track) needs { Os, Sql }
     let _ = verify_all(store.db, app)?
     same_store(store)?
     if needs_readback(store.db)? {
-        let _ = snapshot(store, app)?
+        begin_read(store, app)?
+        let _ = verify_all(store.db, app)?
         if scalar(store.db, "SELECT count(*) FROM events WHERE run=?1 AND seq=?2 AND seal=?3",
             [t(s.workflow.run.id), n(s.seq), t(s.seal)])? != 1 { fail io() }
     }

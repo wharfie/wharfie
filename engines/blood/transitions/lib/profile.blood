@@ -34,13 +34,6 @@ priv fn verify_members(db: Db, count: i64) needs { Sql } fails { Error } {
         scalar(db, "SELECT count(*)-count(DISTINCT fence) FROM attempts", [])? != 0 { fail corrupt() }
 }
 
-// All new snapshot operations revalidate directory membership before the
-// first pager read, including when the connection predates a hot journal.
-priv fn snapshot(store: Store, app: stage.Stage) -> Owner needs { Os, Sql } fails { Error } {
-    begin_read(store, app)?
-    verify_all(store.db, app)?
-}
-
 /// Provision scratch only under an authenticated, already bound store.
 /// Existing guard evidence is never authority or an input to the fold.
 pub fn spool(store: Store, app: stage.Stage, token: Owner) -> str needs { Os, Sql, guard.Os } fails { Error } {

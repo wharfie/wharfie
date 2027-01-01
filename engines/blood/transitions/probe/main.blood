@@ -29,6 +29,52 @@ priv fn admit(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger.S
     std.sys.Stdio.write_out("$document\n")?
 }
 
+// A timer replay has neither an invocation nor an invocation status. Bind
+// those empty fields to the handoff just like any other current projection.
+priv fn handoff(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger.Sql, std.sys.Clock } fails { ledger.Error } {
+    let item = ledger.prepare(app, "check", "check", codec.decode(raw) ?? fail bad())?
+    let store = ledger.open(root, app, true)?
+    defer { ledger.close(store) }
+    let token = ledger.observe(store, app)?
+    let old = ledger.begin_admission(store, app, item, token)?
+    if !old.replayed || old.view.status != "WAITING" || old.view.head.invocation_id != "" ||
+        old.view.invocation_status != "" { fail bad() }
+    ledger.abort(store)?
+    for i in 0..3 {
+        let d = ledger.begin_admission(store, app, item, token)?
+        match i {
+            0 => { d = old.clone() }
+            1 => { d.view.head.invocation_id = "other" }
+            _ => { d.view.invocation_status = "RUNNABLE" }
+        }
+        try {
+            ledger.commit(store, app, item, d)?
+            fail bad()
+        } catch {
+            e => { if e.code != "IO" { fail e } }
+        }
+        let _ = ledger.observe(store, app)?
+    }
+    // None of these refusals may tear down the pending writer or savepoint.
+    let pending = ledger.begin_admission(store, app, item, token)?
+    for i in 0..6 {
+        try {
+            match i {
+                0 => { let _ = ledger.preflight(root, app)? }
+                1 => { ledger.unlock(ledger.initialize(root, app, item)?) }
+                2 => { ledger.close(ledger.open("$root/absent", app, false)?) }
+                3 => { let _ = ledger.poll_work(store, app, token)? }
+                4 => { let _ = ledger.inspect_json(store, app, "check")? }
+                _ => { let _ = ledger.output_json(store, app, "check")? }
+            }
+            fail bad()
+        } catch {
+            e => { if e.code != "IO" { fail e } }
+        }
+    }
+    ledger.commit(store, app, item, pending)?
+}
+
 priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
     for i in 0..8 {
         let copy = ticket.clone()
@@ -80,6 +126,15 @@ priv fn reopened(root: str, app: stage.Stage, now: i64) needs { ledger.Os, ledge
     closed = true
     let next = ledger.open(root, app, true)?
     defer { ledger.close(next) }
+    // A stale generation must fail before even touching the TEMP schema,
+    // including when SQLite reuses the address on the next open.
+    try {
+        let _ = ledger.launch(store, app, ticket, mut h)?
+        fail bad()
+    } catch {
+        e => { if e.code != "IO" { fail e } }
+    }
+    ledger.close(store)
     let _ = ledger.launch(next, app, ticket, mut h)?
     fail bad()
 }
@@ -130,6 +185,7 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
     if args.len() != 2 { fail bad() }
     let mode = args[0]
     if mode == "admit" { return admit(root, app, args[1])? }
+    if mode == "handoff" { return handoff(root, app, args[1])? }
     let value = std.num.parse_u64(args[1]) ?? fail bad()
     let now = value.to_i64()
     if mode == "reopened" { return reopened(root, app, now)? }
@@ -150,7 +206,21 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         return
     }
     let token = ledger.observe(store, app)?
-    if mode == "acquire" || mode == "replace" || mode == "observed" {
+    if mode == "spill" {
+        // Another process will kill this uncommitted writer after a
+        // preopened execution handle actually contends for SHARED.
+        let input = codec.decode(r#"{"path":"/peer"}"#) ?? fail bad()
+        let item = ledger.prepare(app, "check", "peer", input)?
+        if ledger.begin_admission(store, app, item, token)?.replayed { fail bad() }
+        ledger.flush(store)?
+        pause(mode, "spill")?
+        ledger.abort(store)?
+    } else if mode == "retained" {
+        once(store, app, token, "run", now)?
+        let timer = ledger.poll_work(store, app, token)?
+        ledger.fire(store, app, token, timer, timer.due)?
+        once(store, app, token, "duplicate", timer.due)?
+    } else if mode == "acquire" || mode == "replace" || mode == "observed" {
         pause(mode, "observed")?
         let epoch: Option<i64> = if mode == "acquire" { .None } else { .Some(token.epoch) }
         let owner = ledger.acquire_worker(store, app, token, epoch, now)?

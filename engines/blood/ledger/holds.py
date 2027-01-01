@@ -1,6 +1,7 @@
 """Focused Linux regressions for #526. Never print a row, session or trace."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+import fcntl
 import os
 from pathlib import Path
 import select
@@ -13,7 +14,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from trials import (DB, ENGINE, HERE, TIMEOUT, Fixture, check, contents, digest, directory_lock,
+from trials import (DB, ENGINE, HERE, TIMEOUT, Fixture, await_denial, check, contents, digest, directory_lock,
                     empty_store, finish, go, kill, mutate, paused, private, rendezvous, result, rows,
                     stop_at_page_one, unchanged)
 
@@ -109,6 +110,166 @@ def preopened(f, active, entry="inspect", ambiguous=False):
     f.receipt(unchanged(f, root, "start", path=f.p), True)
     unchanged(f, root, "inspect", name="growth", error="NOT_FOUND")
     print(f"{state} {epoch} {entry}: exact prior 25/21 recovery on", "clean reopen" if ambiguous else "same handle")
+
+
+@contextmanager
+def contender(f, root, mode, trace):
+    if mode == "opening":
+        # Even configure on a previously unopened file can reach recovery.
+        # Start this case only after the growing writer holds EXCLUSIVE.
+        argv, env = f.command(root, "inspect")
+        p = subprocess.Popen([shutil.which("strace"), "--kill-on-exit", "-qq", "-yy", "-e", "trace=fcntl",
+                              "-o", f"/dev/fd/{trace}", *argv], env=env, pass_fds=(trace,),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            yield p
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.communicate(timeout=TIMEOUT)
+    else:
+        boundary = mode if mode.startswith("cold-") else f"before-{mode}-ACTIVE"
+        if mode == "before-writer":
+            boundary = mode
+        with paused(f, root, mode, boundary, epoch=2, trace_fd=trace) as p:
+            directory_lock(root, held=False)
+            if trace is None:
+                assert sum(os.path.samefile(fd, root / DB) for fd in Path(f"/proc/{p.pid}/fd").iterdir()) == 1
+            yield p
+
+
+def hot_identity(f, mode, change, wait):
+    root = private(f.base / f"identity-{mode}-{change}-{wait}")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    prior = rows(root)
+    rd, wr = os.pipe()
+    with os.fdopen(rd, "rb") as trace, os.fdopen(wr, "wb") as sink:
+        # Enter the two barriers in opposite orders for a fresh open and an
+        # idle, already configured connection. No sleep establishes a cut.
+        with ExitStack() as stack:
+            if mode != "opening":
+                p = stack.enter_context(contender(f, root, mode, wr if wait else None))
+            writer, events = stack.enter_context(rendezvous(
+                f, root, "commit-write", "enter-commit", name="growth", path="/" + "x" * 4095, epoch=2))
+            original = stop_at_page_one(root, writer, events)
+            if mode == "opening":
+                p = stack.enter_context(contender(f, root, mode, wr))
+            sink.close()
+            locked = False
+            if wait:
+                if mode != "opening":
+                    go(p)
+                assert await_denial(trace.fileno(), root) and writer.poll() is None and p.poll() is None
+                try:
+                    directory_lock(root, held=False)
+                except AssertionError:
+                    locked = True
+            else:
+                kill(writer)
+            if change == "marker":
+                (root / "marker.partial").write_bytes(b"ambiguous")
+            elif change == "version":
+                assert (root / DB).read_bytes()[60:64] == b"\0\0\0\2"
+                with (root / DB).open("r+b") as db:
+                    db.seek(63)
+                    db.write(b"\1")
+            else:
+                assert change == "none" and wait
+            dirty = contents(root)
+            assert (DB + "-journal") in dirty
+            if wait:
+                kill(writer)
+            else:
+                go(p)
+            out, err = p.communicate(timeout=TIMEOUT)
+            preserved = dirty == contents(root)
+            print(f"{mode}: denied SHARED={wait}, root locked={locked}, changed {change}, "
+                  f"exit={p.returncode}, preserved hot directory={preserved}")
+            if change == "none":
+                result(mode, p.returncode, out, err)
+                if mode == "before-writer":
+                    f.receipt(out, True)
+                else:
+                    f.receipt(out, state="ACTIVE", epoch=2)
+                assert not locked and not preserved and (root / DB).read_bytes() == original and rows(root) == prior
+                return
+            result(mode, p.returncode, out, err, "WRONG_STORE")
+            assert preserved and not locked
+    if change == "marker":
+        (root / "marker.partial").unlink()
+    else:
+        with (root / DB).open("r+b") as db:
+            db.seek(63)
+            db.write(b"\2")
+    f.receipt(f.call(root, "inspect"), state="ACTIVE", epoch=2)
+    assert (root / DB).read_bytes() == original and rows(root) == prior
+    unchanged(f, root, "inspect", name="growth", error="NOT_FOUND")
+    print("Removal of only the injected change permitted exact recovery of ACTIVE 2 and the prior DB")
+
+
+def reserved_wait(f, change):
+    # This time the other writer allows SHARED. Entry must unwind a failed
+    # upgrade and check the physical prefix again on the next attempt.
+    root = private(f.base / f"reserved-{change}")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    rd, wr = os.pipe()
+    with os.fdopen(rd, "rb") as trace, os.fdopen(wr, "wb") as sink, \
+            contender(f, root, "release", wr) as p, closing(sqlite3.connect(root / DB)) as db:
+        sink.close()
+        db.execute("BEGIN IMMEDIATE")
+        go(p)
+        assert await_denial(trace.fileno(), root, reserved=True)
+        directory_lock(root, held=False)
+        if change == "version":
+            with (root / DB).open("r+b") as raw:
+                raw.seek(63)
+                raw.write(b"\1")
+        if change == "marker":
+            (root / "marker.partial").touch()
+        image = contents(root)
+        db.rollback()
+        if change == "none":
+            assert finish(p, "release") == b"released 2\n"
+            assert rows(root)["authority"] == [(1, "IDLE", 2, None)]
+        else:
+            finish(p, "release", "WRONG_STORE")
+            assert contents(root) == image
+    print(f"Denied RESERVED then {change}: revalidated before release, no root flock")
+
+
+def overlap(f, op):
+    root = private(f.base / f"overlap-{op}")
+    f.start(root, f.p)
+    original = (root / DB).read_bytes()
+    with paused(f, root, "overlap", "after-" + op, name=op, epoch=1) as p:
+        directory_lock(root, held=False)
+        with (root / DB).open("r+b") as db:
+            try:
+                fcntl.lockf(db, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0x40000001)
+            except BlockingIOError:
+                reserved = True
+            else:
+                reserved = False
+        print(f"Nested {op} during admission: original writer still holds RESERVED={reserved}")
+        go(p)
+        finish(p, op)
+        assert reserved
+    assert (root / DB).read_bytes() == original
+    check(f, root, f.p)
+
+
+def handoff(f, kind):
+    root = private(f.base / f"handoff-{kind}")
+    f.start(root, f.p)
+    before = contents(root)
+    argv, env = f.command(root, "handoff", name=kind, replace=f.p)
+    proc = subprocess.run(argv, env=env, capture_output=True, timeout=TIMEOUT)
+    print(f"Commit {kind}: exit={proc.returncode}, original store unchanged={before == contents(root)}")
+    result(kind, proc.returncode, proc.stdout, proc.stderr, "IO")
+    assert before == contents(root)
+    check(f, root, f.p)
 
 
 def split_identity(f, kind, markers, error):
@@ -272,13 +433,7 @@ def truncated(f):
     print("Matching catalog and binding, physical base truncated by one byte: INTEGRITY")
 
 
-def index_only(f):
-    source = private(f.base / "index-source")
-    f.start(source, f.p)
-    assert f.call(source, "acquire") == b"acquired 2\n"
-    f.call(source, "ready")
-    prior = rows(source)
-    root = shutil.copytree(source, f.base / "index-damage")
+def damage_index(root, prior):
     uri = (root / DB).as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         page, = db.execute("SELECT rootpage FROM sqlite_schema WHERE name='eligible'").fetchone()
@@ -287,26 +442,58 @@ def index_only(f):
     leaf = raw[(page - 1) * size:page * size]
     assert leaf[0] == 10 and leaf.count(b"ACTIVITY") == 1
     offset = (page - 1) * size + leaf.index(b"ACTIVITY")
-    with paused(f, root, "index-ready", "index-ready", epoch=2) as ready, \
-            paused(f, root, "index-release", "index-release", epoch=2) as release:
-        for p in (ready, release):
-            assert not any(os.path.samefile(fd, root / DB) for fd in Path(f"/proc/{p.pid}/fd").iterdir())
-        assert rows(root) == prior
-        with (root / DB).open("r+b") as db:
-            db.seek(offset)
-            db.write(b"X")
-        assert (root / DB).read_bytes() == raw[:offset] + b"X" + raw[offset + 1:]
-        image = contents(root)
-        for mode, p in (("ready", ready), ("release", release)):
-            go(p)
-            finish(p, mode, "INTEGRITY")
-            assert contents(root) == image
+    assert offset > size and rows(root) == prior
+    with (root / DB).open("r+b") as db:
+        db.seek(offset)
+        db.write(b"X")
+    assert (root / DB).read_bytes() == raw[:offset] + b"X" + raw[offset + 1:]
+    image = contents(root)
     with closing(sqlite3.connect(uri, uri=True)) as db:
         for table, expected in prior.items():
             assert db.execute(f"SELECT * FROM {table} NOT INDEXED ORDER BY rowid").fetchall() == expected
         assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
         assert any("eligible" in row for row, in db.execute("PRAGMA integrity_check"))
         assert db.execute("SELECT kind FROM work INDEXED BY eligible").fetchall() == [("XCTIVITY",)]
+    assert image == contents(root)
+    return image, page
+
+
+def warm_index(f, mode):
+    root = private(f.base / f"warm-{mode}")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    prior = rows(root)
+    with paused(f, root, mode, f"before-{mode}-ACTIVE", epoch=2) as p:
+        directory_lock(root, held=False)
+        assert sum(os.path.samefile(fd, root / DB) for fd in Path(f"/proc/{p.pid}/fd").iterdir()) == 1
+        image, page = damage_index(root, prior)
+        go(p)
+        out, err = p.communicate(timeout=TIMEOUT)
+        preserved = contents(root) == image
+        with closing(sqlite3.connect((root / DB).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            held = db.execute("SELECT * FROM authority NOT INDEXED").fetchall() == prior["authority"]
+        print(f"Warm {mode}: eligible leaf {page}, unchanged header, exit={p.returncode}, "
+              f"preserved bytes={preserved}, preserved ACTIVE 2={held}")
+        result(mode, p.returncode, out, err, "INTEGRITY")
+        assert held and preserved
+
+
+def index_only(f):
+    source = private(f.base / "index-source")
+    f.start(source, f.p)
+    assert f.call(source, "acquire") == b"acquired 2\n"
+    f.call(source, "ready")
+    prior = rows(source)
+    root = shutil.copytree(source, f.base / "index-damage")
+    with paused(f, root, "index-ready", "index-ready", epoch=2) as ready, \
+            paused(f, root, "index-release", "index-release", epoch=2) as release:
+        for p in (ready, release):
+            assert not any(os.path.samefile(fd, root / DB) for fd in Path(f"/proc/{p.pid}/fd").iterdir())
+        image, page = damage_index(root, prior)
+        for mode, p in (("ready", ready), ("release", release)):
+            go(p)
+            finish(p, mode, "INTEGRITY")
+            assert contents(root) == image
     for mode, kw in (("inspect", {}), ("ready", {}), ("release", {}), ("start", dict(path=f.p)),
                      ("start", dict(path=f.q, name="unrelated"))):
         f.call(root, mode, error="INTEGRITY", **kw)
@@ -591,6 +778,17 @@ def main(base):
         ("draining", "replace", "STALE_EPOCH"),
         ("release", "release", "IO"), ("release", "release+acquire", "IO"),
         ("release", "replace", "STALE_EPOCH"))]
+    assert len(cases) == 73
+    entries = ("cold-read", "preopened", "observe", "ready", "cold-write", "release", "before-writer")
+    cases += [(hot_identity, normal, mode, "version", False) for mode in entries]
+    cases += [(hot_identity, normal, mode, change, True) for mode in ("opening", *entries)
+              for change in ("marker", "version")]
+    cases += [(hot_identity, normal, mode, "none", True) for mode in ("opening", "preopened", "before-writer")]
+    cases += [(reserved_wait, normal, change) for change in ("none", "marker", "version")]
+    cases += [(warm_index, normal, mode) for mode in ("ready", "release")]
+    cases += [(overlap, normal, op) for op in ("preflight", "initialize", "open")]
+    cases += [(handoff, normal, kind) for kind in ("stale-replay", "prior-receipt", "changed-input",
+                                                 "changed-view", "changed-replay")]
     failed = []
     for trial, fixture, *args in cases:
         label = f"{trial.__name__} {args}"

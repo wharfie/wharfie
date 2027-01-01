@@ -15,7 +15,8 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ledger"))
-from trials import CONTRACT, DB, ENGINE, PIN, check_bundle, digest, encode, ids, lock, private
+from trials import (CONTRACT, DB, ENGINE, PIN, await_denial, check_bundle, contents, digest,
+                    directory_lock, encode, go, ids, lock, private)
 from holds import fault, instrument
 
 S = 1700000000000
@@ -181,8 +182,12 @@ class Case:
         assert not list((self.root / "guard").iterdir())
 
     @contextmanager
-    def paused(self, mode, now=S):
-        p = subprocess.Popen([self.engine, mode, str(now)], env=self.env,
+    def stopped(self, mode, now, trace=None):
+        command = [ENGINE.with_name("reader"), "warm"] if mode == "reader" else [self.engine, mode, str(now)]
+        if trace is not None:
+            command = [shutil.which("strace"), "--kill-on-exit", "-qq", "-yy", "-e", "trace=fcntl",
+                       "-o", f"/dev/fd/{trace}", *command]
+        p = subprocess.Popen(command, env=self.env, pass_fds=() if trace is None else (trace,),
                              stdout=subprocess.PIPE, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             assert select.select([p.stdout], [], [], LIMIT)[0], (mode, "timeout")
@@ -190,6 +195,16 @@ class Case:
                 checked(mode, p, *p.communicate(timeout=LIMIT))
                 raise AssertionError((mode, "missed pause"))
 
+            yield p
+            assert p.poll() is not None
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate(timeout=LIMIT)
+
+    @contextmanager
+    def paused(self, mode, now=S):
+        with self.stopped(mode, now) as p:
             def resume(error=None, kill=False):
                 if kill:
                     p.kill()
@@ -198,11 +213,6 @@ class Case:
                 return checked(mode, p, *p.communicate(b"G", timeout=LIMIT), error)
 
             yield resume
-            assert p.poll() is not None
-        finally:
-            if p.poll() is None:
-                p.kill()
-                p.communicate(timeout=LIMIT)
 
 
 def success(c):
@@ -351,6 +361,87 @@ def reopened(c):
     assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
     assert c.call("work") == "EMPTY 0 -1"
     assert not (c.witness / "init").read_bytes()
+
+
+def layout(c):
+    assert c.admit() == "false READY"
+    image = c.db.read_bytes()
+    assert len(image) == 29 * 8192 and image[100] == image[8192] == 13
+    assert c.rows("PRAGMA application_id") == [(1464222257,)]
+    assert c.rows("PRAGMA user_version") == [(3,)] and c.rows("PRAGMA page_size") == [(8192,)]
+    assert c.rows("SELECT rootpage FROM sqlite_schema WHERE name='binding'") == [(2,)]
+    assert c.rows("SELECT * FROM binding") == [("blood", *ids(c.spec)[:2], SCHEMA, "READY")]
+    assert c.rows("SELECT state,epoch FROM authority") == [("IDLE", 1)]
+    admitted = {"binding", "acquisitions", "authority", "events", "receipts",
+                "runs", "plans", "cursors", "invocations", "work"}
+    empty = {"attempts", "settlements", "timers", "outputs"}
+    assert {t for t, in c.rows("SELECT name FROM sqlite_schema WHERE type='table'")} == admitted | empty
+    for table in admitted | empty:
+        assert c.rows(f"SELECT count(*) FROM {table}") == [(int(table in admitted),)]
+    assert list(c.root.iterdir()) == [c.db]
+
+
+def handoff(c):
+    c.waiting()
+    original = contents(c.root)
+    assert c.call("handoff", encode(dict(path=str(c.path)))) == ""
+    assert c.admit() == "true WAITING"
+    assert contents(c.root) == original
+
+
+def retained(c):
+    c.ready()
+    assert c.call("retained") == "WAITING 4\nCOMPLETED 8"
+    assert c.snapshot()["timer"]["firedAtUnixMs"] == D
+    assert (c.witness / "synced").read_bytes() == b"\1\1"
+    assert c.rows("SELECT count(*) FROM settlements") == [(2,)]
+
+
+def interrupted(c, mode, damage):
+    # Keep a warm handle across a genuine dirty-page spill. Interpose only
+    # after the competing worker/reader is denied the main SHARED lock.
+    if mode in ("eligible", "reader"):
+        c.waiting()
+    else:
+        c.ready()
+    journal = c.root / (DB + "-journal")
+    rd, wr = os.pipe()
+    with os.fdopen(rd, "rb") as trace, os.fdopen(wr, "wb") as sink, \
+            c.stopped(mode, D if mode == "eligible" else S, wr) as worker:
+        sink.close()
+        original = c.db.read_bytes()
+        assert original[60:64] == b"\0\0\0\3"
+        with c.paused("spill") as crash:
+            assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")
+            assert original != c.db.read_bytes()
+            go(worker)
+            assert await_denial(trace.fileno(), c.root) and worker.poll() is None
+            directory_lock(c.root, held=False)
+            if damage:
+                with c.db.open("r+b") as raw:
+                    raw.seek(63)
+                    raw.write(b"\2")
+            dirty = contents(c.root)
+            crash(kill=True)
+        out = checked(mode, worker, *worker.communicate(timeout=LIMIT), "WRONG_STORE" if damage else None)
+    if damage:
+        # The prepared guard cleans its own scratch on refusal. Both SQLite
+        # files must retain their bytes, names, modes, inodes and mtimes.
+        after = contents(c.root)
+        for name in (DB, journal.name):
+            assert after[name] == dirty[name]
+        with c.db.open("r+b") as raw:
+            raw.seek(63)
+            raw.write(b"\3")
+        expected = {"claimed": "CLAIMED 2", "started": "STARTED 3", "reported": "STARTED 3",
+                    "eligible": "WAITING 4", "reader": "WAITING 4"}[mode]
+        assert c.call("inspect") == expected + " ACTIVE 2"
+        assert c.db.read_bytes() == original
+        assert (c.witness / "synced").read_bytes() == (b"" if mode in ("claimed", "started") else b"\1")
+    else:
+        assert mode == "started" and out == "WAITING 4"
+        assert (c.witness / "synced").read_bytes() == b"\1"
+    assert not journal.exists() and c.rows("SELECT name FROM receipts") == [("check",)]
 
 
 def permission(c):
@@ -595,6 +686,28 @@ def commit_race(c, trial):
     assert c.rows("SELECT fired FROM timers") == [(D,)]
 
 
+def drain_race(c, mode, lost):
+    c.waiting()
+    if mode == "finish":
+        c.call("drain", 2)
+    before = c.db.read_bytes()
+    with fault(c, c.root, "lost-pause" if lost else "blind-veto", mode, arg=2) as (p, expect):
+        expect(b"L" if lost else b"V")
+        if not lost:
+            assert c.db.read_bytes() == before
+            c.call(mode, 2)  # identical owner, session and intended state, different operation ID
+        if mode == "drain":
+            c.call("finish")
+        assert c.call("acquire") == "ACTIVE 3"
+        [(drain, release)] = c.rows("SELECT drain_id,release_id FROM acquisitions WHERE epoch=2")
+        assert drain != release and len(bytes.fromhex(drain)) == len(bytes.fromhex(release)) == 32
+        stable = contents(c.root)
+        checked(mode, p, *p.communicate(b"G", timeout=LIMIT), None if lost else "IO")
+        expect(b"SIAP")
+        assert contents(c.root) == stable
+    assert c.call("inspect") == "WAITING 4 ACTIVE 3"
+
+
 def damage(c, changes):
     # Each mutation has its own quiescent private DB copy. Never open the
     # original through a writable Python connection or consult guard scratch.
@@ -763,8 +876,18 @@ if __name__ == "__main__":
     exercise("withheld group confirmation", withhold, engine=ENGINE.with_name("observer"))
     exercise("separate verifier and foreign fences", proof)
     exercise("isolated prefix, retained evidence and projection damage", corruption)
+    exercise("reserved lock at permission write, unlocked at wait", permission)
     with TemporaryDirectory() as directory:
         wrapped = instrument(Path(directory))
         for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain", "lost-claim"):
             exercise("ambiguous commit: " + trial, commit_race, trial, engine=wrapped)
-    exercise("reserved lock at permission write, unlocked at wait", permission)
+        for mode in ("drain", "finish"):
+            for lost in (True, False):
+                outcome = "lost reply" if lost else "hidden rollback"
+                exercise(f"{mode} after reacquisition: {outcome}", drain_race, mode, lost, engine=wrapped)
+    exercise("m1.3 initial layout and admission counts", layout)
+    exercise("timer replay savepoint and refused overlapping calls", handoff)
+    exercise("two starts on one connection with separate one-use permissions", retained)
+    for mode in ("claimed", "started", "reported", "eligible", "reader"):
+        exercise(f"denied SHARED at {mode}: preserve mismatched hot store", interrupted, mode, True)
+    exercise("denied SHARED at started: recover then launch once", interrupted, "started", False)

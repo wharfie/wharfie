@@ -14,6 +14,7 @@ pub struct View {
     pub invocation_status: str
     pub disposition: str
     priv seal: str
+    priv handoff: str
 }
 
 pub struct Decision { pub replayed: bool, pub view: View }
@@ -34,7 +35,7 @@ priv fn lookup(db: Db, name: str, owner: Owner) -> View needs { Sql } fails { Er
         admission_digest: codec.sha256_hex(text(s, 3)?), workflow: text(s, 1)?,
         step: text(s, 7)?, ordinal: integer(s, 8)?, status: text(s, 9)?,
         run_status: text(s, 10)?, invocation_status: move status,
-        disposition: text(s, 12)?, seal: text(s, 4)?
+        disposition: text(s, 12)?, seal: text(s, 4)?, handoff: ""
     }
     if row(s)? { fail corrupt() }
     move view
@@ -42,28 +43,6 @@ priv fn lookup(db: Db, name: str, owner: Owner) -> View needs { Sql } fails { Er
 
 priv fn rollback(db: Db) needs { Sql } {
     if Sql.autocommit(db) == 0 { let _ = try exec(db, "ROLLBACK") }
-}
-
-priv fn begin_write(store: Store) needs { Os, Sql } fails { Error } {
-    same_store(store)?
-    exec(store.db, "BEGIN IMMEDIATE")?
-    try {
-        require_writer(store.db)?
-        same_store(store)?
-    } catch {
-        e => {
-            rollback(store.db)
-            fail e
-        }
-    }
-}
-
-// A fresh read can recover a journal left after open. Recheck the directory,
-// main inode and every member before SQLite can touch that journal.
-priv fn begin_read(store: Store, app: stage.Stage) needs { Os, Sql } fails { Error } {
-    validate_stage(app)?
-    same_store(store)?
-    exec(store.db, "BEGIN")?
 }
 
 pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Os, Sql } fails { Error } {
@@ -137,12 +116,33 @@ priv fn decide(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> De
     Decision { replayed: false, view: move view }
 }
 
+// An inner savepoint binds this particular pending writer, including an
+// exact replay with an old durable seal. Its name is a fixed ASCII prefix
+// plus hex only. Every original field is NUL-free (JSON escapes controls).
+// Include all exported fields so an edited reply cannot pass the handoff.
+priv fn savepoint(item: Intent, d: Decision) -> str fails { Error } {
+    let v = d.view.clone()
+    if !valid_id(v.handoff) { fail io() }
+    let request = canonical(item.request.binding)?
+    let key = "${item.app_id}\u{0}${item.revision_id}\u{0}${item.name}\u{0}${item.run_id}\u{0}$request"
+    let owner = "${v.owner.state}\u{0}${v.owner.epoch}\u{0}${v.owner.session}"
+    let head = "${v.head.run_id}\u{0}${v.head.sequence}\u{0}${v.head.continuation_id}\u{0}${v.head.invocation_id}"
+    let admission = "${v.admission_epoch}\u{0}${v.admission_digest}\u{0}${v.workflow}\u{0}${v.step}\u{0}${v.ordinal}"
+    let status = "${v.status}\u{0}${v.run_status}\u{0}${v.invocation_status}\u{0}${v.disposition}"
+    let proof = "${v.handoff}\u{0}${v.seal}\u{0}${d.replayed}\u{0}$key\u{0}$owner\u{0}$head\u{0}$admission\u{0}$status"
+    "pending_${codec.sha256_hex(proof)}"
+}
+
 /// Pending until commit. On any error discard the whole proposed prefix.
 pub fn begin_admission(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
     check_scope(app, item)?
     begin_write(store)?
     try {
-        decide(store, app, item, prior)?
+        let pending = decide(store, app, item, prior)?
+        pending.view.handoff = fresh_id()?
+        let name = savepoint(item, pending)?
+        exec(store.db, "SAVEPOINT $name")?
+        move pending
     } catch {
         e => {
             rollback(store.db)
@@ -152,11 +152,13 @@ pub fn begin_admission(store: Store, app: stage.Stage, item: Intent, prior: Owne
 }
 
 pub fn flush(store: Store) needs { Sql } fails { Error } {
+    owned(store)?
     require_writer(store.db)?
     if Sql.flush(store.db) != 0 { fail io() }
 }
 
 pub fn abort(store: Store) needs { Sql } fails { Error } {
+    owned(store)?
     exec(store.db, "ROLLBACK")?
     if Sql.autocommit(store.db) != 1 { fail io() }
 }
@@ -166,6 +168,12 @@ pub fn abort(store: Store) needs { Sql } fails { Error } {
 // Neither may take credit for a later writer reaching the same state.
 priv fn needs_readback(db: Db) -> bool needs { Sql } fails { Error } {
     require_writer(db)?
+    commit_result_lost(db)?
+}
+
+// The guard profile also commits a TEMP-only deletion. It must check the
+// same step, rollback notification and finalization, and refuse any loss.
+priv fn commit_result_lost(db: Db) -> bool needs { Sql } fails { Error } {
     let s = query(db, "COMMIT", [])?
     let rolled_back: i32 = 0
     let step = Sql.commit_step(s, mut rolled_back)
@@ -182,12 +190,16 @@ priv fn needs_readback(db: Db) -> bool needs { Sql } fails { Error } {
 
 /// Resolve an ambiguous COMMIT only through the exact immutable decision.
 pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Os, Sql } fails { Error } {
-    // A bad handoff must also end the pending transaction.
+    owned(store)?
+    // On this live handle, a rejected handoff aborts the pending writer.
+    // RELEASE of an inner savepoint does not commit the outer transaction.
     defer { rollback(store.db) }
     check_scope(app, item)?
     require_writer(store.db)?
     same_store(store)?
     binding(store.db, app)?
+    let name = savepoint(item, decision)?
+    exec(store.db, "RELEASE $name")?
     if needs_readback(store.db)? {
         let check = try {
             inspect(store, app, item.name)?

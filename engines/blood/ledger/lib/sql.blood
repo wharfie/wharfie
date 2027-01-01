@@ -12,9 +12,19 @@ priv fn stale() -> Error { Error { code: "STALE_EPOCH" } }
 @repr(transparent) priv struct Db { priv raw: u64 }
 @derive(Copy)
 @repr(transparent) priv struct Stmt { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct MainFile { priv raw: u64 }
 
 pub extern service Sql {
+    fn held() -> u64 = "wf_dir_held"
+    fn drop(key: u64) -> i32 = "wf_dir_drop"
     fn open(path: [u8], flags: i32, mut rc: i32) -> Option<Db> = "wf_db_open"
+    fn file(db: Db) -> Option<MainFile> = "wf_db_file"
+    fn reset(db: Db) -> i32 = "wf_db_reset"
+    fn moved(db: Db, mut moved: i32) -> i32 = "wf_db_moved"
+    fn shared(file: MainFile) -> i32 = "wf_db_shared"
+    fn unlock(file: MainFile) -> i32 = "wf_db_unlock"
+    fn read(file: MainFile, mut dst: [u8], offset: i64) -> i32 = "wf_db_read"
     fn close(db: Db) -> i32 = "sqlite3_close"
     fn prepare(db: Db, sql: [u8], mut rc: i32) -> Option<Stmt> = "wf_db_prepare"
     fn step(s: Stmt) -> i32 = "sqlite3_step"
