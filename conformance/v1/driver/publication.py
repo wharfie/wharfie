@@ -5,6 +5,8 @@ import os
 import sqlite3
 import stat
 
+import blood_facts
+from blood_facts import BLOOD
 from contract import CALLER, MIB, Violation, decoded, require, same, sha
 from oracle import History
 from trial import HISTORY, auth, contents, layout
@@ -12,24 +14,19 @@ from trial import HISTORY, auth, contents, layout
 
 MEMBERS = "publication-membership"
 RUST = "rust-portable-1"
-BLOOD = "blood.m1.1"
 PEER = "peer-1"
 
 # Exact roles for these private versions. No attempts, open transactions
 # or reporter scratch exist at either of the sampled transitions.
-DATABASE = {RUST: "portable-rust/ledger", BLOOD: "blood.sqlite3", PEER: "peer"}
+DATABASE = {RUST: "portable-rust/ledger", BLOOD: blood_facts.DATABASE, PEER: "peer"}
 MARKER = "portable-rust/binding"
 DIRECTORIES = {"portable-rust", "portable-rust/attempts"}
-TABLES = {
-    RUST: {"binding", "authority", "runs", "events", "destination", "pending", "deliveries",
-           "writers", "cancellations", "drain_requests", "worker_releases", "projections"},
-    BLOOD: {"binding", "authority", "runs", "events", "acquisitions", "plans", "receipts",
-            "cursors", "invocations", "work"},
-}
-INDEXES = {RUST: {"pending_by_phase", "held_writer", "uncertain_attempts"}, BLOOD: {"eligible"}}
+TABLES = {"binding", "authority", "runs", "events", "destination", "pending", "deliveries",
+          "writers", "cancellations", "drain_requests", "worker_releases", "projections"}
+INDEXES = {"pending_by_phase", "held_writer", "uncertain_attempts"}
 # Every listed table contains exactly one row; the rest must be empty.
-PUBLISHED = {RUST: {"binding", "authority"}, BLOOD: {"binding"}}
-READY = {RUST: PUBLISHED[RUST] | {"runs", "events", "pending", "projections"}, BLOOD: TABLES[BLOOD]}
+PUBLISHED = {"binding", "authority"}
+READY = PUBLISHED | {"runs", "events", "pending", "projections"}
 
 
 def supported(build):
@@ -38,12 +35,19 @@ def supported(build):
     }, "publication-unqualified")
     if build.schema != PEER:
         require(hasattr(sqlite3.Connection, "deserialize"), "publication-unqualified")
+    if build.schema == BLOOD:
+        require(sqlite3.sqlite_version_info >= (3, 37, 0) and hasattr(sqlite3.Connection, "serialize")
+                and hasattr(sqlite3.Connection, "setlimit"), "publication-unqualified")
 
 
 def sqlite_binding(image, marker, trial, ready):
     """Use only a detached image. Never open the subject through SQLite."""
     ids, store = trial.ids, trial.history.store
     schema = store["schema"]
+    require(schema == trial.build.schema, MEMBERS)
+    if schema == BLOOD:
+        return blood_facts.binding(trial, image, ready, MEMBERS)
+    require(schema == RUST, MEMBERS)
     require(image[:16] == b"SQLite format 3\0" and image[18:20] == b"\1\1", MEMBERS)
     size = int.from_bytes(image[16:18])
     pages = int.from_bytes(image[28:32])
@@ -56,44 +60,28 @@ def sqlite_binding(image, marker, trial, ready):
                     db.execute("PRAGMA user_version").fetchone()[0])
         catalog = db.execute("SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL "
                              "ORDER BY type,name").fetchall()
-        expected = {("table", name) for name in TABLES[schema]}
-        expected.update(("index", name) for name in INDEXES[schema])
+        expected = {("table", name) for name in TABLES}
+        expected.update(("index", name) for name in INDEXES)
         require({(kind, name) for kind, name, _ in catalog} == expected, MEMBERS)
-        populated = (READY if ready else PUBLISHED)[schema]
-        for name in TABLES[schema]:
+        populated = READY if ready else PUBLISHED
+        for name in TABLES:
             count, = db.execute(f"SELECT count(*) FROM {name}").fetchone()
             require(count == int(name in populated), MEMBERS)
-        if schema == RUST:
-            require(versions == (1464881744, 102), MEMBERS)
-            digest = sha(b"\0".join(sql.encode() for _, _, sql in catalog))
-            same(decoded(marker), dict(identity=store, schemaDigest=digest, state="ready"), MEMBERS)
-            slot, identity = db.execute("SELECT slot,identity FROM binding").fetchone()
-            require(slot == 1, MEMBERS)
-            same(decoded(identity.encode()), store, MEMBERS)
-            require(db.execute("SELECT slot,revision,epoch,mode,owner,session FROM authority").fetchone()
-                    == (1, ids.revision, int(ready), "IDLE", None, None), MEMBERS)
-            if ready:
-                require(db.execute("SELECT name FROM runs").fetchone() == (ids.name,), MEMBERS)
-                row = db.execute("SELECT name,seq,epoch,event FROM events").fetchone()
-                event = decoded(row[3].encode())
-                require(row[:3] == (ids.name, 1, 1) and event["type"] == "ADMITTED", MEMBERS)
-                body = event["body"]
-        else:
-            require(versions == (1464222257, 1) and size == 4096
-                    and (pages >= 21 if ready else pages == 21), MEMBERS)
-            require(db.execute("SELECT engine,app,revision,schema_id,phase FROM binding").fetchone()
-                    == ("blood", ids.app, ids.revision, BLOOD, "READY"), MEMBERS)
-            if ready:
-                require(db.execute("SELECT slot,state,epoch,session FROM authority").fetchone()
-                        == (1, "IDLE", 1, None), MEMBERS)
-                require(db.execute("SELECT run,app,revision,head FROM runs").fetchone()
-                        == (ids.run, ids.app, ids.revision, 1), MEMBERS)
-                row = db.execute("SELECT run,seq,epoch,kind,body FROM events").fetchone()
-                require(row[:4] == (ids.run, 1, 1, "ADMITTED"), MEMBERS)
-                body = decoded(row[4].encode())
+        require(versions == (1464881744, 102), MEMBERS)
+        digest = sha(b"\0".join(sql.encode() for _, _, sql in catalog))
+        same(decoded(marker), dict(identity=store, schemaDigest=digest, state="ready"), MEMBERS)
+        slot, identity = db.execute("SELECT slot,identity FROM binding").fetchone()
+        require(slot == 1, MEMBERS)
+        same(decoded(identity.encode()), store, MEMBERS)
+        require(db.execute("SELECT slot,revision,epoch,mode,owner,session FROM authority").fetchone()
+                == (1, ids.revision, int(ready), "IDLE", None, None), MEMBERS)
         if ready:
-            same(body, dict(name=ids.name, workflowId="check", planId=ids.plan, caller=CALLER,
-                            input=dict(path=str(trial.path))), MEMBERS)
+            require(db.execute("SELECT name FROM runs").fetchone() == (ids.name,), MEMBERS)
+            row = db.execute("SELECT name,seq,epoch,event FROM events").fetchone()
+            event = decoded(row[3].encode())
+            require(row[:3] == (ids.name, 1, 1) and event["type"] == "ADMITTED", MEMBERS)
+            same(event["body"], dict(name=ids.name, workflowId="check", planId=ids.plan, caller=CALLER,
+                                     input=dict(path=str(trial.path))), MEMBERS)
 
 
 class Publication:
@@ -108,6 +96,7 @@ class Publication:
         self.pins = {}
         self.published = self.admitted = None
         self.peer = None
+        self.blood_admission = self.blood_seal = None
 
     def same_root(self):
         current = self.t.root.lstat()
@@ -129,6 +118,19 @@ class Publication:
         # Peer commits by atomic replacement; the native databases advance in place.
         return name, ready and self.t.build.schema == PEER
 
+    def pin(self, name, ready):
+        # Keep O_PATH references to exclude inode reuse.
+        key = self.key(name, ready)
+        if key not in self.pins:
+            fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.fd)
+            self.t.observer.retained.append(fd)
+            self.pins[key] = fd
+        pinned = os.fstat(self.pins[key])
+        info = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+        require(os.path.samestat(info, pinned) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o077, MEMBERS)
+        return info
+
     def members(self, ready):
         self.same_root()
         t = self.t
@@ -138,17 +140,8 @@ class Publication:
         folders = DIRECTORIES if schema == RUST else set()
         require(files.keys() == folders | {database} | ({MARKER} if schema == RUST else set()), MEMBERS)
         for name, (mode, digest) in files.items():
-            path = t.root / name
-            # Keep O_PATH references to exclude inode reuse.
-            key = self.key(name, ready)
-            if key not in self.pins:
-                fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
-                t.observer.retained.append(fd)
-                self.pins[key] = fd
-            pinned = os.fstat(self.pins[key])
-            info = path.lstat()
-            require(os.path.samestat(info, pinned) and info.st_uid == os.geteuid()
-                    and info.st_mode == mode and not mode & 0o077, MEMBERS)
+            info = self.pin(name, ready)
+            require(info.st_mode == mode, MEMBERS)
             if name in folders:
                 require(mode == (stat.S_IFDIR | 0o700) and digest is None, MEMBERS)
             else:
@@ -177,7 +170,7 @@ class Publication:
                 image = self.read(files, DATABASE[schema], ready)
                 if schema != PEER:
                     marker = self.read(files, MARKER, ready) if schema == RUST else None
-                    sqlite_binding(image, marker, t, ready)
+                    self.blood_admission = sqlite_binding(image, marker, t, ready)
                 elif ready:
                     self.peer = decoded(image)
                     history = History(t.ids, t.path, t.build.engine, PEER)
@@ -198,4 +191,6 @@ class Publication:
             require(files == previous, "publication-changed")
         if snapshot is not None and schema == PEER:
             same(self.peer, snapshot, MEMBERS)
+        if snapshot is not None and schema == BLOOD and ready:
+            blood_facts.compare_admission(self.blood_admission, snapshot, MEMBERS)
         return layout(files)
