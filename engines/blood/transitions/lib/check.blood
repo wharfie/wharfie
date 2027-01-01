@@ -1,0 +1,156 @@
+namespace ledger
+
+// Only SQL NULL becomes an empty sentinel. Stored JSON null is the
+// four-byte text "null", and empty TEXT is never a valid field here.
+priv fn optional_text(q: Stmt, col: i32) -> str needs { Sql } fails { Error } {
+    if Sql.kind(q, col) == 5 { return "" }
+    text(q, col)?
+}
+
+priv fn optional_time(q: Stmt, col: i32) -> i64 needs { Sql } fails { Error } {
+    if Sql.kind(q, col) == 5 { return -1 }
+    let value = integer(q, col)?
+    if value < 0 || value > MAX_SAFE { fail corrupt() }
+    value
+}
+
+priv fn read_fact(db: Db, q: Stmt, s: Track) -> Fact needs { Sql } fails { Error } {
+    let run = s.workflow.run.id.clone()
+    let owner = Owner { state: "ACTIVE", epoch: integer(q, 4)?, session: text(q, 5)? }
+    if scalar(db, "SELECT count(*) FROM acquisitions WHERE epoch=?1 AND session=?2 AND origin='WORKER'",
+        [n(owner.epoch), t(owner.session)])? != 1 { fail corrupt() }
+    let fact = Fact { kind: text(q, 2)?, now: integer(q, 3)?, owner: move owner }
+    if fact.kind == "CLAIMED" {
+        let claim = query(db, "SELECT fence FROM attempts WHERE run=?1 ORDER BY rowid LIMIT 1 OFFSET ?2",
+            [t(run), n(s.attempts.len().to_i64())])?
+        defer { let _ = Sql.finish(claim) }
+        if !row(claim)? { fail corrupt() }
+        fact.random = text(claim, 0)?
+    } else if fact.kind == "COMPLETED" || fact.kind == "FAILED" {
+        let a = current_attempt(s)?
+        // The expected start is reconstructed from independently checked
+        // inputs. check_attempts also matches the stored STARTED bytes.
+        fact.evidence = .Some(evidence(db, run, a.id, a.start)?)
+    }
+    move fact
+}
+
+priv fn fold(db: Db, app: stage.Stage, item: Intent) -> Track needs { Sql } fails { Error } {
+    let q = query(db, "SELECT seq,txn,kind,observed,epoch,session,step,ordinal,body,seal FROM events WHERE run=?1 ORDER BY rowid",
+        [t(item.run_id)])?
+    defer { let _ = Sql.finish(q) }
+    // verify_receipt has validated the complete first event in this snapshot.
+    if !row(q)? { fail corrupt() }
+    let s = initial(app, item, integer(q, 4)?, text(q, 9)?)?
+    while row(q)? {
+        if integer(q, 0)? != s.seq + 1 || integer(q, 1)? != s.seq + 1 ||
+            text(q, 6)? != s.active.step_id || integer(q, 7)? != s.ordinal.to_i64() { fail corrupt() }
+        let fact = read_fact(db, q, s)?
+        let body = apply(mut s, fact)?
+        if text(q, 8)? != body || text(q, 9)? != s.seal { fail corrupt() }
+    }
+    move s
+}
+
+priv fn check_calls(db: Db, s: Track) needs { Sql } fails { Error } {
+    let q = query(db, "SELECT invocation,activity,step,ordinal,continuation,input,digest,status,generation FROM invocations WHERE run=?1 ORDER BY rowid",
+        [t(s.workflow.run.id)])?
+    defer { let _ = Sql.finish(q) }
+    for i in 0..s.calls.len() {
+        let call = s.calls[i]
+        if !row(q)? || text(q, 0)? != call.step.target.id || text(q, 1)? != call.step.activity_id ||
+            text(q, 2)? != call.step.step_id || integer(q, 3)? != call.ordinal.to_i64() ||
+            text(q, 4)? != call.step.continuation.id || text(q, 5)? != call.input ||
+            text(q, 6)? != codec.sha256_hex(call.input) || text(q, 7)? != call.status ||
+            integer(q, 8)? != call.generation { fail corrupt() }
+    }
+    if row(q)? { fail corrupt() }
+}
+
+priv fn check_attempts(db: Db, s: Track) needs { Sql } fails { Error } {
+    let q = query(db, "SELECT invocation,attempt,generation,epoch,fence,fence_digest,status,start,start_digest FROM attempts WHERE run=?1 ORDER BY rowid",
+        [t(s.workflow.run.id)])?
+    defer { let _ = Sql.finish(q) }
+    for i in 0..s.attempts.len() {
+        let a = s.attempts[i]
+        if !row(q)? || text(q, 0)? != a.invocation || text(q, 1)? != a.id ||
+            integer(q, 2)? != a.generation || integer(q, 3)? != a.epoch ||
+            text(q, 4)? != a.fence || text(q, 5)? != codec.sha256_hex(a.fence) ||
+            text(q, 6)? != a.status || optional_text(q, 7)? != a.start ||
+            optional_text(q, 8)? != a.digest { fail corrupt() }
+    }
+    if row(q)? || scalar(db, "SELECT count(*) FROM settlements WHERE run=?1",
+        [t(s.workflow.run.id)])? != s.settlements { fail corrupt() }
+    if s.status == "CLAIMED" || s.status == "STARTED" {
+        let actual = current(db)?
+        if actual.state == "IDLE" || actual.epoch != s.epoch { fail corrupt() }
+    }
+}
+
+priv fn check_results(db: Db, s: Track) needs { Sql } fails { Error } {
+    let timer = query(db, "SELECT continuation,timer,scheduled,due,fired FROM timers WHERE run=?1", [t(s.workflow.run.id)])?
+    defer { let _ = Sql.finish(timer) }
+    if s.timer.id != "" {
+        if !row(timer)? || text(timer, 0)? != s.timer.continuation || text(timer, 1)? != s.timer.id ||
+            integer(timer, 2)? != s.timer.scheduled || integer(timer, 3)? != s.timer.due ||
+            optional_time(timer, 4)? != s.timer.fired { fail corrupt() }
+    }
+    if row(timer)? { fail corrupt() }
+    let q = query(db, "SELECT step,ordinal,value,digest FROM outputs WHERE run=?1 ORDER BY rowid", [t(s.workflow.run.id)])?
+    defer { let _ = Sql.finish(q) }
+    for i in 0..s.outputs.len() {
+        let act = stage.activate(s.workflow, i) ?? fail corrupt()
+        let raw = canonical(s.outputs[i])?
+        if !row(q)? || text(q, 0)? != act.step_id || integer(q, 1)? != i.to_i64() ||
+            text(q, 2)? != raw || text(q, 3)? != codec.sha256_hex(raw) { fail corrupt() }
+    }
+    if row(q)? { fail corrupt() }
+}
+
+priv fn work_kind(s: Track) -> str {
+    match s.status {
+        "READY" => "ACTIVITY"
+        "WAITING" => "TIMER"
+        "CLAIMED" | "STARTED" => "RECOVERY"
+        _ => ""
+    }
+}
+
+priv fn work_target(s: Track) -> str fails { Error } {
+    if work_kind(s) == "RECOVERY" { return current_attempt(s)?.id.clone() }
+    s.active.target.id.clone()
+}
+
+priv fn check_position(db: Db, item: Intent, s: Track) needs { Sql } fails { Error } {
+    let run = item.run_id.clone()
+    if scalar(db, "SELECT count(*) FROM plans WHERE run=?1 AND plan=?2 AND definition=?3",
+        [t(run), t(s.workflow.plan.id), t(item.definition)])? != 1 ||
+        scalar(db, "SELECT count(*) FROM runs WHERE run=?1 AND app=?2 AND revision=?3 AND head=?4",
+        [t(run), t(item.app_id), t(item.revision_id), n(s.seq)])? != 1 { fail corrupt() }
+    let c = query(db, "SELECT head,plan,continuation,step,ordinal,status,run_status,invocation_status,disposition FROM cursors WHERE run=?1", [t(run)])?
+    defer { let _ = Sql.finish(c) }
+    if !row(c)? || integer(c, 0)? != s.seq || text(c, 1)? != s.workflow.plan.id ||
+        text(c, 2)? != s.active.continuation.id || text(c, 3)? != s.active.step_id ||
+        integer(c, 4)? != s.ordinal.to_i64() || text(c, 5)? != s.status ||
+        text(c, 6)? != s.run_status || optional_text(c, 7)? != invocation_status(s) ||
+        text(c, 8)? != s.disposition || row(c)? { fail corrupt() }
+    let w = query(db, "SELECT app,revision,head,continuation,kind,target,due FROM work WHERE run=?1", [t(run)])?
+    defer { let _ = Sql.finish(w) }
+    let kind = work_kind(s)
+    if kind != "" {
+        let due: i64 = if kind == "TIMER" { s.timer.due } else { -1 }
+        if !row(w)? || text(w, 0)? != item.app_id || text(w, 1)? != item.revision_id ||
+            integer(w, 2)? != s.seq || text(w, 3)? != s.active.continuation.id ||
+            text(w, 4)? != kind || text(w, 5)? != work_target(s)? ||
+            optional_time(w, 6)? != due { fail corrupt() }
+    }
+    if row(w)? { fail corrupt() }
+}
+
+priv fn verify_projection(db: Db, app: stage.Stage, item: Intent) needs { Sql } fails { Error } {
+    let state = fold(db, app, item)?
+    check_position(db, item, state)?
+    check_calls(db, state)?
+    check_attempts(db, state)?
+    check_results(db, state)?
+}
