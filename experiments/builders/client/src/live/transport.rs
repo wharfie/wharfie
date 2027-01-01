@@ -3,6 +3,7 @@
 //! reading mid-packet, never closes stdout, or hangs after closing it.
 use super::{
     store::{self, Job},
+    timing,
     wire::{self, Config, Registration},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -65,6 +66,7 @@ fn message(reader: &mut impl Read, limit: usize, until: Instant) -> Result<Value
     let mut buf = [0; 8192];
     loop {
         let n = ready(until, || reader.read(&mut buf))?;
+        timing::bytes(0, n);
         ensure!(
             n != 0 && line.len() + n <= limit,
             "missing, truncated or oversized SSH message"
@@ -80,6 +82,7 @@ fn message(reader: &mut impl Read, limit: usize, until: Instant) -> Result<Value
 fn write(writer: &mut impl Write, mut bytes: &[u8], until: Instant) -> Result<()> {
     while !bytes.is_empty() {
         let n = ready(until, || writer.write(bytes))?;
+        timing::bytes(n, 0);
         ensure!(n > 0, "short SSH write");
         bytes = &bytes[n..];
     }
@@ -174,6 +177,7 @@ pub(super) fn channel(
     sent: &mut bool,
 ) -> Result<Value> {
     active(until)?;
+    let start = Instant::now();
     let mut child = command
         .stdin(if job.is_some() {
             Stdio::piped()
@@ -184,7 +188,9 @@ pub(super) fn channel(
         .stderr(Stdio::null())
         .spawn()
         .context("cannot start system SSH")?;
+    timing::span("ssh_spawn", start);
     let result = (|| -> Result<Value> {
+        let auth = Instant::now();
         let mut output = child.stdout.take().context("missing SSH stdout")?;
         fcntl_setfl(&output, fcntl_getfl(&output)? | OFlags::NONBLOCK)?;
         let limit = if job.is_some() {
@@ -194,8 +200,12 @@ pub(super) fn channel(
         };
         let greeting = message(&mut output, limit, until)
             .context("SSH greeting failed; check pin, endpoint and noninteractive identity")?;
+        timing::span("auth_greeting", auth);
+        let verify = Instant::now();
         cfg.verify(&greeting, matches!(op, "inspect" | "cancel"))?;
+        timing::span("verify_greeting", verify);
         let reply = if let Some(job) = job {
+            let prepare = Instant::now();
             let data = match op {
                 "submit" => wire::packet(job)?,
                 "inspect" | "cancel" => serde_json::to_vec(&json!({
@@ -204,12 +214,14 @@ pub(super) fn channel(
                 }))?,
                 _ => bail!("unknown SSH request"),
             };
+            timing::span("packet", prepare);
             let mut input = child.stdin.take().context("missing SSH stdin")?;
             fcntl_setfl(&input, fcntl_getfl(&input)? | OFlags::NONBLOCK)?;
             if op == "submit" {
                 job.authorize()?;
             }
             *sent = true;
+            let transfer = Instant::now();
             write(&mut input, &data, until)?;
             if op == "submit" {
                 // Only a newline-terminated request can be admitted.
@@ -217,10 +229,15 @@ pub(super) fn channel(
             }
             write(&mut input, b"\n", until)?;
             drop(input);
-            message(&mut output, MAX_REPLY, until)?
+            timing::span("transfer", transfer);
+            let wait = Instant::now();
+            let response = message(&mut output, MAX_REPLY, until)?;
+            timing::span(if op == "submit" { "ack" } else { "reply" }, wait);
+            response
         } else {
             greeting.clone()
         };
+        let exit = Instant::now();
         ensure!(
             ready(until, || output.read(&mut [0]))? == 0,
             "trailing SSH bytes"
@@ -233,8 +250,11 @@ pub(super) fn channel(
             thread::sleep(Duration::from_millis(5));
         };
         ensure!(status.success(), "unsuccessful SSH exit");
+        timing::span("ssh_exit", exit);
         if let Some(job) = job {
+            let validation = Instant::now();
             wire::validate(job, op, &reply, greeting["state"] == "revoked")?;
+            timing::span("validate", validation);
         }
         Ok(reply)
     })();

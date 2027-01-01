@@ -96,6 +96,40 @@
         }
       }
     },
+    "codec-01": {
+      "canonical": {
+        "build": "instrumented",
+        "command": "canonical",
+        "length": "uint32be",
+        "maxBodyBytes": 1048576,
+        "answers": "vectors/canonical.raw",
+        "lines": { "order": 12, "order-equivalent": 12, "escapes": 13 },
+        "reject": "vectors/reject/",
+        "accept": {
+          "exit": 0,
+          "stdout": "framed-canonical-utf8",
+          "stderr": ""
+        },
+        "refuse": { "exit": 2, "stdout": "", "stderr": "" }
+      },
+      "order-equivalent": {
+        "raw": "vectors/order-equivalent.raw",
+        "extraLiteral": {
+          "inputUtf8": "[1.0,1e2,1.50]",
+          "canonicalUtf8": "[1,100,1.5]"
+        },
+        "expectEach": { "exit": 3, "stdout": "", "stderr": "NOT_FOUND\n" }
+      },
+      "trailing": {
+        "raw": "vectors/reject/trailing.raw",
+        "extraDocument": {
+          "source": "canonical-staged-descriptor",
+          "suffixHex": "5b5d",
+          "pin": "sha256-of-concatenation"
+        },
+        "expectEach": { "exit": 2, "stdout": "", "stderr": "DESCRIPTOR\n" }
+      }
+    },
     "root-01": {
       "other-revision": {
         "actions": [
@@ -260,6 +294,78 @@
       }
     },
     "stale-owner-01": {
+      "takeover-first": {
+        "wait-committed": {
+          "key": {
+            "case": "stale-owner-01",
+            "boundary": "wait-committed",
+            "occurrence": 1,
+            "runId": "runId",
+            "attemptId": "capture.attemptId",
+            "epoch": 2
+          },
+          "nowUnixMs": "S",
+          "bytes": 0
+        },
+        "set-due": { "clockUnixMs": "D" },
+        "pause-before-writer": {
+          "key": {
+            "case": "stale-owner-01",
+            "boundary": "fire-before-commit",
+            "occurrence": 1,
+            "runId": "runId",
+            "attemptId": null,
+            "epoch": 2
+          },
+          "nowUnixMs": "D",
+          "bytes": 0
+        },
+        "takeover": { "expectedEpoch": 2, "clockUnixMs": "D+1" },
+        "ack-winner": { "epoch": 3, "flushed": true },
+        "pause-winner": {
+          "key": {
+            "case": "stale-owner-01",
+            "boundary": "takeover-acquired",
+            "occurrence": 1,
+            "runId": "runId",
+            "attemptId": null,
+            "epoch": 3
+          },
+          "nowUnixMs": "D+1",
+          "bytes": 0,
+          "passes": 0
+        },
+        "resume-loser": { "clockUnixMs": "D" },
+        "stale-exit": { "exit": 4, "stderr": "STALE_EPOCH\n" },
+        "check-wait": {
+          "head": 4,
+          "status": "WAITING",
+          "epoch": 3,
+          "work": "TIMER",
+          "due": "D",
+          "fire": null,
+          "entries": ["capture"]
+        },
+        "release-winner": { "clockUnixMs": "D+1" },
+        "expect": { "firstPass": "fire", "fire": "D+1", "verifyStart": "D+1" }
+      },
+      "stale-binding": {
+        "clockUnixMs": "S",
+        "epoch": 2,
+        "attemptId": "capture.attemptId",
+        "occurrence": 1,
+        "bytes": 0,
+        "cuts": ["reporter-ready", "stale-rejected", "wait-committed"],
+        "inject": "trial",
+        "refused": {
+          "rejected": true,
+          "head": 3,
+          "status": "STARTED",
+          "work": "RECOVERY",
+          "unchanged": ["authority", "snapshot", "journals"]
+        },
+        "resumed": { "head": 4, "status": "WAITING", "authenticCommits": 1 }
+      },
       "stale-head": {
         "at": "submit-stale",
         "field": "expectedHead",
@@ -272,6 +378,19 @@
           "unchanged": ["authority", "snapshot", "journals"],
           "authenticCommits": 1
         }
+      },
+      "stale-epoch": {
+        "at": "submit-stale",
+        "field": "expectedEpoch",
+        "from": 2,
+        "to": 1
+      },
+      "stale-session": {
+        "at": "submit-stale",
+        "field": "presentedSession",
+        "to": "distinct-same-length-opaque-bytes",
+        "epoch": 2,
+        "disclose": false
       }
     },
     "wire-01": {
@@ -341,6 +460,11 @@
         }
       },
       "malformed": {
+        "shutdown": {
+          "reject": "immediate",
+          "wholeGroupMs": 5000,
+          "allowNaturalExit": true
+        },
         "trials": {
           "zero-length": { "hex": "00000000", "exit": 0 },
           "oversize": { "hex": "00100001", "exit": 0 },
@@ -372,12 +496,39 @@
               "type": "effect-request"
             },
             "frames": [{ "sequence": 2 }],
+            "writes": 1,
             "exit": 0,
             "expect": {
               "hostFrames": ["start"],
               "effectDispatches": 0,
               "effectRecords": 0,
-              "externalRequests": 0
+              "externalRequests": 0,
+              "sideEffects": 0
+            }
+          },
+          "effect-request-failed": {
+            "prependBody": {
+              "attemptId": "capture.attemptId",
+              "capability": "store",
+              "effectId": "effect-1",
+              "input": {},
+              "operation": "write",
+              "protocol": "wharfie.activity",
+              "protocolVersion": 1,
+              "requestedReplayProperties": ["idempotent"],
+              "sequence": 1,
+              "type": "effect-request"
+            },
+            "base": "failed",
+            "frames": [{ "sequence": 2 }],
+            "writes": 1,
+            "exit": 0,
+            "expect": {
+              "hostFrames": ["start"],
+              "effectDispatches": 0,
+              "effectRecords": 0,
+              "externalRequests": 0,
+              "sideEffects": 0
             }
           },
           "sequence-gap": { "frames": [{ "sequence": 2 }], "exit": 0 },
@@ -431,8 +582,11 @@
       "pause-before-writer",
       "takeover",
       "ack-winner",
+      "pause-winner",
       "resume-loser",
       "stale-exit",
+      "check-wait",
+      "release-winner",
       "await-terminal",
       "output",
       "drain"
@@ -570,7 +724,9 @@
       "stale-attempt": ["@stale-binding"],
       "stale-generation": ["@stale-binding"],
       "stale-fence": ["@stale-binding"],
-      "stale-head": ["@stale-binding"]
+      "stale-head": ["@stale-binding"],
+      "stale-epoch": ["@stale-binding"],
+      "stale-session": ["@stale-binding"]
     },
     "pre-start-01": {
       "prepare": [

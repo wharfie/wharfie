@@ -13,7 +13,7 @@ import time
 from dispatch import check_host_policy, decode, encode, job_path, private
 from host.placement import connection
 from host.register import endpoint
-from worker import MARGINAL, marginal_project, read_marginal, regular, require, sha
+from worker import MARGINAL, marginal_project, read_marginal, regular, require, sha, withdrawal_requested
 
 
 HERE = Path(__file__).resolve().parent
@@ -90,7 +90,15 @@ class Host:
     def ssh(self, command, data=b'', timeout=45):
         with connection(self.state['address'], 'root', self.directory / 'admin',
                         self.state['pin']['key']) as (_, ssh):
-            return subprocess.check_output([*ssh, command], input=data, env=ENV, timeout=timeout)
+            # Neither SSH diagnostics nor Python's exception text (which
+            # includes the entire argv) belong in down/watch output.
+            try:
+                return subprocess.check_output([*ssh, command], input=data, env=ENV, timeout=timeout,
+                                               stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                raise ValueError('operator SSH timed out') from None
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f'operator SSH failed (exit {error.returncode})') from None
 
     def install(self):
         # Never repeat a partial bootstrap. systemd owns it across SSH disconnects.
@@ -158,6 +166,7 @@ class Host:
         root = private(self.paired / '.wharfie-builder' / 'ssh-v1')
         records = {}
         for path in root.iterdir():
+            require(not path.name.startswith('stage-'), 'inspect unfinished native staging before retiring')
             if path.name.startswith('job-'):
                 record = decode(regular(private(path) / 'record', 16384))
                 key = record['submission']
@@ -260,7 +269,13 @@ print(json.dumps(dict(count=count, busy=busy)))
         pending = decode(subprocess.check_output(
             [self.checked('builder'), 'ssh', 'list', '--json'],
             env=dict(ENV, HOME=str(self.paired)), cwd=self.paired, timeout=60))
-        require(pending['jobs'] == [], 'resolve pending native sends before retiring')
+        if pending['jobs'] != []:
+            # A failed or disabled grant can still have a published native
+            # recording. Do not infer a non-send from dispatcher status.
+            key = pending['jobs'][0]['submission']
+            job_path(self.paired, key)  # validate the opaque ID before displaying it
+            raise ValueError('resolve pending native sends in the paired HOME before retiring: '
+                             f'wharfie-builder ssh inspect --submission {key}')
 
     def ledger_script(self):
         config = {k: v for k, v in self.state['registration'].items()
@@ -289,13 +304,24 @@ require(sha(encode(service.config)) == "{sha(encode(config))}" and getattr(servi
             self.state['registration'] = saved
         # Even if one side is unreachable, close admissions on the other.
         # Neither failure allows the caller to progress to deletion.
+        controller_error = None
         try:
             self.stop_sends()
+        except ValueError as error:
+            controller_error = error
+            raise
         finally:
-            result = self.operator(self.ledger_script() + '''
+            try:
+                result = self.operator(self.ledger_script() + '''
 service.ledger.retire()
 print(encode(drained(root)).decode())
 ''')
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # A still-claimed job also fails drained(). Keep its original
+                # recovery ID in the message printed by down and watch.
+                if controller_error is not None:
+                    raise ValueError(f'{controller_error}; worker drain unconfirmed') from None
+                raise
         return result
 
     def archive(self):
@@ -319,7 +345,12 @@ print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER 
                 'missing native settlement or worker job in pilot archive')
         root = self.paired / '.wharfie-builder' / 'ssh-v1'
         for key, record in records.items():
-            settled = decode(regular(job_path(root, key) / 'settled', 4096))
+            job = job_path(root, key)
+            # Earlier clients could publish settled and crash with source
+            # still present. Their empty list is insufficient for deletion.
+            require(not withdrawal_requested(job / 'blobs'),
+                    f'inspect retained native blobs before retiring: wharfie-builder ssh inspect --submission {key}')
+            settled = decode(regular(job / 'settled', 4096))
             require(archived[key]['digest'] == record['digest']
                     and settled == {k: archived[key][k] for k in
                                     ('attempt', 'digest', 'submission', 'state', 'outcome', 'deadline')},

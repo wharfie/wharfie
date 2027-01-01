@@ -1,7 +1,7 @@
 //! Native SSH state is a separate authorization domain. Only the process
 //! publishing a new job may submit. Even a crash before writing to SSH
 //! consumes the ID: no on-disk record ever grants permission to (re)send.
-use super::wire::{self, Config, Registration, Request};
+use super::{timing, wire::{self, Config, Registration, Request}};
 use crate::{
     check_workspace, digest, identifier, job_name, now, read, save, snapshot, trusted_dir,
     valid_digest,
@@ -245,17 +245,29 @@ impl Job {
                 "attempt":attempt, "digest":self.record.digest, "submission":self.record.submission,
                 "state":row["state"], "outcome":row["outcome"], "deadline":row["deadline"]
             });
-            durable(&settled, &serde_json::to_vec(&summary)?).context("conflicting settlement")?;
+            let bytes = serde_json::to_vec(&summary)?;
+            // Bind the winner before any destructive step, including when
+            // repairing an older client's marker-before-prune crash.
+            if exists(&settled)? {
+                ensure!(read(&settled)? == bytes, "conflicting settlement");
+            } else {
+                durable(&self.path.join("settling"), &bytes).context("conflicting settlement")?;
+            }
             let blobs = self.path.join("blobs");
-            if let Err(e) = fs::remove_dir_all(blobs) {
+            if let Err(e) = fs::remove_dir_all(&blobs) {
                 ensure!(
                     e.kind() == ErrorKind::NotFound,
                     "cannot prune settled blobs"
                 );
             }
+            ensure!(!exists(&blobs)?, "incomplete blob removal");
             sync(&self.path)?;
+            durable(&settled, &bytes).context("conflicting settlement")?;
         } else {
-            ensure!(!exists(&settled)?, "stale nonterminal response");
+            ensure!(
+                !exists(&settled)? && !exists(&self.path.join("settling"))?,
+                "stale nonterminal response"
+            );
         }
         Ok(())
     }
@@ -267,7 +279,7 @@ pub fn outstanding(state: &Path) -> Result<Value> {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with("job-") {
             let job = Job::load_dir(entry.path(), None)?;
-            if !exists(&job.path.join("settled"))? {
+            if !exists(&job.path.join("settled"))? || exists(&job.path.join("blobs"))? {
                 jobs.push(json!({
                     "submission":job.record.submission, "digest":job.record.digest,
                     "placement":job.plan.placement, "attempt":job.attempt()?,
@@ -299,12 +311,14 @@ fn count_words(root: &Path, limit: usize) -> Result<snapshot::Snapshot> {
 }
 
 fn capture(root: &Path, cfg: &Config) -> Result<(snapshot::Snapshot, BTreeSet<String>)> {
+    let start = std::time::Instant::now();
     let limit = cfg.profile.max_bytes;
     let mut snap = match &cfg.project {
         Some(p) => snapshot::capture_marginal(root, limit, &p.manifest, &p.lock)?,
         None => count_words(root, limit)?,
     };
     let excluded = snap.manifest.redact_exclusions();
+    timing::span("capture", start);
     Ok((snap, excluded))
 }
 
@@ -408,10 +422,13 @@ pub fn prepare(
 ) -> Result<(Job, bool)> {
     identifier(id)?;
     let expires = if let Some(hash) = approved {
+        let start = std::time::Instant::now();
         ensure!(valid_digest(hash), "invalid approval digest");
         let saved = read(&state.join(format!("plan-{hash}"))).context("missing SSH approval")?;
         ensure!(digest(&saved) == hash, "damaged approval");
-        canonical::<Approval>(&saved)?.expires
+        let expires = canonical::<Approval>(&saved)?.expires;
+        timing::span("approval", start);
+        expires
     } else {
         now()? + 600
     };
@@ -431,6 +448,7 @@ pub fn prepare(
         expires > time && expires <= time + 600,
         "expired or invalid approval"
     );
+    let start = std::time::Instant::now();
     let stage = tempfile::Builder::new()
         .prefix("stage-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -462,6 +480,7 @@ pub fn prepare(
         return Ok((retry(state, id, &mut draft, approved)?, false));
     }
     sync(state)?;
+    timing::span("stage", start);
     let job = Job::load(state, id)?;
     ensure!(
         job.record.plan_digest == record.plan_digest,

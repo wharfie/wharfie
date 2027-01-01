@@ -1,6 +1,11 @@
 name: Builder native candidate
 on:
   workflow_dispatch:
+    inputs:
+      paired:
+        description: Include five warm pairs per mode on the synthetic registered layout
+        type: boolean
+        default: false
   pull_request:
     branches: [master]
     paths:
@@ -45,6 +50,7 @@ jobs:
             otool -L "$RUNNER_TEMP/wharfie-builder-$TARGET"
           else
             ldd "$RUNNER_TEMP/wharfie-builder-$TARGET"
+            python3 -B ../remote_test.py
           fi
       - name: Check offline first use outside the checkout without tools on PATH
         working-directory: ${{ runner.temp }}
@@ -64,7 +70,7 @@ jobs:
   candidate:
     needs: client
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -76,11 +82,14 @@ jobs:
           path: ${{ runner.temp }}/clients
       - name: Package both clients, the host kit and the locked starter
         run: |
+          python3 -B experiments/builders/worker_test.py
+          (cd experiments/builders && python3 -B -m unittest hetzner.lease_test)
+          python3 -B experiments/builders/latency/native_test.py
           python3 -B experiments/builders/host/kit_test.py
           python3 -B experiments/builders/host/bundle.py --output "$RUNNER_TEMP/host"
           python3 -B experiments/builders/candidate.py "$RUNNER_TEMP/clients" "$RUNNER_TEMP/host" "$RUNNER_TEMP/candidate"
-      - name: Check the locked starter and registered mi layout over SSH
-        run: python3 -B experiments/builders/candidate_proof.py "$RUNNER_TEMP/candidate"
+      - name: Check installed clients, two real compiler trees and registered SSH fault recovery
+        run: python3 -B experiments/builders/candidate_proof.py "$RUNNER_TEMP/candidate" --pairs ${{ inputs.paired && 5 || 0 }}
       - name: Verify the tested bytes and record the checksum file digest
         working-directory: ${{ runner.temp }}/candidate
         run: |

@@ -1,4 +1,5 @@
 mod store;
+mod timing;
 mod transport;
 mod wire;
 
@@ -135,28 +136,38 @@ impl Wait {
         let mut previous = Value::Null;
         let mut seen = Vec::new();
         loop {
-            let mut row = request(job, op, deadline, &mut self.uncertain)?;
+            let start = Instant::now();
+            let reply = request(job, op, deadline, &mut self.uncertain);
+            timing::exchange(op, start);
+            let mut row = reply?;
             // Reject a rewritten diagnostic stream before a terminal reply
             // can settle the ID and prune the source needed for recovery.
             let diagnostics = row["diagnostics"].as_array();
             if let Some(items) = diagnostics {
                 ensure!(items.starts_with(&seen), "inconsistent diagnostic history");
             }
+            let remember = Instant::now();
             job.remember(&row)?;
+            timing::span("remember", remember);
             if let Some(attempt) = row["attempt"].as_str() {
                 self.attempt = Some(attempt.to_owned());
             }
             if !checking || row["state"] == "unknown" {
                 return Ok(row);
             }
-            if let Some(items) = diagnostics.filter(|items| items.len() > seen.len()) {
+            let fresh = diagnostics.filter(|items| items.len() > seen.len());
+            if let Some(items) = fresh {
                 let location = if env::current_dir().is_ok_and(|root| store::current(job, &root)) {
                     "current"
                 } else {
                     "stale"
                 };
-                for item in &items[seen.len()..] {
+                for (index, item) in items[seen.len()..].iter().enumerate() {
+                    let delivery = Instant::now();
                     diagnostic(job, item, location, self.json)?;
+                    if seen.is_empty() && index == 0 {
+                        timing::span("diagnostic", delivery);
+                    }
                 }
                 seen.clone_from(items);
             }
@@ -180,11 +191,16 @@ impl Wait {
                 row["diagnostics"] = json!([]);
                 return Ok(row);
             }
-            if op == "inspect" {
+            // With an older peer, retain a floor between fast empty polls.
+            // Do not add half a second after a long poll or new diagnostic.
+            if op == "inspect" && (job.plan.project.is_none()
+                || (fresh.is_none() && start.elapsed() < Duration::from_millis(500))) {
+                let pause = Instant::now();
                 for _ in 0..10 {
                     transport::active(deadline)?;
                     thread::sleep(Duration::from_millis(50));
                 }
+                timing::span("poll_delay", pause);
             }
             op = "inspect";
         }
@@ -196,7 +212,9 @@ fn operate(job: Job, action: &'static str, new: bool, json: bool) -> Result<i32>
     let mut wait = Wait {
         action,
         json,
-        uncertain: !new,
+        // A published v2 recording needs reconciliation even if SSH
+        // never starts. Only a validated terminal row settles that ID.
+        uncertain: !new || job.plan.project.is_some(),
         attempt: None,
     };
     let result = wait.drive(&job, new, transport::request);
@@ -242,7 +260,10 @@ fn operate(job: Job, action: &'static str, new: bool, json: bool) -> Result<i32>
         value["recovery"] = json!(recover);
         eprintln!("{recover}");
     }
+    let delivery = Instant::now();
     emit(&value)?;
+    timing::span("delivery", delivery);
+    timing::job(&job, action, new, &value);
     Ok(code)
 }
 
@@ -289,7 +310,11 @@ fn execute(args: &[String]) -> Result<i32> {
         }
         ["ssh", "list"] => store::outstanding(&store::state()?)?,
         ["ssh", "plan", "check", "--host", name] => {
-            store::preview(&store::state()?, &env::current_dir()?, name)?
+            let state = store::state()?;
+            let plan = store::preview(&state, &env::current_dir()?, name)?;
+            emit(&plan)?;
+            timing::plan(&state, &plan);
+            return Ok(0);
         }
         ["ssh", "check", flags @ ..] => {
             let (mut name, mut id, mut plan) = (None, None, None);
@@ -323,6 +348,7 @@ fn execute(args: &[String]) -> Result<i32> {
 }
 
 pub fn run(args: &[String]) -> i32 {
+    timing::begin();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{HELP}");
         return 0;
