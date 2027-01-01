@@ -80,8 +80,8 @@ static int file_db(sqlite3 *db) {
 
 sqlite3_stmt *__real_wf_db_prepare(sqlite3 *, const char *, size_t, int *);
 sqlite3_stmt *__wrap_wf_db_prepare(sqlite3 *db, const char *sql, size_t n, int *rc) {
-    if (file_db(db) && (fault("prepare-11") || fault("prepare-26") || fault("prepare-10")) &&
-        n == strlen("PRAGMA integrity_check") && !memcmp(sql, "PRAGMA integrity_check", n)) {
+    if (n == strlen("PRAGMA integrity_check") && !memcmp(sql, "PRAGMA integrity_check", n) &&
+        (fault("prepare-11") || fault("prepare-26") || fault("prepare-10")) && file_db(db)) {
         *rc = fault("prepare-11") ? SQLITE_CORRUPT : fault("prepare-26") ? SQLITE_NOTADB : SQLITE_IOERR;
         report(*rc == SQLITE_CORRUPT ? 'C' : *rc == SQLITE_NOTADB ? 'N' : 'E');
         return NULL;
@@ -94,9 +94,13 @@ static int veto(void *unused) { return 1; }
 int __real_sqlite3_step(sqlite3_stmt *);
 int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     static int busy, lost;
-    sqlite3 *db = sqlite3_db_handle(stmt);
-    if (!file_db(db)) return __real_sqlite3_step(stmt);
+    if (!stmt || !(fault("busy") || fault("veto") || fault("lost") || fault("lost-read-error")))
+        return __real_sqlite3_step(stmt);
+    // SQLite can step its own internal statements without saved SQL.
     const char *sql = sqlite3_sql(stmt);
+    if (!sql || (!busy && !lost && strcmp(sql, "COMMIT"))) return __real_sqlite3_step(stmt);
+    sqlite3 *db = sqlite3_db_handle(stmt);
+    if (!db || !file_db(db)) return __real_sqlite3_step(stmt);
     if (!strcmp(sql, "COMMIT")) {
         if (sqlite3_get_autocommit(db) || sqlite3_txn_state(db, "main") != SQLITE_TXN_WRITE) _exit(94);
         if (fault("veto")) sqlite3_commit_hook(db, veto, NULL);
