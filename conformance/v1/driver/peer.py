@@ -637,6 +637,8 @@ def guard():
                 sys.exit(1)
         elif stream.read(1) != b"R":
             return
+        if FAULT == "queued-twice" and stream.read(1) != b"R":
+            sys.exit(1)
         if FAULT in EARLY_LAUNCH:
             # The decision is already irreversible. Delay creation until
             # *both* the formerly observed facts look completely correct.
@@ -949,6 +951,8 @@ def perform(epoch, session, i, firing=None, poll=None):
     if not early:
         if not queued:
             authorize()
+            if FAULT == "queued-twice":
+                authorize()
         confirm()
     if FAULT == "late-ack" and i == 0:
         emit("worker", epoch=epoch)

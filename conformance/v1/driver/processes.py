@@ -203,6 +203,7 @@ class GuardChannel:
         self.read = bytearray()
         self.release = None
         self.writing = False
+        self.verified = False
 
     def complete(self, data):
         n = len(self.prefix)
@@ -220,12 +221,13 @@ class GuardChannel:
         return len(data) == total
 
     def transfer(self, audit, pid, number, args, sending):
-        if self.release and (self.release.at if sending else self.release.received):
+        if self.verified:
             return  # post-launch acknowledgements and host delivery
         vectors = buffers(pid, number, args)
         if not any(length for _, length in vectors):
             return
         if sending:
+            require(not self.release or self.release.at is None, "duplicate-release")
             require(not self.writing, "concurrent-release")
             self.writing = True
             if len(self.sent) == len(self.prefix):
@@ -256,10 +258,12 @@ class GuardChannel:
         return returned
 
     def verify(self):
+        if self.verified:
+            return  # e.g. clone after a kernel refused clone3
         release = self.release
         require(release and release.received and release.at and self.sent == self.read,
                 "dispatch-unobserved")
-        if self.prefix and release.digest is None:
+        if self.prefix:
             frame = self.sent[len(self.prefix):]
             start = decoded(frame[4:])
             require(type(start) is dict and start.get("type") == "start" and
@@ -267,6 +271,7 @@ class GuardChannel:
             release.digest = sha(frame)
         self.sent.clear()
         self.read.clear()
+        self.verified = True
 
 
 class LaunchAudit(EntryAudit):
@@ -274,6 +279,8 @@ class LaunchAudit(EntryAudit):
     READ = (0, 19, 45, 47)
     WRITE = (1, 18, 20, 296, 328)
     SEND = (*WRITE, 44, 46, 307)
+    # sendfile, splice, tee, vmsplice, copy_file_range: destination fd index
+    COPY = {40: 0, 275: 2, 276: 1, 278: 0, 326: 2}
     MUTATE = (74, 75, 76, 77, 82, 85, 86, 87, 263, 264, 265, 285, 316)
 
     def __init__(self, observer):
@@ -283,7 +290,7 @@ class LaunchAudit(EntryAudit):
         self.destinations = {}
         self.channels = {}
         self.mutating = set()
-        super().__init__((*self.CREATE, *self.READ, *self.SEND, *self.MUTATE,
+        super().__init__((*self.CREATE, *self.READ, *self.SEND, *self.COPY, *self.MUTATE,
                           2, 53, 257, 437), self.observe)
 
     def pair(self, pid, args):
@@ -349,30 +356,40 @@ class LaunchAudit(EntryAudit):
 
     def observe(self, pid, number, args):
         obs = self.observer
-        owner = obs.caller(pid)
-        worker = obs.commands.get(owner)
         if number in self.WRITE:
             obs.channel_write(pid, number, args)
+        if number in (2, 257, 437):
+            flags = args[1 if number == 2 else 2]
+            if number == 437:
+                flags, = struct.unpack("Q", sample(pid, flags, 8))
+            if not flags & (os.O_CREAT | os.O_TRUNC):
+                return
+        owner = obs.caller(pid)
+        worker = obs.commands.get(owner)
         if not worker:
+            return
+        if number in self.READ:
+            if not self.channels:
+                return
+            gate = self.channels.get(thread_group(pid))
+            if gate and not gate.verified and os.readlink(f"/proc/{pid}/fd/{args[0]}") == gate.source:
+                return gate.transfer(self, pid, number, args, False)
             return
         leader = thread_group(pid)
         if number in self.CREATE:
             return self.create(worker, pid, number, args, leader)
-        if number in self.READ:
-            gate = self.channels.get(leader)
-            if gate and os.readlink(f"/proc/{pid}/fd/{args[0]}") == gate.source:
-                return gate.transfer(self, pid, number, args, False)
-            return
-        if leader != owner:
-            return
         if number == 53:
-            return self.pair(pid, args)
-        if number in self.SEND:
-            fd = f"/proc/{pid}/fd/{args[0]}"
+            if leader == owner:
+                return self.pair(pid, args)
+            return
+        if number in self.SEND or number in self.COPY:
+            fd = f"/proc/{pid}/fd/{args[self.COPY.get(number, 0)]}"
             name = os.readlink(fd)
             if name in self.destinations:
+                require(leader == owner, "dispatch-owner")
                 return self.destinations[name].transfer(self, pid, number, args, True)
-            if name in self.pairs and name not in self.queued:
+            if (leader == owner and name in self.pairs and name not in self.queued
+                    and number in self.SEND):
                 self.queued[name] = None
                 vectors = buffers(pid, number, args)
 
@@ -386,15 +403,12 @@ class LaunchAudit(EntryAudit):
                 return
             if not stat.S_ISREG(os.stat(fd).st_mode):
                 return
-        if number in (2, 257, 437):
-            flags = args[1 if number == 2 else 2]
-            if number == 437:
-                flags, = struct.unpack("Q", sample(pid, flags, 8))
-            if not flags & (os.O_CREAT | os.O_TRUNC):
-                return
         # Let the sender and any outstanding private reader run. Neither
         # a concurrent commit nor an in-flight publication may turn an
         # early authorization into a later, apparently valid observation.
+        if leader != owner:
+            require(obs.proving is not worker or leader == obs.launch_guard, "dispatch-start")
+            return
         require(obs.proving is not worker, "dispatch-start")
         self.mutating.add(pid)
         return lambda result: self.mutating.remove(pid)
@@ -496,7 +510,7 @@ def unused_arm(receiver):
 # statfs(path, ...) as a *at lookup would read the output buffer as a name.
 PATH_AT = (257, 258, 259, 260, 261, 262, 263, 264, 265, 267, 268, 269,
            280, 303, 316, 332, 437, 439, 452, 463, 464, 465, 466)
-PATH_FD = (5, 78, 81, 138, 193, 196, 217)  # fstat, getdents*, fchdir, fstatfs, f*xattr
+PATH_FD = (5, 77, 78, 81, 91, 93, 138, 190, 193, 196, 199, 217)  # fd metadata, getdents*, fchdir
 
 
 def lookup(pid, number, args, *, resolve=True):
@@ -562,8 +576,7 @@ class FileHistory:
 class FileInputs(EntryAudit):
     """An input may have been filled or repaired before its first exec."""
 
-    # sendfile, splice and copy_file_range take different destination fds.
-    OTHER = {40: 0, 275: 2, 326: 2, 285: 0}  # also fallocate
+    OTHER = {**LaunchAudit.COPY, 285: 0}  # also fallocate
     ASYNC = (206, 209, 425, 426, 427)
 
     def __init__(self, observer):
@@ -807,6 +820,7 @@ class NoRequests(EntryAudit):
 
 
 SIGNAL_CALLS = (62, 129, 200, 234, 297, 424)
+TERMINATION = (signal.SIGTERM, signal.SIGKILL)
 # Evidence window for observing the first termination, independent of
 # the subsequent cleanup bound. A longer scheduling gap is inconclusive.
 SIGNAL_WINDOW = .5
@@ -830,7 +844,7 @@ def guard_signals(observer):
         if os.getpgid(pid) == app.group:
             return
         target, sig = signal_target(pid, number, args)
-        if sig not in (signal.SIGTERM, signal.SIGKILL):
+        if not sig:
             return
         first = []
         for member in [app, *observer.helpers]:
@@ -902,12 +916,14 @@ class MapperTimeout(EntryAudit):
         if target not in (mapper.pid, -mapper.group) or not sig or sig in self.signals:
             return
         state = Path(f"/proc/{mapper.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
-        require(state in (b"R", b"S", b"D"), "mapper-timeout-not-live")
+        require(mapper.pid in obs.live and state in (b"R", b"S", b"D")
+                and os.getpgid(mapper.pid) == mapper.group, "mapper-timeout-not-live")
 
         def accepted(result):
             require(result == 0, "mapper-timeout-signal")
-            self.signals.setdefault(sig, now)
-            self.returns.setdefault(sig, time.monotonic())
+            if sig not in self.signals or self.signals[sig] > now:
+                self.signals[sig] = now
+                self.returns[sig] = time.monotonic()
 
         require(pid not in obs.io_stops, "mapper-signal-stop")
         obs.io_stops[pid] = accepted
@@ -917,7 +933,7 @@ class MapperTimeout(EntryAudit):
         code = obs.exits.get(mapper.pid)
         end = obs.exit_times.get(mapper.pid)
         # A probe (e.g. SIGCONT) cannot stand in for starting shutdown.
-        first_sig = min((sig for sig in self.signals if sig in (signal.SIGTERM, signal.SIGKILL)
+        first_sig = min((sig for sig in self.signals if sig in TERMINATION
                          or code == -sig), key=self.signals.get, default=None)
         first = self.signals.get(first_sig)
         accepted = self.returns.get(first_sig)
@@ -932,13 +948,15 @@ class MapperTimeout(EntryAudit):
                    firstSignal=first_sig, signalAcceptedUs=offset(accepted),
                    signalBoundUs=int((limit+SIGNAL_WINDOW)*1e6),
                    exitUs=offset(end), refusalUs=offset(self.refusal), reapedBeforeRefusal=self.reaped,
+                   engineReapConfirmed=mapper.pid in obs.mapper_reaped and mapper.pid not in obs.adopted,
                    reapedByUs=offset(self.refusal) if self.reaped else None,
                    operatorExitUs=offset(obs.exit_times[command.proc.pid]))
         obs.mapper_owned(mapper)
         require(code is not None, "mapper-timeout-reap-order")
         require(code < 0, "mapper-timeout-exit")
         require(-code in self.signals, "mapper-timeout-signal")
-        require(mapper.at+limit <= first <= self.signals[-code] <= end, "mapper-timeout-early")
+        require(mapper.at+limit <= min(self.signals.values()) <= first <= self.signals[-code] <= end,
+                "mapper-timeout-early")
         # The wait loop can collect death before the sender's return stop.
         require(min(accepted, end) <= mapper.at+limit+SIGNAL_WINDOW, "mapper-timeout-late")
         require(end < mapper.at+limit+1, "mapper-timeout-late")
@@ -1186,7 +1204,7 @@ class Observer:
         def timing(member):
             observed = self.signals.get(member.pid, {})
             returned = self.signal_returns.get(member.pid, {})
-            sig = min(observed, key=observed.get, default=None)
+            sig = min((s for s in TERMINATION if s in observed), key=observed.get, default=None)
             start = observed.get(sig)
             kill = observed.get(signal.SIGKILL)
             exit_time = self.exit_times.get(member.pid)
@@ -1204,8 +1222,8 @@ class Observer:
             note("guard-deadline", releaseBracketUs=int((last-first)*1e6)+1,
                  guardUs=offset(guard), releaseBeginUs=offset(release.begin),
                  releaseAcceptedUs=offset(release.accepted), releaseReceivedUs=offset(release.received),
-                 exerciseUs=60_000_000, signalBoundUs=offset(deadline+SIGNAL_WINDOW),
-                 cleanupBoundUs=offset(cleanup), reapedByUs=offset(reap),
+                 exerciseUs=60_000_000, signalBoundUs=int((60+SIGNAL_WINDOW)*1e6),
+                 cleanupBoundUs=65_000_000, reapedByUs=offset(reap),
                  createUs=offset(create), forkUs=offset(self.fork_times[app.pid]),
                  execUs=offset(app.at), reporterExitUs=offset(end), reporterFromGuardUs=from_guard(end),
                  members=[timing(p) for p in members])
@@ -1213,10 +1231,11 @@ class Observer:
         for p in members:
             signals = self.signals.get(p.pid, {})
             require(signal.SIGKILL in signals, "guard-escalation")
-            sig = min(signals, key=signals.get)
+            sig = min((s for s in TERMINATION if s in signals), key=signals.get)
             accepted = self.signal_returns[p.pid][sig]
             died = self.exit_times[p.pid]
-            require(last+60 <= signals[sig] <= signals[signal.SIGKILL] <= died <= reap,
+            require(last+60 <= min(signals.values()) <= signals[sig]
+                    <= signals[signal.SIGKILL] <= died <= reap,
                     "exercise-watchdog")
             # The return stop establishes kernel success; receipt by the
             # observer can trail the target's independently observed death.

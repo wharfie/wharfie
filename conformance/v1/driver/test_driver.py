@@ -7,6 +7,7 @@ import errno
 import io
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -213,9 +214,17 @@ class Judge(unittest.TestCase):
             # at clone still kills and reaps well inside the cleanup bound.
             for key in ("begin", "at", "accepted", "received"):
                 setattr(release, key, getattr(release, key)-2)
+            # A successful non-terminating probe at +60 must not cover
+            # for actual termination delayed until +62.
+            for member in (app, child):
+                obs.signals[member.pid][signal.SIGCONT] = release.upper+60
+                obs.signal_returns[member.pid][signal.SIGCONT] = release.upper+60.001
             with self.assertRaisesRegex(Violation, "^watchdog-signal-late$"):
                 obs.watchdog(worker, app, child, t.note)
             self.assertLess(t.log[-1]["reapedByUs"], 65_000_000)
+            for member in (app, child):
+                del obs.signals[member.pid][signal.SIGCONT]
+                del obs.signal_returns[member.pid][signal.SIGCONT]
             for key in ("begin", "at", "accepted", "received"):
                 setattr(release, key, getattr(release, key)+2)
             # A timely first attempt buys no additional reap time.
@@ -293,6 +302,7 @@ class Judge(unittest.TestCase):
             row, = (row for row in mapper_checks(cfg) if row["trial"] == "timeout")
             fact, = (e for e in row["order"] if e["action"] == "mapper-deadline")
             self.assertGreaterEqual(fact["forkToExecUs"], 750_000)
+            self.assertTrue(fact["engineReapConfirmed"])
             self.assertLessEqual(5_000_000, fact["signalUs"])
             self.assertLessEqual(fact["signalUs"], fact["signalBoundUs"])
             self.assertLessEqual(fact["exitUs"], fact["reapedByUs"])
@@ -305,7 +315,9 @@ class Judge(unittest.TestCase):
                         with fresh(cfg, "timer-replay-01", "due") as t:
                             t.admit()
                 if fault == "orphan-timeout":
-                    self.assertTrue(caught.exception.replay["order"][-1]["reapedBeforeRefusal"])
+                    fact = caught.exception.replay["order"][-1]
+                    self.assertTrue(fact["reapedBeforeRefusal"])
+                    self.assertFalse(fact["engineReapConfirmed"])
 
     def test_hit_clock_is_bound_at_first_byte(self):
         for clock, bad in [(None, "before"), (None, "after"), (1, None), (1, "after")]:
@@ -370,6 +382,7 @@ class Judge(unittest.TestCase):
     def test_guard_cannot_queue_permission_then_delay_creation_until_commit(self):
         for fault, rule in [("queued-early", "dispatch-start"),
                             ("queued-before-ack", "dispatch-before-ack"),
+                            ("queued-twice", "duplicate-release"),
                             ("socket-early", "dispatch-start"),
                             ("socket-wrong-attempt", "guard-start")]:
             with self.subTest(fault=fault), peer(options, fault) as cfg:
