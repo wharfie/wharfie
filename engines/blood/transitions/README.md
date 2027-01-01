@@ -67,7 +67,10 @@ worker's POSIX locks. The guard child drops the database descriptor before exec.
    Acknowledge the returned epoch before dispatch. Even on lost-result
    readback, honor a returned DRAINING state.
 2. `poll_work(store, app, token)` returns `EMPTY`, `DRAINING`, `TIMER` or
-   `ACTIVITY` in `work.kind`. The indexed selection includes the exact
+   `ACTIVITY` in `work.kind`. A draining owner observes `DRAINING` even
+   with an occupied slot. For an active owner, any `RECOVERY` row returns
+   `STALE_EPOCH` before selection, including when a live admission has
+   queued an activity on another run. The indexed selection includes the exact
    `head`, `target_id` and `due` (−1 outside a timer). Wait outside SQLite.
    On the first eligible sample call `fire(store, app, token, work, now)`.
    The original due time, head, continuation and timer must still match.

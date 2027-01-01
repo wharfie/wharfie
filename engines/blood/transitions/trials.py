@@ -103,6 +103,11 @@ class Case:
         p = subprocess.run([self.engine, mode, str(arg)], env=self.env, capture_output=True, timeout=LIMIT)
         return checked(mode, p, p.stdout, p.stderr, error)
 
+    def refused(self, mode, arg=S, error="STALE_EPOCH"):
+        before = contents(self.root)
+        self.call(mode, arg, error=error)
+        assert contents(self.root) == before, mode
+
     def command(self, root, mode, *, arg):
         # The #526 test-only linker wrapper consumes this argv and environment.
         assert root == self.root
@@ -284,6 +289,86 @@ def recovery(c):
     assert c.rows("SELECT generation,status,start IS NULL FROM attempts ORDER BY rowid") == [
         (1, "ABANDONED", 1), (2, "COMPLETED", 0)]
     assert (c.witness / "synced").read_bytes() == b"\1"
+
+
+def occupied(c, mode):
+    c.ready()
+    with c.paused(mode) as resume:
+        peer = json.loads(c.call("peer", encode(dict(path=str(c.path)))))
+        assert peer["name"] == "peer" and not peer["replayed"] and peer["current"]["status"] == "READY"
+        assert peer["scope"]["runId"] == ids(c.spec, "peer")[2]
+        assert c.rows("SELECT r.name,r.epoch,r.session=a.session,w.kind,w.head FROM receipts r "
+                      "JOIN work w ON w.run=r.run CROSS JOIN authority a ORDER BY w.kind") == [
+            ("peer", 2, 1, "ACTIVITY", 1), ("check", 1, 0, "RECOVERY", 2 if mode == "claimed" else 3)]
+        c.refused("work")
+        assert not (c.witness / "init").read_bytes()
+        c.call("drain", 2)
+        assert c.call("work") == "DRAINING 0 -1"
+        c.refused("finish")
+        assert resume() == "WAITING 4"
+    c.call("finish")
+    assert c.call("acquire") == "ACTIVE 3"
+    assert c.call("work") == "ACTIVITY 1 -1"
+    assert c.rows("SELECT run FROM work WHERE kind='ACTIVITY'") == [(peer["scope"]["runId"],)]
+    assert (c.witness / "synced").read_bytes() == b"\1"
+
+
+def published(c):
+    assert c.call("publish", encode(dict(path=str(c.path)))) == ""
+    app, revision, *_ = ids(c.spec)
+    before = contents(c.root)
+    assert json.loads(c.reader()) == dict(observationVersion=1, authority=None, runs=[], work=[], holds=[],
+                                          store=dict(engine="blood", appId=app, revisionId=revision, schema=SCHEMA))
+    assert contents(c.root) == before
+    c.refused("acquire", error="NOT_FOUND")
+    c.refused("replace-at", 1)
+    c.refused("drain", 1)
+    c.refused("finish")
+    assert c.admit() == "false READY"
+    assert c.call("inspect") == "READY 1 IDLE 1"
+
+
+def authority_refusals(c):
+    def lost(resume, error="STALE_EPOCH"):
+        before = contents(c.root)
+        resume(error)
+        assert contents(c.root) == before
+
+    assert c.admit() == "false READY"
+    c.refused("replace-at", 1)
+    c.refused("drain", 1)
+    c.refused("finish")
+    with c.paused("observed-acquire") as resume:
+        assert c.call("acquire") == "ACTIVE 2"
+        lost(resume, "OWNER_ACTIVE")
+    c.refused("acquire", error="OWNER_ACTIVE")
+    c.refused("finish")
+    for epoch in (1, 3):
+        c.refused("replace-at", epoch)
+        c.refused("drain", epoch)
+    c.refused("replace-session")
+    c.refused("drain-session", 2)
+    with c.paused("observed-drain", 2) as resume:
+        assert c.call("replace") == "ACTIVE 3"
+        lost(resume)
+    with c.paused("observed") as resume:
+        # Same predecessor epoch and session; only the state has changed.
+        c.call("drain", 3)
+        lost(resume)
+    c.refused("acquire", error="OWNER_ACTIVE")
+    c.refused("drain", 3)
+    for epoch in (2, 4):
+        c.refused("replace-at", epoch)
+        c.refused("finish-at", epoch)
+    c.refused("replace-session")
+    c.refused("finish-session")
+    with c.paused("observed-finish") as resume:
+        assert c.call("replace") == "ACTIVE 4"
+        c.call("drain", 4)
+        lost(resume)
+    c.call("finish")
+    assert c.call("inspect") == "READY 1 IDLE 4"
+    assert not c.snapshot()["attempts"]
 
 
 def replaced(c, mode):
@@ -861,6 +946,10 @@ def exercise(name, test, *args, variant="handler", engine=ENGINE):
 if __name__ == "__main__":
     check_bundle()
     exercise("replay and consumed timer", success)
+    exercise("published READY without admission or authority", published)
+    exercise("worker, drain and release refusals with unchanged store", authority_refusals)
+    for mode in ("claimed", "started"):
+        exercise(f"live admission behind occupied slot at {mode}", occupied, mode)
     exercise("death before start", recovery)
     for mode in ("started", "reported"):
         exercise(f"drain and replace at {mode}", replaced, mode)
