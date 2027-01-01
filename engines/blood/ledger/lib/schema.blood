@@ -70,7 +70,7 @@ priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
 // COMMIT, page 1 can already advertise pages the writer hasn't written yet.
 // Compare the actual catalog (including implicit indexes) and binding to
 // the exact publication recipe, without consulting the pager or journal.
-priv fn identify(fd: i32, app: stage.Stage) -> Vec<u8> needs { Os, Sql } fails { Error } {
+priv fn identify_existing(fd: i32, dir: i32, app: stage.Stage) -> Vec<u8> needs { Os, Sql } fails { Error } {
     let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
     let last: Vec<u8> = [0]
     // Only EOF proves a partial marker. Advance both the destination and
@@ -83,13 +83,25 @@ priv fn identify(fd: i32, app: stage.Stage) -> Vec<u8> needs { Os, Sql } fails {
         if count == 0 { fail wrong() }
         used += count.to_u64()
     }
-    // After both identity pages match, a missing base tail is corruption.
+    // Collect the two bounded reads together. A tail error cannot override
+    // an already incompatible catalog or binding.
     let tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1)
+    match_prefix(actual, empty_image(app)?)?
     while tail == -4 { tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1) }
     if tail < 0 { fail io() }
-    match_prefix(actual, empty_image(app)?)?
-    if tail != 1 { fail corrupt() }
+    if tail != 1 {
+        // No valid rollback can start with less than the published base.
+        // Even matching physical pages 1 and 2 could be uncommitted. Only
+        // check the name here; journal bytes require the VFS SHARED lock.
+        if dir >= 0 && has_journal(dir)? { fail wrong() }
+        fail corrupt()
+    }
     move actual
+}
+
+// The anonymous publication candidate has no rollback journal.
+priv fn identify(fd: i32, app: stage.Stage) -> Vec<u8> needs { Os, Sql } fails { Error } {
+    identify_existing(fd, -1, app)?
 }
 
 priv fn match_prefix(actual: [u8], expected: [u8]) fails { Error } {
@@ -114,11 +126,16 @@ priv fn identify_locked(store: Store, file: MainFile) -> Vec<u8> needs { Sql } f
     if rc == 522 { fail wrong() } // SQLITE_IOERR_SHORT_READ
     if rc != 0 { fail sql_error(rc) }
     match_prefix(actual, store.prefix)?
+    move actual
+}
+
+// Only a journal-free image is known to be the committed one at this
+// point. With a journal, check the appropriate extent in journal.blood.
+priv fn committed_base(file: MainFile) needs { Sql } fails { Error } {
     let last: Vec<u8> = [0]
     let tail = Sql.read(file, mut last, IMAGE_BYTES.to_i64() - 1)
     if tail == 522 { fail corrupt() }
     if tail != 0 { fail sql_error(tail) }
-    move actual
 }
 
 priv fn configure(store: Store, app: stage.Stage, writable: bool) needs { Os, Sql } fails { Error } {
