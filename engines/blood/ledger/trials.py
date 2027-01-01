@@ -120,16 +120,22 @@ def result(mode, rc, out, err, error=None):
 
 
 class Fixture:
-    def __init__(self, base):
+    def __init__(self, base, *, engine=ENGINE):
         self.base = base
         self.stage = private(base / "stage")
         self.engine = self.stage / "engine"
         self.file = self.stage / "descriptor.json"
         for name in ("engine", "handler"):
             path = self.stage / name
-            shutil.copyfile(ENGINE.with_name(name), path)
+            source = engine if name == "engine" else ENGINE.with_name(name)
+            raw = source.read_bytes()
+            shutil.copyfile(source, path)
             path.chmod(0o500)
+            assert path.read_bytes() == raw
         self.d = descriptor()
+        if engine != ENGINE:
+            image = engine.read_bytes()
+            self.d["payloads"]["engine"] = {"bytes": len(image), "sha256": digest(image)}
         self.p, self.q = str(base / "input"), str(base / "other")
         self.pin(encode(self.d).encode())
 
@@ -295,15 +301,15 @@ def basic(f):
 
 
 @contextmanager
-def rendezvous(f, root, mode, boundary, *, path=None, epoch=None, name="check", replace=None):
+def rendezvous(f, root, mode, boundary, *, path=None, epoch=None, name="check", replace=None, umask=-1):
     """Associate one process and request with one dedicated notification pipe."""
-    if mode in ("acquire", "draining"):
+    if mode in ("acquire", "draining", "preopened"):
         argv, env = f.command(root, mode, name=name, replace=replace or "-")
     else:
         argv, env = f.command(root, mode, name=name, path=path or f.p)
     rd, wr = os.pipe()
     try:
-        p = subprocess.Popen([*argv, str(wr)], env=env, pass_fds=(wr,),
+        p = subprocess.Popen([*argv, str(wr)], env=env, pass_fds=(wr,), umask=umask,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     finally:
         os.close(wr)
