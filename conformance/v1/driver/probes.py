@@ -31,10 +31,12 @@ def finish_run(t, settings=None):
         result = t.progress("WAITING", until())
         waiting(t, old)
         same(result, t.history.inspect(t.authority), "first-wait")
+        t.mark("wait-committed")
         t.write("B")
     result = t.progress("COMPLETED", until() + t.ids.delay / 1000)
     completion(t, old)
     same(result, t.history.inspect(t.authority), "completed")
+    t.mark("inspect-completed")
     t.drain(worker)
     t.path.unlink()
     sync_dir(t.path.parent)
@@ -90,7 +92,7 @@ def consent_checks(config):
                     require(before == (contents(t.root), contents(t.witness), len(t.observer.execs)-1),
                             "consent-before-read")
                     same(t.stable() if present else t.check(), snapshot, "consent-mutation")
-                    t.note("consent-refused", resolverCalls=0, usableStage=descriptor == t.descriptor)
+                    t.mark("consent-refused", resolverCalls=0, usableStage=descriptor == t.descriptor)
             if present:
                 t.stable()
             else:
@@ -417,5 +419,9 @@ def corruption_checks(config):
                     t.interruption = "started"
                     t.check(t.authority, NEGATIVE[:3], [t.admission, t.epoch, t.epoch], [0])
                     corrupt(t, trial, "unreleased-copy")
-                    row["unreleased"] = t.trace()["order"]
+                    # Both roots belong to this cell. Preserve the two timing
+                    # origins, but include both phases in its receipt schedule.
+                    unreleased = t.trace()
+                    row["unreleased"] = unreleased["order"]
+                    row["actions"].extend(unreleased["actions"])
             yield row

@@ -40,9 +40,17 @@ jobs:
       - name: Check whole-store, reply and inventory rejection
         run: python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
       - name: Check process cuts and root contention
+        if: ${{ !cancelled() }}
         run: python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
+      - name: Check publication, store membership and admission locks
+        if: ${{ !cancelled() }}
+        run: python3 -B conformance/v1/driver/test_publication.py "$RUNNER_TEMP/handler"
+      - name: Exercise instrumented identity and corruption probes
+        if: ${{ !cancelled() }}
+        run: python3 -B conformance/v1/driver/test_probes.py "$RUNNER_TEMP/handler"
       - name: Exercise the independent driver and command peers
         id: controls
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler" | tee "$RUNNER_TEMP/portable-driver.jsonl"

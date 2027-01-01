@@ -50,6 +50,7 @@ pub extern service Os {
 priv const MS: i64 = 1000000
 priv const PREPARATION: i64 = 60000 * MS
 priv const EXERCISE: i64 = 60000 * MS
+priv const SIGNAL_WINDOW: i64 = 500 * MS
 priv const STALL: i64 = 5000 * MS
 priv const CLEANUP: i64 = 5000 * MS
 priv const DIRECTORY: i32 = 0xb0000 // RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC
@@ -101,9 +102,9 @@ priv fn read_file(fd: i32, limit: u64) -> Vec<u8> needs { Os } fails { stage.Err
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv struct Inode { dev: u64, ino: u64 }
+priv struct Inode { dev: u64, ino: u64, mode: u32, links: u64 }
 
-priv fn private_inode(fd: i32, mode: u32) -> Inode needs { stage.Files } fails { stage.Error } {
+priv fn inode(fd: i32) -> Inode needs { stage.Files } fails { stage.Error } {
     let dev: u64 = 0
     let ino: u64 = 0
     let uid: u32 = 0
@@ -113,9 +114,19 @@ priv fn private_inode(fd: i32, mode: u32) -> Inode needs { stage.Files } fails {
     let sec: i64 = 0
     let ns: i64 = 0
     if fd < 0 || stage.Files.stat(fd, mut dev, mut ino, mut size, mut actual, mut uid,
-        mut links, mut sec, mut ns) != 0 || actual != mode || uid != stage.Files.uid() ||
-        links == 0 || (mode == 0x8180 && links != 1) { fail io() }
-    Inode { dev, ino }
+        mut links, mut sec, mut ns) != 0 || uid != stage.Files.uid() { fail io() }
+    Inode { dev, ino, mode: actual, links }
+}
+
+priv fn private_inode(fd: i32, mode: u32) -> Inode needs { stage.Files } fails { stage.Error } {
+    let info = inode(fd)?
+    if info.mode != mode || info.links == 0 || (mode == 0x8180 && info.links != 1) { fail io() }
+    info
+}
+
+priv fn unlinked(fd: i32) -> bool needs { stage.Files } {
+    let info = inode(fd) ?? return false
+    info.links == 0
 }
 
 priv fn private_dir(fd: i32) -> bool needs { stage.Files } {
@@ -138,8 +149,33 @@ priv fn linked(parent: i32, name: str, dir: i32, frames: i32) -> bool needs { Os
     same_inode(frames, file, 0x8180)
 }
 
-// Only after observed group exit. Never follow an application-created link.
-// Bound cleanup of trusted scratch even if a component leaves a deep tree.
+priv fn scratch_matches(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
+    let current = Os.open(dir, "scratch\u{0}", DIRECTORY, 0)
+    defer { close(current) }
+    same_inode(scratch, current, 0x41c0)
+}
+
+priv fn fresh(dir: i32, scratch: i32, end: i64) -> bool needs { Os, stage.Files } {
+    // A zero removal budget makes the first non-dot entry a refusal.
+    let budget: u64 = 0
+    scratch_matches(dir, scratch) && empty(scratch, 1, mut budget, end) && before(end)
+}
+
+priv fn scratch_gone(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
+    let current = Os.open(dir, "scratch\u{0}", DIRECTORY, 0)
+    defer { close(current) }
+    current == -2 && unlinked(scratch)
+}
+
+// rmdir alone cannot establish which directory was removed. Keep the
+// original open until both its link count and the old name are checked.
+priv fn remove_scratch(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
+    scratch_matches(dir, scratch) && Os.unlink(dir, "scratch\u{0}", 512) == 0 &&
+        scratch_gone(dir, scratch)
+}
+
+// Only allow removals after observed group exit. Never follow an
+// application-created link. Bound even a deep tree.
 priv fn empty(dir: i32, depth: u64, mut left: u64, end: i64) -> bool needs { Os } {
     if depth == 0 || !before(end) { return false }
     let fd = Os.open(dir, ".\u{0}", DIRECTORY, 0)

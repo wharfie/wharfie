@@ -49,7 +49,7 @@ priv fn inspect(mut h: Handle, mut report: Report) needs { Os, stage.Files } fai
     let data = read_file(h.frames, MAX_TRANSCRIPT + 1)?
     let digest = text(facts, "sha256")?
     if codec.sha256_hex(data) != digest || !linked(h.spool, h.name, h.dir, h.frames) { fail invalid() }
-    h.removable = report.owner.complete && flag(facts, "cleaned")?
+    h.removable = report.owner.complete && flag(facts, "cleaned")? && scratch_gone(h.dir, h.scratch)
     report.bytes = move data
     if !report.owner.timely || report.owner.status != 0 || report.owner.adopted != 0 ||
         report.owner.signalled != 0 || !flag(facts, "eligible")? || !h.removable { return }
@@ -79,8 +79,6 @@ pub fn collect(mut h: Handle) -> Report needs { Os, stage.Files } {
     report
 }
 
-priv fn removed(rc: i32) -> bool { rc == 0 || rc == -2 }
-
 /// Abort an unreleased preparation, or remove a confirmed attempt's transient
 /// transcript after commit and capture. Unconfirmed cleanup preserves files.
 pub fn cleanup(mut h: Handle) -> bool needs { Os, stage.Files } {
@@ -88,21 +86,25 @@ pub fn cleanup(mut h: Handle) -> bool needs { Os, stage.Files } {
     if h.pid > 1 && !h.joined { let _ = collect(mut h) }
     let ok = true
     if h.removable {
-        if h.frames >= 0 && !linked(h.spool, h.name, h.dir, h.frames) {
-            // The guard normally removes the entire directory on abort.
-            // Never unlink a replacement from the owner's cleanup path.
-            let current = Os.open(h.spool, "${h.name}\u{0}", DIRECTORY, 0)
-            ok = h.released == 0 && current == -2
-            close(current)
-        } else if h.frames >= 0 {
-            ok = removed(Os.unlink(h.dir, "scratch\u{0}", 512)) &&
-                removed(Os.unlink(h.dir, "frames\u{0}", 0))
+        let current = Os.open(h.spool, "${h.name}\u{0}", DIRECTORY, 0)
+        if current == -2 {
+            // A clean pre-grant EOF normally removes the entire directory.
+            ok = h.released == 0 && unlinked(h.dir) && unlinked(h.frames) && unlinked(h.scratch)
+        } else {
+            ok = same_inode(current, h.dir, 0x41c0)
+            if h.frames >= 0 {
+                ok = ok && linked(h.spool, h.name, h.dir, h.frames) &&
+                    (scratch_gone(h.dir, h.scratch) || (h.released == 0 && remove_scratch(h.dir, h.scratch))) &&
+                    Os.unlink(h.dir, "frames\u{0}", 0) == 0 && unlinked(h.frames)
+            }
+            ok = ok && Os.unlink(h.spool, "${h.name}\u{0}", 512) == 0 && unlinked(h.dir)
         }
-        ok = ok && removed(Os.unlink(h.spool, "${h.name}\u{0}", 512))
+        close(current)
     } else if h.released > 0 { ok = false }
     close(h.writer)
     close(h.reader)
     close(h.frames)
+    close(h.scratch)
     close(h.dir)
     close(h.spool)
     close(h.start)

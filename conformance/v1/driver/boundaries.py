@@ -6,6 +6,7 @@ import os
 from contract import MIB, SCHEDULES, SUITE, TRIALS, WATCHDOG, canonical, measured, require, same, sha
 from oracle import current, document
 from processes import Command, EntryAudit, thread_group, unresolved
+from publication import Publication
 from trial import HISTORY, auth, contents, create, fresh, layout
 
 
@@ -116,7 +117,7 @@ def private_codec(t, raw, answer):
     t.binding.setdefault("canonical", []).append(dict(
         inputSha256=sha(raw), inputBytes=len(raw), exit=expected[0],
         stdoutBytes=len(expected[1]), stdoutSha256=sha(expected[1])))
-    t.note("canonical", bytes=len(raw), exit=expected[0])
+    t.mark("canonical", bytes=len(raw), exit=expected[0])
 
 
 def replace(path, data):
@@ -146,7 +147,7 @@ def stage_checks(config):
         require([app.argv[1:] for app in t.observer.cli] == [["ctl", "", "--"]]
                 and not any(t.root.iterdir()), "cli-launch")
         t.check()
-        t.note("ordinary-argv", exit=7)
+        t.mark("ordinary-argv", exit=7)
         yield t.trace()
 
 
@@ -154,7 +155,6 @@ def inspect_stage(t, raw, code, reason):
     config = t.build
     handler = t.stage / "handler"
     before = t.check(), contents(t.root), contents(t.witness)
-    ordered = t.trial in SCHEDULES["probes"]["descriptor-01"]["contract"]
     try:
         if raw is None:
             replace(handler, handler.read_bytes() + b"\0")
@@ -163,11 +163,14 @@ def inspect_stage(t, raw, code, reason):
                 changed["payloads"]["handler"] = measured(handler)
             raw = canonical(changed)
             require((sha(raw) != config.descriptor_hash) == (t.trial == "stale-pin"), "tamper-setup")
+            action = "retain-pin" if t.trial == "stale-pin" else "replace-handler"
         else:
             t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = sha(raw)
+            action = "pin-original" if t.trial == "valid" else "pin-mutant"
+            if t.case == "codec-01":
+                action = "pin-literal"
         replace(t.descriptor, raw)
-        if ordered:
-            t.mark("pin-mutant")
+        t.mark(action)
         t.binding.setdefault("declarations", []).append(dict(
             bytes=len(raw), sha256=sha(raw), pin=t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"],
             handler=measured(handler)))
@@ -176,8 +179,7 @@ def inspect_stage(t, raw, code, reason):
         audit = None if code == 3 else unresolved(t.root, rule="descriptor-store")
         cmd = t.command("inspect", audit=audit)
         t.finish(cmd, expected=code, error=reason)
-        if ordered:
-            t.mark("inspect")
+        t.mark("inspect")
         require(t.observer.execs[count:] == [cmd.proc.pid] and not any(t.root.iterdir()),
                 "rejected-stage-mutation")
         t.history.physical(t.observer, [])
@@ -188,8 +190,8 @@ def inspect_stage(t, raw, code, reason):
         if code == 6:
             replace(handler, config.handler.read_bytes())
     require((t.check(), contents(t.root), contents(t.witness)) == before, "stage-effects")
-    if ordered:
-        t.mark("check-unchanged")
+    t.mark("check-unchanged")
+    if t.trial in SCHEDULES["probes"]["descriptor-01"]["contract"]:
         same(t.actions, SCHEDULES["probes"]["descriptor-01"]["actions"], "descriptor-order")
 
 
@@ -210,6 +212,7 @@ def usage_checks(config):
 
 
 def race(t, conflict, *, peer_first=None):
+    store = Publication(t)
     t.write("A", record=False)
     paths = [t.path, t.other if conflict else t.path]
     # Both binaries are stopped at exec before the observer allows either to run.
@@ -257,14 +260,19 @@ def race(t, conflict, *, peer_first=None):
     if conflict and winner:
         t.select_other()
     t.mark("race-P-Q" if conflict else "race-P-P", winner=winner, mapped=2)
+    # Pin bytes before the reader, but check the winning caller before any
+    # generic projection comparison, including the physical peer image.
+    files = store.members(ready=True)
     snapshot = t.snapshot()
     run, = snapshot["runs"]
     admitted, = run["events"]
     invocation, = run["invocations"]
     same([admitted["body"]["input"], run["receipt"]["input"], invocation["input"]],
          [dict(path=str(paths[winner]))]*3, "admission-winner")
+    store.measure(ready=True, snapshot=snapshot)
+    require(store.admitted == files, "publication-changed")
     t.admitted(t.read_public(commands[winner], replies[winner][1]), snapshot=snapshot)
-    t.inspect()
+    store.measure(ready=True, snapshot=t.inspect())
     t.mark("inspect-ready")
 
 
@@ -273,72 +281,90 @@ def root_exclusive(info, pid, args):
             os.path.samestat(info, os.stat(f"/proc/{pid}/fd/{args[0]}")))
 
 
-def healthy_layout(t):
-    """Observe publication and admission separately on one unarmed first use."""
-    with fresh(t.build, t.case, t.trial) as reference:
-        root = reference.root
-        info = root.stat()
-        owner = published = None
-        close, flock = 3, 73  # Linux x86_64
+def publication_audit(store):
+    """Sample the first published image while the releasing task is stopped."""
+    owner = None
+    prior = len(store.t.observer.mappers)
+    close, flock = 3, 73  # Linux x86_64
 
-        def check(pid, number, args):
-            nonlocal owner, published
-            if published is not None:
+    def check(pid, number, args):
+        nonlocal owner
+        if store.published is not None:
+            return
+        if owner is None:
+            if number == flock and root_exclusive(store.info, pid, args):
+                owner = thread_group(pid), args[0]
+        elif (args[0] == owner[1] and (number == close or args[1] == fcntl.LOCK_UN)
+              and thread_group(pid) == owner[0]):
+            require(os.path.samestat(store.info, os.stat(f"/proc/{pid}/fd/{args[0]}")), "root-lock")
+            owner = None
+            # Blood takes a separate read-only preflight lock before mapping.
+            if len(store.t.observer.mappers) == prior:
+                require(not any(store.t.root.iterdir()), "premature-admission")
                 return
-            if owner is None:
-                if number == flock and root_exclusive(info, pid, args):
-                    owner = thread_group(pid), args[0]
-            elif (args[0] == owner[1] and (number == close or args[1] == fcntl.LOCK_UN)
-                  and thread_group(pid) == owner[0]):
-                # Both engines must finish publishing before releasing the
-                # root lock. Admission itself may legitimately add members.
-                require(os.path.samestat(info, os.stat(f"/proc/{pid}/fd/{args[0]}")), "root-lock")
-                published = layout(contents(root))
+            store.measure()
 
+    return EntryAudit((close, flock), check)
+
+
+def healthy_layout(t):
+    """Independently validate both cuts of a separate, unarmed start."""
+    with fresh(t.build, t.case, t.trial) as reference:
+        store = Publication(reference)
         reference.check()
         reference.write("A")
-        reference.admitted(reference.call("start", audit=EntryAudit((close, flock), check)))
-        reference.inspect()
-        admitted = layout(contents(root))
-        require(published and admitted, "empty-publication")
-        return published, admitted
+        answer = reference.call("start", audit=publication_audit(store))
+        require(store.published is not None, "empty-publication")
+        store.measure(ready=True)
+        reference.admitted(answer)
+        admitted = store.measure(ready=True, snapshot=reference.inspect())
+        return layout(store.published), admitted
 
 
 def admission(t, after, root):
+    store = Publication(t)
     if root:
         membership, admitted = healthy_layout(t)
     t.write("A", record=False)
     cut = ("root-before-publication", "root-published")[after] if root else (
         "admission-before-commit", "admission-committed")[after]
-    cmd = t.command("start", cuts=[t.cut(cut, None)])
+    cmd = t.command("start", cuts=[t.cut(cut, None)], audit=publication_audit(store))
     header, _ = t.hit(cmd)
     epoch = header["hit"]["epoch"]
     same(epoch, None if root else 1, "first-admission-epoch")
     require(not cmd.out and not cmd.err, "premature-reply")
     t.mark("start-to-cut")
-    if root and after:
+    if not root:
+        store.unlocked()
+        require(store.published is not None, "empty-publication")
+        if after:
+            store.measure(ready=True)
+    elif after:
         # A reader or the next matching start could hide a second store.
         # Compare the actual paused publication before either can run.
-        published = contents(t.root)
-        require(layout(published) == membership, "publication-membership")
-        t.note("publication-membership", members=len(published))
+        require(store.measure() == membership, "publication-membership")
+        t.note("publication-membership", members=len(store.published))
+    else:
+        store.same_root()
+        require(not any(t.root.iterdir()), "root-published")
     cmd.kill()
     t.finish(cmd, expected=-9)
     t.observer.mapped_by(cmd, t.path)
     t.mapper_count = 1
     t.mark("kill-submitter")
     if after and not root:
+        store.measure(ready=True)
         t.admission = t.epoch = epoch
         t.authority = auth(epoch, "IDLE")
         t.check(t.authority, HISTORY[:1], [epoch])
-        t.inspect()
+        store.measure(ready=True, snapshot=t.inspect())
         t.mark("inspect-ready")
         t.replay()
         t.conflict()
     else:
         files = contents(t.root)
         if root and after:
-            require(files == published, "publication-changed")
+            store.measure()
         snapshot = t.snapshot()
         require(snapshot["store"] in (None, t.history.store), "admission-store")
         if root:
@@ -348,18 +374,24 @@ def admission(t, after, root):
         t.call("inspect", expected=3, error="NOT_FOUND")
         same(t.snapshot(), snapshot, "admission-read")
         require(contents(t.root) == files, "admission-read-mutation")
+        if root and after:
+            store.measure()
         t.history.physical(t.observer, [])
         t.mark("inspect-missing")
         if not root:
             t.select_other()
-        t.admitted(t.call("start"))
+        audit = publication_audit(store) if root and not after else None
+        answer = t.call("start", audit=audit)
+        require(store.published is not None, "empty-publication")
+        final = store.measure(ready=True)
         if root:
-            require(layout(contents(t.root)) == admitted, "publication-membership")
+            require(layout(store.published) == membership and final == admitted, "publication-membership")
+        t.admitted(answer)
         t.mark("start" if root else "start-Q")
         if not root:
             t.replay("replay-Q")
             t.conflict("conflict-P")
-    t.inspect()
+    store.measure(ready=True, snapshot=t.inspect())
     t.mark("inspect-ready")
 
 

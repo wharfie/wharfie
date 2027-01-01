@@ -25,6 +25,8 @@ python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_continuity.py
 python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
+python3 -B conformance/v1/driver/test_publication.py "$RUNNER_TEMP/handler"
+python3 -B conformance/v1/driver/test_probes.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler"
 ```
 
@@ -55,6 +57,13 @@ whole command, including the fresh-root setup that precedes a fault.
 * `result:"pass"` is one matrix key. `schedule` begins with `trial:<name>`.
   `actions` records the order actually exercised; `order` adds elapsed
   milliseconds, heads, counts, epoch brackets, cuts and timer observations.
+  For descriptor and codec probes include each pin or substitution,
+  inspect and unchanged check. Include each private canonical call only
+  when exercised. Consent refusals record both resolver conditions.
+  For missing and changed STARTED evidence the same cell includes the
+  completed copy and a second fresh run stopped before release; its
+  `unreleased` observations have their own time origin. The gate checks
+  these schedules against preselected inputs, never against a peer run.
   `transactions` are observed ordinals in event order. Compare times
   **within** a trial. New runs have different roots, wall times, sessions
   and fences. Never use one engine's answers to judge another.
@@ -115,10 +124,13 @@ directly against the independent recipe. Both `effect-request` and
 After activity exec the effect probes audit outbound calls and write
 destinations, including previously opened fds and aliases. Local socket
 traffic requires an observed socketpair and the opposite endpoint in the
-other supervisor process. Check worker store writes against destinations
-observed during admission to execution. Pin the guard's private transcript
-through unlink and compare it with actual wire bytes. A second private
-record, even one immediately discarded, fails. The engine-specific
+other supervisor process. Pin the guard's private transcript through
+unlink and compare it with actual wire bytes. A separate exit receipt
+must contain exactly the permitted facts. Check worker writes against
+the declared layout; verify the contents of atomic replacement files
+regardless of their temporary names. Inspect the stored records separately
+at abandonment and after drain, including records omitted by a reader.
+The engine-specific
 held-open shutdown check is separate from these natural exits.
 For pipe stdout an `O_PATH` handle pins the inode without keeping a
 reader or writer open. After group exit the observer checks for residual

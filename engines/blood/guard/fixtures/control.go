@@ -73,6 +73,23 @@ func main() {
 			time.Sleep(5150 * time.Millisecond)
 			return
 		}
+	case "raw":
+		for i := 1; i <= 9; i++ {
+			if i == 9 {
+				// Let the observer pin frames before the last physical write.
+				path := filepath.Join(os.Getenv("WHARFIE_SETTING_WITNESS"), "last")
+				for {
+					if _, err := os.Stat(path); err == nil {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			log := base("log", i)
+			log["fields"], log["level"], log["message"] = map[string]any{}, "info", ""
+			body := encode(log)
+			send(append(body, strings.Repeat(" ", 1<<20-len(body))...))
+		}
 	case "logs":
 		for i := 1; i <= 5; i++ {
 			log := base("log", i)

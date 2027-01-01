@@ -10,16 +10,26 @@ priv const START: i32 = 7
 priv const CONTROL: i32 = 8
 priv const PROOF: i32 = 9
 priv const FRAMES: i32 = 10
+priv const SCRATCH: i32 = 11
 
-priv fn token_bytes(size: u64, end: i64) -> Vec<u8> needs { Os } fails { stage.Error } {
-    let data: Vec<u8> = Vec.filled(size, 0)
-    while before(end) {
+priv fn token_bytes(end: i64) -> Option<Token> needs { Os } fails { stage.Error } {
+    let data: Vec<u8> = Vec.filled(TOKEN_SIZE, 0)
+    loop {
+        // Even the first turn past the preparation cutoff must inspect the
+        // queue. Only a zero read proves that the owner closed without a grant.
+        let preparing = before(end)
         let n = Os.read(CONTROL, mut data)
-        if n == size.to_i64() { return data }
-        if n != -11 && n != -4 { break }
+        let upper = Os.now()
+        if n == 0 { return .None }
+        if n == TOKEN_SIZE.to_i64() {
+            let token = decode_token(data, upper)?
+            if token.since <= 0 || token.since >= end || upper < token.since ||
+                upper - token.since >= SIGNAL_WINDOW { fail io() }
+            return .Some(move token)
+        }
+        if !preparing || (n != -11 && n != -4) { fail io() }
         pause()
     }
-    fail io()
 }
 
 priv struct Launch {
@@ -46,9 +56,10 @@ priv fn configure() -> Launch needs { Os, stage.Files } fails { stage.Error } {
     Launch { name: move name, path: "$path\u{0}", setting: "WHARFIE_SETTING_WITNESS=$setting\u{0}", until: until.to_i64() }
 }
 
-priv fn activity(options: Launch, scratch: i32, input: i32, output: i32, end: i64) needs { Os } {
-    if Os.setpgid(0, 0) != 0 || Os.fchdir(scratch) != 0 ||
+priv fn activity(options: Launch, input: i32, output: i32, end: i64) needs { Os, stage.Files } {
+    if Os.setpgid(0, 0) != 0 || Os.fchdir(SCRATCH) != 0 ||
         Os.dup2(input, 0) != 0 || Os.dup2(output, 1) != 1 ||
+        !fresh(DIR, SCRATCH, end) ||
         Os.close_range(3, 5, 0) != 0 || Os.close_range(7, std.u32.MAX, 0) != 0 ||
         Os.fcntl(IMAGE, 2, 1) != 0 || Os.disposition(13, 0) != 0 ||
         Os.disposition(15, 0) != 0 || Os.unblock() != 0 || !before(end) { return }
@@ -73,6 +84,9 @@ priv fn record(p: Pump, r: Reaps, token: Token, start: [u8], end: i64, cleaned: 
     let facts = "{\"pid\":${r.pid},\"status\":${r.status},\"sent\":${p.sent},\"received\":${p.received}"
     // Exact monotonic nanoseconds can exceed the portable safe integer range.
     facts.push(",\"released\":\"${token.since}\",\"exit\":\"${p.exit_at}\",\"eof\":\"${p.eof_at}\",\"rejected\":\"${p.rejected}\"")
+    facts.push(",\"grantUpper\":\"${token.upper}\",\"detected\":\"${p.detected}\"")
+    facts.push(",\"terminalFrom\":\"${p.terminal_from}\",\"terminalSeen\":\"${p.terminal_seen}\"")
+    facts.push(",\"direct\":\"${p.direct_at}\",\"directResult\":${p.direct_rc}")
     facts.push(",\"term\":\"${p.term_at}\",\"termResult\":${p.term_rc},\"kill\":\"${p.kill_at}\",\"killResult\":${p.kill_rc}")
     facts.push(",\"groupAt\":\"${p.group_at}\",\"shutdownBy\":\"$end\"")
     facts.push(",\"groupExited\":$gone,\"stdoutEnded\":$ended")
@@ -88,23 +102,23 @@ priv fn record(p: Pump, r: Reaps, token: Token, start: [u8], end: i64, cleaned: 
     0
 }
 
-priv fn supervise(options: Launch, scratch: i32, input: i32, writer: i32, reader: i32,
-    output: i32, token: Token) -> u8 needs { Os } {
+priv fn supervise(options: Launch, input: i32, writer: i32, reader: i32,
+    output: i32, token: Token) -> u8 needs { Os, stage.Files } {
     if Os.fcntl(START, GET_SEALS, 0) != SEALED { return 111 }
     let frame = read_file(START, codec.MAX_BYTES + 4) ?? return 111
     close(START)
     if (length(frame, 0) ?? return 111) + 4 != frame.len() { return 111 }
     let start = codec.decode(frame[4..frame.len()]) ?? return 111
     let attempt = text(start, "attemptId") ?? return 111
-    let end = token.since + EXERCISE
+    let end = token.upper + EXERCISE
     let p = Pump {
         wire: Sequence { attempt: move attempt }, data: std.bytes.Bytes.new(),
         write_end: token.since + STALL
     }
-    if !before(p.write_end) { return 112 }
+    if !linked(SPOOL, options.name, DIR, FRAMES) || !fresh(DIR, SCRATCH, p.write_end) { return 112 }
     let pid = Os.fork()
     if pid == 0 {
-        activity(options, scratch, input, output, end)
+        activity(options, input, output, end)
         Os.exit(121)
     }
     if pid < 0 { return 113 }
@@ -113,14 +127,20 @@ priv fn supervise(options: Launch, scratch: i32, input: i32, writer: i32, reader
     close(IMAGE)
     if Os.setpgid(pid, pid) != 0 && Os.getpgid(pid) != pid {
         reject(mut p, Os.now())
-        let _ = Os.signal(pid, 9)
+        p.forced = true
+        p.direct_at = Os.now()
+        p.direct_rc = Os.signal(pid, 9)
     }
     let stop = monitor(pid, reader, writer, frame, token, mut p)
     let r = finish(pid, reader, stop, end, mut p)
     close(reader)
     let left: u64 = 4096
-    let cleaned = r.timely && empty(scratch, 32, mut left, stop) &&
-        Os.unlink(DIR, "scratch\u{0}", 512) == 0
+    // A pre-exec refusal can mean the child found unexpected contents.
+    // Preserve those contents even if the path and mode still match.
+    if r.status == 121 * 256 { left = 0 }
+    let cleaned = r.timely && linked(SPOOL, options.name, DIR, FRAMES) &&
+        scratch_matches(DIR, SCRATCH) && empty(SCRATCH, 32, mut left, stop) &&
+        remove_scratch(DIR, SCRATCH) && before(stop)
     record(p, r, token, frame, stop, cleaned)
 }
 
@@ -132,19 +152,16 @@ priv fn guard_main(options: Launch) -> u8 needs { Os, stage.Files } {
     // Only the guard ends are nonblocking; the handler receives ordinary
     // blocking pipes. All resources and the subreaper precede readiness.
     if Os.pipe(mut input, mut writer, 0x80000) != 0 || Os.pipe(mut reader, mut output, 0x80000) != 0 ||
-        Os.fcntl(writer, 4, 2048) != 0 || Os.fcntl(reader, 4, 2048) != 0 ||
-        Os.mkdir(DIR, "scratch\u{0}", 448) != 0 { return 108 }
-    let scratch = Os.open(DIR, "scratch\u{0}", DIRECTORY, 0)
-    if !private_dir(scratch) || !linked(SPOOL, options.name, DIR, FRAMES) ||
-        !before(options.until) || Os.write(PROOF, "R") != 1 { return 109 }
-    let result = try receive_token(options.until)
-    if result is .Ok(token) {
-        if token.since <= 0 || token.since >= options.until || token.since > Os.now() { return 110 }
-        return supervise(options, scratch, input, writer, reader, output, token)
+        Os.fcntl(writer, 4, 2048) != 0 || Os.fcntl(reader, 4, 2048) != 0 { return 108 }
+    if !linked(SPOOL, options.name, DIR, FRAMES) || !fresh(DIR, SCRATCH, options.until) ||
+        Os.write(PROOF, "R") != 1 { return 109 }
+    let result = token_bytes(options.until) ?? return 110
+    if result is .Some(token) {
+        return supervise(options, input, writer, reader, output, token)
     }
     // EOF before release, including owner death after CLAIMED or STARTED.
-    if !linked(SPOOL, options.name, DIR, FRAMES) ||
-        Os.unlink(DIR, "scratch\u{0}", 512) != 0 || Os.unlink(DIR, "frames\u{0}", 0) != 0 ||
+    if !linked(SPOOL, options.name, DIR, FRAMES) || !remove_scratch(DIR, SCRATCH) ||
+        Os.unlink(DIR, "frames\u{0}", 0) != 0 ||
         Os.unlink(SPOOL, "${options.name}\u{0}", 512) != 0 { return 110 }
     0
 }

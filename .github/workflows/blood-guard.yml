@@ -30,7 +30,7 @@ concurrency:
 jobs:
   guard:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       CGO_ENABLED: '0'
@@ -47,11 +47,13 @@ jobs:
           codec=$(git rev-parse HEAD:engines/blood/codec/lib)
           stage=$(git rev-parse HEAD:engines/blood/stage/lib)
           guard=$(git rev-parse HEAD:engines/blood/guard/lib)
+          observe=$(git rev-parse HEAD:engines/blood/guard/observe)
+          driver=$(git rev-parse HEAD:conformance/v1/driver)
           handler=$(git rev-parse HEAD:conformance/v1/driver/witness.go)
-          echo "source=$HEAD_SHA tools=$tools codec=$codec stage=$stage guard=$guard handler=$handler runner=$ImageVersion"
+          echo "::notice title=Guard source::source=$HEAD_SHA tools=$tools codec=$codec stage=$stage guard=$guard handler=$handler runner=$ImageVersion observe=$observe driver=$driver"
           test "$tools" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$codec" = cec2615884e20bc58e9066a48e589bec00a8219d
-          test "$stage" = 64fc7ae2b1beba304cd0a6ca31bc26bfff0ce555
+          test "$stage" = 235c2d88bba2c7e3c50e5dfc085eeb5b8f9e5689
           test "$handler" = d40a61c5762f1a5b84d301d36921c40f91b62ce0
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld || ! -x /usr/bin/strace ]]; then
             sudo apt-get update
@@ -62,6 +64,15 @@ jobs:
         run: |
           tools="$PWD/experiments/blood-runtime/toolchain"
           root="$RUNNER_TEMP/blood"
+          build() {
+            if ! bash "$tools/build.sh" "$root" probe.main "$root/$1" > "$root/build.log" 2>&1; then
+              cat "$root/build.log"
+              echo "::error title=Blood build ($1)::$(head -c 1500 "$root/build.log" | tr '\n' ' ')"
+              return 1
+            fi
+            cat "$root/build.log"
+            sha256sum "$root/$1"
+          }
           bash "$tools/install.sh" "$root"
           mkdir -p "$root/guard"/{codec,stage}
           git archive HEAD:engines/blood/codec/lib | tar -x -C "$root/guard/codec"
@@ -69,41 +80,56 @@ jobs:
           git archive HEAD:engines/blood/guard workspace.blood lib probe/package.blood plain | tar -x -C "$root/guard"
           cd "$root/guard/probe"
           cp ../plain/main.blood .
-          bash "$tools/build.sh" "$root" probe.main "$root/plain"
+          build plain
           cd "$GITHUB_WORKSPACE"
           git archive HEAD:engines/blood/guard probe observe | tar -x -C "$root/guard"
           cd "$root/guard/probe"
           cp ../observe/direct.blood ../lib/direct.blood
-          bash "$tools/build.sh" "$root" probe.main "$root/probe"
-          sha256sum "$root/probe" "$root/plain"
-          for fault in wait signal; do
+          build probe
+          echo "::notice title=Consumer SHA-256::plain=$(sha256sum "$root/plain" | cut -d' ' -f1) probe=$(sha256sum "$root/probe" | cut -d' ' -f1)"
+          for fault in wait signal cutoff transfer setup setup-error; do
             cp -R "$root/guard" "$root/$fault-build"
             cd "$root/$fault-build/probe"
             python3 -I -B "$GITHUB_WORKSPACE/engines/blood/guard/fixtures/faults.py" ../lib "$fault"
-            bash "$tools/build.sh" "$root" probe.main "$root/$fault"
-            sha256sum "$root/$fault"
+            build "$fault"
           done
-      - name: Verify original frames and exit bindings
-        run: python3 -I -B engines/blood/guard/verify.py "$RUNNER_TEMP/blood/probe"
-      - name: Build exact external witness and observe physical writes
+      - name: Build exact external witness
+        id: witness
         run: |
           go version
           go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/blood/handler" conformance/v1/driver/witness.go
           sha256sum conformance/v1/driver/witness.go "$RUNNER_TEMP/blood/handler"
-          python3 -I -B engines/blood/guard/live.py "$RUNNER_TEMP/blood"
+      - name: Verify original frames and exit bindings
+        run: python3 -I -B engines/blood/guard/verify.py "$RUNNER_TEMP/blood/probe"
+      # Exercise every independent control after a successful build. A
+      # failure in any step still fails the job.
+      - name: Observe physical writes
+        if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
+        run: python3 -I -B engines/blood/guard/live.py "$RUNNER_TEMP/blood"
       - name: Observe abort, immutable launch, owner death and capture
+        if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood"
+      - name: Distinguish queued grants, expiry, scratch replacement and failed group setup
+        if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
+        run: python3 -I -B engines/blood/guard/boundaries.py "$RUNNER_TEMP/blood"
       - name: Check held-open refusal, stalled pipes and full-size logs
+        if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: |
-          for variant in request terminal late logs; do
+          for variant in request terminal late logs raw; do
             go build -trimpath -buildvcs=false -ldflags "-X main.variant=$variant" \
               -o "$RUNNER_TEMP/blood/$variant" engines/blood/guard/fixtures/control.go
             sha256sum "$RUNNER_TEMP/blood/$variant"
           done
           python3 -I -B engines/blood/guard/limits.py "$RUNNER_TEMP/blood"
       - name: Observe fallback waits, late evidence and pending helpers
-        run: python3 -I -B engines/blood/guard/reaping.py "$RUNNER_TEMP/blood"
+        if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
+        run: |
+          /usr/lib/llvm-18/bin/clang -Wall -Wextra -Werror engines/blood/guard/fixtures/children.c -o "$RUNNER_TEMP/blood/children"
+          sha256sum "$RUNNER_TEMP/blood/children"
+          python3 -I -B engines/blood/guard/reaping.py "$RUNNER_TEMP/blood"
       - name: Observe original 60 + 5 second bounds with live and dead owners
+        if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: |
           python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood" live
           python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood" dead
+          python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood" paused
