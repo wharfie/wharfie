@@ -25,6 +25,12 @@ priv fn token_bytes(end: i64) -> Option<Token> needs { Os } fails { stage.Error 
             let token = decode_token(data, upper)?
             if token.since <= 0 || token.since >= end || upper < token.since ||
                 upper - token.since >= SIGNAL_WINDOW { fail io() }
+            if upper >= end {
+                // Receipt alone is too late. Only the trusted sender can
+                // advance the offset after readiness, and only after success.
+                let sent_by = Os.seek(CONFIG, 0, 1)
+                if sent_by < token.since || sent_by >= end { fail io() }
+            }
             return .Some(move token)
         }
         if !preparing || (n != -11 && n != -4) { fail io() }
@@ -46,7 +52,9 @@ priv fn configure() -> Launch needs { Os, stage.Files } fails { stage.Error } {
         Os.fcntl(CONFIG, GET_SEALS, 0) != SEALED || Os.fcntl(IMAGE, GET_SEALS, 0) != SEALED ||
         Os.fcntl(START, GET_SEALS, 0) != 0 { fail io() }
     let v = codec.decode(read_file(CONFIG, 65536)?) ?? fail io()
-    close(CONFIG)
+    // fork/dup2 share one open file description across exec. Reserve zero
+    // for "no sender bound", before acknowledging the preparation.
+    if Os.seek(CONFIG, 0, 0) != 0 { fail io() }
     let name = text(v, "name")?
     if name.len() != 32 || name.contains("/") || name.contains("\u{0}") { fail io() }
     let until = std.num.parse_u64(text(v, "until")?) ?? fail io()
@@ -139,8 +147,7 @@ priv fn supervise(options: Launch, input: i32, writer: i32, reader: i32,
     // Preserve those contents even if the path and mode still match.
     if r.status == 121 * 256 { left = 0 }
     let cleaned = r.timely && linked(SPOOL, options.name, DIR, FRAMES) &&
-        scratch_matches(DIR, SCRATCH) && empty(SCRATCH, 32, mut left, stop) &&
-        remove_scratch(DIR, SCRATCH) && before(stop)
+        remove_scratch(DIR, SCRATCH, left, stop) && before(stop)
     record(p, r, token, frame, stop, cleaned)
 }
 
@@ -157,12 +164,16 @@ priv fn guard_main(options: Launch) -> u8 needs { Os, stage.Files } {
         Os.write(PROOF, "R") != 1 { return 109 }
     let result = token_bytes(options.until) ?? return 110
     if result is .Some(token) {
+        close(CONFIG)
         return supervise(options, input, writer, reader, output, token)
     }
-    // EOF before release, including owner death after CLAIMED or STARTED.
-    if !linked(SPOOL, options.name, DIR, FRAMES) || !remove_scratch(DIR, SCRATCH) ||
-        Os.unlink(DIR, "frames\u{0}", 0) != 0 ||
-        Os.unlink(SPOOL, "${options.name}\u{0}", 512) != 0 { return 110 }
+    // On deliberate pre-grant EOF the owner removes only after joining us.
+    // Unmarked EOF includes owner death after CLAIMED or STARTED.
+    let offset = Os.seek(CONFIG, 0, 1)
+    if offset == OWNER_ABORT { return 0 }
+    if offset != 0 || !linked(SPOOL, options.name, DIR, FRAMES) ||
+        !remove_scratch(DIR, SCRATCH, 0, Os.now() + CLEANUP) ||
+        !remove_files(SPOOL, options.name, DIR, FRAMES) { return 110 }
     0
 }
 

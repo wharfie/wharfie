@@ -21,6 +21,20 @@ if fault == "signal":
 elif fault == "cutoff":
     # The same actual preparation deadline on both sides of the channel.
     replace(lib / "linux.blood", "PREPARATION: i64 = 60000", "PREPARATION: i64 = 3000")
+elif fault in ("open-attempt", "open-scratch", "mkdir-scratch"):
+    # A real EBADF, either at mkdir or after acquisition of the O_PATH pin.
+    target = lib / "owner.blood"
+    if fault == "mkdir-scratch":
+        replace(target, "Os.mkdir(parent, hidden, 448)",
+                'Os.mkdir(if name == "scratch" { -1 } else { parent }, hidden, 448)')
+    else:
+        op = "==" if fault == "open-scratch" else "!="
+        replace(target, "Os.open(parent, path, DIRECTORY, 0)",
+                f'Os.open(if name {op} "scratch" {{ -1 }} else {{ parent }}, path, DIRECTORY, 0)')
+elif fault == "join":
+    # Leave the dedicated guard wait intact. Linux rejects this waitpid
+    # option during both adoption sweeps, so neither can establish ECHILD.
+    replace(lib / "reap.blood", "Os.wait(-1, mut status, 1)", "Os.wait(-1, mut status, 0x100000)")
 elif fault == "transfer":
     # Delay observing an already accepted terminal body, leaving the writer,
     # clocks, headers, deadlines and exit checks unchanged.
