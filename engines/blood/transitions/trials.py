@@ -36,6 +36,14 @@ def checked(mode, p, out, err, error=None):
     return out.decode().strip()
 
 
+def sync_parent(path):
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class Case:
     def __init__(self, base, variant="handler", engine=ENGINE, path=None, delay=2000):
         self.base = base
@@ -63,24 +71,32 @@ class Case:
             loader=lock(HERE.parent / "stage/lib", HERE / "workspace.blood", HERE / "build.sh"),
             dependencies=lock(HERE.parent / "codec/lib", Path.cwd() / "experiments/blood-runtime/toolchain/lock.sh"),
         )
-        for name, program in (("engine", engine), ("handler", ENGINE.with_name(variant))):
+        programs = {"engine": engine, "handler": ENGINE.with_name(variant)}
+        for name, program in programs.items():
             data = program.read_bytes()
-            shutil.copyfile(program, stage / name)
-            (stage / name).chmod(0o500)
             spec["payloads"][name] = dict(bytes=len(data), sha256=digest(data))
         self.spec = spec
+        descriptor = encode(spec).encode()
+        trusted = digest(descriptor)
+        for name, program in programs.items():
+            shutil.copyfile(program, stage / name)
+            (stage / name).chmod(0o500)
         pin = stage / "descriptor.json"
-        pin.write_text(encode(spec))
+        pin.write_bytes(descriptor)
         pin.chmod(0o400)
-        self.env = {PIN: digest(pin.read_bytes()), "WHARFIE_PORTABLE_DESCRIPTOR": str(pin),
+        self.env = {PIN: trusted, "WHARFIE_PORTABLE_DESCRIPTOR": str(pin),
                     "WHARFIE_DATA_ROOT": str(self.root), "WHARFIE_SETTING_WITNESS": str(self.witness)}
 
     def write(self, name):
         temporary = self.base / "new"
         raw = FILES[name]["utf8"].encode()
         assert len(raw) == FILES[name]["bytes"] and digest(raw) == FILES[name]["sha256"]
-        temporary.write_bytes(raw)
+        with temporary.open("xb") as output:
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
         temporary.replace(self.path)
+        sync_parent(self.path)
 
     def call(self, mode, arg=S, *, error=None):
         p = subprocess.run([self.engine, mode, str(arg)], env=self.env, capture_output=True, timeout=LIMIT)
@@ -129,6 +145,10 @@ class Case:
         assert public["current"] == run["cursor"]["current"]
         assert public["authority"] == dict(state=state, epoch=epoch)
         assert public["scope"] == run["scope"]
+        timer = run["timer"]
+        expected = None if public["current"]["status"] != "WAITING" else {
+            "timerId": timer["timerId"], "dueAtUnixMs": timer["dueAtUnixMs"]}
+        assert public["timer"] == expected
         output = json.loads(self.call("output"))
         assert output["outputs"] == run["outputs"] and output["scope"] == run["scope"]
         assert output["snapshot"] == dict(runKind="workflow", status=public["current"]["runStatus"],
@@ -217,6 +237,7 @@ def success(c):
     c.call("drain", 4)
     c.call("finish")
     c.path.unlink()
+    sync_parent(c.path)
     assert c.admit() == "true COMPLETED"
     assert c.call("inspect") == "COMPLETED 8 IDLE 4"
     assert c.rows("SELECT run,plan FROM receipts") == [ids(c.spec)[2:4]]
@@ -287,6 +308,31 @@ def stale(c):
         assert resume() == "WAITING 4"
 
 
+def drain(c):
+    c.ready()
+    with c.paused("prepared") as resume:
+        c.call("drain", 2)
+        resume("STALE_EPOCH")
+    assert c.call("inspect") == "READY 1 DRAINING 2"
+    assert not c.snapshot()["attempts"] and not (c.witness / "init").read_bytes()
+    c.call("finish")
+    assert c.call("acquire") == "ACTIVE 3"
+    with c.paused("claimed") as resume:
+        c.call("drain", 3)
+        c.call("finish", error="STALE_EPOCH")
+        assert resume() == "WAITING 4"
+    c.call("finish")
+    assert c.call("acquire") == "ACTIVE 4"
+    with c.paused("eligible", D) as resume:
+        c.call("drain", 4)
+        resume("STALE_EPOCH")
+    c.call("finish")
+    assert c.call("inspect") == "WAITING 4 IDLE 4"
+    assert c.snapshot()["timer"]["firedAtUnixMs"] is None
+    assert (c.witness / "synced").read_bytes() == b"\1"
+    damage(c, [("missing-drain", "UPDATE acquisitions SET drain_id=NULL WHERE epoch=3", ())])
+
+
 def duplicate(c):
     c.ready()
     assert c.call("duplicate") == "WAITING 4"
@@ -294,6 +340,17 @@ def duplicate(c):
     assert (c.witness / "synced").read_bytes() == b"\1"
     assert len(c.snapshot()["attempts"]) == 1
     assert not list((c.root / "guard").iterdir())
+
+
+def reopened(c):
+    c.ready()
+    c.call("reopened", error="STALE_EPOCH")
+    assert c.call("inspect") == "STARTED 3 ACTIVE 2"
+    assert not list((c.root / "guard").iterdir())
+    assert c.call("replace") == "ACTIVE 3"
+    assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
+    assert c.call("work") == "EMPTY 0 -1"
+    assert not (c.witness / "init").read_bytes()
 
 
 def permission(c):
@@ -689,7 +746,9 @@ if __name__ == "__main__":
     for mode in ("started", "reported"):
         exercise(f"drain and replace at {mode}", replaced, mode)
     exercise("eight stale comparisons then exact settlement", stale)
+    exercise("drain at preparation, claim and eligibility; lost drain receipt", drain)
     exercise("no repeat permission for another prepared guard", duplicate)
+    exercise("no permission on reopen with the original ticket and guard", reopened)
     with TemporaryDirectory() as directory:
         delayed_timer(Path(directory))
     print("passed: 60 s authored delay, late eligibility and escaped output")
