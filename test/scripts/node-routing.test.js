@@ -202,6 +202,72 @@ describe('Node orchestration review', () => {
     expect(check(source.replace('stale', 'olderEpoch'))).toBe('maintenance');
   });
 
+  it('checks the binding of a cited case and every enclosing suite', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    const group = `describe('ledger', () => { ${source} });`;
+    for (const head of [
+      `const it = test.skip; ${source}`,
+      `const { skip: it } = test; ${source}`,
+      `import { xit as it } from '@jest/globals'; ${source}`,
+      `import { it } from './shim.js'; ${source}`,
+      `describe('outer', () => { const describe = xdescribe; ${group} });`,
+      `it = test.skip; ${source}`,
+      `${source} const focused = test.only; focused('other', run);`,
+    ])
+      expect(() => route(paths, maintenance, head)).toThrow(/regression/);
+    const direct = `import { describe, it } from '@jest/globals'; ${group}`;
+    expect(route(paths, maintenance, direct)).toBe('maintenance');
+    const unrelated = `function helper(it) { return it; } ${source}`;
+    expect(route(paths, maintenance, unrelated)).toBe('maintenance');
+  });
+
+  it.each([
+    'it &&= test.skip;',
+    '({ skip: it } = test);',
+    "globalThis['it'] = test.skip;",
+    'global.describe = xdescribe;',
+    '[it] = [test.skip];',
+  ])('rejects a global registration write: %s', (write) => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    const head = `${write} describe('outer', () => { ${source} });`;
+    expect(() => route(paths, maintenance, head)).toThrow(/reassign/);
+  });
+
+  it('allows assignments to unrelated local parameters', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    const helper = 'function normalize(it) { it = it.trim(); return it; }';
+    for (const prefix of ['', "import { it } from '@jest/globals';"])
+      expect(route(paths, maintenance, `${prefix} ${helper} ${source}`)).toBe(
+        'maintenance',
+      );
+  });
+
+  it('rejects focus selected through literal aliases and destructuring', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    for (const alias of [
+      'const { only: run } = test;',
+      'const { fit: run } = globalThis;',
+      "const { test: { ['only']: run } } = global;",
+      "import * as j from '@jest/globals'; const { fdescribe: run } = j;",
+      'const run = fit;',
+      "import { fit as run } from '@jest/globals';",
+      "import { test as t } from '@jest/globals'; const run = t.only;",
+      "import * as j from '@jest/globals'; const run = j.it.only;",
+    ]) {
+      const head = `${alias} run('other', () => check()); ${source}`;
+      expect(() => route(paths, maintenance, head)).toThrow(/focused/);
+    }
+  });
+
+  it('distinguishes a destructured focused suite from a local helper', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    const group = `fdescribe.each([1])('other %i', n => { test('other', () => check(n)); });`;
+    const head = `const { fdescribe } = globalThis; ${group} ${source}`;
+    expect(() => route(paths, maintenance, head)).toThrow(/focused/);
+    const helper = `function local({ fdescribe }) { ${group} } ${source}`;
+    expect(route(paths, maintenance, helper)).toBe('maintenance');
+  });
+
   it('ignores reflow commas without dropping sparse array elements', () => {
     const paths = ['src/ledger/execution-ledger.js', suite];
     const before = source.replace('stale', '\n  { keys: [stale,], },\n');
