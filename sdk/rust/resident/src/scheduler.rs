@@ -220,7 +220,13 @@ fn coordinate<'scope>(
     // When to try again after an activity could not be launched.
     let mut retry: Option<Instant> = None;
     let mut failure = None;
+    #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+    let mut first = matches!(profile, Profile::Portable(_));
     loop {
+        #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+        if first {
+            crate::portable::control::begin_pass()?;
+        }
         if signals.take_stop() {
             profile.stop(db, epoch)?;
             triggers.close();
@@ -300,6 +306,11 @@ fn coordinate<'scope>(
                 Profile::Portable(worker) => worker.next(db, launch.as_deref())?,
             },
         };
+        #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+        if first {
+            crate::portable::control::end_pass(&work)?;
+            first = false;
+        }
         // Timers, draining and in-flight attempts continue during a pause.
         let sleep_ms = match work {
             Work::Attempt(mut session, frame) => {

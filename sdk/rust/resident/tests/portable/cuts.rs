@@ -1087,6 +1087,50 @@ fn each_wrong_writer_binding_is_refused_before_the_live_delivery_settles() -> Re
 
 #[test]
 #[ignore = "requires the hosted native witness"]
+fn takeover_requires_the_pause_and_a_fire_on_the_first_turn() -> Result<()> {
+    let t = Trial::new()?;
+    let root = t.root("missed-fire")?;
+    t.start(&root)?;
+    let (old, _socket) = paused(&t, &root, "timer-replay-01", "wait-committed")?;
+    drop(old);
+    let waiting = t.read(&root)?;
+    let run = &waiting["runs"][0];
+    let due = run["timer"]["dueAtUnixMs"].as_u64().unwrap();
+
+    let reject = |epoch, time, occurrence: u64, before: &Value| -> Result<()> {
+        let mut cut = key(run, "stale-owner-01", "takeover-acquired", epoch);
+        cut["occurrence"] = json!(occurrence);
+        let (mut gate, peer) = arm(Some(time), std::slice::from_ref(&cut))?;
+        let owner = t.worker(&root, Some(epoch - 1), Some(&peer))?;
+        drop(peer);
+        if occurrence == 1 {
+            ensure!(receive(&mut gate)? == json!({"hit":cut,"bytes":0,"nowUnixMs":time}));
+            send(&mut gate, &json!({"clockUnixMs":time}))?;
+        }
+        ensure!(gate.read(&mut [0])? == 0);
+        exited(owner, 6, "IO\n")?;
+        let held = t.read(&root)?;
+        ensure!(held["authority"]["epoch"] == epoch && held["authority"]["state"] == "ACTIVE");
+        ensure!(held["runs"] == before["runs"] && held["work"] == before["work"]);
+        Ok(())
+    };
+    // Miss the pause with an eligible timer, then hit it but get a real
+    // defer. Neither worker may get a second chance.
+    reject(3, due + 1, 2, &waiting)?;
+    reject(4, due - 1, 1, &waiting)?;
+    let (_clock, peer) = arm(Some(due + 1), &[])?;
+    let winner = t.worker(&root, Some(4), Some(&peer))?;
+    wait_for(&t, &root, "COMPLETED")?;
+    drop(winner);
+    // Same run and clock, but the timer is now consumed. This pass
+    // returns Idle without calling the timer decision observer at all.
+    reject(6, due + 1, 1, &t.read(&root)?)?;
+    let last = t.worker(&root, Some(6), None)?;
+    t.drain(&root, last, 7)
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
 fn takeover_first_fences_the_scheduling_owner_at_unchanged_waiting_four() -> Result<()> {
     let t = Trial::new()?;
     let root = t.root("takeover-first")?;

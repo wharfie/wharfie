@@ -1,7 +1,8 @@
 //! Private transport for an instrumented foreground command only. No clock
 //! here is used to measure an I/O, cleanup, poll or supervision deadline.
 use super::codec::{self, MAX, keys};
-use anyhow::{Context, Result, ensure};
+use crate::ledger::Work;
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -52,9 +53,73 @@ struct Control {
     cuts: VecDeque<Value>,
     counts: BTreeMap<String, u64>,
     decisions: Vec<Value>,
+    first_fire: Option<FirstFire>,
     capture: Option<Value>,
     injection: Option<String>,
     failed: bool,
+}
+
+// A later fire at the same frozen clock is indistinguishable on the wire.
+// Check the turn itself, independently of whether it even found a timer.
+struct FirstFire {
+    key: Value,
+    phase: Phase,
+}
+
+enum Phase {
+    Armed,
+    Released(u64),
+    Scheduling(u64),
+    Committed,
+}
+
+impl FirstFire {
+    fn release(&mut self, now: u64) -> Result<()> {
+        ensure!(matches!(self.phase, Phase::Armed), "late takeover pause");
+        self.phase = Phase::Released(now);
+        Ok(())
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        let Phase::Released(now) = self.phase else {
+            bail!("unexpected scheduling pass")
+        };
+        self.phase = Phase::Scheduling(now);
+        Ok(())
+    }
+
+    fn observe(&mut self, run: &Value, epoch: i64, sampled: u64, fired: bool) -> Result<()> {
+        ensure!(
+            matches!(self.phase, Phase::Scheduling(now) if sampled == now)
+                && self.key["runId"] == *run
+                && self.key["epoch"] == epoch
+                && fired,
+            "missed takeover fire"
+        );
+        self.phase = Phase::Committed;
+        Ok(())
+    }
+}
+
+pub fn begin_pass() -> Result<()> {
+    if let Some(state) = CONTROL.get()
+        && let Some(check) = &mut state.lock().unwrap().first_fire
+    {
+        check.begin()?;
+    }
+    Ok(())
+}
+
+pub fn end_pass(work: &Work) -> Result<()> {
+    if let Some(state) = CONTROL.get()
+        && let Some(check) = state.lock().unwrap().first_fire.take()
+    {
+        ensure!(
+            matches!(check.phase, Phase::Committed) && matches!(work, Work::TimerFired),
+            "first pass did not dispatch a fire"
+        );
+    }
+    Ok(())
 }
 
 static CONTROL: OnceLock<Mutex<Control>> = OnceLock::new();
@@ -120,6 +185,13 @@ pub fn init() -> Result<()> {
         cuts: cuts.clone().into(),
         counts: BTreeMap::new(),
         decisions: Vec::new(),
+        first_fire: cuts
+            .iter()
+            .find(|k| k["boundary"] == "takeover-acquired")
+            .map(|key| FirstFire {
+                key: key.clone(),
+                phase: Phase::Armed,
+            }),
         capture: None,
         injection: None,
         failed: false,
@@ -142,7 +214,10 @@ pub fn now() -> Result<u64> {
 pub fn finish() -> Result<()> {
     if let Some(state) = CONTROL.get() {
         let state = state.lock().unwrap();
-        ensure!(!state.failed && state.cuts.is_empty(), "missed barrier");
+        ensure!(
+            !state.failed && state.cuts.is_empty() && state.first_fire.is_none(),
+            "missed barrier"
+        );
     }
     Ok(())
 }
@@ -165,6 +240,9 @@ pub fn decision(wait: &Value, epoch: i64, sampled: u64, outcome: Decision) -> Re
     };
     if let Some(state) = CONTROL.get() {
         let mut state = state.lock().unwrap();
+        if let Some(check) = &mut state.first_fire {
+            check.observe(&wait["scope"]["runId"], epoch, sampled, fire.is_some())?;
+        }
         if state.cuts.front().is_some_and(timer_trace) {
             let due = &wait["timer"]["dueAtUnixMs"];
             ensure!(state.decisions.len() < 2048, "too many timer decisions");
@@ -275,6 +353,11 @@ fn exchange(
         keys(&reply, &["clockUnixMs"])?;
     }
     state.clock = clock(&reply["clockUnixMs"])?;
+    if boundary == "takeover-acquired" {
+        ensure!(state.clock == Some(now), "changed takeover clock");
+        let check = state.first_fire.as_mut().context("unarmed fire")?;
+        check.release(now)?;
+    }
     state.failed = false;
     Ok(true)
 }

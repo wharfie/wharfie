@@ -120,7 +120,10 @@ exact candidate. From `sdk/rust/`, the build inputs for the driver are:
 For the instrumented takeover race, `takeover-acquired` is after the
 successor's flushed receipt and before its first eligibility poll. Resume
 the old writer while the new one is paused. Its refusal must leave WAITING
-at the same head. `reporter-ready` can challenge a single expected epoch,
+at the same head. The instrumented scheduler checks the turn itself:
+starting before the pause, deferring, or leaving the first turn without
+the matching committed fire fails that invocation. The hit carries no
+pass count. `reporter-ready` can challenge a single expected epoch,
 session, head, attempt, generation or fence on an otherwise genuine write;
 `stale-rejected` follows the writer's refusal, before the intact reporter
 resumes. No private credential goes over the control channel.
