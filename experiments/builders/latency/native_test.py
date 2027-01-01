@@ -242,6 +242,31 @@ class RegisteredTrials(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'predates worker diagnostic'):
             self.report()
 
+    def test_presentation_delay_cannot_hide_work_after_the_final_inspection(self):
+        row = self.cold['edits'][6]  # fix, single final inspection
+        # Leave the end-to-end measurement intact, but finish receiving
+        # the winner in under a second for an eight-second Cargo check.
+        for span in row['native']['spans']:
+            if span[0] != 'delivery':
+                for i in (1, 2):
+                    if span[i] > 9_000_000:
+                        span[i] -= 9_000_000
+        with self.assertRaisesRegex(ValueError, 'outside SSH'):
+            self.report()
+
+    def test_bound_report_rechecks_observation_shape_and_request_identity(self):
+        first, second = self.cold['edits'][:2]
+        with patch.dict(first['plan'], sentBytes=100), self.assertRaisesRegex(ValueError, 'nonlocal plan'):
+            self.report()
+        with patch.dict(first['execute'], diagnostics=['message']), self.assertRaisesRegex(ValueError, 'unexpected'):
+            self.report()
+        for obj in (second, second['native'], second['plan'], second['admit'], second['execute']):
+            obj['requestDigest'] = first['requestDigest']
+        second['check']['digest'] = first['requestDigest']
+        second['native']['receiptDigest'] = n.sha(n.encode_sorted(second['check']))
+        with self.assertRaisesRegex(ValueError, 'conflicting request source'):
+            self.report()
+
     def test_binds_the_intended_diagnostic_and_reference(self):
         result = self.report()['modes']['cold']
         self.assertEqual(result['baseline'], n.sha(n.encode_sorted(self.local)))

@@ -84,7 +84,8 @@ def exportable(trial):
                 continue
             fields(trace, 'kind schemaVersion operation attempt submission requestDigest sourceDigest boot pointsUs')
             version(trace, 'wharfie.builder.worker-timing')
-            require(trace['operation'] == key and re.fullmatch('[0-9a-f-]{36}', trace['boot'])
+            require(trace['operation'] == key
+                    and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', trace['boot'])
                     and all(trace[k] == row[k] for k in ('attempt', 'submission', 'requestDigest', 'sourceDigest')),
                     'wrong worker observation')
             fields(trace['pointsUs'], 'admit validated reserved admitted' if key == 'admit' else
@@ -142,7 +143,7 @@ def union(spans):
     return total
 
 
-def worker_times(edit, broken, feedback_budget):
+def worker_times(edit, broken, feedback_budget, calls):
     if not edit.get('admit') or not edit.get('execute'):
         return {}
     points = {}
@@ -176,6 +177,13 @@ def worker_times(edit, broken, feedback_budget):
             and (budget is None or max(points['admitted'], points['cleaned']) - points['admit'] <= budget)
             and (elapsed is None or service <= elapsed),
             'worker interval outside client check')
+    if calls:
+        # Compare durations, not origins. Staging and final presentation
+        # cannot pay for work already acknowledged by a worker reply.
+        start, ack = calls[0]
+        require(points['admitted'] - points['admit'] <= ack - start
+                and points['cleaned'] - points['admit'] <= calls[-1][1] - start,
+                'worker interval outside SSH exchanges')
     if broken and feedback_budget is not None:
         require(points['diagnostic'] - points['admit'] <= feedback_budget,
                 'feedback predates worker diagnostic')
@@ -308,8 +316,11 @@ def sample(edit, mode, header):
     # Each native invocation has its own elapsed-time origin.
     prefix = queue or 0
     measured_plan = None
+    calls = None
     if plan is not None:
         captures = intervals(plan, 'plan', edit)
+        require(captures.keys() <= {'capture'} and all(plan.get(k, 0) == 0 for k in
+                ('inspections', 'sentBytes', 'receivedBytes', 'childCpuUs')), 'nonlocal plan observation')
         reads = captures.get('capture', [])
         if not plan['truncated'] and len(reads) == 2:
             require(reads[0][1] <= reads[1][0], 'overlapping plan captures')
@@ -354,7 +365,7 @@ def sample(edit, mode, header):
             if 'maxRssBytes' in metrics:
                 require(metrics['maxRssBytes'] >= max(integer(t['maxRssBytes'], True) for t in (plan, native)),
                         'laptop RSS excludes native work')
-    metrics.update(worker_times(edit, broken, feedback_budget))
+    metrics.update(worker_times(edit, broken, feedback_budget, calls))
     return metrics
 
 
@@ -383,15 +394,20 @@ def validate(trial):
     require(trial['qualification'] == qualification, 'missing matching offline qualification')
     rows = trial['edits']
     require(0 < len(rows) <= 404, 'invalid trial size')
+    # A supplied bound file is still evidence, not a trusted validation
+    # result. Apply the same sidecar and label rules as a directory join.
+    exportable(trial)
     for field in ('attempt', 'submission'):
         require(len({r[field] for r in rows}) == len(rows), 'duplicate observation')
-    result, approvals = {}, {}
+    result, approvals, requests = {}, {}, {}
     for row in rows:
         cell = integer(row['tree']), integer(row['edit'])
         require(cell not in result and cell[0] < 2 and cell[1] < 202, 'invalid edit sequence')
         result[cell] = sample(row, mode, trial)
         identity = row['requestDigest'], row['sourceDigest']
         require(approvals.setdefault(row['planDigest'], identity) == identity, 'conflicting plan identity')
+        require(requests.setdefault(row['requestDigest'], row['sourceDigest']) == row['sourceDigest'],
+                'conflicting request source')
     return result
 
 

@@ -125,6 +125,9 @@ contains the two files per attempt.
 the native trace hashes compact sorted-key JSON of the verified `check`.
 The joined trial hash uses the same encoding (UTF-8, no trailing LF).
 These are correlation checks, not an alternative to pinned live verification.
+Direct reports recheck the same allowed timing fields, labels and worker
+clock IDs. One ordered request cannot identify two different manifests.
+An offline preview has no SSH traffic, inspections or child CPU.
 
 ```sh
 n=experiments/builders/latency/native.py
@@ -145,7 +148,9 @@ Native `captureStageUs` is the union of capture and staging. `submitUs` and `ins
 contain SSH startup, authentication through greeting, packet, transfer,
 acknowledgement or reply, exit and validation. The reply can overlap most
 of the worker's execution. Each complete exchange must include its own
-ordered phases and subsequent reconciliation. The worker's time from
+ordered phases and subsequent reconciliation. Admission must fit inside
+submit, and admission through cleanup must fit between submit start and
+the last inspection's return. The worker's time from
 admission to diagnostic must fit within the native interval from submit
 through the inspection that returned that diagnostic. `outsideNativeUs`
 includes the queue and time outside the two instrumented invocations.
