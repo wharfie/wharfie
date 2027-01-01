@@ -1,3 +1,4 @@
+import { isBuiltin } from 'node:module';
 import path from 'node:path/posix';
 import ts from 'typescript';
 
@@ -243,6 +244,110 @@ const self = new Map([
 ]);
 
 /**
+ * @param {string} file - Tracked path.
+ * @returns {boolean} Independent oracle.
+ */
+function oracle(file) {
+  return (
+    file.startsWith('conformance/') ||
+    file === 'test/scripts/portable-contract.test.js'
+  );
+}
+
+const oracleTools = new Set(['ajv', 'ajv/dist/2020.js', '@jest/globals']);
+
+// Direct source dependencies, not mentions of a protocol or engine in data.
+// Do not run an interpreter, compiler or package resolver on the checkout.
+const privateModule =
+  /^(?:src|sdk|engines?|scripts|packages|tests?|bin|experiments|quarantine|examples|wharfie(?:[-_][\w-]+)?)(?:[.:/]|$)/iu;
+
+/**
+ * Check conventional literal imports and native source inclusions. Standard
+ * libraries and independent case modules need no production checkout.
+ * @param {string} file - Oracle path.
+ * @param {string} text - Tracked contents.
+ * @param {Map<string,string>} files - Git inventory.
+ * @param {Report} report - Failure sink.
+ */
+function checkPortableImports(file, text, files, report) {
+  const dir = path.dirname(file);
+  /**
+   * @param {string} name - Literal module name or path.
+   * @param {number} at - Source offset.
+   * @param {boolean} [include] - Quoted local source inclusion.
+   */
+  function check(name, at, include = false) {
+    if (name.startsWith('.') || include) {
+      const local = path.join(dir, name);
+      if (
+        !path.isAbsolute(name) &&
+        local.startsWith('conformance/') &&
+        (!include || files.has(local) || file.endsWith('.toml'))
+      )
+        return;
+    } else {
+      const module = name.replaceAll('.', '/');
+      const externalHelper =
+        file.endsWith('.py') &&
+        !module.startsWith('conformance/') &&
+        (files.has(`${module}.py`) || files.has(`${module}/__init__.py`));
+      if (
+        !path.isAbsolute(name) &&
+        !privateModule.test(name) &&
+        !/^github\.com\/wharfie\/(?!wharfie\/conformance\/)/iu.test(name) &&
+        !externalHelper
+      )
+        return;
+    }
+    report(file, text.slice(0, at).split('\n').length, 'dependency', name);
+  }
+  if (file.endsWith('.py')) {
+    for (const m of text.matchAll(
+      /(?:^|;)[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import\b|import[ \t]+([^#;\n]+))|\b(?:__import__|import_module)\(\s*['"]([\w.]+)['"]/gmu,
+    )) {
+      for (const part of (m[1] ?? m[2] ?? m[3]).split(',')) {
+        const name = part.trim().split(/\s/u)[0];
+        const dots = /^\.+/u.exec(name)?.[0].length ?? 0;
+        const base = dots ? '../'.repeat(dots - 1) + './' : '';
+        check(base + name.slice(dots), m.index);
+      }
+    }
+  } else if (file.endsWith('.go')) {
+    for (const m of text.matchAll(/\bimport\b\s*(\([^)]*\)|[^\n]+)/gu)) {
+      for (const spec of m[0].matchAll(/["`]([^"`]+)["`]/gu))
+        check(spec[1], m.index + spec.index);
+    }
+  } else if (file.endsWith('/go.mod')) {
+    for (const m of text.matchAll(/(?:=>|require)\s+(\S+)/gu))
+      check(m[1], m.index);
+  } else if (/\.(?:c|h|cc|cpp|hpp)$/u.test(file)) {
+    for (const m of text.matchAll(/^\s*#\s*include\s*([<"])([^>"]+)/gmu))
+      check(m[2], m.index, m[1] === '"');
+  } else if (/\.(?:rs|blood)$/u.test(file)) {
+    for (const m of text.matchAll(
+      /\b(?:use|import|extern\s+crate)\s+(?:::)?["']?([\w./-]+)|\b(wharfie(?:[_-][\w-]+)?|engines|sdk)\s*::/gu,
+    ))
+      check(m[1] ?? m[2], m.index);
+    for (const m of text.matchAll(
+      /(?:\binclude(?:_str|_bytes)?!\s*\(|#\[\s*path\s*=)\s*["']([^"']+)["']/gu,
+    ))
+      check(m[1], m.index, true);
+  }
+  if (file.endsWith('/Cargo.toml') || file.endsWith('/package.blood')) {
+    for (const m of text.matchAll(/\bpath\s*[:=]\s*["']([^"']+)["']/gu))
+      check(m[1], m.index, true);
+    for (const m of text.matchAll(
+      /(?:^\s*|\bpackage\s*=\s*["'])(wharfie[-_][\w-]+)/gmu,
+    ))
+      check(m[1], m.index);
+    for (const m of text.matchAll(/\bc_sources\s*:\s*\[[^\]]*\]/gu)) {
+      for (const spec of m[0].matchAll(/"([^"]+)"/gu))
+        check(spec[1], m.index + spec.index, true);
+    }
+  }
+}
+
+/**
  * @param {Map<string,string>} files - Tracked files.
  * @param {Report} report - Failure sink.
  * @param {Report} [note] - Known cycle sink.
@@ -253,7 +358,10 @@ export function checkDependencies(files, report, note = () => {}) {
   /** @type {Edge[]} */
   const edges = [];
   for (const [from, text] of files) {
-    if (!/\.[cm]?[jt]s$/u.test(from) && from !== 'bin/wharfie') continue;
+    if (!/\.[cm]?[jt]s$/u.test(from) && from !== 'bin/wharfie') {
+      if (oracle(from)) checkPortableImports(from, text, files, report);
+      continue;
+    }
     const product = from.startsWith('src/');
     const storageClient = product || from.startsWith('quarantine/');
     const owner = domain(from);
@@ -318,6 +426,8 @@ export function checkDependencies(files, report, note = () => {}) {
       }
       const entry = self.get(name);
       if (!entry && !/^(?:[./#]|file:)/u.test(name)) {
+        if (oracle(from) && !isBuiltin(name) && !oracleTools.has(name))
+          report(from, line, 'dependency', `${kind} → ${name}`);
         if (
           product &&
           /^(?:@wharfie\/wharfie\/|[a-z]+:|(?:src|test|quarantine|experiments|engines|conformance)\/)/iu.test(
@@ -354,6 +464,8 @@ export function checkDependencies(files, report, note = () => {}) {
             .map((ext) => to + ext)
             .find((file) => files.has(file)) ?? to;
       }
+      if (oracle(from) && !to.startsWith('conformance/'))
+        return report(from, line, 'dependency', `${kind} → ${to}`);
       if (
         !product &&
         kind.endsWith('url') &&
@@ -378,11 +490,6 @@ export function checkDependencies(files, report, note = () => {}) {
         if (
           /^(?:bin\/|packages\/aws\/|wharfie\.app\.js$)/u.test(from) &&
           /^(?:test|quarantine|experiments|engines|conformance)\//u.test(to)
-        )
-          report(from, line, 'dependency', `${kind} → ${to}`);
-        if (
-          from.startsWith('conformance/') &&
-          /^(?:src|sdk|engines|packages|experiments)\//u.test(to)
         )
           report(from, line, 'dependency', `${kind} → ${to}`);
         return;
@@ -1025,7 +1132,7 @@ function inspect(source, files, resolve, report) {
     const at = line(node.getStart());
     const names = values(arg);
     if (!names.length) {
-      if (!product) return;
+      if (!product && !oracle(file)) return;
       const expression = node
         .getText()
         .replace(/\s+/gu, '')
@@ -1063,7 +1170,7 @@ function inspect(source, files, resolve, report) {
           proof('host/aws-provider-seal', 'loadAwsProviderBindings(', at);
       }
       if (bases && /^\.\.?\//u.test(target)) {
-        if (!bases.length && product)
+        if (!bases.length && (product || oracle(file)))
           report(file, at, 'unclassified-base', callee.getText());
         for (const base of bases) {
           if (!/^(?:file:)?\//u.test(base))
@@ -1168,7 +1275,12 @@ function inspect(source, files, resolve, report) {
       )
         report(file, at, 'unclassified-url', node.getText());
       for (const url of targets) {
-        if (!url.startsWith('file:') || url.endsWith('/')) continue;
+        if (!url.startsWith('file:')) continue;
+        if (
+          url.endsWith('/') &&
+          (!oracle(file) || url.startsWith('file:///conformance/'))
+        )
+          continue;
         const scope = deferred(node);
         if (
           aliasBuilder &&

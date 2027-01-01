@@ -1,82 +1,192 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
 // Paths require an explanation; they cannot prove what the patch does.
-// Only the transport seam inside a frozen tree can claim adapter-only scope.
 const frozen =
-  /^src\/(?:ledger|application-state|storage|service|execution)\//u;
-const transport = /^src\/execution\/activities\//u;
+  /^src\/(?:ledger|application-state|storage|service|execution|operator\/operations)\//u;
+// Developer argv/stdio and pre-admission mapping, not attempt settlement.
+const transport = 'src/execution/activities/native-cli.js';
 const shared = /^(?:src\/|bin\/|packages\/|package(?:-lock)?\.json$)/u;
 const nodeSource = /^(?!(?:test|scripts|docs|conformance)\/).+\.[cm]?[jt]s$/u;
+const controls = new Set([
+  'scripts/layout/node-routing.js',
+  'test/scripts/node-routing.test.js',
+  'docs/agents/node-review.md',
+  '.github/workflows/portable-contract.yml',
+]);
+const placeholder = /^(?:(?:none|n\/a|tbd|todo|fixme)\b|-+$|<.*>$)/iu;
+
+/**
+ * Require plain, flush-left declarations. Fail on ambiguous examples rather
+ * than accepting a template hidden in a comment or a Markdown code block.
+ * @param {string} body - Untrusted PR text.
+ * @returns {Map<string,string>} Visible fields.
+ */
+function declarations(body) {
+  const fields = new Map();
+  let fence = '';
+  let hidden = '';
+  for (const line of body.split(/\r\n?|\n/u)) {
+    const field = /^Node-([\w-]+):[ \t]*(.*)$/iu.exec(line.trim());
+    if (field) {
+      if (
+        fence ||
+        hidden ||
+        /^\s|<!--|<[/!]?[a-z]/iu.test(line) ||
+        /\bNode-[\w-]+:/iu.test(field[2])
+      )
+        throw new Error('Use visible Node fields outside comments and code.');
+      const key = field[1].toLowerCase();
+      if (fields.has(key)) throw new Error('Duplicate Node routing field.');
+      fields.set(key, field[2].trim());
+      continue;
+    }
+    const marker = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = '';
+    } else if (marker && !hidden) fence = marker;
+    else {
+      for (const [tag, open] of line
+        .toLowerCase()
+        .matchAll(/<!--|-->|<(pre|code|details)\b[^>]*>|<\/\w+>/gu)) {
+        if (hidden === tag) hidden = '';
+        else if (!hidden && tag === '<!--') hidden = '-->';
+        else if (!hidden && open) hidden = `</${open}>`;
+      }
+    }
+  }
+  return fields;
+}
+
+/**
+ * Walk only direct registrations and plain describe callbacks, never skipped
+ * suites, conditionals, helpers or strings. Compare the callback itself.
+ * @param {string} text - Committed Jest source.
+ * @returns {{title:string, body:string}[]} Literal cases with executable calls.
+ */
+function cases(text) {
+  const source = ts.createSourceFile('test.js', text, ts.ScriptTarget.Latest);
+  const printer = ts.createPrinter({ removeComments: true });
+  /** @type {{title:string, body:string}[]} */
+  const found = [];
+  /**
+   * @param {ts.Node} node - Callback syntax.
+   * @returns {boolean} Contains a call outside nested declarations.
+   */
+  function calls(node) {
+    return (
+      ts.isCallExpression(node) ||
+      (!ts.isFunctionLike(node) && !!ts.forEachChild(node, calls))
+    );
+  }
+  /** @param {ts.Node} node - Suite syntax. */
+  function visit(node) {
+    if (
+      ts.isSourceFile(node) ||
+      ts.isBlock(node) ||
+      ts.isExpressionStatement(node)
+    ) {
+      ts.forEachChild(node, visit);
+      return;
+    }
+    if (!ts.isCallExpression(node) || node.questionDotToken) return;
+    const name = node.expression.getText(source);
+    if (/^(?:fit|fdescribe|(?:it|test|describe)\.only)\b/u.test(name))
+      throw new Error('Remove focused tests before citing a regression.');
+    if (!ts.isIdentifier(node.expression)) return;
+    const [title, fn] = node.arguments;
+    if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) return;
+    if (name === 'describe') visit(fn.body);
+    else if (
+      (name === 'test' || name === 'it') &&
+      ts.isStringLiteralLike(title) &&
+      calls(fn.body)
+    ) {
+      const body = printer.printNode(ts.EmitHint.Unspecified, fn.body, source);
+      found.push({ title: title.text, body: body.replace(/\s+/gu, ' ') });
+    }
+  }
+  visit(source);
+  return found;
+}
 
 /**
  * Enforce the PR evidence contract, leaving semantic verification to review.
  * @param {string[]} paths - Both sides of renames, relative to the repo.
  * @param {string} body - Untrusted PR text (never executed or logged).
- * @param {Set<string>} base - Files present before the change.
- * @param {(path:string)=>string} testSource - Committed regression test.
+ * @param {(path:string)=>string|undefined} before - Merge-base blobs.
+ * @param {(path:string)=>string|undefined} after - Head blobs.
  * @returns {string} Review route, or throw for missing or conflicting evidence.
  */
-export function nodeRoute(paths, body, base, testSource) {
-  const fields = new Map();
-  for (const line of body.split(/\r?\n/u)) {
-    const match = /^Node-([A-Za-z]+):[ \t]*(.*)$/iu.exec(line.trim());
-    if (!match) continue;
-    const key = match[1].toLowerCase();
-    if (fields.has(key)) throw new Error('Duplicate Node routing field.');
-    fields.set(key, match[2].trim());
-  }
-  if (
-    !fields.size &&
-    !paths.some((file) => shared.test(file) || nodeSource.test(file))
-  )
-    return 'outside Node review paths';
+export function nodeRoute(paths, body, before, after) {
+  const fields = declarations(body);
+  const guard = paths.some((file) => controls.has(file));
+  const product = paths.some((p) => shared.test(p) || nodeSource.test(p));
+  if (!fields.size && !product && !guard) return 'outside Node review paths';
 
   /**
    * @param {string} key - PR field suffix.
    * @returns {string} Required value.
    */
   function requireField(key) {
-    const value = fields.get(key.toLowerCase());
-    if (!value || /^(?:none|n\/a|tbd|todo|-+|<.*>)$/iu.test(value))
+    const name = key.toLowerCase();
+    const value = fields.get(name);
+    if (!value || placeholder.test(value))
       throw new Error(`Missing Node-${key}; see docs/agents/node-review.md.`);
+    fields.delete(name);
     return value;
   }
 
   const route = requireField('Behavior');
-  if (route !== 'maintenance' && route !== 'adapter-only')
+  if (guard !== (route === 'guardrails') || (guard && product))
+    throw new Error('Split routing edits; use Node-Behavior: guardrails.');
+  if (!['maintenance', 'adapter-only', 'guardrails'].includes(route))
     throw new Error(
       'Route new orchestration to the contract and both engines.',
     );
   if (
     route === 'adapter-only' &&
-    paths.some((file) => frozen.test(file) && !transport.test(file))
+    paths.some((file) => frozen.test(file) && file !== transport)
   )
     throw new Error('Frozen Node paths require maintenance evidence.');
 
   requireField('Reason');
-  if (route === 'adapter-only') {
+  if (route !== 'maintenance') {
     requireField('Evidence');
-    return route;
+  } else {
+    requireField('Owner');
+    requireField('Release');
+    const guarantee = /^(PROJECT\.md|docs\/[\w./-]+\.md) :: (.+)$/u.exec(
+      requireField('Guarantee'),
+    );
+    const quote = guarantee?.[2].trim().replace(/\s+/gu, ' ') ?? '';
+    if (
+      !guarantee ||
+      placeholder.test(quote) ||
+      quote.length < 20 ||
+      (quote.match(/[\p{L}\p{N}]+/gu) ?? []).length < 4 ||
+      !before(guarantee[1])?.replace(/\s+/gu, ' ').includes(quote)
+    )
+      throw new Error('Quote the pre-existing guarantee at the merge base.');
+    const regression = /^(test\/[\w./-]+\.test\.js) :: (.+)$/u.exec(
+      requireField('Regression'),
+    );
+    if (!regression || !paths.includes(regression[1]))
+      throw new Error('Cite a changed regression test.');
+    const [, file, title] = regression;
+    const matches = cases(after(file) ?? '').filter(
+      (entry) => entry.title === title,
+    );
+    if (
+      matches.length !== 1 ||
+      placeholder.test(title) ||
+      cases(before(file) ?? '').some((old) => old.body === matches[0].body)
+    )
+      throw new Error('Name one changed, active literal Jest regression case.');
   }
-
-  requireField('Owner');
-  requireField('Release');
-  const guarantee = /^(PROJECT\.md|docs\/[\w./-]+\.md) :: (.+)$/u.exec(
-    requireField('Guarantee'),
-  );
-  if (!guarantee || !base.has(guarantee[1]))
-    throw new Error('Cite a pre-existing document and the guarantee repaired.');
-  const regression = /^(test\/[\w./-]+\.test\.js) :: (.+)$/u.exec(
-    requireField('Regression'),
-  );
-  if (
-    !regression ||
-    !paths.includes(regression[1]) ||
-    !testSource(regression[1]).includes(regression[2])
-  )
-    throw new Error('Name a regression case in a changed, retained Jest test.');
+  if (fields.size) throw new Error('Unexpected Node routing field.');
   return route;
 }
 
@@ -100,10 +210,16 @@ function review(eventPath) {
   const paths = git('diff', '--no-renames', '--name-only', '-z', base, head)
     .split('\0')
     .filter(Boolean);
-  const files = git('ls-tree', '-rz', '--name-only', base).split('\0');
-  return nodeRoute(paths, pr.body ?? '', new Set(files), (file) =>
-    git('show', `${head}:${file}`),
-  );
+  /**
+   * @param {string} rev - Exact tree to consult, including deleted files.
+   * @returns {(file:string)=>string|undefined} Blob reader.
+   */
+  function contents(rev) {
+    const names = git('ls-tree', '-rz', '--name-only', rev);
+    const files = new Set(names.split('\0'));
+    return (p) => (files.has(p) ? git('show', `${rev}:${p}`) : undefined);
+  }
+  return nodeRoute(paths, pr.body ?? '', contents(base), contents(head));
 }
 
 if (

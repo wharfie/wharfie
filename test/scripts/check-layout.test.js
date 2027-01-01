@@ -43,6 +43,80 @@ describe('direct product edges', () => {
     ]);
   });
 
+  it('confines oracle code and integrity tests to conformance and tooling', () => {
+    const verifier = 'test/scripts/portable-contract.test.js';
+    const tree = {
+      [verifier]: `import 'node:crypto'; import 'ajv/dist/2020.js';
+        import '../../conformance/v1/case.js';`,
+      'conformance/v1/case.js': "export * from './helper.js';",
+      'conformance/v1/helper.js': '',
+      'test/helpers/shim.js': "export * from '../../engines/blood/codec.js';",
+      'engines/blood/codec.js': '',
+    };
+    expect(graph(tree)).toEqual([]);
+    for (const file of [verifier, 'conformance/v1/case.js']) {
+      for (const code of [
+        "import '../../test/helpers/shim.js';",
+        "export * from '../../engines/blood/codec.js';",
+        "import('@wharfie/wharfie/app');",
+        "require('@wharfie/aws');",
+        "new URL('../../engines/', import.meta.url);",
+        'import(implementation);',
+      ])
+        expect(graph({ ...tree, [file]: code })).toEqual([
+          expect.stringMatching(/dependency|unclassified-load/),
+        ]);
+    }
+  });
+
+  it('flags direct SDK, engine and helper imports in portable sources', () => {
+    for (const [file, text] of [
+      ['probe.py', 'from sdk.python import codec'],
+      ['probe.py', 'import json, engines.blood as oracle'],
+      ['probe.py', 'importlib.import_module("wharfie")'],
+      ['probe.py', 'from scripts.helper import encode'],
+      [
+        'probe.go',
+        'import (\n "os"\n w "github.com/wharfie/wharfie/sdk/go"\n)',
+      ],
+      ['go.mod', 'replace codec => ../../engines/rust'],
+      ['probe.rs', 'use wharfie_app::codec;'],
+      ['probe.rs', 'fn check() { wharfie_resident::replay(); }'],
+      ['probe.rs', 'include!("../../test/helpers/codec.rs");'],
+      ['Cargo.toml', 'codec = { path = "../../sdk/rust" }'],
+      ['Cargo.toml', 'resident = { package = "wharfie-resident" }'],
+      ['probe.blood', 'import engines.blood.codec'],
+      ['package.blood', 'c_sources: ["../../engines/blood/shim.c"]'],
+      ['probe.c', '#include "../../scripts/codec.h"'],
+      ['probe.h', '#include <wharfie/resident.h>'],
+    ])
+      expect(graph({ [`conformance/v1/${file}`]: text })).toEqual([
+        expect.stringContaining('dependency'),
+      ]);
+    expect(
+      graph({
+        'conformance/v1/check.py': 'from util.shim import probe',
+        'util/shim.py': 'from engines import probe',
+      }),
+    ).toEqual([expect.stringContaining('dependency')]);
+  });
+
+  it('allows standard libraries and independent guest and witness modules', () => {
+    expect(
+      graph({
+        'conformance/v1/guest/client.py': 'import json, hashlib',
+        'conformance/v1/guest/test_guest.py':
+          'from unittest.mock import Mock\nfrom client import encode',
+        'conformance/v1/driver/witness.go':
+          'import (\n "os/exec"\n "encoding/json"\n)',
+        'conformance/v1/check.rs': 'use std::io; use serde_json::Value;',
+        'conformance/v1/probe.blood': 'import std.ffi',
+        'conformance/v1/probe.c': '#include <stdio.h>\n#include "local.h"',
+        'conformance/v1/local.h': '',
+      }),
+    ).toEqual([]);
+  });
+
   it('keeps the two nested domains separate and the execution exception file-specific', () => {
     const tree = {
       'src/app.js': "import './execution/app-runs.js';",
@@ -457,7 +531,8 @@ describe('checkout references', () => {
       [
         '.github/workflows/example.yml',
         `run: blood build engines/blood/main.blood
-         run: go run conformance/v1/probe.go conformance/v1/ok.raw`,
+         run: go run conformance/v1/probe.go conformance/v1/ok.raw
+         run: verify conformance/v1/missing.schema.json`,
       ],
       ['conformance/v1/ok.raw', ''],
     ]);
@@ -478,6 +553,30 @@ describe('checkout references', () => {
         'command-path',
         'conformance/v1/probe.go',
       ],
+      [
+        '.github/workflows/example.yml',
+        3,
+        'command-path',
+        'conformance/v1/missing.schema.json',
+      ],
+    ]);
+  });
+
+  it('checks literal JSON inputs in portable callers', () => {
+    const report = jest.fn();
+    const missing = 'conformance/v1/missing.json';
+    const files = new Map([
+      ['conformance/v1/ok.json', '{}'],
+      ['scripts/cases.py', `load("${missing}")`],
+      [
+        'scripts/cases.js',
+        `load("conformance/v1/ok.json"); load("${missing}")`,
+      ],
+    ]);
+    references(files, report);
+    expect(report.mock.calls).toEqual([
+      ['scripts/cases.py', 1, 'caller-path', missing],
+      ['scripts/cases.js', 1, 'caller-path', missing],
     ]);
   });
 
@@ -674,7 +773,7 @@ describe('checkout references', () => {
 
   it('checks the working contents of real tracked files, including strict implementation roots', () => {
     const dir = mkdtempSync(path.join(process.cwd(), 'tmp-layout-'));
-    /** @param {string} name @param {string} text */
+    /** @param {string} name @param {string|Uint8Array} text */
     function write(name, text) {
       const file = path.join(dir, name);
       mkdirSync(path.dirname(file), { recursive: true });
@@ -691,6 +790,9 @@ describe('checkout references', () => {
       write('conformance/v1/probe.go', 'const f = "scripts/missing.py"');
       write('engines/blood/main.blood', '"src/core/old.js"');
       write('engines/blood/target/tool', 'output');
+      write('engines/blood/compiler', Buffer.from('7f454c460201', 'hex'));
+      write('sdk/go/handler', Buffer.from('cffaedfe', 'hex'));
+      write('experiments/blood-runtime/trace-driver', '#!/bin/sh\nexit 0');
       write('conformance/v1/input.raw', 'src/core/old.js');
       write('conformance/v1/big.raw', 'x'.repeat(65537));
       write(
@@ -715,6 +817,8 @@ describe('checkout references', () => {
         ),
       ).toEqual([
         expect.stringContaining('big.raw:1 [conformance] fixture-size'),
+        expect.stringContaining('compiler:1 [engines] portable-output'),
+        expect.stringContaining('handler:1 [sdk] portable-output'),
         expect.stringContaining('tool:1 [engines] portable-output'),
         expect.stringContaining('probe.go:1 [conformance] caller-path'),
         expect.stringContaining('main.blood:1 [engines] stale-path'),

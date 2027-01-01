@@ -5,7 +5,10 @@ Use [operator and process v1](interfaces.md) and check the
 [three channels](observations.md) at each cut. No implicit retries. Poll
 only read-only `inspect` to observe progress. Bound each expected transition
 by the manifest's monotonic watchdog once eligible; do not charge intentional
-timer delay against it. Missing the required ordering fails that trial.
+timer delay or a specified longer supervision timeout against it. Missing
+the required ordering fails that trial. The [build matrix](trials.json)
+selects the trials. Release runs the ordinary arrays only. The three
+private proof calls and capture hook are instrumented-only.
 
 ## Inputs and notation
 
@@ -13,10 +16,12 @@ timer delay against it. Missing the required ordering fails that trial.
 repetition with empty root, staged files, separate witness directory and
 empty journals. `P`, `Q` are its absolute `input`, `other` paths. The witness
 setting is the absolute `witness` directory. Use the same locked witness
-executable bytes on both engines; the staged descriptor, roots, settings
-and revisions are engine/trial specific. `N=check` unless overridden. Derive
+executable bytes on both engines; isolate the staged descriptor, roots
+and settings. Reuse the same revision within each engine/build/delay for
+the same locks. `N=check` unless overridden. Derive
 scope, plan, IDs and links from the [vectors](README.md#identity-01) and
-actual locks. No assumptions about wall-clock origin or a fixed epoch.
+actual locks. Derive E from the committed authorities: fresh offline
+admission leaves IDLE 1, so the first worker must acknowledge ACTIVE 2.
 
 * Independently encode manifest A and B as UTF-8, including just the specified
   LF; check both lengths and SHA-256s. Write and sync A. Replace by renaming
@@ -48,23 +53,34 @@ actual locks. No assumptions about wall-clock origin or a fixed epoch.
 | start-replay, conflict | Repeat P → replayed true, same identity and READY. Change **only** P to Q → 4 `CONFLICT`. Still history 1, no dispatch. |
 | worker, wait-committed | Launch one-slot worker. Record epoch E. Inspect WAITING with ACTIVE E and exact wait ID and D. History 4, one completed capture with one init and synced entry, timer the only work. No STARTED attempt, live helper or occupied slot. |
 | kill-reap, replace-B, inspect-wait | SIGKILL and reap worker before consumption. Replace A by B. Inspect as above, still history 4, ACTIVE E, same original schedule, even if overdue. |
-| wrong-epoch | Attempt takeover with E+1 (not current) → 4 `STALE_EPOCH`. Require no mutation or dispatch and re-inspect unchanged. Ordinary worker without takeover → 4 `OWNER_ACTIVE`. |
+| wrong-epoch, reinspect-wait | Attempt takeover with E+1 (not current) → 4 `STALE_EPOCH`. Inspect the unchanged WAITING prefix at ACTIVE E. |
+| owner-active, reinspect-owner | Ordinary worker without takeover → 4 `OWNER_ACTIVE`. Inspect unchanged again; still no dispatch. |
 | takeover | Use **observed E**. Require worker receipt and committed new ACTIVE epoch E+1. Check retained D in history even if firing is immediate. No activity before the original eligibility instant. |
 | await-terminal | Inspect COMPLETED verify at ACTIVE E+1. History 8, exactly one fire, `D ≤ F ≤ J`, no work, both outcomes, no live group. Exactly two releases, initializers, starts and synced entries, capture then verify, distinct attempt IDs and fences, capture at E and verify at E+1. |
 | output | Confirmed output → snapshot COMPLETED, lastSequence 8, values `[A(P),T,V]`, terminal `{type:"completed",result:V}`. Save privately. Check both paths, sizes and digests separately from `stable`. |
-| drain, delete | Drain E+1, observe receipt, worker exit 0, IDLE E+1 and no helpers. Unlink P and sync its parent. |
+| drain, inspect-idle, delete | Drain E+1, observe receipt and worker exit 0. Inspect COMPLETED, IDLE E+1 and no helpers. Unlink P and sync its parent. |
 | start-replay, inspect-final, output, conflict | Start P after deletion → replayed true, same scope/name/workflow and **current COMPLETED verify**. Inspect IDLE E+1, null waiting timer. Confirm output again, identical snapshot. Start Q → 4 `CONFLICT`. Still history 8, two entries, no new attempt, epoch or file. |
 
 ## Time trials
 
-Run the entire success sequence per trial. `before` and `after` use real
+Run the entire success sequence per trial. In the instrumented 2 s
+`before` trial only, arm the capture hook before `worker`. Insert
+`capture-ack`, `release-capture`, `cleanup-ack` immediately after
+`wait-committed` **before** `kill-reap`, as specified in
+[verification-only v1](observations.md#verification-only-v1).
+Inspect WAITING while the committed hook is paused (no writer lock).
+The capture, cleanup, kill, replacement, refusals, reads and takeover
+must all fit before the original D; never pause or reset that clock.
+
+Use `timing[trial]` for both delays. `before` and `after` use real
 clocks: require the takeover commit strictly before D and strictly after D
 respectively. For `after` hold the successor offline past D. Observe the
 commit time at the authority boundary or bracket it using the invocation
 and receipt; inconclusive brackets don't establish order. `due-minus-one`,
 `due`, `due-plus-one` use a controlled wall clock, fixed at S for the first
 worker, then set to D−1, D, D+1 respectively before takeover. Force an
-eligibility observation at that value. At D−1 require one unchanged pass,
+eligibility observation at each offset in `passesFromDueMs`, in order.
+At D−1 require one unchanged pass,
 no fire/verify, then advance to D. At D and D+1 require eligibility on that
 first pass. Keep time fixed through dispatch. Require F and J equal to the
 eligible clock in controlled trials.
@@ -77,59 +93,196 @@ with L=60000 before promotion; changing delay changes plan and revision.
 
 ## Lost-start-01
 
-Use the manifest's separate negative sequence and N=`lost-start`. No
-successful transcript for this run. `start` is fresh, replayed false;
+Use the manifest's separate `negative.actions` for `after-entry` with
+N=`lost-start`. No successful transcript for this run. `start` is fresh,
+replayed false;
 `hold-entry` creates the gate. Launch a worker and observe one synced
 capture entry at history 3, STARTED and ACTIVE E. Kill and reap the owner
 first. Kill the held app group before any terminal; require the surviving
 guard to account for the leader and all helpers, then confirm group exit.
-No inferred completion. Inspect the abandoned owner and explicitly take
-over at E. At E+1 require the fourth event ABANDONED with `started:true`,
-attempt ABANDONED, invocation UNCERTAIN, run BLOCKED, cursor
-ACTIVITY_UNCERTAIN (public status UNCERTAIN at capture), null timer, no
-authoritative outcome, output, successor or work. Remove the gate.
+No inferred completion. `inspect-abandoned` observes the dead owner still
+ACTIVE E, STARTED capture, history 3, one recovery row, null timer. Only
+then explicitly take over at E. `inspect-blocked` requires the fourth
+event ABANDONED with `started:true` at E+1, attempt ABANDONED, invocation
+UNCERTAIN, run BLOCKED, `cursor.current.status` and public status both
+UNCERTAIN at capture, null timer, no authoritative outcome, output,
+successor or work. `remove-gate` unlinks `hold-entry`.
 
 Drain E+1, start an ordinary worker at E+2, submit exactly P again while
-it is live (replayed true, current UNCERTAIN), observe through a full
-watchdog and drain E+2. Run both verifier probes below. Inspect the
+it is live (replayed true, current UNCERTAIN). `watch-no-retry` requires
+an entire 10,000 ms monotonic interval starting **after** that reply with
+the worker live, the entry gate gone, a free slot and no new launch,
+claim, entry or history. Drain E+2. Inspect the
 same blocked state, IDLE E+2. Confirmed output is BLOCKED, lastSequence
 4, empty outputs, null terminal. Still exactly one launch, initialization,
 entry and committed start, no resend or automatic second attempt.
 
 ### Evidence-pair-01
 
-Use the **same engine evidence verifier**, version and build for both
-read-only calls. Use the [private verification protocol](observations.md#verification-only-v1)
-and manifest `verification` fields. Arm `capture-before-cleanup` before
-launching the successful instrumented `before` worker. Preserve the exact
-positive evidence through both probes. Pair it with the **after-entry**
-lost start using the same build, revision and delay in a different root.
+Use the **same engine evidence verifier**, version and build for all three
+read-only calls. Use the [private protocol](observations.md#verification-only-v1)
+and `verification.actions` after these linked instrumented 2 s trials,
+in order, in separate fresh stores and witness directories:
+
+1. `timer-replay-01/before`: retain the validated private capture B.
+2. `timer-replay-01/after`: the real `fenceControl`. Use the **same absolute
+   P** after the first trial deleted it, recreate A there and run the entire
+   success sequence to deletion. This is the sole path reuse exception to
+   `fresh`. No store clone, imported rows, synthetic start or second hook.
+   Require same name `check`, app, workflow, build, locks, revision, plan,
+   input, caller, generation 1, epoch, run, continuation, invocation and
+   capture attempt IDs. Compare both committed starts and physical starts:
+   all fields identical except independently issued, **different** private
+   fences. A collision fails the control. Both captures have committed
+   success, so terminal state cannot distinguish the verdicts.
+3. `lost-start-01/after-entry`: the distinct named lost attempt, blocked
+   after restart, same build, revision and delay. Finish its ordinary
+   sequence including output before calling the verifier.
+
+Keep B unchanged. The three calls, in order:
 
 1. `matching-proof`: supply that evidence against the positive capture's
-   exact persisted start. Require `evidence-match`: `VERIFIED`, terminal completed, result
-   `A(P)` for the **positive** path. Check immutable revision, run, invocation,
-   attempt, generation, private fence, input, caller and the full transcript.
+   exact persisted start. Require `evidence-match`: `VERIFIED`, terminal
+   completed, result `A(P)` for the **positive** path. Check immutable
+   revision, run, invocation, attempt, generation, private fence, input,
+   caller and the full transcript.
 2. `foreign-proof`: change only the expected start context to the abandoned
-   capture from `lost-start-01`. Require `evidence-foreign`: `REJECTED` with `START_MISMATCH`
-   from that verifier. Verify the same transcript digest and verifier
-   identity on both calls. A dispatch stub, missing verifier, blanket
-   refusal, `UNSUPPORTED`, timeout or malformed evidence fails the pair.
+   capture from `lost-start-01`. Require `evidence-foreign`: `REJECTED`
+   with the exact reason `foreign-attempt` from that verifier. Verify the
+   same transcript digest and verifier identity throughout.
+3. `fence-proof`: repeat the **matching** request byte-for-byte against
+   the `after` store, changing only the independently selected root.
+   Require `evidence-fence`: `REJECTED` with `foreign-attempt`. Matching
+   attempt IDs cannot excuse a foreign fence.
 
-Neither call mutates either run. Verification alone never reconciles,
-unblocks or schedules. Keep the negative blocked even on positive success.
+Inspect and read confirmed output of the lost run again, identical to
+the blocked snapshot. Discard the private copy. No call changes any
+store or journal, resolves uncertainty or schedules work. A dispatch stub,
+missing verifier, blanket refusal, `UNSUPPORTED`, timeout or malformed
+evidence cannot satisfy these controls.
 
 ## Additional required cuts
 
-Each row starts fresh. Pause at the named boundary once. Where no app
-attempt crossed STARTED, use explicit takeover of the inspected active
-epoch or ordinary acquisition if IDLE. Recheck the surviving prefix on
-reopen. Never use a real fixture's credentials or production store.
+Use [the ordered schedules](schedules.json) with [operator exits](interfaces.md#operator).
+`@ready` ends at history 1 IDLE, `@held` at history 3 ACTIVE E with one
+entry and `hold-entry` present. `@waiting` freezes the eligibility clock at
+S; `set-due` advances to D. `@interrupted` kills and reaps the owner **then**
+SIGKILLs the held activity group and verifies guard accounting and exit.
+`@recover` requires `inspect-abandoned` at history 3 before explicit
+takeover and the same history 4 BLOCKED predicate as after-entry.
+`@blocked` observes the full no-retry interval from the preceding action,
+drains the current epoch and requires unchanged BLOCKED inspect and
+confirmed output, no work or helpers. Each scheduled gate is armed before
+its triggering command, reached once and acknowledged independently.
 
-| Case | Cut and required result |
-| --- | --- |
-| admission-01 | Kill immediately before admission commit (no run; either P or Q can now win), and after commit before reply (history 1; P replays, Q conflicts). Race P/P: one fresh, one replay; race P/Q: exactly one fresh, the other conflicts with that whole decision. No worker or activity. |
-| timer-consumed-01 | Kill before fire commit → original WAITING, even overdue. Kill immediately after commit → one T and READY verify if separate. If claim/start shares the transaction, retain that exact prefix and apply pre-start or lost-start rules. No second fire. |
-| stale-owner-01 | Pause the old worker before a fenced fire commit, let takeover win, then release. Stale epoch/head cannot publish; one fire by the winner. Reverse the order: preserve the old committed prefix. Also delay a STARTED reporter beyond takeover: reject stale attempt, generation and fence submissions even if the old process finishes; block until verified resolution. |
-| pre-start-01 | Fail trusted preparation before claim; separately substitute handler bytes after validation before launch. No substituted code. Refuse pre-claim change with unchanged READY and zero markers. Kill after CLAIMED before STARTED → abandon unstarted generation, same invocation READY, no initializer or entry. A later claim must use the next generation. |
-| lost-start-01 | Also cut just after STARTED before release, immediately after release before delivery, and mid-header. Force no terminal. Same blocked result even with zero entries. Before release zero initializers; after release at most one. Partial delivery is never retried. |
-| guard-01 | Kill owner after entry, let released capture finish under guard. Require complete retained evidence, no guard commit, blocked pending reconciliation. Repeat with stuck child and same-group helper, including watchdog with owner alive: bound cleanup, prove both exits or block settlement. Unknown exit cannot authorize a retry. |
+### Admission-01 and drain-01
+
+`start-to-cut` pauses the offline P submission on the specified side of
+the single acquire/admit/release commit. `kill-submitter` SIGKILLs and
+reaps before reply. Before commit require `NOT_FOUND`, no run, epoch or
+work; now Q wins, Q replays and P conflicts. After commit require READY
+capture, one receipt, history 1 and IDLE 1; P replays and Q conflicts.
+Race two simultaneous offline starts at a fresh root: P/P gives one
+fresh and one replay, P/Q one fresh and one `CONFLICT` for the other
+input. In these offline schedules `inspect-ready` verifies the whole
+winning decision, IDLE 1, one ACTIVITY row, no attempt, initialization,
+entry or dispatch.
+
+For interrupted drain request drain E while capture is held. Require
+DRAINING E, history 3 unchanged, no drain reply or new claim. Kill and
+reap the waiting drainer, then `@interrupted`. Inspect DRAINING E again.
+Wrong E+1 and ordinary worker refuse as for ACTIVE; inspect unchanged
+DRAINING E after each refusal. Only exact takeover E
+may replace it: ACTIVE E+1, one abandonment and no resend. Remove gate
+and check `@blocked`.
+
+### Timer-consumed-01 and stale-owner-01
+
+Kill immediately before fire commit: original WAITING, even if overdue.
+Takeover fires once and finishes the normal success history. Kill just
+after commit, before any further transaction or release: `inspect-fired`
+observes exactly the durable prefix, ACTIVE E. Apply `check-fired-prefix`
+after replacement at E+1 in **both** kill and live-owner schedules:
+
+* History 5: one T and READY verify. Complete normally at E+1, head 8.
+* History 6: CLAIMED verify. Append ABANDONED `started:false`; same
+  invocation READY, then claim generation 2, start, complete, head 10.
+* History 7: STARTED verify with no release. Append ABANDONED
+  `started:true`; head 8, BLOCKED/UNCERTAIN verify, outputs `[A(P),T]`,
+  null terminal, one capture entry, no verify entry, work or retry.
+
+Require one original fire in all branches. Completed outputs and result
+are as in the success case with the actual head. Never require observing
+an intermediate state inside a combined fire/claim/start transaction.
+
+`takeover-first`: pause E **after** observing eligible timer, head and
+authority, **before** acquiring the exclusive writer lock. Hold no lock
+needed by the contender. Let takeover commit, observe the worker receipt
+and confirm ACTIVE E+1 before resuming E. Require a fenced refusal, one
+fire and completion by E+1 only. `fire-first`: pause the takeover after
+observing E but before its writer lock. Let E commit the fire; pause E
+after commit, confirm the winning prefix independently, then resume
+takeover. Require its committed acquisition and receipt before resuming
+E. E must recheck authority before any further mutation or release;
+its prior commit survives. `stale-exit` requires the original worker's
+post-ack `STALE_EPOCH` exit.
+
+`delayed-reporter`: takeover while the old capture is held. Confirm
+ACTIVE E+1 and blocked history 4 before letting it finish. Verify physical
+success but no stale publication. Separately pause the current reporter
+after physical completion before the writer lock. In each `stale-*`
+binding trial submit its commit once with **only** the attempt ID,
+generation or fence changed. Require a private stale rejection, unchanged
+STARTED history 3 and authority and a still-serving worker, then let the
+authentic submission commit exactly once. Hold wall time at S through
+drain. The live takeovers above
+are controlled races; otherwise confirm death before replacement.
+
+### Pre-start-01 and lost-start-01 cuts
+
+After worker ack fail trusted preparation before claim (`IO`), or replace
+the verified handler before pre-claim revalidation (`INTEGRITY`). Reap
+the worker, restore the original bytes if substituted, then require the
+same READY history 1, ACTIVE E, no claim or markers. Never run substituted
+code. Kill after CLAIMED commit before STARTED: history 2, one unstarted
+attempt, no initializer or entry. At takeover append ABANDONED
+`started:false`, retain generation 1 and return that invocation to READY.
+Check requeue in history even if immediately claimed. Require generation
+2 with a new fence and attempt ID, one start and one entry, WAITING
+at head 6, then drain before D (clock held at S).
+
+For the three early lost-start cuts use N=`lost-start`. Hold after
+STARTED before release, after release before any delivery, or after
+exactly two length bytes respectively. Keep the barrier closed through
+death so no further byte or terminal can pass. Before release require
+zero initializers and guard exit with no activity group; after release
+at most one initializer. All have zero entries, a real immutable start,
+one abandonment on takeover, no retransmission and the same blocked
+snapshot as after-entry.
+
+### Guard-01
+
+Use the [witness gates and acknowledgement](observations.md#physical).
+`confirm-finish` requires the genuine capture terminal for A, clean EOF,
+exit 0 and stopped reporter and group, observed independently. With a
+dead worker the guard retains the evidence privately; history stays 3
+until exact takeover, then 4 BLOCKED. No guard commit or adoption of a
+loose result. With a live worker it alone commits abandonment at E if
+settlement is unverified. In every trial require `@blocked`.
+
+* `owner-finish`: kill and reap E after synced entry, then remove the
+  gate. Confirm finish **before** inspecting the dead owner and taking over.
+* `owner-stuck` and `live-watchdog`: use `@helper`; require helper ACK
+  before killing E in the former. In the latter keep E alive. With the
+  gate held, require the 60 s monotonic exercise watchdog from release,
+  whole-group escalation and confirmed cleanup within 5 s more, no
+  terminal. For a dead E inspect and take over; for live E require history
+  4 ACTIVE E, no replacement, worker still responsive. Remove the gate
+  only after both deaths and blocked inspection.
+* `owner-exit-unconfirmed` and `live-exit-unconfirmed`: after helper ACK,
+  withhold the supervisor's group-exit confirmation from settlement, not
+  from the external observer. Kill and reap E only in the former. Open
+  the gate and allow genuine completion. Even with valid frames and
+  independently observed exits, the missing engine-side confirmation
+  forbids settlement. Check the same dead/live prefixes and drain outcomes.
+  Failure to account independently for either process fails the test.

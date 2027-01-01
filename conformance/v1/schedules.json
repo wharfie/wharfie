@@ -1,0 +1,247 @@
+{
+  "sequences": {
+    "ready": ["fresh", "write-A", "start"],
+    "held": ["@ready", "hold-entry", "worker", "await-entry"],
+    "waiting": ["@ready", "worker", "wait-committed", "replace-B"],
+    "interrupted": ["kill-reap", "kill-group", "confirm-exit"],
+    "recover": ["inspect-abandoned", "takeover", "inspect-blocked"],
+    "blocked": ["watch-no-retry", "drain", "inspect-blocked", "output"],
+    "helper": ["@ready", "hold-entry", "spawn-helper", "worker", "helper-ack"],
+    "stale": [
+      "@waiting",
+      "set-due",
+      "pause-before-writer",
+      "takeover",
+      "ack-winner",
+      "resume-loser",
+      "stale-exit",
+      "await-terminal",
+      "output",
+      "drain"
+    ],
+    "stale-binding": [
+      "@held",
+      "remove-gate",
+      "pause-reporter",
+      "submit-stale",
+      "inspect-started",
+      "resume-reporter",
+      "wait-committed",
+      "drain"
+    ]
+  },
+  "cuts": {
+    "root-01": {
+      "before-publication": [
+        "fresh",
+        "start-to-cut",
+        "kill-submitter",
+        "inspect-missing",
+        "start",
+        "inspect-ready"
+      ],
+      "after-publication": [
+        "fresh",
+        "start-to-cut",
+        "kill-submitter",
+        "inspect-missing",
+        "start",
+        "inspect-ready"
+      ]
+    },
+    "admission-01": {
+      "before-commit": [
+        "fresh",
+        "start-to-cut",
+        "kill-submitter",
+        "inspect-missing",
+        "start-Q",
+        "replay-Q",
+        "conflict-P",
+        "inspect-ready"
+      ],
+      "after-commit": [
+        "fresh",
+        "start-to-cut",
+        "kill-submitter",
+        "inspect-ready",
+        "start-replay",
+        "conflict",
+        "inspect-ready"
+      ],
+      "same-race": ["fresh", "race-P-P", "inspect-ready"],
+      "conflict-race": ["fresh", "race-P-Q", "inspect-ready"]
+    },
+    "drain-01": {
+      "interrupted": [
+        "@held",
+        "request-drain",
+        "inspect-draining",
+        "kill-drainer",
+        "@interrupted",
+        "inspect-draining",
+        "wrong-epoch",
+        "inspect-draining",
+        "owner-active",
+        "inspect-draining",
+        "takeover",
+        "inspect-blocked",
+        "remove-gate",
+        "@blocked"
+      ]
+    },
+    "timer-consumed-01": {
+      "before-fire": [
+        "@waiting",
+        "set-due",
+        "before-fire",
+        "kill-reap",
+        "inspect-wait",
+        "takeover",
+        "await-terminal",
+        "output",
+        "drain"
+      ],
+      "after-fire": [
+        "@waiting",
+        "set-due",
+        "after-fire",
+        "kill-reap",
+        "inspect-fired",
+        "takeover",
+        "check-fired-prefix",
+        "output",
+        "drain"
+      ]
+    },
+    "stale-owner-01": {
+      "takeover-first": ["@stale"],
+      "fire-first": [
+        "@waiting",
+        "pause-takeover",
+        "set-due",
+        "after-fire",
+        "ack-winner",
+        "resume-takeover",
+        "ack-takeover",
+        "resume-old",
+        "stale-exit",
+        "check-fired-prefix",
+        "output",
+        "drain"
+      ],
+      "delayed-reporter": [
+        "@held",
+        "takeover",
+        "ack-winner",
+        "inspect-blocked",
+        "remove-gate",
+        "confirm-finish",
+        "stale-exit",
+        "@blocked"
+      ],
+      "stale-attempt": ["@stale-binding"],
+      "stale-generation": ["@stale-binding"],
+      "stale-fence": ["@stale-binding"]
+    },
+    "pre-start-01": {
+      "prepare": [
+        "@ready",
+        "worker",
+        "fail-prepare",
+        "io-exit",
+        "inspect-ready"
+      ],
+      "substitution": [
+        "@ready",
+        "worker",
+        "substitute-handler",
+        "integrity-exit",
+        "restore-handler",
+        "inspect-ready"
+      ],
+      "claimed": [
+        "@ready",
+        "worker",
+        "after-claim",
+        "kill-reap",
+        "inspect-claimed",
+        "takeover",
+        "check-requeue",
+        "wait-committed",
+        "drain"
+      ]
+    },
+    "lost-start-01": {
+      "before-release": [
+        "@ready",
+        "worker",
+        "before-release",
+        "kill-reap",
+        "confirm-exit",
+        "@recover",
+        "@blocked"
+      ],
+      "before-delivery": [
+        "@ready",
+        "worker",
+        "before-delivery",
+        "@interrupted",
+        "@recover",
+        "@blocked"
+      ],
+      "mid-header": [
+        "@ready",
+        "worker",
+        "mid-header",
+        "@interrupted",
+        "@recover",
+        "@blocked"
+      ]
+    },
+    "guard-01": {
+      "owner-finish": [
+        "@held",
+        "kill-reap",
+        "remove-gate",
+        "confirm-finish",
+        "@recover",
+        "@blocked"
+      ],
+      "owner-stuck": [
+        "@helper",
+        "kill-reap",
+        "watchdog",
+        "confirm-exit",
+        "@recover",
+        "remove-gate",
+        "@blocked"
+      ],
+      "live-watchdog": [
+        "@helper",
+        "watchdog",
+        "confirm-exit",
+        "inspect-blocked",
+        "remove-gate",
+        "@blocked"
+      ],
+      "owner-exit-unconfirmed": [
+        "@helper",
+        "withhold-exit",
+        "kill-reap",
+        "remove-gate",
+        "confirm-finish",
+        "@recover",
+        "@blocked"
+      ],
+      "live-exit-unconfirmed": [
+        "@helper",
+        "withhold-exit",
+        "remove-gate",
+        "confirm-finish",
+        "inspect-blocked",
+        "@blocked"
+      ]
+    }
+  }
+}

@@ -32,9 +32,29 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - name: Route Node behavior against the PR merge base
+      - name: Route the merge-base diff with the base branch guard
         if: github.event_name == 'pull_request'
-        run: node scripts/layout/node-routing.js
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          guard=scripts/layout/node-routing.js
+          policy=$BASE_SHA
+          existing=$(git ls-tree "$policy" -- "$guard" .github/workflows/portable-contract.yml)
+          if [[ -z "$existing" ]]; then
+            echo 'Introducing the guard and workflow together; review both manually.'
+            policy=$CANDIDATE_SHA
+          fi
+          # Keep the guard and its parser outside the candidate's module tree.
+          work=$(mktemp -d "$RUNNER_TEMP/node-review.XXXXXXXX")
+          git show "$policy:$guard" > "$work/route.mjs"
+          git show "$policy:package-lock.json" > "$work/pins.json"
+          (
+            cd "$work"
+            parser=$(node -p "require('./pins.json').packages['node_modules/typescript'].version")
+            npm install --prefix . --ignore-scripts --no-audit --no-fund "typescript@$parser"
+          )
+          node "$work/route.mjs"
       - name: Install pinned npm
         working-directory: ${{ runner.temp }}
         run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
