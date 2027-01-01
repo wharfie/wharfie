@@ -38,7 +38,7 @@ priv fn read_receipt(h: Handle) -> codec.Value needs { Os } fails { stage.Error 
     codec.decode(bytes) ?? fail invalid()
 }
 
-priv fn inspect(mut h: Handle, mut report: Report) needs { Os } fails { stage.Error } {
+priv fn inspect(mut h: Handle, mut report: Report) needs { Os, stage.Files } fails { stage.Error } {
     let facts = read_receipt(h)?
     let exit = Exit {
         leader_status: status_of(facts)?, stdout_ended: flag(facts, "ended")?,
@@ -48,7 +48,7 @@ priv fn inspect(mut h: Handle, mut report: Report) needs { Os } fails { stage.Er
     report.facts = facts.clone()
     let data = read_file(h.frames, MAX_TRANSCRIPT + 1)?
     let digest = text(facts, "sha256")?
-    if codec.sha256_hex(data) != digest { fail invalid() }
+    if codec.sha256_hex(data) != digest || !linked(h.spool, h.name, h.dir, h.frames) { fail invalid() }
     h.removable = report.owner.complete && flag(facts, "cleaned")?
     report.bytes = move data
     if !report.owner.timely || report.owner.status != 0 || report.owner.adopted != 0 ||
@@ -66,7 +66,7 @@ priv fn inspect(mut h: Handle, mut report: Report) needs { Os } fails { stage.Er
 
 /// Always reap, including failed or ambiguous one-shot writes. No writer
 /// lock may span this call. A report without verified evidence cannot settle.
-pub fn collect(mut h: Handle) -> Report needs { Os } {
+pub fn collect(mut h: Handle) -> Report needs { Os, stage.Files } {
     let report = Report {
         owner: Reaps { pid: h.pid }, facts: .Null, bytes: [], verified: .None,
         observed: Exit { leader_status: -1, stdout_ended: false, reporter_stopped: false, group_exited: false }
@@ -83,12 +83,18 @@ priv fn removed(rc: i32) -> bool { rc == 0 || rc == -2 }
 
 /// Abort an unreleased preparation, or remove a confirmed attempt's transient
 /// transcript after commit and capture. Unconfirmed cleanup preserves files.
-pub fn cleanup(mut h: Handle) -> bool needs { Os } {
+pub fn cleanup(mut h: Handle) -> bool needs { Os, stage.Files } {
     if h.owner != Os.getpid() { return false }
     if h.pid > 1 && !h.joined { let _ = collect(mut h) }
     let ok = true
     if h.removable {
-        if h.dir >= 0 {
+        if h.frames >= 0 && !linked(h.spool, h.name, h.dir, h.frames) {
+            // The guard normally removes the entire directory on abort.
+            // Never unlink a replacement from the owner's cleanup path.
+            let current = Os.open(h.spool, "${h.name}\u{0}", DIRECTORY, 0)
+            ok = h.released == 0 && current == -2
+            close(current)
+        } else if h.frames >= 0 {
             ok = removed(Os.unlink(h.dir, "scratch\u{0}", 512)) &&
                 removed(Os.unlink(h.dir, "frames\u{0}", 0))
         }

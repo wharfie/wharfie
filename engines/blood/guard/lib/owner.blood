@@ -117,7 +117,11 @@ priv fn setup(mut h: Handle, spool: str, config: Settings) needs { Os, stage.Fil
     h.dir = Os.open(h.spool, "${h.name}\u{0}", DIRECTORY, 0)
     if !private_dir(h.dir) { fail io() }
     h.frames = Os.open(h.dir, "frames\u{0}", 0xa00c2, 384) // RDWR | EXCL | CREAT | NOFOLLOW | CLOEXEC
-    if h.frames < 0 || Os.fsync(h.dir) != 0 || Os.fsync(h.spool) != 0 { fail io() }
+    // A host without usable user xattrs cannot retain exit evidence. Probe
+    // the receipt's full capacity on this inode before declaring readiness.
+    if h.frames < 0 || Os.attach(h.frames, c"user.wharfie.guard", std.bytes.Bytes.zeroed(2048), 1) != 0 ||
+        Os.detach(h.frames, c"user.wharfie.guard") != 0 || Os.fsync(h.frames) != 0 ||
+        Os.fsync(h.dir) != 0 || Os.fsync(h.spool) != 0 { fail io() }
     let payload = stage.recheck(h.app)?
     let image = Os.memfd(c"activity", 3)
     defer { close(image) }
@@ -164,7 +168,7 @@ priv fn ready(h: Handle) -> bool needs { Os } {
 /// Recheck after the prepared barrier and immediately before claim.
 pub fn check(h: Handle) needs { Os, stage.Files } fails { stage.Error } {
     let _ = stage.recheck(h.app)?
-    if !ready(h) { fail io() }
+    if !linked(h.spool, h.name, h.dir, h.frames) || !ready(h) { fail io() }
 }
 
 /// Supply the exact durable STARTED value off-channel. No app execution or

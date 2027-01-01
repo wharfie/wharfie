@@ -64,14 +64,15 @@ pub fn await_cut(h: Handle) -> bool needs { Os } {
 
 /// Only after the matching durable commit. Reread the original inode, bound
 /// before allocation, with its own prefix lengths and observed guard digest.
-pub fn capture(mut h: Handle) -> Vec<u8> needs { Os } fails { stage.Error } {
+pub fn capture(mut h: Handle) -> Vec<u8> needs { Os, stage.Files } fails { stage.Error } {
     if h.owner != Os.getpid() || !h.joined || h.digest.len() != 64 { fail invalid() }
     let digest = h.digest.clone()
     h.digest = ""
     let raw = read_file(h.frames, 2097160)?
     let pos = 4 + length(raw, 0)?
     let size = length(raw, pos)?
-    if pos + 4 + size != raw.len() || codec.sha256_hex(raw) != digest { fail invalid() }
+    if pos + 4 + size != raw.len() || codec.sha256_hex(raw) != digest ||
+        !linked(h.spool, h.name, h.dir, h.frames) { fail invalid() }
     let terminal = codec.decode(raw[pos+4..raw.len()]) ?? fail invalid()
     if text(terminal, "type")? != "completed" { fail invalid() }
     raw

@@ -58,6 +58,8 @@ priv fn activity(options: Launch, scratch: i32, input: i32, output: i32, end: i6
 priv fn record(p: Pump, r: Reaps, token: Token, start: [u8], end: i64, cleaned: bool) -> u8 needs { Os } {
     let group = r.timely && confirms(token)
     let eof = r.timely && p.eof_at > 0 && p.eof_at < end
+    let gone = p.group_at > 0
+    let ended = p.eof_at > 0
     let eligible = group && cleaned && eof && r.status == 0 && r.adopted == 0 &&
         p.sent == start.len() && p.rejected == 0 && !p.forced && !p.truncated &&
         p.exit_at > 0 && p.exit_at < token.since + EXERCISE &&
@@ -72,7 +74,8 @@ priv fn record(p: Pump, r: Reaps, token: Token, start: [u8], end: i64, cleaned: 
     // Exact monotonic nanoseconds can exceed the portable safe integer range.
     facts.push(",\"released\":\"${token.since}\",\"exit\":\"${p.exit_at}\",\"eof\":\"${p.eof_at}\",\"rejected\":\"${p.rejected}\"")
     facts.push(",\"term\":\"${p.term_at}\",\"termResult\":${p.term_rc},\"kill\":\"${p.kill_at}\",\"killResult\":${p.kill_rc}")
-    facts.push(",\"groupExited\":${r.timely},\"stdoutEnded\":$eof")
+    facts.push(",\"groupAt\":\"${p.group_at}\",\"shutdownBy\":\"$end\"")
+    facts.push(",\"groupExited\":$gone,\"stdoutEnded\":$ended")
     facts.push(",\"adopted\":${r.adopted},\"killed\":${r.killed},\"signalled\":${r.signalled},\"sweep\":${r.extra}")
     facts.push(",\"empty\":${r.complete},\"group\":$group,\"ended\":$eof,\"forced\":${p.forced},\"cleaned\":$cleaned")
     facts.push(",\"truncated\":${p.truncated},\"eligible\":$eligible,\"sha256\":\"$digest\"}")
@@ -132,14 +135,16 @@ priv fn guard_main(options: Launch) -> u8 needs { Os, stage.Files } {
         Os.fcntl(writer, 4, 2048) != 0 || Os.fcntl(reader, 4, 2048) != 0 ||
         Os.mkdir(DIR, "scratch\u{0}", 448) != 0 { return 108 }
     let scratch = Os.open(DIR, "scratch\u{0}", DIRECTORY, 0)
-    if !private_dir(scratch) || !before(options.until) || Os.write(PROOF, "R") != 1 { return 109 }
+    if !private_dir(scratch) || !linked(SPOOL, options.name, DIR, FRAMES) ||
+        !before(options.until) || Os.write(PROOF, "R") != 1 { return 109 }
     let result = try receive_token(options.until)
     if result is .Ok(token) {
         if token.since <= 0 || token.since >= options.until || token.since > Os.now() { return 110 }
         return supervise(options, scratch, input, writer, reader, output, token)
     }
     // EOF before release, including owner death after CLAIMED or STARTED.
-    if Os.unlink(DIR, "scratch\u{0}", 512) != 0 || Os.unlink(DIR, "frames\u{0}", 0) != 0 ||
+    if !linked(SPOOL, options.name, DIR, FRAMES) ||
+        Os.unlink(DIR, "scratch\u{0}", 512) != 0 || Os.unlink(DIR, "frames\u{0}", 0) != 0 ||
         Os.unlink(SPOOL, "${options.name}\u{0}", 512) != 0 { return 110 }
     0
 }

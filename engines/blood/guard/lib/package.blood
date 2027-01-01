@@ -4,7 +4,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "wf_guard_*", "closedir", "close", "close_range", "dup2", "fchdir", "fchmod",
-            "fdopendir", "fork", "fsync", "getpgid", "getpid", "getppid", "lseek",
+            "fdopendir", "fork", "fremovexattr", "fsync", "getpgid", "getpid", "lseek",
             "memfd_create", "setpgid", "setsid", "umask", "usleep", "_exit"
         ]
         linux: Link { c_sources: ["linux.c"] }

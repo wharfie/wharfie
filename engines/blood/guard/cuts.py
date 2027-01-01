@@ -88,6 +88,17 @@ def before(options, cut, action):
                 obs.wait(lambda: guard in obs.exits, until())
                 obs.unpark(cmd.proc.pid)
                 finished(cmd, 8, True)
+            elif action == "replace-frames":
+                path, = t.root.glob("*/frames")
+                path.unlink()
+                path.write_bytes(b"foreign")
+                path.chmod(0o600)
+                obs.unpark(cmd.proc.pid)
+                finished(cmd, 8, True)
+                require(not cmd.release.entered and not obs.apps and path.read_bytes() == b"foreign"
+                        and not any(p.stat().st_size for p in t.witness.iterdir()), "changed-source")
+                print("prepared/replace-frames: no start, replacement untouched", flush=True)
+                return
             else:
                 original = t.stage / "handler"
                 saved = t.base / "saved"
@@ -199,6 +210,12 @@ def completion(options, name):
         else:
             killed(cmd)
             require({app.parent, app.pid} <= obs.live, "guard-survival")
+        # Guard cleanup must stay within the pinned scratch, including when
+        # the dead caller can never help. Exercise real nested data and links.
+        nested = app.scratch / "child"
+        nested.mkdir()
+        (nested / "private").write_bytes(b"scratch")
+        (nested / "outside").symlink_to(t.witness)
         (t.witness / "hold-entry").unlink()
         obs.wait(lambda: app.parent in obs.exits, until(), "reporter-exit")
         obs.stopped(app, 0)
@@ -218,7 +235,7 @@ def completion(options, name):
         facts = evidence(fd, raw, len(raw)-len(reply))
         cmd.release.confirm(app, facts)
         require(facts["group"] == facts["eligible"] == (not withheld) and facts["ended"] and facts["groupExited"]
-                and facts["empty"] and facts["status"] == obs.exits[app.parent] == 0
+                and facts["stdoutEnded"] and facts["empty"] and facts["status"] == obs.exits[app.parent] == 0
                 and facts["cleaned"] and not app.scratch.exists()
                 and os.fstat(fd).st_nlink == int(not live), "guard-facts")
         print(f"{name}: physical exit 0, EOF, reaped, retained={not live}, confirmation={not withheld}", flush=True)
@@ -247,7 +264,8 @@ def watchdog(options, live):
         facts = evidence(fd, raw, len(raw))
         cmd.release.confirm(app, facts)
         require(not facts["eligible"] and facts["forced"] and facts["status"] == 9
-                and facts["empty"] and facts["group"] and facts["cleaned"]
+                and facts["empty"] and facts["group"] and facts["groupExited"] and facts["cleaned"]
+                and int(facts["groupAt"]) < int(facts["shutdownBy"]) == cmd.release.since+65_000_000_000
                 and facts["killed"] == facts["adopted"] == 1 and not app.scratch.exists(),
                 "watchdog-facts")
         for member in [app, child]:
@@ -269,6 +287,7 @@ def controls(root):
         require(label not in plain.program.read_bytes(), "unexpected-control")
     refusal(plain)
     for cut, action in [("abort", "caller"), ("prepared", "guard"), ("prepared", "replace"),
+                        ("prepared", "replace-frames"),
                         ("claimed", "owner"), ("started", "owner"), ("started", "replace"),
                         ("bound", "owner"), ("bound", "immutable")]:
         before(observed, cut, action)

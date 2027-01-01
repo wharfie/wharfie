@@ -14,6 +14,7 @@ priv struct Pump {
     terminal_end: i64 = 0
     exit_at: i64 = 0
     eof_at: i64 = 0
+    group_at: i64 = 0
     rejected: i64 = 0
     term_at: i64 = 0
     term_rc: i32 = 0
@@ -184,10 +185,14 @@ priv fn finish(pid: i32, reader: i32, end: i64, deadline: i64, mut p: Pump) -> R
         if r.complete && p.eof_at != 0 { break }
         if !more { pause() }
     }
-    r.timely = r.complete && r.status >= 0 && Os.signal(-pid, 0) == -3 && before(reap_end)
+    if r.complete && r.status >= 0 && Os.signal(-pid, 0) == -3 { p.group_at = Os.now() }
+    r.timely = p.group_at > 0 && p.group_at < reap_end
     if !r.timely {
         r.extra = true
         sweep(mut r, end, true)
+        if p.group_at == 0 && r.complete && r.status >= 0 && Os.signal(-pid, 0) == -3 {
+            p.group_at = Os.now()
+        }
     }
     // A failed proof cannot authorize any new parsing, but preserve queued
     // bytes even when a previously live direct child closed in the sweep.

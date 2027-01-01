@@ -60,7 +60,7 @@ priv fn control(app: stage.Stage, start: codec.Value) -> Control needs { guard.O
     Control { fd, key: move key }
 }
 
-priv fn exchange(ctrl: Control, mut h: guard.Handle) needs { guard.Os, std.sys.Clock } fails { stage.Error } {
+priv fn exchange(ctrl: Control, mut h: guard.Handle) needs { guard.Os, stage.Files, std.sys.Clock } fails { stage.Error } {
     let end = guard.Os.now() + 10000000000
     let raw = guard.capture(mut h)?
     if !(try guard.capture(mut h)).is_err() { fail refused() }

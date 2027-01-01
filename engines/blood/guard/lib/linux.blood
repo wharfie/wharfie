@@ -22,6 +22,7 @@ pub extern service Os {
     fn link(path: std.ffi.CStr, mut dst: [u8]) -> i64 = "wf_guard_link"
     fn attach(fd: i32, key: std.ffi.CStr, data: [u8], flags: i32) -> i32 = "wf_guard_attach"
     fn attr(fd: i32, key: std.ffi.CStr, mut dst: [u8]) -> i64 = "wf_guard_attr"
+    fn detach(fd: i32, key: std.ffi.CStr) -> i32 = "fremovexattr"
     fn fsync(fd: i32) -> i32 = "fsync"
     fn close(fd: i32) -> i32 = "close"
     fn close_range(first: u32, last: u32, flags: i32) -> i32 = "close_range"
@@ -38,7 +39,6 @@ pub extern service Os {
     fn fork() -> i32 = "fork"
     fn setsid() -> i32 = "setsid"
     fn getpid() -> i32 = "getpid"
-    fn getppid() -> i32 = "getppid"
     fn setpgid(pid: i32, group: i32) -> i32 = "setpgid"
     fn getpgid(pid: i32) -> i32 = "getpgid"
     fn argv0() -> Option<std.ffi.CStr> = "wf_guard_argv0"
@@ -101,17 +101,41 @@ priv fn read_file(fd: i32, limit: u64) -> Vec<u8> needs { Os } fails { stage.Err
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn private_dir(fd: i32) -> bool needs { stage.Files } {
+priv struct Inode { dev: u64, ino: u64 }
+
+priv fn private_inode(fd: i32, mode: u32) -> Inode needs { stage.Files } fails { stage.Error } {
     let dev: u64 = 0
     let ino: u64 = 0
     let uid: u32 = 0
-    let mode: u32 = 0
+    let actual: u32 = 0
     let size: u64 = 0
     let links: u64 = 0
     let sec: i64 = 0
     let ns: i64 = 0
-    fd >= 0 && stage.Files.stat(fd, mut dev, mut ino, mut size, mut mode, mut uid,
-        mut links, mut sec, mut ns) == 0 && mode == 0x41c0 && uid == stage.Files.uid() && links > 0
+    if fd < 0 || stage.Files.stat(fd, mut dev, mut ino, mut size, mut actual, mut uid,
+        mut links, mut sec, mut ns) != 0 || actual != mode || uid != stage.Files.uid() ||
+        links == 0 || (mode == 0x8180 && links != 1) { fail io() }
+    Inode { dev, ino }
+}
+
+priv fn private_dir(fd: i32) -> bool needs { stage.Files } {
+    !(try private_inode(fd, 0x41c0)).is_err()
+}
+
+priv fn same_inode(fd: i32, other: i32, mode: u32) -> bool needs { stage.Files } {
+    let a = private_inode(fd, mode) ?? return false
+    let b = private_inode(other, mode) ?? return false
+    a.dev == b.dev && a.ino == b.ino
+}
+
+// A held descriptor alone does not establish a linked, private source.
+priv fn linked(parent: i32, name: str, dir: i32, frames: i32) -> bool needs { Os, stage.Files } {
+    let current = Os.open(parent, "$name\u{0}", DIRECTORY, 0)
+    defer { close(current) }
+    if !same_inode(dir, current, 0x41c0) { return false }
+    let file = stage.Files.lookup(current, c"frames")
+    defer { close(file) }
+    same_inode(frames, file, 0x8180)
 }
 
 // Only after observed group exit. Never follow an application-created link.

@@ -113,12 +113,37 @@ def pending(options, dead):
         raw = journal(t, start, app, expected)
         facts = evidence(files.match(app, raw, retained="unconfirmed"), raw, len(raw)-len(expected))
         require(facts["killResult"] == -22 and facts["sweep"] and facts["empty"]
-                and facts["signalled"] >= 1 and facts["adopted"] == facts["killed"] == 1
+                and facts["groupExited"] and facts["stdoutEnded"]
+                and facts["signalled"] == facts["adopted"] == facts["killed"] == 1
                 and not any(facts[k] for k in ("eligible", "group", "ended", "cleaned"))
                 and obs.exits[helper.pid] == -9 and app.scratch.is_dir()
                 and obs.exit_times[app.parent] <= obs.first_write[app.pid]+5, "pending-sweep")
         print(f"pending-helper: owner-dead={dead}, EINVAL, guard directly killed and reaped helper, "
               "scratch retained, unconfirmed", flush=True)
+
+
+def missing_eof(options):
+    # One external reference holds stdout open beyond leader and group exit.
+    # Release it only after checking that the guard completed without proof.
+    with trial(options, "missing-eof") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        cmd, app = hold(t, start, helper=False, audit=files, argv=["ordinary"])
+        other = os.open(f"/proc/{app.pid}/fd/1", os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            (t.witness / "hold-entry").unlink()
+            require(blocked(cmd)[:5] == [0, 0, 0, 0, True], "lost-eof")
+            obs.stopped(app, 0)
+            reply = ordinary(t, start)
+            raw = journal(t, start, app, reply)
+            facts = evidence(files.match(app, raw, retained="missing-eof"), raw, len(raw)-len(reply))
+            require(facts["groupExited"] and facts["empty"] and int(facts["eof"]) == 0
+                    and not any(facts[k] for k in ("eligible", "stdoutEnded", "ended"))
+                    and obs.exit_times[app.parent] <= obs.exit_times[app.pid]+5, "eof-proof")
+        finally:
+            os.close(other)
+        obs.ordinary_output(app, reply)
+        print("missing EOF: valid terminal, exit 0 and group gone; retained without proof", flush=True)
 
 
 def delayed(options, name):
@@ -134,7 +159,7 @@ def delayed(options, name):
             obs.expect_stdout("activity", reply)
         selected = []
         call = {"late-guard": 61, "late-empty": 61, "late-group": 62, "late-exit": 247,
-                "changed-bytes": 61, "changed-facts": 61}[name]
+                "changed-bytes": 61, "changed-facts": 61, "changed-inode": 61}[name]
 
         def stop(pid, number, args):
             if selected:
@@ -177,6 +202,12 @@ def delayed(options, name):
             if name == "changed-bytes":
                 with path.open("r+b") as f:
                     f.truncate(1)
+            elif name == "changed-inode":
+                original = path.with_name("other")
+                path.rename(original)
+                path.write_bytes(original.read_bytes())
+                path.chmod(0o600)
+                os.setxattr(path, "user.wharfie.guard", os.getxattr(original, "user.wharfie.guard"))
             else:
                 os.setxattr(path, "user.wharfie.guard", b"{}")
         else:
@@ -192,13 +223,17 @@ def delayed(options, name):
             obs.ordinary_output(app, reply)
         if name.startswith("changed-"):
             require(path.exists(), "changed-retention")
+            if name == "changed-inode":
+                require(original.read_bytes() == path.read_bytes() and not original.samefile(path),
+                        "replacement-unlink")
         else:
             raw = frame(canonical(start))+reply
             facts = evidence(files.match(app, raw), raw, len(raw)-len(reply))
             if name in ("late-guard", "late-empty"):
                 require(not timely and facts["eligible"] and facts["group"], "late-acceptance")
             elif name == "late-group":
-                require(not facts["eligible"] and not facts["group"] and facts["sweep"]
+                require(facts["groupExited"] and facts["stdoutEnded"] and not facts["eligible"]
+                        and not facts["group"] and facts["sweep"]
                         and app.scratch.is_dir(), "late-group-acceptance")
             else:
                 require(not facts["eligible"] and int(facts["rejected"]) > 0, "late-zero-acceptance")
@@ -208,8 +243,9 @@ def delayed(options, name):
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     regular = config(root, "probe")
-    for name in ["late-empty", "changed-bytes", "changed-facts", "late-group"]:
+    for name in ["late-empty", "changed-bytes", "changed-facts", "changed-inode", "late-group"]:
         delayed(regular, name)
+    missing_eof(regular)
     delayed(config(root, "probe", "late"), "late-exit")
     adopted(regular, "guard-death")
     short = config(root, "wait")
