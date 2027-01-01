@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(dirname "$(realpath "$0")")
+llvm=$(readlink "$dir/llvm")
+if [[ ${0##*/} == ld.lld ]]; then
+  # Blood's response is one plain token per line. Pass exactly the recorded
+  # tokens, never a second, potentially different expansion by the linker.
+  if [[ $# == 1 && ( $1 == --version || $1 == -v ) ]]; then exec "$llvm/ld.lld" "$@"; fi
+  args=()
+  for arg in "$@"; do
+    if [[ $arg == @* ]]; then
+      mapfile -t lines <"${arg#@}"
+      args+=("${lines[@]}")
+    else
+      args+=("$arg")
+    fi
+  done
+  set -- "${args[@]}" "-Map=$dir/link.map" "--reproduce=$dir/link.tar"
+  for arg in "$@"; do
+    [[ $arg =~ ^[a-zA-Z0-9_./=+-]+$ ]] || exit 1
+    if [[ $arg == --symbol-ordering-file=* ]]; then
+      sha256sum "${arg#*=}" >"$dir/order"
+    fi
+  done
+  set -C
+  printf '%s\n' "$@" >"$dir/link.args"
+  exec "$llvm/ld.lld" "$@"
+fi
+id=$BASHPID
+for arg in "$@"; do [[ $arg != @* && $arg != *$'\n'* ]] || exit 1; done
+printf '%s\n' "$@" >"$dir/argv.$id"
+if [[ $1 == -c ]]; then
+  # Fingerprint the actual source and output before Blood publishes the
+  # temporary -o path into its cache and deletes the scratch directory.
+  [[ ${@: -4:1} == -o && ${@: -2:1} == -- ]]
+  "$llvm/clang" "$@"
+  sha256sum "${@: -1}" "${@: -3:1}" >"$dir/compiled.$id"
+  exit
+fi
+exec "$llvm/clang" "$@"

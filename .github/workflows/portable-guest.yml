@@ -1,0 +1,29 @@
+name: Portable guest
+
+on:
+  pull_request:
+    branches: ['master']
+  push:
+    branches: ['master']
+
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    name: Offline guest v1
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record commit and guest fixture tree
+        run: git rev-parse HEAD HEAD:conformance/v1/guest
+      - name: Positive transcripts
+        run: python3 -BES conformance/v1/guest/test_guest.py -v Positive
+      - name: Guest refusals and loss schedules
+        run: python3 -BES conformance/v1/guest/test_guest.py -v Refusals
+      - name: Reject faulty replies by name
+        run: python3 -BES conformance/v1/guest/test_guest.py -v Mutants
