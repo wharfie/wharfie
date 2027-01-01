@@ -41,6 +41,8 @@ priv struct Attempt {
     cleanup_helper_status: i32 = -1
     cleanup_complete: bool = false
     cleanup_pending: bool = false
+    cleanup_target: i32 = 0
+    cleanup_signal_mono: i64 = 0
     empty: bool = false
     failed: bool = false
 }
@@ -177,7 +179,7 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
         while Os.ms(1) < end { pause() }
     }
     // Fault cut: an invalid signal on Linux leaves the real helper alive
-    // for a zero WNOHANG result and handoff to the live subreaper.
+    // for a zero WNOHANG result and direct-child cleanup by this guard.
     let sig: i32 = if exists(c"fail-group-kill") { 65 } else { 9 }
     a.killed = Os.ms(0)
     a.kill_result = Os.signal(-pid, sig)
@@ -234,10 +236,10 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
     wire.ended = zero && a.empty && within_budget(a.drain_mono, a.drained_mono, 2000)
 }
 
-// Never delegate a waitable zombie to an owner that can vanish at any
-// instruction. Bound even EINTR by call count; no waiting, signalling a
-// released group number, or turning a late status into exit proof.
-priv fn cleanup_waitable(pid: i32, mut a: Attempt) needs { Os } {
+// The owner can vanish at any instruction. Reap waitable children and
+// reacquire live ones by direct parentage, never by the old group number.
+// Bound even EINTR by call count. This pass cannot establish exit proof.
+priv fn cleanup_children(pid: i32, mut a: Attempt) needs { Os } {
     let budget: i32 = 64
     while budget > 0 {
         budget -= 1
@@ -251,9 +253,16 @@ priv fn cleanup_waitable(pid: i32, mut a: Attempt) needs { Os } {
             a.cleanup_reaped += 1
             if child == pid { a.cleanup_status = status } else { a.cleanup_helper_status = status }
         } else if child == 0 {
-            a.cleanup_pending = true
-            stop_at(c"stop-cleanup", mut a)
-            break
+            if !a.cleanup_pending {
+                a.cleanup_pending = true
+                stop_at(c"stop-cleanup", mut a)
+            }
+            let current = first_child()
+            if live_child(current) && Os.signal(current, 9) == 0 {
+                a.cleanup_target = current
+                a.cleanup_signal_mono = Os.ms(1)
+            }
+            pause()
         } else if child != -4 {
             break
         }
@@ -272,6 +281,7 @@ priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } 
     info.push(" terminalAt=${wire.terminal_at} terminalMono=${wire.terminal_mono}")
     info.push(" term=${a.term} kill=${a.killed} status=${a.leader_status} reaped=${a.reaped} empty=${a.empty}")
     info.push(" killResult=${a.kill_result} cleanupComplete=${a.cleanup_complete} cleanupPending=${a.cleanup_pending}")
+    info.push(" cleanupTarget=${a.cleanup_target} cleanupSignalMono=${a.cleanup_signal_mono}")
     info.push(" reapMono=${a.reap_mono} drainMono=${a.drain_mono} drainedMono=${a.drained_mono}")
     info.push(" cleanupReaped=${a.cleanup_reaped} cleanupStatus=${a.cleanup_status} cleanupHelperStatus=${a.cleanup_helper_status}")
     info.push(" helperStatus=${a.helper_status} bytes=${wire.data.len()} reads=${wire.reads}")
@@ -313,7 +323,7 @@ priv fn supervise(control: i32, input: i32, writer: i32, proof: i32, deadline: i
     }
     run_group(pid, control, reader, mut a, mut wire)
     collect(pid, reader, mut a, mut wire)
-    if !a.empty { cleanup_waitable(pid, mut a) }
+    if !a.empty { cleanup_children(pid, mut a) }
     let _ = Os.close(reader)
     // An entire regular-file reply and exit can race the last control read.
     // Never infer a missing S from the child's transcript or exit code.

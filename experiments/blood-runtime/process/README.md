@@ -26,11 +26,14 @@ cd "$root/process"
 bash "$tools/build.sh" "$root" supervision.main "$root/supervisor"
 cd "$root"
 /usr/bin/python3 -I -B -u process/witness.py ./supervisor | tee trace.jsonl
+/usr/bin/python3 -I -B process/verify_trace.py < trace.jsonl
 ```
 
 Check the job conclusion and the trace together. Expect the checkout and
-executable hashes, then **70 cases**: 9 `ELIGIBLE`, 46 `BLOCKED`, 12 with the
-owner gone after release and 3 killed before release. Each passing case
+executable hashes, then **74 cases**: 9 `ELIGIBLE`, 49 `BLOCKED`, 13 with the
+owner gone after release and 3 killed before release. The
+[independent inventory](verify_trace.py) checks the saved trace's revision
+and exact case/outcome counts, including duplicates. Each passing case
 records PIDs and counts. `*Mono` times are monotonic milliseconds from
 the runner's clock; other timestamps are Unix milliseconds. `status` and
 `guardStatus` are raw `waitpid` statuses (9 means SIGKILL, 4352 means exit
@@ -68,13 +71,20 @@ physical journals stay in disposable test roots.
   force a stop and allow two seconds to reap. `guardWait` is the primary
   wait result (PID or zero on timeout); `guardSignalled` records the
   owner's signal attempt separately from `guardTimely`.
+- `guardRetryMono` starts the secondary wait. `guardSecondWait` records
+  its result (−1 when unused). If neither dedicated wait consumed the
+  guard, match its pinned PID in both subsequent `waitpid(-1)` passes.
+  `guardFallback` records the recovered PID and `guardFallbackCleanup`
+  identifies recovery in the extra pass. Keep the guard's raw status in
+  `guardStatus`; neither pass counts it as an adopted activity.
 - The single-attempt owner is a subreaper. Eligibility requires `ECHILD`
   with no adoptions and `checkedMono < adoptMono + 2000`. If the primary
   pass did not reach `ECHILD`, make up to 256 more nonblocking waits,
   pausing 2 ms on a live child. Recheck direct parentage with
   `waitid(WNOWAIT)` before each signal: killing the leader may expose a
-  newly adopted helper. `adopted` counts all reaps, `adoptKilled` counts
-  SIGKILL statuses and `adoptCleanup` counts reaps in this extra pass.
+  newly adopted helper. `adopted` counts descendant reaps, `adoptKilled`
+  counts their SIGKILL statuses and `adoptCleanup` counts descendant
+  reaps in this extra pass.
   `adoptComplete` records eventual `ECHILD`. Cleanup cannot restore
   eligibility.
 - [Guard](guard.blood): detach from the owner, give up its decision stream
@@ -98,7 +108,7 @@ physical journals stay in disposable test roots.
   `stopMono` cannot qualify, even with a valid terminal and status zero.
   On a forced stop send TERM, allow 100 ms, then KILL the group. On normal
   exit KILL remaining helpers too. Keep the leader unreaped through the last
-  signal. Sample `reapMono` just after that signal and `drainMono` after
+  group signal. Sample `reapMono` just after that attempt and `drainMono` after
   reaping and probing the group. `empty` requires the leader status,
   `ECHILD` and group absence **before** `reapMono + 2000`. A late group
   observation cannot authorize scratch removal or either proof byte.
@@ -108,24 +118,27 @@ physical journals stay in disposable test roots.
   EOF. A late read retains its bytes but cannot validate a late frame or
   establish EOF. With timely exit but late EOF, only `X` is possible.
   Neither budget extends `stopMono` or the frame acceptance window.
-  With the longest watchdog, the planned bounds total 30 + 0.1 + 2 + 2 =
-  34.1 seconds, inside the live owner's 40-second wait. The driver brackets
+  With the longest watchdog, the budgets through drain total 30 + 0.1 + 2 + 2 =
+  34.1 seconds. Cleanup adds at most 64 requested 2 ms pauses. The driver brackets
   injected stops on its own monotonic clock and records `finishedMono`
   after reaping the owner or orphan guard.
 - On unconfirmed exit a zero read or `EAGAIN` ends the drain without
-  declaring EOF. Before checking the owner channel again, sweep already
-  waitable children with at most 64 nonblocking `waitpid` calls including
-  retries. The fixture has a leader and at most one helper. This adds no
-  timed wait and sends no signals. `cleanupReaped`, `cleanupStatus` and
+  declaring EOF. Before checking the owner channel again, make up to 64
+  nonblocking `waitpid` calls including retries. Reap waitable children.
+  On zero, discover a fresh direct child, check `waitid(WNOWAIT)` before
+  sending SIGKILL, pause 2 ms and try again. Never reuse the old group
+  number. `cleanupTarget` and `cleanupSignalMono` identify the last
+  successful direct signal. `cleanupReaped`, `cleanupStatus` and
   `cleanupHelperStatus` record this sweep separately from `reaped`, `status`
   and `helperStatus` in the initial phase. `cleanupComplete` means the
-  sweep reached `ECHILD`; `cleanupPending` means `waitpid` returned zero.
+  sweep reached `ECHILD`; `cleanupPending` means `waitpid` returned zero
+  at least once. Both can be true.
   Both are false when the initial exit proof succeeded and no sweep ran.
   Even a complete sweep leaves `empty=false`, preserves scratch and emits
-  neither proof byte. A live owner can inherit children after guard death
-  **or** a normal guard return with incomplete cleanup, including a child
-  already signalled but not yet waitable. The sweep alone cannot guarantee
-  reaping such a child if the owner is gone.
+  neither proof byte. Guard cleanup runs with or without the owner.
+  A live owner can inherit children after guard death or exhaustion of
+  the bounded pass. The fixture has one leader and at most one helper;
+  a child that remains unkillable beyond the bound is outside this proof.
 - Save evidence before sending observations to the owner. Remove empty scratch
   only after confirming exit. `V` means valid fixture evidence; `X` means
   confirmed exit. Only a live owner with a successful `S`, both observations,
@@ -177,6 +190,8 @@ A production external command must reach the exact live owner.
 | `expired-launch`, `guard-first` | Expire between receipt and fork, or finish a file reply before `S`. Observe real `EPIPE` on `A` or `S`, reap, retain no `V` and report `BLOCKED`. |
 | `guard-before`, `guard-death` | Kill the guard before release or with a live leader and helper. Verify blocked settlement, adoption counts, retained scratch and no surviving descendants. |
 | `owner-cap` | Stop the guard with `SIGSTOP` before `S`. With only the owner's wait reduced from 40 s to 1.5 s, require `SIGKILL`, two adopted reaps, retained scratch and `BLOCKED`. |
+| `owner-cap-gap`, `owner-cap-sweep` | After the owner sends SIGKILL, stop it for 2.05 s across the secondary wait cutoff. Verify the guard is a zombie before and after the cutoff and the activity tree is still live. In the second case also stop before the first adoption poll for 2.05 s. Recover the guard PID and status 9 in the respective fallback pass, count only the two descendants, reach `ECHILD` and report `BLOCKED`. |
+| `owner-zombie` | Stop the owner before its first wait check. Allow a timely activity and guard exit, verify the guard zombie before 1.5 s, then resume past the cap. Require no signal, primary timeout, secondary guard status zero, `VX` and `BLOCKED`. |
 | `late-guard` | Stop the owner after its loop check but before `waitpid`. Only after 1.55 s allow the activity to reply. Observe a zombie guard before resuming the owner. Require intact frames, `VX`, status zero, no owner signal and `BLOCKED` at the 1.5 s cap. |
 | `adopt-gap` | Kill the guard. Stop the owner immediately after it kills the adopted leader. After 2.05 s verify the zombie and live helper are both its children. Require two SIGKILL reaps in the extra pass, `ECHILD`, no proof and `BLOCKED`. |
 | `late-owner-empty` | Stop the owner at `ECHILD` after a timely guard exit. Resume after 2.05 s. Even with `VX` and zero adoptions, require `BLOCKED`. |
@@ -202,7 +217,7 @@ A production external command must reach the exact live owner.
 | `reap-pipe`, `reap-file`, `reap-file-post` | Stop the guard for 2.05 s after the group signal; verify its zombie before `SIGCONT`. In `reap-file` pause another 1.5 s after the terminal header. Check `/proc` for the reader offset at the first body byte, then require `reapMono + 3550 <= terminalMono < drainMono + 2000`. In `reap-file-post` pause at `capping` after the body read. Require both frames byte for byte, one cleanup reap to `ECHILD`, zero owner adoptions, no EOF or proof, retained scratch and `BLOCKED`. |
 | `reap-owner` | Repeat the pipe timeout, reach `capping`, kill the owner and verify the zombie still belongs to the parked guard. Release `resume-cap`. Require exact output, one guard cleanup reap, no inherited activity, retained scratch and no owner proof or decision. |
 | `reap-cap` | Repeat with a helper and a two-second watchdog. Confirm both zombies at the stop. Retain both frames but reject the terminal observed after the original cutoff. Require cleanup statuses 0 and 9, no EOF or proof and `BLOCKED`. |
-| `pending-helper` | Inject signal 65 on Linux x64 to get a real `EINVAL` on the last group signal. After the two-second reap window, observe the live helper at the sweep's zero `waitpid` result. Require `cleanupPending=true`, `cleanupComplete=false`, retained frames and scratch, guard status zero, one owner SIGKILL reap, no proof and `BLOCKED`. This exercises handoff without relying on kernel SIGKILL latency. |
+| `pending-helper`, `pending-owner` | Inject signal 65 on Linux x64 for a real `EINVAL` on the last group signal. After the two-second reap window, stop the guard at the first zero `waitpid`. Verify the live helper still belongs to it. In the second case kill the owner and verify its death before resuming. Require a direct guard signal to that helper, cleanup status 9, `cleanupPending=true`, `cleanupComplete=true`, both frames intact, retained scratch and no proof. The live owner adopts zero and reports `BLOCKED`; the killed owner emits no decision. |
 | `late-group` | Stop after `ECHILD` but before the group probe for 2.05 s. Despite the clean initial reap and absent group, require exact output, no EOF or proof, retained scratch and `BLOCKED`. |
 | `late-read`, `late-eof` | With timely exit, stop for 2.05 s after the last positive pipe read or the zero file read, before accepting the result. Keep both frames exactly; only the second terminal was timely. Require no final EOF, `X` alone and `BLOCKED`. |
 | `late-pipe`, `late-file` | Let a zero-exit reply wait past expiry. Reject the late terminal or log respectively, retain the raw suffix (binary tail or entire terminal), and require `X` alone. |

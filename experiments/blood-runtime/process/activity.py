@@ -55,7 +55,7 @@ def send(kind, seq, **fields):
         while view:
             view = view[os.write(1, view):]
         time.sleep(.003)
-    if queued_reply or case in ("late-file", "sample-gap", "cancel-epipe", "late-guard", "late-owner-empty"):
+    if queued_reply or case in ("late-file", "sample-gap", "cancel-epipe", "late-guard", "late-owner-empty", "owner-zombie"):
         mark(f"sent-{seq}", header + data)
 
 
@@ -155,11 +155,13 @@ if case not in ("unacknowledged", "full-cancel"):
 mark("entry", str(due).encode())
 
 if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap", "reap-cap",
-            "guard-death", "owner-cap", "adopt-gap", "pending-helper", "ignored-chld", "cancel-epipe"):
+            "guard-death", "owner-cap", "owner-cap-gap", "owner-cap-sweep", "adopt-gap",
+            "pending-helper", "pending-owner", "ignored-chld", "cancel-epipe"):
     if case == "cancel-epipe":
         os.close(0)
     start_helper()
-    if case not in ("leftover", "unknown", "unknown-group", "ignored-chld", "cancel-epipe", "reap-cap", "pending-helper"):
+    if case not in ("leftover", "unknown", "unknown-group", "ignored-chld", "cancel-epipe", "reap-cap",
+                    "pending-helper", "pending-owner"):
         time.sleep(60)
         sys.exit(1)
 
