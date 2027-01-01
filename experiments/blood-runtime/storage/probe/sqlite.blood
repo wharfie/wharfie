@@ -93,8 +93,10 @@ priv fn text(db: Db, sql: std.ffi.CStr) -> str needs { Sql } fails { Failure } {
     assert Sql.kind(s, 0) == 3
     let p = Sql.text(s, 0) ?? fail Failure { op: "null text", code: Sql.error(db) }
     let value = p.to_str() ?? fail Failure { op: "invalid text", code: -1 }
+    let owned = std.bytes.Bytes.new()
+    owned.push_str(value)
     assert Sql.step(s) == DONE
-    value
+    owned.to_str() ?? fail Failure { op: "text copy", code: -1 }
 }
 
 priv fn configure(db: Db, flags: i32) needs { Sql } fails { Failure } {

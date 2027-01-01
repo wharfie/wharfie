@@ -6,7 +6,8 @@ source "$here/lock.sh"
 root=${1:?pass the installation directory}
 entry=${2:?pass the qualified Blood entry}
 out=${3:?pass the executable path}
-if ! bash "$here/receipt.sh" "$root" | cmp -s "$root/verified" -; then
+if ! env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$root/home" bash "$here/receipt.sh" "$root" |
+    cmp -s "$root/verified" -; then
   echo 'Refusing an incomplete, changed or stale Blood installation' >&2
   exit 1
 fi

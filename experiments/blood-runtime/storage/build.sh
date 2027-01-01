@@ -4,38 +4,28 @@ export LC_ALL=C
 here=$(dirname "$(realpath "$0")")
 source "$here/../toolchain/lock.sh"
 root=${1:?pass a verified installation directory}
-mkdir "$root/storage"
-cp "$here"/probe/* "$root/storage/"
-cd "$root/storage"
-
-sha3() {
-  local actual
-  actual=$(openssl dgst -sha3-256 -r "$1" | cut -d' ' -f1)
-  echo "SHA3-256 $actual $1"
-  [[ $actual = "$2" ]]
-}
-
+cd "$root"
 curl --fail --silent --show-error --location --proto '=https' --retry 3 \
-  --max-time 120 "$sqlite_url" -o ../sqlite.zip
-sha3 ../sqlite.zip "$sqlite_zip_sha3"
-unzip -p ../sqlite.zip '*/sqlite3.c' >sqlite3.c
-unzip -p ../sqlite.zip '*/sqlite3.h' >sqlite3.h
-sha3 sqlite3.c "$sqlite_c_sha3"
+  --max-time 120 "$sqlite_url" -o sqlite.zip
+bash "$here/../toolchain/unpack.sh" sqlite
+cd storage
+cp "$here"/probe/*.{blood,c} .
+openssl dgst -sha3-256 -r sqlite3.c | grep -F "$sqlite_c_sha3 "
 grep -F "$sqlite_source_id" sqlite3.h
+sha256sum sqlite3.c sqlite3.h >../amalgamation
 # Even the smoke build's private cache and home are absent from this build.
 mv "$root/cache" "$root/smoke-cache"
 mv "$root/home" "$root/smoke-home"
 mkdir "$root/cache" "$root/home"
 /usr/bin/time -f 'storage build: %e s, peak %M KiB' \
   bash "$here/../toolchain/build.sh" "$root" storage.main "$root/host" --trace
+sha256sum --check ../amalgamation
 cd "$root"
 stat -c '%n: %s bytes' host
-sha256sum sqlite.zip storage/*.{blood,c,h} host | tee -a digests
+cmp "$here/probe/bridge.c" storage/bridge.c
 bash "$here/../toolchain/inspect.sh" host
+sha256sum sqlite.zip storage/*.{blood,c,h} host.trace/recipe host | tee -a digests
 if grep -E -- '-lsqlite3|libsqlite3\.(a|so)' host.trace/link.{args,map}; then exit 1; fi
-for src in sqlite3.c bridge.c; do
-  grep -Fxq -- "$root/storage/$src" host.trace/argv.*
-done
 for name in sqlite3_open_v2 sqlite3_step sqlite3_backup_step probe_{open,prepare,bind,copy}; do
   grep -E " [Tt] $name\$" host.trace/symbols
   grep -E "[[:space:]]$name\$" host.trace/link.map

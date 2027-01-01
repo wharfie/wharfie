@@ -23,10 +23,10 @@ priv fn run(cmd: str) needs { Sql, std.sys.Stdio, std.sys.Clock } fails { Failur
             let wait = scalar(db, c"PRAGMA busy_timeout")?
             std.sys.Stdio.write_out("journal=$mode synchronous=$sync busy_ms=$wait\n")?
         }
-        "before-a" => race(db, 11, true)?
-        "before-b" => race(db, 22, true)?
-        "after-a" => race(db, 11, false)?
-        "after-b" => race(db, 22, false)?
+        "before-a" => race(db, 11, true, false)?
+        "before-b" => race(db, 22, true, false)?
+        "after-a" | "delay-a" => race(db, 11, false, cmd == "delay-a")?
+        "after-b" | "delay-b" => race(db, 22, false, cmd == "delay-b")?
         "recover" => report(db)?
         "stale" => reject_stale(db)?
         "read" | "restored" => {

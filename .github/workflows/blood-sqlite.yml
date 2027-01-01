@@ -63,10 +63,13 @@ jobs:
           name: blood-cold-${{ matrix.copy }}
           path: |
             ${{ env.INSTALL }}/digests
-            ${{ env.INSTALL }}/probe.trace/argv.*
-            ${{ env.INSTALL }}/host.trace/argv.*
-            ${{ env.INSTALL }}/host.trace/link.map
-            ${{ env.INSTALL }}/host.trace/link.args
+            ${{ env.INSTALL }}/*.trace/argv.*
+            ${{ env.INSTALL }}/*.trace/compiled.*
+            ${{ env.INSTALL }}/*.trace/link.map
+            ${{ env.INSTALL }}/*.trace/link.args
+            ${{ env.INSTALL }}/*.trace/rosetta.sections
+            ${{ env.INSTALL }}/*.trace/recipe
+            ${{ env.INSTALL }}/bindings.out
             ${{ env.INSTALL }}/sync/calls
             ${{ env.INSTALL }}/trials.log
           if-no-files-found: error
@@ -83,4 +86,7 @@ jobs:
           pattern: blood-cold-*
       - run: |
           cat blood-cold-{1,2}/digests
+          for build in probe host; do
+            diff -u blood-cold-{1,2}/"$build.trace/recipe"
+          done
           diff -u blood-cold-{1,2}/digests

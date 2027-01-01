@@ -15,11 +15,12 @@ SETTINGS = "journal=delete synchronous=2 busy_ms=150\n"
 ACTORS = {"a": 11, "b": 22}
 
 
-def prefix(winner=None):
+def prefix(*updates):
     # Full, ordered (table, key, epoch, owner) rows. No per-field normalization.
-    if winner is None:
-        return "1 1 1 7\n2 1 1 7\n3 1 1 7\n"
-    return f"1 1 2 {winner}\n2 1 1 7\n2 2 2 {winner}\n3 1 2 {winner}\n"
+    owners = (7, *updates)
+    current = f"1 {len(owners)} {owners[-1]}\n"
+    history = "".join(f"2 {n} {n} {owner}\n" for n, owner in enumerate(owners, 1))
+    return f"1 {current}{history}3 {current}"
 
 
 def command(folder, mode, expected="", *, missing=False):
@@ -60,9 +61,10 @@ def race(folder, cut, index):
     children = {}
     try:
         deadline = time.monotonic() + 5
+        mode = "delay" if cut == "after" and index == 1 else cut
         for tag, actor in ACTORS.items():
             children[actor] = subprocess.Popen(
-                [HOST, f"{cut}-{tag}"], cwd=folder, env={}, bufsize=0,
+                [HOST, f"{mode}-{tag}"], cwd=folder, env={}, bufsize=0,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
         for actor, proc in children.items():
@@ -75,6 +77,12 @@ def race(folder, cut, index):
             proc.stdin.write(b"G")
         replies = {actor: line(p, start + 4) for actor, p in children.items()}
         print(f"{cut} {index}: both ready 1:7 -> {replies}", flush=True)
+        if mode == "delay":
+            # Force a real busy window, without sleeping or choosing a winner.
+            holder, = [a for a, msg in replies.items() if msg == f"holding {a}"]
+            assert journal.exists() and db.read_bytes() != original
+            children[holder].stdin.write(b"G")
+            replies[holder] = line(children[holder], start + 4)
         winners = [actor for actor, msg in replies.items() if msg == f"{cut} {actor}"]
         assert len(winners) == 1, replies
         winner, = winners
@@ -89,8 +97,15 @@ def race(folder, cut, index):
             assert journal.stat().st_size > 512
             assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")
         else:
-            assert replies[loser] == f"stale {loser}"
             assert not journal.exists()
+            if mode == "delay" or replies[loser].startswith("retry "):
+                status, identity, epoch, owner, ns = replies[loser].split()
+                assert (status, identity, epoch, owner) == ("retry", str(loser), "1", "7")
+                assert 150_000_000 <= int(ns) < 2_000_000_000, ns
+                children[loser].stdin.write(b"G")
+                replies[loser] = line(children[loser], start + 4)
+                print(f"{cut} {index}: retry after commit -> {replies}", flush=True)
+            assert replies[loser] == f"stale {loser}"
         assert db.read_bytes() != original
         reap(children[loser], 0)
         held = children[winner]
@@ -114,13 +129,16 @@ def trial(folder, cut, index):
     command(folder, "init", SETTINGS)
     command(folder, "read", prefix())
     winner = race(folder, cut, index)
-    expected = prefix(winner if cut == "after" else None)
+    updates = (winner,) if cut == "after" else ()
+    expected = prefix(*updates)
     # A fresh writable connection is required to recover a hot journal.
     command(folder, "recover", expected)
     assert not (folder / "probe.db-journal").exists()
     db = folder / "probe.db"
     recovered = db.read_bytes()
-    command(folder, "stale")
+    refused = (f"refused epoch {len(updates)} {winner if updates else 7} changes=0\n"
+               f"refused owner {len(updates) + 1} 99 changes=0\n")
+    command(folder, "stale", refused + prefix(*updates, 99) + "rolled back\n")
     command(folder, "read", expected)
     assert db.read_bytes() == recovered
     assert list(folder.iterdir()) == [db]
@@ -130,11 +148,13 @@ def trial(folder, cut, index):
         assert (folder / "backup.db").stat().st_size > 0
         assert not (folder / "restored.db").exists()
         db.unlink()
+        assert list(folder.iterdir()) == [folder / "backup.db"]
         command(folder, "restore")
         (folder / "backup.db").unlink()
         command(folder, "restored", expected)
         assert not db.exists()
-    print(f"{cut} {index}: killed={winner} signal=9 stale=refused rows={expected.splitlines()}", flush=True)
+    print(f"{cut} {index}: killed={winner} signal=9 stale=refused {refused.splitlines()} "
+          f"advance=rolled-back rows={expected.splitlines()}", flush=True)
 
 
 if not __debug__:
