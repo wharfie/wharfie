@@ -150,6 +150,13 @@ worker state are not inputs. Reusing a name across kinds conflicts. Test
 `a/a` and `a/b`, `a/meta`, direct/workflow and changed target in both
 orders: one creation, then an exact replay or `CONFLICT`. A foreign revision
 root fails even earlier with `WRONG_STORE`. Mapper errors create nothing.
+As in the [M1 winner proof](profile.md#inherited-m1-probes), bind each
+overlapping call to its own mapper and reply. For local `a/b` use the
+linear workflow whose first activity selects the workflow input. Compare
+the fresh winner's input at admission, receipt and selected invocation;
+for `a/meta` compare the caller too. A consistent private decision for
+the losing mapper still fails `decision-scope`. For a literal selector
+compare the invocation to the selected value, not the raw workflow input.
 
 On any retained decision, `replayed:false` only on creation. Lose the reply,
 move the cursor, change owner, then repeat. Preserve identity, target and
@@ -317,10 +324,33 @@ observation wrapper nor an event list belongs on stdout.
 
 ## Sensitive reads
 
-Verify consent **before** identity resolution or any storage access. Inject
-a failing resolver on absence and on a populated root. Omit, repeat, move
-after `--`, abbreviate or supply `=true` to either flag: no lookup. Consent
-is not access; require local read permission and exact pinned scope. Read
+Verify consent **before** general usage, identity resolution or storage.
+In inherited [consent-01](../interfaces.md#root-01-and-consent-01) run
+`wharfie output --name N --confirm-sensitive-output --json` with only the
+confirmation token replaced. Check the [exact arrays](../schedules.json)
+on **both builds**, crossing empty `missing` and completed, drained `present`
+roots with all five substitutions:
+
+| Variant | Replacement tokens, in order |
+| --- | --- |
+| `omit` | none |
+| `double` | `--confirm-sensitive-output` `--confirm-sensitive-output` |
+| `value` | `--confirm-sensitive-output=true` |
+| `abbreviate` | `--confirm-sensitive` |
+| `after-separator` | `--` `--confirm-sensitive-output` |
+
+All ten give 2, empty stdout, `CONSENT` + LF and **zero** calls to a
+failing resolver. No launch, lookup, disclosure or mutation. With exact
+consent require 3 `NOT_FOUND` without creation on absence and the same
+verified output on reopen after cleanup. On six fresh instrumented copies
+remove or alter one output, protocol record or exit binding. **Keep exact
+consent**: require 6 `INTEGRITY` with empty stdout even if the summary and
+final value survive. Check redaction on both streams.
+
+For local operator 2 repeat the substitutions in place on `output` and
+`logs`, preserving all other tokens. Exercise omitted, doubled, `=true`,
+abbreviated and misplaced runner confirmation on `reconcile` separately.
+Consent is not access; require local read permission and exact pinned scope. Read
 only, no migration, repair, dispatch, app load or epoch. Rebuild and rehash
 from a consistent snapshot. Verify every supporting transcript and payload,
 including terminal, before rendering one whole document. No partial result

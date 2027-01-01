@@ -45,10 +45,17 @@ object keys and nested options. No native parser rounding, collapsing duplicate
 keys, Unicode normalization or implicit defaults. See [limits](limits.md).
 For [accepted.raw](accepted.raw) split each LF line at the first ASCII space:
 input bytes → canonical bytes; for [rejected.raw](rejected.raw), reason then
-input. LF is a delimiter, never part of a hashed value. Also require every
+input. Exclude those delimiters from the tokens, but hash exact fixture files
+including delimiters for the bundle. Also require every
 [M1 rejection](../vectors/reject) verbatim (in particular `22 c3 28 22 0a`).
-`1e-7` and `0.000001` straddle the lower cutover; `1e20`, `1e21` and even
-larger integers are invalid **before** applying upper-cutover formatting.
+On **both** builds require all 14 to fail decoding and the raw literal
+selector probes to fail `DESCRIPTOR` with a matching pin. Test BOM also at
+document start. Require `NOT_FOUND` on the empty root for the corresponding
+`order` and `escapes` positives. Use `exponent.raw`
+(`1e20` + LF) and `exponent-upper.raw` (`1e21` + LF) in addition to the
+local token `1e21` without LF. Both magnitudes are unsafe integers
+**before** upper-cutover formatting. `1e-7` and `0.000001` straddle the
+lower cutover and are valid.
 
 [descriptor.raw](descriptor.raw) is a synthetic identity input, not a launch
 manifest: as in M1 each lock or payload hashes its role name in ASCII plus LF.
@@ -159,6 +166,70 @@ An installation binds those records to an isolated root
 and settings. Neither a copied 0030 path receipt nor a fabricated `nodeVersion`
 is evidence. A portable package receipt belongs to `artifact-01`, not M1 or
 this staged contract.
+
+## Inherited M1 probes
+
+Use M1 schema 1, the [exact cuts](../schedules.json) and real staged
+identities. [peers.py](peers.py) checks synthetic examples of the
+cross-channel comparisons. Require independent observations on the
+actual builds, including the original private authority and disposition
+checks [below](#storage-scheduling-and-cuts).
+
+* **Offline admission.** In `admission-01/conflict-race` label the two
+  overlapping processes by their distinct absolute P and Q suffixes before
+  launch. Same empty root, workflow and name. Match each argv to its own
+  mapper child, single `{processVersion:1,input:{path:P}}` reply (substitute
+  Q for the other caller), EOF and clean exit. The fresh READY reply
+  (0, `replayed:false`) identifies the
+  winner. The other gets 4, empty stdout, `CONFLICT` + LF. Never infer the
+  winner from completion order, identical run ID or stored data.
+  Compare the winning input to `events[0].body.input`, `receipt.input`
+  and `invocations[0].input` **before** generic projection checks. Require
+  one admitted READY capture at head 1, IDLE 1, one ACTIVITY row and no
+  attempt, dispatch, activity initialization or entry. Accept both
+  [winner peers](../observations.md#admission-winner). For `mixed-admission`
+  keep the `admission-p` calls, mappers and replies; change only all three
+  retained choices to Q throughout. The private rows agree with one another
+  but fail first at `admission-winner`. Keep P/P creation plus replay too.
+* **Delayed reporter, both builds.** Use real time and the synced
+  `hold-entry` gate after capture entry at STARTED head 3. Keep worker
+  E=2 and its handler alive. Public takeover at E must reach ACTIVE 3,
+  head 4 ABANDONED (`started:true`), BLOCKED/UNCERTAIN **before** removing
+  the gate. Require a genuine capture result for A, EOF, exit 0, stopped
+  reporter and group, then the old worker's
+  post-ack exit 4 `STALE_EPOCH` without a second document. Observe the
+  whole 10 s no-retry interval under the replacement, drain and confirm
+  unchanged blocked head 4, IDLE 3, empty outputs, null terminal, no
+  work or second launch. No private pause, killed owner or manufactured
+  failure can substitute for this race.
+* **Current reporter, instrumented only.** Use
+  [the four stale bindings](../timer-replay-01.md#timer-consumed-01-and-stale-owner-01).
+  Remove the gate first. Pause after physical success before the writer.
+  Change only the attempt, generation, fence or expected head in separate
+  `submit-stale` calls on fresh stores. For `stale-head` submit 2 against
+  STARTED **3**; keep epoch, session, revision, cursor, invocation, attempt,
+  generation, fence and evidence exact. Require private fenced-write refusal
+  with unchanged authority, snapshot, RECOVERY locator and journals. Keep
+  the worker serving at E and clock at S. The authentic reporter then
+  commits once: WAITING head 4, one timer, clean drain at E.
+* **Ignored arm.** In release `timer-replay-01/before` only, queue the
+  [valid private arm](../observations.md#release-control-probe) before
+  the first ordinary worker exec on a fresh full-duplex Unix stream
+  socket pair. Set `WHARFIE_TEST_CONTROL_FD` to the inherited fd above 2
+  for that worker only. Prefix the canonical UTF-8 body (1..65536 bytes,
+  no LF) with its four-byte unsigned big-endian length. Version 1, real
+  clock (`null`), occurrence 1 of `capture-before-cleanup`, exact run,
+  generation-1 capture attempt and E=2; check against actual acquisition
+  and start. A bad key or dummy fd proves nothing.
+  Keep the peer open, no release or EOF. Observe worker, aliases and
+  descendants externally through reap: no read or peek, wait, response,
+  activation, private copy, stall, refusal or fd/environment leak to
+  the app. Closing unused fds is fine. Verify the entire frame still
+  queued byte-for-byte via a driver-only duplicate after reap. Require
+  ordinary capture, WAITING commit and scratch/transcript cleanup before
+  `kill-reap`, then the remaining success sequence, original D and timing
+  bounds. Only the instrumented 2 s `before` inserts `capture-ack`,
+  `release-capture`, `cleanup-ack`. No release control reader or test mode.
 
 ## Storage, scheduling and cuts
 

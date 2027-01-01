@@ -19,8 +19,8 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
 2. Use the [discrepancy register](register.md) as the proposed case index.
    **No sealed local trial inventory exists** pending #494 expansion and
    contract and both engine owners' sign-off. Each row
-   expands to the literal blocking ID plus `/accept` and `/reject`. Run
-   **every** listed variant; suffix trial keys with the concrete cut, order,
+   names a logical pair: the literal blocking ID plus `/accept` and `/reject`.
+   Run **every** listed variant; distinguish trials by concrete cut, order,
    size, role and transport when applicable. `/accept` means a correct
    observation, including a correct refusal. `/reject` changes one fact at a
    time. Require the [mapped assertion](register.md#assertions-and-inventory)
@@ -36,9 +36,10 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
 4. The [hosted check](../../../.github/workflows/portable-local-rules.yml)
    runs `python3 -EsB checks.py` here with only the standard library. It
    checks fixture integrity, 24 run histories, 101 ordered interruption
-   examples, exact projections and generated envelope boundaries. It
-   neither runs an engine nor judges a
-   product pass. The [independent driver](https://github.com/wharfie/wharfie/issues/494)
+   examples, exact projections and generated envelope boundaries.
+   [Peer observations](peers.py) and [partition examples](matrix.py) are
+   synthetic. A fixture pass is not an engine verdict.
+   The [independent driver](https://github.com/wharfie/wharfie/issues/494)
    owns real I/O, crash injection, independent history folds and faulty peers.
    Do not import the checks into a product, SDK or exporter.
 5. Pin Git SHA, M1 digest, local digest, driver, witness and measured build
@@ -46,10 +47,11 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    over the **union** of the M1 members and all tracked `local/**` (including
    checks), relative to `conformance/v1/`. This does not add files to M1.
    Bind [#515](https://github.com/wharfie/wharfie/pull/515) at
-   [`dc3567bb75ee44874b5d5167a68fdfac5b0dfff5`](https://github.com/wharfie/wharfie/actions/runs/53171966656/job/164655950987):
-   13 registry files + 17 vectors, SHA-256 `5384121a3f2174a01194f8992d95da078f3e5ef7fd4575d0ea67d82b488e41ff`.
-   Check all 13 M1 identity answers and 13 raw rejections, including exact
-   escapes, BOM, invalid UTF-8 and underflow. Recheck both digests at the
+   [`da7a8f5db75544c41352201b859eaae620573e61`](https://github.com/wharfie/wharfie/actions/runs/53176424914/job/164669991355):
+   31 members (13 registry files + 18 vectors), SHA-256
+   `b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f`.
+   Check all 13 M1 identity answers and 14 raw rejections, including both
+   exponent probes, BOM, invalid UTF-8 and underflow. Recheck both digests at the
    combined head. Neither this `caseBundleSha256` nor the local fixture
    digest is the qualification `suiteSha256`, which must also bind the
    actual driver, witness and every faulty peer. Pin `inventorySha256` and
@@ -61,22 +63,69 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
 
 ## M1 handoff
 
-Use the full [matrix](../trials.json) and [schedules](../schedules.json):
-per engine and seed, 20 cases (124 release + 176 instrumented cells), 21
-with promotion (126 + 181). Separately verify all 19 judge cells including
-session-only drift, all three mutations in the single `projection-drift`
-cell and **both** delayed-dispatch peers. Preserve the
-[private authority and timing observations](profile.md#storage-scheduling-and-cuts)
-as well as the three descriptor list mutations, eight malformed argv probes,
-nine mapper probes and the exact positive [command arrays](../timer-replay-01.json).
-Run both direct **and** through-engine legs for each successful wire trial.
-Use M1 framing and fresh overlays for both failure terminals, the 14
-malformed activity trials and three mapper faults. `bad-value` and
-`mapper-malformed` are the **whole** `000000017b` stream, distinct from
-`short-body`. Require verified FAILED vs ABANDONED/UNCERTAIN vs no
-admission respectively. A live helper at leader exit fails even if reaped
-later. Neither the synthetic clocks nor the local byte
-checker substitute for a measured launch, restart or driver verdict.
+Expand the full [matrix](../trials.json) and [schedules](../schedules.json)
+for Rust and Blood, Linux glibc x64, seed 1:
+
+| Scope | Cases | Release | Instrumented | Per engine | Both engines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Required | 20 | 127 | 179 | 306 | 612 |
+| Including promotion | 21 | 129 | 184 | 313 | 626 |
+
+Separately check **22 judge cells once per suite and seed** in the same
+candidate and workflow run/attempt: nine valid peers and thirteen mutants
+with their exact first failures. Require both
+offline winners and `mixed-admission` → `admission-winner`, session-only
+drift, all three mutations in the single `projection-drift` cell and
+`reset-dispatch` against **both** measured orders.
+
+* Preserve [admission, reporter and release cuts](profile.md#inherited-m1-probes).
+  `delayed-reporter` runs on both builds. The four stale comparisons,
+  including `stale-head`, are instrumented only. The valid ignored arm is
+  part of release `timer-replay-01/before`, not an extra cell.
+* Preserve the three descriptor list mutations, eight malformed argv
+  probes, nine mapper probes, exact [command arrays](../timer-replay-01.json)
+  and [consent substitutions](operator.md#sensitive-reads).
+* Require direct **and** through-engine legs for each successful wire trial.
+  Use individually locked handlers and fresh overlays for both failure
+  terminals, all 15 invalid activity
+  exchanges (including [effect-request](limits.md#ordinary-wire-and-logs))
+  and three mapper faults. `bad-value` and `mapper-malformed` are the
+  **whole** `000000017b` stream, distinct from `short-body`. `wrong-attempt`
+  uses the fixed row 11 verify ID, distinct from the actual capture ID. Require
+  verified FAILED vs ABANDONED/UNCERTAIN vs no admission respectively.
+  A helper alive at leader exit fails even if reaped later.
+
+### Qualification partitions
+
+Follow [M1's partition rules](../README.md#qualification-partitions) and
+the [closed receipt format](../qualification/README.md#version-1). Pin
+the **same positive inventory** for both engines before collecting results:
+`m1.timer.v1`, matrix case ID, seed 1, `test` for instrumented and `release`
+for release. Start each ordered schedule with `trial:<trial>` even for
+identical cuts. Expand `@` references in place; reject unknowns or cycles.
+`drain-01/interrupted` takes 30 actions plus its discriminator. Never trim
+to fit 32 tokens. Each trial, even an expected refusal, has `mutants:{}`
+and one `passed` result per engine with null `mutantId` and `failedAssertion`.
+Judge controls stay outside all engine partitions.
+
+Partition by trusted staged variant, compiled handler digest and authored
+delay. A locked wire or timeout handler is its own primary input. Promotion
+**adds** the 60000 ms variant; `root-01/other-revision` still binds the
+2000 ms primary and checks the changed descriptor, pin and Q separately.
+Keep the trusted primary for corrupt copies and other refusal subjects too.
+Never use vector IDs or an observed result to select a build or partition.
+
+Use a separate inventory, candidate and result stream per nonempty
+partition. Hash exact inventory bytes including whitespace, unique per
+partition; bind one common handler within it. Require the same workflow
+run **and attempt** (`runId`, not an application ID), `candidateSha`,
+`suiteSha256` and `platform` throughout. Pin one artifact, toolchain and
+independently calculated primary revision per engine × required build kind
+within each partition. Before comparison verify every producer and artifact,
+each assignment and the exact disjoint union for each engine. A missing,
+repeated, extra or misplaced member fails even at equal counts. Require
+every partition comparison. [#500](https://github.com/wharfie/wharfie/issues/500)
+owns this M1 proof; #494 and #508 still need a reviewed local mapping.
 
 ## Review boundaries
 

@@ -156,26 +156,45 @@ def check_descriptor():
 
 def spellings():
     invalid = {
-        "duplicate": "duplicate", "exponent": "unsafe", "high-surrogate": "surrogate",
+        "duplicate": "duplicate", "exponent": "unsafe", "exponent-upper": "unsafe",
+        "high-surrogate": "surrogate",
         "low-surrogate": "surrogate", "negative-zero": "negative-zero",
         "non-bmp-duplicate": "duplicate", "overflow": "unsafe", "rounded": "rounded",
         "trailing": "syntax", "unsafe": "unsafe", "utf8": "utf8",
         "bom": "syntax", "underflow": "rounded",
     }
     folder = M1 / "vectors/reject"
-    require({p.stem for p in folder.glob("*.raw")} == invalid.keys(), "negative-set")
+    require(len(invalid) == 14 and {p.stem for p in folder.glob("*.raw")} == invalid.keys(), "negative-set")
+    require((folder / "exponent.raw").read_bytes() == b"1e20\n"
+            and (folder / "exponent-upper.raw").read_bytes() == b"1e21\n", "exponent-bytes")
     require((folder / "utf8.raw").read_bytes() == b'"\xc3("\n', "utf8-bytes")
     require((folder / "bom.raw").read_bytes().startswith(b"\xef\xbb\xbf"), "bom-bytes")
     require((folder / "underflow.raw").read_bytes().strip() == b"1e-400", "underflow-bytes")
     errors = [(reason, (folder / (key + ".raw")).read_bytes()) for key, reason in invalid.items()]
+    # Require a decoding failure before any schema check. Exercise the same
+    # bytes inside M1's literal selector, including LF, before local envelopes.
+    doc = decode((M1 / "descriptor.json").read_bytes())
+    doc["contract"]["workflows"]["check"]["steps"][0]["input"] = dict(kind="literal", value=None)
+    left, right = canonical(doc).split(b'"value":null')
+    for reason, raw in errors:
+        rejects(reason, decode, raw)
+        rejects(reason, decode, left + b'"value":' + raw + right)
+    rejects("syntax", decode, b"\xef\xbb\xbf" + canonical(doc))
+
+    # Keep the local 1e21 token without LF as a separate spelling.
     for line in (LOCAL / "rejected.raw").read_bytes().splitlines():
         reason, raw = line.split(b" ", 1)
         errors.append((reason.decode(), raw))
     accepted = [line.split(b" ", 1) for line in (LOCAL / "accepted.raw").read_bytes().splitlines()]
-    require(len(accepted) == 4 and len(errors) == len(invalid) + 15, "raw-inventory")
+    require(len(accepted) == 4 and len(errors) == len(invalid) + 15
+            and ("unsafe", b"1e21") in errors, "raw-inventory")
 
     # U+2028 in the last answer is data, not a line separator.
     answers = (M1 / "vectors/canonical.raw").read_bytes().split(b"\n")
     for index, name in enumerate(("order", "escapes"), 11):
-        accepted.append(((M1 / f"vectors/{name}.raw").read_bytes(), answers[index]))
+        raw = (M1 / f"vectors/{name}.raw").read_bytes()
+        positive = decode(left + b'"value":' + raw + right)
+        value = positive["contract"]["workflows"]["check"]["steps"][0]["input"]["value"]
+        require(canonical(value) == answers[index], "literal-bytes")
+        accepted.append((raw, answers[index]))
     return accepted, errors

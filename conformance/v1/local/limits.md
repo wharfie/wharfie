@@ -62,6 +62,30 @@ visible. Ordinary stdout and retention budgets are independent of the
 [native transcript cap](../../../sdk/rust/resident/src/transcript.rs) and any
 future managed-effect budget. Preserve **both** host frames in evidence.
 
+Keep the two [M1 effect probes](../interfaces.md#failed-and-malformed-wire-trials)
+distinct on both builds. `effect` changes the type of capture success,
+retaining `result`. `effect-request` prepends a **standalone** canonical v1
+request from [the schedule](../schedules.json), with the actual 47-byte
+capture attempt ID, sequence 1, no result, 267 body bytes (`0000010b`
+length). Immediately follow with the independently framed valid capture
+success for that same attempt and `A(P)` at sequence 2. Witness both frames,
+EOF and clean exit. No waiting for a reply. Require only host `start`,
+no `effect-result` even to refuse, zero dispatches, effect records,
+external requests or side effects. A missing suffix or unknown type
+cannot stand in for these bytes. This cell alone cannot isolate the
+ordinary-mode check: the [pending request also rules out completion](https://github.com/wharfie/wharfie/pull/515#issuecomment-8287510331).
+
+Keep [M1's settlement distinction](../decisions.md#m1-protocol-failure-and-settlement)
+for ordinary local work. A transport diagnosis of `protocol-failed`
+provides **no** verified terminal. After reporter stop abandon unsafe
+STARTED work: BLOCKED/UNCERTAIN, `ACTIVITY_UNCERTAIN`, null settlement,
+no new output, successor or retry. A later frame cannot repair the exchange.
+In M1 capture this is head 4, no work, empty outputs, null terminal.
+Conversely, a valid verified `protocol-failed` terminal on an uninterrupted
+attempt commits FAILED, `PROTOCOL_FAILED` with its exact error. After host
+cancel apply the [stricter proof](interruption.md#ledger-winner-guard-and-proof).
+Neither profile grants managed effects.
+
 Record canonical compact log **frames**, including protocol, attempt and
 sequence. Fresh append requires exact STARTED scope, epoch, generation,
 private fence and version. Publish and rehash payload; atomically compare
