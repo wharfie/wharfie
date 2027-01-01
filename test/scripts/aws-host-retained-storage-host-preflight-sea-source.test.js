@@ -109,7 +109,9 @@ function createValidArchive() {
 function contentBudget(bytes) {
   const entries = requiredArchiveEntries();
   let left = bytes;
-  for (const entry of entries) left -= Buffer.byteLength(entry.content || '');
+  for (const entry of entries) {
+    left -= Buffer.byteLength(entry.content || '');
+  }
   const part = Buffer.alloc(2 * 1024 * 1024);
   while (left > 0) {
     const content = part.subarray(0, Math.min(left, part.length));
@@ -118,7 +120,8 @@ function contentBudget(bytes) {
   }
   const archive = createRawTar(entries);
   expect(archive.length).toBeLessThan(40 * 1024 * 1024);
-  return createGitHarness(archive, { treeOutput: createGitTreeOutput(entries) });
+  const treeOutput = createGitTreeOutput(entries);
+  return createGitHarness(archive, { treeOutput });
 }
 
 /** @param {Buffer | string} content @param {'sha1'|'sha256'} [objectFormat] @returns {string} */
@@ -697,7 +700,8 @@ describe('AWS retained-storage host-preflight SEA source snapshot', () => {
 
   it('materializes exactly 38 MiB of verified source within the existing tar budget', async () => {
     const limit = 38 * 1024 * 1024;
-    const tar = AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_ARCHIVE_BYTES;
+    const tar =
+      AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_ARCHIVE_BYTES;
     expect(expanded).toBe(limit);
     expect(tar).toBe(40 * 1024 * 1024);
     const before = await listOwnedTempRoots();
