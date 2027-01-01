@@ -182,7 +182,9 @@ the independent outer watchdog.
   transcript, exact ordered bytes and time evidence through the sole terminal,
   [log acceptance or verified readback](limits.md#ordinary-wire-and-logs),
   clean leader exit and stdout end, stopped reporter, runner and all supervised helpers.
-  Confirm helper status independently, including on busy finish or watchdog.
+   Confirm helper status independently, including on busy finish or watchdog.
+   A helper alive at leader exit invalidates the attempt even if subsequently
+   killed and reaped. Require cleanup separately from settlement.
   No new release on lost start, kill, watchdog, missing terminal or live
   helper. For `cancelled` require prior R retained on that very attempt,
   exact matching host reason/frame and terminal. A request first attached

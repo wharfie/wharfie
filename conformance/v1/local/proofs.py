@@ -82,6 +82,7 @@ class Capture:
     stdout_ended: bool = True
     reporter_stopped: bool = True
     group_exited: bool = True
+    live_helper_at_exit: bool = False
 
 
 def capture(host, output, logs, request_attempt):
@@ -123,7 +124,8 @@ def evidence(o, data, start, cancel):
     require(sha256(data.host).digest() == data.host_digest
             and sha256(data.output).digest() == data.output_digest, "frame-bytes")
     require(type(data.exit_code) is int and data.exit_code == 0 and data.stdout_ended is True
-            and data.reporter_stopped is True and data.group_exited is True, "stopped-group")
+            and data.reporter_stopped is True and data.group_exited is True
+            and data.live_helper_at_exit is False, "stopped-group")
     require(not o.before("A", "L") and data.sink in ("committed", "readback")
             and data.retained_logs == tuple(canonical(log) for log in logs), "log-commit")
     require("C" not in o.order or o.terminal != "protocol-failed", "insufficient")
@@ -232,7 +234,7 @@ def check_proofs(ids):
                    "FAILED": ("failed", "protocol-failed", "deadline-exceeded")}
         require(kind in allowed[proof], "invocation-terminal")
         for patch in (dict(group_exited=False), dict(exit_code=1), dict(stdout_ended=False),
-                      dict(reporter_stopped=False)):
+                       dict(reporter_stopped=False), dict(live_helper_at_exit=True)):
             rejects("stopped-group", evidence, o, replace(data, **patch), start, cancel)
         rejects("journal", evidence, replace(o, order=""), data, start, cancel)
         rejects("start-deadline", evidence, replace(o, deadline=101), data, start, cancel)

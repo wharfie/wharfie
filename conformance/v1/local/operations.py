@@ -4,7 +4,7 @@ from hashlib import sha256
 
 from bounds import instant, signal
 from codec import SAFE, canonical, decode, rejects, require
-from identities import LOCAL, M1
+from identities import LOCAL
 from receipts import match
 
 
@@ -160,18 +160,22 @@ def check_stops(ids, traces, stops):
         rejects("receipt-shape", match, dict(actual, terminal=dict(type="completed", result=1)), expected)
 
 
-def check_authority():
+def check_observations(manifest, schedules):
     def authority(state, epoch, session):
         digest = sha256(session).hexdigest() if session else None
         return dict(state=state, epoch=epoch, sessionDigest=digest)
 
+    # Offline admission commits and releases in one transaction. It never
+    # borrows its provenance from the worker that subsequently claims.
+    admitting = authority("ACTIVE", 1, b"admitting")
+    offline = authority("IDLE", 1, None)
     first = authority("ACTIVE", 2, b"first")
     replacement = authority("ACTIVE", 3, b"next")
     idle = authority("IDLE", 3, None)
 
     def check(refusal, takeover, drain, released):
         require(refusal == first and takeover["epoch"] == first["epoch"] + 1
-                and takeover["sessionDigest"] not in (None, first["sessionDigest"])
+                and takeover["sessionDigest"] not in (None, admitting["sessionDigest"], first["sessionDigest"])
                 and drain == dict(takeover, state="DRAINING") and released == idle, "authority-session")
 
     drain = dict(replacement, state="DRAINING")
@@ -181,16 +185,77 @@ def check_authority():
     rejects("authority-session", check, first, replacement, authority("DRAINING", 3, b"new"), idle)
     rejects("authority-session", check, first, replacement, drain, dict(drain, state="IDLE"))
 
-    def projection(admission, disposition):
-        require(admission == first["sessionDigest"] and disposition == "PROTOCOL_FAILED", "projection")
+    def receipt(owner):
+        return dict(admissionEpoch=owner["epoch"], admissionSessionDigest=owner["sessionDigest"])
 
-    projection(sha256(b"first").hexdigest(), "PROTOCOL_FAILED")
-    rejects("projection", projection, replacement["sessionDigest"], "PROTOCOL_FAILED")
-    rejects("projection", projection, first["sessionDigest"], "FAILED")
+    def provenance(original, current, stored):
+        require(original["sessionDigest"] and stored == receipt(original), "projection")
+        if current["state"] != "IDLE":
+            require((current["epoch"] == original["epoch"]) ==
+                    (current["sessionDigest"] == stored["admissionSessionDigest"]), "projection")
+
+    for owner, initial in ((admitting, offline), (first, first)):
+        for current in (initial, first, replacement, drain, idle):
+            provenance(owner, current, receipt(owner))
+            rejects("projection", provenance, owner, current, receipt(idle))
+            rejects("projection", provenance, owner, current,
+                    dict(receipt(owner), admissionSessionDigest=replacement["sessionDigest"]))
+    rejects("projection", provenance, admitting, offline, receipt(offline))
+    rejects("projection", provenance, admitting, first, receipt(first))
+
+    # One judge cell, three separate snapshots. Keep the attempt, verified
+    # terminal and initial receipt independent of the field being mutated.
+    projection = manifest["projection"]
+    drift = projection["controls"]["projection-drift"]
+    def compare(stored, owner, status, terminal=None):
+        provenance(admitting, owner, stored["receipt"])
+        require(stored["invocations"][0]["generation"] == stored["attempts"][0]["generation"],
+                "projection")
+        disposition = projection["disposition"][status]
+        require(stored["cursor"]["disposition"] == (disposition[terminal] if terminal else disposition),
+                "projection")
+
+    snapshots = {
+        "timer-replay-01/before/wait-committed": (first, "WAITING", None, "TIMER_WAITING"),
+        "wire-01/protocol-failed/inspect-failed": (first, "FAILED", "protocol-failed", "PROTOCOL_FAILED"),
+        "timer-replay-01/before/await-terminal": (replacement, "COMPLETED", None, "COMPLETED"),
+    }
+    require(drift["assertion"] == "projection", "drift-assertion")
+    for probe in drift["subprobes"]:
+        owner, status, terminal, disposition = snapshots.pop(probe["at"])
+        stored = dict(receipt=receipt(admitting), invocations=[dict(generation=1)],
+                      attempts=[dict(generation=1)], cursor=dict(disposition=disposition))
+        compare(stored, owner, status, terminal)
+        record, key = probe["field"].split(".")
+        target = stored["invocations"][0] if record == "invocations[0]" else stored[record]
+        bindings = {"original-admission": admitting["sessionDigest"], "authority.sessionDigest": owner["sessionDigest"]}
+        require(target[key] == bindings.get(probe["from"], probe["from"]), "drift-source")
+        target[key] = bindings.get(probe["to"], probe["to"])
+        rejects("projection", compare, stored, owner, status, terminal)
+    require(not snapshots, "drift-inventory")
+
+    probe = schedules["probes"]["drain-01"]["interrupted"]
+    order = schedules["cuts"]["drain-01"]["interrupted"]
+    require(order[:10] == ["@ready", "takeover-idle", "inspect-ready", "hold-entry", "worker",
+                           "await-entry", "takeover-older", "inspect-held", "drain-older", "inspect-held"],
+            "drain-order")
+    require(probe["expect"] == dict(exit=4, stderr="STALE_EPOCH\n", stdout="",
+                                    unchanged=["inspect", "snapshot", "journals", "activity-group"]),
+            "drain-refusal")
+    for name, owner, head in (("takeover-idle", offline, 1), ("takeover-older", first, 3),
+                              ("drain-older", first, 3)):
+        command = name.split("-")[0]
+        require(probe["refusals"][name] == dict(command=command, epoch=1, state=owner["state"],
+                                                currentEpoch=owner["epoch"], head=head), "drain-cut")
+        argv = ["1" if arg == "E" else arg for arg in manifest["commands"][command]]
+        require(argv == (["wharfie", "drain", "--epoch", "1", "--json"] if command == "drain" else
+                         ["wharfie", "worker", "--slots", "1", "--takeover", "1", "--json"]), "drain-argv")
+        provenance(admitting, owner, receipt(admitting))
+
+    check_dispatch(manifest)
 
 
-def check_dispatch():
-    manifest = decode((M1 / "timer-replay-01.json").read_bytes())
+def check_dispatch(manifest):
     controls = manifest["dispatch"]["controls"]
     delay = manifest["delayMs"]
     for order in ("before", "after"):
@@ -219,5 +284,3 @@ def check_operations(ids):
     check_keys()
     check_stops(ids, traces, stops)
     require(not stops, "stop-inventory")
-    check_authority()
-    check_dispatch()

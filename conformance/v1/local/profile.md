@@ -135,6 +135,12 @@ generation follows a proven unstarted claim. Validate [all M1 rows](../vectors/i
 too. Refuse domain swaps, padded IDs, changed ordinals, sibling outputs,
 generation zero/reuse, stale generation or changed request under a matching
 run ID. Never use a digest match to skip checking scope, contents or authority.
+Keep the [M1 identity anchors](../README.md#identity-trial-anchors) separate:
+each single edit rotates rows 1, 2 and 4–11; signing rotates none. For
+`swapped-domain`, `sibling-step` and `stale-generation` check the vector
+and the [real retained link](../README.md#retained-link-probes) on a fresh
+copy each time. No snapshot, output 6 `INTEGRITY` with empty stdout;
+compare the corrupt copy, clean source and journals directly for no writes.
 
 Change one lock, asset, engine, timeout or writer binding: revision **and**
 plan rotate; run keyed by app/name does not. Change signing only: revision
@@ -187,13 +193,22 @@ this staged contract.
   even after idle. Compare before and after each refusal **before** takeover.
   Only `{state,epoch}` is public. No app or public digest. Keep private
   start, fence, settlement and original byte bindings after scratch cleanup.
-  For local observations require the original `receipt.admissionSessionDigest`
-  (same hash rule over the exact admitting session, even for offline admission)
-  and the stored `cursor.disposition`. Match against admitting authority
-  and the independently folded event. The original digest survives takeover
-  and release even while the current digest is null. Mutate only that
-  retained digest after takeover, or only PROTOCOL_FAILED to FAILED on the
-  stored cursor: require `projection`. Neither is request identity.
+  As in [M1 admission](../observations.md#admission-provenance), bind
+  `receipt.admissionEpoch` to ADMITTED and non-null `admissionSessionDigest`
+  to the exact admitting session. At offline IDLE 1 the receipt already
+  has its digest, the current authority has none, and the subsequent worker
+  at 2 has a different one. At live creation match the active pair. Preserve
+  it on every reopen, refusal, replay, drain and takeover. Compare stored
+  `cursor.disposition` and generation with the independent fold. Mutate
+  only capture generation 1 → 2 at `wait-committed`, PROTOCOL_FAILED → FAILED
+  at `inspect-failed`, or the receipt digest to the replacement's at
+  `await-terminal`, one at a time. Require `projection` in each M1 probe.
+  Judge `authority-session` independently before generic snapshot equality.
+* On both builds preserve `drain-01/interrupted`: refuse takeover 1 at
+  IDLE 1/head 1, then takeover 1 and drain 1 at held ACTIVE 2/head 3.
+  Each exits 4 `STALE_EPOCH`, empty stdout, unchanged public inspect,
+  snapshot, journals and group. Then interrupt the actual DRAINING owner;
+  only exact takeover can replace it.
 * [Per-run sequence from 1](operator.md#events-and-public-sequences) orders
   facts, never timestamps. Admission stores
   the request, receipt, exact plan if any, private admitting tuple, cursor

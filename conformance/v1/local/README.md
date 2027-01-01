@@ -41,14 +41,16 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    inputs separately. The local digest uses [M1 framing](../README.md#qualification-unit)
    over the **union** of the M1 members and all tracked `local/**` (including
    checks), relative to `conformance/v1/`. This does not add files to M1.
-   Bind [#515](https://github.com/wharfie/wharfie/pull/515) at `7fe906f8`:
-   30 members, SHA-256 `10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb`.
+   Bind [#515](https://github.com/wharfie/wharfie/pull/515) at
+   [`dc3567bb75ee44874b5d5167a68fdfac5b0dfff5`](https://github.com/wharfie/wharfie/actions/runs/53171966656/job/164655950987):
+   13 registry files + 17 vectors, SHA-256 `5384121a3f2174a01194f8992d95da078f3e5ef7fd4575d0ea67d82b488e41ff`.
    Check all 13 M1 identity answers and 13 raw rejections, including exact
    escapes, BOM, invalid UTF-8 and underflow. Recheck both digests at the
    combined head. Neither this `caseBundleSha256` nor the local fixture
    digest is the qualification `suiteSha256`, which must also bind the
-   actual driver, witness and peers. A changed M1 input requires renewed
-   comparison and review.
+   actual driver, witness and every faulty peer. Pin `inventorySha256` and
+   `handlerSha256` separately. A changed M1 input requires renewed comparison
+   and review.
    Keep raw bytes, markers, keys and transcripts private; retain assertion
    names and minimal synthetic recipes. A changed answer requires separate
    review; a breaking change after sealing needs a new version.
@@ -58,11 +60,18 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
 Use the full [matrix](../trials.json) and [schedules](../schedules.json):
 per engine and seed, 20 cases (124 release + 176 instrumented cells), 21
 with promotion (126 + 181). Separately verify all 19 judge cells including
-session-only drift and **both** delayed-dispatch peers. Preserve the
+session-only drift, all three mutations in the single `projection-drift`
+cell and **both** delayed-dispatch peers. Preserve the
 [private authority and timing observations](profile.md#storage-scheduling-and-cuts)
 as well as the three descriptor list mutations, eight malformed argv probes,
-nine mapper probes and the direct **and** through-engine legs for each
-successful wire trial. Neither the synthetic clocks nor the local byte
+nine mapper probes and the exact positive [command arrays](../timer-replay-01.json).
+Run both direct **and** through-engine legs for each successful wire trial.
+Use M1 framing and fresh overlays for both failure terminals, the 14
+malformed activity trials and three mapper faults. `bad-value` and
+`mapper-malformed` are the **whole** `000000017b` stream, distinct from
+`short-body`. Require verified FAILED vs ABANDONED/UNCERTAIN vs no
+admission respectively. A live helper at leader exit fails even if reaped
+later. Neither the synthetic clocks nor the local byte
 checker substitute for a measured launch, restart or driver verdict.
 
 ## Review boundaries

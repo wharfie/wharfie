@@ -112,6 +112,61 @@ def stdout(stream, attempt, *, logs_out=None):
     return terminal
 
 
+def check_m1_wire(probe, manifest, ids):
+    # M1 has a different mapper envelope. Use its own framed bytes, not
+    # the local version-2 mapper or a parsed/re-encoded malformed value.
+    path = "/trial/input"
+    attempt = ids["capture-attempt"]
+    base = probe["framing"]["completed"]
+    complete = dict(base, attemptId=attempt, result=dict(
+        base["result"], path=path, sha256=manifest["files"]["A"]["sha256"]))
+    mapped = dict(probe["framing"]["mapper"], input=dict(path=path))
+
+    def packet(body, recipe):
+        if "hex" in recipe:
+            return bytes.fromhex(recipe["hex"])
+        stream = b"".join(frame(canonical(dict(body, **change))) for change in recipe["frames"])
+        return stream + bytes.fromhex(recipe.get("suffixHex", ""))
+
+    def check(body, recipe):
+        stream = packet(body, recipe)
+        if body is mapped:
+            require(only(stream) == dict(processVersion=1, input=dict(path=path)), "mapper")
+        else:
+            require(stdout(stream, attempt) == complete, "capture")
+        require(recipe["exit"] == 0, "exit")
+        require(not recipe.get("liveHelperAtExit", False), "stopped-group")
+
+    for body in (complete, mapped):
+        check(body, dict(frames=[{}], exit=0))
+    failures = probe["failures"]
+    for kind, disposition in failures["trials"].items():
+        body = dict(complete, type=kind, error=failures["error"])
+        del body["result"]
+        terminal = stdout(frame(canonical(body)), attempt)
+        require(terminal == body and failures["exit"] == 0
+                and manifest["projection"]["disposition"]["FAILED"][kind] == disposition,
+                "verified-failure")
+
+    malformed = probe["malformed"]["trials"]
+    faults = probe["mapperFaults"]["trials"]
+    require(malformed["wrong-attempt"]["frames"] == [dict(attemptId=ids["verify-attempt"])]
+            and packet(complete, malformed["bad-value"]) == packet(mapped, faults["mapper-malformed"])
+            == b"\x00\x00\x00\x01{", "fault-bytes")
+    reasons = {
+        "zero-length": "frame-size", "oversize": "frame-size", "short-header": "short-header",
+        "short-body": "short-body", "bad-value": "syntax", "extra-key": "fields",
+        "wrong-version": "version", "wrong-attempt": "attempt", "effect": "type",
+        "sequence-gap": "sequence", "two-terminals": "after-terminal", "trailing-byte": "short-header",
+        "bad-exit": "exit", "helper": "stopped-group", "mapper-malformed": "syntax",
+        "mapper-trailing": "short-header", "mapper-exit": "exit",
+    }
+    for body, trials in ((complete, malformed), (mapped, faults)):
+        for name, recipe in trials.items():
+            rejects(reasons.pop(name), check, body, recipe)
+    require(not reasons, "wire-inventory")
+
+
 def check_wire(ids):
     attempt = ids["write-attempt"]
     base = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=attempt)

@@ -1,7 +1,7 @@
 # Discrepancy register · local.v1 candidate 2
 
 Baseline: `2830ea99`, [accepted decisions](../../../docs/architecture/decisions/README.md),
-and M1 draft `7fe906f8`. **Keep** carries the named invariant; **isolate**
+and [M1 draft `dc3567bb`](README.md#m1-handoff). **Keep** carries the named invariant; **isolate**
 puts a different interface or limit behind the new profile; **extend**
 requires explicit portable-profile approval before enabling it. Existing
 versions never acquire these extensions. A `P` denotes a proposal, not
@@ -28,7 +28,7 @@ and [limits](limits.md).
 | `cancel-proof-02` | 0010 permits protocol failure; keep 0013 stricter settlement even on replay. | Exact prior request, matching host frame and cancelled terminal, whole group stopped. | `cancel-evidence`: settle protocol-failed after host cancel, or omit/change request, reason or frame. |
 | `relay-02` | 0013/0019 vs native post-death requests; extend relay of prior authority only. | R and guard handoff before abandonment; guard delivers once afterwards, later intent fences continuation only. | `relay-once`: use A96 R97 C98 as authority, infer order from equal times, write through dead owner, resend partial bytes or let guard commit. |
 | `recovered-deadline-02` | 0019/0031 exclude; extend only local recovery and disclosure per timed subset of P0043. | Deadline ≤ observed ≤ original abandonment; reconcile to FAILED, disclose verified deadline error. | `observation-window`: accept missing, contradictory or post-abandonment observation using a later operator clock. |
-| `group-02` | 0010/0051 vs P0044/P0050; isolate process bounds from thread defaults. | Confirm leader and helper exits at busy finish, interruption and owner death. | `stopped-group`: infer settlement from timeout, bad exit, missing EOF, live or unaccounted helper. |
+| `group-02` | 0010/0051 vs P0044/P0050; isolate process bounds from thread defaults. | Confirm leader and helper exits at busy finish, interruption and owner death. | `stopped-group`: infer settlement from timeout, bad exit, missing EOF, unaccounted helper or one alive at leader exit despite later cleanup. |
 | `init-02` | 0010 Node top-level evaluation vs P0049; isolate trusted preparation barrier for all portable roles. | Fail before claim with zero markers; release exactly once after STARTED. | `first-side-effect`: run an import, constructor or rehearsal before start, mutate in mapper or inherit credentials. |
 | `limits-02` | 0019/0022/0031; isolate byte envelopes, preserve all independent ceilings. | Exercise triplets including numeric expansion in a fitting frame, masked depth and raw-only padding. | `exact-envelope`: accept 120,000 compressed numbers over the result limit, count characters or wrong wrapper, truncate, or reject an inclusive limit. |
 | `successor-02` | 0019 vs native next-frame and 64 KiB signal checks; keep successful cursor on overflow. | All six predecessor/overflow combinations, reconciled activity, unselected data and both fitting timer → READY/STARTED prefixes. | `successor-atomic`: substitute replay time or different firedAt, lose predecessor, blame next cursor, create work or classify missing bytes/I/O as overflow. |
@@ -38,7 +38,7 @@ and [limits](limits.md).
 | `atomic-02` | 0011/0019; keep one event/projection boundary including overflow. | Abort each compound write, then lose the reply after commit; old or full new prefix respectively. | `whole-prefix`: expose staged bytes, partial receipt, missing cursor or split successor. |
 | `recovery-02` | 0033/0036; keep exact takeover and original admission, no clock replacement. | Reverse stale-owner race; interrupt recovery itself; read back actual epoch. | `current-fence`: infer takeover by age, publish under stale head/session/generation, abandon twice or redeliver. |
 | `storage-02` | 0011/0019; keep work as locator, no inferred repair on read. | Inject contention, full disk, sync error, hot journal and corrupt references; verify prefix or refuse. | `durable-readback`: blindly retry ambiguous write, trust queue alone, bypass a missing hold or report missing payload as empty. |
-| `observe-02` | 0028/0031 vs test instrumentation; isolate factual reader and private barriers. | All three channels, private session continuity and both measured dispatch orders on both builds. | `independent-facts`: accept session-only drift, reset dispatch with unchanged due, mixed history, skipped cell, test knob in release, public fence or matching wrong peers. |
+| `observe-02` | 0028/0031 vs test instrumentation; isolate factual reader and private barriers. | All three channels, admission provenance through replacement, stored dispositions and both measured dispatch orders on both builds. | `independent-facts`: accept drift in session, generation, disposition or admitting digest, reset dispatch with unchanged due, mixed history, skipped cell, test knob in release, public fence or matching wrong peers. |
 
 ## Owner decisions still blocking implementation
 

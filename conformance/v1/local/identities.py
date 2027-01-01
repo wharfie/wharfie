@@ -75,17 +75,67 @@ def chain(descriptor, workflow, request, direct=None):
     return rows
 
 
-def inherited():
+def check_m1_ids(probe):
     vectors = M1 / "vectors"
     descriptor = decode((M1 / "descriptor.json").read_bytes())
-    rows = chain(descriptor, "check", "check")
-    for name, source in (("codec", "order"), ("escapes", "escapes")):
-        rows.append(answer("codec", name, decode((vectors / (source + ".raw")).read_bytes())))
+
+    def projections(doc):
+        rows = chain(doc, "check", "check")
+        for name, source in (("codec", "order"), ("escapes", "escapes")):
+            rows.append(answer("codec", name, decode((vectors / (source + ".raw")).read_bytes())))
+        return rows
+
+    rows = projections(descriptor)
     expected = decode((vectors / "ids.json").read_bytes())
     require(len(rows) == 13 and expected == dict(algorithm="sha256", separatorHex="00",
                                                  vectors=[row for row, _ in rows]), "m1-ids")
     require((vectors / "canonical.raw").read_bytes() == b"".join(
         raw + b"\n" for _, raw in rows), "m1-preimages")
+
+    for key, change in probe["changes"].items():
+        other = deepcopy(descriptor)
+        if key == "engine":
+            other[key] = change[key]
+        elif key == "delay":
+            steps = other["contract"]["workflows"]["check"]["steps"]
+            steps[change["stepIndex"]]["delayMs"] = change["delayMs"]
+        else:
+            other["inputs"][key] = sha256(change["lockUtf8"].encode()).hexdigest()
+        for i, ((old, raw), (new, revised)) in enumerate(zip(rows, projections(other), strict=True), 1):
+            changed = i in probe["changedRows"]
+            require(changed != (i in probe["sameRows"]) and (raw != revised) == changed
+                    and (old["sha256"] != new["sha256"]) == changed
+                    and (old["id"] != new["id"]) == changed, "identity-scope")
+    signed = deepcopy(descriptor)
+    for phase in ("beforeUtf8", "afterUtf8"):
+        data = probe["signing"][phase].encode()
+        payload = dict(bytes=len(data), sha256=sha256(data).hexdigest())
+        require((descriptor["payloads"]["engine"] == payload) == (phase == "beforeUtf8"), "artifact")
+        signed["payloads"]["engine"] = payload
+        require(projections(signed) == rows, "signing")
+
+    # A syntactically valid foreign ID must still fail the retained link.
+    links = {"timer.timerId": 8, "cursor.continuationId": 9, "attempts[0].attemptId": 6}
+    clean = {key: rows[i - 1][0]["id"] for key, i in links.items()}
+
+    def export(copy):
+        require(copy == clean, "INTEGRITY")
+
+    export(clean)
+    for mutation in probe["links"].values():
+        field = mutation["field"]
+        require(links[field] == mutation["row"], "link-row")
+        row, raw = rows[links[field] - 1]
+        altered = canonical(dict(decode(raw), **mutation["replace"]))
+        digest = sha256(mutation["domain"].encode() + b"\0" + altered).digest()
+        wrong = mutation["prefix"] + "_" + urlsafe_b64encode(digest).rstrip(b"=").decode()
+        require(digest.hex() != row["sha256"] and len(wrong) == len(clean[field])
+                and wrong[:4] == clean[field][:4], "link-mutant")
+        corrupt = {**clean, field: wrong}
+        before = canonical(corrupt)
+        rejects("INTEGRITY", export, corrupt)
+        require(canonical(corrupt) == before, "link-write")
+    return {row["name"]: row["id"] for row, _ in rows}
 
 
 def compare(descriptor, answers):
@@ -99,7 +149,6 @@ def compare(descriptor, answers):
 
 
 def check_ids():
-    inherited()
     raw = (LOCAL / "descriptor.raw").read_bytes()
     descriptor = decode(raw)
     require(raw == canonical(descriptor) + b"\n", "descriptor-bytes")
