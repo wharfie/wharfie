@@ -24,7 +24,7 @@ RWX_URL = r'https://cloud\.rwx\.com/wharfie/runs/([0-9a-f]{32})'
 TIME = '%Y-%m-%dT%H:%M:%SZ'
 # Keyed by the last word of a field name. Everything else is a time.
 SHAPES = {'pr': '[1-9][0-9]*', 'run': '[1-9][0-9]*', 'head': '[0-9a-f]{40}', 'rwx': '[0-9a-f]{32}',
-          'branch': r'(?!refs/|gh-readonly-queue/|master$)[^\s:~^?*\[\\]+'}
+          'branch': r'(?i)(?!refs/|gh-readonly-queue/|master$|main$|releases?(?:$|[/.-]))[^\s:~^?*\[\\]+'}
 
 
 def valid(field, value):
@@ -114,7 +114,8 @@ def pull_at(run, pulls):
     """Commit-to-PR lookups can name a later aggregate PR, so use the branch and open period."""
     found = [p for p in pulls if p['head']['ref'] == run['head_branch']
              and p['created_at'] <= run['created_at'] <= (p['closed_at'] or run['created_at'])]
-    if len(found) != 1 or found[0]['base']['ref'] != 'master':
+    if (len(found) != 1 or found[0]['base']['ref'] != 'master'
+            or (found[0]['head']['repo'] or {}).get('full_name') != 'wharfie/wharfie'):
         raise ValueError(f"cannot match one PR to master for run {run['id']}")
     return found[0]
 
@@ -124,11 +125,30 @@ def rwx_run(head):
     statuses = [s for s in listing(f'commits/{head}/statuses?per_page=100') if s['context'] == CONTEXT]
     links = {s['target_url'] or '' for s in statuses}
     match = re.fullmatch(RWX_URL, links.pop()) if len(links) == 1 else None
-    started = [s['created_at'] for s in statuses if s['state'] == 'pending']
-    ended = [s['created_at'] for s in statuses if s['state'] != 'pending']
-    if not match or len(started) != 1 or len(ended) > 1:
-        raise ValueError(f'cannot match one RWX run for {head}')
-    return match[1], started[0], ended[0] if ended else ''
+    error = f'cannot match one RWX run for {head}'
+    if not match or any((s['creator']['login'], s['creator']['id']) != ('rwx-integration[bot]', 141855219)
+                        for s in statuses):
+        raise ValueError(error)
+    # GitHub lists the newest first. RWX can report a failed task before
+    # the run finishes. Only a subsequent timed failure closes that interval.
+    statuses.reverse()
+    first, *rest = statuses
+    if first['state'] != 'pending' or first['description'] != 'This run is in progress':
+        raise ValueError(error)
+    if not rest:
+        return match[1], first['created_at'], ''
+    last = rest[-1]
+    terminal = {'success': 'Successful in ', 'failure': 'Failed in '}.get(last['state'])
+    if (not terminal or not (last['description'] or '').startswith(terminal)
+            or first['created_at'] > last['created_at'] or len(rest) > 2):
+        raise ValueError(error)
+    if len(rest) == 2:
+        progress = rest[0]
+        if (progress['state'] != last['state'] or last['state'] != 'failure'
+                or progress['description'] != 'Failed (still in progress)'
+                or not first['created_at'] <= progress['created_at'] <= last['created_at']):
+            raise ValueError(error)
+    return match[1], first['created_at'], last['created_at']
 
 
 def collect(since, until):
@@ -139,17 +159,24 @@ def collect(since, until):
     runs = listing('actions/workflows/ci.yml/runs?event=pull_request'
                    f'&created={since}..{until}&per_page=100', 'workflow_runs')
     pulls, opened, chains = {}, {}, {}
+    if len({run['id'] for run in runs}) != len(runs):
+        raise ValueError('duplicate Actions run; recollect the window')
     for run in sorted(runs, key=lambda item: (item['created_at'], item['id'])):
-        if run['event'] != 'pull_request' or not since <= run['created_at'] <= until:
+        if (run['event'] != 'pull_request' or run['path'] != '.github/workflows/ci.yml'
+                or not since <= run['created_at'] <= until):
             raise ValueError(f"unexpected run {run['id']}")
         # Forks are out of scope. A deleted fork has no repository.
         if (run['head_repository'] or {}).get('full_name') != 'wharfie/wharfie':
             continue
         branch = run['head_branch']
+        if not valid('branch', branch):
+            continue
         if branch not in pulls:
             pulls[branch] = listing(
                 f"pulls?state=all&head=wharfie:{urllib.parse.quote(branch, safe='')}&per_page=100")
         pull = pull_at(run, pulls[branch])
+        if run['pull_requests'] and [p['number'] for p in run['pull_requests']] != [pull['number']]:
+            raise ValueError(f"conflicting PR association for run {run['id']}")
         opened[pull['number']] = pull['created_at']
         chain = chains.setdefault(pull['number'], [])
         # Reopening a PR runs the same head again. Keep the first run; it is not a transition.

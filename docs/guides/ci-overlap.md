@@ -2,7 +2,8 @@
 
 **2026-12-28 · #361 · Recommendation, no changes to required checks**
 
-Keep both suites for now. The first opportunity is earlier cancellation of
+Keep both suites. See the [January follow-up](#measure-superseded-rwx-runs)
+for a larger supersession sample. The first opportunity is earlier cancellation of
 **superseded revisions**, not a third permanently running test suite.
 Actions already cancels them. In two cancelled runs of #335,
 RWX kept going for another 533 and 561 elapsed seconds after Actions ended.
@@ -17,7 +18,7 @@ Use Python 3.9+ from the repository root:
 
 ```sh
 python3 scripts/ci-overlap.py
-python3 -B scripts/test_ci_overlap.py # offline; not part of a CI job
+python3 -B scripts/test_ci_overlap.py # offline
 # Optional online refresh with authenticated gh while job logs are available:
 python3 scripts/ci-overlap.py --collect > /tmp/ci-overlap.csv
 ```
@@ -104,18 +105,36 @@ which in turn gates the recipient proof.
 
 ## Measure superseded RWX runs
 
-How often is an old head's RWX run still going when its successor's starts,
-and for how long? This measures it without cancelling anything. No result is
-recorded here yet; the rows above are separate evidence and do not answer it.
+**2027-01-01, 18:00–19:00 UTC.** Of the [last 20 transitions](ci-superseded.csv)
+in this fixed window, **14 (70%)** had an older RWX run still active at
+the next pending status. Median remaining time among those 14 was **612.5 s**.
+Six had already finished. The sum of overlapping tails was 7,538 elapsed
+seconds. Both thresholds below were met. This warrants testing selective
+cancellation; the report itself has no write access.
 
-Set `ROWS` to the CSV's path:
+The 39 `ci.yml` PR runs produced 30 consecutive transitions within the
+window. The last 20 cover eight PRs (six transitions from #526) and 28
+distinct heads, all on `dual/` branches. Run `head_sha` identifies the
+historical revision. The associated PR's head can move and GitHub omitted
+the association on #516 after merge. Match branch, repository and the
+PR's open interval; refuse contradictory associations.
+
+For all 28 IDs, `rwx results ID --json` (CLI 3.41.1) independently confirmed
+`github.push`, repository, `.rwx/push.yaml`, PR, branch and commit. Using
+RWX `StartedAt` and `CompletedAt` instead of GitHub status times gives the
+same 14 overlaps and a 606.406 s median. On #515 RWX posted `Failed (still
+in progress)` before a separate final failure on the same run. The collector
+accepts that sequence only from the RWX bot and uses the terminal time.
+Even counting the one affected overlapping row as finished early leaves
+13/20 and a 636 s median. These observations cannot establish how many
+seconds an enabled controller would actually save.
 
 ```sh
-python3 scripts/ci-superseded.py --input "$ROWS"      # offline report
-python3 -I -B -S scripts/test_ci_superseded.py -v     # offline, synthetic rows
+python3 scripts/ci-superseded.py --input docs/guides/ci-superseded.csv
+python3 -I -B -S scripts/test_ci_superseded.py -v
 # Optional: collect through authenticated gh, using GET requests only.
 python3 scripts/ci-superseded.py --collect \
-  --since 2026-12-28T00:00:00Z --until 2027-01-01T00:00:00Z > "$ROWS"
+  --since 2027-01-01T18:00:00Z --until 2027-01-01T19:00:00Z > /tmp/ci-superseded.csv
 ```
 
 The CSV has exactly this header and 20 rows, newest `new_created` first:
@@ -142,15 +161,15 @@ transition before or after the ones listed for a PR.
 
 The collector also refuses incomplete listings, a head without exactly one
 RWX run, an unclear PR and a PR whose earlier head may predate the window.
-Its tests use synthetic responses, not GitHub.
+The tests replay synthetic responses and check the frozen CSV offline.
 
 A row overlaps when `old_start <= new_start < old_end`. The share is out of
 all 20, including runs that had finished. An old run that became pending only
 after its successor stays in the 20 as not overlapping, and the report shows
 how many there were. The median and sum of `old_end - new_start` cover
 overlapping rows only. The decision is **go** at 20% or more overlapping
-**and** a median of at least 180 seconds, otherwise **hold**. Go means a
-prototype is worth proposing, not that it may cancel.
+**and** a median of at least 180 seconds, otherwise **hold**. Go qualifies
+the sample for a prototype. Activation is a separate decision.
 
 Limits:
 
@@ -184,14 +203,21 @@ gh api --paginate "repos/wharfie/wharfie/actions/runs/$RUN_ID/attempts/$ATTEMPT/
 ```
 
 This prints elapsed seconds, conclusion and name, leaving out jobs that never
-got a runner. The slowest job is not necessarily what delayed the result:
-queueing and job dependencies also count.
+got a runner. To identify the last job, sort by completion time. Of the four
+successful first attempts in this window, `rust-runtime` finished last on
+[53178939828](https://github.com/wharfie/wharfie/actions/runs/53178939828)
+and [53181893715](https://github.com/wharfie/wharfie/actions/runs/53181893715),
+`node-free (macos-15)` on
+[53183034185](https://github.com/wharfie/wharfie/actions/runs/53183034185),
+and `build` on [53181720047](https://github.com/wharfie/wharfie/actions/runs/53181720047).
+On that run `jest (1)` finished at 19:02:46, `coverage` ran 19:05:50–19:06:16
+and `build` ran 19:08:28–19:08:31. Queueing between jobs matters. Cutting
+RWX usage alone would not shorten this chain.
 
 ## Decision and rollback
 
-Actions already cancels superseded PR runs. First measure how often an RWX
-head is still running when its successor starts, using
-[the method above](#measure-superseded-rwx-runs). Prototype cancelling only
+Actions already cancels superseded PR runs. The
+[January sample](#measure-superseded-rwx-runs) supports cancelling only
 that obsolete PR-head work if the current head still has an independent
 check. Keep master, release, manual and unrelated branches intact. A missing
 or cancelled result cannot count as a pass. Roll back if a live head loses

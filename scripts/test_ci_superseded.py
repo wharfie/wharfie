@@ -58,6 +58,18 @@ class Report(unittest.TestCase):
             superseded.report(rows)
         return output.getvalue().splitlines()
 
+    def test_january_window(self):
+        path = Path(__file__).resolve().parents[1] / 'docs/guides/ci-superseded.csv'
+        rows = superseded.load(path)
+        self.assertEqual(len({row['pr'] for row in rows}), 8)
+        self.assertEqual(self.lines(rows)[:5], [
+            'transitions 20 from 2027-01-01T18:35:15Z to 2027-01-01T18:57:17Z',
+            'overlapping 14 of 20 (70%)',
+            'not overlapping: 6 already finished, 0 pending only after the successor',
+            'median remaining_s 612.5 (overlapping only)',
+            'sum remaining_s 7538 (elapsed, never cost)',
+        ])
+
     def test_counts_finished_runs_but_takes_the_median_of_overlapping_ones(self):
         self.assertEqual(self.lines(sample(180, 200, 220, 1000))[:-1], [
             'transitions 20 from 2026-12-28T01:25:00Z to 2026-12-28T03:03:20Z',
@@ -100,7 +112,7 @@ class Report(unittest.TestCase):
         first = sample()[0]
         for change in (
                 {'pr': '0'}, {'pr': '１２'}, {'branch': ''}, {'branch': 'master'},
-                {'branch': 'someone:topic'}, {'branch': 'refs/tags/v1'},
+                {'branch': 'someone:topic'}, {'branch': 'refs/tags/v1'}, {'branch': 'release/v1'},
                 {'branch': 'gh-readonly-queue/master/pr-1'}, {'old_run': '1e3'}, {'old_head': 'A' * 40},
                 {'new_head': 'a' * 39}, {'old_rwx': 'A' * 32},
                 {'new_rwx': 'https://cloud.rwx.com/wharfie/runs/' + 'a' * 32}, {'old_end': ''},
@@ -156,17 +168,21 @@ class Input(unittest.TestCase):
 def run(pr, index, **change):
     value = head(pr, index)
     return {'id': int(value['run']), 'event': 'pull_request', 'created_at': value['created'],
+            'path': '.github/workflows/ci.yml', 'pull_requests': [{'number': pr}],
             'head_sha': value['head'], 'head_branch': f'topic-{pr}',
             'head_repository': {'full_name': 'wharfie/wharfie'}, **change}
 
 
 def pull(pr, **change):
     return {'number': pr, 'created_at': head(pr, 0)['created'], 'closed_at': None,
-            'base': {'ref': 'master'}, 'head': {'ref': f'topic-{pr}'}, **change}
+            'base': {'ref': 'master'}, 'head': {'ref': f'topic-{pr}', 'repo': {'full_name': 'wharfie/wharfie'}},
+            **change}
 
 
 def status(state, created, rwx):
     return {'context': 'RWX: push.yaml (push)', 'state': state, 'created_at': created,
+            'creator': {'login': 'rwx-integration[bot]', 'id': 141855219},
+            'description': 'This run is in progress' if state == 'pending' else 'Failed in 14m',
             'target_url': f'https://cloud.rwx.com/wharfie/runs/{rwx}'}
 
 
@@ -208,14 +224,24 @@ class Collector(unittest.TestCase):
         self.assertEqual(output.getvalue(), text(self.rows))
 
     def test_ignores_forks_reopened_heads_and_earlier_prs(self):
+        self.runs[0]['pull_requests'] = []  # GitHub can omit this association after merge.
         self.runs += [run(3, 1, id=1, head_repository={'full_name': 'someone/wharfie'}, head_sha='f' * 40),
                       run(3, 1, id=2, head_repository=None, head_sha='e' * 40),
+                      run(12, 1, head_branch='release/v1'),
                       run(10, 1, id=3, created_at=at(6050)), run(11, 0)]
         self.pulls['topic-4'].append(
             pull(40, head={'ref': 'topic-4'}, created_at=BEFORE, closed_at='2026-12-27T01:00:00Z'))
         # Its hidden predecessor cannot be newer than the twenty selected transitions.
         self.pulls['topic-11'] = [pull(11, created_at=BEFORE)]
         self.assertEqual(self.collect(), self.rows)
+
+    def test_distinguishes_a_failed_task_from_a_finished_run(self):
+        events = self.statuses[head(5, 1)['head']]
+        events.insert(1, {**events[0], 'created_at': at(6000), 'description': 'Failed (still in progress)'})
+        self.assertEqual(self.collect(), self.rows)
+        events.pop(0)
+        with self.assertRaisesRegex(ValueError, 'one RWX run'):
+            self.collect()
 
     def test_refuses_ambiguous_missing_or_partial_history(self):
         old = head(5, 1)['head']
@@ -224,6 +250,12 @@ class Collector(unittest.TestCase):
             self.runs.append(run(11, 2))
             self.pulls['topic-11'] = [pull(11, created_at=BEFORE)]
         for reason, change in (
+                ('one RWX run', lambda: self.statuses[old][0]['creator'].update(id=1)),
+                ('one RWX run', lambda: self.statuses[old][0].update(description='unknown')),
+                ('one RWX run', lambda: self.statuses[old].insert(0, self.statuses[old][0])),
+                ('conflicting PR', lambda: self.runs[0].update(pull_requests=[{'number': 99}])),
+                ('duplicate Actions', lambda: self.runs.append(self.runs[0])),
+                ('one PR to master', lambda: self.pulls['topic-5'][0]['head'].update(repo=None)),
                 ('one RWX run', lambda: self.statuses[old].append(status('pending', at(9000), 'f' * 32))),
                 ('one RWX run', lambda: self.statuses[old].clear()),
                 ('one RWX run', lambda: [s.update(target_url='https://cloud.rwx.com/other/runs/' + 'f' * 32)
