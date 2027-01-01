@@ -1,0 +1,30 @@
+namespace codec
+
+pub struct Identity {
+    pub sha256: str
+    pub id: str
+}
+
+/// Exact bytes for file and source locks, without identity framing.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+/// The caller chooses the projection, domain and prefix independently.
+/// Prefixes label the digest; they do not participate in the hash.
+pub fn identity(domain: str, prefix: str, value: Value) -> Identity fails { Invalid } {
+    if domain.is_empty() || domain.len() > MAX_BYTES || domain.contains("\u{0}") {
+        fail Invalid {}
+    }
+    if prefix.is_empty() || prefix.len() > MAX_BYTES || prefix.contains("\u{0}") || prefix.contains("_") {
+        fail Invalid {}
+    }
+    let bytes = canonical(value)?
+    let hash = std.crypto.Sha256.new()
+    hash.update(domain)
+    hash.update([0])
+    hash.update(bytes)
+    let digest = hash.finish()
+    let suffix = std.enc.base64_str(digest, .UrlNoPad)
+    Identity { sha256: std.enc.hex_str(digest), id: "${prefix}_$suffix" }
+}
