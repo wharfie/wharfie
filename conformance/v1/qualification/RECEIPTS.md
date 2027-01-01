@@ -16,6 +16,8 @@ Both functions also accept `pins=measurements` as a keyword argument.
 **Supply it for independent verification of every setup descriptor and
 the substituted handler.** The two calls have separate expected headers
 and subject collections. Construct those inputs before reading stdout.
+With `measured = subjects.measure(...)`, pass `measured.engine[engine, build_kind]`
+and `measured.peers` respectively, and `pins=measured.pins` to both calls.
 
 ## Inputs
 
@@ -109,6 +111,47 @@ job and artifact provenance, run and attempt, process success and complete
 suite digest. It combines the four builds per filename, writes result JSONL
 and calls `batch.check(control_scope, selected, partitions)` once for the
 whole attempt. Expect 624 engine results for PRs or 638 for promotion.
+
+## Real capture observations
+
+The [driver](../driver/CUTS.md#eligibility-and-fencing) records exactly one
+`schedule-bracket` in `order` for each real `before` and `after` timer trial
+at either delay, and for `settings-01/takeover-missing` and `takeover-relative`.
+This applies to both builds and to judge exercises. The observation adds
+no token to `actions`, the independently bound `schedule` or the flat result.
+Controlled clocks, ordinary settings workers and other paths that mark
+`wait-committed` without running `first_worker` have no such observation.
+
+The record has `action`, elapsed `ms` and exactly these seven fields:
+
+- `captureReapedMs` is the latest plausible Unix millisecond of the
+  guard's observed group reap. It must fall between first worker invocation
+  and `scheduled` inclusive. The wait mark must repeat that same `scheduled`
+  and give `due = scheduled + delayMs`.
+- `privateMs`, `hitMs` and `inspectMs` time the first bytes revealing
+  WAITING. The private read is required. `hitMs` is null on release, even
+  for the ignored-arm probe. On instrumented builds the first cut's clock
+  must fall between worker invocation and `hitMs`. `inspectMs` is null only
+  for the paused capture hook (instrumented `timer-replay-01/before`).
+- `firstWaitingMs` equals the minimum of the non-null sources and must be
+  at least `scheduled`. When the first worker is killed, every available
+  observation must precede the original due time. All times are integers.
+- `uncertaintyUs` is an integer from 2001 through `4001 + delayMs / 2`
+  inclusive. It cannot move the lower bound earlier.
+
+After first worker dispatch the paused hook records its capture hit and
+two head-4 checkpoints around inspect, then the bracket and wait mark.
+Acknowledgement, release, the wait hit and cleanup follow. Polling records
+the wait hit on instrumented builds, one head-4 checkpoint, the bracket,
+cleanup and the wait mark. Each checkpoint has one entry at epoch 2.
+
+The same checks apply to interrupted replays through the last observation
+reached. `short-capture` stops just after the bracket and wait mark, before
+acknowledgement. `projection-drift` fails on the private read before the
+first WAITING checkpoint. `leaked-fence` reaches that checkpoint and fails
+on public inspect. Neither emits a bracket. The positive ordering passes
+must reproduce their checked setup exercises, including both the capture
+and dispatch brackets.
 
 ## Synthetic checks
 

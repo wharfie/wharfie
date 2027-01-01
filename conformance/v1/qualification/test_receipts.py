@@ -170,7 +170,7 @@ class Fixture:
                 epoch = 1
             if action in ("worker", "takeover", "ack-takeover"):
                 epoch += 1
-                start = invoke if timer and epoch == 3 else 99000
+                start = invoke if wait and epoch == 3 else 99000
                 facts = dict(epoch=epoch, bracket=[start, start+10])
             elif action in ("kill-reap", "drain"):
                 facts = dict(epoch=epoch)
@@ -214,15 +214,22 @@ class Fixture:
             elif case == "identity-01" and (action == "export" or action == "output" and log[-1]["action"] == "export"):
                 facts = dict(exit=6)
             elif action == "wait-committed" and wait:
-                if "capture-ack" in actions:
-                    hit("capture-before-cleanup")
-                else:
-                    if private:
-                        hit("wait-committed")
+                collect = (case, name, kind) == (TIMER, "before", "test")
+                real = not timer or name in ("before", "after")
+                if private:
+                    hit("capture-before-cleanup" if collect else "wait-committed", 100001 if real else 100000)
+                checkpoint(4)
+                if collect:
+                    checkpoint(4)
+                if real:
+                    note("schedule-bracket", captureReapedMs=99998, scheduled=100000, privateMs=100006,
+                         hitMs=100002 if private else None, inspectMs=None if collect else 100008,
+                         firstWaitingMs=100002 if private else 100006, uncertaintyUs=2002)
+                if not collect:
                     note("capture-cleanup", scratchRemoved=True, transcriptUnlinked=True)
                 facts = dict(scheduled=100000, due=due)
             elif action == "cleanup-ack":
-                hit("wait-committed")
+                hit("wait-committed", 100012)
                 note("capture-cleanup", scratchRemoved=True, transcriptUnlinked=True)
             elif action == "wrong-epoch" and timer:
                 facts = dict(refused=3)
@@ -331,9 +338,11 @@ class Fixture:
                     hit("started")
                 elif case != "pre-start-01" and name != "before-release":
                     launch(3)
-            if action == "kill-reap" and (case, name, kind) == (TIMER, "before", "release"):
-                note("release-arm-ignored", unread=True, replyBytes=0)
-            if action in ("inspect-blocked", "inspect-failed", "wait-committed"):
+            if action == "kill-reap" and wait:
+                if (case, name, kind) == (TIMER, "before", "release"):
+                    note("release-arm-ignored", unread=True, replyBytes=0)
+                checkpoint(4)
+            if action in ("inspect-blocked", "inspect-failed") or action == "wait-committed" and not wait:
                 checkpoint(6 if name == "claimed" else 4)
             if action == "after-fire":
                 checkpoint(7 if combined else 5)
@@ -377,7 +386,12 @@ def failure(change, original, timer):
                "swapped-history": "worker", "projection-drift": "capture-before-cleanup",
                "disposition-drift": "dispatch", "admission-drift": "decisions",
                "mixed-admission": "race-P-Q", "wrong-cut": "dispatch", "short-capture": "wait-committed"}[change]
-        order = order[:order.index(item(order, action=end))+1]
+        # The leaked field is in public inspect, after the first private
+        # WAITING check. Projection drift fails in that private check itself.
+        stop = order.index(item(order, action=end)) + 1
+        if change == "leaked-fence":
+            stop += 1
+        order = order[:stop]
         if change == "reset-dispatch":
             order[-1].update(launchAfterInvokeUs=2010000, execAfterInvokeUs=2020000)
             item(order, action="dispatch", head=7)["afterAckUs"] = 2010000
@@ -514,6 +528,110 @@ class Receipts(unittest.TestCase):
         with TemporaryDirectory() as path:
             self.compare(Fixture("pr"), Path(path), self.judge, dict(test=183, release=129))
             self.compare(self.f, Path(path), self.judge, dict(test=188, release=131))
+
+    def test_real_capture_windows(self):
+        expected = [(case, leg) for case in (TIMER, "timer-replay-60") for leg in ("before", "after")]
+        expected += [("settings-01", "takeover-" + suffix) for suffix in ("missing", "relative")]
+        for kind, total in (("test", 188), ("release", 131)):
+            rows = self.f.engine_rows(kind=kind)
+            actual = [(r["case"], r["trial"]) for r in rows for e in r.get("order", [])
+                      if isinstance(e, dict) and e["action"] == "schedule-bracket"]
+            self.assertCountEqual(actual, expected)
+            for case, trial in expected:
+                row = item(rows, case=case, trial=trial)
+                stamp = item(row["order"], action="schedule-bracket")
+                self.assertEqual(stamp["hitMs"] is None, kind == "release")
+                self.assertEqual(stamp["inspectMs"] is None, (case, trial, kind) == (TIMER, "before", "test"))
+                # Same-millisecond completion and visibility are legal. A public
+                # WAITING reply can beat the private post-read on release.
+                stamp["captureReapedMs"] = stamp["scheduled"]
+                stamp["uncertaintyUs"] = 34001 if case == "timer-replay-60" else 5001
+                if kind == "release":
+                    stamp["inspectMs" if trial == "before" else "privateMs"] = stamp["scheduled"]
+                    stamp["firstWaitingMs"] = stamp["scheduled"]
+                elif trial == "after":
+                    stamp["uncertaintyUs"] = 2001
+                    stamp["privateMs"] = stamp["hitMs"]
+            flat = [r for group in self.read(stream(rows), kind=kind).values() for r in group]
+            self.assertEqual(len(flat), total)
+            self.assertTrue(all("schedule-bracket" not in r["schedule"] for r in flat))
+
+    def test_invalid_capture_times_and_sources(self):
+        sources = {"test": self.engine, "release": self.f.engine_rows(kind="release")}
+        for kind, case, trial, change in (
+                ("test", TIMER, "before", dict(captureReapedMs=98999)),  # before invocation
+                ("test", TIMER, "before", dict(captureReapedMs=100001)),  # S before reap
+                ("test", TIMER, "before", dict(scheduled=99999)),  # inside bracket, different wait
+                ("test", TIMER, "before", dict(privateMs=None)),
+                ("test", TIMER, "before", dict(privateMs=True)),
+                ("test", TIMER, "before", dict(privateMs=99999, firstWaitingMs=99999)),
+                ("test", TIMER, "before", dict(hitMs=None, firstWaitingMs=100006)),
+                ("test", TIMER, "before", dict(hitMs=100000, firstWaitingMs=100000)),  # before cut clock
+                ("test", TIMER, "before", dict(inspectMs=100008)),
+                ("test", TIMER, "before", dict(firstWaitingMs=100006)),  # ignores earlier hit
+                ("test", TIMER, "after", dict(inspectMs=None)),
+                ("test", TIMER, "after", dict(inspectMs=102000)),
+                ("test", TIMER, "after", dict(uncertaintyUs=2000)),
+                ("test", TIMER, "after", dict(uncertaintyUs=5002)),
+                ("test", "timer-replay-60", "before", dict(inspectMs=None)),
+                ("test", "timer-replay-60", "after", dict(uncertaintyUs=34002)),
+                ("test", "settings-01", "takeover-missing", dict(hitMs=False)),
+                ("release", "settings-01", "takeover-relative", dict(hitMs=100007)),
+                ("release", TIMER, "before", dict(inspectMs=99999, firstWaitingMs=99999)),
+                ("release", TIMER, "before", dict(inspectMs=100005)),  # ignores earlier inspect
+                ("release", TIMER, "after", dict(inspectMs=None)),
+                ("release", "timer-replay-60", "before", dict(extra=0))):
+            rows = deepcopy(sources[kind])
+            order = item(rows, case=case, trial=trial)["order"]
+            item(order, action="schedule-bracket").update(change)
+            with self.subTest(kind=kind, case=case, trial=trial, change=change), self.assertRaises(Rejected):
+                self.read(stream(rows), kind=kind)
+
+    def test_capture_order_and_cardinality(self):
+        for case, trial, change in (
+                (TIMER, "before", "duplicate"), (TIMER, "before", "missing-field"),
+                (TIMER, "before", "early"), (TIMER, "before", "late"), (TIMER, "before", "action"),
+                (TIMER, "after", "wrong-head"), ("timer-replay-60", "before", "late"),
+                ("timer-replay-60", "after", "missing"), ("settings-01", "takeover-relative", "missing"),
+                ("settings-01", "takeover-missing", "due")):
+            rows = deepcopy(self.engine)
+            row = item(rows, case=case, trial=trial)
+            order = row["order"]
+            stamp = item(order, action="schedule-bracket")
+            i = order.index(stamp)
+            if change == "missing":
+                del order[i]
+            elif change == "duplicate":
+                order.insert(i, stamp)
+            elif change == "missing-field":
+                del stamp["inspectMs"]  # null is required
+            elif change == "action":
+                row["actions"].insert(row["actions"].index("wait-committed"), "schedule-bracket")
+                row["schedule"] = ["trial:" + trial, *row["actions"]]
+            elif change == "wrong-head":
+                order[i-1]["head"] = 3
+            elif change == "due":
+                item(order, action="wait-committed", scheduled=100000)["due"] += 1
+            else:
+                j = i-1 if change == "early" else i+1
+                order[i], order[j] = order[j], order[i]
+                order[i]["ms"], order[j]["ms"] = order[j]["ms"], order[i]["ms"]
+            with self.subTest(case=case, trial=trial, change=change), self.assertRaises(Rejected):
+                self.read(stream(rows))
+
+    def test_unexpected_capture_bracket(self):
+        source = item(self.engine, case=TIMER, trial="after")["order"]
+        stamp = item(source, action="schedule-bracket")
+        for case, trial in ((TIMER, "due-minus-one"), ("timer-replay-60", "due"),
+                            ("settings-01", "worker-relative"), ("wire-01", "split"),
+                            ("timer-consumed-01", "before-fire")):
+            rows = deepcopy(self.engine)
+            order = item(rows, case=case, trial=trial)["order"]
+            i = next(i for i, event in enumerate(order) if "occurrence" not in event
+                     and event["action"] in ("capture-cleanup", "wait-committed"))
+            order.insert(i, dict(stamp, ms=order[i]["ms"]))
+            with self.subTest(case=case, trial=trial), self.assertRaises(Rejected):
+                self.read(stream(rows))
 
     def test_known_probe_bytes(self):
         vectors = json.loads((SUITE / "vectors/ids.json").read_bytes())["vectors"]
@@ -718,13 +836,69 @@ class Receipts(unittest.TestCase):
     def test_real_dispatch_required_even_when_setup_and_pass_agree(self):
         for leg in ("before", "after"):
             for writer in ("separate", "combined"):
-                rows = deepcopy(self.judge)
-                passed = item(rows, trial=leg+"-"+writer)
-                setup = rows[rows.index(passed)-1]
-                for row in (setup, passed):
-                    row["order"] = [e for e in row["order"] if e["action"] != "dispatch-bracket"]
-                with self.subTest(leg=leg, writer=writer), self.assertRaises(Rejected):
-                    receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
+                for evidence in ("dispatch-bracket", "schedule-bracket"):
+                    rows = deepcopy(self.judge)
+                    passed = item(rows, trial=leg+"-"+writer)
+                    setup = rows[rows.index(passed)-1]
+                    for row in (setup, passed):
+                        row["order"] = [e for e in row["order"] if e["action"] != evidence]
+                    with self.subTest(leg=leg, writer=writer, evidence=evidence), self.assertRaises(Rejected):
+                        receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
+
+    def test_capture_in_unpaired_exercises(self):
+        for case, trial, peer in (("settings-01", "takeover-missing", "role-peer"),
+                                  (TIMER, "before", "accept-all"), (TIMER, "after", "reject-all")):
+            rows = deepcopy(self.judge)
+            start = rows.index(item(rows, subject=peer))
+            order = item(rows[start+1:], result="exercise", case=case, trial=trial)["order"]
+            item(order, action="schedule-bracket")["scheduled"] -= 1
+            with self.subTest(peer=peer), self.assertRaises(Rejected):
+                receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects, pins=self.f.pins)
+
+    def test_capture_in_interrupted_replays(self):
+        reached = {"duplicate-entry", "reset-timer", "reset-dispatch", "session-drift",
+                   "same-wrong-answer", "admission-drift", "short-capture"}
+        source = item(self.judge, change="short-capture")["replay"]["order"]
+        self.assertEqual([e["action"] for e in source[-2:]], ["schedule-bracket", "wait-committed"])
+        for i, caught in enumerate(self.judge):
+            if caught.get("result") != "caught":
+                continue
+            rows = self.judge.copy()
+            rows[i] = deepcopy(caught)
+            order = rows[i]["replay"]["order"]
+            stamps = [e for e in order if e["action"] == "schedule-bracket"]
+            key = caught["change"], caught["timing"], caught["combined"]
+            with self.subTest(peer=key):
+                self.assertEqual(len(stamps), int(caught["change"] in reached))
+                if stamps:
+                    order.remove(stamps[0])
+                else:
+                    order.append(dict(source[-2], ms=order[-1]["ms"]))
+                with self.assertRaises(Rejected):
+                    receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects, pins=self.f.pins)
+
+        for change, fields in (("short-capture", dict(inspectMs=100008)),
+                               ("session-drift", dict(captureReapedMs=100001)),
+                               ("admission-drift", dict(firstWaitingMs=100006))):
+            rows = deepcopy(self.judge)
+            order = item(rows, change=change)["replay"]["order"]
+            item(order, action="schedule-bracket").update(fields)
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
+
+    def test_private_and_public_capture_failures_have_distinct_prefixes(self):
+        rows = deepcopy(self.judge)
+        inspect = item(rows, change="leaked-fence")["replay"]["order"]
+        private = item(rows, change="projection-drift")["replay"]["order"]
+        self.assertEqual(inspect[-1]["action"], "checkpoint")
+        self.assertEqual(private[-1]["action"], "capture-before-cleanup")
+        checkpoint = inspect.pop()
+        with self.assertRaises(Rejected):
+            receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
+        inspect.append(checkpoint)
+        private.append(dict(checkpoint, ms=private[-1]["ms"]))
+        with self.assertRaises(Rejected):
+            receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
 
 
 if __name__ == "__main__":

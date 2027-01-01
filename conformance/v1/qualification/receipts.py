@@ -338,6 +338,7 @@ class Order:
         self.names, self.cuts, self.clocks = [], [], []
         self.dispatches, self.after_ack = [], []
         self.heads, self.entries = [], []
+        self.records = records
         self.actions = actions
         elapsed, epoch = 0, 1
         for event in records:
@@ -345,12 +346,14 @@ class Order:
             elapsed = integer(event["ms"], elapsed)
             name = event["action"]
             facts = {k: v for k, v in event.items() if k not in ("action", "ms")}
+            # Keep one label per record, including physical dispatches and
+            # checkpoints. A hit and an action can share the same spelling.
+            self.names.append("@" + name if "occurrence" in facts else name)
             if "occurrence" in facts:
                 fields(facts, ("occurrence", "epoch", "clock"))
                 integer(facts["occurrence"], 1, 1)
                 self.clocks.append(integer(facts["clock"]))
                 self.cuts.append((name, facts["epoch"]))
-                self.names.append("@" + name)
             elif name == "checkpoint":
                 fields(facts, ("head", "epoch", "entries"))
                 head = integer(facts["head"], self.heads[-1] if self.heads else 0, 10)
@@ -367,7 +370,6 @@ class Order:
                 self.after_ack.append(integer(facts["afterAckUs"]))
                 self.dispatches.append(integer(facts["head"], 3, 9))
             else:
-                self.names.append(name)
                 if name in ("worker", "takeover", "ack-takeover"):
                     require(name in actions, "extra-worker")
                     epoch += 1
@@ -393,6 +395,16 @@ class Order:
 
     def sequence(self, *names):
         same([n for n in self.names if n in names], list(names), "observation-order")
+
+    def capture_prefix(self, names):
+        """Match the recorded prefix and return the first worker's invocation time."""
+        start = self.names.index("worker")
+        stop = self.names.index("kill-reap") if "kill-reap" in self.actions else len(self.names)
+        same(self.names[start:stop], ["worker", *names], "schedule-order")
+        for event in self.records[start:stop]:
+            if event["action"] == "checkpoint":
+                require(event["head"] == 4 and event["entries"] == 1, "schedule-checkpoint")
+        return self.records[start]["bracket"][0]
 
     def finish(self, cuts):
         same(self.cuts, cuts, "cut-evidence")
@@ -446,6 +458,55 @@ def original_due(order, delay):
     due = integer(wait["scheduled"]) + delay
     integer(wait["due"], due, due)
     return due
+
+
+def schedule_bracket(report, order, case, trial):
+    """Check real first-worker observations, including interrupted peer prefixes."""
+    real = case.startswith("timer-replay-") and report.timer["timing"][trial]["clock"] == "real"
+    settings = case == "settings-01" and trial.startswith("takeover-")
+    if not (real or settings) or "wait-committed" not in order.actions:
+        return  # Order.finish rejects any unconsumed bracket.
+
+    # A short capture reaches the wait mark but fails before capture-ack.
+    # Select the hook from the full trusted schedule even for that prefix.
+    _, _, delay, schedule = report.cells[case, trial]
+    capture = "capture-ack" in schedule
+    armed = report.mode == "instrumented"
+    stamp = order.one("schedule-bracket", "captureReapedMs scheduled privateMs hitMs inspectMs "
+                      "firstWaitingMs uncertaintyUs")
+    killed = "kill-reap" in order.actions
+    expected = ["dispatch"]
+    if armed:
+        expected.append("@capture-before-cleanup" if capture else "@wait-committed")
+    if capture:
+        # The paused inspect has both a pre-read and a post-read at WAITING.
+        expected.extend(["checkpoint", "checkpoint", "schedule-bracket", "wait-committed"])
+        if killed:
+            expected.extend(["capture-ack", "release-capture", "@wait-committed", "capture-cleanup",
+                             "cleanup-ack"])
+    else:
+        expected.extend(["checkpoint", "schedule-bracket", "capture-cleanup", "wait-committed"])
+    invoke = order.capture_prefix(expected)
+    lower = integer(stamp["captureReapedMs"], invoke)
+    scheduled = integer(stamp["scheduled"], lower)
+    wait, = order.data["wait-committed"]
+    same(scheduled, wait["scheduled"], "schedule-time")
+    integer(stamp["uncertaintyUs"], 2001, 4001 + delay//2)
+    observed = [integer(stamp["privateMs"])]
+    if armed:
+        hit = integer(stamp["hitMs"])
+        integer(order.clocks[0], invoke, hit)
+        observed.append(hit)
+    else:
+        require(stamp["hitMs"] is None, "schedule-hit")
+    if capture:
+        require(stamp["inspectMs"] is None, "schedule-inspect")
+    else:
+        observed.append(integer(stamp["inspectMs"]))
+    first = min(observed)
+    same(stamp["firstWaitingMs"], first, "schedule-observation")
+    require(scheduled <= first and (not killed or max(observed) < scheduled + delay),
+            "schedule-bracket")
 
 
 def takeover(order, leg, delay, *, reset=False, interrupted=False):
@@ -814,6 +875,7 @@ def trace(report, row, key, stage, *, result="pass", renamed=None):
     same({k: row[k] for k in expected}, expected, "trial-binding")
     order = Order(row["order"], actions)
     history(row, order, case, trial)
+    schedule_bracket(report, order, case, trial)
     order.finish(observations(report, row, case, trial, order, exits, renamed is not None))
 
 
@@ -879,6 +941,7 @@ def interrupted(report, replay, change, leg, lost):
     same([replay[k] for k in ("case", "trial", "seed", "actions")],
          [case, trial, 1, actions], "control-replay")
     order = Order(replay["order"], actions)
+    schedule_bracket(report, order, case, trial)
     if change in ("mixed-admission", "forged-replay", "swapped-history"):
         launches = []
     elif change in ("duplicate-entry", "admission-drift", "reset-dispatch", "same-wrong-answer"):
@@ -896,10 +959,17 @@ def interrupted(report, replay, change, leg, lost):
         order.expect("race-P-Q", dict(winner=0, mapped=2))
     elif change == "same-wrong-answer":
         cuts = timer_evidence(order, case, trial, report.mode, 2000)
+    elif change in ("swapped-history", "wrong-cut"):
+        # STARTED must validate before dispatch; a malformed hit is never logged.
+        order.capture_prefix(["dispatch"] if change == "wrong-cut" else [])
     elif change in ("leaked-fence", "projection-drift", "short-capture"):
         cuts = [("capture-before-cleanup", 2)]
         if change == "short-capture":
             original_due(order, 2000)
+        else:
+            # Only the public disclosure reaches inspect's private pre-check.
+            checks = ["checkpoint"] if change == "leaked-fence" else []
+            order.capture_prefix(["dispatch", "@capture-before-cleanup", *checks])
     elif "kill-reap" in actions:
         cuts = [("wait-committed", 2)]
         if trial == "before":
