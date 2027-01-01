@@ -585,7 +585,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_incomplete_or_overlong_output_cannot_certify_a_check(self):
         process = Mock()
-        proof = Mock()
+        proof = Mock(timing=None)
         with patch('worker.selectors.DefaultSelector'), \
                 patch('worker.os.read', side_effect=[b'{"reason":', b'']), \
                 self.assertRaisesRegex(ValueError, 'truncated output'):
@@ -795,6 +795,30 @@ class RegisteredCheck(unittest.TestCase):
         self.assertEqual(greeting, self.service.status())
         return result
 
+    def test_only_registered_inspection_spends_the_quiet_wait_budget(self):
+        queued = self.service.admit(self.packet())
+        legacy = self.config.copy()
+        del legacy['project']
+        old = self.start('legacy', legacy)
+        other = old.ledger.reserve(decode(self.packet())['receipt'], self.expires)
+
+        def advance(delay):
+            self.assertFalse(self.service.db.in_transaction)
+            self.assertGreater(delay, 0)
+            self.assertLessEqual(delay, .05)
+            clock.return_value += delay
+            self.assertLessEqual(clock.return_value, 4)
+
+        with patch('supervisor.time.monotonic', return_value=0.0) as clock, \
+                patch('supervisor.time.sleep', side_effect=advance) as sleep:
+            self.assertEqual(self.control(queued, 'inspect'), dict(queued, diagnostics=[]))
+            self.assertEqual(clock.return_value, 4)
+            sleep.reset_mock()
+            self.assertEqual(self.control(queued, 'cancel')['state'], 'cancelled')
+            self.service = old
+            self.assertEqual(self.control(other, 'inspect'), dict(other, diagnostics=[]))
+            sleep.assert_not_called()
+
     def test_strict_service_identity_and_no_downgrade(self):
         invalid = [dict(project=p) for p in (None, {}, dict(self.project, extra=1),
                    dict(self.project, package='other'), dict(self.project, bin='count-words'),
@@ -945,6 +969,47 @@ class RegisteredCheck(unittest.TestCase):
                     manifest_path='/source/Cargo.toml', target=self.target, features=[], fresh=False,
                     profile=dict(opt_level='0', test=False, debug_assertions=True),
                     executable=None, filenames=[self.output]) | changes
+
+    def test_timing_preserves_cargo_output_limit(self):
+        manifest = decode(decode(self.packet())['request'])['manifest']
+        prefix = b'wharfie-preparing-v1\nwharfie-check-v1\n'
+        finish = encode(self.artifact()) + b'\n{"reason":"build-finished","success":true}\n'
+        padding = b'{"reason":"build-script-executed"}'.ljust(65535) + b'\n'
+        for timed in (False, True):
+            for extra, expected in ((0, 'success'), (1, 'output-limit')):
+                marks = []
+                proof = Evidence({}, manifest, self.fail, project=self.project,
+                                 timing=marks.append if timed else None)
+                cargo = padding * 63 + finish.rjust(65536 + extra)
+                stream = io.BytesIO((prefix if timed else b'') + cargo)
+                process = Mock()
+                process.wait.return_value = 0
+                with self.subTest(timed=timed, extra=extra), patch('worker.selectors.DefaultSelector'), \
+                        patch('worker.os.read', side_effect=lambda fd, size: stream.read(size)):
+                    self.assertEqual(consume(process, proof, lambda: False, 30), expected)
+                    if timed and not extra:
+                        self.assertEqual(marks, ['dependencies', 'cargo', 'cargoFinished'])
+        for first in (b'wharfie-check-v1', b'wharfie-preparing-v1\nwharfie-preparing-v1'):
+            proof = Evidence({}, manifest, self.fail, project=self.project, timing=Mock())
+            with self.assertRaisesRegex(ValueError, 'timing boundary'):
+                for line in first.splitlines():
+                    proof.observe(line)
+
+    def test_failed_observation_leaves_no_partial_file_or_replay_measurement(self):
+        timing = self.service.root / 'timing'
+        timing.mkdir(mode=0o700)
+        packet = self.packet()
+
+        def fail(value):
+            if value.get('operation') == 'admit':
+                raise OSError('unable to write observation')
+            return encode(value)
+
+        with patch('host.timing.encode', side_effect=fail):
+            row = self.service.admit(packet)
+        self.assertEqual(row['state'], 'queued')
+        self.assertEqual(self.service.admit(packet), row)
+        self.assertEqual(list(timing.iterdir()), [])
 
     def test_require_new_selected_dev_metadata_and_mapped_errors(self):
         manifest = decode(decode(self.packet())['request'])['manifest']

@@ -108,7 +108,7 @@ class Installed(unittest.TestCase):
                          {f'experiments/builders/{p}' for p in (
                              'artifact/receive.py', 'worker.py', 'supervisor.py', 'benchmark.py',
                              'dispatch.py', 'host/placement.py', 'host/Hostfile', 'host/bundle.py',
-                             'host/prepare.py', 'host/register.py', 'host/wharfie-builder.service')} |
+                             'host/prepare.py', 'host/register.py', 'host/timing.py', 'host/wharfie-builder.service')} |
                          {f'test/fixtures/apps/builder-count-words/{p}' for p in (
                              'Cargo.lock', 'Cargo.toml', 'src/main.rs', 'src/app.json', '.gitignore')})
         verify = (self.tools / 'host/bundle.py', '--verify', self.kit)
@@ -205,7 +205,21 @@ class Installed(unittest.TestCase):
                        state='recorded', placement='host-forge')
         packet = dict(request=request.decode(), receipt=receipt,
                       blobs={sha(b): base64.b64encode(b).decode() for b in source.values()})
-        self.assertEqual(self.exchange(packet)['state'], 'queued')
+        timing = self.root / 'timing'
+        self.assertFalse(timing.exists())
+        timing.mkdir(mode=0o700)
+        admitted = self.exchange(packet)
+        self.assertEqual(admitted['state'], 'queued')
+        evidence = timing / (admitted['attempt'] + '-admit.json')
+        original = evidence.read_bytes()
+        sample = json.loads(original)
+        self.assertEqual(sample['requestDigest'], receipt['digest'])
+        self.assertEqual(sample['sourceDigest'], sha(encode(manifest)))
+        self.assertEqual(list(sample['pointsUs']), ['admit', 'validated', 'reserved', 'admitted'])
+        self.assertEqual(evidence.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(b'Cargo.toml', original)
+        self.assertEqual(self.exchange(packet), admitted)
+        self.assertEqual(evidence.read_bytes(), original)
         refused = dict(packet, receipt=dict(receipt, submission='Other'))
         busy = self.exchange(refused)
         self.assertEqual(busy['state'], 'busy')
@@ -213,6 +227,7 @@ class Installed(unittest.TestCase):
         self.assertEqual(self.exchange(dict(control, submission='Edit'))['state'], 'cancelled')
         self.assertEqual(self.exchange(refused), busy)
         self.assertEqual(self.exchange(dict(control, submission='Other')), dict(busy, diagnostics=[]))
+        self.assertEqual(list(timing.iterdir()), [evidence])
         self.assertEqual(bundle.verify(self.kit), self.digest)
 
     def test_marginal_requires_two_bounded_regular_files_before_init(self):
@@ -234,6 +249,38 @@ class Installed(unittest.TestCase):
         self.assertIsNone(changed['seed'])
         self.assertNotIn('seed', self.export())
 
+    def test_registered_inspection_releases_snapshot_and_wakes_on_new_evidence(self):
+        for name, data in MI_FILES.items():
+            (self.home / name).write_bytes(data)
+        self.init('--marginal', self.home)
+        service, writer = Supervisor(self.root), Supervisor(self.root)
+        with closing(service.db), closing(writer.db):
+            digest = 'a' * 64
+            key = 'Edit'
+            receipt = dict(submission=key, digest=digest, placement=service.placement)
+            row = writer.ledger.reserve(receipt, int(time.time()) + 600)
+            attempt = row['attempt']
+            self.assertTrue(writer.ledger.claim(key, attempt))
+            with patch('supervisor.INSPECT_WAIT', 0):
+                self.assertEqual(service.wait_inspect(key, digest)['state'], 'claimed')
+
+            def change(_):
+                self.assertFalse(service.db.in_transaction)
+                writer.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, b'{}'))
+
+            with patch('supervisor.time.sleep', side_effect=change) as sleep:
+                self.assertEqual(service.wait_inspect(key, digest)['diagnostics'], [{}])
+                sleep.assert_called_once()
+                writer.db.execute('DELETE FROM diagnostics')
+                sleep.side_effect = lambda _: writer.inspect(key, digest, cancel=True)
+                held = service.wait_inspect(key, digest)
+                self.assertEqual((held['state'], held['releases']), ('stopping', 0))
+                self.assertEqual(sleep.call_count, 2)
+                writer.ledger.settle(key, attempt, 'worker-error', stopped=True)
+                self.assertEqual(service.wait_inspect(key, digest)['state'], 'cancelled')
+                self.assertEqual(service.wait_inspect('missing', digest)['state'], 'unknown')
+                self.assertEqual(sleep.call_count, 2)
+
     def test_registered_drain_keeps_receipt_horizon_after_payload_pruning(self):
         directory = self.home / 'metadata'
         directory.mkdir()
@@ -251,6 +298,38 @@ class Installed(unittest.TestCase):
         # Only the terminal metadata survived. It is too early to delete.
         ready = json.loads(self.cli(self.register, 'drained', '--root', self.root))
         self.assertEqual(ready['last_receipt_expiry'], deadline + 86400)
+
+    def test_revocation_stays_revoked_and_requires_physical_settlement_and_retention(self):
+        for name, data in MI_FILES.items():
+            (self.home / name).write_bytes(data)
+        self.init('--marginal', self.home)
+        service = Supervisor(self.root)
+        drain = (self.register, 'drained', '--root', self.root)
+        with closing(service.db):
+            deadline = int(time.time()) + 600
+            for key in ('done', 'live'):
+                row = service.ledger.reserve(dict(submission=key, digest=sha(key.encode()),
+                                                  placement=service.placement), deadline)
+                self.assertTrue(service.ledger.claim(key, row['attempt']))
+            done = service.ledger.inspect('done')['attempt']
+            service.ledger.settle('done', done, 'success', stopped=True)
+            service.db.execute('INSERT INTO payloads(attempt,receipt,expires) VALUES(?,?,?)',
+                               (done, b'receipt', deadline + 86400))
+            service.ledger.retire(revoke=True)
+            service.ledger.retire()
+            self.assertIsNone(service.db.execute('SELECT receipt FROM payloads').fetchone()[0])
+            self.cli(*drain, refused=True)
+            service.ledger.settle('live', row['attempt'], 'worker-error', stopped=True)
+            left = self.root / 'source-left'
+            left.mkdir()
+            self.cli(*drain, refused=True)
+            left.rmdir()
+            for _ in range(2):
+                service.ledger.retire()
+                self.assertEqual(json.loads(self.cli(*drain)), dict(
+                    placement=service.placement, state='revoked', outstanding=0,
+                    last_receipt_expiry=deadline + 86400))
+                self.assertEqual(service.ledger.inspect('live')['state'], 'cancelled')
 
     def test_wrong_key_endpoint_limits_and_unapproved_cargo_never_initialize(self):
         for flag, bad in [('--fingerprint', 'SHA256:' + sha(KEY)), ('--fingerprint', PIN + '='),
@@ -352,6 +431,16 @@ class Installed(unittest.TestCase):
         self.assertEqual(done['check'], receipt)
         row = self.exchange(dict(control, op='inspect'))
         self.assertEqual((row['attempt'], row['state'], row['releases']), (live['attempt'], 'cancelled', 1))
+        # The original v1 check service still has a retention horizon
+        # after revocation erases the receipt and tick removes its payload.
+        for operation in ('revoke', 'drain'):
+            self.cli(self.tools / 'supervisor.py', self.root, operation)
+            old.tick()
+            self.assertNotIn('check', self.exchange(dict(op='inspect', submission='done',
+                                                         digest=finished['digest'])))
+            self.assertEqual(json.loads(self.cli(self.register, 'drained', '--root', self.root)),
+                             dict(placement='host-forge', state='revoked', outstanding=0,
+                                  last_receipt_expiry=expiry))
         other = Supervisor(new)
         with closing(other.db):
             self.assertEqual(other.placement, 'host-next')
