@@ -30,9 +30,11 @@ pub struct Reaps {
     pub secondary: bool = false
     pub fallback: bool = false
     pub extra: bool = false
+    priv pending: i32 = -1
 }
 
 priv fn remember(mut result: Reaps, child: i32, status: i32) {
+    if child == result.pending { result.pending = -1 }
     if child == result.pid && result.status < 0 {
         result.status = status
     } else {
@@ -42,7 +44,12 @@ priv fn remember(mut result: Reaps, child: i32, status: i32) {
 }
 
 priv fn stop_direct(mut result: Reaps, pid: i32) needs { Os } {
-    if pid > 1 && Os.peek(pid, PEEK) == 0 && Os.signal(pid, 9) == 0 { result.signalled += 1 }
+    // A dying thread group may still be visible in children with a zero
+    // waitid result. One accepted KILL is enough until its wait completes.
+    if pid > 1 && pid != result.pending && Os.peek(pid, PEEK) == 0 && Os.signal(pid, 9) == 0 {
+        result.pending = pid
+        result.signalled += 1
+    }
 }
 
 // The final bounded sweep is available even after a missed clock deadline.
@@ -72,7 +79,7 @@ priv fn dedicated(mut result: Reaps, end: i64) needs { Os } {
         let status: i32 = -1
         let child = Os.wait(result.pid, mut status, 1)
         if child == result.pid {
-            result.status = status
+            remember(mut result, child, status)
             return
         }
         if child < 0 && child != -4 { return }

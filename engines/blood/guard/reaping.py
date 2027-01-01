@@ -22,8 +22,8 @@ def wait_past(obs, when):
 
 def child(pid, parent, *, zombie=False):
     state = dict(row.split(":", 1) for row in Path(f"/proc/{pid}/status").read_text().splitlines())
-    require(int(state["PPid"]) == parent and (state["State"].split()[0] == "Z") == zombie,
-            "lost-child")
+    require(int(state["PPid"]) == parent, "child-parent")
+    require((state["State"].split()[0] == "Z") == zombie, "child-liveness")
 
 
 def blocked(cmd):
@@ -72,7 +72,7 @@ def adopted(options, name):
         status, count, killed_count, sent, complete, timely, secondary, fallback, swept = blocked(cmd)
         require(status == 9 and count == killed_count == 2 and complete and
                 secondary == fallback == timeout and swept == extra and (not timeout or not timely)
-                and sent == len(signals) and set(signals) == {app.pid, helper.pid} |
+                and sent == len(signals) == len(set(signals)) and set(signals) == {app.pid, helper.pid} |
                 ({app.parent} if timeout else set()), "adoption")
         members = [app.parent, app.pid, helper.pid]
         require(all(obs.exits[p] == -9 and not Path(f"/proc/{p}").exists() for p in members)
