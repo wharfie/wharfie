@@ -328,10 +328,42 @@ def identities(f, recipe, lines):
         assert invoke("generation", f.engine, ["attempt", "0", str(g)], env) == encode(expected)
     for i, g in [(0, 0), (0, SAFE + 1), (1, 1), (3, 1)]:
         invoke("invalid attempt", f.engine, ["attempt", str(i), str(g)], env, error="INTEGRITY")
-    for edit in ("timer", "sibling", "foreign", "disguised-timer", "continuation",
+    for edit in ("timer", "sibling", "foreign", "foreign-target", "delay", "disguised-timer", "continuation",
                  "preimage", "digest", "id", "step", "activity"):
         invoke(edit, f.engine, ["edit-activation", edit], env, error="INTEGRITY")
-    print("attempt: ten isolated activation substitutions refused with INTEGRITY", flush=True)
+    print("attempt: 12 activation substitutions including target alone and delay alone refused with INTEGRITY",
+          flush=True)
+    alternate = literal(f.descriptor)
+    alternate["contract"]["appId"] = "substitute"
+    alternate["engine"] = "rust"
+    assert alternate["contract"]["appId"] != f.descriptor["contract"]["appId"]
+    for edit in ("app", "engine", "preimage", "digest", "id", "revision", "all"):
+        invoke(edit, f.engine, ["edit-parent", edit, "workflow"], env, encode(alternate), error="INTEGRITY")
+    # Keep app and run name independent of the changed plan. The alternate
+    # definition selects null instead of the complete workflow input.
+    for edit in ("plan", "plan-preimage", "plan-digest", "plan-id", "run", "run-preimage",
+                 "run-digest", "run-id", "count", "definition", "all"):
+        for operation in ("activate", "select"):
+            invoke(edit, f.engine, ["edit-parent", edit, operation], env,
+                   encode(literal(f.descriptor)), error="INTEGRITY")
+    # Isolate the original plan ID: a valid plan for a different revision
+    # with identical definition, app, step count and run. Only the plan moves.
+    runtime = deepcopy(f.descriptor)
+    runtime["inputs"]["runtime"] = sha256(b"different runtime\n").hexdigest()
+    changed = chain(runtime)
+    assert changed[1] != real[1] and changed[2] == real[2]
+    # Keep the canonical length unchanged to exercise the byte comparison.
+    delay = deepcopy(f.descriptor)
+    delay["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = 2001
+    original = encode(f.descriptor["contract"]["workflows"]["check"])
+    alternate = encode(delay["contract"]["workflows"]["check"])
+    assert original != alternate and len(original) == len(alternate)
+    for edit, subject in (("plan", runtime), ("definition", delay)):
+        for operation in ("activate", "select"):
+            invoke(edit, f.engine, ["edit-parent", edit, operation], env, encode(subject), error="INTEGRITY")
+    assert invoke("original", f.engine, ["stage-rows", "fixed-vectors"], env) == frame(encode(real))
+    print("parents: 7 declaration and 26 workflow substitutions refused with INTEGRITY; original unchanged",
+          flush=True)
 
 
 def literal(d):

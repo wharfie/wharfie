@@ -33,9 +33,18 @@ pub struct Workflow {
     pub run: Projection
     pub definition: codec.Value
     pub count: u64
+    priv plan_id: str
+    priv run_id: str
 }
 
 pub fn workflow(d: Declaration, workflow_id: str, name: str) -> Workflow fails { Error } {
+    // A detached declaration has mutable public labels. Check the entire
+    // revision against the ID retained alongside the private workflows.
+    check_projection(d.revision, "wharfie:portable-revision:v1", "wrv1", d.revision_id)?
+    let contract = field(d.revision.value, "contract")?
+    if string(contract, "appId")? != d.app_id || string(d.revision.value, "engine")? != d.engine {
+        fail integrity()
+    }
     if !valid_id(workflow_id) || !valid_id(name) { fail Error { code: "USAGE" } }
     let definition = field(d.workflows, workflow_id) ?? fail Error { code: "USAGE" }
     let plan: Vec<codec.Member> = [
@@ -52,9 +61,10 @@ pub fn workflow(d: Declaration, workflow_id: str, name: str) -> Workflow fails {
     ]
     let steps = field(definition, "steps")?
     if steps is .Array(items) {
+        let p = project("wharfie:workflow-plan:v1", "wfp", .Object(move plan))?
+        let r = project("wharfie:workflow-run:v1", "wfr", .Object(move run))?
         return Workflow {
-            plan: project("wharfie:workflow-plan:v1", "wfp", .Object(move plan))?,
-            run: project("wharfie:workflow-run:v1", "wfr", .Object(move run))?,
+            plan_id: p.id.clone(), run_id: r.id.clone(), plan: move p, run: move r,
             definition: move definition, count: items.len()
         }
     }
@@ -62,9 +72,20 @@ pub fn workflow(d: Declaration, workflow_id: str, name: str) -> Workflow fails {
 }
 
 priv fn step_at(w: Workflow, index: u64) -> codec.Value fails { Error } {
-    let steps = field(w.definition, "steps")?
+    // Both activation and selection come through this check. A consistent
+    // plan and definition from another declaration must also be rejected.
+    check_projection(w.plan, "wharfie:workflow-plan:v1", "wfp", w.plan_id)?
+    check_projection(w.run, "wharfie:workflow-run:v1", "wfr", w.run_id)?
+    let definition = field(w.plan.value, "definition")?
+    let expected = codec.canonical(definition) ?? fail integrity()
+    let actual = codec.canonical(w.definition) ?? fail integrity()
+    if expected.len() != actual.len() { fail integrity() }
+    for i in 0..expected.len() {
+        if expected[i] != actual[i] { fail integrity() }
+    }
+    let steps = field(definition, "steps")?
     if steps is .Array(items) {
-        if index < items.len() { return items[index].clone() }
+        if w.count == items.len() && index < items.len() { return items[index].clone() }
     }
     fail integrity()
 }

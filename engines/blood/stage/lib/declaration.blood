@@ -18,6 +18,7 @@ pub struct Declaration {
     pub app_id: str
     pub engine: str
     pub revision: Projection
+    priv revision_id: str
     priv workflows: codec.Value
     priv program: Lock
     priv handler: Lock
@@ -266,9 +267,11 @@ pub fn declare(raw: [u8]) -> Declaration fails { Error } {
     let contract = field(v, "contract")?
     validate_contract(contract)?
     support(contract)?
+    let verified = revision(v)?
     Declaration {
         app_id: string(contract, "appId")?, engine: move engine,
-        revision: revision(v)?, workflows: field(contract, "workflows")?,
+        revision_id: verified.id.clone(), revision: move verified,
+        workflows: field(contract, "workflows")?,
         program: move program, handler: move handler
     }
 }
