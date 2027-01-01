@@ -4,11 +4,13 @@ import fcntl
 import os
 from pathlib import Path
 import shutil
+import tempfile
 
-from boundaries import healthy_layout, replace, root_exclusive
+from boundaries import healthy_layout, publication_audit, replace, root_exclusive
 from contract import IDs, SCHEDULES, TRIALS, WATCHDOG, actions, canonical, decoded, require, same, sha
-from processes import EntryAudit
-from trial import build, contents, create, fresh, layout
+from processes import EntryAudit, compose
+from publication import Publication, supported
+from trial import build, contents, fresh, layout
 
 
 def refused(t, root):
@@ -36,13 +38,13 @@ def contention(info, holder, waiter):
     return False
 
 
-def queue(t, other):
+def queue(t, other, store):
     """Handoff driver → subject → contender, without relying on flock FIFO."""
     observer = t.observer
     fd = os.open(t.root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        require(os.path.samestat(info, store.info), "root-lock")
         # Linux x86_64: flock and filesystem lookups (open*, stat*, getdents*).
         # Hold each *original* call, never interrupt, reissue or fake a result.
         flock = 73
@@ -51,8 +53,9 @@ def queue(t, other):
 
         def subject(pid, number, args):
             nonlocal first, inside
-            if first is None and number == flock and root_exclusive(info, pid, args):
+            if first is None and observer.mappers and number == flock and root_exclusive(info, pid, args):
                 first = pid
+                return False
             elif pid == first and inside is None and number in lookups:
                 inside = pid
                 return False
@@ -63,11 +66,17 @@ def queue(t, other):
                 second = pid
                 return False
 
-        winner = t.command("start", audit=EntryAudit((flock, *lookups), subject))
+        audit = compose(EntryAudit((flock, *lookups), subject), publication_audit(store))
+        winner = t.command("start", audit=audit)
         observer.racers[winner.proc.pid] = str(t.path)
         end = winner.begin + WATCHDOG
-        observer.wait(lambda: first is not None and contention(info, os.getpid(), winner.proc.pid),
-                      end, "first-waiter")
+        # A read-only preflight can itself use LOCK_EX. Let that finish,
+        # then take the driver lock at the subject's post-map flock entry.
+        observer.wait(lambda: first in observer.parked, end, "publication-entry")
+        require(not any(t.root.iterdir()), "publication-before-lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        observer.unpark(first)
+        observer.wait(lambda: contention(info, os.getpid(), winner.proc.pid), end, "first-waiter")
         t.note("first-waiter", holder="driver", waiter=t.build.engine)
         loser = other.command("start", audit=EntryAudit((flock,), contender))
         observer.racers[loser.proc.pid] = str(other.path)
@@ -89,7 +98,9 @@ def queue(t, other):
 
 
 def race(t, other):
-    _, membership = healthy_layout(t)
+    store = Publication(t)
+    supported(other.build)
+    published, membership = healthy_layout(t)
     t.write("A")
     other.path = t.path
     other.root = t.root
@@ -99,13 +110,13 @@ def race(t, other):
     other.observer = t.observer
     t.observer.handler_paths.add(str(other.stage / "handler"))
     try:
-        winner, loser = queue(t, other)
+        winner, loser = queue(t, other, store)
         answer = t.finish(winner)
         other.finish(loser, expected=5, error="WRONG_STORE")
     finally:
         other.observer = observer
-    final = contents(t.root)
-    require(membership == layout(final), "publication-membership")
+    require(store.published is not None and layout(store.published) == published
+            and store.measure(ready=True) == membership, "publication-membership")
     t.observer.mapped_by(winner, t.path)
     t.mapper_count = len(t.observer.mappers)
     if t.mapper_count == 2:
@@ -113,12 +124,11 @@ def race(t, other):
     require(sum(m.argv[0] == str(t.stage/"handler") for m in t.observer.mappers) == 1
             and 1 <= t.mapper_count <= 2, "race-mappers")
     t.admitted(answer)
-    t.inspect()
-    require(contents(t.root) == final, "publication-changed")
+    store.measure(ready=True, snapshot=t.inspect())
     refused(other, t.root)
-    t.stable()
+    store.measure(ready=True, snapshot=t.stable())
     t.mark("one-winner", contender=other.build.engine, payload=other.build.locks["engine"],
-           members=len(final))
+           members=len(store.admitted))
 
 
 def contender(config, inputs):
@@ -126,6 +136,7 @@ def contender(config, inputs):
     args.engine = inputs["engine"]
     require({args.engine, config.engine} == {"blood", "rust"}, "contender-engine")
     args.schema = inputs["schema"]
+    supported(args)
     args.program = Path(inputs["program"])
     args.reader = Path(inputs["reader"])
     args.runtime_lock = Path(inputs["runtimeLock"])
@@ -167,7 +178,19 @@ def other_revision(t):
     same(t.actions, actions(recipe["actions"]), "revision-order")
 
 
+def ambiguous(root):
+    # O_EXCL reserves an absent name even when the store already has a
+    # member called "unexpected" or names resembling our temporary files.
+    fd, path = tempfile.mkstemp(dir=root, prefix="unexpected-")
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(b"foreign")
+        stream.flush()
+        os.fsync(fd)
+    return Path(path)
+
+
 def root_checks(config):
+    supported(config)
     inputs = decoded(config.root_inputs.read_bytes()) if config.root_inputs else {}
     for name in TRIALS["cases"]["root-01"]["both"]:
         with fresh(config, "root-01", name) as t:
@@ -181,7 +204,7 @@ def root_checks(config):
             elif name in ("other-app", "ambiguous"):
                 t.admit()
                 if name == "ambiguous":
-                    create(t.root/"unexpected", b"foreign")
+                    ambiguous(t.root)
                 else:
                     descriptor = deepcopy(config.descriptor)
                     descriptor["contract"]["appId"] = "other-app"

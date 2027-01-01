@@ -19,10 +19,12 @@ set before resume or kill. No app may have launched. On requeue bind the
 new prepared guard to the parent of the eventual activity.
 
 For [the two watchdogs](../timer-replay-01.md#guard-01), the observer
-brackets release by guard creation and the guard's app launch syscall.
-The **first** termination attempt on each member must be at least 60 s
-after the later endpoint. Require whole-group escalation, both deaths
-and confirmed reaping by the guard tree by the earlier endpoint + 65 s.
+brackets [the accepted authorization](LAUNCH.md#worker-to-guard)
+by the grant sample (or send entry) and the earlier of the successful
+send return and full guard receipt. The **first** termination attempt on
+each member must be at least 60 s after the later endpoint. Require
+whole-group escalation, both deaths and confirmed reaping by the guard
+tree by the earlier endpoint + 65 s.
 Exec, signal and death are separate observations. Compare monotonic times
 before converting offsets for the report. Keep the entry gate closed
 through the blocked inspection.
@@ -47,12 +49,19 @@ or an acknowledgement alone cannot establish that source.
 * At dead-owner `confirm-finish`, require the opposite: the same guard's
   complete evidence must still be linked privately under the root.
   Check actual leader exit 0, stdout EOF, reporter stop and group exit
-  independently. For `rust-portable-1`, also check the guard's separately
-  retained JSON exit facts by content. The synthetic peer has no separate
-  receipt. A store with a different representation (for example split
+  independently. Also require retained exit facts: inspect the guard's
+  separate JSON receipt by content, or its attached receipt bound to
+  the transcript inode, process, lengths and digest. Withholding
+  confirmation from settlement preserves that private observation.
+  A store with a different representation (for example split
   frames or database rows) needs a corresponding read-only source and
   removal adapter before its evidence can be judged. Never infer private
   retention from a successful app exit or publish any of these bytes.
+* With a live worker, stop the guard immediately before exit and read
+  the whole STARTED snapshot again. ABANDONED must follow supervision.
+  A stale worker reporting a genuine result must outlive its guard.
+  In the interrupted drain trial, audit the refusing process for signal
+  attempts, including nonfatal sends that leave no journal change.
 
 ## Eligibility and fencing
 

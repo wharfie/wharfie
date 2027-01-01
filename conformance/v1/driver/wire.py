@@ -12,7 +12,7 @@ from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, actions, c
                       measured, packed, require, same, sha)
 from oracle import History, wire_bytes
 from processes import MODE, SETTING, MapperTimeout, NoRequests, traced_child, until, wall
-from schedules import completion, waiting
+from schedules import completion, correlate, waiting
 from trial import HISTORY, NEGATIVE, build, contents, fresh
 
 WIRE = SCHEDULES["probes"]["wire-01"]
@@ -159,11 +159,18 @@ def good_wire(t):
     transport = written(t, wire[4+int.from_bytes(wire[:4]):])
     t.mark("wait-committed", **transport)
     t.write("B")
+    lower, upper = correlate()
     require(wall() < t.history.timer["dueAtUnixMs"], "wire-replacement")
     result = t.progress("COMPLETED", until()+t.ids.delay/1000)
     completion(t, t.epoch)
     same(result, t.history.inspect(t.authority), "wire-complete")
-    require(t.observer.apps[1].unix_ms >= t.history.timer["dueAtUnixMs"], "early-wire-release")
+    final = correlate()
+    lo, hi = min(lower, final[0]), max(upper, final[1])
+    require(hi-lo <= 2_000_000+t.ids.delay*500, "clock-step")
+    verify = t.observer.apps[1]
+    due = t.history.timer["dueAtUnixMs"]
+    require(verify.unix_ms >= due and t.observer.releases[verify.pid] >= (due*1_000_000-lo)/1e9,
+            "early-wire-release")
     t.mark("inspect-completed")
     t.output()
     t.drain(worker)
@@ -211,7 +218,7 @@ def hostile(t):
     failed = name in ("failed", "protocol-failed")
     t.history.live_failure = not failed
     t.history.variant = name
-    effects = NoRequests(t.observer, t.root) if t.observer.watch_input else None
+    effects = NoRequests(t) if t.observer.watch_input else None
     worker = t.acquire(audit=effects)
     target = "FAILED" if failed else "UNCERTAIN"
     result = t.progress(target, until())
@@ -228,23 +235,24 @@ def hostile(t):
                 app.at < helper.at < t.observer.exit_times[app.pid]
                 <= t.observer.exit_times[helper.pid] <= t.observer.exit_times[app.pid]+5,
                 "surviving-helper")
-    t.check(t.authority, HISTORY[:3]+["FAILED"] if failed else NEGATIVE,
-            [t.admission]+[t.epoch]*3, [0])
-    if t.observer.watch_input:
+    snapshot = t.check(t.authority, HISTORY[:3]+["FAILED"] if failed else NEGATIVE,
+                       [t.admission]+[t.epoch]*3, [0])
+    if effects:
+        effects.check_snapshot(snapshot)
         require(recipe["trials"][name]["writes"] == 1 and len(expected) <= 4096 and
                 t.observer.writes == [(len(expected), len(expected))], "effect-writes")
         require(t.path.read_bytes() == MANIFEST["files"]["A"]["utf8"].encode()
                 and not t.other.exists() and not t.observer.helpers and not t.observer.cli,
                 "effect-side-effect")
-        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0, stdoutEnded=True,
+        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0, effectRecords=0, stdoutEnded=True,
                writes=1, acceptedBytes=len(expected), exit=code)
     same(result, t.history.inspect(t.authority), "bad-wire-outcome")
     t.mark("inspect-failed" if failed else "inspect-blocked", bytes=len(expected), exit=code)
     t.output()
     t.drain(worker)
+    idle = t.inspect()
     if effects:
-        effects.finish()
-    t.inspect()
+        effects.check_snapshot(idle)
     t.mark("inspect-idle")
     same(t.actions, actions(recipe["actions"]), "fault-wire-order")
 

@@ -166,6 +166,12 @@ The following are the only extensions to that closed exchange:
   normal release. Fail preparation before claim. After either post-ack
   failure leave ACTIVE at the acquired epoch, unchanged READY.
 
+Match the requested boundary generically, preserving the armed case.
+`wait-committed` is also used by `timer-replay-60`, `identity-01`,
+`pre-start-01`, `timer-consumed-01`, `stale-owner-01` and `settings-01`;
+`started` is also used by `observation-01`. The 60 s promotion plan
+uses its own case label for `poll-empty` and `fire-committed` as well.
+
 | Case | Boundary | Observation at pause |
 | --- | --- | --- |
 | `timer-replay-01` | `capture-before-cleanup` | Capture attempt and worker epoch. Complete successful commit, leader exit 0, stdout end, stopped reporter and whole group reaped. Follow the hit immediately by `bytes` raw bytes from the engine's finished transcript (1..2097160), **before** ordinary removal. |
@@ -180,7 +186,7 @@ The following are the only extensions to that closed exchange:
 | `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation`, `stale-fence`, `stale-head`, `stale-epoch` or `stale-session`. Change only that field in a one-shot commit submission: head 3→2, epoch 2→1, or distinct same-length opaque session bytes at epoch 2. Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
 | `pre-start-01` | `prepared`, `claimed` | Before claim with trusted guard ready (null attempt) / after claim before STARTED (capture attempt). Acting worker epoch. |
 | `lost-start-01` | `started`, `released`, `mid-header` | Capture attempt, acting epoch. After fenced commit before release / after release before delivery / after two header bytes. Serialize the delivery cut with the supervisor. |
-| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held. Withhold the guard's exit confirmation even if the real group exits. Keep supervision running. |
+| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held. Withhold the confirmation from settlement only. Keep supervising and recording the actual exit, even if the worker dies. |
 
 For the first offline admission only, the arm has `epoch:null` because no
 authority has yet been assigned. Return a positive acquired epoch in the
@@ -200,6 +206,14 @@ the complete arm to remain unread and the reverse stream empty
 through worker death. Repeat real-time public and physical cuts with the
 release program and an external test reader. Run `delayed-reporter` on
 both builds with the witness entry gate and ordinary public commands only.
+
+The independent [private storage checks](private_facts.py) distinguish
+the committed evidence required for output from an extra diagnostic copy.
+They inspect quiet post-cleanup WAITING and blocked snapshots, including
+the ordinary-mode effect probes before and after drain. A new storage
+layout needs a reviewed read-only adapter for its actual private records
+and temporary writes. An unknown layout fails closed. No control is added
+to a release binary for this purpose.
 
 At `released` and `mid-header` the witness stays alive without reading
 even on EOF. Keep the guard alive across owner death. The driver measures
