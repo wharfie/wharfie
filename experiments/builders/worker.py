@@ -357,11 +357,23 @@ class Evidence:
         self.binary = None
         self.seeded = seeded
         self.reused_dependency = False
+        self.timing = None
+        self.prepared = False
         self.project = project
         if project is not None:
             require(not linked and valid_project(project), 'invalid registered check')
 
     def observe(self, line):
+        if self.timing and not self.prepared:
+            # Only the fixed preflight can precede Cargo's JSON. Once it
+            # hands off, apply the original parser to every byte as usual.
+            if line == b'wharfie-preparing-v1':
+                self.timing('dependencies')
+                return
+            require(line == b'wharfie-check-v1', 'missing Cargo timing boundary')
+            self.prepared = True
+            self.timing('cargo')
+            return
         if self.linked and self.finished is True and self.artifact:
             if self.binary is None:
                 require(line == b'wharfie-executable-v1', 'missing executable')
@@ -383,6 +395,8 @@ class Evidence:
                     and unit.get('edition') == '2024'
                     and unit.get('crate_types') == ['bin'], 'wrong binary target')
         if event['reason'] == 'build-finished':
+            if self.timing:
+                self.timing('cargoFinished')
             require(type(event['success']) is bool, 'invalid finish')
             self.finished = event['success']
         elif binary and event['reason'] == 'compiler-artifact':
@@ -588,7 +602,7 @@ def staged(source, attempt, workspace, unstarted, ready):
 
 
 def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
-        project=None, workspace=None, created=None, publish=None, launching=None):
+        project=None, workspace=None, created=None, publish=None, launching=None, timing=None):
     """The trusted supervisor alone invokes Docker and confirms teardown by exact ID."""
     require(attempt is not None, 'missing attempt')
     record = reconcile(ledger, receipt['submission'], receipt['digest'], attempt)
@@ -599,8 +613,11 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
     if withdrawn:
         return withdrawn
     policy = REGISTERED if project is not None else DISPATCH
+    mark = timing or (lambda label: None)
+    mark('snapshot')
     plan, source = snapshot(job, receipt, profile, placement, packet=packet, project=project,
                             policy=policy if packet is not None else LOCAL)
+    mark('verified')
     linked = plan['recipe'] == BUILD
     require(not linked or publish is not None, 'build not enabled')
     require(record['placement'] == placement and record['deadline'] == plan['expires'],
@@ -631,6 +648,10 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
         prepare = PREPARE.replace('exec "$@"', '''tar -xf /dependencies.tar -C /work || exit 66
 exec "$@"''')
 
+    if timing:
+        prepare = prepare.replace('mkdir /work/home', 'echo wharfie-preparing-v1\nmkdir /work/home')
+        prepare = prepare.replace('exec "$@"', 'echo wharfie-check-v1\nexec "$@"')
+
     def unstarted():
         # Docker was never called and no staged source remains.
         return ledger.settle(key, attempt, 'worker-error', stopped=True, withdrawal=job / 'cancelled',
@@ -639,8 +660,10 @@ exec "$@"''')
     def ready():
         return not stopping() and time.time() < record['deadline']
 
+    mark('claim')
     if not ledger.claim(key, attempt):
         return ledger.inspect(key)
+    mark('claimed')
     try:
         cancelled = stopping()
     except Exception:
@@ -648,9 +671,11 @@ exec "$@"''')
         raise
     if cancelled:
         return unstarted()
+    mark('stage')
     with staged(source, attempt, workspace, unstarted, ready) as root:
         if root is None:
             return unstarted()
+        mark('staged')
         # The disposable source copy is mounted read-only for this uid only.
         labels = ['--label', launching(root)] if launching else []
         command = ['docker', 'create', '--pull=never', '--name', 'wf-' + attempt, *labels,
@@ -664,12 +689,15 @@ exec "$@"''')
                    '--entrypoint=/usr/bin/timeout', 'sha256:' + profile['image'],
                    '-k', '3s', f'{seconds}s', '/bin/sh', '-c', prepare, 'prepare',
                    'cargo', *recipe]
+        mark('create')
         container = subprocess.check_output(command, text=True, timeout=30).strip()
+        mark('created')
         require(re.fullmatch('[0-9a-f]{64}', container), 'unknown container')
         outcome = 'worker-error'
         failure = None
         expired = False
         evidence = Evidence(record, plan['manifest'], emit, linked, seeded='seed' in plan, project=project)
+        evidence.timing = timing
         try:
             if created:
                 created(container)
@@ -677,6 +705,7 @@ exec "$@"''')
             cancelled = stopping()
             expired = time.time() >= record['deadline']
             if not expired and not cancelled:
+                mark('start')
                 with subprocess.Popen(['docker', 'start', '-a', container], stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
                     try:
@@ -684,19 +713,24 @@ exec "$@"''')
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+                mark('detached')
         except Exception as error:
             failure = error
             outcome = 'worker-error'
         finally:
             # Disconnect or a timeout is not proof of physical stop. A failed
             # remove leaves the claim held for explicit operator reconciliation.
+            mark('remove')
             removed = subprocess.check_output(['docker', 'rm', '-f', container],
                                               timeout=30, text=True).strip()
             require(removed == container, 'unknown physical stop')
+            mark('removed')
     # Both exact container removal and disposal of the staged source must succeed.
+    mark('cleaned')
     result = ledger.settle(key, attempt, outcome, stopped=True,
                            withdrawal=job / 'cancelled', expired=expired,
-                           publish=(lambda db, row: publish(db, row, evidence)) if publish else None)
+                            publish=(lambda db, row: publish(db, row, evidence)) if publish else None)
+    mark('settled')
     if failure is not None:
         raise failure
     return result

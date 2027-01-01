@@ -108,7 +108,7 @@ class Installed(unittest.TestCase):
                          {f'experiments/builders/{p}' for p in (
                              'artifact/receive.py', 'worker.py', 'supervisor.py', 'benchmark.py',
                              'dispatch.py', 'host/placement.py', 'host/Hostfile', 'host/bundle.py',
-                             'host/prepare.py', 'host/register.py', 'host/wharfie-builder.service')} |
+                             'host/prepare.py', 'host/register.py', 'host/timing.py', 'host/wharfie-builder.service')} |
                          {f'test/fixtures/apps/builder-count-words/{p}' for p in (
                              'Cargo.lock', 'Cargo.toml', 'src/main.rs', 'src/app.json', '.gitignore')})
         verify = (self.tools / 'host/bundle.py', '--verify', self.kit)
@@ -205,7 +205,21 @@ class Installed(unittest.TestCase):
                        state='recorded', placement='host-forge')
         packet = dict(request=request.decode(), receipt=receipt,
                       blobs={sha(b): base64.b64encode(b).decode() for b in source.values()})
-        self.assertEqual(self.exchange(packet)['state'], 'queued')
+        timing = self.root / 'timing'
+        self.assertFalse(timing.exists())
+        timing.mkdir(mode=0o700)
+        admitted = self.exchange(packet)
+        self.assertEqual(admitted['state'], 'queued')
+        evidence = timing / (admitted['attempt'] + '-admit.json')
+        original = evidence.read_bytes()
+        sample = json.loads(original)
+        self.assertEqual(sample['requestDigest'], receipt['digest'])
+        self.assertEqual(sample['sourceDigest'], sha(encode(manifest)))
+        self.assertEqual(list(sample['pointsUs']), ['admit', 'validated', 'reserved', 'admitted'])
+        self.assertEqual(evidence.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(b'Cargo.toml', original)
+        self.assertEqual(self.exchange(packet), admitted)
+        self.assertEqual(evidence.read_bytes(), original)
         refused = dict(packet, receipt=dict(receipt, submission='Other'))
         busy = self.exchange(refused)
         self.assertEqual(busy['state'], 'busy')
@@ -213,6 +227,7 @@ class Installed(unittest.TestCase):
         self.assertEqual(self.exchange(dict(control, submission='Edit'))['state'], 'cancelled')
         self.assertEqual(self.exchange(refused), busy)
         self.assertEqual(self.exchange(dict(control, submission='Other')), dict(busy, diagnostics=[]))
+        self.assertEqual(list(timing.iterdir()), [evidence])
         self.assertEqual(bundle.verify(self.kit), self.digest)
 
     def test_marginal_requires_two_bounded_regular_files_before_init(self):

@@ -1,7 +1,7 @@
 //! Native SSH state is a separate authorization domain. Only the process
 //! publishing a new job may submit. Even a crash before writing to SSH
 //! consumes the ID: no on-disk record ever grants permission to (re)send.
-use super::wire::{self, Config, Registration, Request};
+use super::{timing, wire::{self, Config, Registration, Request}};
 use crate::{
     check_workspace, digest, identifier, job_name, now, read, save, snapshot, trusted_dir,
     valid_digest,
@@ -311,12 +311,14 @@ fn count_words(root: &Path, limit: usize) -> Result<snapshot::Snapshot> {
 }
 
 fn capture(root: &Path, cfg: &Config) -> Result<(snapshot::Snapshot, BTreeSet<String>)> {
+    let start = std::time::Instant::now();
     let limit = cfg.profile.max_bytes;
     let mut snap = match &cfg.project {
         Some(p) => snapshot::capture_marginal(root, limit, &p.manifest, &p.lock)?,
         None => count_words(root, limit)?,
     };
     let excluded = snap.manifest.redact_exclusions();
+    timing::span("capture", start);
     Ok((snap, excluded))
 }
 
@@ -443,6 +445,7 @@ pub fn prepare(
         expires > time && expires <= time + 600,
         "expired or invalid approval"
     );
+    let start = std::time::Instant::now();
     let stage = tempfile::Builder::new()
         .prefix("stage-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -474,6 +477,7 @@ pub fn prepare(
         return Ok((retry(state, id, &mut draft, approved)?, false));
     }
     sync(state)?;
+    timing::span("stage", start);
     let job = Job::load(state, id)?;
     ensure!(
         job.record.plan_digest == record.plan_digest,

@@ -17,6 +17,7 @@ import uuid
 from dispatch import (BUILD, MAX_PACKET, capabilities, check_host_policy, check_kind, decode,
                       encode, identity, job_path, private, unpack)
 from host.placement import PROBE
+from host.timing import Timeline
 from worker import Ledger, qualify, reconcile, regular, require, run, sha
 
 
@@ -94,7 +95,10 @@ class Supervisor:
         return job, packet, receipt, plan
 
     def admit(self, payload):
+        trace = Timeline(self.root, self.project is not None)
+        trace('admit')
         _, _, receipt, plan = self.unpack(payload)
+        trace('validated')
 
         def validate():
             # Called inside reserve's write transaction, after the replay
@@ -110,9 +114,14 @@ class Supervisor:
 
         def persist(db, row):
             db.execute('INSERT INTO payloads(attempt,packet) VALUES(?,?)', (row['attempt'], payload))
+            trace('reserved')
 
-        return self.ledger.reserve(receipt, plan['expires'], persist, validate=validate,
-                                   fence_busy=self.project is not None)
+        row = self.ledger.reserve(receipt, plan['expires'], persist, validate=validate,
+                                  fence_busy=self.project is not None)
+        if 'reserved' in trace.points:
+            trace('admitted')
+            trace.save('admit', row, plan)
+        return row
 
     def inspect(self, key, digest, cancel=False):
         job_path(self.root, key)
@@ -154,6 +163,8 @@ class Supervisor:
         return sha(encode([engine, self.placement, attempt, digest, str(source)]))
 
     def execute(self, attempt):
+        trace = Timeline(self.root, self.project is not None)
+        trace('dispatch')
         row = self.db.execute('SELECT packet FROM payloads WHERE attempt=?', (attempt,)).fetchone()
         if not row or not row[0]:
             return
@@ -176,6 +187,7 @@ class Supervisor:
                             (container, engine, attempt))
 
         def emit(event):
+            trace('diagnostic')
             self.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, encode(event)))
 
         def publish(db, winner, evidence):
@@ -198,9 +210,14 @@ class Supervisor:
             db.execute('UPDATE payloads SET artifact=?,receipt=?,expires=? WHERE attempt=?',
                        (data, encode(result), expires, attempt))
 
-        return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
-                   packet=packet, project=self.project, workspace=self.root,
-                   launching=launching, created=created, publish=publish)
+        try:
+            return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
+                       packet=packet, project=self.project, workspace=self.root,
+                       launching=launching, created=created, publish=publish,
+                       timing=trace if trace.directory else None)
+        finally:
+            if 'claimed' in trace.points:
+                trace.save('execute', dict(receipt, attempt=attempt), plan)
 
     def held(self):
         return [dict(row) for row in self.db.execute('''

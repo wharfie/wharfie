@@ -55,7 +55,7 @@ fn recorded_pre_transfer_failure_is_unresolved_and_never_reauthorizes_send() {
     fs::rename(&f.state, home.join(".wharfie-builder")).unwrap();
     for retry in [false, true] {
         let out = f.command(&["ssh", "check", "--host", "review", "--submission", "Edit", "--json"])
-            .env("HOME", &home).output().unwrap();
+            .env("HOME", &home).env("WHARFIE_BUILDER_TIMING", "1").output().unwrap();
         assert_eq!(out.status.code(), Some(3), "{out:?}");
         let events: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -66,6 +66,15 @@ fn recorded_pre_transfer_failure_is_unresolved_and_never_reauthorizes_send() {
         let list = f.command(&["ssh", "list", "--json"]).env("HOME", &home).output().unwrap();
         let jobs = serde_json::from_slice::<Value>(&list.stdout).unwrap();
         assert_eq!(jobs["jobs"][0]["digest"], events[0]["digest"]);
+        let path = home.join(".wharfie-builder/ssh-v1/job-_edit/timing-check.json");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let trace: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(trace["operation"], "check");
+        assert_eq!(trace["requestDigest"], events[0]["digest"]);
+        assert_eq!(trace["exitCode"], 3);
+        assert_eq!(trace["sentBytes"], 0);
+        assert!(!trace.to_string().contains("unsafe"));
+        assert!(events[1].get("spans").is_none());
     }
 }
 
