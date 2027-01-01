@@ -5,19 +5,19 @@ import {
   COORDINATOR_AUTHORITY_ID_PREFIX,
   COORDINATOR_AUTHORITY_SCHEMA_VERSION,
   CoordinatorAuthorityStatus,
-} from '../../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCanonicalJsonSha256Id } from '../../../src/core/runtime/content-id.js';
+} from '../../../src/ledger/coordinator-authority.js';
+import { createCanonicalJsonSha256Id } from '../../../src/contracts/content-id.js';
 import {
   createCoordinatorAuthorityInspectionDocument,
   createCoordinatorAuthorityOperatorReleaseRequestId,
-} from '../../../src/core/runtime/operator/coordinator-authority-command.js';
-import { prepareSingleNodeDeploymentReleaseUpdate } from '../../../src/core/runtime/single-node-deployment-journal.js';
-import { createPackagedDeploymentCommand } from '../../../src/core/resources/builds/actor-system-cli/control_cmds/deployment.js';
+} from '../../../src/operator/coordinator-authority-command.js';
+import { prepareSingleNodeDeploymentReleaseUpdate } from '../../../src/deployment/single-node-deployment-journal.js';
+import { createPackagedDeploymentCommand } from '../../../src/cli/packaged/control_cmds/deployment.js';
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
   createSingleNodeStatusUpdateTarget,
-} from '../../runtime/fixtures/single-node-status-fixture.js';
+} from '../../deployment/fixtures/single-node-status-fixture.js';
 
 const DATA_ROOT = '/private/deployment-coordinator-cli';
 const COORDINATOR_ID = 'operator-successor';

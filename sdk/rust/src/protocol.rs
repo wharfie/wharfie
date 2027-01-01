@@ -1,5 +1,5 @@
 //! Activity Protocol v1 as seen by one attempt. The host's definition is
-//! `src/core/runtime/activity-protocol.js`.
+//! `src/contracts/activity-protocol.js`.
 use std::collections::HashMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};

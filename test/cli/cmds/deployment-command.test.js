@@ -1,27 +1,27 @@
 import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 
-import { createApplicationRevision } from '../../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../../src/core/runtime/artifact-record.js';
-import { sortCanonicalJsonValue } from '../../../src/core/runtime/canonical-order.js';
+import { createApplicationRevision } from '../../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../../src/contracts/artifact-record.js';
+import { sortCanonicalJsonValue } from '../../../src/contracts/canonical-order.js';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../../src/core/runtime/content-id.js';
-import { createAwsProviderScope } from '../../../src/core/runtime/deployment-provider-scope.js';
-import { createAwsSingleNodeProvisioningIntent } from '../../../src/core/runtime/providers/aws/single-node-provisioning-intent.js';
+} from '../../../src/contracts/content-id.js';
+import { createAwsProviderScope } from '../../../src/deployment/deployment-provider-scope.js';
+import { createAwsSingleNodeProvisioningIntent } from '../../../src/deployment/providers/aws/single-node-provisioning-intent.js';
 import {
   AWS_SINGLE_NODE_INSTANCE_TYPE,
   AWS_SINGLE_NODE_UBUNTU_OWNER_ACCOUNT_ID,
   resolveAwsSingleNodePlan,
-} from '../../../src/core/runtime/providers/aws/single-node-plan.js';
+} from '../../../src/deployment/providers/aws/single-node-plan.js';
 import {
   createAwsProvisionedResourceRecord,
   createAwsProvisioningMutationAttempt,
-} from '../../../src/core/runtime/providers/aws/single-node-journal-evidence.js';
+} from '../../../src/deployment/providers/aws/single-node-journal-evidence.js';
 import {
   SINGLE_NODE_CLOUD_INIT_CONTRACT_VERSION,
   SINGLE_NODE_DEPLOYMENT_ROOT,
-} from '../../../src/core/runtime/single-node-cloud-init.js';
+} from '../../../src/deployment/single-node-cloud-init.js';
 import {
   SINGLE_NODE_ACCESS_KIND,
   SINGLE_NODE_DEPLOYMENT_MODE,
@@ -29,12 +29,12 @@ import {
   createAwsSingleNodeDeploymentProvider,
   createHetznerSingleNodeDeploymentProvider,
   createSingleNodeDeploymentIntent,
-} from '../../../src/core/runtime/single-node-deployment-intent.js';
-import { createSingleNodeDeploymentDesired } from '../../../src/core/runtime/single-node-deployment-desired.js';
+} from '../../../src/deployment/single-node-deployment-intent.js';
+import { createSingleNodeDeploymentDesired } from '../../../src/deployment/single-node-deployment-desired.js';
 import {
   createSingleNodeDeploymentIncarnationId,
   getSingleNodeDeploymentInstanceId,
-} from '../../../src/core/runtime/single-node-deployment-identity.js';
+} from '../../../src/deployment/single-node-deployment-identity.js';
 import {
   advanceSingleNodeDeploymentJournal,
   authorizeSingleNodeDeploymentDestroy,
@@ -48,35 +48,35 @@ import {
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
   settleSingleNodeDeploymentReleaseTransition,
-} from '../../../src/core/runtime/single-node-deployment-journal.js';
+} from '../../../src/deployment/single-node-deployment-journal.js';
 import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_DOMAIN,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_KIND,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_SCHEMA_VERSION,
-} from '../../../src/core/runtime/single-node-remote-activation.js';
+} from '../../../src/deployment/single-node-remote-activation.js';
 import {
   SINGLE_NODE_DEPLOYMENT_UPDATE_RESULT_KIND,
   SINGLE_NODE_DEPLOYMENT_UPDATE_RESULT_SCHEMA_VERSION,
-} from '../../../src/core/runtime/single-node-deployment-update.js';
-import { validateSingleNodeDeploymentPreview } from '../../../src/core/runtime/single-node-deployment-preview.js';
-import { createSingleNodeDeploymentStatus } from '../../../src/core/runtime/single-node-deployment-status.js';
+} from '../../../src/deployment/single-node-deployment-update.js';
+import { validateSingleNodeDeploymentPreview } from '../../../src/deployment/single-node-deployment-preview.js';
+import { createSingleNodeDeploymentStatus } from '../../../src/deployment/single-node-deployment-status.js';
 import {
   AWS_SINGLE_NODE_APPLY_RESULT_KIND,
   AWS_SINGLE_NODE_APPLY_RESULT_SCHEMA_VERSION,
-} from '../../../src/core/runtime/providers/aws/single-node-apply.js';
+} from '../../../src/deployment/providers/aws/single-node-apply.js';
 import {
   AWS_SINGLE_NODE_DESTROY_RESULT_KIND,
   AWS_SINGLE_NODE_DESTROY_RESULT_SCHEMA_VERSION,
-} from '../../../src/core/runtime/providers/aws/single-node-destroy.js';
+} from '../../../src/deployment/providers/aws/single-node-destroy.js';
 import {
   HETZNER_SINGLE_NODE_APPLY_RESULT_KIND,
   HETZNER_SINGLE_NODE_APPLY_RESULT_SCHEMA_VERSION,
-} from '../../../src/core/runtime/providers/hetzner/single-node-apply.js';
+} from '../../../src/deployment/providers/hetzner/single-node-apply.js';
 import {
   HETZNER_SINGLE_NODE_DESTROY_RESULT_KIND,
   HETZNER_SINGLE_NODE_DESTROY_RESULT_SCHEMA_VERSION,
-} from '../../../src/core/runtime/providers/hetzner/single-node-destroy.js';
+} from '../../../src/deployment/providers/hetzner/single-node-destroy.js';
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
@@ -84,10 +84,10 @@ import {
   createSingleNodeStatusInitialJournal,
   createSingleNodeStatusUpdateTarget,
   createProcessOutcome,
-} from '../../runtime/fixtures/single-node-status-fixture.js';
+} from '../../deployment/fixtures/single-node-status-fixture.js';
 
 const PACKAGED_COMMAND_IMPORT =
-  '../../../src/core/resources/builds/actor-system-cli/control_cmds/deployment.js';
+  '../../../src/cli/packaged/control_cmds/deployment.js';
 
 const { createPackagedDeploymentCommand } = await import(
   PACKAGED_COMMAND_IMPORT
@@ -2255,6 +2255,51 @@ describe('packaged deployment command adapter', () => {
     expect(harness.requireAwsProvider).not.toHaveBeenCalled();
     expectStatusJournalReadOnly(harness);
     expect(harness.processRef.exitCode).toBeUndefined();
+  });
+
+  it('reads historical status by app, not by the invoking release', async () => {
+    // The harness observes absent resources, as for a planned deployment.
+    const journal = STATUS_HETZNER_JOURNAL;
+    const embedded = createPackagedEmbeddedFixture(STATUS_UPDATE_TARGET);
+    const args = [
+      'status',
+      '--deployment-instance',
+      journal.deploymentInstanceId,
+      '--json',
+    ];
+    expect(embedded.pair.runtime.revisionId).not.toBe(
+      STATUS_AUTHORITY.revision.revisionId,
+    );
+    const newer = makeStatusHarness(journal, { embedded });
+    await parse(newer.command, args);
+    expect(newer.output.failure).not.toHaveBeenCalled();
+    expect(newer.output.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deployment: expect.objectContaining({
+          revisionId: STATUS_AUTHORITY.revision.revisionId,
+        }),
+      }),
+    );
+    expect(newer.readDeploymentPayload).not.toHaveBeenCalled();
+    expectStatusJournalReadOnly(newer);
+
+    const foreign = makeStatusHarness(journal, {
+      readRevisionRuntimePair: async () => ({
+        ...embedded.pair,
+        runtime: { ...embedded.pair.runtime, appId: 'other-app' },
+      }),
+    });
+    await parse(foreign.command, args);
+    expect(foreign.output.failure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining('embedded application authority'),
+      }),
+    );
+    expect(foreign.inspectHetznerStatus).not.toHaveBeenCalled();
+    expect(foreign.inspectAwsStatus).not.toHaveBeenCalled();
+    expect(foreign.inspectRemoteStatus).not.toHaveBeenCalled();
+    expect(foreign.readDeploymentPayload).not.toHaveBeenCalled();
+    expectStatusJournalReadOnly(foreign);
   });
 
   it('derives AWS dispatch from the journal without accepting a provider selector', async () => {

@@ -23,6 +23,8 @@ import { createPackageTarball, readJson } from './package-verification.js';
 import { verifyPackageSeaArtifactHandoff } from './package-sea-verification.js';
 import { createPackageSeaApplicationStateReadinessProof } from './application-state-readiness-proof.js';
 import { createPackageSeaCoordinatorHandoff } from './package-sea-coordinator-handoff.js';
+import { openInstalledStore } from './installed-store-open.js';
+import { withSystemdProofControl } from './service/systemd-proof-store.js';
 import {
   assertOwnedSystemdProofRoot,
   resetOwnedSystemdProofRoot,
@@ -32,13 +34,9 @@ import {
   attachSeaInspector,
   spawnInspectorPausedProcess,
 } from './sea-inspector.js';
-import { createControlDBClient } from '../src/core/lib/config/db.js';
-import { parseApplicationPackageReceiptOutput } from '../src/cli/app/package-command-receipt.js';
-import {
-  LocalApplicationActivationPhase,
-  createLocalApplicationActivation,
-} from '../src/core/lib/db/tables/local-application-activation.js';
-import { LOCAL_APP_EXECUTION_LEDGER_TABLE } from '../src/core/runtime/local-app-storage.js';
+import { parseApplicationPackageReceiptOutput } from '../src/packaging/application/package-command-receipt.js';
+import { LocalApplicationActivationPhase } from '../src/ledger/local-application-activation.js';
+import { LOCAL_APP_EXECUTION_LEDGER_TABLE } from '../src/host/local-app-storage.js';
 
 /** @typedef {ReturnType<typeof spawnInspectorPausedProcess>} InspectedCommand */
 /** @typedef {ReturnType<typeof parseApplicationPackageReceiptOutput>['artifacts'][number]} PackageArtifactReceipt */
@@ -73,7 +71,7 @@ const POLL_INTERVAL_MS = 250;
 const EXPECTED_TIMER_DELAY_MS = 180_000;
 const CHILD_EXIT_TIMEOUT_MS = 30_000;
 const ACTIVATION_STORE_WRITE_BREAKPOINT = Object.freeze({
-  sourceSuffix: 'src/core/lib/db/tables/local-application-activation.js',
+  sourceSuffix: 'src/ledger/local-application-activation.js',
   anchor: 'return { applied: true, activation: toSnapshot(record) };',
   occurrence: 1,
 });
@@ -96,7 +94,7 @@ const ACTIVATION_RESTORE_CRASH_BOUNDARIES = Object.freeze(
   ].map((phase, index) => Object.freeze({ writeNumber: index + 5, phase })),
 );
 const FAILING_RESIDENT_SOURCE_SUFFIX =
-  'src/core/runtime/services/ledger-service-command.js';
+  'src/cli/packaged/ledger-service-command.js';
 const FAILING_RESIDENT_CODE =
   "if (process.env.WHARFIE_RUNTIME_COMMAND === 'ledger-service') process.exit(0);";
 const FAILING_RESIDENT_INJECTION = [
@@ -403,15 +401,20 @@ function spawnProcessGroupSync(command, args, options) {
     error: reviveSupervisorError(value.error),
   };
 }
+const READINESS_SOURCE = 'src/application-state/application-state-readiness.js';
 const READINESS_CRASH_BOUNDARIES = Object.freeze([
   Object.freeze({
     name: 'retained-adopted-before-destination-advance',
+    sourceSuffix: READINESS_SOURCE,
+    occurrence: 1,
     anchor:
       'const destinationAuthority = await table.adoptCoordinatorAuthority(',
     destinationAdopted: false,
   }),
   Object.freeze({
     name: 'destination-advanced-before-adopted-control-cas',
+    sourceSuffix: READINESS_SOURCE,
+    occurrence: 1,
     anchor: 'return await readiness.advanceAdopted({',
     destinationAdopted: true,
   }),
@@ -447,15 +450,27 @@ async function initializeApplicationStateProof(installedPackageRoot) {
     await import(
       pathToFileURL(path.join(installedPackageRoot, relativePath)).href
     );
-  const [adapter, lifecycle, readiness, application, barrier, dbConfig] =
-    await Promise.all([
-      installedModule('src/core/lib/db/adapters/lmdb.js'),
-      installedModule('src/core/lib/db/tables/ledger-service-lifecycle.js'),
-      installedModule('src/core/lib/db/tables/application-state-readiness.js'),
-      installedModule('src/core/lib/db/tables/application-state.js'),
-      installedModule('src/core/lib/db/tables/application-state-authority.js'),
-      installedModule('src/core/lib/config/db.js'),
-    ]);
+  const [
+    adapter,
+    lifecycle,
+    readiness,
+    application,
+    barrier,
+    dbConfig,
+    host,
+    coordinator,
+    activation,
+  ] = await Promise.all([
+    installedModule('src/storage/adapters/lmdb.js'),
+    installedModule('src/ledger/ledger-service-lifecycle.js'),
+    installedModule('src/ledger/destinations/application-state-readiness.js'),
+    installedModule('src/ledger/destinations/application-state.js'),
+    installedModule('src/ledger/destinations/application-state-authority.js'),
+    installedModule('src/storage/db.js'),
+    installedModule('src/storage/local-store-host.js'),
+    installedModule('src/ledger/coordinator-authority.js'),
+    installedModule(ACTIVATION_STORE_WRITE_BREAKPOINT.sourceSuffix),
+  ]);
   readinessModules = {
     adapter,
     lifecycle,
@@ -463,6 +478,9 @@ async function initializeApplicationStateProof(installedPackageRoot) {
     application,
     barrier,
     dbConfig,
+    host,
+    coordinator,
+    activation,
   };
   applicationStateProof = await createPackageSeaApplicationStateReadinessProof({
     installedPackageRoot,
@@ -476,9 +494,10 @@ async function initializeApplicationStateProof(installedPackageRoot) {
 /**
  * Read retained control and destination evidence without creating or repairing
  * either volume. This also works at a deliberately incomplete handoff.
+ * @param {{pausedCommand?: InspectedCommand, liveReady?: boolean}} [options] - Stopped by default, or an inspected handoff or live READY observation.
  * @returns {Promise<Record<string, any>>} - Separate read-only observations.
  */
-async function readApplicationStateHandoff() {
+async function readApplicationStateHandoff(options = {}) {
   assert.ok(
     readinessModules,
     'installed readiness modules are not initialized',
@@ -490,64 +509,80 @@ async function readApplicationStateHandoff() {
       assert.ok(statSync(path.join(root, 'lmdb', file)).isFile());
     }
   }
-  // Through the running service's store host, never a second open of its
-  // control store. The application-state store below has no read host, so it
-  // is still opened directly beside the service (a known verifier-only
-  // exposure, listed in the choke-point guard).
-  const control = await modules.dbConfig.createControlDBClient('lmdb', {
-    path: storage.controlPath,
-    readOnly: true,
-  });
-  try {
-    const readiness = await modules.readiness
-      .createApplicationStateReadinessStore({
-        db: control,
-        tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
-      })
-      .get({ appId: APP_ID });
-    assert.ok(readiness, 'service must retain its application-state pin');
-    const serviceId = modules.lifecycle.createLedgerServiceId({
-      appId: APP_ID,
-    });
-    const lifecycle = await modules.lifecycle
-      .createLedgerServiceLifecycle({
-        db: control,
-        tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
-      })
-      .get({ serviceId });
-    const ownership = await modules.lifecycle
-      .createLedgerServiceOwnership({
-        db: control,
-        tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
-      })
-      .getOwnership({ serviceId });
-    const destination = modules.adapter.default({
-      path: storage.applicationStatePath,
-      readOnly: true,
-    });
-    try {
-      const table = modules.application.createApplicationStateTable({
-        db: destination,
-        tableName: modules.dbConfig.APPLICATION_STATE_TABLE_NAME,
+  return await withSystemdProofControl(
+    modules,
+    storage.controlPath,
+    options.pausedCommand,
+    async (control, isPausedHere) => {
+      const readiness = await modules.readiness
+        .createApplicationStateReadinessStore({
+          db: control,
+          tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
+        })
+        .get({ appId: APP_ID });
+      assert.ok(readiness, 'service must retain its application-state pin');
+      const serviceId = modules.lifecycle.createLedgerServiceId({
+        appId: APP_ID,
       });
-      const storeIdentity = await table.assertStoreIdentity(readiness.store_id);
-      const destinationAuthority = await table.readCoordinatorAuthority({
-        storeId: readiness.store_id,
-        namespace: APP_ID,
-      });
-      return {
-        readiness,
-        lifecycle,
-        ownership,
-        storeIdentity,
-        destinationAuthority,
-      };
-    } finally {
-      await destination.close();
-    }
-  } finally {
-    await control.close();
-  }
+      const lifecycle = await modules.lifecycle
+        .createLedgerServiceLifecycle({
+          db: control,
+          tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
+        })
+        .get({ serviceId });
+      const ownership = await modules.lifecycle
+        .createLedgerServiceOwnership({
+          db: control,
+          tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
+        })
+        .getOwnership({ serviceId });
+      const authority = await modules.coordinator
+        .createCoordinatorAuthority({
+          db: control,
+          tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
+        })
+        .get({ appId: APP_ID });
+      // Only the existing live READY proof reads the unhosted destination
+      // beside a running resident (listed in the choke-point guard).
+      const destination =
+        options.liveReady && !options.pausedCommand
+          ? modules.adapter.default({
+              path: storage.applicationStatePath,
+              readOnly: true,
+            })
+          : await openInstalledStore(
+              modules.adapter,
+              storage.applicationStatePath,
+              true,
+              {
+                isPausedHere,
+              },
+            );
+      try {
+        const table = modules.application.createApplicationStateTable({
+          db: destination,
+          tableName: modules.dbConfig.APPLICATION_STATE_TABLE_NAME,
+        });
+        const storeIdentity = await table.assertStoreIdentity(
+          readiness.store_id,
+        );
+        const destinationAuthority = await table.readCoordinatorAuthority({
+          storeId: readiness.store_id,
+          namespace: APP_ID,
+        });
+        return {
+          readiness,
+          lifecycle,
+          ownership,
+          authority,
+          storeIdentity,
+          destinationAuthority,
+        };
+      } finally {
+        await destination.close();
+      }
+    },
+  );
 }
 
 /**
@@ -1310,24 +1345,26 @@ function assertOptionalReleaseReference(actual, expected, label) {
 /**
  * Read one exact durable activation snapshot through a separate read-only DB.
  * @param {Readonly<Record<string, string>>} storage - Proof layout.
+ * @param {InspectedCommand} [pausedCommand] - Operator stopped at a verified breakpoint.
  * @returns {Promise<Record<string, any>>} - Existing activation snapshot.
  */
-async function readDurableActivation(storage) {
-  const db = await createControlDBClient('lmdb', {
-    path: storage.controlPath,
-    readOnly: true,
-  });
-  try {
-    const store = createLocalApplicationActivation({
-      db,
-      tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
-    });
-    const activation = await store.get({ appId: APP_ID });
-    assert.ok(activation, 'durable activation is absent');
-    return activation;
-  } finally {
-    await db.close();
-  }
+async function readDurableActivation(storage, pausedCommand) {
+  assert.ok(readinessModules);
+  const modules = readinessModules;
+  return await withSystemdProofControl(
+    modules,
+    storage.controlPath,
+    pausedCommand,
+    async (db) => {
+      const store = modules.activation.createLocalApplicationActivation({
+        db,
+        tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
+      });
+      const activation = await store.get({ appId: APP_ID });
+      assert.ok(activation, 'durable activation is absent');
+      return activation;
+    },
+  );
 }
 
 /**
@@ -1720,21 +1757,13 @@ function expectedPhysicalProjection(options) {
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable and physical crash evidence.
  */
 async function crashActivationCommandAtBoundary(options) {
-  const db = await createControlDBClient('lmdb', {
-    path: options.storage.controlPath,
-    readOnly: true,
-  });
-  const activationStore = createLocalApplicationActivation({
-    db,
-    tableName: LOCAL_APP_EXECUTION_LEDGER_TABLE,
-  });
   /** @type {InspectedCommand | undefined} */
   let command;
   /** @type {SeaInspector | undefined} */
   let inspector;
   try {
     assert.deepEqual(
-      await activationStore.get({ appId: APP_ID }),
+      await readDurableActivation(options.storage),
       options.baseline,
       'activation changed before inspected command start',
     );
@@ -1774,7 +1803,7 @@ async function crashActivationCommandAtBoundary(options) {
         `${options.mode} ${options.action} embedded fault`,
       );
       assert.deepEqual(
-        await activationStore.get({ appId: APP_ID }),
+        await readDurableActivation(options.storage, command),
         options.baseline,
         'activation changed before the embedded fault line executed',
       );
@@ -1807,7 +1836,7 @@ async function crashActivationCommandAtBoundary(options) {
         null,
         `${options.action} exited at activation pause ${observedPauseCount}`,
       );
-      const snapshot = await activationStore.get({ appId: APP_ID });
+      const snapshot = await readDurableActivation(options.storage, command);
       assert.ok(snapshot);
       assert.ok(
         snapshot.recordVersion === observedRecordVersion ||
@@ -1850,8 +1879,11 @@ async function crashActivationCommandAtBoundary(options) {
       `${options.action} SIGKILL at write ${options.boundary.writeNumber}`,
     );
     assert.deepEqual(exit, { code: null, signal: 'SIGKILL' });
-    const afterKill = await activationStore.get({ appId: APP_ID });
+    const afterKill = await readDurableActivation(options.storage);
     assert.deepEqual(afterKill, frozen);
+    announce(
+      `${options.mode}-${options.action}-write-${options.boundary.writeNumber}-${frozen.phase}-verified-after-sigkill`,
+    );
     return Object.freeze({
       mode: options.mode,
       action: options.action,
@@ -1887,7 +1919,6 @@ async function crashActivationCommandAtBoundary(options) {
     });
   } finally {
     await cleanupInspectedCommand(command, inspector);
-    await db.close();
   }
 }
 
@@ -1917,9 +1948,8 @@ async function proveReadinessCrashHandoffs(options) {
       WHARFIE_RUNTIME_ARGS: '[]',
     },
   };
-  const sourceSuffix = 'src/core/runtime/application-state-readiness.js';
   const expectedSourceContent = readFileSync(
-    path.join(options.installedPackageRoot, sourceSuffix),
+    path.join(options.installedPackageRoot, READINESS_SOURCE),
     'utf8',
   );
   const sourceSha256 = createHash('sha256')
@@ -1975,9 +2005,9 @@ async function proveReadinessCrashHandoffs(options) {
         timeoutMs: STATUS_TIMEOUT_MS,
       });
       const breakpoint = await inspector.setSourceBreakpoint(boundary.name, {
-        sourceSuffix,
+        sourceSuffix: boundary.sourceSuffix,
         anchor: boundary.anchor,
-        occurrence: 1,
+        occurrence: boundary.occurrence,
         expectedSourceContent,
       });
       announce(`${boundary.name}-source-bound-breakpoint-ready`);
@@ -1991,7 +2021,9 @@ async function proveReadinessCrashHandoffs(options) {
         readlinkSync(`/proc/${command.child.pid}/exe`),
         options.releasePath,
       );
-      const frozen = await readApplicationStateHandoff();
+      const frozen = await readApplicationStateHandoff({
+        pausedCommand: command,
+      });
       assert.equal(frozen.lifecycle.status, 'STARTING');
       assert.equal(frozen.lifecycle.artifactId, options.desired.artifactId);
       assert.equal(frozen.lifecycle.revisionId, options.desired.revisionId);
@@ -2007,37 +2039,25 @@ async function proveReadinessCrashHandoffs(options) {
         readinessModules.readiness.applicationStateReadinessAuthority(
           frozen.readiness,
         );
-      const inspection = coordinatorHandoff.inspect(
-        coordinatorContext(
-          options.artifactPath,
-          `${boundary.name} paused coordinator`,
-        ),
-      );
-      assert.equal(inspection.observedAuthority.status, 'ACTIVE');
-      assert.equal(
-        inspection.observedAuthority.coordinatorId,
-        frozen.lifecycle.sessionId,
-      );
+      assert.equal(frozen.authority.status, 'ACTIVE');
+      assert.equal(frozen.authority.coordinatorId, frozen.lifecycle.sessionId);
       assert.equal(retainedToken.coordinatorId, released.coordinatorId);
       assert.equal(retainedToken.authorityId, released.authorityId);
       assert.equal(retainedToken.epoch, released.epoch);
-      assert.notEqual(
-        retainedToken.authorityId,
-        inspection.observedAuthority.authorityId,
-      );
-      assert.ok(inspection.observedAuthority.epoch > released.epoch);
+      assert.notEqual(retainedToken.authorityId, frozen.authority.authorityId);
+      assert.ok(frozen.authority.epoch > released.epoch);
       const expectedBarrier = boundary.destinationAdopted
         ? readinessModules.barrier.createApplicationStateCoordinatorAuthorityRecord(
             {
               storeId: frozen.readiness.store_id,
               namespace: APP_ID,
-              authority: inspection.observedAuthority,
+              authority: frozen.authority,
             },
           )
         : baseline.destinationAuthority;
       assert.deepEqual(frozen.destinationAuthority, expectedBarrier);
       assert.equal(readIndependentServiceState().MainPID, '0');
-      assertHistoryUnchanged();
+      assert.deepEqual(readMarkers(), options.markers);
       assert.equal(command.child.kill('SIGKILL'), true);
       const exit = await waitWithTimeout(
         command.exited,
@@ -2046,6 +2066,16 @@ async function proveReadinessCrashHandoffs(options) {
       );
       assert.deepEqual(exit, { code: null, signal: 'SIGKILL' });
       assert.deepEqual(await readApplicationStateHandoff(), frozen);
+      // Public reads would wait on the paused host. Bind them to the same
+      // evidence after confirmed death, before even the refused restart.
+      const inspection = coordinatorHandoff.inspect(
+        coordinatorContext(
+          options.artifactPath,
+          `${boundary.name} after SIGKILL`,
+        ),
+      );
+      assert.deepEqual(inspection.observedAuthority, frozen.authority);
+      assertHistoryUnchanged();
 
       const refused = run(options.releasePath, [], {
         ...serviceRuntime,
@@ -2120,7 +2150,7 @@ async function proveReadinessCrashHandoffs(options) {
         processId: command.child.pid,
         processExit: exit,
         breakpoint: {
-          sourceSuffix,
+          sourceSuffix: boundary.sourceSuffix,
           sourceSha256,
           anchor: boundary.anchor,
           originalLine: breakpoint.originalLine,
@@ -2372,7 +2402,7 @@ async function assertHealthy(status, desired) {
     applicationStateProof,
     'live readiness observer is not initialized',
   );
-  const retained = await readApplicationStateHandoff();
+  const retained = await readApplicationStateHandoff({ liveReady: true });
   assert.equal(retained.lifecycle?.generation, status.runtime.generation);
   assert.equal(
     retained.lifecycle?.revisionId,

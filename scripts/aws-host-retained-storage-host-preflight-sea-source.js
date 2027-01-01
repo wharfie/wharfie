@@ -12,10 +12,12 @@ import { extract as extractTar, list as listTar } from 'tar';
 
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_ARCHIVE_FORMAT =
   'git-archive-tar-v1';
+// This is the entire Git tree, including tests and historical evidence.
+// Reserve separate room for tar headers, directory records and padding.
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_ARCHIVE_BYTES =
-  32 * 1024 * 1024;
+  40 * 1024 * 1024;
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_EXPANDED_BYTES =
-  32 * 1024 * 1024;
+  36 * 1024 * 1024;
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_FILE_BYTES =
   2 * 1024 * 1024;
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_ENTRIES = 4096;
@@ -40,11 +42,11 @@ const REQUIRED_SOURCE_FILES = new Set([
   'scripts/aws-host-retained-storage-host-preflight-sea-delivery.js',
   'scripts/collect-aws-host-retained-storage-preflight-linux.js',
   'scripts/aws-host-retained-storage-host-preflight.js',
-  'src/core/lib/node-sea.js',
-  'src/core/runtime/canonical-order.js',
-  'src/core/runtime/content-id.js',
-  'src/core/runtime/json-value.js',
-  'src/core/runtime/manifest-security.js',
+  'src/host/node-sea.js',
+  'src/contracts/canonical-order.js',
+  'src/contracts/content-id.js',
+  'src/contracts/json-value.js',
+  'src/contracts/manifest-security.js',
 ]);
 
 /** One fixed Git-boundary failure that never includes child output. */

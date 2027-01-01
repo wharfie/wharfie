@@ -4,7 +4,7 @@
 // "reopen\n" opens the store again in this process and reports the result.
 import { createInterface } from 'node:readline';
 
-import { createControlDBClient } from '../../src/core/lib/config/db.js';
+import { createControlDBClient } from '../../src/storage/db.js';
 
 const [storePath, mode, lockWaitArg] = process.argv.slice(2);
 const report = (/** @type {Record<string, unknown>} */ message) =>

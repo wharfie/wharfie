@@ -68,10 +68,18 @@ GUEST_PROOF_ROOT="/var/tmp/wharfie-systemd-proof"
 GUEST_PREPARE_PATH="${GUEST_PROOF_ROOT}/${GUEST_PREPARE_NAME}"
 GUEST_FINAL_PATH="${GUEST_PROOF_ROOT}/${GUEST_FINAL_NAME}"
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "The Lima driver currently requires macOS; run the inner Linux verifier directly on other disposable hosts." >&2
-  exit 1
-fi
+HOST_OS="$(uname -s)"
+case "${HOST_OS}" in
+  Darwin) DEFAULT_TEMP_PARENT=/private/tmp ;;
+  Linux)
+    if [[ "${SCENARIO}" != lifecycle || "$(uname -m)" != x86_64 || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+      echo "Linux Lima requires the lifecycle scenario and accessible x86_64 KVM." >&2
+      exit 1
+    fi
+    DEFAULT_TEMP_PARENT=/tmp
+    ;;
+  *) echo "The Lima driver requires macOS or Linux with KVM." >&2; exit 1 ;;
+esac
 if ! command -v limactl >/dev/null 2>&1; then
   echo "limactl is required (Lima 2.1 or newer)." >&2
   exit 1
@@ -101,7 +109,7 @@ if [[ "${KEEP_VM}" != "0" && "${KEEP_VM}" != "1" ]]; then
 fi
 
 HOST_USER="$(id -un)"
-TEMP_PARENT="${WHARFIE_SYSTEMD_PROOF_TEMP_PARENT:-/private/tmp}"
+TEMP_PARENT="${WHARFIE_SYSTEMD_PROOF_TEMP_PARENT:-${DEFAULT_TEMP_PARENT}}"
 TEMP_PARENT="$(cd "${TEMP_PARENT}" && pwd -P)"
 TEMP_ROOT="$(mktemp -d "${TEMP_PARENT%/}/wfs.XXXXXX")"
 HOST_HELPER="${TEMP_ROOT}/host-helper.mjs"
@@ -256,9 +264,17 @@ write_cleanup_receipt() {
 cleanup() {
   local status=$?
   local failure_directory
+  local guest_uid
   trap - EXIT INT TERM
   set +e
   if [[ "${status}" -ne 0 && "${CREATED}" -eq 1 && -n "${RECEIPT_STAGING}" && ! -f "${RECEIPT_STAGING}/SHA256SUMS" ]]; then
+    if [[ "${HOST_OS}" == Linux ]]; then
+      # Preserve the emulator's reason for startup failure before deleting it.
+      local agent_log="${PROOF_LIMA_HOME}/${INSTANCE}/ha.stderr.log"
+      if [[ -f "${agent_log}" && ! -L "${agent_log}" ]]; then
+        grep -F 'qemu-system-x86_64:' "${agent_log}" | tail -c 4096 >> "${HOST_LOG}" || true
+      fi
+    fi
     if instance_is_listed; then
       if [[ "${SCENARIO}" == "remote-recovery" ]]; then
         for evidence in remote-recovery-prepare.json remote-recovery-final.json remote-recovery-failure.json; do
@@ -292,11 +308,15 @@ cleanup() {
           /usr/bin/systemctl --user status \
           "${PROOF_UNIT_NAME}" \
           --no-pager --full > "${RECEIPT_STAGING}/systemd-status.log" || true
-        lima shell --tty=false "${INSTANCE}" \
-          /usr/bin/journalctl --user \
-          --boot=0 \
-          --unit="${PROOF_UNIT_NAME}" \
-          --no-pager > "${RECEIPT_STAGING}/service-journal.log" || true
+        # The guest can have a volatile system journal and no readable user
+        # journal. Scope the privileged read to this boot, guest and proof unit.
+        if guest_uid="$(lima shell --tty=false "${INSTANCE}" /usr/bin/id -u)" &&
+          [[ "${guest_uid}" =~ ^[1-9][0-9]*$ ]]; then
+          lima shell --tty=false "${INSTANCE}" \
+            /usr/bin/sudo -n /usr/bin/journalctl --boot=0 \
+            "_UID=${guest_uid}" "_SYSTEMD_USER_UNIT=${PROOF_UNIT_NAME}" \
+            --lines=200 --no-pager > "${RECEIPT_STAGING}/service-journal.log" || true
+        fi
       fi
       if [[ "${SCENARIO}" == "lifecycle" ]]; then
         lima shell --tty=false "${INSTANCE}" \
@@ -355,7 +375,7 @@ host verify-helper "${SOURCE_ROOT}/source-provenance.json"
 copy_host_evidence
 echo "Proof source mode: ${SOURCE_MODE}; immutable commit: ${COMMIT}. Original HEAD and content hashes are recorded in source-provenance.json."
 
-IMAGE_URL="$(host image-plan "${SOURCE_ROOT}/lima-original.yaml" "$(uname -m)" "${PROOF_CACHE_ROOT}" "${HOST_PROOF_ROOT}")"
+IMAGE_URL="$(host image-plan "${SOURCE_ROOT}/lima-original.yaml" "$(uname -m)" "${PROOF_CACHE_ROOT}" "${HOST_PROOF_ROOT}" "${HOST_OS}")"
 lima info > "${HOST_PROOF_ROOT}/lima-info.json"
 host host-info "${HOST_PROOF_ROOT}/lima-info.json" "${PROOF_LIMA_HOME}" "${IMAGE_PLAN}"
 if instance_is_listed; then
@@ -406,7 +426,16 @@ if [[ "${SCENARIO}" == "lifecycle" ]]; then
     "${INSTANCE}:${GUEST_PREPARE_PATH}" \
     "${PREPARE_CAPTURE}"
 
+  # Lima removes qemu.pid immediately after signalling the driver. A second
+  # start can race the old process while it still owns the writable disk.
+  if [[ "${HOST_OS}" == Linux ]]; then
+    qemu_pid="$(< "${PROOF_LIMA_HOME}/${INSTANCE}/qemu.pid")"
+    [[ "${qemu_pid}" =~ ^[1-9][0-9]*$ && -d "/proc/${qemu_pid}" ]]
+  fi
   lima stop --tty=false --force "${INSTANCE}"
+  if [[ "${HOST_OS}" == Linux ]]; then
+    host wait-qemu "${qemu_pid}" >> "${HOST_LOG}"
+  fi
   lima start --tty=false "${INSTANCE}"
   lima shell --tty=false --workdir "${GUEST_REPO}" "${INSTANCE}" \
     /usr/bin/env "WHARFIE_SYSTEMD_PROOF_COMMIT=${COMMIT}" \

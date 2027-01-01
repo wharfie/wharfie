@@ -27,12 +27,12 @@ import { fileURLToPath } from 'node:url';
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../src/core/runtime/content-id.js';
-import { SINGLE_NODE_DEPLOYMENT_ROOT } from '../src/core/runtime/single-node-cloud-init.js';
+} from '../src/contracts/content-id.js';
+import { SINGLE_NODE_DEPLOYMENT_ROOT } from '../src/deployment/single-node-cloud-init.js';
 import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_DOMAIN,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
-} from '../src/core/runtime/single-node-remote-activation.js';
+} from '../src/deployment/single-node-remote-activation.js';
 import {
   SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES,
   SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS,
@@ -48,24 +48,24 @@ import {
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
   settleSingleNodeDeploymentReleaseTransition,
-} from '../src/core/runtime/single-node-deployment-journal.js';
-import { createSingleNodeDeploymentUpdateCoordinator } from '../src/core/runtime/single-node-deployment-update.js';
+} from '../src/deployment/single-node-deployment-journal.js';
+import { createSingleNodeDeploymentUpdateCoordinator } from '../src/deployment/single-node-deployment-update.js';
 import {
   createHetznerDeletionRecord,
   createHetznerDestructionAttempt,
-} from '../src/core/runtime/providers/hetzner/single-node-destruction.js';
-import { createHetznerSingleNodeDestroyCoordinator } from '../src/core/runtime/providers/hetzner/single-node-destroy.js';
+} from '../src/deployment/providers/hetzner/single-node-destruction.js';
+import { createHetznerSingleNodeDestroyCoordinator } from '../src/deployment/providers/hetzner/single-node-destroy.js';
 import {
   createHetznerProvisionedResourceRecord,
   createHetznerProvisioningMutationAttempt,
-} from '../src/core/runtime/providers/hetzner/single-node-provisioning.js';
+} from '../src/deployment/providers/hetzner/single-node-provisioning.js';
 // Authority is a deterministic test fixture. No packaged executable, credential,
 // network transport, or cloud provider is used by this local capacity proof.
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
   createSingleNodeStatusUpdateTarget,
-} from '../test/runtime/fixtures/single-node-status-fixture.js';
+} from '../test/deployment/fixtures/single-node-status-fixture.js';
 
 const FORMAT = 'wharfie.deployment-journal-capacity.v1';
 const MAX_REPORT_BYTES = 16 * 1024;

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { assertDomainSeparatedSha256Id } from '../src/core/runtime/content-id.js';
+import { assertDomainSeparatedSha256Id } from '../src/contracts/content-id.js';
 import {
   LIVE_DEPLOYMENT_HOST_FAULT_CODES,
   createLiveDeploymentHost,

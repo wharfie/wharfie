@@ -5,20 +5,20 @@ import process from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
-import { assertDynamoDBTablePinnedForClient } from '../src/core/lib/db/adapters/dynamodb.js';
-import { createCoordinatorAuthorityFence } from '../src/core/lib/db/tables/coordinator-authority.js';
-import { createDynamoDBCoordinatorAuthorityProtocol } from '../src/core/lib/db/tables/dynamodb-coordinator-authority.js';
-import { assertDomainSeparatedSha256Id } from '../src/core/runtime/content-id.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
+import { assertDynamoDBTablePinnedForClient } from '../src/storage/adapters/dynamodb.js';
+import { createCoordinatorAuthorityFence } from '../src/ledger/coordinator-authority.js';
+import { createDynamoDBCoordinatorAuthorityProtocol } from '../src/ledger/dynamodb-coordinator-authority.js';
+import { assertDomainSeparatedSha256Id } from '../src/contracts/content-id.js';
 import {
   DYNAMODB_COORDINATOR_AUTHORITY_TOPOLOGY_SCHEMA_VERSION,
   DYNAMODB_TABLE_RESOURCE_ID_PREFIX,
-} from '../src/core/runtime/dynamodb-coordinator-authority-topology.js';
-import { validateAwsDynamoDBCoordinatorAuthorityTableTopology } from '../src/core/runtime/dynamodb-coordinator-authority-topology-provider.js';
+} from '../src/ledger/dynamodb-coordinator-authority-topology.js';
+import { validateAwsDynamoDBCoordinatorAuthorityTableTopology } from '../src/ledger/dynamodb-coordinator-authority-topology-provider.js';
 import {
   ResidentCoordinatorAuthorityLostError,
   createResidentCoordinatorAuthoritySupervisor,
-} from '../src/core/runtime/services/resident-coordinator-authority.js';
+} from '../src/service/resident-coordinator-authority.js';
 
 export const DYNAMODB_COORDINATOR_AUTHORITY_LIVE_PROOF_SCHEMA_VERSION = 3;
 export const DYNAMODB_COORDINATOR_AUTHORITY_LIVE_PROOF_KIND =
@@ -831,7 +831,7 @@ async function runResidentSupervisorProof(options) {
  * Create the bounded live-proof driver from provider and timing seams.
  * @param {{
  *   admin: {createTable: (input: Record<string, any>) => Promise<any>, describeTable: (input: Record<string, any>) => Promise<any>, deleteTable: (input: Record<string, any>) => Promise<any>, close?: () => Promise<void> | void},
- *   createDBClient: (label: 'coordinator-a'|'coordinator-b') => Promise<import('../src/core/lib/db/base.js').DBClient>,
+ *   createDBClient: (label: 'coordinator-a'|'coordinator-b') => Promise<import('../src/storage/base.js').DBClient>,
  *   createProtocol?: typeof createDynamoDBCoordinatorAuthorityProtocol,
  *   createSupervisor?: typeof createResidentCoordinatorAuthoritySupervisor,
  *   validateTopology?: typeof validateAwsDynamoDBCoordinatorAuthorityTableTopology,
@@ -934,7 +934,7 @@ export function createDynamoDBCoordinatorAuthorityLiveProofDriver(
     const tableName = createDynamoDBCoordinatorAuthorityProofTableName(suffix);
     const appId = `dynamodb-rvn-proof-${suffix}`;
     const mutationPartition = `proof/v1/${suffix}`;
-    /** @type {import('../src/core/lib/db/base.js').DBClient[]} */
+    /** @type {import('../src/storage/base.js').DBClient[]} */
     const clients = [];
     let tableOwned = false;
     /** @type {Readonly<{TableArn: string, TableId: string}> | undefined} */
@@ -1064,7 +1064,7 @@ export function createDynamoDBCoordinatorAuthorityLiveProofDriver(
       const topology = topologies[0];
 
       const protocol = (
-        /** @type {import('../src/core/lib/db/base.js').DBClient} */ db,
+        /** @type {import('../src/storage/base.js').DBClient} */ db,
         /** @type {(milliseconds: number, signal?: AbortSignal) => Promise<void>} */ waiter = wait,
       ) =>
         createProtocol({
@@ -1450,7 +1450,7 @@ export function createDynamoDBCoordinatorAuthorityLiveProofDriver(
  * then serve fresh mutable copies to every SDK client. This prevents retry or
  * refresh from crossing accounts before an ARN exists. Expiring credentials
  * need a conservative cleanup margin; no identity or material enters evidence.
- * @param {{region: string, bindings: import('../src/core/runtime/aws-provider-module.js').AwsSdkBindings, createDynamoDB: typeof import('../src/core/lib/db/adapters/dynamodb.js').default}} options - Loaded AWS bindings and adapter.
+ * @param {{region: string, bindings: import('../src/host/aws-provider-module.js').AwsSdkBindings, createDynamoDB: typeof import('../src/storage/adapters/dynamodb.js').default}} options - Loaded AWS bindings and adapter.
  * @param {{createDriver?: typeof createDynamoDBCoordinatorAuthorityLiveProofDriver, wallNow?: () => number}} [dependencies] - Focused constructor test seams.
  * @returns {Promise<ReturnType<typeof createDynamoDBCoordinatorAuthorityLiveProofDriver>>} - Live proof driver.
  */
@@ -1602,7 +1602,7 @@ async function createLiveDriver(region) {
   const [{ getAwsSdkBindings }, { default: createDynamoDB }] =
     await Promise.all([
       import('@wharfie/aws'),
-      import('../src/core/lib/db/adapters/dynamodb.js'),
+      import('../src/storage/adapters/dynamodb.js'),
     ]);
   const bindings = getAwsSdkBindings();
   return await createDynamoDBCoordinatorAuthorityLiveAwsDriver({

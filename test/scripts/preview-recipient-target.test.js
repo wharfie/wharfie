@@ -3,7 +3,7 @@
 
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from '@jest/globals';
-import { getBuildTargetId } from '../../src/core/runtime/build-target.js';
+import { getBuildTargetId } from '../../src/contracts/build-target.js';
 import {
   PREVIEW_RECIPIENT_TARGET as target,
   cleanupPreviewRecipientTarget,

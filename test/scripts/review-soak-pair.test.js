@@ -6,8 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { reviewSoakPair } from '../../scripts/review-soak-pair.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 
 const SCRIPT = fileURLToPath(
   new URL('../../scripts/review-soak-pair.js', import.meta.url),

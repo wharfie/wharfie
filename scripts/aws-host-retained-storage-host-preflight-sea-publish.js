@@ -3,7 +3,7 @@
 import { constants as fsConstants, promises as fsp } from 'node:fs';
 import path from 'node:path';
 
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 import {
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_ARTIFACT_RECORD_MAX_BYTES,
   validateAwsRetainedStorageHostPreflightSeaArtifactRecord,

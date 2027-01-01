@@ -679,7 +679,7 @@ function inspectPackagedRun(config, timeoutMs = STATUS_TIMEOUT_MS) {
  * Reads across volumes are not atomic; exact final control rechecks reject a
  * restart or handoff during the separate destination observation.
  * @param {Readonly<Record<string, any>>} config - Validated boot configuration.
- * @param {{openReadOnlyDB?: (options: {path: string, readOnly: true}) => import('../../src/core/lib/db/base.js').DBClient}} [ports] - Read-only adapter test port.
+ * @param {{openReadOnlyDB?: (options: {path: string, readOnly: true, holderLock: true}) => import('../../src/storage/base.js').DBClient}} [ports] - Read-only adapter test port.
  * @returns {Promise<Readonly<Record<string, any>>>} - Verified native evidence.
  */
 export async function readBootNativeEvidence(config, ports = {}) {
@@ -702,14 +702,14 @@ export async function readBootNativeEvidence(config, ports = {}) {
     storageModule,
     dbConfig,
   ] = await Promise.all([
-    installedModule('src/core/lib/db/adapters/lmdb.js'),
-    installedModule('src/core/lib/db/tables/ledger-service-lifecycle.js'),
-    installedModule('src/core/lib/db/tables/application-state-readiness.js'),
-    installedModule('src/core/lib/db/tables/coordinator-authority.js'),
-    installedModule('src/core/lib/db/tables/application-state.js'),
-    installedModule('src/core/lib/db/tables/application-state-authority.js'),
-    installedModule('src/core/runtime/local-app-storage.js'),
-    installedModule('src/core/lib/config/db.js'),
+    installedModule('src/storage/adapters/lmdb.js'),
+    installedModule('src/ledger/ledger-service-lifecycle.js'),
+    installedModule('src/ledger/destinations/application-state-readiness.js'),
+    installedModule('src/ledger/coordinator-authority.js'),
+    installedModule('src/ledger/destinations/application-state.js'),
+    installedModule('src/ledger/destinations/application-state-authority.js'),
+    installedModule('src/host/local-app-storage.js'),
+    installedModule('src/storage/db.js'),
   ]);
   const expectedToken = authorityModule.createCoordinatorAuthorityToken(
     config.previousAuthority,
@@ -772,7 +772,13 @@ export async function readBootNativeEvidence(config, ports = {}) {
     assert.ok(left.dev !== right.dev || left.ino !== right.ino);
   }
   const openReadOnly = ports.openReadOnlyDB ?? adapter.default;
-  const controlDB = openReadOnly({ path: controlPath, readOnly: true });
+  // STOPPED can race a restart. Contention invalidates this whole observation;
+  // the outer boot deadline bounds the retry with fresh status and authority.
+  const controlDB = openReadOnly({
+    path: controlPath,
+    readOnly: true,
+    holderLock: true,
+  });
   try {
     const lifecycleStore = lifecycleModule.createLedgerServiceLifecycle({
       db: controlDB,
@@ -807,6 +813,7 @@ export async function readBootNativeEvidence(config, ports = {}) {
     const applicationDB = openReadOnly({
       path: applicationStatePath,
       readOnly: true,
+      holderLock: true,
     });
     let storeIdentity;
     let destinationAuthority;

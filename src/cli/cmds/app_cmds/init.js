@@ -1,6 +1,6 @@
 import { Command } from 'commander';
 
-import { initApp } from '../../app/init-app.js';
+import { initApp } from '../../../packaging/application/init-app.js';
 import { displayFailure } from '../../output/basic.js';
 
 /**

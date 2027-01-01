@@ -11,25 +11,25 @@ import {
   parseLiveDeploymentUpdateProcesses,
 } from '../../scripts/live-deployment-update-interruption.js';
 import { runLiveDeploymentProcess } from '../../scripts/live-deployment-package.js';
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
-import { createDeploymentOpenSshTransport } from '../../src/core/runtime/deployment-openssh-transport.js';
-import { createSingleNodeDeploymentDesired } from '../../src/core/runtime/single-node-deployment-desired.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
+import { createDeploymentOpenSshTransport } from '../../src/deployment/deployment-openssh-transport.js';
+import { createSingleNodeDeploymentDesired } from '../../src/deployment/single-node-deployment-desired.js';
 import {
   prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   recordSingleNodeDeploymentActivation,
   settleSingleNodeDeploymentReleaseTransition,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
-import { getSingleNodeRemoteArtifactPaths } from '../../src/core/runtime/single-node-remote-activation.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
+import { getSingleNodeRemoteArtifactPaths } from '../../src/deployment/single-node-remote-activation.js';
 import {
   activationEvidence,
   createHealthySingleNodeServiceStatus,
   createProcessOutcome,
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
-} from '../runtime/fixtures/single-node-status-fixture.js';
+} from '../deployment/fixtures/single-node-status-fixture.js';
 
 /** @type {Awaited<ReturnType<typeof createSingleNodeStatusAuthorityFixture>>} */
 let fixture;

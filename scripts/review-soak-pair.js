@@ -6,9 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 
-import { createWorkflowRunId } from '../src/core/lib/ledger/workflow-execution-contract.js';
-import { assertApplicationRevisionId } from '../src/core/runtime/application-revision.js';
-import { assertSingleNodeDeploymentInstanceId } from '../src/core/runtime/single-node-deployment-identity.js';
+import { createWorkflowRunId } from '../src/ledger/records/workflow-execution-contract.js';
+import { assertApplicationRevisionId } from '../src/contracts/application-revision.js';
+import { assertSingleNodeDeploymentInstanceId } from '../src/deployment/single-node-deployment-identity.js';
 import { LIVE_DEPLOYMENT_APP_ID } from './live-deployment-package.js';
 import {
   LIVE_DEPLOYMENT_SOAK_LIMITS,

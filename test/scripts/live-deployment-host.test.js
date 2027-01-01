@@ -10,17 +10,17 @@ import {
   rebootLiveDeploymentProvider,
 } from '../../scripts/live-deployment-reboot-child.js';
 import { runLiveDeploymentProcess } from '../../scripts/live-deployment-package.js';
-import { createDeploymentOpenSshTransport } from '../../src/core/runtime/deployment-openssh-transport.js';
-import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/core/runtime/single-node-cloud-init.js';
-import { prepareSingleNodeDeploymentReleaseUpdate } from '../../src/core/runtime/single-node-deployment-journal.js';
-import { getSingleNodeRemoteArtifactPaths } from '../../src/core/runtime/single-node-remote-activation.js';
+import { createDeploymentOpenSshTransport } from '../../src/deployment/deployment-openssh-transport.js';
+import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/deployment/single-node-cloud-init.js';
+import { prepareSingleNodeDeploymentReleaseUpdate } from '../../src/deployment/single-node-deployment-journal.js';
+import { getSingleNodeRemoteArtifactPaths } from '../../src/deployment/single-node-remote-activation.js';
 import {
   createHealthySingleNodeServiceStatus,
   createProcessOutcome,
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
   createSingleNodeStatusUpdateTarget,
-} from '../runtime/fixtures/single-node-status-fixture.js';
+} from '../deployment/fixtures/single-node-status-fixture.js';
 
 const ACCEPTANCE_ID = 'a8234df0-0cc3-455f-8d75-afd7b7482903';
 const BOOT_ID = 'a8234df0-0cc3-455f-8d75-afd7b7482904';

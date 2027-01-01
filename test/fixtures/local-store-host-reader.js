@@ -5,8 +5,8 @@
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 
-import { createControlDBClient } from '../../src/core/lib/config/db.js';
-import { connectLocalStoreHost } from '../../src/core/runtime/local-store-host.js';
+import { createControlDBClient } from '../../src/storage/db.js';
+import { connectLocalStoreHost } from '../../src/storage/local-store-host.js';
 
 const [storePath, callTimeoutArg] = process.argv.slice(2);
 const client =

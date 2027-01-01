@@ -4,9 +4,11 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  globSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -20,11 +22,11 @@ import { inject } from 'postject';
 import {
   AWS_PROVIDER_EMBEDDING_POLICY,
   withEmbeddedAwsProvider,
-} from '../src/core/lib/esbuild.js';
+} from '../src/packaging/bundle/esbuild.js';
 import {
   AWS_PROVIDER_CONTRACT_VERSION,
   AWS_PROVIDER_PACKAGE_VERSION,
-} from '../src/core/runtime/aws-provider-module.js';
+} from '../src/host/aws-provider-module.js';
 import { verifyRelocatedProviderFreeSea } from './verify-provider-free-sea.js';
 import {
   createPackageTarball,
@@ -45,8 +47,8 @@ const DEPLOYMENT_INSTANCE_ID = `wdi1_${'A'.repeat(43)}`;
 const PACKAGED_DEPLOYMENT_ID = 'provider-boundary';
 const ENTRYPOINTS = Object.freeze({
   source: 'src/cli/entry.js',
-  packaged: 'src/core/resources/builds/actor-system-cli/index.js',
-  packagedMcp: 'src/core/resources/builds/actor-system-cli/with-mcp.js',
+  packaged: 'src/cli/packaged/index.js',
+  packagedMcp: 'src/cli/packaged/with-mcp.js',
 });
 const GENERATED_ENTRY_FIXTURE = `
 import runtimeOperatorCli from './operator.js';
@@ -216,9 +218,10 @@ function createAwsProviderTarball(directory) {
  * Prove the same narrow generated-entry transform omits or embeds the provider
  * solely according to peer resolution beside the installed core package.
  * @param {string} installedCoreRoot - Provider-free installed core root.
+ * @param {string} root - Private verifier workspace.
  * @returns {Promise<void>}
  */
-async function verifyGeneratedEntryBoundary(installedCoreRoot) {
+async function verifyGeneratedEntryBoundary(installedCoreRoot, root) {
   const embedded = await withEmbeddedAwsProvider(
     {
       stdin: { contents: GENERATED_ENTRY_FIXTURE, resolveDir: REPO_ROOT },
@@ -248,7 +251,7 @@ async function verifyGeneratedEntryBoundary(installedCoreRoot) {
   );
 
   const installedWrapper = await import(
-    `${pathToFileURL(path.join(installedCoreRoot, 'src/core/lib/esbuild.js')).href}?provider-free`
+    `${pathToFileURL(path.join(installedCoreRoot, 'src/packaging/bundle/esbuild.js')).href}?provider-free`
   );
   const providerFree = await installedWrapper.withEmbeddedAwsProvider({
     stdin: {
@@ -272,6 +275,86 @@ async function verifyGeneratedEntryBoundary(installedCoreRoot) {
     providerFree.stdin.contents,
     'provider-free entry preparation must be idempotent',
   );
+
+  // Discover the physical layout independently of the plugin's suffix.
+  // A snapshot copy must bind the sealed instance; neither a changed file
+  // nor a matching basename elsewhere in authored code may be redirected.
+  const loaders = globSync('src/**/aws-provider-module.js', {
+    cwd: installedCoreRoot,
+  });
+  assert.equal(loaders.length, 1);
+  const [loader] = loaders;
+  const copies = path.join(realpathSync(root), 'loader-copies');
+  const original = realpathSync(path.join(installedCoreRoot, loader));
+  const same = path.join(copies, 'snapshot', loader);
+  const changed = path.join(copies, 'changed', loader);
+  const other = path.join(copies, 'authored', path.relative('src', loader));
+  for (const file of [same, changed, other]) {
+    mkdirSync(path.dirname(file), { recursive: true });
+    copyFileSync(original, file);
+  }
+  writeFileSync(changed, 'export const authored = true;\n');
+  // Exercise the importing file's directory, not only the build's cwd.
+  // The generated entry itself imports the original, so just finding it
+  // in the input list would miss an externalized snapshot dependency.
+  const importer = path.join(copies, 'snapshot', ENTRYPOINTS.packaged);
+  const absolute = [same, changed, other];
+  const specifiers = absolute.map((file) =>
+    path.relative(path.dirname(importer), file).split(path.sep).join('/'),
+  );
+  /**
+   * @param {string[]} files - Provider boundary probes.
+   * @returns {string} - One side-effect import for each probe.
+   */
+  const imports = (files) =>
+    files.map((file) => `import ${JSON.stringify(file)};\n`).join('');
+  mkdirSync(path.dirname(importer), { recursive: true });
+  writeFileSync(importer, imports(specifiers));
+  const entry = await installedWrapper.withEmbeddedAwsProvider({
+    stdin: {
+      contents: imports([importer, ...absolute]) + GENERATED_ENTRY_FIXTURE,
+      resolveDir: copies,
+      sourcefile: 'index.js',
+    },
+  });
+  const { metafile } = await build({
+    ...entry,
+    absWorkingDir: copies,
+    bundle: true,
+    write: false,
+    metafile: true,
+    platform: 'node',
+    format: 'esm',
+    external: ['./operator.js', '*/version.js'],
+  });
+  assert.ok(metafile);
+  const inputs = new Map(
+    Object.entries(metafile.inputs).map(([file, input]) => [
+      path.resolve(copies, file),
+      input,
+    ]),
+  );
+  assert.ok(inputs.has(original) && !inputs.has(same));
+  assert.ok(inputs.has(changed) && inputs.has(other));
+  for (const [file, probes] of new Map([
+    [importer, specifiers],
+    [path.join(copies, 'index.js'), absolute],
+  ])) {
+    const edges = inputs.get(file)?.imports;
+    assert.ok(edges);
+    for (const [index, specifier] of probes.entries()) {
+      /** @type {import('esbuild').Metafile['inputs'][string]['imports']} */
+      const matches = edges.filter((edge) => edge.original === specifier);
+      assert.equal(matches.length, 1, specifier);
+      const [edge] = matches;
+      assert.equal(edge.kind, 'import-statement');
+      assert.ok(!edge.external, specifier);
+      assert.equal(
+        path.resolve(copies, edge.path),
+        [original, changed, other][index],
+      );
+    }
+  }
 }
 
 /**
@@ -294,7 +377,7 @@ async function verifyRelocatedProviderSea(
   mkdirSync(relocatedRoot, { recursive: true, mode: 0o700 });
   const loaderEntrypoint = path.join(
     installedCoreRoot,
-    'src/core/runtime/aws-provider-module.js',
+    'src/host/aws-provider-module.js',
   );
   const operatorEntrypoint = path.join(seaRoot, 'operator.js');
   writeFileSync(operatorEntrypoint, 'export default null;\n');
@@ -334,8 +417,9 @@ async function verifyRelocatedProviderSea(
     '',
   ].join('\n');
   const installedWrapper = await import(
-    pathToFileURL(path.join(installedCoreRoot, 'src/core/lib/esbuild.js'))
-      .href + '?provider-sea'
+    pathToFileURL(
+      path.join(installedCoreRoot, 'src/packaging/bundle/esbuild.js'),
+    ).href + '?provider-sea'
   );
   const prepared = await installedWrapper.withEmbeddedAwsProvider(
     {
@@ -538,10 +622,7 @@ try {
   assert.equal(existsSync(runtimeDirectory), false);
 
   const packagedEntrypoint = pathToFileURL(
-    path.join(
-      installedRoot,
-      'src/core/resources/builds/actor-system-cli/index.js',
-    ),
+    path.join(installedRoot, 'src/cli/packaged/index.js'),
   ).href;
   /**
    * @param {'aws'|'hetzner'} provider - Explicit packaged provider.
@@ -594,7 +675,7 @@ try {
     { cwd: consumerDirectory, env: runtimeEnvironment },
   );
   assert.equal(existsSync(runtimeDirectory), false);
-  await verifyGeneratedEntryBoundary(installedRoot);
+  await verifyGeneratedEntryBoundary(installedRoot, packaged.directory);
   const relocatedProviderFreeSeaBytes = await verifyRelocatedProviderFreeSea({
     coreConsumerDirectory: consumerDirectory,
     installedCoreRoot: installedRoot,
@@ -670,7 +751,7 @@ try {
 
   const installedProviderBuildWrapper = await import(
     pathToFileURL(
-      path.join(installedProviderCoreRoot, 'src/core/lib/esbuild.js'),
+      path.join(installedProviderCoreRoot, 'src/packaging/bundle/esbuild.js'),
     ).href + '?provider-enabled'
   );
   const installedProviderEntry =
@@ -693,10 +774,7 @@ try {
   );
 
   const providerLoader = pathToFileURL(
-    path.join(
-      installedProviderCoreRoot,
-      'src/core/runtime/aws-provider-module.js',
-    ),
+    path.join(installedProviderCoreRoot, 'src/host/aws-provider-module.js'),
   ).href;
   const providerProbe = [
     `import * as provider from '@wharfie/aws';`,

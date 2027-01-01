@@ -19,13 +19,13 @@ remaining switches = max(0, floor((4096 - 32 - used records) / 3))
 
 Use the latest validated generation, not elapsed time, disk bytes or the
 number of files including temporary files. A pending switch must settle first.
-The [journal admission check](../../src/core/runtime/single-node-deployment-journal.js)
+The [journal admission check](../../src/deployment/single-node-deployment-journal.js)
 requires room for all three writes before starting a switch.
 
 | Operation | Added records | What advances the controller journal |
 | --- | ---: | --- |
 | First apply, Hetzner fixture | 16 | Initial record and provisioning, three prepare/complete pairs, two address observations, provisioned, SSH host, activating, activation evidence, settlement, active |
-| [Update](../../src/core/runtime/single-node-deployment-update.js) or [rollback](../../src/core/runtime/single-node-deployment-rollback.js) | 3 | Intent, activation evidence, settlement |
+| [Update](../../src/deployment/single-node-deployment-update.js) or [rollback](../../src/deployment/single-node-deployment-rollback.js) | 3 | Intent, activation evidence, settlement |
 | Lost activation reply followed by successful recovery | 3 total | Recovery finishes the existing transition; the intent is not written twice |
 | Prepared transition abandoned before activation evidence | 2 total | Intent and abandonment; a new request consumes its own budget |
 | Repair of an already active release, settled rollback replay, status, exec or normal soak tick | 0 | No new deployment transition; guest workflow history and controller sample receipts are separate |
@@ -33,7 +33,7 @@ requires room for all three writes before starting a switch.
 
 The switch rows assume the original intent stays valid. If the guest retired
 or reopened a pending `--drain` request, continuing to the target
-[renews the intent](../../src/core/runtime/single-node-deployment-journal.js).
+[renews the intent](../../src/deployment/single-node-deployment-journal.js).
 Each renewal adds one record and must pass the same three-write admission
 check. Count renewals separately; the proof does not exercise them.
 

@@ -1,22 +1,22 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
 import {
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { resolveManifestActivityExecutionBinding } from '../../src/core/runtime/app-runs.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
-import { withExecutionLedgerCoordinatorAuthority } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { createLedgerService } from '../../src/core/runtime/services/ledger-service.js';
-import { runLocalResidentActivityService } from '../../src/core/runtime/services/resident-activity-worker.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { resolveManifestActivityExecutionBinding } from '../../src/execution/app-runs.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/ledger/destinations/application-state-effect.js';
+import { withExecutionLedgerCoordinatorAuthority } from '../../src/service/execution-ledger-store.js';
+import { createLedgerService } from '../../src/service/ledger-service.js';
+import { runLocalResidentActivityService } from '../../src/service/resident-activity-worker.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionWriteParams} Transaction */
+/** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
 /** @typedef {'preparing-committed' | 'destination-committed'} CrashBoundary */
-/** @typedef {{mode: 'crash' | 'resident', boundary?: CrashBoundary, execution: import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution, control: ReturnType<typeof import('../../src/core/runtime/operator/execution-ledger-store.js').resolveExecutionLedgerStoreConfiguration>, applicationState: ReturnType<typeof import('../../src/core/runtime/application-state-store.js').resolveApplicationStateStoreConfiguration>}} ChildOptions */
+/** @typedef {{mode: 'crash' | 'resident', boundary?: CrashBoundary, execution: import('../../src/execution/app-runs.js').ManifestActivityExecution, control: ReturnType<typeof import('../../src/service/execution-ledger-store.js').resolveExecutionLedgerStoreConfiguration>, applicationState: ReturnType<typeof import('../../src/application-state/application-state-store.js').resolveApplicationStateStoreConfiguration>}} ChildOptions */
 
 /** @returns {ChildOptions} */
 function parseOptions() {

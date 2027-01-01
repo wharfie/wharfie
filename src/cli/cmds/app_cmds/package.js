@@ -1,10 +1,14 @@
 import { Command } from 'commander';
 
-import { packageLocalApp, stringifyJson } from '../../app/local-app.js';
-import { createApplicationPackageReceipt } from '../../app/package-command-receipt.js';
-import { packageSingleNodeSelfDeployableApp } from '../../app/single-node-self-deployable-package.js';
-import { getHostBuildTarget } from '../../../core/runtime/host-build-target.js';
-import { renderTerminalSafeJson } from '../../../core/runtime/operator/terminal-safe-json.js';
+import {
+  packageLocalApp,
+  stringifyJson,
+} from '../../../packaging/application/local-app.js';
+import { createApplicationPackageReceipt } from '../../../packaging/application/package-command-receipt.js';
+import { packageSingleNodeSelfDeployableApp } from '../../../packaging/application/single-node-self-deployable-package.js';
+import { getHostBuildTarget } from '../../../host/host-build-target.js';
+import { renderTerminalSafeJson } from '../../../host/json/terminal-safe-json.js';
+import { withOperatorStdoutReserved } from '../../../operator/reserved-stdout.js';
 import { displayFailure } from '../../output/basic.js';
 
 /**
@@ -163,48 +167,6 @@ function formatPackageSummary(receipt, durable, hostTarget) {
 }
 
 /**
- * @typedef {(chunk: string | Uint8Array, encoding?: NodeJS.BufferEncoding | (() => void), callback?: (() => void)) => boolean} StreamWrite
- */
-
-/**
- * Reserve stdout for the package receipt while trusted manifest and build code
- * runs in-process. Diagnostics remain visible on stderr.
- * @template T
- * @param {() => Promise<T>} operation - Package operation.
- * @returns {Promise<T>} - Package result.
- */
-async function withPackageStdoutReserved(operation) {
-  const originalStdoutWrite = process.stdout.write;
-  const stderrWrite = process.stderr.write;
-  /** @type {StreamWrite} */
-  const redirectedWrite = function redirectedWrite(chunk, encoding, callback) {
-    /** @type {NodeJS.BufferEncoding | undefined} */
-    const resolvedEncoding =
-      typeof encoding === 'string' ? encoding : undefined;
-    /** @type {(() => void) | undefined} */
-    let resolvedCallback = typeof encoding === 'function' ? encoding : callback;
-    if (typeof resolvedCallback !== 'function') resolvedCallback = undefined;
-
-    const writer = /** @type {StreamWrite} */ (stderrWrite);
-    return writer.call(
-      process.stderr,
-      chunk,
-      resolvedEncoding,
-      resolvedCallback,
-    );
-  };
-
-  process.stdout.write = /** @type {typeof process.stdout.write} */ (
-    redirectedWrite
-  );
-  try {
-    return await operation();
-  } finally {
-    process.stdout.write = originalStdoutWrite;
-  }
-}
-
-/**
  * Create one fresh package command. Injection keeps command serialization
  * independently testable without constructing a native SEA.
  * @param {{
@@ -267,7 +229,7 @@ export function createPackageCommand(dependencies = {}) {
       const jsonOutput = options.json || options.pretty === false;
 
       try {
-        const packageOutput = await withPackageStdoutReserved(async () => {
+        const packageOutput = await withOperatorStdoutReserved(async () => {
           const onProgress = jsonOutput
             ? undefined
             : (/** @type {{message?: unknown}} */ progress) => {

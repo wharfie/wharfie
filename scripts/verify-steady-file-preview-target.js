@@ -13,7 +13,7 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 import {
   STEADY_FILE_PREVIEW_HANDOFF_FILES,
   validateSteadyFilePreviewHandoff,

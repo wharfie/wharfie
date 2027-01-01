@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it } from '@jest/globals';
 
 import { assertLiveDeploymentJournalScope } from '../../scripts/verify-live-deployment.js';
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   abandonSingleNodeDeploymentReleaseUpdate,
   advanceSingleNodeDeploymentJournal,
@@ -10,19 +10,19 @@ import {
   recordSingleNodeDeploymentActivation,
   settleSingleNodeDeploymentReleaseTransition,
   validateSingleNodeDeploymentJournal,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
 import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_DOMAIN,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_KIND,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_SCHEMA_VERSION,
   getSingleNodeRemoteArtifactPaths,
-} from '../../src/core/runtime/single-node-remote-activation.js';
+} from '../../src/deployment/single-node-remote-activation.js';
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
   createSingleNodeStatusUpdateTarget,
-} from '../runtime/fixtures/single-node-status-fixture.js';
+} from '../deployment/fixtures/single-node-status-fixture.js';
 
 /** @typedef {Readonly<Record<string, any>>} Document */
 /** @type {Awaited<ReturnType<typeof createSingleNodeStatusAuthorityFixture>>} */

@@ -1,13 +1,13 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- This bounded proof protocol keeps its exact trust classes beside their strict decoder. */
 
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
-} from '../src/core/runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../src/core/runtime/json-value.js';
-import { assertManifestIsSecretFree } from '../src/core/runtime/manifest-security.js';
-import { validateSha256Digest } from '../src/core/runtime/application-revision.js';
+} from '../src/contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../src/contracts/manifest-security.js';
+import { validateSha256Digest } from '../src/contracts/application-revision.js';
 import {
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_ENTRY_BUNDLE_FORMAT,
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SOURCE_ARCHIVE_FORMAT,

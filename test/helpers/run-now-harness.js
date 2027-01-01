@@ -3,43 +3,43 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import { createCoordinatorAuthority } from '../../src/ledger/coordinator-authority.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
 import {
   LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   createScheduleControl,
   scheduleCursorFence,
-} from '../../src/core/lib/db/tables/schedule-control.js';
-import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
-import { createRunNowId } from '../../src/core/lib/ledger/run-now.js';
-import { createScheduleOccurrenceId } from '../../src/core/lib/ledger/schedule-occurrence.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+} from '../../src/ledger/schedule-control.js';
+import { admissionRequestId } from '../../src/ledger/records/local-admission.js';
+import { createRunNowId } from '../../src/ledger/records/run-now.js';
+import { createScheduleOccurrenceId } from '../../src/ledger/records/schedule-occurrence.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
-} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+} from '../../src/host/embedded/revision-runtime-assets.js';
+import { ActivityProtocolTranscriptValidator } from '../../src/contracts/activity-protocol.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
-} from '../../src/core/runtime/application-revision.js';
-import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest-schedule-binding.js';
-import { changeLocalAdmission } from '../../src/core/runtime/services/local-admission.js';
-import { createRunNowRequest } from '../../src/core/runtime/services/resident-run-now.js';
-import { createResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
-import { runWorkflowLedgerActivity } from '../../src/core/runtime/workflow-ledger-run.js';
+} from '../../src/contracts/application-revision.js';
+import { resolveManifestScheduleBindings } from '../../src/execution/manifest-schedule-binding.js';
+import { changeLocalAdmission } from '../../src/service/local-admission.js';
+import { createRunNowRequest } from '../../src/service/resident-run-now.js';
+import { createResidentScheduleObserver } from '../../src/service/resident-schedule-observer.js';
+import { runWorkflowLedgerActivity } from '../../src/execution/workflow-ledger-run.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').TransactionWriteParams} Transaction */
-/** @typedef {Extract<import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
-/** @typedef {import('../../src/core/runtime/manifest-schedule-binding.js').ManifestScheduleBinding} Binding */
+/** @typedef {import('../../src/storage/base.js').TransactionWriteParams} Transaction */
+/** @typedef {Extract<import('../../src/execution/app-runs.js').ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
+/** @typedef {import('../../src/contracts/schedule-definition.js').ManifestScheduleBinding} Binding */
 
 export const APP_ID = 'run-now-app';
 export const SCHEDULE_ID = 'refresh';

@@ -136,13 +136,13 @@ only for the greetings app. After frozen release builds, the check removes
 the build tree and runs the relocated executables with an empty `PATH` and
 separate private data roots.
 
-- [MCP usage](rust-operations.md#inspect-local-mcp-usage): real stdio calls
+- [MCP usage](rust/mcp.md#inspect-local-mcp-usage): real stdio calls
   with recording off and with `WHARFIE_USAGE=1`. Expect one success and one
   tool error, latency buckets, no test payload markers in the report or
   store, then zero calls after purge.
-- [Schedule health](rust-operations.md#find-a-schedule-that-keeps-failing):
-  allow about four minutes for real calendar slots. `trigger-status
-  --max-consecutive-failures 3` exits 0 below the threshold and 2 on the
+- [Schedule health](rust/health.md#find-a-schedule-that-keeps-failing):
+  allow about four minutes for real calendar slots.
+  `trigger-status --max-consecutive-failures 3` exits 0 below the threshold and 2 on the
   third failure. `--max-success-age 1m` then reports `no-recent-success`
   while `doctor --require-worker` reports healthy. Both thresholds pass
   after the next success. Invalid input exits 1.
@@ -174,7 +174,7 @@ checks. This is source evidence only. [ADR 0051](../architecture/decisions/0051-
 still requires clean SDK and builder integration, relocated execution on the
 advertised targets, recovery, update, rollback and a 48-hour service soak
 before advertising Rust preview support. Keep host stores separate; follow
-the [upgrade procedure](rust-operations.md#upgrade-or-roll-back) for existing data.
+the [upgrade procedure](rust/upgrade.md#upgrade-or-roll-back) for existing data.
 
 ## Maintainer release boundary
 
@@ -317,8 +317,8 @@ or move an npm dist-tag.
 After the public download and [Git tag checks](#check-the-0021-candidate)
 pass, update the installation examples, roadmap, separately published site
 and the `publishedVersion` in `test/cli/docs-command-surface.test.js`.
-Use that same release tag for both Cargo dependencies and the MCP example
-in the [Rust guide](rust-applications.md). Build the example from outside
+Use that same release tag for [both Cargo dependencies](rust-applications.md#write-the-program)
+and the [MCP example](rust/mcp.md). Build the example from outside
 the Wharfie checkout and check that `Cargo.lock` pins both crates to the
 released commit.
 

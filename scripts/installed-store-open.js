@@ -2,7 +2,7 @@
  * Open one of an installed package's local stores natively the way product
  * code does: under its holder lock, so a verifier never opens a store beside
  * a process that writes it, and a resident never starts while a verifier is
- * inside (src/core/lib/db/lmdb-holder-lock.js). A conflict is retried for up
+ * inside (src/storage/lmdb-holder-lock.js). A conflict is retried for up
  * to 10 s, like a product open, and then fails the verification loudly.
  *
  * Two exceptions read without the lock, both read-only:

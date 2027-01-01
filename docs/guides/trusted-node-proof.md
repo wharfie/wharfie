@@ -7,10 +7,10 @@ macOS or Linux with `openssl` available:
 
 ```sh
 npm ci
-npm test -- --runInBand --detectOpenHandles --runTestsByPath test/runtime/trusted-node*.test.js
+npm test -- --runInBand --detectOpenHandles --runTestsByPath test/service/trusted-node*.test.js
 ```
 
-The [suite](../../test/runtime/trusted-node.test.js) creates disposable
+The [suite](../../test/service/trusted-node.test.js) creates disposable
 certificates and private temporary application copies, binds loopback port
 **0** (OS selection), and reaps the children. It
 needs no account, existing data root, fixed port or cloud credentials. The
@@ -23,9 +23,9 @@ does not forward activity inputs or results. Those travel over TLS.
 
 ## Provisioning and operating the internal port
 
-The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/registry.js)
-(grants and leases), [transport.js](../../src/core/runtime/trusted-nodes/transport.js)
-(TLS listener and pins) and [dispatch.js](../../src/core/runtime/trusted-nodes/dispatch.js)
+The checkout modules are [registry.js](../../src/service/trusted-nodes/registry.js)
+(grants and leases), [transport.js](../../src/service/trusted-nodes/transport.js)
+(TLS listener and pins) and [dispatch.js](../../src/service/trusted-nodes/dispatch.js)
 (resident adapter).
 
 1. Provision the same immutable application revision independently at both

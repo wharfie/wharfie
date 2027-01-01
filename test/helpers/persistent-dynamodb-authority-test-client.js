@@ -2,8 +2,8 @@ import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { DB_ADAPTER_NAMES, brandDBClient } from '../../src/core/lib/db/base.js';
-import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import { DB_ADAPTER_NAMES, brandDBClient } from '../../src/storage/base.js';
+import createVanillaDB from '../../src/storage/adapters/vanilla.js';
 
 const LOCK_RETRY_MS = 5;
 const LOCK_TIMEOUT_MS = 5_000;
@@ -24,7 +24,7 @@ const LOCK_TIMEOUT_MS = 5_000;
  * injected topology boundary.
  *
  * @param {{path: string, readOnly?: boolean}} options - Persistent volume.
- * @returns {import('../../src/core/lib/db/base.js').DBClient} - DynamoDB-identified durable test client.
+ * @returns {import('../../src/storage/base.js').DBClient} - DynamoDB-identified durable test client.
  */
 export function createPersistentDynamoDBAuthorityTestClient(options) {
   if (
@@ -84,7 +84,7 @@ export function createPersistentDynamoDBAuthorityTestClient(options) {
     await fsp.rmdir(lockPath);
   }
 
-  /** @template T @param {boolean} mutation @param {(db: import('../../src/core/lib/db/base.js').DBClient) => Promise<T>} operation @returns {Promise<T>} */
+  /** @template T @param {boolean} mutation @param {(db: import('../../src/storage/base.js').DBClient) => Promise<T>} operation @returns {Promise<T>} */
   async function runOperation(mutation, operation) {
     if (closed) {
       throw new Error('Persistent DynamoDB authority test client is closed.');

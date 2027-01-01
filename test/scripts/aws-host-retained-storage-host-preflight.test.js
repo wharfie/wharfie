@@ -18,8 +18,8 @@ import {
 import {
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../../src/core/runtime/content-id.js';
-import { assertManifestIsSecretFree } from '../../src/core/runtime/manifest-security.js';
+} from '../../src/contracts/content-id.js';
+import { assertManifestIsSecretFree } from '../../src/contracts/manifest-security.js';
 
 const SOURCE_COMMIT = 'a'.repeat(40);
 const BOOT_ID = '11111111-2222-3333-8444-555555555555';

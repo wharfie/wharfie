@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createControlDBClient } from '../../../src/core/lib/config/db.js';
+import { createControlDBClient } from '../../../src/storage/db.js';
 import { createIsolatedAuthoredAppFixture } from '../../helpers/isolated-authored-app.js';
 
 const repo = fileURLToPath(new URL('../../..', import.meta.url));

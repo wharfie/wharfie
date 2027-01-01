@@ -7,15 +7,15 @@ import path from 'node:path';
 import process from 'node:process';
 import { TextDecoder } from 'node:util';
 
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   assertSha256Base64Url,
   createCanonicalJsonSha256Id,
   sha256Base64Url,
-} from '../src/core/runtime/content-id.js';
-import { cloneBoundedJsonObject } from '../src/core/runtime/json-value.js';
-import { assertManifestIsSecretFree } from '../src/core/runtime/manifest-security.js';
+} from '../src/contracts/content-id.js';
+import { cloneBoundedJsonObject } from '../src/contracts/json-value.js';
+import { assertManifestIsSecretFree } from '../src/contracts/manifest-security.js';
 
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SCHEMA_VERSION = 1;
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_KIND =

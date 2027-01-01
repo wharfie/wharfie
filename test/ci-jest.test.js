@@ -11,7 +11,11 @@ const expected = {
   2: ['test/b.test.js'],
   full: ['test/b.test.js', 'test/skip.test.js', 'test/a.test.js'],
 };
-const sources = ['src/shared.js', 'src/untouched.js', 'src/reexport.js'];
+const sources = [
+  'src/shared.js',
+  'quarantine/unreferenced/src/untouched.js',
+  'src/reexport.js',
+];
 const thresholds = { branches: 70, functions: 80, lines: 75, statements: 75 };
 /** @type {string} */
 let temp;
@@ -30,7 +34,7 @@ function loc(line) {
 function fixture(shard) {
   const root = `/runner/${shard}/checkout`;
   const shared = `${root}/src/shared.js`;
-  const untouched = `${root}/src/untouched.js`;
+  const untouched = `${root}/quarantine/unreferenced/src/untouched.js`;
   const reexport = `${root}/src/reexport.js`;
   const left = Number(shard !== '2');
   const right = Number(shard !== '1');
@@ -143,7 +147,10 @@ describe('hosted Jest aggregate', () => {
       total: 2,
       pct: 100,
     });
-    expect(report.merged.files['src/untouched.js'].statements.covered).toBe(0);
+    expect(
+      report.merged.files['quarantine/unreferenced/src/untouched.js'].statements
+        .covered,
+    ).toBe(0);
     expect(report.merged.files['src/reexport.js'].lines.total).toBe(0);
     expect(report.tests['test/skip.test.js'].status).toBe('skipped');
   });
@@ -165,8 +172,8 @@ describe('hosted Jest aggregate', () => {
     input.result.coverageMap[input.untouched].s[0] = 1;
     save('full', input);
     expect(merge(true).failures.sort()).toEqual([
+      'Coverage mismatch: quarantine/unreferenced/src/untouched.js',
       'Coverage mismatch: src/shared.js',
-      'Coverage mismatch: src/untouched.js',
       'Test or skip mismatch: test/b.test.js',
       'Test or skip mismatch: test/skip.test.js',
     ]);

@@ -10,7 +10,7 @@ import {
   LIVE_DEPLOYMENT_SOAK_TICK_BUDGET_MS,
 } from '../../scripts/live-deployment-soak.js';
 import { LIVE_DEPLOYMENT_INPUT_BYTES } from '../../scripts/live-deployment-package.js';
-import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { createWorkflowRunId } from '../../src/ledger/records/workflow-execution-contract.js';
 
 /** Assemble one persistent fake host behind independently invoked controllers. */
 function fixture(settings = /** @type {Record<string, any>} */ ({})) {

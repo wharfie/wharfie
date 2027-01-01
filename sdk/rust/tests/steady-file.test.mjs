@@ -8,8 +8,8 @@ import test from 'node:test';
 import * as activities from '../../../examples/steady-file/activities.js';
 import { toDurableInput } from '../../../examples/steady-file/cli.js';
 import steadyFile from '../../../examples/steady-file/wharfie.app.js';
-import { validateAppManifest } from '../../../src/core/runtime/app-manifest.js';
-import { getHostBuildTarget } from '../../../src/core/runtime/host-build-target.js';
+import { validateAppManifest } from '../../../src/contracts/app-manifest.js';
+import { getHostBuildTarget } from '../../../src/host/host-build-target.js';
 import {
   attempt,
   launch,

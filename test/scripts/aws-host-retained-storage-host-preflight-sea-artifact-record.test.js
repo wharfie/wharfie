@@ -16,7 +16,7 @@ import {
   createAwsRetainedStorageHostPreflightSeaDeliveryManifest,
   stringifyAwsRetainedStorageHostPreflightSeaDeliveryManifest,
 } from '../../scripts/aws-host-retained-storage-host-preflight-sea-delivery.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 
 const SOURCE_COMMIT = 'ab'.repeat(20);
 
@@ -284,7 +284,7 @@ describe('AWS retained-storage host preflight SEA artifact record', () => {
     [
       'source archive',
       (record) => {
-        record.sourceArchive.size = 32 * 1024 * 1024 + 1;
+        record.sourceArchive.size = 40 * 1024 * 1024 + 1;
       },
     ],
     [

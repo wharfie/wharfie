@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { jest } from '@jest/globals';
 
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
 import {
   createAwsRetainedStorageHostPreflightSeaLinuxDockerRunErrorForTest,
   createAwsRetainedStorageHostPreflightSeaLinuxDockerProofReceiptForTest,

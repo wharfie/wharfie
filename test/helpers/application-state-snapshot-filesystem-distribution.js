@@ -5,7 +5,7 @@ import { basename, dirname, join } from 'node:path';
 import {
   ApplicationStateSnapshotNotFoundError,
   createApplicationStateSnapshotDistribution,
-} from '../../src/core/runtime/application-state-snapshot-distribution.js';
+} from '../../src/application-state/application-state-snapshot-distribution.js';
 
 /** @param {unknown} error @param {string} code */
 function hasErrorCode(error, code) {

@@ -15,16 +15,16 @@ import {
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createControlDBClient } from '../src/core/lib/config/db.js';
+import { createControlDBClient } from '../src/storage/db.js';
 import {
   createLedgerServiceId,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
-} from '../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleControl } from '../src/core/lib/db/tables/schedule-control.js';
-import { createScheduleOccurrenceId } from '../src/core/lib/ledger/schedule-occurrence.js';
-import { createLocalAppStorageLayout } from '../src/core/runtime/local-app-storage.js';
-import { readMacOSLoginSession } from '../src/core/runtime/services/macos-login-session.js';
+} from '../src/ledger/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../src/ledger/schedule-control.js';
+import { createScheduleOccurrenceId } from '../src/ledger/records/schedule-occurrence.js';
+import { createLocalAppStorageLayout } from '../src/host/local-app-storage.js';
+import { readMacOSLoginSession } from '../src/service/macos-login-session.js';
 import {
   prepareMacOSLoginAgent,
   renderMacOSLoginAgent,

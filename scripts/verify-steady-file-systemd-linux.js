@@ -18,7 +18,7 @@ import {
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-import { parseApplicationPackageReceiptOutput } from '../src/cli/app/package-command-receipt.js';
+import { parseApplicationPackageReceiptOutput } from '../src/packaging/application/package-command-receipt.js';
 import { createPackageTarball, readJson } from './package-verification.js';
 import { verifyPackageSeaArtifactHandoff } from './package-sea-verification.js';
 import { writeSteadyFilePreviewHandoff } from './steady-file-preview-handoff.js';

@@ -16,7 +16,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { inject } from 'postject';
 
-import { AWS_PROVIDER_PACKAGE_VERSION } from '../src/core/runtime/aws-provider-module.js';
+import { AWS_PROVIDER_PACKAGE_VERSION } from '../src/host/aws-provider-module.js';
 import { runCommand } from './package-verification.js';
 
 const HETZNER_AUTHORITY_SENTINEL =
@@ -120,7 +120,7 @@ export async function verifyRelocatedProviderFreeSea(options) {
   const bundlePath = path.join(seaRoot, 'provider-free-entry.cjs');
   const deploymentCommandPath = path.join(
     options.installedCoreRoot,
-    'src/core/resources/builds/actor-system-cli/control_cmds/deployment.js',
+    'src/cli/packaged/control_cmds/deployment.js',
   );
   writeFileSync(
     operatorPath,
@@ -141,7 +141,7 @@ export async function verifyRelocatedProviderFreeSea(options) {
 
   const packagedEntryPath = path.join(
     options.installedCoreRoot,
-    'src/core/resources/builds/packaged-app-entry.js',
+    'src/cli/packaged/packaged-app-entry.js',
   );
   const source = `
 import runtimeOperatorCli from ${JSON.stringify(operatorPath)};
@@ -177,7 +177,7 @@ const ledgerServiceCmd = {};
 })();
 `;
   const installedWrapper = await import(
-    `${pathToFileURL(path.join(options.installedCoreRoot, 'src/core/lib/esbuild.js')).href}?provider-free-sea`
+    `${pathToFileURL(path.join(options.installedCoreRoot, 'src/packaging/bundle/esbuild.js')).href}?provider-free-sea`
   );
   const prepared = await installedWrapper.withEmbeddedAwsProvider({
     stdin: { contents: source, resolveDir: seaRoot, sourcefile: 'index.js' },

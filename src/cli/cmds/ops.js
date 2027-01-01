@@ -1,19 +1,27 @@
 import { Command } from 'commander';
 
-import { createExecutionLedgerOperatorCommands } from '../../core/runtime/operator/execution-ledger-operator.js';
-import { createLocalAdmissionCommand } from '../../core/runtime/operator/local-admission-command.js';
-import { createOperatorStatusCommand } from '../../core/runtime/operator/operator-status-command.js';
-import { createRunNowCommand } from '../../core/runtime/operator/run-now-command.js';
-import { loadPreparedDurableExecution } from '../app/load-durable-execution.js';
-import { createSourceCoordinatorAuthorityCommand } from './ops_cmds/coordinator.js';
+import { createCoordinatorAuthorityCommand } from '../../operator/coordinator-authority-command.js';
+import { createDurableSubmitCommand } from '../../operator/durable-submit-command.js';
+import { createDurableWorkerCommand } from '../../operator/durable-worker-command.js';
+import { createDurableWorkflowSignalCommand } from '../../operator/durable-workflow-signal-command.js';
+import { createDurableWorkflowStartCommand } from '../../operator/durable-workflow-start-command.js';
+import { createExecutionLedgerActivityLogCommand } from '../../operator/execution-ledger-activity-log-command.js';
+import { createExecutionLedgerOperatorCommands } from '../../operator/execution-ledger-operator.js';
+import { createExecutionLedgerRunOutputCommand } from '../../operator/execution-ledger-run-output-command.js';
+import { createLocalAdmissionCommand } from '../../operator/local-admission-command.js';
+import { createOperatorStatusCommand } from '../../operator/operator-status-command.js';
+import { createRunNowCommand } from '../../operator/run-now-command.js';
+import {
+  loadPreparedDurableCliModule,
+  loadPreparedDurableExecution,
+} from '../../packaging/revision/load-durable-execution.js';
+import {
+  displayFailure,
+  displayInfo,
+  displaySuccess,
+} from '../output/basic.js';
 import { createSourceExecutionLedgerHistoryCommand } from './ops_cmds/list.js';
-import { createSourceExecutionLedgerActivityLogCommand } from './ops_cmds/logs.js';
-import { createSourceExecutionLedgerRunOutputCommand } from './ops_cmds/output.js';
 import { createSourceDurableRunCommand } from './ops_cmds/run.js';
-import { createSourceDurableWorkflowSignalCommand } from './ops_cmds/signal.js';
-import { createSourceDurableWorkflowStartCommand } from './ops_cmds/start.js';
-import { createSourceDurableSubmitCommand } from './ops_cmds/submit.js';
-import { createSourceDurableWorkerCommand } from './ops_cmds/worker.js';
 
 /**
  * Build one source durable-operations command group. Every invocation creates
@@ -21,60 +29,58 @@ import { createSourceDurableWorkerCommand } from './ops_cmds/worker.js';
  * @returns {Command} - Fresh source operations command tree.
  */
 export function createSourceOpsCommand() {
-  const {
-    inspectCommand,
-    recoverCommand,
-    retireUnknownCommand,
-    reconcileCommand,
-    reconcileEffectCommand,
-    retryEffectCommand,
-    cancelCommand,
-  } = createExecutionLedgerOperatorCommands();
+  const ledger = createExecutionLedgerOperatorCommands();
+  const source = {
+    loadExecution: loadPreparedDurableExecution,
+    includeDirOption: true,
+  };
+  const output = { success: displaySuccess, failure: displayFailure };
+  // Historical reads select the app explicitly, without executing authored code.
+  const historical = { allowAppId: true };
 
   const ops = new Command('ops').description(
     'Durable execution-ledger operator commands',
   );
   for (const mode of /** @type {const} */ (['status', 'doctor'])) {
     ops.addCommand(
-      Object.assign(
-        createOperatorStatusCommand(
-          {
-            loadExecution: loadPreparedDurableExecution,
-            includeDirOption: true,
-          },
-          mode,
-        ),
-        { skipPathSetup: true },
-      ),
+      Object.assign(createOperatorStatusCommand(source, mode), {
+        skipPathSetup: true,
+      }),
     );
   }
   return ops
     .addCommand(createSourceExecutionLedgerHistoryCommand())
-    .addCommand(createSourceExecutionLedgerActivityLogCommand())
-    .addCommand(createSourceExecutionLedgerRunOutputCommand())
-    .addCommand(createSourceCoordinatorAuthorityCommand())
-    .addCommand(inspectCommand)
-    .addCommand(recoverCommand)
-    .addCommand(retireUnknownCommand)
-    .addCommand(reconcileCommand)
-    .addCommand(reconcileEffectCommand)
-    .addCommand(retryEffectCommand)
-    .addCommand(cancelCommand)
-    .addCommand(createSourceDurableWorkflowSignalCommand())
+    .addCommand(createExecutionLedgerActivityLogCommand(historical))
+    .addCommand(createExecutionLedgerRunOutputCommand(historical))
+    .addCommand(
+      createCoordinatorAuthorityCommand({
+        includeAppIdOption: true,
+        resolveIdentity: ({ appId }) => ({ appId }),
+      }),
+    )
+    .addCommand(ledger.inspectCommand)
+    .addCommand(ledger.recoverCommand)
+    .addCommand(ledger.retireUnknownCommand)
+    .addCommand(ledger.reconcileCommand)
+    .addCommand(ledger.reconcileEffectCommand)
+    .addCommand(ledger.retryEffectCommand)
+    .addCommand(ledger.cancelCommand)
+    .addCommand(createDurableWorkflowSignalCommand({ output }))
     .addCommand(createSourceDurableRunCommand())
+    .addCommand(createRunNowCommand(source))
     .addCommand(
-      createRunNowCommand({
-        loadExecution: loadPreparedDurableExecution,
-        includeDirOption: true,
+      createDurableWorkflowStartCommand({
+        ...source,
+        loadCliModule: loadPreparedDurableCliModule,
+        output,
       }),
     )
-    .addCommand(createSourceDurableWorkflowStartCommand())
-    .addCommand(createSourceDurableSubmitCommand())
+    .addCommand(createDurableSubmitCommand({ ...source, output }))
+    .addCommand(createLocalAdmissionCommand(source))
     .addCommand(
-      createLocalAdmissionCommand({
-        loadExecution: loadPreparedDurableExecution,
-        includeDirOption: true,
+      createDurableWorkerCommand({
+        ...source,
+        output: { ...output, info: displayInfo },
       }),
-    )
-    .addCommand(createSourceDurableWorkerCommand());
+    );
 }

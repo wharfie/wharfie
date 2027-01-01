@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createBoundedProcessRunner } from '../src/core/runtime/bounded-process.js';
+import { createBoundedProcessRunner } from '../src/host/bounded-process.js';
 import {
   cleanupPreviewRecipientTarget,
   finishPreviewRecipientTarget,

@@ -2,16 +2,16 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 
-import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
-import { createLedgerServiceOwnership } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
-import { prepareApplicationStateReadiness } from '../../src/core/runtime/application-state-readiness.js';
+import { loadPreparedDurableExecution } from '../../src/packaging/revision/load-durable-execution.js';
+import { createLedgerServiceOwnership } from '../../src/ledger/ledger-service-lifecycle.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/execution/app-runs.js';
+import { prepareApplicationStateReadiness } from '../../src/application-state/application-state-readiness.js';
 import {
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
-} from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { runResidentActivityWorker } from '../../src/core/runtime/services/resident-activity-worker.js';
-import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
+} from '../../src/service/execution-ledger-store.js';
+import { runResidentActivityWorker } from '../../src/service/resident-activity-worker.js';
+import { acquireLocalLedgerServiceSession } from '../../src/service/ledger-service.js';
 
 export const ResidentAuthoredCrashBoundary = Object.freeze({
   AUTHORED_ENTERED: 'authored-entered',

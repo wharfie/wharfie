@@ -422,9 +422,9 @@ describe('disposable Jest runner', () => {
       throw new Error('Jest did not receive its owned workspace.');
     const [{ default: paths }, { default: NodeBinary }, { default: SeaBuild }] =
       await Promise.all([
-        import('../src/core/lib/paths.js'),
-        import('../src/core/resources/builds/node-binary.js'),
-        import('../src/core/resources/builds/sea-build.js'),
+        import('../src/storage/paths.js'),
+        import('../src/packaging/builds/node-binary.js'),
+        import('../src/packaging/builds/sea-build.js'),
       ]);
     /** @param {string} value */
     const ownedPath = (value) => {

@@ -1,5 +1,5 @@
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { normalizeExecutionPayloadDistributionIdentity } from '../../src/core/lib/payload-store/replicated.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { normalizeExecutionPayloadDistributionIdentity } from '../../src/storage/payloads/replicated.js';
 
 /**
  * Build a test-only immutable execution-payload distribution whose verified

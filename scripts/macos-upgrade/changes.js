@@ -1,6 +1,6 @@
-import { LOCAL_SCHEDULE_HANDOFF_MAX_TRANSFER } from '../../src/core/lib/db/tables/local-schedule-handoff.js';
-import { hasSameCanonicalJson } from '../../src/core/lib/ledger/execution-ledger-contract.js';
-import { compareCanonicalStrings } from '../../src/core/runtime/canonical-order.js';
+import { LOCAL_SCHEDULE_HANDOFF_MAX_TRANSFER } from '../../src/ledger/local-schedule-handoff.js';
+import { hasSameCanonicalJson } from '../../src/ledger/records/execution-ledger-contract.js';
+import { compareCanonicalStrings } from '../../src/contracts/canonical-order.js';
 
 /**
  * @typedef {import('./release.js').Release} Release

@@ -139,7 +139,7 @@ describe('preview recipient acceptance boundaries', () => {
     'rejects timed out or unconfirmed target exits even when command failure is allowed',
     async (outcome) => {
       const run =
-        /** @type {() => Promise<import('../../src/core/runtime/bounded-process.js').BoundedProcessOutcome>} */ (
+        /** @type {() => Promise<import('../../src/host/bounded-process.js').BoundedProcessOutcome>} */ (
           async () => ({
             ...outcome,
             stdout: Buffer.from('secret-output'),

@@ -22,11 +22,11 @@ const REQUIRED_FILES = Object.freeze([
   'scripts/aws-host-retained-storage-host-preflight-sea-delivery.js',
   'scripts/collect-aws-host-retained-storage-preflight-linux.js',
   'scripts/aws-host-retained-storage-host-preflight.js',
-  'src/core/lib/node-sea.js',
-  'src/core/runtime/canonical-order.js',
-  'src/core/runtime/content-id.js',
-  'src/core/runtime/json-value.js',
-  'src/core/runtime/manifest-security.js',
+  'src/host/node-sea.js',
+  'src/contracts/canonical-order.js',
+  'src/contracts/content-id.js',
+  'src/contracts/json-value.js',
+  'src/contracts/manifest-security.js',
 ]);
 const testDirectories = new Set();
 
@@ -657,6 +657,23 @@ describe('AWS retained-storage host-preflight SEA source snapshot', () => {
           },
         ]),
       /file exceeds its byte limit/i,
+    ],
+    [
+      'oversized expanded tree',
+      () => {
+        // Fill the 36 MiB content budget with individually valid files.
+        // Required files push it over, while the tar still fits in 40 MiB.
+        const content = Buffer.alloc(2 * 1024 * 1024);
+        return createRawTar([
+          ...requiredArchiveEntries(),
+          ...Array.from({ length: 18 }, (_, index) => ({
+            path: `part-${index}`,
+            type: /** @type {const} */ ('File'),
+            content,
+          })),
+        ]);
+      },
+      /expanded byte limit/i,
     ],
   ])(
     'rejects a structurally unsafe %s archive without materializing it',

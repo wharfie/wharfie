@@ -46,7 +46,7 @@ function existingVolume(storePath) {
  * under the resident (lmdb-js #370). The application-state store has no read
  * host, so it is still opened directly beside the resident; each such open is
  * reported through `onUnhostedRead` so the verifier can count it.
- * @param {{openReadOnlyDB?: (options: {path: string, readOnly: true}) => import('../src/core/lib/db/base.js').DBClient | Promise<import('../src/core/lib/db/base.js').DBClient>, onUnhostedRead?: (storePath: string) => void}} [ports] - Optional read-only open port for focused assertion tests, and a report of each direct application-state open.
+ * @param {{openReadOnlyDB?: (options: {path: string, readOnly: true}) => import('../src/storage/base.js').DBClient | Promise<import('../src/storage/base.js').DBClient>, onUnhostedRead?: (storePath: string) => void}} [ports] - Optional read-only open port for focused assertion tests, and a report of each direct application-state open.
  * @returns {Promise<{assertReady: (snapshot: Record<string, any> | null) => Promise<Readonly<Record<string, any>>>}>} - Exact live-READY proof.
  */
 export async function createPackageSeaApplicationStateReadinessProof(
@@ -73,13 +73,13 @@ export async function createPackageSeaApplicationStateReadinessProof(
     barrierModule,
     dbConfig,
   ] = await Promise.all([
-    installedModule('src/core/lib/db/adapters/lmdb.js'),
-    installedModule('src/core/lib/db/tables/ledger-service-lifecycle.js'),
-    installedModule('src/core/lib/db/tables/application-state-readiness.js'),
-    installedModule('src/core/lib/db/tables/coordinator-authority.js'),
-    installedModule('src/core/lib/db/tables/application-state.js'),
-    installedModule('src/core/lib/db/tables/application-state-authority.js'),
-    installedModule('src/core/lib/config/db.js'),
+    installedModule('src/storage/adapters/lmdb.js'),
+    installedModule('src/ledger/ledger-service-lifecycle.js'),
+    installedModule('src/ledger/destinations/application-state-readiness.js'),
+    installedModule('src/ledger/coordinator-authority.js'),
+    installedModule('src/ledger/destinations/application-state.js'),
+    installedModule('src/ledger/destinations/application-state-authority.js'),
+    installedModule('src/storage/db.js'),
   ]);
   const openReadOnly =
     ports.openReadOnlyDB ??

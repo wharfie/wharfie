@@ -1,15 +1,15 @@
 import {
   COORDINATOR_AUTHORITY_ID_DOMAIN,
   COORDINATOR_AUTHORITY_ID_PREFIX,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/ledger/destinations/application-state-authority.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   APPLICATION_STATE_SNAPSHOT_DISTRIBUTION_KIND,
   APPLICATION_STATE_SNAPSHOT_TRANSPORT_KIND,
   createApplicationStateSnapshotReference,
   normalizeApplicationStateSnapshotTransport,
-} from '../../src/core/runtime/application-state-snapshot.js';
+} from '../../src/application-state/application-state-snapshot.js';
 
 /** @param {string} prefix @param {string} label */
 function id(prefix, label) {

@@ -1,16 +1,16 @@
 /* eslint-disable jsdoc/require-jsdoc, no-process-exit */
 
-import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
+import { loadPreparedDurableExecution } from '../../src/packaging/revision/load-durable-execution.js';
 import {
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
-} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
-import { createDurableWorkflowStartCommand } from '../../src/core/runtime/operator/durable-workflow-start-command.js';
-import { createExecutionLedgerOperatorCommands } from '../../src/core/runtime/operator/execution-ledger-operator.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { runResidentActivityWorker } from '../../src/core/runtime/services/resident-activity-worker.js';
-import { createLedgerService } from '../../src/core/runtime/services/ledger-service.js';
+} from '../../src/ledger/ledger-service-lifecycle.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/execution/app-runs.js';
+import { createDurableWorkflowStartCommand } from '../../src/operator/durable-workflow-start-command.js';
+import { createExecutionLedgerOperatorCommands } from '../../src/operator/execution-ledger-operator.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
+import { runResidentActivityWorker } from '../../src/service/resident-activity-worker.js';
+import { createLedgerService } from '../../src/service/ledger-service.js';
 
 const WorkerBoundary = Object.freeze({
   CLAIM: 'claim-committed',
@@ -267,7 +267,7 @@ async function runStartResponse(options) {
 /** @param {Record<string, any>} options */
 async function runSignalResponse(options) {
   const { createDurableWorkflowSignalCommand } =
-    await import('../../src/core/runtime/operator/durable-workflow-signal-command.js');
+    await import('../../src/operator/durable-workflow-signal-command.js');
   const boundary = createCommandBoundary(CommandBoundary.SIGNAL_RESPONSE);
   const command = createDurableWorkflowSignalCommand({
     output: {

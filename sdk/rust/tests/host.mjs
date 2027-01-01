@@ -8,7 +8,7 @@ import path from 'node:path';
 import {
   ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES as MAX_FRAME_BYTES,
   ActivityProtocolTranscriptValidator,
-} from '../../../src/core/runtime/activity-protocol.js';
+} from '../../../src/contracts/activity-protocol.js';
 
 const TARGET_DIR =
   process.env.CARGO_TARGET_DIR ?? path.join(import.meta.dirname, '../target');

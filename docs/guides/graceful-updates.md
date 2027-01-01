@@ -134,9 +134,9 @@ retry for the already selected release does not switch it again.
 From the pinned development checkout:
 
 ```sh
-npm test -- --runInBand test/runtime/services/systemd-service-drain.test.js \
-  test/runtime/single-node-deployment-update.test.js \
-  test/runtime/single-node-remote-activation.test.js
+npm test -- --runInBand test/service/systemd/systemd-service-drain.test.js \
+  test/deployment/single-node-deployment-update.test.js \
+  test/deployment/single-node-remote-activation.test.js
 ```
 
 These exercise the ledger, activation and schedule transactions with a

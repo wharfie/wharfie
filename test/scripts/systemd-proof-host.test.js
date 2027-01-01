@@ -24,12 +24,14 @@ import {
   assertLimaSocketPath,
   createProofSource,
   deriveLimaConfig,
+  inspectLimaHost,
   planLimaImage,
   publishProofReceipt,
   reserveProofReceipt,
   sealProofReceipt,
   verifyLimaImage,
   verifyProofHostHelper,
+  waitForQemuExit,
   writeHostCleanup,
 } from '../../scripts/systemd-proof-host.js';
 
@@ -41,9 +43,9 @@ const SAFE_ROOT_NPMRC =
   '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\nregistry=https://registry.npmjs.org/\n';
 const COMMIT = 'a'.repeat(40);
 const ARM_DIGEST =
-  'sha256:cafa1a965b591b7c4184b484ffd8e625981a79d48f9b4ae8a4adf7b4c5ade927';
+  'sha256:ea34206e23c020547e9545654f3ac9369bfd6e02b5d29e0686b143a14cbe73a7';
 const X86_DIGEST =
-  'sha256:5fa5b05e5ec239858c4531485d6023b0896448c2df7c63b34f8dae6ea6051a44';
+  'sha256:ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2';
 /** @type {Array<() => void>} */
 const cleanups = [];
 
@@ -817,6 +819,79 @@ describe('scenario-bound host cleanup evidence', () => {
 });
 
 describe('pinned one-image Lima configuration', () => {
+  test('waits for QEMU to exit before reusing its disk', async () => {
+    const states = ['State:\tD (disk sleep)', 'State:\tZ (zombie)'];
+    await waitForQemuExit('123', {
+      readStatus(file) {
+        expect(file).toBe('/proc/123/status');
+        return states.shift() ?? '';
+      },
+    });
+    expect(states).toEqual([]);
+    await expect(
+      waitForQemuExit('123', {
+        readStatus: () => 'State:\tR (running)',
+        timeoutMs: 0,
+      }),
+    ).rejects.toThrow('did not exit');
+    await waitForQemuExit('123', {
+      readStatus: () => readFileSync(join(ownedRoot(), 'missing'), 'utf8'),
+    });
+    await expect(waitForQemuExit('../self')).rejects.toThrow();
+  });
+
+  test('accepts official Lima release tags without lowering the host version floor', () => {
+    const limaHome = ownedRoot();
+    const infoPath = join(limaHome, 'info.json');
+    const planPath = join(limaHome, 'image-plan.json');
+    const location = join(limaHome, 'guestagent.gz');
+    write(location, 'installed x64 guest agent');
+    write(planPath, JSON.stringify({ hostOS: 'linux', arch: 'x86_64' }));
+    /** @param {string} version */
+    function inspect(version) {
+      write(
+        infoPath,
+        JSON.stringify({
+          version,
+          limaHome,
+          hostOS: 'linux',
+          hostArch: 'x86_64',
+          guestAgents: { x86_64: { location } },
+        }),
+      );
+      return inspectLimaHost({ infoPath, limaHome, planPath });
+    }
+    expect(() => inspect('v2.0.9')).toThrow('Lima 2.1');
+    expect(() => inspect('vv2.3.2')).toThrow('Lima 2.1');
+    expect(inspect('v2.3.2')).toMatchObject({
+      limaVersion: 'v2.3.2',
+      guestAgentSha256: hash('installed x64 guest agent'),
+    });
+  });
+
+  test('Linux KVM changes only the lifecycle hypervisor on x64', () => {
+    const options = {
+      config: PINNED_CONFIG,
+      hostArch: 'x86_64',
+      imagePath: join(ownedRoot(), 'image.img'),
+    };
+    const mac = deriveLimaConfig(options);
+    const linux = deriveLimaConfig({ ...options, hostOS: 'Linux' });
+    expect(linux.config).toBe(mac.config.replace('vmType: vz', 'vmType: qemu'));
+    expect(linux.digest).toBe(X86_DIGEST);
+    expect(linux.derivedConfigSha256).toBe(hash(linux.config));
+    expect(() =>
+      deriveLimaConfig({ ...options, hostOS: 'Linux', hostArch: 'arm64' }),
+    ).toThrow('Unsupported Lima host');
+    const remote = readFileSync(
+      new URL('../systemd/remote-recovery-lima.yaml', import.meta.url),
+      'utf8',
+    );
+    expect(() =>
+      deriveLimaConfig({ ...options, hostOS: 'Linux', config: remote }),
+    ).toThrow('Unsupported Lima host');
+  });
+
   test.each(['arm64', 'x86_64'])(
     'remote recovery selects its image and limits Rosetta to arm64 on %s',
     (hostArch) => {

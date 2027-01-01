@@ -21,7 +21,7 @@ import { REPO_ROOT } from '../../scripts/package-verification.js';
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
-} from '../runtime/fixtures/single-node-status-fixture.js';
+} from '../deployment/fixtures/single-node-status-fixture.js';
 
 /** @type {ReturnType<typeof createSingleNodeStatusActiveJournal>} */
 let journal;
@@ -164,7 +164,7 @@ describe('isolated live provider cleanup audit', () => {
     const heartbeat = path.join(directory, 'credential-heartbeat');
     const readyPath = path.join(directory, 'authority-ready.json');
     const authority = pathToFileURL(
-      path.join(REPO_ROOT, 'src/core/runtime/providers/aws/authority.js'),
+      path.join(REPO_ROOT, 'src/deployment/providers/aws/authority.js'),
     ).href;
     const descendant = `
       const fs = require('node:fs');

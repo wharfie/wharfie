@@ -18,5 +18,5 @@
     "scripts/verify-preview-recipient.js",
     "test/systemd/boot-check.js"
   ],
-  "include": []
+  "include": ["scripts/packaging/sea/**/*.js"]
 }

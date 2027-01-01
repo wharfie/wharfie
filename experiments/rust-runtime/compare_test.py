@@ -47,6 +47,40 @@ def make_app(directory, runtime, binary_name):
 
 
 class PairedHarnessTests(unittest.TestCase):
+    def test_native_build_uses_the_sdk_fixture_in_a_separate_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            targets = set()
+
+            def cargo(args, *, cwd, env, check):
+                target = Path(args[args.index("--target-dir") + 1])
+                targets.add(target)
+                release = target / "release"
+                release.mkdir(parents=True, exist_ok=True)
+                if "bundled-node" in args:
+                    self.assertEqual(cwd, paired.HERE)
+                    (release / "steady-file-rs").write_text("bridge")
+                else:
+                    manifest = cwd / args[args.index("--manifest-path") + 1]
+                    self.assertEqual(manifest.resolve(), paired.REPO / "sdk/rust/Cargo.toml")
+                    self.assertIn("resident-apps", args)
+                    self.assertNotIn("--all-features", args)
+                    # A previously built public example must not stand in for the fixture.
+                    for name in ("steady-file", "fixture-steady-file",
+                                 "typed-workflows", "workflow-crash"):
+                        (release / name).write_text(name)
+
+            with (
+                mock.patch.object(paired, "APPS", {"steady": paired.APPS["steady"]}),
+                mock.patch.object(paired.subprocess, "check_output",
+                                  return_value=b'{"artifacts":[{"path":"sea"}]}'),
+                mock.patch.object(paired.subprocess, "run", side_effect=cargo),
+            ):
+                binaries = paired.build(root)
+            self.assertEqual(len(targets), 2)
+            self.assertEqual(binaries["rust"]["steady"].read_text(), "bridge")
+            self.assertEqual(binaries["native"]["steady"].read_text(), "fixture-steady-file")
+
     def test_app_init_sets_exact_0700_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

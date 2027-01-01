@@ -1,4 +1,4 @@
-import { assertLogicalId } from '../../src/core/runtime/logical-id.js';
+import { assertLogicalId } from '../../src/contracts/logical-id.js';
 import { loginHelperBindings } from '../macos-login-agent.js';
 
 /**

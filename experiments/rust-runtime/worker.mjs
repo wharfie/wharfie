@@ -17,22 +17,22 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { Worker } from 'node:worker_threads';
-import { runDeveloperCli } from '../../src/core/resources/builds/packaged-app-entry.js';
+import { runDeveloperCli } from '../../src/cli/packaged/packaged-app-entry.js';
 import {
   ActivityEffectCancelledBeforeStartError,
   runNodeActivityAttempt,
-} from '../../src/core/runtime/activity-attempt.js';
+} from '../../src/contracts/activity-attempt.js';
 import {
   ActivityProtocolTranscriptValidator,
   validateActivityProtocolHostFrame,
-} from '../../src/core/runtime/activity-protocol.js';
-import { normalizeApplicationStatePutIfAbsentRequest } from '../../src/core/runtime/effects/application-state.js';
+} from '../../src/contracts/activity-protocol.js';
+import { normalizeApplicationStatePutIfAbsentRequest } from '../../src/ledger/destinations/application-state-effect.js';
 import {
   createManualLedgerRunId,
   MANUAL_LEDGER_INVOCATION_ID,
-} from '../../src/core/runtime/manual-ledger-run.js';
-import { createManagedEffectDestinationId } from '../../src/core/lib/ledger/execution-ledger-contract.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/execution/manual-ledger-run.js';
+import { createManagedEffectDestinationId } from '../../src/ledger/records/execution-ledger-contract.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createWorkflowContinuationId,
   createWorkflowInvocationId,
@@ -40,7 +40,7 @@ import {
   createWorkflowSignalWaitId,
   createWorkflowTimerId,
   normalizeWorkflowStartPayload,
-} from '../../src/core/lib/ledger/workflow-execution-contract.js';
+} from '../../src/ledger/records/workflow-execution-contract.js';
 
 const { appId, revisionId, cli, activities, plans } = WHARFIE_APP;
 

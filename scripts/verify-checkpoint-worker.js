@@ -20,15 +20,15 @@ import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { createControlDBClient } from '../src/core/lib/config/db.js';
+import { createControlDBClient } from '../src/storage/db.js';
 import {
   LocalStoreBusyError,
   readLmdbHolderRecord,
   tryAcquireLmdbHolderLock,
-} from '../src/core/lib/db/lmdb-holder-lock.js';
-import { createScheduleControl } from '../src/core/lib/db/tables/schedule-control.js';
-import { createWorkflowRunId } from '../src/core/lib/ledger/workflow-execution-contract.js';
-import { createLocalAppStorageLayout } from '../src/core/runtime/local-app-storage.js';
+} from '../src/storage/lmdb-holder-lock.js';
+import { createScheduleControl } from '../src/ledger/schedule-control.js';
+import { createWorkflowRunId } from '../src/ledger/records/workflow-execution-contract.js';
+import { createLocalAppStorageLayout } from '../src/host/local-app-storage.js';
 import { createIsolatedAuthoredAppFixture } from '../test/helpers/isolated-authored-app.js';
 import { createPackageSeaCoordinatorHandoff } from './package-sea-coordinator-handoff.js';
 import { parsePackageSeaReceipt } from './package-sea-verification.js';

@@ -16,11 +16,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
-import { resolveExecutionPayloadStoreId } from '../../../src/core/lib/config/db.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
-import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../../src/core/runtime/activity-protocol.js';
+import createVanillaDB from '../../../src/storage/adapters/vanilla.js';
+import { resolveExecutionPayloadStoreId } from '../../../src/storage/db.js';
+import { createExecutionLedger } from '../../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../../src/storage/payloads/local.js';
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../../src/contracts/activity-protocol.js';
 
 const REPOSITORY_ROOT = path.resolve(
   fileURLToPath(new URL('../../..', import.meta.url)),

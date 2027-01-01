@@ -5,8 +5,8 @@
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
-import { resolveExecutionPayloadStoreId } from '../../src/core/lib/config/db.js';
-import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
+import { resolveExecutionPayloadStoreId } from '../../src/storage/db.js';
+import { withExecutionLedger } from '../../src/service/execution-ledger-store.js';
 
 const [root, heldWaitArg] = process.argv.slice(2);
 const payloadPath = join(root, 'payloads');

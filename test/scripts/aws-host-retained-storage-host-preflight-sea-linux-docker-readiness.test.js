@@ -14,9 +14,9 @@ import {
   parseAwsRetainedStorageHostPreflightSeaLinuxDockerReadinessArguments,
   stringifyAwsRetainedStorageHostPreflightSeaLinuxDockerReadinessReport,
 } from '../../scripts/aws-host-retained-storage-host-preflight-sea-linux-docker-readiness.js';
-import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
-import { assertManifestIsSecretFree } from '../../src/core/runtime/manifest-security.js';
+import { sortCanonicalJsonValue } from '../../src/contracts/canonical-order.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
+import { assertManifestIsSecretFree } from '../../src/contracts/manifest-security.js';
 
 const IMAGE_ID = `sha256:${'a'.repeat(64)}`;
 const OTHER_IMAGE_ID = `sha256:${'b'.repeat(64)}`;

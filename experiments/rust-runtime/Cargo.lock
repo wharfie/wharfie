@@ -389,23 +389,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
-name = "resident-apps"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "steady-file-example",
- "tempfile",
- "wait-timeout",
- "wharfie-app",
- "wharfie-resident",
-]
-
-[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -582,17 +565,6 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
-
-[[package]]
-name = "steady-file-example"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "wharfie-app",
-]
 
 [[package]]
 name = "steady-file-rs"

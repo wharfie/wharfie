@@ -10,7 +10,7 @@ import process from 'node:process';
 import { TextDecoder } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 import {
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_LINUX_DOCKER_READINESS_TOOLING_PATHS,
   createAwsRetainedStorageHostPreflightSeaLinuxDockerReadinessInspector,

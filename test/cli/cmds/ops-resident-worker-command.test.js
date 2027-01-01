@@ -13,10 +13,10 @@ import {
   AttemptStatus,
   InvocationStatus,
   RunStatus,
-} from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { findLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
+} from '../../../src/ledger/execution-ledger.js';
+import { findLocalStoreHost } from '../../../src/storage/local-store-host.js';
 import { startCli } from '../../helpers/source-cli.js';
-import { createManualLedgerRunId } from '../../../src/core/runtime/manual-ledger-run.js';
+import { createManualLedgerRunId } from '../../../src/execution/manual-ledger-run.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,

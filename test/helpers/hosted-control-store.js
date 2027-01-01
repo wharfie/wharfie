@@ -1,15 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { createControlDBClient } from '../../src/core/lib/config/db.js';
-import { createLedgerServiceOwnership } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+import { createControlDBClient } from '../../src/storage/db.js';
+import { createLedgerServiceOwnership } from '../../src/ledger/ledger-service-lifecycle.js';
 import {
   acquireLocalStoreHost,
   connectLocalStoreHost,
   LocalStoreHostReadError,
-} from '../../src/core/runtime/local-store-host.js';
-import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
+} from '../../src/storage/local-store-host.js';
+import { acquireLocalLedgerServiceSession } from '../../src/service/ledger-service.js';
 
-/** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
+/** @typedef {import('../../src/storage/base.js').DBClient} DBClient */
 /** @typedef {ReturnType<typeof createLedgerServiceOwnership>} Ownership */
 
 /**

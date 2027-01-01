@@ -2,25 +2,25 @@
 
 import path from 'node:path';
 
-import { validateProviderScope } from '../src/core/runtime/deployment-provider-scope.js';
-import { createAwsSingleNodeReadAuthority } from '../src/core/runtime/providers/aws/authority.js';
-import { getAwsSingleNodeDeploymentInventoryFilters } from '../src/core/runtime/providers/aws/ownership.js';
-import { createAwsSingleNodeRunInstancesClientToken } from '../src/core/runtime/providers/aws/resource-identity.js';
+import { validateProviderScope } from '../src/deployment/deployment-provider-scope.js';
+import { createAwsSingleNodeReadAuthority } from '../src/deployment/providers/aws/authority.js';
+import { getAwsSingleNodeDeploymentInventoryFilters } from '../src/deployment/providers/aws/ownership.js';
+import { createAwsSingleNodeRunInstancesClientToken } from '../src/deployment/providers/aws/resource-identity.js';
 import {
   AWS_UNTRACKED_ID_LIMIT,
   createAwsSingleNodeRootInventory,
   isAwsSingleNodeUnrelatedDataDisk,
-} from '../src/core/runtime/providers/aws/single-node-inventory.js';
+} from '../src/deployment/providers/aws/single-node-inventory.js';
 import {
   HetznerApiError,
   createHetznerStatusApiClient,
-} from '../src/core/runtime/providers/hetzner/api-client.js';
+} from '../src/deployment/providers/hetzner/api-client.js';
 import {
   createHetznerCredentialBindingStore,
   validateHetznerCredentialBindingEvidence,
-} from '../src/core/runtime/providers/hetzner/credential-binding.js';
-import { getHetznerDeploymentLabelSelector } from '../src/core/runtime/providers/hetzner/ownership.js';
-import { validateSingleNodeDeploymentJournal } from '../src/core/runtime/single-node-deployment-journal.js';
+} from '../src/deployment/providers/hetzner/credential-binding.js';
+import { getHetznerDeploymentLabelSelector } from '../src/deployment/providers/hetzner/ownership.js';
+import { validateSingleNodeDeploymentJournal } from '../src/deployment/single-node-deployment-journal.js';
 
 const MAX_PAGES = 16;
 const MAX_RECORDS = 4096;

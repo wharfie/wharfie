@@ -1,7 +1,7 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import { transportApplicationStateSnapshot } from '../../src/core/runtime/application-state-snapshot-lmdb.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import { transportApplicationStateSnapshot } from '../../src/application-state/application-state-snapshot-lmdb.js';
 import { createFilesystemApplicationStateSnapshotDistribution } from '../helpers/application-state-snapshot-filesystem-distribution.js';
 
 const BOUNDARIES = new Set([

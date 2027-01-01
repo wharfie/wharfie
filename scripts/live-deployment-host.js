@@ -4,28 +4,28 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { assertDomainSeparatedSha256Id } from '../src/core/runtime/content-id.js';
-import { createDeploymentOpenSshTransport } from '../src/core/runtime/deployment-openssh-transport.js';
-import { readDeploymentSshHostKey } from '../src/core/runtime/deployment-ssh-host-key.js';
-import { createDeploymentSshIdentityStore } from '../src/core/runtime/deployment-ssh-identity.js';
+import { assertDomainSeparatedSha256Id } from '../src/contracts/content-id.js';
+import { createDeploymentOpenSshTransport } from '../src/deployment/deployment-openssh-transport.js';
+import { readDeploymentSshHostKey } from '../src/deployment/deployment-ssh-host-key.js';
+import { createDeploymentSshIdentityStore } from '../src/deployment/deployment-ssh-identity.js';
 import {
   SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH,
   createSingleNodeCloudInit,
-} from '../src/core/runtime/single-node-cloud-init.js';
+} from '../src/deployment/single-node-cloud-init.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
   getSingleNodeDeploymentEffectiveDesired,
   validateSingleNodeDeploymentJournal,
-} from '../src/core/runtime/single-node-deployment-journal.js';
+} from '../src/deployment/single-node-deployment-journal.js';
 import {
   getSingleNodeRemoteArtifactPaths,
   validateSingleNodeRemoteServiceIdentity,
-} from '../src/core/runtime/single-node-remote-activation.js';
-import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../src/core/runtime/single-node-runtime-account.js';
+} from '../src/deployment/single-node-remote-activation.js';
+import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../src/deployment/single-node-runtime-account.js';
 import {
   createLocalAppStorageLayout,
   resolveStableLocalAppDataRoot,
-} from '../src/core/runtime/local-app-storage.js';
+} from '../src/host/local-app-storage.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
 import { rebootLiveDeploymentInChild } from './live-deployment-reboot-child.js';
 import {

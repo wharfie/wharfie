@@ -7,13 +7,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   assertApplicationRevisionId,
   validateSha256Digest,
-} from '../src/core/runtime/application-revision.js';
-import { assertArtifactId } from '../src/core/runtime/artifact-record.js';
+} from '../src/contracts/application-revision.js';
+import { assertArtifactId } from '../src/contracts/artifact-record.js';
 import {
   getBuildTargetId,
   validateBuildTarget,
-} from '../src/core/runtime/build-target.js';
-import { assertDomainSeparatedSha256Id } from '../src/core/runtime/content-id.js';
+} from '../src/contracts/build-target.js';
+import { assertDomainSeparatedSha256Id } from '../src/contracts/content-id.js';
 import { assertStableDecision } from './verify-steady-file-preview-target.js';
 
 export const PREVIEW_RECIPIENT_TARGET = Object.freeze({

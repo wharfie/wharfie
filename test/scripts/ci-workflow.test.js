@@ -70,7 +70,21 @@ describe('CI build contract', () => {
     },
   );
 
+  it('keeps the checkout index available to layout lint on RWX', () => {
+    const push = readFileSync(
+      new URL('../../.rwx/push.yaml', import.meta.url),
+      'utf8',
+    );
+    const checkout = push.split('  - key: code\n')[1]?.split('\n  - key:')[0];
+    expect(checkout).toContain('ref: ${{ init.commit-sha }}');
+    expect(checkout).toMatch(/^ {6}preserve-git-dir: true$/mu);
+  });
+
   it('runs every non-Jest test:ci check once and retains the full local and release path', () => {
+    expect(scripts.lint.split(' && ')).toEqual([
+      'npm run lint:js',
+      'node scripts/check-layout.js',
+    ]);
     const commands = scripts['test:ci'].split(' && ');
     expect(commands).toEqual([
       'npm run lint',
@@ -92,7 +106,10 @@ describe('CI build contract', () => {
     expect(scripts['test:coverage']).toBe(
       'TZ=UTC node ./test/run-jest.js --silent --coverage',
     );
-    expect(config.collectCoverageFrom).toEqual(['src/**/*.js']);
+    expect(config.collectCoverageFrom).toEqual([
+      'src/**/*.js',
+      'quarantine/**/*.js',
+    ]);
     expect(config.coverageThreshold).toEqual({
       global: { branches: 70, functions: 80, lines: 75, statements: 75 },
     });

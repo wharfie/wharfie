@@ -7,14 +7,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { resolveExecutionPayloadStoreId } from '../../../src/core/lib/config/db.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+import createVanillaDB from '../../../src/storage/adapters/vanilla.js';
+import { createExecutionLedger } from '../../../src/ledger/execution-ledger.js';
+import { resolveExecutionPayloadStoreId } from '../../../src/storage/db.js';
+import { createLocalExecutionPayloadStore } from '../../../src/storage/payloads/local.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
-} from '../../../src/core/runtime/manual-ledger-run.js';
+} from '../../../src/execution/manual-ledger-run.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,

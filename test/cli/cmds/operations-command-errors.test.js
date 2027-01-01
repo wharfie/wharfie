@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createExecutionLedgerOperatorCommands } from '../../../src/core/runtime/operator/execution-ledger-operator.js';
+import { createExecutionLedgerOperatorCommands } from '../../../src/operator/execution-ledger-operator.js';
 import { createSourceDurableRunCommand } from '../../../src/cli/cmds/ops_cmds/run.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,

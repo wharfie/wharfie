@@ -1,5 +1,5 @@
-import { loadApp } from '../../app/load-app.js';
-import { createExecutionLedgerHistoryCommand } from '../../../core/runtime/operator/execution-ledger-history-command.js';
+import { loadApp } from '../../../packaging/revision/load-app.js';
+import { createExecutionLedgerHistoryCommand } from '../../../operator/execution-ledger-history-command.js';
 
 /**
  * Build the source run-history command. Source mode resolves application scope

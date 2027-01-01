@@ -4,13 +4,13 @@ import { chmodSync, copyFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { startActivityHelper } from '../../../src/core/lib/code-execution/activity-helper.js';
-import { NativeActivityWire } from '../../../src/core/lib/code-execution/native-activity-wire.js';
+import { startActivityHelper } from '../../../src/execution/activities/activity-helper.js';
+import { NativeActivityWire } from '../../../src/execution/activities/native-activity-wire.js';
 import {
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_CUMULATIVE_PAYLOAD_BYTES as MAX_LOG_BYTES,
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_ENTRIES as MAX_LOGS,
-} from '../../../src/core/lib/ledger/attempt-log.js';
-import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES as MAX_FRAME_BYTES } from '../../../src/core/runtime/activity-protocol.js';
+} from '../../../src/ledger/records/attempt-log.js';
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES as MAX_FRAME_BYTES } from '../../../src/contracts/activity-protocol.js';
 import {
   attempt,
   attemptWithEffects,

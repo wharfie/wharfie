@@ -17,17 +17,17 @@ import {
   verifyDeploymentJournalCapacity,
 } from '../../scripts/verify-deployment-journal-capacity.js';
 
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   SINGLE_NODE_DEPLOYMENT_JOURNAL_ID_DOMAIN,
   SINGLE_NODE_DEPLOYMENT_JOURNAL_ID_PREFIX,
-} from '../../src/core/runtime/single-node-deployment-journal.js';
-import { createSingleNodeDeploymentUpdateCoordinator } from '../../src/core/runtime/single-node-deployment-update.js';
+} from '../../src/deployment/single-node-deployment-journal.js';
+import { createSingleNodeDeploymentUpdateCoordinator } from '../../src/deployment/single-node-deployment-update.js';
 import {
   createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
   createSingleNodeStatusUpdateTarget,
-} from '../runtime/fixtures/single-node-status-fixture.js';
+} from '../deployment/fixtures/single-node-status-fixture.js';
 
 /** @type {string[]} */
 const roots = [];

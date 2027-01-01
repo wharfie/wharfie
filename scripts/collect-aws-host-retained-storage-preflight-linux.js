@@ -3,7 +3,7 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
 import { createAwsRetainedStorageHostPreflightCollector } from './aws-host-retained-storage-host-preflight.js';
-import { sortCanonicalJsonValue } from '../src/core/runtime/canonical-order.js';
+import { sortCanonicalJsonValue } from '../src/contracts/canonical-order.js';
 
 /**
  * Parse one closed, path-free host-fingerprint request.

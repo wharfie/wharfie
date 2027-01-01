@@ -6,8 +6,8 @@ import { jest } from '@jest/globals';
 const ORIGINAL_ARGV = process.argv;
 const ORIGINAL_EXIT_CODE = process.exitCode;
 const ORIGINAL_STDIN_IS_TTY = process.stdin.isTTY;
-const PATHS_MODULE = '../../src/core/lib/paths.js';
-const LOAD_APP_MODULE = '../../src/cli/app/load-app.js';
+const PATHS_MODULE = '../../src/storage/paths.js';
+const LOAD_APP_MODULE = '../../src/packaging/revision/load-app.js';
 const ENTRY_MODULE = '../../src/cli/entry.js';
 
 describe('src/cli/entry main', () => {

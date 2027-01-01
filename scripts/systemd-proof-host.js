@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
@@ -784,15 +786,51 @@ export function assertLimaSocketPath({ limaHome, instance }) {
 }
 
 /**
+ * Wait for the previous Linux driver to release its files. A zombie has
+ * already closed them, even if its parent has not yet reaped it.
+ * @param {string} pid - Captured before the forced stop.
+ * @param {{readStatus?: (file: string) => string, timeoutMs?: number}} [options] - Bounded procfs observation.
+ * @returns {Promise<void>} - Refuses to restart while the driver is live.
+ */
+export async function waitForQemuExit(
+  pid,
+  { readStatus = (f) => fs.readFileSync(f, 'utf8'), timeoutMs = 30000 } = {},
+) {
+  assert.match(pid, /^[1-9]\d*$/);
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    let status;
+    try {
+      status = readStatus(`/proc/${pid}/status`);
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+        return;
+      }
+      throw error;
+    }
+    if (/^State:\s+[ZX]\b/m.test(status)) return;
+    if (performance.now() >= deadline) {
+      throw new Error(`QEMU driver ${pid} did not exit after forced stop.`);
+    }
+    await delay(50);
+  }
+}
+
+/**
  * A closed parser for this repository's pinned config, not a general YAML
  * parser. The images block changes and x64 hosts omit the fixed Rosetta block;
  * provision/probes remain byte-identical.
  * Refuse includes, remote fallbacks, extra top-level keys, mounts or downloads
  * introduced outside that deliberately narrow config surface.
- * @param {{config: string, hostArch: string, imagePath: string}} options - Immutable config bytes and owned local image.
+ * @param {{config: string, hostArch: string, imagePath: string, hostOS?: string}} options - Immutable config bytes and owned local image.
  * @returns {{config: string, arch: string, url: string, digest: string, originalConfigSha256: string, derivedConfigSha256: string}} - Exact one-image derivation.
  */
-export function deriveLimaConfig({ config, hostArch, imagePath }) {
+export function deriveLimaConfig({
+  config,
+  hostArch,
+  imagePath,
+  hostOS = 'Darwin',
+}) {
   assertSafeAbsolutePath(imagePath, true);
   const usesRosetta = config.includes('\nvmOpts:\n');
   const arch =
@@ -801,7 +839,12 @@ export function deriveLimaConfig({ config, hostArch, imagePath }) {
       : hostArch === 'x86_64'
         ? 'x86_64'
         : null;
-  assert.ok(arch, 'Unsupported macOS proof architecture.');
+  assert.ok(arch, 'Unsupported Lima proof architecture.');
+  assert.ok(
+    hostOS === 'Darwin' ||
+      (hostOS === 'Linux' && arch === 'x86_64' && !usesRosetta),
+    'Unsupported Lima host or scenario.',
+  );
   const keys = config
     .split('\n')
     .filter((line) => line && !line.startsWith(' ') && !line.startsWith('#'))
@@ -919,6 +962,9 @@ export function deriveLimaConfig({ config, hostArch, imagePath }) {
   if (arch === 'x86_64') {
     derived = derived.replace(REMOTE_RECOVERY_ROSETTA, '');
   }
+  if (hostOS === 'Linux') {
+    derived = derived.replace(/^vmType: vz$/m, 'vmType: qemu');
+  }
   return {
     config: derived,
     arch,
@@ -930,10 +976,16 @@ export function deriveLimaConfig({ config, hostArch, imagePath }) {
 }
 
 /**
- * @param {{configPath: string, hostArch: string, cacheRoot: string, outputRoot: string}} options - Newly owned local paths.
+ * @param {{configPath: string, hostArch: string, cacheRoot: string, outputRoot: string, hostOS?: string}} options - Newly owned local paths.
  * @returns {Record<string, any>} - Download plan; this helper never downloads.
  */
-export function planLimaImage({ configPath, hostArch, cacheRoot, outputRoot }) {
+export function planLimaImage({
+  configPath,
+  hostArch,
+  cacheRoot,
+  outputRoot,
+  hostOS = 'Darwin',
+}) {
   assertSafeAbsolutePath(configPath);
   assertSafeAbsolutePath(cacheRoot);
   assertSafeAbsolutePath(outputRoot, true);
@@ -946,6 +998,7 @@ export function planLimaImage({ configPath, hostArch, cacheRoot, outputRoot }) {
   const result = deriveLimaConfig({
     config: fs.readFileSync(configPath, 'utf8'),
     hostArch,
+    hostOS,
     imagePath,
   });
   const derivedConfigPath = path.join(outputRoot, 'lima.yaml');
@@ -956,6 +1009,7 @@ export function planLimaImage({ configPath, hostArch, cacheRoot, outputRoot }) {
   const plan = {
     schemaVersion: 1,
     kind: 'wharfie.systemd-proof.image-plan',
+    hostOS: hostOS.toLowerCase(),
     arch: result.arch,
     originalUrl: result.url,
     expectedDigest: result.digest,
@@ -983,13 +1037,15 @@ export function inspectLimaHost({ infoPath, limaHome, planPath }) {
     limaHome,
     'Lima did not use the private task-owned home.',
   );
-  assert.equal(info.hostOS, 'darwin', 'Lima lifecycle proof requires macOS.');
+  assert.ok(plan.hostOS === 'darwin' || plan.hostOS === 'linux');
+  assert.equal(info.hostOS, plan.hostOS, 'Lima host differs from image plan.');
   assert.equal(
     info.hostArch,
     plan.arch,
     'Lima architecture differs from the selected image.',
   );
-  const version = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(info.version);
+  // Official archives retain the tag prefix in `info`, unlike `--version`.
+  const version = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(info.version);
   assert.ok(
     version &&
       (Number(version[1]) > 2 ||
@@ -1368,9 +1424,9 @@ export function publishProofReceipt(
 
 /**
  * @param {string[]} args - Small host-only command surface used by the driver.
- * @returns {void} - Only bounded source/private-state/receipt operations.
+ * @returns {Promise<void>} - Only bounded source/private-state/receipt operations.
  */
-function main(args) {
+async function main(args) {
   const [command, ...values] = args;
   switch (command) {
     case 'source': {
@@ -1386,12 +1442,22 @@ function main(args) {
       assert.equal(values.length, 2);
       assertLimaSocketPath({ limaHome: values[0], instance: values[1] });
       break;
+    case 'wait-qemu':
+      assert.equal(values.length, 1);
+      await waitForQemuExit(values[0]);
+      process.stdout.write(`QEMU driver ${values[0]} exited before restart.\n`);
+      break;
     case 'image-plan': {
-      assert.equal(values.length, 4);
-      const [configPath, hostArch, cacheRoot, outputRoot] = values;
-      process.stdout.write(
-        `${planLimaImage({ configPath, hostArch, cacheRoot, outputRoot }).originalUrl}\n`,
-      );
+      assert.equal(values.length, 5);
+      const [configPath, hostArch, cacheRoot, outputRoot, hostOS] = values;
+      const plan = planLimaImage({
+        configPath,
+        hostArch,
+        cacheRoot,
+        outputRoot,
+        hostOS,
+      });
+      process.stdout.write(`${plan.originalUrl}\n`);
       break;
     }
     case 'host-info':
@@ -1462,7 +1528,7 @@ if (
       'v24.13.1',
       'Systemd proof host tools require Node 24.13.1.',
     );
-    main(process.argv.slice(2));
+    await main(process.argv.slice(2));
   } catch (error) {
     process.stderr.write(
       `${error instanceof Error ? error.message : 'Systemd proof host operation failed.'}\n`,

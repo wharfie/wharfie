@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
   copyFileSync,
+  cpSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -35,6 +36,132 @@ function fixture() {
   );
   roots.push(root);
   return { root, directory: path.join(root, 'reports'), log: jest.fn() };
+}
+
+/** @param {string} root @param {boolean} [wrongNode] */
+function stageSeaVerifier(root, wrongNode = false) {
+  const scripts = path.join(root, 'scripts');
+  const temporary = path.join(root, 'temp');
+  mkdirSync(scripts);
+  mkdirSync(temporary);
+  symlinkSync(
+    fileURLToPath(new URL('../../src/', import.meta.url)),
+    path.join(root, 'src'),
+  );
+  const source = fileURLToPath(new URL('../../scripts/', import.meta.url));
+  // Copy the complete nested graph and its top-level imports. A symlink back
+  // into scripts/ could resolve missing helpers or retain reports in the repo.
+  cpSync(path.join(source, 'packaging'), path.join(scripts, 'packaging'), {
+    recursive: true,
+  });
+  for (const file of readdirSync(source)) {
+    if (file.endsWith('.js'))
+      copyFileSync(path.join(source, file), path.join(scripts, file));
+  }
+  const metadata = JSON.parse(
+    readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+  );
+  if (wrongNode) metadata.devEngines.runtime.version = '0.0.0';
+  writeFileSync(path.join(root, 'package.json'), JSON.stringify(metadata));
+  return { scripts, temporary };
+}
+
+// Drive the entry past installation without spawning npm or building a SEA.
+// Only these additional cases replace the costly stages in the private copy.
+/** @param {string} scripts */
+function stageSeaScenarios(scripts) {
+  const sea = path.join(scripts, 'packaging', 'sea');
+  for (const name of ['package-verification', 'package-sea-verification']) {
+    copyFileSync(
+      path.join(scripts, `${name}.js`),
+      path.join(scripts, `real-${name}.js`),
+    );
+  }
+  writeFileSync(
+    path.join(scripts, 'package-verification.js'),
+    `
+    export * from './real-package-verification.js';
+    import { readJson } from './real-package-verification.js';
+    import { createHash } from 'node:crypto';
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    import { dirname, join } from 'node:path';
+    const {version} = readJson('package.json');
+    export function createPackageTarball() {
+      return { directory: join(process.env.TMPDIR, 'pack'), tarballPath: 'fixture.tgz',
+        cleanup() { throw new Error('tarball cleanup'); } };
+    }
+    export function runCommand(command, args, { cwd }) {
+      if (args.includes('fixture.tgz')) {
+        for (const name of ['@wharfie/wharfie/package.json', 'lmdb/package.json', '.bin/wharfie']) {
+          const file = join(cwd, 'node_modules', name);
+          mkdirSync(dirname(file), {recursive: true});
+          writeFileSync(file, JSON.stringify({version}));
+        }
+      }
+      if (args[1] === 'package') {
+        const output = args[args.indexOf('--output-dir') + 1];
+        mkdirSync(output);
+        const path = join(output, 'app');
+        writeFileSync(path, '{}');
+        return {stdout: JSON.stringify({
+          revisionId: 'wrv1_' + Buffer.alloc(32, 1).toString('base64url'),
+          artifacts: [{path, fileName: 'app', recordPath: path,
+            byteDigest: { value: createHash('sha256').update('{}').digest('base64url') }}]
+        })};
+      }
+      return {stdout: version};
+    }`,
+  );
+  writeFileSync(
+    path.join(scripts, 'package-sea-verification.js'),
+    `
+    export {verifierChildStatuses} from './real-package-sea-verification.js';
+    export const parsePackageSeaReceipt = JSON.parse;
+    export const verifyPackageSeaArtifactHandoff = ({ receipt }) => ({
+      revision: {revisionId: receipt.revisionId, contract: {schedules: {}}}
+    });`,
+  );
+  writeFileSync(
+    path.join(sea, 'cli.js'),
+    `export function verifySourceCli() {}
+     export const verifyRelocatedCli = () => ({
+       embeddedManifest: {app: {id: 'fixture'}, schedules: {}}
+     });`,
+  );
+  writeFileSync(
+    path.join(sea, 'resident.js'),
+    `export const createResidentFixture = async () => ({});
+     export function verifyResidentRecovery() {
+       if (process.env.SEA_FAILURE === 'combined cleanup') throw new Error('resident failure');
+       console.log('resident');
+     }`,
+  );
+  writeFileSync(
+    path.join(sea, 'schedule.js'),
+    `export async function packageAndVerifyRelocatedSeaScheduleRestart() {
+       console.log('schedule');
+       return {expected: {occurrenceId: 'fixture-occurrence'}};
+     }`,
+  );
+  for (const [file, name] of [
+    ['durable', 'verifyDurableExecution'],
+    ['effects', 'verifyRelocatedSeaCrashMatrix'],
+    ['settlement', 'verifyRelocatedSeaMixedSettlementCrashMatrix'],
+    ['reconciliation', 'verifyRelocatedSeaEffectReconciliationCrashMatrix'],
+    ['successors', 'verifyRelocatedSeaManagedEffectSuccessorCrashMatrix'],
+    ['workflow', 'verifyRelocatedSeaWorkflowCrashMatrix'],
+    ['timer-signal', 'verifyRelocatedSeaTimerSignalWorkflow'],
+  ]) {
+    writeFileSync(
+      path.join(sea, `${file}.js`),
+      `export async function ${name}() {
+        if (process.env.SEA_FAILURE === 'watchdog' && '${file}' === 'workflow') {
+          await new Promise(() => setInterval(() => {}, 1000));
+        }
+        console.log('${file}');
+      }`,
+    );
+  }
 }
 
 afterEach(() => {
@@ -241,6 +368,13 @@ describe('retained validation failure reports', () => {
 
   it('keeps at most ten reports when independent processes fail concurrently', async () => {
     const options = fixture();
+    // A contending writer skips its report. Start at capacity so even one
+    // successful child publication has to prune, regardless of scheduling.
+    for (let index = 0; index < 10; index += 1) {
+      expect(retainFailureDiagnostic(failure, options)).toBeDefined();
+    }
+    const initial = new Set(readdirSync(options.directory));
+    expect(initial.size).toBe(10);
     const helperUrl = new URL(
       '../../scripts/validation-failure.js',
       import.meta.url,
@@ -273,10 +407,17 @@ describe('retained validation failure reports', () => {
       ),
     );
     expect(exits).toEqual([0, 0, 0, 0]);
-    expect(readdirSync(options.directory)).toHaveLength(10);
+    const retained = readdirSync(options.directory);
+    expect(retained).toHaveLength(10);
     expect(existsSync(path.join(options.directory, '.jest-report.lock'))).toBe(
       false,
     );
+    const published = retained.filter((name) => !initial.has(name));
+    expect(published.length).toBeGreaterThan(0);
+    for (const name of published) {
+      const text = readFileSync(path.join(options.directory, name), 'utf8');
+      expect(JSON.parse(text)).toMatchObject({ runner: 'jest', status: 23 });
+    }
   });
 
   const itOnUnix = process.platform === 'win32' ? it.skip : it;
@@ -365,41 +506,9 @@ describe('retained validation failure reports', () => {
     'reports actual SEA verifier $mode failures and cleans its allocated workspaces',
     ({ mode, phase, status, signal }) => {
       const options = fixture();
-      const scripts = path.join(options.root, 'scripts');
-      const temporary = path.join(options.root, 'temp');
-      mkdirSync(scripts);
-      mkdirSync(temporary);
-      symlinkSync(
-        fileURLToPath(new URL('../../src/', import.meta.url)),
-        path.join(options.root, 'src'),
-      );
-      const sourceScripts = fileURLToPath(
-        new URL('../../scripts/', import.meta.url),
-      );
-      // Run the actual entry point in an isolated checkout. Its helper imports
-      // remain real; only child-process launch is injected before ESM imports.
-      for (const file of readdirSync(sourceScripts).filter((file) =>
-        file.endsWith('.js'),
-      )) {
-        const source = path.join(sourceScripts, file);
-        const destination = path.join(scripts, file);
-        if (
-          [
-            'verify-package-sea.js',
-            'package-verification.js',
-            'validation-failure.js',
-          ].includes(file)
-        )
-          copyFileSync(source, destination);
-        else symlinkSync(source, destination);
-      }
-      const metadata = JSON.parse(
-        readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
-      );
-      if (mode === 'preflight') metadata.devEngines.runtime.version = '0.0.0';
-      writeFileSync(
-        path.join(options.root, 'package.json'),
-        JSON.stringify(metadata),
+      const { scripts, temporary } = stageSeaVerifier(
+        options.root,
+        mode === 'preflight',
       );
       if (mode === 'report-unavailable')
         writeFileSync(path.join(options.root, '.wharfie'), 'caller-owned');
@@ -459,6 +568,114 @@ describe('retained validation failure reports', () => {
           command: phase === 'package-tarball' ? 'npm' : 'package-sea',
           durationMs: expect.any(Number),
         });
+      }
+    },
+  );
+
+  itOnUnix.each(['watchdog', 'combined cleanup', 'cleanup'])(
+    'retains the actual SEA phase on %s failure',
+    (mode) => {
+      const { root } = fixture();
+      const { scripts, temporary } = stageSeaVerifier(root);
+      stageSeaScenarios(scripts);
+      const timeout = mode === 'watchdog';
+      const result = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '--eval',
+          `
+          import childProcess from 'node:child_process';
+          import fs from 'node:fs';
+          import { syncBuiltinESMExports } from 'node:module';
+          childProcess.spawnSync = (command, args) => {
+            if (command === 'ps') return {stdout:
+              (process.pid + 1) + ' ' + process.pid + ' 00:02 S\\n456 ' + process.pid + ' 00:03 S private-args\\n'};
+            if (command !== 'pkill') throw new Error('Unexpected launch: ' + command);
+            console.log(args.join(' '));
+          };
+          const remove = fs.rmSync;
+          fs.rmSync = (target, options) => {
+            if (process.env.SEA_FAILURE === 'combined cleanup' &&
+                target.startsWith(process.cwd() + '/temp/wharfie-package-sea-'))
+              throw new Error('workspace cleanup');
+            remove(target, options);
+          };
+          syncBuiltinESMExports();
+          try { await import('./scripts/verify-package-sea.js'); }
+          catch (error) {
+            if (!(error instanceof AggregateError)) throw error;
+            console.log(JSON.stringify(error.errors.map(e => e.message)));
+            process.exitCode = 1;
+          }`,
+        ],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            TMPDIR: temporary,
+            SEA_FAILURE: mode,
+            WHARFIE_VERIFY_PACKAGE_SEA_TIMEOUT_MS: timeout ? '100' : '30000',
+          },
+          timeout: 10000,
+        },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result).toMatchObject({
+        status: timeout ? 124 : 1,
+        stdout: expect.stringMatching(/^durable\n/),
+      });
+      const lines = result.stdout.trim().split('\n');
+      const last = lines.pop();
+      if (mode === 'cleanup') {
+        expect(lines.pop()).toMatch(/^Verified installed Wharfie /);
+        expect(lines.pop()).toMatch(/^Observer control-store reads: /);
+      }
+      expect(lines).toEqual([
+        'durable',
+        'effects',
+        'settlement',
+        'reconciliation',
+        'successors',
+        ...(timeout ? [] : ['workflow', 'timer-signal']),
+        ...(mode === 'cleanup' ? ['resident'] : []),
+        ...(mode === 'cleanup' && process.platform === 'linux'
+          ? ['schedule']
+          : []),
+      ]);
+      const directory = path.join(root, '.wharfie', 'validation-failures');
+      const reports = readdirSync(directory);
+      expect(reports).toHaveLength(1);
+      const report = readFileSync(path.join(directory, reports[0]), 'utf8');
+      expect(JSON.parse(report)).toMatchObject({
+        runner: 'package-sea',
+        phase:
+          mode === 'combined cleanup'
+            ? 'resident-recovery'
+            : timeout
+              ? 'workflow-crash'
+              : 'cleanup',
+      });
+      if (timeout) {
+        expect(last).toBe(`-KILL -P ${result.pid}`);
+        expect(result.stderr).toContain(
+          "exceeded 100ms in phase 'workflow-crash'",
+        );
+        expect(result.stderr).toContain(
+          `${result.pid + 1} ${result.pid} 00:02 S`,
+        );
+        expect(result.stderr + report).not.toContain('private-args');
+      } else if (mode === 'cleanup') {
+        expect(JSON.parse(String(last))).toEqual(['tarball cleanup']);
+        expect(readdirSync(temporary)).toEqual([]);
+      } else {
+        expect(JSON.parse(String(last))).toEqual([
+          'resident failure',
+          'tarball cleanup',
+          'workspace cleanup',
+          `SEA verifier work remains after cleanup: ${path.join(temporary, readdirSync(temporary)[0])}`,
+        ]);
       }
     },
   );

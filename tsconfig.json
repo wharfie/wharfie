@@ -15,11 +15,14 @@
     "types": ["node"]
   },
   "include": [
-    "src/app.d.ts",
-    "src/core/**/*.js",
-    "src/cli/**/*.js",
+    "src/**/*.d.ts",
+    "src/**/*.js",
+    "quarantine/**/*.js",
     "examples/**/*.js",
     "packages/aws/**/*.js",
+    "scripts/check-layout.js",
+    "scripts/layout/**/*.js",
+    "scripts/macos-upgrade-preflight.js",
     "scripts/aws-host-retained-storage-host-preflight.js",
     "scripts/aws-host-retained-storage-host-preflight-sea-artifact-record.js",
     "scripts/aws-host-retained-storage-host-preflight-sea-build.js",

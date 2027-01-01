@@ -25,9 +25,9 @@ import {
   prepareMacOSLoginAgent,
   renderMacOSLoginAgent,
 } from '../../scripts/macos-login-agent.js';
-import { createSha256Id } from '../../src/core/runtime/content-id.js';
-import { readLocalStoreVolume } from '../../src/core/lib/db/lmdb-volume.js';
-import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
+import { createSha256Id } from '../../src/contracts/content-id.js';
+import { readLocalStoreVolume } from '../../src/storage/lmdb-volume.js';
+import { createLocalAppStorageLayout } from '../../src/host/local-app-storage.js';
 import { createStoreFiles } from '../helpers/macos-upgrade.js';
 
 const itOnMac =

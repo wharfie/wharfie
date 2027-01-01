@@ -8,33 +8,33 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import createLMDB from '../../../src/core/lib/db/adapters/lmdb.js';
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
+import createLMDB from '../../../src/storage/adapters/lmdb.js';
+import createVanillaDB from '../../../src/storage/adapters/vanilla.js';
 import {
   createApplicationStateDBClient,
   resolveExecutionPayloadStoreId,
-} from '../../../src/core/lib/config/db.js';
+} from '../../../src/storage/db.js';
 import {
   AttemptStatus,
   EffectStatus,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
-} from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
-import { ActivityProtocolTranscriptValidator } from '../../../src/core/runtime/activity-protocol.js';
+} from '../../../src/ledger/execution-ledger.js';
+import { createLocalExecutionPayloadStore } from '../../../src/storage/payloads/local.js';
+import { ActivityProtocolTranscriptValidator } from '../../../src/contracts/activity-protocol.js';
 import {
   APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS,
   APPLICATION_STATE_RECONCILIATION_VERIFIER_DESCRIPTOR,
-} from '../../../src/core/runtime/effects/application-state.js';
+} from '../../../src/ledger/destinations/application-state-effect.js';
 import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectReconciliationCatalog,
-} from '../../../src/core/runtime/effects/builtin-catalog.js';
+} from '../../../src/execution/builtin-catalog.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
-} from '../../../src/core/runtime/manual-ledger-run.js';
+} from '../../../src/execution/manual-ledger-run.js';
 import { acquireResidentSessionOnly } from '../../helpers/hosted-control-store.js';
 import { runCliAsync } from '../../helpers/source-cli.js';
 
@@ -293,7 +293,7 @@ async function createRetryableApplicationStateEffect(
  * @param {string} dbPath - Control-store directory.
  * @param {string} tableName - Ledger table name.
  * @param {{appId: string, idempotencyKey: string, started?: boolean, completed?: boolean, uncertain?: boolean}} options - Persisted run shape.
- * @param {(options: {path: string}) => import('../../../src/core/lib/db/base.js').DBClient} [createDB] - Local test adapter factory.
+ * @param {(options: {path: string}) => import('../../../src/storage/base.js').DBClient} [createDB] - Local test adapter factory.
  * @returns {Promise<{runId: string, attemptId: string, evidence?: Record<string, any>}>} - Durable run identity and optional reconciliation evidence.
  */
 async function createManualRun(
@@ -392,7 +392,7 @@ async function createManualRun(
  * @param {string} dbPath - Control-store directory.
  * @param {string} tableName - Ledger table name.
  * @param {string} runId - Durable run ID.
- * @param {(options: {path: string}) => import('../../../src/core/lib/db/base.js').DBClient} [createDB] - Local test adapter factory.
+ * @param {(options: {path: string}) => import('../../../src/storage/base.js').DBClient} [createDB] - Local test adapter factory.
  * @returns {Promise<Record<string, any> | null>} - Verified current view.
  */
 async function readRun(dbPath, tableName, runId, createDB = createVanillaDB) {

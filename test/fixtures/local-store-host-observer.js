@@ -1,8 +1,8 @@
 // A high-rate operator-style observer: every cycle opens the control store
 // through the product's read path, reads the resident lifecycle, and closes
 // it. Run with the LMDB open recorder preloaded. Prints one JSON summary.
-import { createControlDBClient } from '../../src/core/lib/config/db.js';
-import { createLedgerServiceLifecycle } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+import { createControlDBClient } from '../../src/storage/db.js';
+import { createLedgerServiceLifecycle } from '../../src/ledger/ledger-service-lifecycle.js';
 
 const [controlPath, tableName, serviceId, durationArg, intervalArg] =
   process.argv.slice(2);

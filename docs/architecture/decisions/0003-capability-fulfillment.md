@@ -26,7 +26,7 @@ Every proposed change is represented by a plan, while acknowledging values that 
 
 ### Logical names and uniqueness
 
-Use the [canonical logical ID](../../../src/core/runtime/logical-id.js) for
+Use the [canonical logical ID](../../../src/contracts/logical-id.js) for
 each named segment: 1–63 lowercase ASCII letters and digits separated by
 single hyphens, beginning with a letter. Reject other spellings; never trim,
 case-fold, truncate, or concatenate segments to obtain identity.

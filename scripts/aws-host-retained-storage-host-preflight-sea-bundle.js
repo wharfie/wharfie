@@ -6,7 +6,7 @@ import path from 'node:path';
 import { TextDecoder } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
-import { build as esbuild } from '../src/core/lib/esbuild.js';
+import { build as esbuild } from '../src/packaging/bundle/esbuild.js';
 
 const NODE_TARGET = 'node24.13.1';
 const GENERATED_SOURCE_NAME =

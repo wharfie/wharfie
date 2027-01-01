@@ -11,11 +11,11 @@ import {
   verifierChildStatuses,
   verifyPackageSeaArtifactHandoff,
 } from '../../scripts/package-sea-verification.js';
-import { getPackageArtifactFileName } from '../../src/cli/app/package-artifact-file-name.js';
-import { createApplicationPackageReceipt } from '../../src/cli/app/package-command-receipt.js';
-import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
-import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
-import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import { getPackageArtifactFileName } from '../../src/packaging/application/package-artifact-file-name.js';
+import { createApplicationPackageReceipt } from '../../src/packaging/application/package-command-receipt.js';
+import { createApplicationRevision } from '../../src/contracts/application-revision.js';
+import { createArtifactRecord } from '../../src/contracts/artifact-record.js';
+import { sha256Base64Url } from '../../src/contracts/content-id.js';
 
 const APP_ID = 'package-sea-verifier';
 const TARGET = Object.freeze({
@@ -337,17 +337,18 @@ describe('package SEA verification handoff', () => {
   });
 
   it('keeps both native consumers on the public receipt boundary', () => {
-    const verifierSource = readFileSync(
-      new URL('../../scripts/verify-package-sea.js', import.meta.url),
-      'utf8',
-    );
-
-    expect(verifierSource.match(/parsePackageSeaReceipt\(/g)).toHaveLength(2);
-    expect(
-      verifierSource.match(/verifyPackageSeaArtifactHandoff\(\{/g),
-    ).toHaveLength(2);
-    expect(verifierSource).not.toMatch(/packageResult\.revision/);
-    expect(verifierSource).not.toMatch(/packagedArtifact\.revisionId/);
-    expect(verifierSource).not.toMatch(/packagedArtifact\.record\b/);
+    for (const consumer of [
+      '../../scripts/verify-package-sea.js',
+      '../../scripts/packaging/sea/schedule.js',
+    ]) {
+      const source = readFileSync(new URL(consumer, import.meta.url), 'utf8');
+      expect(source.match(/parsePackageSeaReceipt\(/g)).toHaveLength(1);
+      expect(source.match(/verifyPackageSeaArtifactHandoff\(\{/g)).toHaveLength(
+        1,
+      );
+      expect(source).not.toMatch(/packageResult\.revision/);
+      expect(source).not.toMatch(/packagedArtifact\.revisionId/);
+      expect(source).not.toMatch(/packagedArtifact\.record\b/);
+    }
   });
 });

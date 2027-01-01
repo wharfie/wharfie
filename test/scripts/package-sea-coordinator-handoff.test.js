@@ -27,13 +27,13 @@ import {
 import {
   COORDINATOR_AUTHORITY_ID_DOMAIN,
   COORDINATOR_AUTHORITY_ID_PREFIX,
-} from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
+} from '../../src/ledger/coordinator-authority.js';
+import { createCanonicalJsonSha256Id } from '../../src/contracts/content-id.js';
 import {
   createCoordinatorAuthorityInspectionDocument,
   createCoordinatorAuthorityOperatorReleaseRequestId,
   validateCoordinatorAuthorityTakeoverReceipt,
-} from '../../src/core/runtime/operator/coordinator-authority-command.js';
+} from '../../src/operator/coordinator-authority-command.js';
 
 const APP_ID = 'package-sea-handoff';
 const SESSION_ID = `wss_${'A'.repeat(43)}`;

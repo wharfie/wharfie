@@ -3,8 +3,8 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { loadApp } from '../../../src/cli/app/load-app.js';
-import { findLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
+import { loadApp } from '../../../src/packaging/revision/load-app.js';
+import { findLocalStoreHost } from '../../../src/storage/local-store-host.js';
 import { createIsolatedAuthoredAppFixture } from '../../helpers/isolated-authored-app.js';
 import { runCliAsync, startCli } from '../../helpers/source-cli.js';
 

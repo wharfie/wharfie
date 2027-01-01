@@ -2,16 +2,16 @@
 
 import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
-import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
-import { createLedgerServiceOwnership } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
-import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
-import { createBuiltinManagedEffectCatalog } from '../../src/core/runtime/effects/builtin-catalog.js';
-import { executeManagedEffectSuccessorRun } from '../../src/core/runtime/managed-effect-successor.js';
-import { withExecutionLedgerCoordinatorAuthority } from '../../src/core/runtime/operator/execution-ledger-store.js';
-import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
+import createLMDB from '../../src/storage/adapters/lmdb.js';
+import { createExecutionLedger } from '../../src/ledger/execution-ledger.js';
+import { createLedgerServiceOwnership } from '../../src/ledger/ledger-service-lifecycle.js';
+import { createLocalExecutionPayloadStore } from '../../src/storage/payloads/local.js';
+import { openApplicationStateDB } from '../../src/application-state/application-state-store.js';
+import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/ledger/destinations/application-state-effect.js';
+import { createBuiltinManagedEffectCatalog } from '../../src/execution/builtin-catalog.js';
+import { executeManagedEffectSuccessorRun } from '../../src/execution/managed-effect-successor.js';
+import { withExecutionLedgerCoordinatorAuthority } from '../../src/service/execution-ledger-store.js';
+import { acquireLocalLedgerServiceSession } from '../../src/service/ledger-service.js';
 
 const Boundary = Object.freeze({
   AUTHORIZATION: 'successor-authorization-committed',
