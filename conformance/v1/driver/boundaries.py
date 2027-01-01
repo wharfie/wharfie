@@ -4,7 +4,8 @@ import os
 
 from contract import SCHEDULES, SUITE, TRIALS, WATCHDOG, canonical, measured, require, same, sha
 from oracle import current, document
-from trial import HISTORY, auth, contents, create, fresh
+from processes import unresolved
+from trial import HISTORY, auth, contents, create, fresh, layout
 
 
 def declarations(template):
@@ -157,7 +158,8 @@ def usage_checks(config):
         with fresh(config, "usage-01", trial) as t:
             before = t.check(), contents(t.root), contents(t.witness)
             tokens = dict(N=t.ids.name, P=str(t.path))
-            t.call("usage", argv=[tokens.get(a, a) for a in args], expected=2, error=probes["refusal"])
+            t.call("usage", argv=[tokens.get(a, a) for a in args], expected=2, error=probes["refusal"],
+                   audit=unresolved(t.descriptor, t.root, "usage-resolution"))
             t.mark("invoke", exit=2)
             require((t.check(), contents(t.root), contents(t.witness)) == before
                     and not t.observer.cli, "usage-mutation")
@@ -205,10 +207,8 @@ def race(t, conflict, *, peer_first=None):
              "race-creation")
     require(len(creates) == 1, "one-creation")
     require(len(t.observer.mappers) == 2 and not t.observer.racers, "race-map-once")
-    for mapper in t.observer.mappers:
-        t.observer.stopped(mapper, 0)
-        require(t.observer.mapped[mapper.pid] == b"", "mapper-reply")
-        require(not mapper.scratch.exists(), "mapper-cleanup")
+    for command, path in zip(commands, paths, strict=True):
+        t.observer.mapped_by(command, path)
     t.mapper_count = 2
     winner = creates[0]
     if peer_first is not None:
@@ -228,6 +228,11 @@ def race(t, conflict, *, peer_first=None):
 
 
 def admission(t, after, root):
+    if root:
+        with fresh(t.build, t.case, t.trial) as reference:
+            reference.admit()
+            membership = layout(contents(reference.root))
+            require(membership, "empty-publication")
     t.write("A", record=False)
     cut = ("root-before-publication", "root-published")[after] if root else (
         "admission-before-commit", "admission-committed")[after]
@@ -239,6 +244,7 @@ def admission(t, after, root):
     t.mark("start-to-cut")
     cmd.kill()
     t.finish(cmd, expected=-9)
+    t.observer.mapped_by(cmd, t.path)
     t.mapper_count = 1
     t.mark("kill-submitter")
     if after and not root:
@@ -250,19 +256,24 @@ def admission(t, after, root):
         t.replay()
         t.conflict()
     else:
+        files = contents(t.root)
         snapshot = t.snapshot()
         require(snapshot["store"] in (None, t.history.store), "admission-store")
-        if root and after:
-            same(snapshot["store"], t.history.store, "root-published")
+        if root:
+            same(snapshot["store"], t.history.store if after else None, "root-published")
+            require(not after or files, "empty-publication")
         same(snapshot, dict(store=snapshot["store"], observationVersion=1, authority=None,
                             runs=[], work=[], holds=[]), "admission-rollback")
         t.call("inspect", expected=3, error="NOT_FOUND")
         same(t.snapshot(), snapshot, "admission-read")
+        require(contents(t.root) == files, "admission-read-mutation")
         t.history.physical(t.observer, [])
         t.mark("inspect-missing")
         if not root:
             t.select_other()
         t.admitted(t.call("start"))
+        if root:
+            require(layout(contents(t.root)) == membership, "publication-membership")
         t.mark("start" if root else "start-Q")
         if not root:
             t.replay("replay-Q")

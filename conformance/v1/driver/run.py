@@ -189,6 +189,9 @@ def dispatch_controls(t, cells):
         for event, observed in zip(run["events"][4:], times, strict=True):
             event["observedAtUnixMs"] = observed
         history = deepcopy(t.history)
+        # Re-time a synthetic trace, not another read of the original
+        # terminal store. Keep the binding through the unchanged WAITING.
+        history.anchor = None
         history.prefix = history.prefix[:4]
         history.check(snapshot, t.authority, MANIFEST["history"], history.epochs)
         history.physical(t.observer, [0, 2])

@@ -197,20 +197,13 @@ def hostile(t):
     t.observer.expect_stdout("activity", expected)
     t.observer.watch_input = name == "effect-request"
 
-    def effect_traffic(pid, number, args):
-        # The runtime may consult local services during process startup.
-        # Follow all descendants from launch; enforce the effect boundary
-        # from the activity's pre-userspace exec stop through worker exit.
-        if t.observer.apps:
-            no_requests(pid, number, args)
-
-    worker = t.acquire(audit=effect_traffic if t.observer.watch_input else None)
     failed = name in ("failed", "protocol-failed")
+    t.history.live_failure = not failed
+    t.history.variant = name
+    worker = t.acquire(audit=no_requests(t.observer) if t.observer.watch_input else None)
     target = "FAILED" if failed else "UNCERTAIN"
     result = t.progress(target, until())
     t.interruption = "wire"
-    t.history.live_failure = not failed
-    t.history.variant = name
     app, = t.observer.apps
     t.observer.check_stdout(app)
     recipe = WIRE["failures" if failed else "malformed"]
@@ -301,8 +294,8 @@ def mapper_checks(config):
                 code = t.observer.exits[mapper.pid]
                 if name == "timeout":
                     limit = spec["timeoutMs"] / 1000
-                    require(code < 0 and cmd.begin+limit <= t.observer.exit_times[mapper.pid]
-                            <= t.observer.exit_times[cmd.proc.pid] and limit-.05 <= elapsed < limit+1,
+                    require(code < 0 and mapper.at+limit <= t.observer.exit_times[mapper.pid]
+                            <= t.observer.exit_times[cmd.proc.pid] and elapsed < limit+1,
                             "mapper-timeout")
                 else:
                     require(code == (0 if t.history.prefix else 2) and elapsed < 5, "mapper-exit")

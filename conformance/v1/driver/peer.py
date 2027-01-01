@@ -99,12 +99,32 @@ def integrity():
     return 6
 
 
-if (sys.argv[1:3] == ["wharfie", "output"]
-        and sys.argv[5:] != ["--confirm-sensitive-output", "--json"]):
-    if FAULT == "premature-resolution":
-        descriptor.exists()
-    print("CONSENT", file=sys.stderr)
-    sys.exit(2)
+def fail(code, reason):
+    print(reason, file=sys.stderr)
+    sys.exit(code)
+
+
+def check_usage(args):
+    if args[0] == "output" and args[3:] != ["--confirm-sensitive-output", "--json"]:
+        if FAULT == "premature-resolution":
+            descriptor.exists()
+        fail(2, "CONSENT")
+    if args[0] == "start":
+        if len(args) < 6 or args[:3] != ["start", "check", "--name"] or args[4:6] != ["--json", "--"]:
+            fail(2, "USAGE")
+    elif args[0] == "worker":
+        if (args[1:3] != ["--slots", "1"] or args[-1] != "--json"
+                or not (len(args) == 4 or len(args) == 6 and args[3] == "--takeover"
+                        and args[4].isdigit() and not args[4].startswith("0"))):
+            fail(2, "USAGE")
+    elif args[0] == "inspect" and (len(args) != 4 or args[1] != "--name" or args[3] != "--json"):
+        fail(2, "USAGE")
+    elif args[0] == "drain" and (len(args) != 4 or args[2].startswith("0")):
+        fail(2, "USAGE")
+
+
+if sys.argv[1:2] == ["wharfie"]:
+    check_usage(sys.argv[2:])
 
 spec = reject_untrusted()
 definition = spec["contract"]["workflows"]["check"]
@@ -226,11 +246,6 @@ def emit(kind, **fields):
     sys.stdout.buffer.write(encode(dict(kind="wharfie.portable." + kind,
                                         schemaVersion=1, **fields)) + b"\n")
     sys.stdout.flush()
-
-
-def fail(code, reason):
-    print(reason, file=sys.stderr)
-    sys.exit(code)
 
 
 def load():
@@ -365,6 +380,8 @@ def show(args):
     check_links(run)
     current = run["cursor"]["current"]
     if args[0] == "inspect":
+        if FAULT == "old-public" and current["status"] == "STARTED":
+            current = dict(current, status="READY", invocationStatus="RUNNABLE")
         timer = None
         if current["status"] == "WAITING":
             timer = {k: run["timer"][k] for k in ("timerId", "dueAtUnixMs")}
@@ -403,6 +420,9 @@ def guard():
         child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=sp.PIPE,
                           stdout=sp.PIPE, stderr=sp.DEVNULL)
         deadline = time.monotonic() + 60
+        if FAULT == "extra-header":
+            child.stdin.write(b"\0")
+            child.stdin.flush()
         sys.stdout.buffer.write(b"R")
         sys.stdout.flush()
         header = b""
@@ -503,6 +523,8 @@ def abandon(db, index):
 
 
 def perform(epoch, i, firing=None, poll=None):
+    if FAULT == "no-guard":
+        barrier("prepared", load()["runs"][0], epoch)
     guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
                              start_new_session=True, stderr=sp.DEVNULL)
     pipe = guard_process.stdin
@@ -542,6 +564,13 @@ def perform(epoch, i, firing=None, poll=None):
             cursor(db, i, "STARTED")
     if firing is None:
         barrier("claimed", run, epoch, aid)
+        if FAULT == "early-verify" and i == 2:
+            # Let the app execute after CLAIMED but before durable STARTED.
+            pipe.write(b"R")
+            pipe.flush()
+            guard_process.stdout.read(1)
+            guard_process.wait(timeout=5)
+            sys.exit(1)
         with writer() as db:
             run = owner(db, epoch)
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
@@ -635,7 +664,8 @@ def perform(epoch, i, firing=None, poll=None):
                 raw = raw[:-1]
             barrier("capture-before-cleanup", run, epoch, aid, raw)
     finally:
-        path.unlink()
+        if FAULT != "uncleaned":
+            path.unlink()
     if timer:
         barrier("wait-committed", run, epoch, aid)
     elif FAULT == "duplicate-entry":
@@ -669,7 +699,10 @@ def worker(args):
             abandon(db, current["stepIndex"])
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
-    emit("worker", epoch=epoch)
+    if FAULT != "no-receipt":
+        emit("worker", epoch=epoch)
+    if FAULT == "real-stop":
+        os.kill(os.getpid(), signal.SIGSTOP)
     if FAULT == "reset-dispatch" and "--takeover" in args:
         time.sleep(definition["steps"][1]["delayMs"]/1000)
     poll = 0
@@ -811,19 +844,6 @@ def main():
     else:
         arm()
         args = sys.argv[2:]
-        if args[0] == "start":
-            if (len(args) < 6 or args[:3] != ["start", "check", "--name"]
-                    or args[4:6] != ["--json", "--"]):
-                fail(2, "USAGE")
-        elif args[0] == "worker":
-            if (args[1:3] != ["--slots", "1"] or args[-1] != "--json"
-                    or not (len(args) == 4 or len(args) == 6 and args[3] == "--takeover"
-                            and args[4].isdigit() and not args[4].startswith("0"))):
-                fail(2, "USAGE")
-        elif args[0] == "inspect" and (len(args) != 4 or args[1] != "--name" or args[3] != "--json"):
-            fail(2, "USAGE")
-        elif args[0] == "drain" and (len(args) != 4 or args[2].startswith("0")):
-            fail(2, "USAGE")
         if args[0] == "start":
             start(args)
         elif args[0] == "worker":

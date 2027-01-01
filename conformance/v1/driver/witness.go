@@ -166,13 +166,16 @@ func terminal(id string, result any) []byte {
 }
 
 func activity() {
-	var header [4]byte
-	_, err := io.ReadFull(os.Stdin, header[:2])
-	require(err == nil)
 	if gate("observe-header") {
-		journal("header", header[:2])
+		// Do not consume even one byte. The external observer measures the
+		// original delivery channel through worker death and group teardown.
+		journal("header", []byte{1})
+		for {
+			time.Sleep(time.Second)
+		}
 	}
-	_, err = io.ReadFull(os.Stdin, header[2:])
+	var header [4]byte
+	_, err := io.ReadFull(os.Stdin, header[:])
 	size := binary.BigEndian.Uint32(header[:])
 	require(err == nil && size > 0 && size <= 1<<20)
 	body := make([]byte, size)

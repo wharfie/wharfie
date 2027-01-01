@@ -1,7 +1,8 @@
 """Role isolation, settings, disclosure and deliberately corrupt private copies."""
+from copy import deepcopy
 import shutil
 
-from contract import (IDs, MANIFEST, MIB, SCHEDULES, TRIALS, Violation, actions, decoded,
+from contract import (CALLER, IDs, MANIFEST, MIB, SCHEDULES, TRIALS, Violation, actions, decoded,
                       frames, packed, read, require, same, sha)
 from processes import Command, SETTING, unresolved, until, wall
 from schedules import completion, first_worker, waiting
@@ -80,14 +81,16 @@ def consent_checks(config):
                 tokens[index:index+1] = consent["variants"][variant]
                 same(tokens, probe["argv"][variant], "consent-argv")
                 argv = [t.ids.name if arg == "N" else arg for arg in tokens]
-                before = contents(t.root), contents(t.witness), len(t.observer.execs)
-                missing = t.base / "missing"
-                t.call("output", argv=argv, expected=2, error="CONSENT",
-                       overrides={"WHARFIE_PORTABLE_DESCRIPTOR": str(missing)},
-                       audit=unresolved(missing, t.root, "consent-resolution"), caller_observes=True)
-                require(before == (contents(t.root), contents(t.witness), len(t.observer.execs)-1),
-                        "consent-before-read")
-                t.note("consent-refused", resolverCalls=0)
+                for descriptor in [t.descriptor, t.base / "missing"]:
+                    snapshot = t.stable() if present else t.check()
+                    before = contents(t.root), contents(t.witness), len(t.observer.execs)
+                    t.call("output", argv=argv, expected=2, error="CONSENT",
+                           overrides={"WHARFIE_PORTABLE_DESCRIPTOR": str(descriptor)},
+                           audit=unresolved(descriptor, t.root, "consent-resolution"), caller_observes=True)
+                    require(before == (contents(t.root), contents(t.witness), len(t.observer.execs)-1),
+                            "consent-before-read")
+                    same(t.stable() if present else t.check(), snapshot, "consent-mutation")
+                    t.note("consent-refused", resolverCalls=0, usableStage=descriptor == t.descriptor)
             if present:
                 t.stable()
             else:
@@ -184,9 +187,9 @@ def retained_link(t, link):
         require(len(t.observer.mappers) == t.mapper_count, "identity-mapper")
 
     def healthy(root, env, action):
-        same(t.snapshot(env), source, "link-source")
+        same(t.observe(env=env, stable=True), source, "link-source")
         same(t.call("output", overrides=env), t.history.output(), "link-source-output")
-        same(t.snapshot(env), source, "link-source-reopen")
+        same(t.observe(env=env, stable=True), source, "link-source-reopen")
         require(contents(root) == clean, "link-source-bytes")
         unchanged()
         t.mark(action)
@@ -244,16 +247,78 @@ def identity_checks(config):
             yield t.trace()
 
 
+def mutation(t, before, trial, actual):
+    """Require the healthy physical field and derive one exact isolated delta."""
+    require(type(actual) is list, "fact-array")
+    run = before["runs"][0]
+    attempt = run["attempts"][0]
+    if trial == "orphan-attempt":
+        same(actual, run["attempts"], "original-attempts")
+        return [*actual, dict(attempt, invocationId="orphan")]
+    if trial == "duplicate-receipt":
+        same(actual, [run["receipt"]], "original-receipt")
+        return actual * 2
+    if trial == "extra-work":
+        same(actual, [], "original-work")
+        return [dict(runId=t.ids.run, revisionId=t.ids.revision, head=1, continuationId=t.ids.cont[0],
+                     kind="ACTIVITY", targetId=t.ids.inv[0], dueAtUnixMs=None)]
+    common = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=t.ids.attempt(0))
+    if trial.endswith("-start"):
+        require(len(actual) == 1 and type(actual[0]) is dict, "original-start")
+        token = actual[0].get("fencingToken")
+        require(type(token) is str and 1 <= len(token.encode()) <= 512 and
+                sha(token.encode()) == attempt["fenceDigest"], "original-fence")
+        same(actual, [dict(**common, type="start", revisionId=t.ids.revision, runId=t.ids.run,
+                           invocationId=t.ids.inv[0], activityId="capture", caller=CALLER,
+                           fencingToken=token, input=dict(path=str(t.path)))], "original-start")
+        changed = dict(input=None)
+    elif trial.endswith("-output"):
+        same(actual, run["outputs"], "original-outputs")
+        changed = dict(value=None)
+    elif trial.endswith("-exit"):
+        same(actual, [dict(leaderExitCode=0, stdoutEnded=True, reporterStopped=True, groupExited=True)],
+             "original-exit")
+        changed = dict(leaderExitCode=1)
+    else:
+        require(trial in ("missing-protocol", "changed-protocol", "changed-settlement"), "fact-trial")
+        same(actual, [dict(**common, type="completed", sequence=1, result=t.history.original)],
+             "original-protocol")
+        changed = dict(result=None) if trial == "changed-settlement" else dict(sequence=0)
+    return actual[1:] if trial.startswith("missing-") else [dict(actual[0], **changed), *actual[1:]]
+
+
+def extra_rows(before, trial, changed, observed):
+    # A duplicate singleton is unrepresentable. A second invented run would
+    # duplicate the entire history, not merely the receipt.
+    expected = deepcopy(before)
+    if trial == "orphan-attempt":
+        expected["runs"][0]["attempts"] = changed
+    else:
+        require(trial == "extra-work", "duplicate-export")
+        expected["work"] = changed
+    same(observed, expected, "extra-row-membership")
+
+
 def corrupt(t, trial, label):
     before = t.stable()
     original = contents(t.root)
+    journals = contents(t.witness)
     copy = t.base / label
     shutil.copytree(t.root, copy)
     env = {**t.env, "WHARFIE_DATA_ROOT": str(copy)}
     clean = contents(copy)
+    require(clean == original and all(not (t.root/p).samefile(copy/p) for p in clean), "shared-copy")
+    same(t.observe(env=env, stable=True), before, "healthy-export")
+    same(t.call("output", overrides=env), t.history.output(), "healthy-output")
+    same(t.observe(env=env, stable=True), before, "healthy-reopen")
+    actual = probe_reply(t, "stored-facts", trial, env=env)
+    changed = mutation(t, before, trial, actual)
+    require(contents(copy) == clean and contents(t.root) == original, "healthy-copy-mutation")
     require(invoke(t, "mutate", trial, env=env) == (0, b"", b""), "mutation-transport")
     damaged = contents(copy)
     require(damaged != clean, "missing-mutation")
+    same(probe_reply(t, "stored-facts", trial, env=env), changed, "mutation-delta")
+    require(contents(copy) == damaged, "fact-read-mutation")
     extra = trial in ("orphan-attempt", "duplicate-receipt", "extra-work")
     if t.case == "observation-01":
         reader = Command(t.observer, [t.build.reader], env, limit=16*MIB)
@@ -264,24 +329,19 @@ def corrupt(t, trial, label):
         else:
             require(extra and code == 0 and not err, "corrupt-evidence-export")
             observed = decoded(raw)
-            if trial == "orphan-attempt":
-                require(len(observed["runs"][0]["attempts"]) > len(before["runs"][0]["attempts"]),
-                        "orphan-not-exported")
-            elif trial == "extra-work":
-                require(len(observed["work"]) > len(before["work"]), "work-not-exported")
-            else:
-                require(len(observed["runs"]) > 1, "duplicate-not-exported")
+            extra_rows(before, trial, changed, observed)
             try:
-                t.stable(snapshot=observed)
+                deepcopy(t.history).check(observed, t.authority, HISTORY, t.history.epochs)
             except Violation as failure:
-                require(str(failure) in ("projection", "run-membership"), "wrong-corruption")
+                require(str(failure) == "projection", "wrong-corruption")
             else:
                 raise Violation("orphan-accepted")
     if not extra:
         t.call("output", overrides=env, expected=6, error="INTEGRITY")
-    require(contents(copy) == damaged and contents(t.root) == original, "corrupt-read-mutation")
+    require(contents(copy) == damaged and contents(t.root) == original and
+            contents(t.witness) == journals and not t.observer.live, "corrupt-read-mutation")
     same(t.stable(), before, "source-store-changed")
-    t.mark(label, head=len(t.history.prefix))
+    t.mark(label, head=len(t.history.prefix), healthy=True, exactDelta=True)
 
 
 def corruption_checks(config):
