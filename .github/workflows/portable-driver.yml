@@ -12,7 +12,9 @@ permissions:
 jobs:
   witness:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    # The full serial proof took 15m01s before artifact upload. Individual
+    # command, exercise and cleanup deadlines are enforced by the driver.
+    timeout-minutes: 25
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       GOTOOLCHAIN: local

@@ -11,6 +11,7 @@ import time
 from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, actions, canonical, fingerprint, frames,
                       measured, packed, require, same, sha)
 from oracle import History, wire_bytes
+from private_facts import pin_store
 from processes import MODE, SETTING, MapperTimeout, NoRequests, traced_child, until, wall
 from schedules import completion, correlate, waiting
 from trial import HISTORY, NEGATIVE, build, contents, fresh
@@ -218,6 +219,8 @@ def hostile(t):
     failed = name in ("failed", "protocol-failed")
     t.history.live_failure = not failed
     t.history.variant = name
+    if t.observer.watch_input:
+        pin_store(t)
     effects = NoRequests(t) if t.observer.watch_input else None
     worker = t.acquire(audit=effects)
     target = "FAILED" if failed else "UNCERTAIN"
