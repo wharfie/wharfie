@@ -27,7 +27,7 @@ descriptor and locks, independently of the retained store. Revision (`wrv1_`),
 run (`wfr_`) and plan (`wfp_`) IDs must each encode 32 bytes as 43 unpadded
 base64url characters with zero trailing pad bits. The producer checks this
 spelling before comparing the selection with the store. For the
-[#491 interface at 25c435a0](https://github.com/wharfie/wharfie/blob/25c435a0/conformance/v1/driver/ENGINE.md):
+[#491 interface at a3086a8f](https://github.com/wharfie/wharfie/blob/a3086a8f883c7e51421c86da5a7024f55bdbd81f/conformance/v1/driver/ENGINE.md):
 
 ```python
 from foreign import prepare
@@ -55,9 +55,13 @@ and SHA-256). Retain this evidence with the candidate. Context exit repeats
 the check even on failure. Any exception invalidates the entire batch;
 discard the workspace after use, including on partial creation.
 
-The gate controls the workspace and tools throughout. No concurrent writers
-or reuse between invocations. Directory walks refuse links in any component,
-non-private members, shared files, special files and conflicting POSIX locks.
+Run serially with exclusive control of the workspace, tools and process
+descriptors. Keep `/proc/self/fd` available. Each capture checks for open
+regular files by device and inode **before** opening a member. Closing a
+second descriptor can release the producer's own SQLite locks, which
+`F_GETLK` cannot see. The driver's `O_PATH` inode pins may stay open.
+Directory walks refuse links in any component, non-private members, shared
+files, special files and conflicting POSIX locks held by other processes.
 Each tree is bounded to 16 MiB, 96 entries including its root and depth 10.
 Copies use exclusive creation from pinned bytes. The producer checks original
 trees, including inode and timestamp changes. The driver separately checks
@@ -66,6 +70,13 @@ Keep the real opposite engine in the same build mode, both contention orders,
 four driver executions, candidate provenance and result aggregation in #500.
 
 ## What each directory contains
+
+For these ordinary `check` inputs and legacy replies, JSON numbers are
+nonnegative safe integer tokens. Reject duplicate keys and distinguish
+booleans from integers at every nesting level. Both engines must store the
+[observation time](../../observations.md#committed) as a SQLite integer
+from 0 through 9,007,199,254,740,991 ms. Rust's `observedAtUnixMs` must
+match that column exactly.
 
 For `rust-portable-1` the offline source must have SQLite `user_version` 103.
 The private admission contains exactly `action` (`Admit`), `store`, `session`
@@ -81,9 +92,12 @@ the SHA-256 digest of the session text.
   Node processes. Both use `createControlDBClient('lmdb', {path, ...})`.
   The writer seeds `records`, closes and removes its temporary local socket
   before capture. Preserve all closed bytes. The reader finds `item/s-a`
-  and repeats two reads on the disposable original; only native `lock.mdb`
-  may change there. The existing LMDB open recorder must report exactly
-  one native open at the expected path per process, writable then read-only.
+  and repeats two reads on the disposable original. Only the contents,
+  length, mtime and ctime of the existing native `lock.mdb`
+  may change there. Recheck the other files and directories by bytes,
+  inode and metadata, ignoring access times. The LMDB open recorder must
+  report exactly one native open at the expected path per process,
+  writable then read-only.
 * `legacy-cargo`: `fixture-steady-file wharfie start --name check -- input`
   in an empty environment with private paths. A separate `inspect` must
   agree and leave all members unchanged. Check the retained v4 SQLite
@@ -124,9 +138,14 @@ python3 -I -B -S conformance/v1/qualification/foreign/tests/test_foreign.py -v
 The controls create real legacy stores. The portable images in
 [`tests/images.py`](tests/images.py) are reduced synthetic layouts with
 sample identities and seals. They exercise the adapter, byte differences,
-copy handoff and refusal paths. The controls check every final base64url
-character for all three IDs and separately try well-formed IDs that disagree
-with the store. Fresh Rust images isolate versions 102 and 104, malformed
-private fields and incorrect receipt digests, including a hash of the nonce.
+copy handoff and refusal paths. The controls check the interior alphabet and
+every final base64url character for all three IDs, then try well-formed IDs
+that disagree with the store. Fresh images isolate Rust versions 102 and
+104, private fields and receipt bindings on both engines, duplicate keys
+with correct final values, counter types and observation time boundaries.
+All three handoffs retain `O_PATH` pins. A separate process checks that
+refusing a local SQLite reader preserved its lock. Other controls alter
+the observed legacy replies or exit codes, replace `data.mdb` with an
+identical copy or change its timestamp after the read.
 These images cannot establish a valid engine history. The gate must supply
 the actual checked admission for each invocation.

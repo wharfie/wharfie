@@ -1,13 +1,12 @@
 """Create ordinary, disposable stores using the existing two legacy openers."""
 
-import json
 import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
 from .files import absolute, capture, create, materialize, require
-from .portable import detached, one
+from .portable import decode, detached, one, same_json
 
 
 # The packaged Node controlPath for appId steady-file, relative to dataRoot.
@@ -39,14 +38,16 @@ def node_store(work, executable, target):
         log = work / (script + ".jsonl")
         raw = invoke(work, [*command, NODE_FIXTURES / script, control, argument],
                      instruction=instruction, recorder=log)
-        opened = json.loads(log.read_bytes())
-        require(opened["path"] == str(control / "lmdb") and opened["readOnly"] is read_only,
+        opened = decode(log.read_bytes())
+        require(opened["path"] == str(control / "lmdb") and opened["readOnly"] is read_only
+                and type(opened["pid"]) is int and opened["pid"] > 0,
                 "unexpected native LMDB open")
-        return [json.loads(line) for line in raw.splitlines()], opened["pid"]
+        return [decode(line) for line in raw.splitlines()], opened["pid"]
 
     writer, pid = run("local-store-host-child.js", "0", b"stop\n", False)
-    require(len(writer) == 2 and writer[0]["ready"] is True and writer[0]["pid"] == pid
-            and writer[1] == {"stopped": True} and not os.path.lexists(writer[0]["endpoint"]),
+    require(len(writer) == 2 and writer[0]["ready"] is True and same_json(writer[0]["pid"], pid)
+            and same_json(writer[1], {"stopped": True}) and type(writer[0]["endpoint"]) is str
+            and not os.path.lexists(writer[0]["endpoint"]),
             "LMDB writer shutdown")
     original = capture(work / "store")
     expected = {"applications", "applications/steady-file", "applications/steady-file/state",
@@ -59,10 +60,14 @@ def node_store(work, executable, target):
     # then prove the record in a separate process on the disposable original.
     saved = materialize(target, original.files)
     reader, _ = run("local-store-host-reader.js", "reroute", b"parallel\n", True)
-    require(reader == [{"ready": True}, {"found": 2}], "LMDB cold read")
+    require(same_json(reader, [{"ready": True}, {"found": 2}]), "LMDB cold read")
     after = capture(work / "store")
     volatile = f"{CONTROL}/lmdb/lock.mdb"
-    require(after.files == original.files | {volatile: after.files[volatile]}, "LMDB data drift")
+    require(after.files.keys() == expected
+            and after.stamps[volatile][:2] == original.stamps[volatile][:2]
+            and all(after.files[name] == original.files[name] for name in expected - {volatile})
+            and all(after.stamps[name] == stamp for name, stamp in original.stamps.items()
+                    if name != volatile), "LMDB data drift")
     return saved
 
 
@@ -70,14 +75,15 @@ def cargo_store(work, executable, target):
     source = work / "input"
     source.write_bytes(b"disposable\n")
     command = [executable, "wharfie"]
-    queued = json.loads(invoke(work, [*command, "start", "--name", "check", "--", "input"]))
+    queued = decode(invoke(work, [*command, "start", "--name", "check", "--", "input"]))
     original = capture(work / "store")
     require(original.files.keys() == {"wharfie", CARGO_DB}, "Cargo layout")
-    inspected = json.loads(invoke(work, [*command, "inspect", "--name", "check"]))
-    require(queued == inspected and capture(work / "store") == original, "Cargo cold read")
+    inspected = decode(invoke(work, [*command, "inspect", "--name", "check"]))
+    require(same_json(queued, inspected) and capture(work / "store") == original, "Cargo cold read")
     require(queued["appId"] == "steady-file-rs" and queued["workflowId"] == "verify-stable"
             and queued["name"] == "check" and queued["status"] == "READY"
-            and queued["eventCount"] == 0 and queued["epoch"] == 0, "Cargo admission")
+            and same_json(queued["eventCount"], 0) and same_json(queued["epoch"], 0),
+            "Cargo admission")
     with detached(original.files[CARGO_DB]) as db:
         require(one(db, "PRAGMA user_version") == (4,), "Cargo format")
         require(one(db, "SELECT slot,revision,epoch,mode,owner FROM authority")
@@ -85,10 +91,11 @@ def cargo_store(work, executable, target):
         require(one(db, "SELECT name,seq,phase,due_ms FROM pending") == ("check", 0, "READY", None)
                 and one(db, "SELECT count(*) FROM events") == (0,), "Cargo queue")
         name, request = one(db, "SELECT name,request FROM runs")
-        request = json.loads(request)
-        require(name == "check" and request["input"] == {"path": str(source)}
-                and all(request[key] == queued[key] for key in
-                        ("appId", "revisionId", "workflowId", "planId", "runId")), "Cargo request")
+        request = decode(request)
+        ids = ("appId", "revisionId", "workflowId", "planId", "runId")
+        require(name == "check" and same_json(request["input"], {"path": str(source)})
+                and all(type(queued[key]) is str and queued[key] and request[key] == queued[key]
+                        for key in ids), "Cargo request")
     return materialize(target, original.files)
 
 
