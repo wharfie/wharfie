@@ -48,7 +48,7 @@ jobs:
           echo "source=$HEAD_SHA tools=$tools codec=$codec stage=$stage runner=$ImageVersion"
           test "$tools" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$codec" = cec2615884e20bc58e9066a48e589bec00a8219d
-          test "$stage" = f94122e2f233d33fd918205fb3a89b710d44643c
+          test "$stage" = 7e4c9007a321d2d212f07b1d49dba422142d8fc2
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]] || ! command -v strace; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends lld-18 strace

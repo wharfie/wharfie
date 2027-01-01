@@ -78,21 +78,27 @@ priv fn eof(fd: i32, before: Stamp) needs { Files } fails { Error } {
     unchanged(before, stamp(fd)?)?
 }
 
+// Admission needs a measurement, not an in-memory executable. Keep even
+// the largest native file check within a single MiB of read buffers.
+priv fn check_digest(fd: i32, info: Stamp, expected: str) needs { Files } fails { Error } {
+    let hash = std.crypto.Sha256.new()
+    let left = info.size
+    while left > 0 {
+        let count = std.num.min(left, codec.MAX_BYTES)
+        let block = read_exact(fd, count)?
+        hash.update(block)
+        left -= count
+    }
+    eof(fd, info)?
+    if std.enc.hex_str(hash.finish()) != expected { fail integrity() }
+}
+
 priv fn pinned(fd: i32, info: Stamp, pin: str) -> Declaration needs { Files } fails { Error } {
     if info.size > codec.MAX_BYTES {
         // A mismatched pin wins even over an oversized descriptor. Never
         // allocate a descriptor of this size or send it to the decoder.
         if info.size > MAX_FILE { fail integrity() }
-        let hash = std.crypto.Sha256.new()
-        let left = info.size
-        while left > 0 {
-            let count = std.num.min(left, codec.MAX_BYTES)
-            let block = read_exact(fd, count)?
-            hash.update(block)
-            left -= count
-        }
-        eof(fd, info)?
-        if std.enc.hex_str(hash.finish()) != pin { fail integrity() }
+        check_digest(fd, info, pin)?
         fail invalid()
     }
     let raw = read_exact(fd, info.size)?
@@ -101,12 +107,9 @@ priv fn pinned(fd: i32, info: Stamp, pin: str) -> Declaration needs { Files } fa
     declare(raw)?
 }
 
-priv fn payload(fd: i32, info: Stamp, lock: Lock) -> Vec<u8> needs { Files } fails { Error } {
+priv fn payload(fd: i32, info: Stamp, lock: Lock) needs { Files } fails { Error } {
     if info.size != lock.size { fail integrity() }
-    let bytes = read_exact(fd, info.size)?
-    eof(fd, info)?
-    if codec.sha256_hex(bytes) != lock.digest { fail integrity() }
-    bytes
+    check_digest(fd, info, lock.digest)?
 }
 
 priv fn verify_engine(dir: i32, lock: Lock, executing: bool) -> Stamp needs { Files } fails { Error } {
@@ -121,7 +124,7 @@ priv fn verify_engine(dir: i32, lock: Lock, executing: bool) -> Stamp needs { Fi
         defer { let _ = Files.close(current) }
         unchanged(info, stamp(current)?)?
     }
-    let _ = payload(fd, info, lock)?
+    payload(fd, info, lock)?
     info
 }
 
@@ -129,7 +132,7 @@ priv fn verify_handler(dir: i32, lock: Lock) -> Stamp needs { Files } fails { Er
     let fd = leaf(dir, c"handler")?
     defer { let _ = Files.close(fd) }
     let info = file_stamp(fd, true)?
-    let _ = payload(fd, info, lock)?
+    payload(fd, info, lock)?
     info
 }
 
@@ -155,7 +158,7 @@ priv fn stage_path() -> str needs { Files } fails { Error } {
     let suffix = "/descriptor.json"
     if path.len() <= suffix.len() || path.byte(0) != '/' { fail integrity() }
     let end = path.len() - suffix.len()
-    if path[end..path.len()] != suffix { fail integrity() }
+    if path.byte(end) != '/' || path[end..path.len()] != suffix { fail integrity() }
     let start: u64 = 1
     for i in 1..path.len() {
         if path.byte(i) == '/' {
@@ -193,6 +196,7 @@ priv fn verify(executing: bool) -> Stage needs { Files } fails { Error } {
     if d.engine != "blood" { fail integrity() }
     let program = verify_engine(dir, d.program, executing)?
     let handler = verify_handler(dir, d.handler)?
+    check_leaf(dir, c"handler", handler)?
     check_leaf(dir, c"engine", program)?
     check_leaf(dir, c"descriptor.json", descriptor)?
     check_path(path, root)?
@@ -225,7 +229,9 @@ pub fn recheck(s: Stage) -> Vec<u8> needs { Files } fails { Error } {
     let fd = leaf(dir, c"handler")?
     defer { let _ = Files.close(fd) }
     unchanged(s.handler, file_stamp(fd, true)?)?
-    let bytes = payload(fd, s.handler, s.declaration.handler)?
+    let bytes = read_exact(fd, s.handler.size)?
+    if codec.sha256_hex(bytes) != s.declaration.handler.digest { fail integrity() }
+    eof(fd, s.handler)?
     check_path(s.path, s.dir)?
     bytes
 }

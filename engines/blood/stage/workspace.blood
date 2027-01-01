@@ -1,4 +1,4 @@
 Workspace {
-    members: ["codec", "lib", "probe"]
+    members: ["codec", "lib", "probe", "fixture"]
     toolchain: "0.0.30"
 }

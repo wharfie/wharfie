@@ -1,0 +1,122 @@
+# Portable v1 · Blood stage
+
+[#524](https://github.com/wharfie/wharfie/issues/524) is the Linux glibc x64
+admission boundary for [M1](../../../conformance/v1/README.md#descriptor-01).
+Only [lib](lib) and the [Blood codec](../codec/lib) belong in an engine.
+The separate [probe](probe) is a private test consumer. The [fixture](fixture)
+is a second real ELF for file observations; it must never run.
+
+## Admission
+
+Copy both library directories as Blood workspace members, including
+`lib/bridge.c`. Use `Dep { name: "codec" }` and
+`Dep { name: "stage", allow_ffi: true }`. Allow FFI through each upstream
+dependency edge. In `main` use `provide { stage.Files }`, as in
+[the consumer](probe/main.blood); helpers declare `needs { stage.Files }`.
+Every failure is `stage.Error { code: str }`, with just the uppercase class.
+
+1. After operator syntax and consent checks, `stage.load() -> Stage` reads
+   the two [private staging controls](../../../conformance/v1/interfaces.md#private-staging).
+   It checks the independent lowercase SHA-256 against the **same raw bytes**
+   passed to the decoder, including whitespace. The trusted builder/driver
+   must already authenticate the selected build, source locks, target and
+   pin before staging. The descriptor cannot grant that trust.
+2. [Declaration validation](lib/declaration.blood) checks every required
+   field, closed shape, version, binding, ID, ordinal reference and limit.
+   All workflows are checked even when unused. A first-step timer is valid
+   data. Malformed declarations give `DESCRIPTOR` (2) even with an unknown
+   feature. Only otherwise valid unsupported features give `UNSUPPORTED`
+   (5). A pin or file mismatch, or a valid selection of the other engine,
+   gives `INTEGRITY` (6).
+3. [File checks](lib/files.blood) use an absolute, link-free path to
+   `descriptor.json` (0400) under an owned private directory (0700 or 0500).
+   Siblings `engine` and `handler` are 0500. All three must be owned,
+   single-link regular files. Check the actual running inode via
+   `/proc/self/exe`, lengths, exact SHA-256s, EOF, metadata and directory
+   identity. File measurements stream in ≤1 MiB blocks. The
+   [C adapter](lib/bridge.c) exposes `getenv`, `geteuid`, `openat2`,
+   `openat`, `open`, `fstat`, `read` and `close`. Blood chooses the names,
+   checks returns and owns all handles. No store or app access.
+4. [#492](https://github.com/wharfie/wharfie/issues/492) checks the existing
+   store **read-only** against `s.app_id` and `s.revision_id` before mapping.
+   Then `stage.request(s, workflow, name, input) -> Request` takes a decoded
+   mapped `codec.Value`, checks the single absolute UTF-8 `path` without
+   opening or normalizing it, and requires representable initial activity
+   work. Bad names or unknown workflows give `USAGE`; bad input gives
+   `MAPPER`; both exit 2. The activity-only admission seam refuses timer
+   entry as `UNSUPPORTED`. The canonical selected `{input,caller}` budget
+   is 983,040 bytes; an oversized initial literal gives `DESCRIPTOR`.
+   Complete these checks before initialization or mutation.
+5. `Request` includes `run_id`, `plan_id`, `definition`, `step_id`,
+   `activity_id`, `continuation_id`, `invocation_id`, `selected` and
+   `binding`. Compare canonical `binding` **within the named decision**:
+   `{revisionId,planId,workflowId,input,caller}`. This uses the original
+   mapped input, even for a literal selector. `caller` is `{metadata:{}}`.
+   Persist provenance separately. Recompute the request on reopen and check
+   every retained link and actual value; mismatches on stored data are
+   integrity failures. This package grants no authority or persistence.
+
+## Identity and handoff
+
+[Projections](lib/identity.blood) retain the preimage `value`, lowercase
+`sha256` and typed `id`. The validated `revisionScheme` chooses the revision
+domain. The projection deliberately excludes both target payloads. Never
+infer the scheme from a prefix.
+
+- `stage.workflow(s.declaration, workflow, name)` gives `plan`, `run`,
+  `definition` and `count`. Run binds app and name only. For any in-range
+  ordinal `stage.activate(w, index)` gives `step_id`, `continuation` and
+  `target`: the timer for positive `delay_ms`, otherwise the invocation
+  with `activity_id`. `stage.attempt(a, generation)` accepts only activities
+  and positive safe integer generations. A physical ID is not a fence.
+- `stage.select_input(w, index, input, outputs)` selects one entire value.
+  Supply the **verified**, rehashed output prefix in ordinal order as
+  `Vec<codec.Value>`. [#496](https://github.com/wharfie/wharfie/issues/496)
+  owns proof of scope, prefix integrity, eligibility, successor bounds and
+  the mutation transaction. Revalidate before each use. `stage.recheck(s)`
+  checks the original stage identities and returns the freshly verified
+  owned handler bytes for sealing by the supervisor. Never reopen the path
+  to execute it. No process launch, guard, or barrier policy in this library.
+- For a separate offline reader only, `stage.inspect() -> Declaration`
+  checks the same stage without equating the reader's own executable to
+  the engine. `stage.declare(raw) -> Declaration` is pure for synthetic
+  vectors, including the Rust-labelled example. Neither returns a `Stage`
+  for admission. The [offline probe](probe/rows.blood) implements
+  `identity-rows TRIAL`, `canonical` and `decode` with a single bounded
+  uint32be frame and EOF. Link overlays and the two raw codec row inputs
+  exist only there. Its additional private verbs are for this proof, not
+  operator commands.
+
+## Hosted regression
+
+[Blood stage](../../../.github/workflows/blood-stage.yml) checks one exact
+push or PR-head SHA, the reviewed codec and [#511 toolchain](../../../experiments/blood-runtime/README.md#compiler-handoff)
+tree IDs and the [32-member case bundle](../../../conformance/v1/README.md#qualification-unit).
+Review changes to those pins together. On a fresh GitHub-hosted Ubuntu
+24.04 x64 runner with Clang and LLD 18 and `strace`, from the repository root:
+
+```sh
+tools="$PWD/experiments/blood-runtime/toolchain"
+root="$RUNNER_TEMP/blood"
+bash "$tools/install.sh" "$root"
+mkdir -p "$root/stage/codec"
+git archive HEAD:engines/blood/codec/lib | tar -x -C "$root/stage/codec"
+git archive HEAD:engines/blood/stage workspace.blood lib probe fixture | tar -x -C "$root/stage"
+(cd "$root/stage/fixture" && bash "$tools/build.sh" "$root" fixture.main "$root/fixture")
+(cd "$root/stage/probe" && bash "$tools/build.sh" "$root" probe.main "$root/probe")
+python3 -I engines/blood/stage/checks.py "$root/probe" conformance/v1
+```
+
+The [external checks](checks.py) pin the exact raw inputs and compare all
+13 byte/digest/ID triples for the anchor, six changed chains and signing
+control. Each wrong link is checked in isolation on synthetic and real
+parents. No expected answer enters Blood. The test constructs separate
+source, dependency, runtime and loader lock documents for the actual proof
+build and measures both compiled files. It checks exact refusal streams,
+all descriptor trials, raw and embedded codec cases, request bytes, live
+post-load substitutions and both 256 MiB file boundaries. Private syscall
+traces check absence of app launch, store access and file writes on the
+descriptor trials. Temporary files and traces are discarded. Successful
+validation ends at the library boundary; the `NOT_FOUND` lookup, actual
+store corruption probes, mapping process, dispatch and qualification are
+later integration checks.
