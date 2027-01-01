@@ -1,0 +1,37 @@
+name: Portable driver
+
+on:
+  push:
+    branches: [master, dual/491-engine-driver]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Assert exact candidate and Linux glibc x64
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(uname -sm)" = "Linux x86_64"
+          getconf GNU_LIBC_VERSION | grep '^glibc '
+          python3 --version
+          go version
+      - name: Build the SDK-independent witness
+        run: |
+          go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
+          sha256sum "$RUNNER_TEMP/handler"
+      - name: Witness process controls
+        run: python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
