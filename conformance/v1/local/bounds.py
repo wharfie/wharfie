@@ -170,6 +170,7 @@ def verify_successor(plan, mode, fact, retained, event):
             require(fact["status"] != "FAILED", "no-overflow")
             require(fact["step"] == target["id"] and fact["terminal"] is None, "next-activity")
             started = fact["status"] == "STARTED"
+            start_time = fact["created"]["startedAt"] if started else None
             if started:
                 require(source == "timer" and fact["head"] == head + 2
                         and fact["suffix"] == [
@@ -177,12 +178,14 @@ def verify_successor(plan, mode, fact, retained, event):
                             (head + 2, event["transaction"], "STARTED")]
                         and fact["work"] == ["RECOVERY"] and fact["disposition"] == "ACTIVITY_RUNNING",
                         "combined-start")
+                require(type(start_time) is int and observed <= start_time <= SAFE, "start-time")
             else:
                 require(fact["head"] == head and fact["suffix"] == [] and fact["status"] == "READY"
                         and fact["work"] == ["ACTIVITY"] and fact["disposition"] == "ACTIVITY_RUNNABLE",
                         "next-ready")
             activation = dict(request=request(selected), generation=1 if started else 0,
-                              attempt="STARTED" if started else None, hold="pages" if started else None)
+                              attempt="STARTED" if started else None, hold="pages" if started else None,
+                              startedAt=start_time)
             require(canonical(fact["created"]) == canonical(activation), "activation")
             return
 
@@ -203,22 +206,28 @@ def passing_neighbors(plan, mode, failure, raw, event, selected):
         verify_successor(plan, mode, wait, raw, event)
         rejects("next-wait", verify_successor, plan, mode, dict(wait, work=[]), raw, event)
         return
-    activation = dict(request=request(selected), generation=0, attempt=None, hold=None)
+    activation = dict(request=request(selected), generation=0, attempt=None, hold=None, startedAt=None)
     ready = dict(advanced, status="READY", disposition="ACTIVITY_RUNNABLE",
                  work=["ACTIVITY"], created=activation)
     verify_successor(plan, mode, ready, raw, event)
     rejects("next-ready", verify_successor, plan, mode, dict(ready, work=["RECOVERY"]), raw, event)
     if plan[1]["kind"] == "timer":
         tx = event["transaction"]
+        fire = event["observedAtUnixMs"]
         suffix = [(head + 1, tx, "CLAIMED"), (head + 2, tx, "STARTED")]
+        claim = dict(activation, generation=1, attempt="STARTED", hold="pages", startedAt=fire)
         started = dict(advanced, head=head + 2, suffix=suffix, status="STARTED",
                        disposition="ACTIVITY_RUNNING", work=["RECOVERY"],
-                       created=dict(activation, generation=1, attempt="STARTED", hold="pages"))
+                       created=claim)
         verify_successor(plan, mode, started, raw, event)
+        verify_successor(plan, mode, dict(started, created=dict(claim, startedAt=fire + 1)), raw, event)
+        rejects("start-time", verify_successor, plan, mode,
+                dict(started, created=dict(claim, startedAt=fire - 1)), raw, event)
         for patch in (dict(suffix=suffix[1:]), dict(head=head), dict(work=["ACTIVITY"]),
                       dict(suffix=[suffix[0], (head + 2, tx + 1, "STARTED")])):
             rejects("combined-start", verify_successor, plan, mode, dict(started, **patch), raw, event)
-        rejects("activation", verify_successor, plan, mode, dict(started, created=activation), raw, event)
+        rejects("activation", verify_successor, plan, mode, dict(started, created=dict(claim, hold=None)),
+                raw, event)
 
 
 def check_successors():

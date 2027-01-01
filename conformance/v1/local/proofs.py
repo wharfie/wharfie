@@ -31,14 +31,21 @@ def observe(deadline, kind, marks):
 
 def wire(o):
     require(set(o.order) == o.wall.keys() == o.ticks.keys() and len(o.wall) == len(o.order)
-            and set(o.order) <= set("SBRGACWLTK") and o.order.startswith("S")
+            and set(o.order) <= set("SBRGXACWLTK") and o.order.startswith("S")
             and o.order.endswith("K"), "journal")
     require("T" in o.order, "missing-time")
     for clock in (o.wall, o.ticks):
         readings = [clock[event] for event in o.order]
         require(all(type(t) is int and 0 <= t <= SAFE for t in readings)
                 and all(a <= b for a, b in zip(readings, readings[1:])), "clock")
-    require(o.wall["S"] == 90 and o.deadline in (None, 100), "start-deadline")
+    require(o.wall["S"] == 90 and o.deadline in (None, o.wall["S"] + 10), "start-deadline")
+    if o.deadline is not None:
+        # Exact clock correlation at start is part of these synthetic inputs.
+        # Contradictory sides of the expiry boundary cannot prove a winner.
+        expiry_tick = o.ticks["S"] + (o.deadline - o.wall["S"])
+        for event in ("C", "L", "T"):
+            if event in o.order:
+                require((o.wall[event] < o.deadline) == (o.ticks[event] < expiry_tick), "clock")
     require("L" not in o.order or o.before("L", "T"), "order")
     if "C" in o.order:
         require(o.before("C", "T") and (o.deadline is None or o.wall["C"] < o.deadline),
@@ -53,7 +60,6 @@ def wire(o):
             require(o.wall["T"] >= o.deadline, "early")
             # The fixture pairs the two clocks at durable start. Never
             # anchor this interval to polling, abandonment or verification.
-            expiry_tick = o.ticks["S"] + (o.deadline - o.wall["S"])
             require(0 <= o.ticks["T"] - expiry_tick < 5000, "grace")
         else:
             require(o.deadline is None or o.wall["T"] < o.deadline, "expired")
@@ -90,10 +96,11 @@ def evidence(o, data, start, cancel):
     require(o.before("B", "T") and ("L" not in o.order or o.before("B", "L"))
             and data.written == len(data.host), "delivery")
     if "C" in o.order:
-        require(o.before("R", "C") and ("A" not in o.order or o.before("R", "A"))
-                and data.request_attempt == start["attemptId"], "intent")
-        if o.before("A", "C"):
-            require(o.before("R", "G") and o.before("G", "A"), "relay")
+        require(o.before("R", "C") and data.request_attempt == start["attemptId"], "intent")
+        for loss in ("X", "A"):
+            require(loss not in o.order or o.before("R", loss), "intent")
+            if o.before(loss, "C"):
+                require(o.before("R", "G") and o.before("G", loss), "relay")
         require(o.before("B", "C") and o.before("C", "W") and o.before("W", "T"), "delivery")
         require(canonical(writes[1]) == canonical(cancel), "cancel-link")
     logs = []
@@ -101,8 +108,8 @@ def evidence(o, data, start, cancel):
     require(len(logs) == int("L" in o.order) and terminal["type"] == o.terminal, "frame-order")
     require(sha256(data.host).digest() == data.host_digest
             and sha256(data.output).digest() == data.output_digest, "frame-bytes")
-    require(data.exit_code == 0 and data.stdout_ended and data.reporter_stopped
-            and data.group_exited, "stopped-group")
+    require(type(data.exit_code) is int and data.exit_code == 0 and data.stdout_ended is True
+            and data.reporter_stopped is True and data.group_exited is True, "stopped-group")
     require(data.sink in ("committed", "readback")
             and data.retained_logs == tuple(canonical(log) for log in logs), "log-commit")
     require("C" not in o.order or o.terminal != "protocol-failed", "insufficient")
@@ -215,5 +222,5 @@ def check_proofs(ids):
             for patch in (dict(sink="rejected"), dict(sink="unknown"),
                           dict(sink="readback", retained_logs=())):
                 rejects("log-commit", evidence, o, replace(data, **patch), start, cancel)
-    require(len(cases) == 65, "order-inventory")
+    require(len(cases) == 70, "order-inventory")
     print(f"{len(cases)} ordered trials; six fixed frame bodies")

@@ -34,7 +34,10 @@ recovered-late 100 deadline-exceeded ok observation S90:0 B91:1 A101:11 T102:12 
 abandoned-early 100 deadline-exceeded ok observation S90:0 B91:1 A99:9 T100:10 K200:110
 operator-only 100 deadline-exceeded missing-time - S90:0 B91:1 A101:11 K200:110
 abandoned-first 100 cancelled ok intent S90:0 B91:1 A96:6 R97:7 C98:8 W99:9 T101:11 K200:110
-guard-relay 100 cancelled ok CANCELLED S90:0 B91:1 R96:6 G96:6 A97:7 C98:8 W99:9 T101:11 K200:110
+guard-relay 100 cancelled ok CANCELLED S90:0 B91:1 R96:6 G96:6 X97:7 A97:7 C98:8 W99:9 T101:11 K200:110
+guard-before-fence 100 cancelled ok CANCELLED S90:0 B91:1 R96:6 G96:6 X97:7 C98:8 W99:9 T101:11 A102:12 K200:110
+guard-after-death 100 cancelled ok relay S90:0 B91:1 R96:6 X97:7 G97:7 C98:8 W99:9 T101:11 A102:12 K200:110
+dead-owner-request 100 cancelled ok intent S90:0 B91:1 X96:6 R97:7 G97:7 C98:8 W99:9 T101:11 A102:12 K200:110
 guard-unbound 100 cancelled ok relay S90:0 B91:1 R96:6 A97:7 C98:8 W99:9 T101:11 K200:110
 guard-late 100 cancelled ok relay S90:0 B91:1 R96:6 A97:7 G97:7 C98:8 W99:9 T101:11 K200:110
 tie-fenced 100 cancelled ok intent S90:0 B91:1 A97:7 R97:7 C98:8 W99:9 T101:11 K200:110
@@ -52,6 +55,8 @@ no-delivery 100 cancelled ok delivery S90:0 B91:1 R97:7 C98:8 T101:11 K110:20
 no-start-write 100 completed ok delivery S90:0 T99:9 K110:20
 monotonic-cancel 100 cancelled grace - S90:500 B91:501 R97:507 C98:508 W99:509 T5097:5508 K5100:5510
 monotonic-deadline 100 deadline-exceeded grace - S90:500 B91:501 T5099:5510 K5200:5610
+ambiguous-cancel 100 cancelled clock - S90:0 B91:1 R97:7 C99:10 W100:10 T101:11 K110:20
+ambiguous-success 100 completed clock - S90:0 B91:1 T99:10 K110:20
 reset-clock 100 cancelled clock - S90:500 B91:501 R97:507 A97:507 C98:508 W99:509 T101:11 K200:110
 recovered-success 100 completed ok COMPLETED S90:0 B91:1 T99:9 A101:11 K200:110
 recovered-failure 100 failed ok FAILED S90:0 B91:1 T99:9 A101:11 K200:110

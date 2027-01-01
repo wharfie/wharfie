@@ -67,7 +67,7 @@ by order even for equal clocks. Repeat refusals with otherwise perfect
 exit evidence; for begun unsafe work **no proof** means no outcome, no
 successor, block as below. The wire and the ledger are separate assertions.
 
-[orders.raw](orders.raw) contains 65 space-delimited trials:
+[orders.raw](orders.raw) contains 70 space-delimited trials:
 `trial D terminal chronologyCheck proofCheck orderedMarks…`. Dash means
 untimed (direct `single`) or no possible proof. `ok` passes the interruption
 chronology only. A lowercase error names the required refusal; uppercase
@@ -75,8 +75,8 @@ denotes the proved **invocation** outcome, not the run outcome.
 
 Each mark is `letter<UnixMs>:<monotonicMs>` in independent **evidence
 order**, not timestamp order. S is durable start, B complete start write,
-R request commit, G guard entrusted with that committed request, A original
-abandonment, C host cancel acceptance, W complete cancel write, L accepted
+R request commit, G guard entrusted with that committed request, X observed
+owner death, A original abandonment, C host cancel acceptance, W complete cancel write, L accepted
 log, T terminal observation and K commit or later verification. K and A
 are never substitute arrival times. This is a projection of the ordered
 journal and committed facts; no public event for B/G/C/W/L/T. Check the
@@ -157,9 +157,11 @@ the independent outer watchdog.
   D, and may relay a **previously authorized** R once, including after owner
   death. Require R before C and, if abandoned, R on the attempt **before
   A**. `A96 R97 C98` cannot settle, even with a later matching write.
-  `R96 G96 A97 C98 W99` can: the live owner already entrusted the exact
-  request, fence, attempt and reason to this guard before dying. Missing
-  or late entrustment is insufficient. G never grants ledger authority.
+  `R96 G96 X97 A97 C98 W99` can: the live owner already entrusted the
+  exact request, fence, attempt and reason to this guard before dying.
+  Also test relay between X and A. If C follows X or A, require R then G
+  before the first loss of authority; never infer the handoff from the
+  presence of intent. G never grants ledger authority.
   Kill before signal, then again after possible delivery: exactly
   one complete host frame in the former, no retransmit in the latter. Missing
   delivery proof blocks cancelled settlement. Fresh cancel through a dead
