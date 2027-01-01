@@ -104,9 +104,15 @@ priv fn dispatch(release: i32, writer: i32, mut io: StartWrite) -> Start needs {
     return .Written
 }
 
-priv fn wait_guard(pid: i32, mut status: i32, budget: i64) -> i32 needs { Os } {
-    let until = Os.ms(1) + budget
-    while Os.ms(1) < until {
+// Return the physical result even when a successful wait crosses the
+// cutoff. A reaped PID is no longer ours to signal.
+priv fn wait_guard(pid: i32, mut status: i32, since: i64, budget: i64) -> i32 needs { Os } {
+    let park = budget == 1500 && exists(c"stop-owner-wait")
+    while within_budget(since, Os.ms(1), budget) {
+        if park {
+            park = false
+            if Os.signal(Os.getpid(), 19) != 0 { return -1 }
+        }
         let done = Os.wait(pid, mut status, 1)
         if done == pid || (done < 0 && done != -4) { return done }
         pause()
@@ -114,48 +120,83 @@ priv fn wait_guard(pid: i32, mut status: i32, budget: i64) -> i32 needs { Os } {
     0
 }
 
-// This single-attempt owner has no other children. If its guard died,
-// descendants become direct children in turn. Confirm parentage with
-// WNOWAIT and pin each PID until reap; never signal a saved group number.
-priv fn reap_adopted() -> i32 needs { Os } {
-    let until = Os.ms(1) + 2000
-    let count: i32 = 0
-    while Os.ms(1) < until {
+// WNOWAIT checks direct parentage and keeps the PID pinned until reap.
+// A zombie is already waitable; only a live direct child needs a signal.
+priv fn live_child(pid: i32) -> bool needs { Os } {
+    pid > 1 && Os.waitid(pid, 16777221) == 0
+}
+
+// This single-attempt owner has no unrelated children. Re-read parentage
+// after each reap: killing the leader can bring a new helper into view.
+// The cleanup pass has a fixed turn count, independent of scheduling gaps
+// in the two-second decision window. Only ECHILD completes either pass.
+priv fn reap_adopted(since: i64, cleanup: bool, mut count: i32, mut killed: i32) -> bool needs { Os } {
+    let park = !cleanup && exists(c"stop-adopt")
+    let turns: i32 = 256
+    while turns > 0 {
+        if cleanup { turns -= 1 } else if !within_budget(since, Os.ms(1), 2000) { break }
         let status: i32 = -1
         let child = Os.wait(-1, mut status, 1)
-        if child == -10 { return count }
+        if child == -10 {
+            if !cleanup && exists(c"stop-adopt-empty") && Os.signal(Os.getpid(), 19) != 0 { return false }
+            return true
+        }
         if child > 0 {
             count += 1
+            if status == 9 { killed += 1 }
         } else if child == 0 {
             let pid = first_child()
-            if pid > 1 && Os.waitid(pid, 16777221) == 0 { let _ = Os.signal(pid, 9) }
+            if live_child(pid) {
+                let rc = Os.signal(pid, 9)
+                if park && rc == 0 {
+                    park = false
+                    if Os.signal(Os.getpid(), 19) != 0 { return false }
+                }
+            }
             pause()
         } else if child != -4 {
-            return -1
+            break
         }
     }
-    -1
+    false
 }
 
 priv fn settle(pid: i32, reader: i32, start: Start, notice: i64, io: StartWrite) -> u8 needs { Os } {
     let status: i32 = -1
     let budget: i64 = if exists(c"owner-cap") { 1500 } else { 40000 }
-    let done = wait_guard(pid, mut status, budget)
+    let waiting = Os.ms(1)
+    let done = wait_guard(pid, mut status, waiting, budget)
+    let waited = Os.ms(1)
+    let timely = done == pid && within_budget(waiting, waited, budget)
+    let signalled = false
     if done == 0 {
-        let _ = Os.signal(pid, 9)
-        let _ = wait_guard(pid, mut status, 2000)
+        if live_child(pid) {
+            signalled = true
+            let _ = Os.signal(pid, 9)
+        }
+        let _ = wait_guard(pid, mut status, Os.ms(1), 2000)
     }
-    let adopted = reap_adopted()
+    let adopted: i32 = 0
+    let killed: i32 = 0
+    let adopting = Os.ms(1)
+    let clear = reap_adopted(adopting, false, mut adopted, mut killed)
+    let checked = Os.ms(1)
+    let clean = clear && within_budget(adopting, checked, 2000) && adopted == 0
+    let initial = adopted
+    let complete = clear || reap_adopted(adopting, true, mut adopted, mut killed)
+    let swept = adopted - initial
     let proof = std.bytes.Bytes.zeroed(3)
     let buf = proof.slice_mut(0, 3)
     let n = Os.read(reader, mut buf)
     let _ = Os.close(reader)
     let bytes = if n > 0 { n.to_u64() } else { 0 }
     let info = "start=$start notice=$notice guardStatus=$status adopted=$adopted"
+    info.push(" waitMono=$waiting waitedMono=$waited guardWait=$done guardTimely=$timely guardSignalled=$signalled")
+    info.push(" adoptMono=$adopting checkedMono=$checked adoptCleanup=$swept adoptKilled=$killed adoptComplete=$complete")
     info.push(" startSent=${io.sent} startResult=${io.result} startErrors=${io.errors}")
     let stored = save(c"observed", proof.view_range(0, bytes)) && save(c"owner-evidence", info)
-    let eligible = stored && start == .Written && notice == 1 && done == pid && status == 0 &&
-        adopted == 0 && bytes == 2 && (proof.to_str_range(0, 2) ?? "") == "VX"
+    let eligible = stored && start == .Written && notice == 1 && timely && status == 0 &&
+        clean && bytes == 2 && (proof.to_str_range(0, 2) ?? "") == "VX"
     let decision = if eligible { "ELIGIBLE" } else { "BLOCKED" }
     if Os.write(1, decision) != decision.len().to_i64() { return 20 }
     0

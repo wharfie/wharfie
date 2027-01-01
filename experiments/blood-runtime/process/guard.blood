@@ -29,6 +29,7 @@ priv struct Attempt {
     last_deferred: i64 = 0
     term: i64 = 0
     killed: i64 = 0
+    kill_result: i32 = 0
     reap_mono: i64 = 0
     drain_mono: i64 = -1
     drained_mono: i64 = 0
@@ -38,6 +39,8 @@ priv struct Attempt {
     cleanup_reaped: i32 = 0
     cleanup_status: i32 = -1
     cleanup_helper_status: i32 = -1
+    cleanup_complete: bool = false
+    cleanup_pending: bool = false
     empty: bool = false
     failed: bool = false
 }
@@ -173,10 +176,13 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
         let end = Os.ms(1) + 100
         while Os.ms(1) < end { pause() }
     }
+    // Fault cut: an invalid signal on Linux leaves the real helper alive
+    // for a zero WNOHANG result and handoff to the live subreaper.
+    let sig: i32 = if exists(c"fail-group-kill") { 65 } else { 9 }
     a.killed = Os.ms(0)
-    let rc = Os.signal(-pid, 9)
+    a.kill_result = Os.signal(-pid, sig)
     a.reap_mono = Os.ms(1)
-    if rc < 0 && rc != -3 { a.failed = true }
+    if a.kill_result < 0 && a.kill_result != -3 { a.failed = true }
 }
 
 // Fault cuts suspend the guard itself. The driver observes the kernel
@@ -185,14 +191,14 @@ priv fn stop_at(path: std.ffi.CStr, mut a: Attempt) needs { Os } {
     if exists(path) && Os.signal(Os.getpid(), 19) != 0 { a.failed = true }
 }
 
-priv fn within_budget(start: i64, now: i64) -> bool {
-    start >= 0 && now >= start && now - start < 2000
+priv fn within_budget(start: i64, now: i64, budget: i64) -> bool {
+    start >= 0 && now >= start && now - start < budget
 }
 
 priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { Os } {
     let absent = false
     stop_at(c"stop-reap", mut a)
-    while within_budget(a.reap_mono, Os.ms(1)) {
+    while within_budget(a.reap_mono, Os.ms(1), 2000) {
         let status: i32 = -1
         let child = Os.wait(-1, mut status, 1) // WNOHANG, including adopted orphans
         if child > 0 {
@@ -211,9 +217,9 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
     // Sample *after* ECHILD and the group probe. This same observation
     // starts a separate drain, including when the reap budget ran out.
     a.drain_mono = Os.ms(1)
-    a.empty = absent && a.leader_status >= 0 && within_budget(a.reap_mono, a.drain_mono)
+    a.empty = absent && a.leader_status >= 0 && within_budget(a.reap_mono, a.drain_mono, 2000)
     let zero = false
-    while within_budget(a.drain_mono, Os.ms(1)) {
+    while within_budget(a.drain_mono, Os.ms(1), 2000) {
         let count = wire.reads
         let result = receive(output, mut wire, mut a)
         if result == .Zero {
@@ -225,7 +231,7 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
         if wire.reads == count { pause() }
     }
     a.drained_mono = Os.ms(1)
-    wire.ended = zero && a.empty && within_budget(a.drain_mono, a.drained_mono)
+    wire.ended = zero && a.empty && within_budget(a.drain_mono, a.drained_mono, 2000)
 }
 
 // Never delegate a waitable zombie to an owner that can vanish at any
@@ -237,10 +243,17 @@ priv fn cleanup_waitable(pid: i32, mut a: Attempt) needs { Os } {
         budget -= 1
         let status: i32 = -1
         let child = Os.wait(-1, mut status, 1)
-        if child == -10 { return }
+        if child == -10 {
+            a.cleanup_complete = true
+            return
+        }
         if child > 0 {
             a.cleanup_reaped += 1
             if child == pid { a.cleanup_status = status } else { a.cleanup_helper_status = status }
+        } else if child == 0 {
+            a.cleanup_pending = true
+            stop_at(c"stop-cleanup", mut a)
+            break
         } else if child != -4 {
             break
         }
@@ -258,6 +271,7 @@ priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } 
     info.push(" cancelWrites=${a.cancel_writes} cancelResult=${a.cancel_result}")
     info.push(" terminalAt=${wire.terminal_at} terminalMono=${wire.terminal_mono}")
     info.push(" term=${a.term} kill=${a.killed} status=${a.leader_status} reaped=${a.reaped} empty=${a.empty}")
+    info.push(" killResult=${a.kill_result} cleanupComplete=${a.cleanup_complete} cleanupPending=${a.cleanup_pending}")
     info.push(" reapMono=${a.reap_mono} drainMono=${a.drain_mono} drainedMono=${a.drained_mono}")
     info.push(" cleanupReaped=${a.cleanup_reaped} cleanupStatus=${a.cleanup_status} cleanupHelperStatus=${a.cleanup_helper_status}")
     info.push(" helperStatus=${a.helper_status} bytes=${wire.data.len()} reads=${wire.reads}")

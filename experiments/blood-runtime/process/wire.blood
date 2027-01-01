@@ -166,12 +166,17 @@ priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt) -> ReadResult needs { O
     if have == 4 {
         wire.size = std.bytes.load_u32_be(wire.data, wire.offset).to_u64()
         if wire.size == 0 || wire.size > 1048576 { wire.invalid = true }
+        // Park before the next drain iteration must read the terminal body.
+        if a.drain_mono >= 0 && wire.logged && exists(c"hold-body") {
+            if !save(c"before-body", "${Os.ms(1)} ${wire.data.len()} ${wire.size}") ||
+                !await_file(c"resume-body") { a.failed = true }
+        }
     } else if have > 4 && have == wire.size + 4 {
         // Re-check at observation, including buffered output after exit.
         if a.drain_mono >= 0 { stop_at(c"stop-read", mut a) }
         let observed = Os.ms(1)
         interrupt(mut a, false)
-        if observed < 0 || observed >= a.stop || (a.drain_mono >= 0 && !within_budget(a.drain_mono, observed)) ||
+        if observed < 0 || observed >= a.stop || (a.drain_mono >= 0 && !within_budget(a.drain_mono, observed, 2000)) ||
             !accept(mut wire, a.interrupt) {
             wire.invalid = true
         } else if wire.terminal {
