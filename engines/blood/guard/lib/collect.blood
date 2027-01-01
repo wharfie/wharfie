@@ -1,0 +1,105 @@
+namespace guard
+
+/// Private one-attempt facts, never an operator projection. Only a nonempty
+/// verified result may go forward to the caller's fenced outcome transaction.
+pub struct Report {
+    pub owner: Reaps
+    pub facts: codec.Value
+    pub observed: Exit
+    pub bytes: Vec<u8>
+    pub verified: Option<Verified>
+}
+
+priv fn flag(v: codec.Value, name: str) -> bool fails { stage.Error } {
+    let value = field(v, name)?
+    if value is .Boolean(b) { return b }
+    fail invalid()
+}
+
+priv fn status_of(v: codec.Value) -> i32 fails { stage.Error } {
+    let value = field(v, "status")?
+    if value is .Number(n) {
+        if n >= -1.0 && n <= 65535.0 && n.to_i32().to_f64() == n { return n.to_i32() }
+    }
+    fail invalid()
+}
+
+priv fn read_receipt(h: Handle) -> codec.Value needs { Os } fails { stage.Error } {
+    // One PIPE_BUF-bounded receipt after readiness. The sole sender has
+    // already stopped. A detached or substituted file alone cannot qualify.
+    let digest: Vec<u8> = Vec.filled(65, 0)
+    let tail: Vec<u8> = [0]
+    if Os.read(h.reader, mut digest) != 64 || Os.read(h.reader, mut tail) != 0 { fail invalid() }
+    let data: Vec<u8> = Vec.filled(2048, 0)
+    let n = Os.attr(h.frames, c"user.wharfie.guard", mut data)
+    if n <= 0 { fail invalid() }
+    let bytes = data[0..n.to_u64()]
+    if !equals(codec.sha256_hex(bytes), digest[0..64]) { fail invalid() }
+    codec.decode(bytes) ?? fail invalid()
+}
+
+priv fn inspect(mut h: Handle, mut report: Report) needs { Os } fails { stage.Error } {
+    let facts = read_receipt(h)?
+    let exit = Exit {
+        leader_status: status_of(facts)?, stdout_ended: flag(facts, "ended")?,
+        reporter_stopped: report.owner.status >= 0, group_exited: flag(facts, "group")?
+    }
+    report.observed = exit.clone()
+    report.facts = facts.clone()
+    let data = read_file(h.frames, MAX_TRANSCRIPT + 1)?
+    let digest = text(facts, "sha256")?
+    if codec.sha256_hex(data) != digest { fail invalid() }
+    h.removable = report.owner.complete && flag(facts, "cleaned")?
+    report.bytes = move data
+    if !report.owner.timely || report.owner.status != 0 || report.owner.adopted != 0 ||
+        report.owner.signalled != 0 || !flag(facts, "eligible")? || !h.removable { return }
+    let original = read_file(h.start, 1048580)?
+    number(facts, "sent", original.len())?
+    if original.len() > report.bytes.len() ||
+        !equals(original, report.bytes[0..original.len()]) { fail invalid() }
+    number(facts, "received", report.bytes.len() - original.len())?
+    let expected = codec.decode(original[4..original.len()]) ?? fail invalid()
+    let result = verify(expected, report.bytes, exit)?
+    h.digest = move digest
+    report.verified = .Some(move result)
+}
+
+/// Always reap, including failed or ambiguous one-shot writes. No writer
+/// lock may span this call. A report without verified evidence cannot settle.
+pub fn collect(mut h: Handle) -> Report needs { Os } {
+    let report = Report {
+        owner: Reaps { pid: h.pid }, facts: .Null, bytes: [], verified: .None,
+        observed: Exit { leader_status: -1, stdout_ended: false, reporter_stopped: false, group_exited: false }
+    }
+    if h.joined || h.owner != Os.getpid() { return report }
+    report.owner = join_guard(mut h)
+    if h.released > 0 && report.owner.status >= 0 {
+        let _ = try inspect(mut h, mut report)
+    }
+    report
+}
+
+priv fn removed(rc: i32) -> bool { rc == 0 || rc == -2 }
+
+/// Abort an unreleased preparation, or remove a confirmed attempt's transient
+/// transcript after commit and capture. Unconfirmed cleanup preserves files.
+pub fn cleanup(mut h: Handle) -> bool needs { Os } {
+    if h.owner != Os.getpid() { return false }
+    if h.pid > 1 && !h.joined { let _ = collect(mut h) }
+    let ok = true
+    if h.removable {
+        if h.dir >= 0 {
+            ok = removed(Os.unlink(h.dir, "scratch\u{0}", 512)) &&
+                removed(Os.unlink(h.dir, "frames\u{0}", 0))
+        }
+        ok = ok && removed(Os.unlink(h.spool, "${h.name}\u{0}", 512))
+    } else if h.released > 0 { ok = false }
+    close(h.writer)
+    close(h.reader)
+    close(h.frames)
+    close(h.dir)
+    close(h.spool)
+    close(h.start)
+    h.owner = -1
+    ok
+}
