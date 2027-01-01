@@ -11,7 +11,7 @@ import sys
 import time
 
 from dispatch import decode, encode, job_path, require
-from ssh_proof import cargo_locks, cargo_of, frozen, listed, live, notes, transport, until
+from ssh_proof import cargo_locks, cargo_of, compiler, frozen, listed, live, notes, transport, until
 
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +52,22 @@ def interrupt_ssh(process):
             if Path(f'/proc/{pid}/exe').resolve() == Path('/usr/bin/ssh').resolve():
                 return pid
     os.kill(until(connected, 15), signal.SIGKILL)
+
+
+def overlapping(a, b):
+    # Before either pause, recheck the first tree's process identities
+    # after observing the second. A frozen peer alone cannot prove overlap.
+    left = compiler('wf-' + a)
+    if not left:
+        return None
+    right = compiler('wf-' + b)
+    if not right:
+        return None
+    locks = cargo_locks(left), cargo_locks(right)
+    if all(locks) and all({'cargo', 'rustc'} <= set(live(tree).values()) for tree in (left, right)):
+        require(not left.keys() & right.keys() and locks[0].isdisjoint(locks[1]),
+                'compiler processes or write locks are shared')
+        return cargo_of(left), cargo_of(right)
 
 
 def writable_tree(tree, attempt, checkout):
@@ -125,7 +141,8 @@ class Clients:
         return p
 
     def finish(self, p, status):
-        events = list(map(decode, p.communicate(timeout=1050)[0].splitlines()))
+        budget = 1050 if p.args[1:3] == ['ssh', 'check'] else 135
+        events = list(map(decode, p.communicate(timeout=budget)[0].splitlines()))
         require(p.returncode == status and events,
                 f'unexpected native exit {p.returncode}, expected {status}')
         if p.args[1] == 'ssh' and p.args[2] in ('check', 'inspect', 'cancel'):
@@ -185,26 +202,30 @@ def faults(root, tools, service, gates, command, db, clients):
     ''')
     for gate in ('acknowledgement', 'removing', 'removed'):
         (gates / gate).touch()
-    with daemon(command, db, root), ExitStack() as paused:
+    # Kill the daemon before unpausing its live peer on context exit.
+    with ExitStack() as paused, daemon(command, db, root):
         clients.probe()  # A fresh registration is offline until the first daemon heartbeat.
         first = clients.send('alpha')
         a = until(lambda: clients.row('alpha'))['attempt']
         until(lambda: notes(gates, 'cargo') == [a])
+        running = until(lambda: compiler('wf-' + a))
+        interrupt_ssh(first)
+        lost = clients.finish(first, 3)
+        require(lost['attempt'] is None and not lost['certified'], 'acknowledgement not lost')
+        until(lambda: notes(gates, 'lost') == [a], 30)
+        second = clients.send('bravo')
+        b = until(lambda: clients.row('bravo'))['attempt']
+        until(lambda: notes(gates, 'cargo') == [a, b])
+        compilers = until(lambda: overlapping(a, b))
         with frozen('wf-' + a, require_lock=True) as left:
-            interrupt_ssh(first)
-            lost = clients.finish(first, 3)
-            require(lost['attempt'] is None and not lost['certified'], 'acknowledgement not lost')
-            until(lambda: notes(gates, 'lost') == [a], 30)
-            second = clients.send('bravo')
-            b = until(lambda: clients.row('bravo'))['attempt']
-            until(lambda: notes(gates, 'cargo') == [a, b])
             right = paused.enter_context(frozen('wf-' + b, require_lock=True))
             require(a != b and live(left) == left and live(right) == right
+                    and cargo_of(running) == cargo_of(left)
+                    and compilers == (cargo_of(left), cargo_of(right))
                     and not (left.keys() & right.keys()) and not (cargo_locks(left) & cargo_locks(right))
                     and not (writable_tree(left, a, root / 'alpha') & writable_tree(right, b, root / 'bravo')),
                     'no independent overlapping compiler trees')
             clients.busy('uncertain')
-            require(clients.control('alpha', 'claimed')['attempt'] == a, 'lost original attempt')
             # Wait for the actual inspection reply, not just a child in SSH startup.
             (gates / 'inspection').touch()
             require(until(lambda: notes(gates, 'inspection'), 15) == [b]
@@ -213,6 +234,21 @@ def faults(root, tools, service, gates, command, db, clients):
             interrupt_ssh(second)
             require(clients.finish(second, 3)['attempt'] == b, 'lost durable binding')
             until(lambda: notes(gates, 'lost') == [a, b], 30)
+            # Exercise the check retry while the original packet is still
+            # available and no attempt was learned. The pre-dedup journal
+            # must see no submission even if the same ID would be accepted.
+            job = job_path(clients.state, 'alpha')
+            require((job / 'blobs').is_dir() and not (job / 'attempt').exists(),
+                    'missed the uncertain retry window')
+            (gates / 'inspection').touch()
+            retry = clients.start('ssh', 'check', '--host', 'cold', '--submission', 'alpha',
+                                  '--plan', lost['planDigest'], cwd=root / 'alpha')
+            until(lambda: notes(gates, 'inspection') == [b, a], 15)
+            interrupt_ssh(retry)
+            require(clients.finish(retry, 3)['attempt'] is None
+                    and notes(gates, 'submit') == clients.expected, 'uncertain retry resubmitted')
+            until(lambda: notes(gates, 'lost') == [a, b, a], 30)
+            require(clients.control('alpha', 'claimed')['attempt'] == a, 'lost original attempt')
             (gates / 'cancellation').touch()
             cancel = clients.start('ssh', 'cancel', '--submission', 'alpha')
             require(until(lambda: notes(gates, 'cancellation'), 15) == [a]
@@ -220,7 +256,7 @@ def faults(root, tools, service, gates, command, db, clients):
                     'cancel reply or durable local fence missing')
             interrupt_ssh(cancel)
             require(clients.finish(cancel, 3)['attempt'] == a, 'lost cancellation changed attempt')
-            until(lambda: notes(gates, 'lost') == [a, b, a], 30)
+            until(lambda: notes(gates, 'lost') == [a, b, a, a], 30)
             require(clients.control('alpha', 'stopping', 'cancel')['releases'] == 0, 'early release')
             container, = until(lambda: notes(gates, 'removing'))
             require(live(left) == left, 'stopped before held removal')
@@ -255,7 +291,7 @@ def faults(root, tools, service, gates, command, db, clients):
         require(clients.control('after', 'complete', 'cancel')['check'] == success['check'],
                 'late cancellation changed the winner')
         clients.control('cleanup', 'busy')
-        subprocess.check_output([sys.executable, '-B', tools / 'supervisor.py', service, 'revoke'])
+        subprocess.check_output([sys.executable, '-B', tools / 'supervisor.py', service, 'revoke'], timeout=30)
         require(not clients.control('after', 'complete')['certified'], 'revoked receipt certified')
         refused = clients.finish(clients.send('preflight', authorized=False), 3)
         trace = decode((job_path(clients.state, 'preflight') / 'timing-check.json').read_bytes())
@@ -293,14 +329,15 @@ def prove(root, tools, binary, image, metadata):
         subprocess.check_output([*register, 'init', 'cold', '--root', service, '--host', endpoint['host'],
                                  '--port', str(endpoint['port']), '--user', endpoint['user'],
                                  '--host-key', root / 'host.pub', '--fingerprint', pin,
-                                 '--image', image, '--slots', '2', '--marginal', metadata])
-        subprocess.check_output([*register, 'export', 'cold', '--root', service, '--output', root / 'profile'])
+                                 '--image', image, '--slots', '2', '--marginal', metadata], timeout=30)
+        subprocess.check_output([*register, 'export', 'cold', '--root', service, '--output', root / 'profile'],
+                                timeout=30)
         with closing(sqlite3.connect(service / 'jobs.sqlite')) as db, ExitStack() as stack:
             db.row_factory = sqlite3.Row
             clients = Clients(root, installed, HERE / 'fixtures/marginal', db, stack)
             try:
                 faults(root, tools, service, gates, command, db, clients)
-                status = decode(subprocess.check_output([*register, 'drained', '--root', service]))
+                status = decode(subprocess.check_output([*register, 'drained', '--root', service], timeout=30))
                 require(status['state'] == 'revoked'
                         and status['last_receipt_expiry'] == clients.row('after')['deadline'] + 86400,
                         'revoked drain did not preserve check horizon')

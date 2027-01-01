@@ -273,11 +273,13 @@ against the installed Linux binary and verified kit. It registers a distinct
 cold service on the image that passed both offline qualifications. After
 the first daemon heartbeat it probes the service, then cuts SSH before
 acknowledgement and before delivery of a claimed inspection reply. It
-freezes two live Cargo checks with rustc children and distinct write locks,
+observes both Cargo checks with live rustc children and distinct write
+locks before pausing either container. It freezes the same Cargo processes,
 matches the mounted edits to linked Git worktrees (including shared
 exclusions) and compares the actual
 target, home, scratch and Cargo directories. It observes occupancy
-on every ledger transition and counts sends before reservation deduplication.
+on every ledger transition and counts sends before reservation deduplication,
+including a same-ID check retry with intact blobs and no known attempt.
 A third attempt must be durably busy while the first is uncertain, stopping
 and removed but not cleaned. It loses a cancellation reply, repeats the
 original fence and checks a late cancel against a certified winner.

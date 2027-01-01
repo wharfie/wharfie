@@ -190,15 +190,16 @@ def run(root, tools, binary, metadata, qualification, machine, pairs, *, immedia
                                  '--port', str(endpoint['port']), '--user', endpoint['user'],
                                  '--host-key', root / 'host.pub', '--fingerprint', pin,
                                  '--image', qualification['image'], '--slots', '2', '--marginal', metadata,
-                                 *(['--seed', seed] if seed else [])])
-        subprocess.check_output([*register, 'export', host, '--root', service, '--output', root / 'profile'])
+                                 *(['--seed', seed] if seed else [])], timeout=30)
+        subprocess.check_output([*register, 'export', host, '--root', service, '--output', root / 'profile'],
+                                timeout=30)
         subprocess.check_output([client, 'host', 'import', host, '--profile', root / 'profile',
-                                 '--identity', root / 'client'], env=env)
-        reg = decode(subprocess.check_output([client, 'host', 'describe', host, '--json'], env=env))
+                                 '--identity', root / 'client'], env=env, timeout=30)
+        reg = decode(subprocess.check_output([client, 'host', 'describe', host, '--json'], env=env, timeout=30))
         timing = service / 'timing'
         timing.mkdir(mode=0o700)
         with closing(sqlite3.connect(service / 'jobs.sqlite')) as db, daemon(command, db, root):
-            subprocess.check_output([client, 'host', 'probe', host], env=env)
+            subprocess.check_output([client, 'host', 'probe', host], env=env, timeout=30)
             trial = dict(kind=native.TRIAL, schemaVersion=1, mode=mode, environment='hosted-loopback',
                          driver='marginal' if driver else 'native', machine=machine, worker=machine,
                          client=sha(client.read_bytes()), registrationDigest=reg['registrationDigest'],
@@ -235,7 +236,7 @@ def run(root, tools, binary, metadata, qualification, machine, pairs, *, immedia
                 print('hosted-loopback', host, encode(native.summarize(cells)).decode(), flush=True)
                 return trial
             finally:
-                subprocess.check_output([*command, 'revoke'])
+                subprocess.check_output([*command, 'revoke'], timeout=30)
                 until(lambda: not db.execute('SELECT 1 FROM jobs WHERE releases=0').fetchone(), 90)
 
 
@@ -258,6 +259,7 @@ def compare(root, tools, binary, metadata, seeded, pairs, driver=None):
     print('hosted-loopback inspection comparison', encode(comparison).decode(), flush=True)
     if pairs:
         cold = decode(subprocess.check_output([sys.executable, '-E', '-s', '-B', tools / 'host/prepare.py',
-                                               'qualify', '--image', seeded['image'], '--marginal', metadata]))
+                                               'qualify', '--image', seeded['image'], '--marginal', metadata],
+                                              timeout=1050))
         trial = run(root / 'cold-trial', *args, cold, machine, pairs, driver=driver)
         print(encode(native.report([trial, measured])).decode(), flush=True)
