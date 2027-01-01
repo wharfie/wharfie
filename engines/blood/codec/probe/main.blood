@@ -25,6 +25,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
     } else if args[0] == "bits" && args.len() == 2 {
         let bits = std.num.parse_u64(args[1]) ?? return 1
         return render(.Number(std.f64.from_bits(bits)))?
+    } else if args[0] == "string" && args.len() == 2 {
+        // A caller-built value can exceed the wire budget before encoding.
+        let count = std.num.parse_u64(args[1]) ?? return 1
+        if count > 4 * codec.MAX_BYTES { return 1 }
+        let text = std.bytes.Bytes.new()
+        for _ in 0..count { text.push_byte('x') }
+        let s = text.to_str() ?? return 1
+        return render(.String(move s))?
+    } else if args[0] == "domain" || args[0] == "prefix" {
+        // Pass a decoded label, including embedded NUL, without going through argv.
+        if value is .String(label) {
+            let domain = if args[0] == "domain" { label } else { "test" }
+            let prefix = if args[0] == "prefix" { label } else { "wft" }
+            let _ = codec.identity(domain, prefix, .Null) ?? return 4
+            return 0
+        }
+        return 1
     } else if args[0] == "authored" {
         if (try codec.check_authored(value)).is_err() { return 3 }
     } else if args[0] == "select" {

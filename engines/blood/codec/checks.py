@@ -110,6 +110,9 @@ def identity_controls(rows):
     assert sha == timer["sha256"] and token == "other_" + timer["id"].partition("_")[2]
     for domain, prefix in [("", "wft"), ("test", ""), ("test", "a_b")]:
         run("bad label", data, "identity", domain, prefix, status=4)
+    for label in ("domain", "prefix"):
+        run(label, b'"ab"', label)
+        run(f"NUL in {label}", br'"a\u0000b"', label, status=4)
 
     def changed(name, original, replacement):
         row, before = rows[name]
@@ -200,8 +203,9 @@ def numbers():
         ("1.0000000000000002", "1.0000000000000002"),
         ("1.23456789012345670", "1.2345678901234567"),
         ("1e15", "1000000000000000"),
-        # Same binary64 for .2, .25 and .3; the nearest shortest tie is .2.
+        # Shortest-decimal ties: even is lower for .25 and higher for .75.
         ("1000000000000000.2", "1000000000000000.2"),
+        ("1000000000000000.8", "1000000000000000.8"),
         ("4503599627370495.5", "4503599627370495.5"),
     ]
     for sign in ("", "-"):
@@ -216,6 +220,7 @@ def numbers():
         "1e-324", "4e-324", "4.9406564584124654e-324", "0.10000000000000001",
         "0.1000000000000000055511151231257827021181583404541015625",
         "1000000000000000.25", "1000000000000000.3",
+        "1000000000000000.75", "1000000000000000.7",
         "333333333.33333329", "4503599627370495.25", "9007199254740991.1",
         "9.007199254740992e15", "-9007199254740992", "9007199254740993",
     ]
@@ -267,6 +272,12 @@ def boundaries():
 
 
 def construction():
+    for size in (4 * LIMIT - 1, 4 * LIMIT, 4 * LIMIT + 1):
+        # The last byte is the closing quote, not another payload byte.
+        status = 5 if size > 4 * LIMIT else 0
+        encoded = run(f"built-{size}", b"null", "string", str(size - 2), status=status)
+        assert encoded == (b"" if status else b'"' + b"x" * (size - 2) + b'"')
+    print("constructed strings: 4194303/4194304 accepted, 4194305 refused")
     wrapped = run("built object", b'[0,{"k":"v"}]', "wrap", "z", "a")
     assert wrapped == b'{"a":null,"z":[0,{"k":"v"}]}'
     run("built duplicate", b"0", "wrap", "same", "same", status=5)

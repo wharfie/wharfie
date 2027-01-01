@@ -20,7 +20,7 @@ let result = codec.identity(domain, prefix, value)?
 ```
 
 - `decode([u8]) -> Value` takes exactly one raw UTF-8 JSON document
-  (1…1,048,576 bytes, ≤128 containers). Bound the frame length **before**
+  (1…1,048,576 bytes, ≤128 levels of nested containers). Bound the length **before**
   allocating or reading it. Supply bytes directly, including whitespace;
   a replacement decoder or map parser would lose evidence.
 - [Value](lib/value.blood) owns the data. Match `.Null`, `.Boolean(bool)`,
@@ -75,7 +75,8 @@ python3 -I source/engines/blood/codec/checks.py "$root/probe" contract/conforman
 The driver sends raw bytes on stdin. It compares canonical bytes, digest and
 ID against every fixed row and both raw positives, and requires each raw
 negative to fail **decoding** with empty output. Separate cases exercise
-identity substitutions, decimal precision, UTF-8, key order, generated
-depth and byte limits, and constructed values. Only the small check log,
+identity substitutions, embedded NUL in each label, decimal ties in both
+directions, UTF-8, key order, generated depth and byte limits, and constructed
+values at the 4 MiB encoder boundary. Only the small check log,
 including the verified revisions and executable digest, stays in Actions.
 This checks the library; it does not qualify a staged engine.
