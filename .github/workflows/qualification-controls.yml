@@ -27,3 +27,11 @@ jobs:
           test "$actual" = "$EXPECTED_SHA"
       - name: Exercise the comparator with synthetic receipts
         run: python3 -I -B -S conformance/v1/qualification/test_compare.py -v
+      - name: Prepare the locked M1 inventories before any receipts
+        run: |
+          for mode in pr promotion; do
+            python3 -I -B -S conformance/v1/qualification/plan.py "$mode" "$RUNNER_TEMP/$mode"
+            (cd "$RUNNER_TEMP/$mode" && sha256sum *.json)
+          done
+      - name: Check both synthetic matrices, judge controls and refusal cases
+        run: python3 -I -B -S conformance/v1/qualification/test_plan.py -v
