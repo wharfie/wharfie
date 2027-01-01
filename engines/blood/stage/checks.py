@@ -2,7 +2,7 @@
 
 from base64 import urlsafe_b64encode
 from copy import deepcopy
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -304,17 +304,359 @@ def codec_controls(f, recipe, lines):
           "authored 63/64/65, document 127/128/129, descriptor/frame byte limits", flush=True)
 
 
-def admissions(f):
+STEPS = "contract.workflows.check.steps"
+DELETE = object()
+
+
+def mutate(original, *changes):
+    d = deepcopy(original)
+    for path, value in changes:
+        *parts, last = path.split(".")
+        target = d
+        for key in parts:
+            target = target[int(key)] if isinstance(target, list) else target[key]
+        if value is DELETE:
+            del target[last]
+        else:
+            target[last] = value
+    return d
+
+
+def declarations(f, recipe):
+    tested = set()
+
+    def trial(label, data, error=None):
+        assert label not in tested
+        f.check(label, data, error, trace=True)
+        tested.add(label)
+
+    trial("valid", f.raw)
+    trial("matched-malformed", (VECTORS / "reject/duplicate.raw").read_bytes(), "DESCRIPTOR")
+    c = "contract."
+    caps = c + "capabilities"
+    denied = ["linear", "signals", "unsafe-activity"]
+    duplicate = (STEPS + ".2.id", "capture")
+    cases = {
+        "descriptor-version": [("descriptorVersion", 2)],
+        "operator-version": [(c + "operatorVersion", 2)],
+        "process-version": [(c + "processVersion", 2)],
+        "protocol-version": [(c + "protocolVersion", 2)],
+        "workloads": [(c + "workloads", [])],
+        "invalid-profile": [(c + "profile", None)],
+        "duplicate-capability": [(caps, ["linear", "timer", "unsafe-activity", "timer"])],
+        "profile-and-workloads": [(c + "profile", "local.v1"), (c + "workloads", [])],
+        "capability-and-duplicate-step": [(caps, denied), duplicate],
+        "mapper-role": [(c + "roles.mapper", "engine")],
+        "prefix": [(c + "interpreterPrefix", ["python"])],
+        "missing-digest": [("payloads.handler.sha256", DELETE)],
+        "duplicate-step": [duplicate],
+        "zero-delay": [(STEPS + ".1.delayMs", 0)],
+        "self-selector": [(STEPS + ".2.input.step", "verify")],
+        "forward-selector": [(STEPS + ".0.input", dict(kind="step-output", step="verify"))],
+        "unknown-activity": [(STEPS + ".2.activity", "other")],
+    }
+    for label, delta in recipe["contract"].items():
+        cases[label] = [(c + k, v) for k, v in delta.items()]
+    for label, changes in cases.items():
+        trial(label, encode(mutate(f.descriptor, *changes)), "DESCRIPTOR")
+    for label, change in {
+        "profile": (c + "profile", "local.v1"),
+        "replace-capability": (caps, denied),
+        "extra-capability": (caps, ["linear", "timer", "unsafe-activity", "signals"]),
+    }.items():
+        trial(label, encode(mutate(f.descriptor, change)), "UNSUPPORTED")
+    for n in (63, 64, 65):
+        steps = [dict(id=f"s{i}", kind="timer", delayMs=1) for i in range(n)]
+        trial(f"steps-{n}", encode(mutate(f.descriptor, (STEPS, steps))), "DESCRIPTOR" if n > 64 else None)
+        if n == 64:
+            invoke("timer entry", f.engine, ["request", "check", "check"], f.stage(
+                encode(mutate(f.descriptor, (STEPS, steps)))), b'{"path":"/x"}', "UNSUPPORTED")
+
+    # Isolate the content check (same length and mode) from the size check.
+    changed = f.app[:-1] + bytes([f.app[-1] ^ 1])
+    put(f.handler, changed, 0o500)
+    trial("changed-handler", f.raw, "INTEGRITY")
+    replaced = changed + b"replacement"
+    intended = encode(mutate(f.descriptor, ("payloads.handler", measure(replaced))))
+    put(f.handler, replaced, 0o500)
+    env = f.stage(intended)
+    invoke("stale-pin", f.engine, ["load"], {**env, PIN: f.pin}, error="INTEGRITY", trace=True)
+    tested.add("stale-pin")
+    f.check("same replacement with matching pin", intended)
+    put(f.handler, f.app, 0o500)
+    assert tested == set(TRIALS["descriptor-01"]["both"])
+    print(f"descriptor-01: {len(tested)} real stages; timer-only 63/64 accepted, 65 refused; "
+          "DESCRIPTOR > UNSUPPORTED; changed handler + stale pin refused; no store/app", flush=True)
+
+
+def schema_edges(f):
+    # Swap a required key for a stranger at constant arity. Check all
+    # records, not just the top-level or first selector.
+    n = 0
+    for name in ["kind", "inputs.loader", "payloads.engine", "payloads.handler.bytes",
+                 "contract.settings", "contract.roles.cli", STEPS, STEPS + ".0.input",
+                 STEPS + ".0.input.kind", STEPS + ".1.delayMs", STEPS + ".2.input.step"]:
+        extra = name.rpartition(".")[0]
+        extra = extra + ".extra" if extra else "extra"
+        for changes in [[(name, DELETE)], [(extra, True)], [(name, DELETE), (extra, True)]]:
+            f.check(name, encode(mutate(f.descriptor, *changes)), "DESCRIPTOR")
+            n += 1
+    bad_id = ["", "9a", "a--b", "a-", "A", "é", "a\n", "a\x00b", "a_b", "a" * 64]
+    plan = f.descriptor["contract"]["workflows"]["check"]
+    for key, values in {
+        "kind": ["descriptor", None], "revisionScheme": ["wrv1", "", None],
+        "descriptorVersion": [True, 1.5, "1"], "engine": ["node", "Blood", 1],
+        "inputs.algorithm": ["SHA256"], "inputs.runtime": ["A" * 64, "0" * 63, "g" * 64],
+        "payloads.engine.sha256": ["0" * 65, "0" * 63 + "\n"],
+        "payloads.handler.bytes": [0, -1, 0.5, 1.5, "2", True, FILE_LIMIT + 1],
+        "contract.profile": ["", ".", ".a", "a.", "a..b", "local.1", "a." + "a" * 64],
+        "contract.capabilities": [None, [], "timer", [""], ["timer", 3], ["new", "timer", "new"],
+                                  ["new", "timer", "timer"], ["a--b"]],
+        "contract.appId": bad_id, "contract.settings": [[], ["other"], ["WHARFIE_SETTING_WITNESS"] * 2],
+        "contract.roles.activity": ["other"], "contract.roles.cli": ["engine"],
+        "contract.interpreterPrefix": [None], "contract.activities": [[], ["a", "a"], ["capture", "Verify"]],
+        "contract.workflows": [{}, [], {"bad.1": plan}, {"check": plan, "other": {"steps": []}}],
+        STEPS: [[], {}, None], STEPS + ".0.id": bad_id,
+        STEPS + ".0.kind": ["signal"], STEPS + ".1.delayMs": [-1, 1.5, SAFE + 1, "1", False],
+        STEPS + ".2.input": [None, {"kind": "literal"}, {"kind": "other"},
+                             {"kind": "step-output", "step": "missing"},
+                             {"kind": "literal", "value": None, "step": "capture"}],
+    }.items():
+        for value in values:
+            f.check(key, encode(mutate(f.descriptor, (key, value))), "DESCRIPTOR")
+            n += 1
+    for change in [("contract.capabilities", ["timer", "linear", "unsafe-activity"]),
+                   ("contract.capabilities", ["linear"]), ("contract.roles.cli", None),
+                   ("payloads.engine.bytes", 0), ("inputs.runtime", DELETE)]:
+        bad = mutate(f.descriptor, ("contract.profile", "future.x-1"), change)
+        f.check("mixed unsupported/malformed", encode(bad), "DESCRIPTOR")
+        n += 1
+    for count in (63, 64, 65):
+        for field, value in [
+            ("appId", "a" * count),
+            ("activities", sorted(["capture", "verify", *(f"x{i}" for i in range(count - 2))])),
+            ("workflows", {f"w{i}": plan for i in range(count)}),
+        ]:
+            data = encode(mutate(f.descriptor, ("contract." + field, value)))
+            f.check(f"{field}-{count}", data, "DESCRIPTOR" if count > 64 else None)
+    for delay in (1, SAFE - 1, SAFE):
+        f.check("delay", encode(mutate(f.descriptor, (STEPS + ".1.delayMs", delay))))
+    f.check("blank lines", b" \r\n" + f.raw + b"\t\n")
+    print(f"closed schema: {n} additional typed refusals; ID, activity, workflow and safe delay bounds", flush=True)
+
+
+def pins(f):
     env = f.stage(f.raw)
-    mapped = dict(path="/missing")
-    out = invoke("initial", f.engine, ["request", "check", "check"], env, encode(mapped))
-    result = json.loads(out)
-    assert result["binding"]["input"] == result["selected"] == mapped
-    assert result["binding"]["revisionId"] == revision(f.descriptor)["id"]
-    assert result["binding"]["caller"] == {"metadata": {}}
-    assert result["stepId"] == result["activityId"] == "capture"
-    invoke("relative", f.engine, ["request", "check", "check"], env, b'{"path":"x"}', "MAPPER")
-    print("admission: mapped, bound and selected; relative refused", flush=True)
+    for value in (None, "", "a" * 63, f.pin + "\n", f.pin.upper(), "z" * 64, "0" * 64):
+        controls = env.copy()
+        if value is None:
+            del controls[PIN]
+        else:
+            controls[PIN] = value
+        invoke("missing/bad pin", f.engine, ["load"], controls, error="INTEGRITY")
+    for value in (None, "descriptor.json", str(f.folder) + "/./descriptor.json",
+                  str(f.folder) + "/../stage/descriptor.json", "/é" + "x" * 15, b"/\xff/descriptor.json"):
+        controls = env.copy()
+        if value is None:
+            del controls[PATH]
+        else:
+            controls[PATH] = value
+        invoke("missing/bad path", f.engine, ["load"], controls, error="INTEGRITY")
+    for raw in (b"", f.raw + b"\n", f.raw + b"[]", b"\xff", b" " * (LIMIT + 1),
+                encode(mutate(f.descriptor, ("contract.profile", "future.v1")))):
+        put(f.file, raw, 0o400)
+        invoke("pin before interpretation", f.engine, ["load"], env, error="INTEGRITY", trace=True)
+    f.check("foreign engine", encode(mutate(f.descriptor, ("engine", "rust"))), "INTEGRITY")
+    for role in ("handler", "engine"):
+        for field, value in (("sha256", "0" * 64), ("bytes", f.descriptor["payloads"][role]["bytes"] + 1)):
+            f.check("wrong " + role + " " + field,
+                    encode(mutate(f.descriptor, (f"payloads.{role}.{field}", value))), "INTEGRITY")
+    # Refusal precedence after a matched pin: semantic checks before files.
+    f.handler.unlink()
+    f.check("missing handler", f.raw, "INTEGRITY")
+    f.check("descriptor before payload", encode(mutate(f.descriptor, ("inputs.runtime", None))), "DESCRIPTOR")
+    f.check("support before payload", encode(mutate(f.descriptor, ("contract.profile", "new"))), "UNSUPPORTED")
+    put(f.handler, f.app, 0o500)
+    print("pin: missing/malformed/stale, whitespace, invalid bytes, support, lengths and digests", flush=True)
+
+
+def paths(f):
+    env = f.stage(f.raw)
+    token = (revision(f.descriptor)["id"] + "\n").encode()
+    # PROBE and engine are different inodes with exactly the same bytes.
+    assert not PROBE.samefile(f.engine) and PROBE.read_bytes() == f.engine.read_bytes()
+    invoke("wrong executing inode", PROBE, ["load"], env, error="INTEGRITY")
+    assert invoke("offline reader", PROBE, ["inspect"], env) == token
+    f.folder.chmod(0o750)
+    invoke("not private", f.engine, ["load"], env, error="INTEGRITY")
+    f.folder.chmod(0o700)
+    alias = f.folder.parent / "alias"
+    for path in (f.folder, f.folder.parent):
+        alias.symlink_to(path)
+        redirect = alias / f.file.relative_to(path)
+        invoke("directory link", f.engine, ["load"], {**env, PATH: str(redirect)}, error="INTEGRITY")
+        alias.unlink()
+    for path, data, mode in ((f.file, f.raw, 0o400), (f.handler, f.app, 0o500), (f.engine, f.program, 0o500)):
+        # Never start a substituted engine; the external reader uses the same
+        # file checks without the additional /proc/self/exe requirement.
+        for fault in ("hardlink", "symlink", "writable", "wrong-mode", "directory", "fifo", "missing"):
+            path.rename(alias)
+            if fault == "hardlink":
+                os.link(alias, path)
+            elif fault == "symlink":
+                path.symlink_to(alias)
+            elif fault == "writable":
+                put(path, data, mode | 0o200)
+            elif fault == "wrong-mode":
+                put(path, data, mode ^ 0o100)
+            elif fault == "directory":
+                path.mkdir()
+            elif fault == "fifo":
+                os.mkfifo(path, mode)
+            invoke(f"{path.name} {fault}", PROBE, ["inspect"], env, error="INTEGRITY")
+            if fault == "directory":
+                path.rmdir()
+            else:
+                path.unlink(missing_ok=True)
+            alias.rename(path)
+    # Alter engine data alone at the same length. Next append a synthetic
+    # signature and change only the physical lock; the logical revision stays.
+    put(f.engine, f.program[:-1] + bytes([f.program[-1] ^ 1]), 0o500)
+    invoke("altered engine", PROBE, ["inspect"], env, error="INTEGRITY")
+    signed = f.program + b"signature\n"
+    signed_d = mutate(f.descriptor, ("payloads.engine", measure(signed)))
+    controls = f.stage(encode(signed_d))
+    put(f.engine, signed, 0o500)
+    assert invoke("signed engine", PROBE, ["inspect"], controls) == token
+    put(f.engine, f.program, 0o500)
+    f.check("restored", f.raw)
+    print("files: inode, modes, links including ancestors, dirs, FIFOs, absence, substitution and signing", flush=True)
+
+
+def recheck(f):
+    # Real pre-claim handoff in one live process. The gate is after load and
+    # before recheck; the consumer does not invoke the file it hashes.
+    for fault in ("none", "same-bytes", "handler", "in-place", "descriptor", "engine"):
+        env = f.stage(f.raw)
+        with subprocess.Popen([f.engine, "recheck"], env=env, bufsize=0,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                assert select([p.stdout], [], [], 10)[0] and p.stdout.read(6) == b"ready\n"
+                assert set(os.listdir(f"/proc/{p.pid}/fd")) == {"0", "1", "2"}
+                if fault == "same-bytes":
+                    put(f.handler, f.app, 0o500)
+                elif fault == "handler":
+                    put(f.handler, f.program, 0o500)
+                elif fault == "in-place":
+                    f.handler.chmod(0o600)
+                    f.handler.write_bytes(f.app[:-1] + bytes([f.app[-1] ^ 1]))
+                    f.handler.chmod(0o500)
+                elif fault == "descriptor":
+                    put(f.file, f.raw + b"\n", 0o400)
+                elif fault == "engine":
+                    put(f.engine, f.program, 0o500)
+                out, err = p.communicate(b"G", timeout=10)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        if fault == "none":
+            assert (p.returncode, out, err) == (0, sha256(f.app).hexdigest().encode(), b"")
+        else:
+            assert (p.returncode, out, err) == (6, b"", b"INTEGRITY\n"), fault
+        put(f.handler, f.app, 0o500)
+    print("live recheck: only stdio retained, exact owned bytes, five post-load substitutions refused", flush=True)
+
+
+def payload_limits(f):
+    token = (revision(f.descriptor)["id"] + "\n").encode()
+    for path, raw in ((f.engine, f.program), (f.handler, f.app)):
+        for size in (FILE_LIMIT - 1, FILE_LIMIT, FILE_LIMIT + 1):
+            # Sparse ELF with actual length, actual hash. Do not execute it.
+            path.unlink()
+            with path.open("xb") as dest:
+                dest.write(raw)
+                dest.truncate(size)
+            path.chmod(0o500)
+            with path.open("rb") as src:
+                lock = dict(bytes=size, sha256=file_digest(src, "sha256").hexdigest())
+            d = mutate(f.descriptor, ("payloads." + path.name, lock))
+            error = "DESCRIPTOR" if size > FILE_LIMIT else None
+            result = invoke("file bound", PROBE, ["inspect"], f.stage(encode(d)), error=error)
+            if not error:
+                assert result == token
+        put(path, raw, 0o500)
+        print(f"{path.name}: actual 268435455/268435456 bytes accepted, 268435457 refused", flush=True)
+
+
+def admissions(f):
+    mapped = dict(path="/private-input/./keep//é")
+    other = dict(path="/private-input/other")
+    caller = {"metadata": {}}
+
+    def check(d, value=mapped, workflow="check", name="check"):
+        result = invoke("request", f.engine, ["request", workflow, name], f.stage(encode(d)),
+                        encode(value), trace=True)
+        rev, plan, run, cont, inv = [r["id"] for r in chain(d, workflow, name)[:5]]
+        definition = d["contract"]["workflows"][workflow]
+        step = definition["steps"][0]
+        selected = step["input"].get("value", value)
+        binding = dict(revisionId=rev, planId=plan, workflowId=workflow, input=value, caller=caller)
+        expected = dict(planId=plan, runId=run, definition=definition, binding=binding, stepId=step["id"],
+                        activityId=step["activity"], continuationId=cont, invocationId=inv, selected=selected)
+        assert result == encode(expected), (name, workflow, len(result))
+        return expected
+
+    base = check(f.descriptor)
+    alt = check(f.descriptor, other)
+    assert alt["runId"] == base["runId"] and alt["binding"] != base["binding"]
+    assert check(f.descriptor, name="a" * 63)["runId"] != base["runId"]
+    assert check(mutate(f.descriptor, ("contract.appId", "a-0")))["runId"] != base["runId"]
+    delayed = check(mutate(f.descriptor, (STEPS + ".1.delayMs", 60000)), other)
+    assert delayed["runId"] == base["runId"] and delayed["planId"] != base["planId"]
+    plan = base["definition"]
+    second = mutate(f.descriptor, ("contract.workflows.other", plan))
+    custom = mutate(second, ("contract.workflows.other.steps.0.id", "start-here"),
+                    ("contract.workflows.other.steps.2.input.step", "start-here"))
+    check(custom, workflow="other")
+    check(literal(f.descriptor))
+    nested = mutate(literal(f.descriptor), (STEPS + ".0.input.value", {"value": [False, {"x": "é"}]}))
+    first, second = check(nested), check(nested, other)
+    assert first["selected"] == second["selected"] and first["binding"] != second["binding"]
+    for n in (4095, 4096):
+        path = "/" + "x" * (n - 3) + "é"
+        assert len(path.encode()) == n
+        check(f.descriptor, dict(path=path))
+    env = f.stage(f.raw)
+    for name, workflow in (("", "check"), ("9bad", "check"), ("A", "check"),
+                           ("a" * 64, "check"), ("check", "missing"), ("check", "Check")):
+        invoke("bad IDs", f.engine, ["request", workflow, name], env, encode(mapped), "USAGE")
+    for raw in [b"", b"{}", b"null", b'{"path":"/x","x":1}', b'{"path":null}', b'{"path":"/\xff"}',
+                b'{"path":"/x","path":"/x"}', encode(mapped) + b"[]",
+                *(encode(dict(path=p)) for p in ("", "relative", "/a\x00b", "/" + "x" * 4094 + "é"))]:
+        invoke("bad mapped input", f.engine, ["request", "check", "check"], env, raw, "MAPPER")
+
+    capture = dict(path="/x", bytes=6, sha256=sha256(b"alpha\n").hexdigest())
+    timer = dict(scheduledAt=1, dueAt=2001, firedAt=2001)
+    prefix = encode([capture, timer])
+    assert invoke("prior", f.engine, ["select", "2"], env, prefix) == encode(capture)
+    for index, outputs in ((2, [capture]), (2, [capture, timer, 0]), (3, [capture, timer, 0])):
+        invoke("bad ordinal", f.engine, ["select", str(index)], env, encode(outputs), "INTEGRITY")
+    from_timer = mutate(f.descriptor, (STEPS + ".2.input.step", "wait"))
+    assert invoke("timer", f.engine, ["select", "2"], f.stage(encode(from_timer)), prefix) == encode(timer)
+    for size in (983039, 983040, 983041):
+        payload = "x" * (size - len(encode(dict(caller=caller, input=""))))
+        d = mutate(literal(f.descriptor), (STEPS + ".0.input.value", payload))
+        f.check("literal declaration", encode(d))
+        if size <= 983040:
+            check(d)
+        else:
+            invoke("too large", f.engine, ["request", "check", "check"], f.stage(encode(d)),
+                   encode(mapped), "DESCRIPTOR")
+        # The same bytes on a later, unselected literal don't block admission.
+        if size == 983041:
+            check(mutate(f.descriptor, (STEPS + ".2.input", dict(kind="literal", value=payload))))
+    print("request: exact binding, IDs and selectors, workflow/step != activity, UTF-8 path "
+          "4095/4096/4097, initial envelope 983039/983040/983041", flush=True)
 
 
 if __name__ == "__main__":
@@ -328,3 +670,10 @@ if __name__ == "__main__":
         admissions(fixture)
         identities(fixture, probes["identity-01"], canonical_lines)
         codec_controls(fixture, probes["codec-01"], canonical_lines)
+        declarations(fixture, probes["descriptor-01"])
+        schema_edges(fixture)
+        pins(fixture)
+        paths(fixture)
+        recheck(fixture)
+        payload_limits(fixture)
+        assert not any(fixture.store.iterdir())
