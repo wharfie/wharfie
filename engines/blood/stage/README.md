@@ -87,7 +87,9 @@ infer the scheme from a prefix.
   Both activation and input selection verify the plan and run projections
   against their original IDs, compare the separate definition's canonical
   bytes with the plan, and check the step count. Even a fully consistent
-  replacement of all four exported fields gives `INTEGRITY`.
+  replacement of all four exported fields gives `INTEGRITY`. The probes
+  also replace the plan alone across a runtime change, then alter only
+  definition bytes at equal canonical length. Both operations must refuse.
   For any in-range
   ordinal `stage.activate(w, index)` gives `step_id`, `continuation` and
   `target`: the timer for positive `delay_ms`, otherwise the invocation
@@ -95,6 +97,8 @@ infer the scheme from a prefix.
   and positive safe integer generations. It checks both projections against
   the original private continuation and invocation IDs. Editing a label,
   copying the other activity or disguising a timer gives `INTEGRITY`.
+  Separate controls replace just the invocation from another run with
+  matching labels and change just the delay of a genuine activity.
   A physical ID is not a fence.
 - `stage.select_input(w, index, input, outputs)` selects one entire value.
   Supply the **verified**, rehashed output prefix in ordinal order as
