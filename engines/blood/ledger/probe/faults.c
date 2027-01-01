@@ -94,7 +94,8 @@ static int veto(void *unused) { return 1; }
 int __real_sqlite3_step(sqlite3_stmt *);
 int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     static int busy, lost, aborted;
-    if (!stmt || !(fault("busy") || fault("veto") || fault("lost") || fault("lost-read-error")))
+    int vetoed = fault("veto") || fault("veto-lost");
+    if (!stmt || !(fault("busy") || vetoed || fault("lost") || fault("lost-read-error")))
         return __real_sqlite3_step(stmt);
     // SQLite can step its own internal statements without saved SQL.
     const char *sql = sqlite3_sql(stmt);
@@ -104,7 +105,7 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     if (aborted && !strcmp(sql, "BEGIN")) report('U'); // unexpected readback
     if (!strcmp(sql, "COMMIT")) {
         if (sqlite3_get_autocommit(db) || sqlite3_txn_state(db, "main") != SQLITE_TXN_WRITE) _exit(94);
-        if (fault("veto")) sqlite3_commit_hook(db, veto, NULL);
+        if (vetoed) sqlite3_commit_hook(db, veto, NULL);
         int rc = __real_sqlite3_step(stmt);
         int ended = sqlite3_get_autocommit(db) && sqlite3_txn_state(db, "main") == SQLITE_TXN_NONE;
         if (fault("busy")) {
@@ -112,13 +113,13 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
                 sqlite3_txn_state(db, "main") != SQLITE_TXN_WRITE) _exit(95);
             busy = 1;
             report('B');
-        } else if (fault("veto")) {
+        } else if (vetoed) {
             if (rc != SQLITE_CONSTRAINT || !ended) _exit(96);
             aborted = 1;
             pause_at('V'); // SQLite itself rolled back before returning.
             // Same apparent error and autocommit state as the lost-success
             // control. The rollback observation must still distinguish them.
-            return SQLITE_IOERR;
+            if (fault("veto-lost")) return SQLITE_IOERR;
         } else if (fault("lost") || fault("lost-read-error")) {
             if (rc != SQLITE_DONE || !ended || lost) _exit(97);
             lost = 1;

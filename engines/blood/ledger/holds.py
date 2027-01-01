@@ -205,23 +205,33 @@ def index_only(f):
     leaf = raw[(page - 1) * size:page * size]
     assert leaf[0] == 10 and leaf.count(b"ACTIVITY") == 1
     offset = (page - 1) * size + leaf.index(b"ACTIVITY")
-    with (root / DB).open("r+b") as db:
-        db.seek(offset)
-        db.write(b"X")
-    assert (root / DB).read_bytes() == raw[:offset] + b"X" + raw[offset + 1:]
+    with paused(f, root, "index-ready", "index-ready", epoch=2) as ready, \
+            paused(f, root, "index-release", "index-release", epoch=2) as release:
+        for p in (ready, release):
+            assert not any(os.path.samefile(fd, root / DB) for fd in Path(f"/proc/{p.pid}/fd").iterdir())
+        assert rows(root) == prior
+        with (root / DB).open("r+b") as db:
+            db.seek(offset)
+            db.write(b"X")
+        assert (root / DB).read_bytes() == raw[:offset] + b"X" + raw[offset + 1:]
+        image = contents(root)
+        for mode, p in (("ready", ready), ("release", release)):
+            go(p)
+            finish(p, mode, "INTEGRITY")
+            assert contents(root) == image
     with closing(sqlite3.connect(uri, uri=True)) as db:
         for table, expected in prior.items():
             assert db.execute(f"SELECT * FROM {table} NOT INDEXED ORDER BY rowid").fetchall() == expected
         assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
         assert any("eligible" in row for row, in db.execute("PRAGMA integrity_check"))
         assert db.execute("SELECT kind FROM work INDEXED BY eligible").fetchall() == [("XCTIVITY",)]
-    image = contents(root)
     for mode, kw in (("inspect", {}), ("ready", {}), ("release", {}), ("start", dict(path=f.p)),
                      ("start", dict(path=f.q, name="unrelated"))):
         f.call(root, mode, error="INTEGRITY", **kw)
         assert contents(root) == image
     assert rows(source) == prior
-    print(f"eligible leaf page {page} only: all table rows unchanged, quick_check ok, integrity_check and five paths refused")
+    print(f"eligible leaf page {page} only: tables unchanged, quick_check ok, integrity_check detected damage; "
+          "direct ready and release, inspect, replay and new admission refused")
 
 
 def commit_abort(f, kind, mode):
@@ -252,7 +262,8 @@ def commit_abort(f, kind, mode):
             else:
                 f.start(root, f.q, name="candidate")
             stable = contents(root)
-            evidence = "SQLITE_BUSY in WRITE then ROLLBACK" if kind == "busy" else "commit veto rollback, status suppressed"
+            evidence = {"busy": "SQLITE_BUSY in WRITE then ROLLBACK", "veto": "commit veto SQLITE_CONSTRAINT",
+                        "veto-lost": "commit veto rollback, status suppressed"}[kind]
             print(f"{mode} {evidence}: rollback observed before competing commit" +
                   (" on identical session" if drain else " on identical request"))
             go(p)
@@ -323,7 +334,8 @@ def main(base):
               ("root-open", "main-open", "main-stat", "prefix", "tail", "prepare-10")]
     cases += [(storage_fault, wrapped, "prepare-11", b"C", "INTEGRITY"),
               (storage_fault, wrapped, "prepare-26", b"N", "INTEGRITY")]
-    cases += [(commit_abort, wrapped, kind, mode) for kind in ("busy", "veto") for mode in ("start", "draining")]
+    cases += [(commit_abort, wrapped, kind, mode) for kind in ("busy", "veto", "veto-lost")
+              for mode in ("start", "draining")]
     cases += [(lost, wrapped, mode, fail) for mode in ("start", "acquire", "draining") for fail in (False, True)]
     failed = []
     for trial, fixture, *args in cases:

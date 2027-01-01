@@ -320,6 +320,8 @@ def rendezvous(f, root, mode, boundary, *, path=None, epoch=None, name="check", 
     """Associate one process and request with one dedicated notification pipe."""
     if mode in ("acquire", "draining", "preopened"):
         argv, env = f.command(root, mode, name=name, replace=replace or "-")
+    elif mode in ("index-ready", "index-release"):
+        argv, env = f.command(root, mode, name=name)
     else:
         argv, env = f.command(root, mode, name=name, path=path or f.p)
     rd, wr = os.pipe()

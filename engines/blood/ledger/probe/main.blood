@@ -132,12 +132,31 @@ priv fn channel(arg: str) -> i32 fails { ledger.Error } {
     number.to_i32()
 }
 
+// Close the healthy snapshot before the driver damages the index. The new
+// connection must exercise ready/release with a real token and no cached pages.
+priv fn before_damage(root: str, app: stage.Stage, name: str) -> ledger.View needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    let store = ledger.open(root, app, false)?
+    defer { ledger.close(store) }
+    ledger.inspect(store, app, name)?
+}
+
 priv fn run(args: Vec<str>) needs { Gate, stage.Files, ledger.Os, ledger.Sql, std.sys.Stdio, std.sys.Clock } fails { stage.Error, ledger.Error, std.sys.IoError } {
     let app = stage.load()?
     let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail fault()
     let root = path.to_str() ?? fail fault()
     if args.len() == 4 && args[0] == "drift" {
         drift(root, app, args[1], args[2], args[3])?
+    } else if args.len() == 3 && (args[0] == "index-ready" || args[0] == "index-release") {
+        let prior = before_damage(root, app, args[1])?
+        gate(channel(args[2])?, args[0], prior.head.run_id, prior.owner.epoch)?
+        // A setup failure must not count as the requested API's refusal.
+        let store = ledger.open(root, app, args[0] == "index-release") ?? fail fault()
+        defer { ledger.close(store) }
+        if args[0] == "index-ready" {
+            let _ = ledger.ready(store, app, prior.owner)?
+        } else {
+            ledger.release(store, app, prior.owner, prior.head)?
+        }
     } else if args.len() == 4 && (args[0] == "acquire" || args[0] == "draining" || args[0] == "preopened") {
         let expected: Option<i64> = if args[2] == "-" { .None } else {
             .Some((std.num.parse_u64(args[2]) ?? fail fault()).to_i64())
