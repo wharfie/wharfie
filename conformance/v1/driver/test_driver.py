@@ -17,7 +17,7 @@ from boundaries import admission, codec_inputs, inspect_stage, private_codec, ra
 from contract import TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
-from processes import Command, pipe_end, syscall_stop, until
+from processes import Command, pipe_end, syscall_stop, unresolved, until
 from recovery import delayed_reporter, fire_cut, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
@@ -217,6 +217,7 @@ class Judge(unittest.TestCase):
 
     def test_live_mapper_deadline_and_refusal_order(self):
         for fault, rule in [("early-timeout", "early"), ("late-timeout", "late"),
+                            ("late-signal", "late"),
                             ("refuse-before-reap", "reap-order")]:
             with self.subTest(fault=fault), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, f"^mapper-timeout-{rule}$") as caught:
@@ -226,12 +227,68 @@ class Judge(unittest.TestCase):
                 self.assertEqual(observation["exit"], -9)
                 self.assertEqual(observation["reapedBeforeRefusal"], rule != "reap-order")
                 self.assertLessEqual(observation["signalUs"], observation["exitUs"])
+                self.assertLessEqual(observation["signalUs"], observation["signalAcceptedUs"])
+                if fault == "late-signal":
+                    self.assertGreater(observation["signalUs"], observation["signalBoundUs"])
+                    self.assertLess(observation["exitUs"], 6_000_000)
+
+    def test_mapper_starts_at_exec_and_requires_an_engine_reap(self):
+        with peer(options, "slow-mapper-setup") as cfg:
+            row, = (row for row in mapper_checks(cfg) if row["trial"] == "timeout")
+            fact, = (e for e in row["order"] if e["action"] == "mapper-deadline")
+            self.assertGreaterEqual(fact["forkToExecUs"], 750_000)
+            self.assertLessEqual(5_000_000, fact["signalUs"])
+            self.assertLessEqual(fact["signalUs"], fact["signalBoundUs"])
+            self.assertLessEqual(fact["exitUs"], fact["reapedByUs"])
+        for fault in ("orphan-mapper", "orphan-timeout"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, "^mapper-reap$") as caught:
+                    if fault == "orphan-timeout":
+                        list(mapper_checks(cfg))
+                    else:
+                        with fresh(cfg, "timer-replay-01", "due") as t:
+                            t.admit()
+                if fault == "orphan-timeout":
+                    self.assertTrue(caught.exception.replay["order"][-1]["reapedBeforeRefusal"])
+
+    def test_hit_clock_is_bound_at_first_byte(self):
+        for clock, bad in [(None, "before"), (None, "after"), (1, None), (1, "after")]:
+            with self.subTest(clock=clock, bad=bad), peer(options) as cfg, \
+                    fresh(cfg, "pre-start-01", "claimed") as t:
+                t.admit()
+                worker = t.acquire(cuts=[t.cut("prepared", 2)], clock=clock)
+                t.observer.wait(lambda: len(worker.pending) >= 4 and
+                                len(worker.pending) == 4+int.from_bytes(worker.pending[:4]), until())
+                if bad:
+                    original = bytes(worker.pending)
+                    stamp = worker.unix_ms-1 if bad == "before" else worker.control_ms+1
+                    worker.pending[:] = packed(dict(hit=worker.cuts[0], nowUnixMs=stamp, bytes=0))
+                    rule = "cut-time" if clock is None else "clock-sample"
+                    with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                        t.hit(worker)
+                    worker.pending[:] = original
+                header, _ = t.hit(worker)
+                if clock is not None:
+                    self.assertEqual(header["nowUnixMs"], clock)
+                t.kill(worker)
+                t.observer.wait(lambda: not t.observer.live, until())
 
     def test_early_resolution_despite_consent_refusal(self):
         for fault in ("premature-resolution", "relative-resolution", "dirfd-resolution", "chdir-root"):
             with self.subTest(fault=fault), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, "^consent-resolution$"):
                     next(consent_checks(cfg))
+
+    def test_even_failed_metadata_lookups_are_resolution(self):
+        for call in ("os.statvfs(p)", "os.listxattr(p)", "os.getxattr(p, 'user.missing')",
+                     "os.link('missing', p)", "os.rename('missing', p)"):
+            with self.subTest(call=call), peer(options) as cfg, \
+                    self.assertRaisesRegex(Violation, "^usage-resolution$"), \
+                    fresh(cfg, "usage-01", "flag-order") as t:
+                script = "import os, sys\np = sys.argv[1]\n" + call
+                cmd = Command(t.observer, [sys.executable, "-I", "-c", script, t.root/"missing"],
+                              {}, audit=unresolved(t.root, rule="usage-resolution"))
+                cmd.finish()
 
     def test_integrity_before_store_lookup(self):
         with peer(options, "premature-store") as cfg:

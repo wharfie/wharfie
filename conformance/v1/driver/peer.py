@@ -441,21 +441,59 @@ def ready(db, i, value):
     cursor(db, i, "READY")
 
 
+def orphan_mapper(args, options):
+    # Leave the real mapper to the judge. Still collect its exact reply
+    # (or kill it at expiry), wait for disappearance and clean the scratch.
+    reader, writer = os.pipe()
+    announced, report = os.pipe()
+    parent = os.fork()
+    if parent == 0:
+        child = sp.Popen(args, stdout=writer, **options)
+        os.write(report, str(child.pid).encode())
+        os._exit(0)
+    os.close(writer)
+    os.close(report)
+    os.waitpid(parent, 0)
+    with os.fdopen(announced, "rb") as source:
+        pid = int(source.read())
+    if FAULT == "orphan-timeout":
+        time.sleep(5)
+        os.killpg(pid, signal.SIGKILL)
+    with os.fdopen(reader, "rb") as source:
+        reply = source.read()
+    while Path(f"/proc/{pid}").exists():
+        time.sleep(.001)
+    if not reply:
+        fail(2, "MAPPER")
+    return json.loads(reply[4:])["input"]
+
+
 def map_input(suffix):
-    with tempfile.TemporaryDirectory() as cwd, sp.Popen(
-            [handler, *suffix], cwd=cwd, env={"WHARFIE_NATIVE_MODE": "mapper"},
-            start_new_session=True, stdin=sp.DEVNULL, stderr=sp.DEVNULL, stdout=sp.PIPE) as child:
-        limit = {"early-timeout": .5, "late-timeout": 6.1}.get(FAULT, 5)
-        try:
-            reply, _ = child.communicate(timeout=limit)
-        except sp.TimeoutExpired:
-            if FAULT == "refuse-before-reap":
-                print("MAPPER", file=sys.stderr, flush=True)
-            child.kill()
-            child.wait()
-            if FAULT == "refuse-before-reap":
-                sys.exit(2)
-            fail(2, "MAPPER")
+    with tempfile.TemporaryDirectory() as cwd:
+        args = [handler, *suffix]
+        options = dict(cwd=cwd, env={"WHARFIE_NATIVE_MODE": "mapper"},
+                       start_new_session=True, stdin=sp.DEVNULL, stderr=sp.DEVNULL)
+        if suffix == [str(root.parent / "input")]:
+            if FAULT in ("orphan-mapper", "orphan-timeout"):
+                return orphan_mapper(args, options)
+            if FAULT == "slow-mapper-setup":
+                options["preexec_fn"] = lambda: time.sleep(.75)
+        with sp.Popen(args, stdout=sp.PIPE, **options) as child:
+            return read_mapper(child)
+
+
+def read_mapper(child):
+    limit = {"early-timeout": .5, "late-timeout": 6.1, "late-signal": 5.75}.get(FAULT, 5)
+    try:
+        reply, _ = child.communicate(timeout=limit)
+    except sp.TimeoutExpired:
+        if FAULT == "refuse-before-reap":
+            print("MAPPER", file=sys.stderr, flush=True)
+        child.kill()
+        child.wait()
+        if FAULT == "refuse-before-reap":
+            sys.exit(2)
+        fail(2, "MAPPER")
     if child.returncode or len(reply) != 4 + int.from_bytes(reply[:4]):
         fail(2, "MAPPER")
     try:

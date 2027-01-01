@@ -262,14 +262,22 @@ def unused_arm(receiver):
                        7, 271, 23, 270, 214, 233, 275, 276, 16, 425, 426, 427), check)
 
 
+# Linux x86_64. Keep the pathname's base with the syscall: interpreting
+# statfs(path, ...) as a *at lookup would read the output buffer as a name.
+PATH_AT = (257, 258, 259, 260, 261, 262, 263, 264, 265, 267, 268, 269,
+           280, 303, 316, 332, 437, 439, 452, 463, 464, 465, 466)
+PATH_FD = (5, 78, 81, 138, 193, 196, 217)  # fstat, getdents*, fchdir, fstatfs, f*xattr
+
+
 def lookup(pid, number, args):
     """Resolve a stopped lookup in the child's actual cwd or directory fd."""
-    if number == 81:  # fchdir
+    if number in PATH_FD:
         return os.readlink(f"/proc/{pid}/fd/{args[0]}")
-    at = number in (257, 262, 267, 269, 332, 437, 439)
+    at = number in PATH_AT
     address = args[int(at)]
-    require(address, "resolver-observation")
-    raw = sample(pid, address, 4096)
+    # Linux also permits a null pathname for some AT_EMPTY_PATH calls.
+    require(address or at, "resolver-observation")
+    raw = sample(pid, address, 4096) if address else b"\0"
     require(b"\0" in raw, "resolver-observation")
     name = os.fsdecode(raw.split(b"\0", 1)[0])
     if not os.path.isabs(name):
@@ -284,10 +292,23 @@ def unresolved(*forbidden, rule):
     paths = tuple(map(os.path.realpath, forbidden))
 
     def check(pid, number, args):
-        name = lookup(pid, number, args)
-        require(not any(name == path or name.startswith(path+"/") for path in paths), rule)
+        def reject(name):
+            require(not any(name == path or name.startswith(path+"/") for path in paths), rule)
 
-    return EntryAudit((2, 4, 6, 21, 80, 81, 89, 257, 262, 267, 269, 332, 437, 439), check)
+        if number in (88, 254):  # symlink destination, inotify_add_watch
+            reject(lookup(pid, 2, args[1:]))
+        elif number == 266:  # symlinkat destination
+            reject(lookup(pid, 257, args[1:]))
+        else:
+            reject(lookup(pid, number, args))
+            if number in (82, 86):  # rename, link
+                reject(lookup(pid, 2, args[1:]))
+            elif number in (264, 265, 316):  # renameat*, linkat
+                reject(lookup(pid, 257, args[2:]))
+
+    return EntryAudit((2, 4, 6, 21, 76, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 92, 94,
+                       132, 133, 137, 161, 188, 189, 191, 192, 194, 195, 197, 198, 235,
+                       254, 266, *PATH_AT, *PATH_FD), check)
 
 
 class NoRequests(EntryAudit):
@@ -432,6 +453,9 @@ class NoRequests(EntryAudit):
 
 
 SIGNAL_CALLS = (62, 200, 234, 424)
+# Evidence window for observing the first termination, independent of
+# the subsequent cleanup bound. A longer scheduling gap is inconclusive.
+SIGNAL_WINDOW = .5
 
 
 def signal_target(pid, number, args):
@@ -488,6 +512,7 @@ class MapperTimeout(EntryAudit):
     def __init__(self, observer):
         self.observer = observer
         self.signals = {}
+        self.returns = {}
         self.refusal = None
         self.reaped = False
         super().__init__((1, 20, *SIGNAL_CALLS), self.observe)
@@ -515,19 +540,28 @@ class MapperTimeout(EntryAudit):
         if mapper.pid in obs.exits or os.getpgid(pid) == mapper.group:
             return  # not an engine signal to the live mapper
         target, sig = signal_target(pid, number, args)
-        if target not in (mapper.pid, -mapper.group):
+        if target not in (mapper.pid, -mapper.group) or not sig or sig in self.signals:
             return
-        if sig and not self.signals:
-            state = Path(f"/proc/{mapper.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
-            require(state in (b"R", b"S", b"D"), "mapper-timeout-not-live")
-        if sig:
+        state = Path(f"/proc/{mapper.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
+        require(state in (b"R", b"S", b"D"), "mapper-timeout-not-live")
+
+        def accepted(result):
+            require(result == 0, "mapper-timeout-signal")
             self.signals.setdefault(sig, now)
+            self.returns.setdefault(sig, time.monotonic())
+
+        require(pid not in obs.io_stops, "mapper-signal-stop")
+        obs.io_stops[pid] = accepted
 
     def verify(self, trial, command, mapper, limit):
         obs = self.observer
         code = obs.exits.get(mapper.pid)
         end = obs.exit_times.get(mapper.pid)
-        first = min(self.signals.values(), default=None)
+        # A probe (e.g. SIGCONT) cannot stand in for starting shutdown.
+        first_sig = min((sig for sig in self.signals if sig in (signal.SIGTERM, signal.SIGKILL)
+                         or code == -sig), key=self.signals.get, default=None)
+        first = self.signals.get(first_sig)
+        accepted = self.returns.get(first_sig)
 
         def offset(at):
             return None if at is None else int((at - mapper.at)*1e6)
@@ -536,12 +570,18 @@ class MapperTimeout(EntryAudit):
         # actual bound, signal class and order without disclosing process IDs.
         trial.note("mapper-deadline", limitMs=int(limit*1000), exit=code,
                    forkToExecUs=-offset(obs.fork_times[mapper.pid]), signalUs=offset(first),
+                   firstSignal=first_sig, signalAcceptedUs=offset(accepted),
+                   signalBoundUs=int((limit+SIGNAL_WINDOW)*1e6),
                    exitUs=offset(end), refusalUs=offset(self.refusal), reapedBeforeRefusal=self.reaped,
+                   reapedByUs=offset(self.refusal) if self.reaped else None,
                    operatorExitUs=offset(obs.exit_times[command.proc.pid]))
+        obs.mapper_owned(mapper)
         require(code is not None, "mapper-timeout-reap-order")
         require(code < 0, "mapper-timeout-exit")
         require(-code in self.signals, "mapper-timeout-signal")
-        require(mapper.at+limit <= first <= end, "mapper-timeout-early")
+        require(mapper.at+limit <= first <= self.signals[-code] <= end, "mapper-timeout-early")
+        # The wait loop can collect death before the sender's return stop.
+        require(min(accepted, end) <= mapper.at+limit+SIGNAL_WINDOW, "mapper-timeout-late")
         require(end < mapper.at+limit+1, "mapper-timeout-late")
         require(self.refusal is not None, "mapper-timeout-refusal")
         require(self.reaped and end <= self.refusal <= obs.exit_times[command.proc.pid],
@@ -618,6 +658,7 @@ class Observer:
         self.parents = {}
         self.guards = {}
         self.guard_reaped = set()
+        self.mapper_reaped = set()
         self.adopted = set()
         self.signals = {}
         self.releases = {}
@@ -946,10 +987,14 @@ class Observer:
         elif event == EVENT_EXIT:
             # Still before reparenting. The judge's own waitpid as subreaper
             # must never be the reason a reporter appears to have cleaned up.
-            if any(h.pid == pid for h in self.helpers):
+            if any(p.pid == pid for p in (*self.helpers, *self.mappers)):
                 status = Path(f"/proc/{pid}/status").read_text().splitlines()
                 if any(s == f"PPid:\t{os.getpid()}" for s in status):
                     self.adopted.add(pid)
+            for mapper in self.mappers:
+                if (mapper.parent == pid and mapper.pid in self.exits
+                        and not Path(f"/proc/{mapper.pid}").exists() and group_gone(mapper.group)):
+                    self.mapper_reaped.add(mapper.pid)
             for app in self.apps:
                 if app.parent == pid:
                     members = [app, *(h for h in self.helpers if h.group == app.group)]
@@ -1062,7 +1107,12 @@ class Observer:
                 return
             time.sleep(0 if self.audited else .0001 if self.writers & self.live else .001)
 
+    def mapper_owned(self, mapper):
+        require(mapper.pid in self.mapper_reaped and mapper.pid not in self.adopted, "mapper-reap")
+
     def stopped(self, app, code):
+        if app.mode == "mapper":
+            self.mapper_owned(app)
         require(self.exits.get(app.pid) == code and (self.direct or app.parent in self.exits),
                 "app-and-reporter-exit")
         require(not Path(f"/proc/{app.pid}").exists(), "app-reap")
@@ -1227,6 +1277,10 @@ class Command:
         now = integer(header["nowUnixMs"], "cut-time", 0)
         if expected_clock is not None:
             require(now == expected_clock, "clock-sample")
+        if self.clock is None:
+            require(self.control_ms is not None and self.unix_ms <= now <= self.control_ms, "cut-time")
+        else:
+            require(now == self.clock, "clock-sample")
         n = 0
         boundary = key["boundary"]
         if boundary == VERIFICATION["boundary"]:
