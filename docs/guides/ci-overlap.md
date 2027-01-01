@@ -2,7 +2,8 @@
 
 **2026-12-28 · #361 · Recommendation, no changes to required checks**
 
-Keep both suites for now. The first opportunity is earlier cancellation of
+Keep both suites. See the [January follow-up](#measure-superseded-rwx-runs)
+for a larger supersession sample. The first opportunity is earlier cancellation of
 **superseded revisions**, not a third permanently running test suite.
 Actions already cancels them. In two cancelled runs of #335,
 RWX kept going for another 533 and 561 elapsed seconds after Actions ended.
@@ -17,7 +18,7 @@ Use Python 3.9+ from the repository root:
 
 ```sh
 python3 scripts/ci-overlap.py
-python3 -B scripts/test_ci_overlap.py # offline; not part of a CI job
+python3 -B scripts/test_ci_overlap.py # offline
 # Optional online refresh with authenticated gh while job logs are available:
 python3 scripts/ci-overlap.py --collect > /tmp/ci-overlap.csv
 ```
@@ -102,12 +103,124 @@ which in turn gates the recipient proof.
 | `rust-runtime` | Native compilation, bridge tests and delegated cgroup measurement. Moving one compiler command does not replace this job. |
 | `preview-candidate`, `preview-self-host`, `preview-recipient`, two `preview-consumer` jobs | No-root-install candidate audit, exact bytes, separate account and two Node versions. Preserve the chain. Release attestations and publishing remain separate. |
 
+## Measure superseded RWX runs
+
+**2027-01-01, 18:00–19:00 UTC.** Of the [last 20 transitions](ci-superseded.csv)
+in this fixed window, **14 (70%)** had an older RWX run still active at
+the next pending status. Median remaining time among those 14 was **612.5 s**.
+Six had already finished. The sum of overlapping tails was 7,538 elapsed
+seconds. Both thresholds below were met. This warrants testing selective
+cancellation; the report itself has no write access.
+
+The 39 `ci.yml` PR runs produced 30 consecutive transitions within the
+window. The last 20 cover eight PRs (six transitions from #526) and 28
+distinct heads, all on `dual/` branches. Run `head_sha` identifies the
+historical revision. The associated PR's head can move and GitHub omitted
+the association on #516 after merge. Match branch, repository and the
+PR's open interval; refuse contradictory associations.
+
+For all 28 IDs, `rwx results ID --json` (CLI 3.41.1) independently confirmed
+`github.push`, repository, `.rwx/push.yaml`, PR, branch and commit. Using
+RWX `StartedAt` and `CompletedAt` instead of GitHub status times gives the
+same 14 overlaps and a 606.406 s median. On #515 RWX posted `Failed (still
+in progress)` before a separate final failure on the same run. The collector
+accepts that sequence only from the RWX bot and uses the terminal time.
+Even counting the one affected overlapping row as finished early leaves
+13/20 and a 636 s median. These observations cannot establish how many
+seconds an enabled controller would actually save.
+
+```sh
+python3 scripts/ci-superseded.py --input docs/guides/ci-superseded.csv
+python3 -I -B -S scripts/test_ci_superseded.py -v
+# Optional: collect through authenticated gh, using GET requests only.
+python3 scripts/ci-superseded.py --collect \
+  --since 2027-01-01T18:00:00Z --until 2027-01-01T19:00:00Z > /tmp/ci-superseded.csv
+```
+
+The CSV has exactly this header and 20 rows, newest `new_created` first:
+
+```text
+pr,branch,old_run,old_head,old_created,new_run,new_head,new_created,old_rwx,old_start,old_end,new_rwx,new_start
+```
+
+Each row is one **transition**: two consecutive, distinct heads of one
+same-repository PR to master. `run` and `created` are the Actions `ci.yml`
+run ID and creation time. `rwx` is the 32-digit hex ID from
+`https://cloud.rwx.com/wharfie/runs/ID`. `start` and `end` are when the
+`RWX: push.yaml (push)` status became pending and terminal. Times are
+`YYYY-MM-DDTHH:MM:SSZ`. Forks, tags, releases, merge queue and manual runs
+are out of scope. The file cannot prove the event type, so whoever collects
+it must.
+
+Fix the window first, then take its latest 20 transitions, whether or not
+they overlap. Fix or recollect refused input; never swap in another
+transition. The report refuses any other count, malformed values, an ID
+shared by two heads, a PR whose rows do not join up, and a head created or an
+RWX run ended out of order. It cannot see an omitted PR, or an omitted
+transition before or after the ones listed for a PR.
+
+The collector also refuses incomplete listings, a head without exactly one
+RWX run, an unclear PR and a PR whose earlier head may predate the window.
+The tests replay synthetic responses and check the frozen CSV offline.
+
+A row overlaps when `old_start <= new_start < old_end`. The share is out of
+all 20, including runs that had finished. An old run that became pending only
+after its successor stays in the 20 as not overlapping, and the report shows
+how many there were. The median and sum of `old_end - new_start` cover
+overlapping rows only. The decision is **go** at 20% or more overlapping
+**and** a median of at least 180 seconds, otherwise **hold**. Go qualifies
+the sample for a prototype. Activation is a separate decision.
+
+Limits:
+
+- Twenty recent transitions are not a random sample, and a busy PR can
+  supply many of them.
+- Status times include posting delay. The sum is elapsed time, not compute,
+  cost or a promised saving.
+- A status names a commit, not a branch. A large `gap_s` can mean that the
+  RWX run came from another branch or from before the PR was reopened.
+- A head pushed while the PR conflicts with master gets no Actions run, so
+  it is missing here even if RWX tested it.
+
+Before cancelling any run, a prototype must positively prove all of these,
+then check them again immediately before the request:
+
+1. RWX itself reports this repository, branch and commit for the run, and a
+   push as its trigger. A commit status is not enough.
+2. Exactly one open, same-repository PR to master has that branch as its head.
+3. That PR's current head SHA, read from GitHub, differs from the run's SHA
+   and has its own RWX run.
+
+If anything is unknown, closed, reused or ambiguous, leave the run alone.
+
+To see one run's slowest Actions jobs, a separate question from RWX overlap:
+
+```sh
+gh api --paginate "repos/wharfie/wharfie/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+  --jq '.jobs[] | select(.started_at and .completed_at and (.steps | length > 0))
+    | [((.completed_at | fromdate) - (.started_at | fromdate)), .conclusion, .name] | @tsv' \
+  | sort -rn | head
+```
+
+This prints elapsed seconds, conclusion and name, leaving out jobs that never
+got a runner. To identify the last job, sort by completion time. Of the four
+successful first attempts in this window, `rust-runtime` finished last on
+[53178939828](https://github.com/wharfie/wharfie/actions/runs/53178939828)
+and [53181893715](https://github.com/wharfie/wharfie/actions/runs/53181893715),
+`node-free (macos-15)` on
+[53183034185](https://github.com/wharfie/wharfie/actions/runs/53183034185),
+and `build` on [53181720047](https://github.com/wharfie/wharfie/actions/runs/53181720047).
+On that run `jest (1)` finished at 19:02:46, `coverage` ran 19:05:50–19:06:16
+and `build` ran 19:08:28–19:08:31. Queueing between jobs matters. Cutting
+RWX usage alone would not shorten this chain.
+
 ## Decision and rollback
 
-Actions already cancels superseded PR runs. First measure how often an RWX
-head is still running when its successor starts. Prototype cancelling only
-that obsolete PR-head work if the current head still has an independent
-check. Keep master, release, manual and unrelated branches intact. A missing
+Actions already cancels superseded PR runs. The
+[January sample](#measure-superseded-rwx-runs) supports testing
+[selective RWX cancellation](rwx-cancel.md). The workflow defaults to off
+and requires an independent check for the new head. Keep master, release,
+manual and unrelated branches intact. A missing
 or cancelled result cannot count as a pass. Roll back if a live head loses
 evidence, checks stall or p90 time to all checks worsens. Without RWX task
 timings and billing, the net cost benefit is unknown.
