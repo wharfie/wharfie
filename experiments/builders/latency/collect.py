@@ -29,6 +29,22 @@ def clock():
     return time.monotonic_ns() // 1000
 
 
+def dispatch(driver, root, client, home, host, trees, pairs):
+    """Private hosted CI owns this executable and its installed dependencies."""
+    output = root / 'edits.json'
+    with subprocess.Popen([driver, client, home, host, *trees, str(pairs), output], cwd=root,
+                          start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, env=dict(PATH=os.environ['PATH'], HOME=str(root),
+                                                             WHARFIE_BUILDER_TIMING='1')) as p:
+        try:
+            require(p.wait(timeout=3000) == 0, 'private fixture driver failed')
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait(timeout=10)
+    return native.read(output)
+
+
 def stream(command, cwd, env, start):
     """Observe actual stdout delivery. Do not retain any compiler output on disk."""
     end = time.monotonic() + 1050
@@ -148,13 +164,7 @@ def run(root, tools, binary, metadata, qualification, machine, pairs, *, immedia
                          project=qualification['project'], qualification=qualification, edits=[], complete=True)
             try:
                 if driver:
-                    # Private Actions owns the real dispatcher and fixture plugin.
-                    # Its trusted driver gets no service directory or admin command.
-                    output = root / 'edits.json'
-                    subprocess.run([driver, client, home, host, *trees, str(pairs), output],
-                                   cwd=root, check=True, timeout=3000, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
-                    trial['edits'] = native.read(output)
+                    trial['edits'] = dispatch(driver, root, client, home, host, trees, pairs)
                 else:
                     with ThreadPoolExecutor(2) as pool:
                         for index in range(2 * (pairs + 1)):
@@ -190,11 +200,18 @@ def compare(root, tools, binary, metadata, seeded, pairs, driver=None):
     args = tools, binary, metadata
     # Control and measured workers both have the same qualified image and
     # seed. No fault hooks, paused containers or held ACKs in these trials.
-    control = run(root / 'control', *args, seeded, machine, 0, immediate=True)
+    control = run(root / 'control', *args, seeded, machine, pairs, immediate=True, driver=driver)
     measured = run(root / 'seeded', *args, seeded, machine, pairs, driver=driver)
-    if not driver:
-        require(native.sources(control) == {k: v for k, v in native.sources(measured).items() if k[1] < 2},
-                'control edits differ')
+    require(native.sources(control) == native.sources(measured), 'control edits differ')
+    comparison = {}
+    for name, trial in [('immediate', control), ('bounded', measured)]:
+        cells = native.validate(trial)
+        cohort = {k: v for k, v in cells.items() if k[1] >= 2} if pairs else cells
+        comparison[name] = dict(samples=len(cohort), inspections=sum(c['inspections'] for c in cohort.values()),
+                                **{k: v for k, v in native.summarize(cohort).items() if k in (
+                                    'pollDelayUs', 'authGreetingUs', 'cpuUs', 'diagnosticUs', 'completionUs',
+                                    'orchestrationUs', 'transferBytes')})
+    print('hosted-loopback inspection comparison', encode(comparison).decode(), flush=True)
     if pairs:
         cold = decode(subprocess.check_output([sys.executable, '-E', '-s', '-B', tools / 'host/prepare.py',
                                                'qualify', '--image', seeded['image'], '--marginal', metadata]))

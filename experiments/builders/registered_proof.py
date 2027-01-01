@@ -87,12 +87,12 @@ class Clients:
                 'not a registered two-slot cold worker')
 
     def start(self, *args, cwd=None):
-        p = subprocess.Popen([self.binary, *args, '--json'], stdout=subprocess.PIPE,
+        p = subprocess.Popen([self.binary, *args, '--json'], start_new_session=True, stdout=subprocess.PIPE,
                              cwd=cwd or self.home, env=dict(PATH='', HOME=str(self.home),
                                                            WHARFIE_BUILDER_TIMING='1'))
         def stop():
             if p.poll() is None:
-                p.kill()
+                os.killpg(p.pid, signal.SIGKILL)
                 p.wait(timeout=10)
         self.stack.callback(stop)
         return p
