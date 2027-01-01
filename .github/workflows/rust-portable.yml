@@ -44,6 +44,7 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
           rustc -Vv
           go version
+          bash sdk/rust/resident/portable-locks.sh "$RUNNER_TEMP/locks"
           go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
           sha256sum "$RUNNER_TEMP/handler"
       - name: Check instrumented resident
@@ -53,7 +54,7 @@ jobs:
         working-directory: sdk/rust
         run: |
           cargo build --locked --release -p wharfie-resident --features portable --bin wharfie-portable
-          if grep -aEq 'WHARFIE_TEST_CONTROL_FD|capture-before-cleanup|verify-only|withhold-exit|fire-before-commit' target/release/wharfie-portable; then
+          if grep -aEq 'WHARFIE_TEST_CONTROL_FD|capture-before-cleanup|verify-only|withhold-exit|fire-before-commit|takeover-observed|reporter-ready|stale-rejected' target/release/wharfie-portable; then
             exit 1
           fi
           sha256sum target/release/wharfie-portable target/debug/{wharfie-portable,portable-reader,portable-verifier,portable-probe}
@@ -63,6 +64,8 @@ jobs:
           PORTABLE_HANDLER: ${{ runner.temp }}/handler
           PORTABLE_RELEASE: ${{ github.workspace }}/sdk/rust/target/release/wharfie-portable
         run: timeout 240 cargo test --locked -p wharfie-resident --features portable-test --test portable -- --ignored
+      - name: Recheck source inputs
+        run: sha256sum --strict --quiet --check "$RUNNER_TEMP/locks/"{runtime,loader}.lock
       - name: Check the existing Cargo consumer without portable features
         working-directory: sdk/rust
         run: |
@@ -70,6 +73,19 @@ jobs:
             recovery::a_timer_and_a_signal_survive_crashes_with_one_entry_per_step \
             recovery::a_live_takeover_turns_the_old_outcome_into_evidence_only \
             activities::an_external_key_separates_direct_runs_and_steps_but_not_replays
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install the pinned identity validator dependencies
+        run: |
+          npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('./package.json').packageManager")"
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Compare the unchanged Cargo identities and transcripts
+        working-directory: sdk/rust
+        run: |
+          cargo build --locked -p resident-apps
+          node --test --test-timeout=60000 apps/identity.test.mjs
       - name: Lint both paths
         if: ${{ !cancelled() }}
         working-directory: sdk/rust

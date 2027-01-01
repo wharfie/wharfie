@@ -118,7 +118,10 @@ fn change_link(db: &Connection, trial: &str) -> Result<()> {
                 step_id: steps[1]["id"].as_str().context("missing wait")?,
                 step_index: 1,
             };
-            ("/timer/timerId", wait.continuation().replacen("wfc_", "wft_", 1))
+            (
+                "/timer/timerId",
+                wait.continuation().replacen("wfc_", "wft_", 1),
+            )
         }
         "sibling-step" => {
             let sibling = ids::Activation {
@@ -131,12 +134,21 @@ fn change_link(db: &Connection, trial: &str) -> Result<()> {
         }
         "stale-generation" => (
             "/attempts/0/attemptId",
-            ids::repeated_attempt(run_id, capture["invocationId"].as_str().context("missing invocation")?, 2),
+            ids::repeated_attempt(
+                run_id,
+                capture["invocationId"]
+                    .as_str()
+                    .context("missing invocation")?,
+                2,
+            ),
         ),
         _ => bail!("invalid identity probe"),
     };
     let target = run.pointer_mut(link).context("missing link")?;
-    ensure!(target.is_string() && *target != replacement, "unchanged link");
+    ensure!(
+        target.is_string() && *target != replacement,
+        "unchanged link"
+    );
     *target = Value::String(replacement);
     ensure!(db.execute("UPDATE projections SET data=?1", [run.to_string()])? == 1);
     Ok(())
@@ -145,8 +157,8 @@ fn change_link(db: &Connection, trial: &str) -> Result<()> {
 fn mutate(trial: &str) -> Result<()> {
     let descriptor = Stage::resolve(false)?.descriptor;
     let path = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context("missing root")?);
-    let mut store = root::open(&path, &descriptor.id, root::Access::Writer, false)?
-        .context("missing copy")?;
+    let mut store =
+        root::open(&path, &descriptor.id, root::Access::Writer, false)?.context("missing copy")?;
     if trial == "extra-work" {
         store.0.execute_batch("PRAGMA foreign_keys=OFF")?;
     }

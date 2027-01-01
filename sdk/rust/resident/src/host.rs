@@ -118,7 +118,7 @@ pub trait Launch: Send {
     /// Reconfirm an external guard after a scheduling pause, while release
     /// is still forbidden. Embedded launches need no extra round trip.
     #[cfg(all(feature = "portable", target_os = "linux"))]
-    fn check_ready(&mut self) -> Result<()> {
+    fn check_ready(&self) -> Result<()> {
         Ok(())
     }
 

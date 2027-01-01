@@ -297,7 +297,7 @@ fn coordinate<'scope>(
             None => match &profile {
                 Profile::Embedded => db.next_work(epoch, launch.is_some())?,
                 #[cfg(all(feature = "portable", target_os = "linux"))]
-                Profile::Portable(worker) => worker.next(db, launch.as_deref_mut())?,
+                Profile::Portable(worker) => worker.next(db, launch.as_deref())?,
             },
         };
         // Timers, draining and in-flight attempts continue during a pause.

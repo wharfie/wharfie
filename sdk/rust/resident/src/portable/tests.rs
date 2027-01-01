@@ -84,7 +84,12 @@ fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
     use super::evidence::{Traffic, decode};
     let d = Descriptor::new(FIXTURE)?;
     let request = d.request("check", "check", Value::Null)?;
-    let Step::Activity { invocation_id, attempt_id, .. } = &request.steps[0] else {
+    let Step::Activity {
+        invocation_id,
+        attempt_id,
+        ..
+    } = &request.steps[0]
+    else {
         panic!()
     };
     let start = json!({"type":"start","protocol":"wharfie.activity","protocolVersion":1,
@@ -114,7 +119,11 @@ fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
     ] {
         let mut bad = log.clone();
         bad[key] = value;
-        assert!(Traffic::default().accept(attempt_id, &canonical(&bad)).is_err());
+        assert!(
+            Traffic::default()
+                .accept(attempt_id, &canonical(&bad))
+                .is_err()
+        );
         assert!(check(&bad).is_err());
     }
     Ok(())

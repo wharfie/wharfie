@@ -42,14 +42,18 @@ and `handler`; give `WHARFIE_DATA_ROOT` its own empty 0700 directory.
 Only the worker needs `WHARFIE_SETTING_WITNESS`. Never use an installed
 application root or run a handler to check whether it is executable.
 
-`scheduler::coordinate` prepares a trusted guard before claim. Follow
+`scheduler::coordinate` prepares a trusted guard before claim. The owner
+checks the live control channel before claim and again before STARTED. Follow
 `ledger/portable/worker.rs` for epoch/session fencing, then
 `native/guard/portable.rs` for the single release after STARTED. A dead
 owner stays ACTIVE or DRAINING. Inspect first; after confirming owner
 death use an explicit takeover with that epoch. A lost claim requeues
 with a new generation. A lost start blocks, even if the independent
 guard finishes. `ledger/portable/history.rs` verifies the retained start,
-physical transcript, exit facts and projected rows on readback. Never
+physical transcript, exit facts and projected rows on readback. The private
+admission retains the original store, epoch and session; the current
+session clears on IDLE. `ledger/portable/root.rs` proves ownership before
+operator journal recovery. The external reader refuses a hot journal. Never
 recover a result from a loose file. Confirmed output contains application
 data; keep it and private observations out of logs and artifacts.
 
@@ -65,9 +69,23 @@ exact candidate. From `sdk/rust/`, the build inputs for the driver are:
   external reader. Test controls require both `portable-test` and debug
   assertions.
 
+From a clean repository root on the trusted runner, set `CANDIDATE_SHA`
+to the exact checkout and run
+`bash sdk/rust/resident/portable-locks.sh "$RUNNER_TEMP/locks"`. Keep
+`runtime.lock` and `loader.lock` with the build inputs. Both are SHA-256
+manifests over repository-relative source names in Git tree order, shared
+by the two profiles. Recheck both using `sha256sum --strict --check`
+after building. Supply their absolute paths as `--runtime-lock` and
+`--loader-lock` to the independent driver. It measures each actual payload
+separately. Pass `--probe` only for instrumented runs and use the matching
+contender and fixtures from the joint gate for `--root-inputs`.
+
 `resident/tests/portable.rs` and `resident/tests/portable/cuts.rs` exercise
-the native witness and real process deaths. These regressions complement
-the independent driver; qualification needs the reviewed suite, both
-engine builds, trusted loader/runtime locks and cross-engine root trials.
-Use the separate node-free and rust-runtime jobs for Cargo compatibility
-and the original identities.
+the native witness and real process deaths. Rust portable also runs the
+unchanged Cargo identity suite and selected consumer regressions. These
+checks complement the independent driver, node-free and rust-runtime jobs.
+Only the joint gate covers cross-engine roots and the complete inventory.
+The [local-v1 decisions](../../conformance/v1/decisions.md#local-v1) extend
+beyond this timer profile: direct runs and signals, durable log append,
+interruption/deadline races, writer holds and reconciliation, admission
+pause, successor overflow, full boundary and storage fault matrices.

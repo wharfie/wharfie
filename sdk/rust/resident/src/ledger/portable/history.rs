@@ -221,14 +221,17 @@ impl History {
                     sequence == 1
                         && *store == root::identity(&id)
                         && session.len() == 32
-                        && session.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                        && session
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
                     "invalid admission authority"
                 );
                 let mut receipt = json!({"name":run.name,"workflowId":run.request.workflow_id,
                     "input":run.request.input,"caller":{"metadata":{}}});
                 self.data["receipt"] = receipt.clone();
                 self.data["receipt"]["admissionEpoch"] = json!(epoch);
-                self.data["receipt"]["admissionSessionDigest"] = json!(codec::sha(session.as_bytes()));
+                self.data["receipt"]["admissionSessionDigest"] =
+                    json!(codec::sha(session.as_bytes()));
                 receipt["planId"] = json!(run.request.plan_id);
                 self.activate(now)?;
                 ("ADMITTED", receipt)

@@ -122,7 +122,10 @@ pub(super) fn after_entry(t: &Trial, bytes: &[u8]) -> Result<()> {
     let blocked = t.read(&root)?;
     let run = &blocked["runs"][0];
     ensure!(run["head"] == 4 && run["cursor"]["disposition"] == "ACTIVITY_UNCERTAIN");
-    let output = t.ok(&root, &["output", "--name", "lost-start", CONFIRM, "--json"])?;
+    let output = t.ok(
+        &root,
+        &["output", "--name", "lost-start", CONFIRM, "--json"],
+    )?;
     ensure!(output["snapshot"]["status"] == "BLOCKED" && output["terminal"].is_null());
     t.verify(&root, run, bytes, None)?;
     ensure!(t.read(&root)? == blocked, "verification changed lost start");
@@ -146,7 +149,11 @@ fn loss_of_the_prepared_guard_leaves_the_original_activation() -> Result<()> {
         gone(guard)?;
         ensure!(t.read(&root)? == ready);
         ensure!(ready["runs"][0]["cursor"]["disposition"] == "ACTIVITY_RUNNABLE");
-        ensure!(fs::read_dir(root.join("portable-rust/attempts"))?.next().is_none());
+        ensure!(
+            fs::read_dir(root.join("portable-rust/attempts"))?
+                .next()
+                .is_none()
+        );
         ensure!(t.stage.path().join("witness/init").metadata()?.len() == 0);
     }
     Ok(())
@@ -199,7 +206,9 @@ fn a_spilled_journal_is_recovered_only_by_its_bound_operator() -> Result<()> {
         let path = dir.join("ledger");
         let journal = dir.join("ledger-journal");
         let probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let error = probe.execute_batch("SELECT * FROM sqlite_schema").unwrap_err();
+        let error = probe
+            .execute_batch("SELECT * FROM sqlite_schema")
+            .unwrap_err();
         assert_eq!(error.sqlite_error_code(), Some(ErrorCode::ReadOnly));
         drop(probe);
         let spilled = fs::read(&path)?;
@@ -213,7 +222,10 @@ fn a_spilled_journal_is_recovered_only_by_its_bound_operator() -> Result<()> {
         match action {
             "start" => ensure!(t.start(&root)?["replayed"] == true),
             "output" => ensure!(t.output(&root)?["snapshot"]["lastSequence"] == 1),
-            _ => ensure!(t.ok(&root, &["inspect", "--name", "run", "--json"])?["current"]["status"] == "READY"),
+            _ => ensure!(
+                t.ok(&root, &["inspect", "--name", "run", "--json"])?["current"]["status"]
+                    == "READY"
+            ),
         }
         ensure!(!journal.try_exists()? && t.read(&root)? == clean);
     }
@@ -227,7 +239,11 @@ fn ordinary_worker_contention_has_one_acquisition_and_one_active_refusal() -> Re
     let t = Trial::new()?;
     let root = t.root("workers")?;
     t.start(&root)?;
-    let spawn = || t.engine(&root, &["worker", "--slots", "1", "--json"]).spawn().map(Owner);
+    let spawn = || {
+        t.engine(&root, &["worker", "--slots", "1", "--json"])
+            .spawn()
+            .map(Owner)
+    };
     let (mut a, mut b) = (spawn()?, spawn()?);
     let start = Instant::now();
     let (mut winner, loser) = loop {
@@ -259,9 +275,14 @@ fn admission_binds_the_original_active_session_through_replacement_and_replay() 
     let digest = &receipt["admissionSessionDigest"];
     ensure!(receipt["admissionEpoch"] == 2 && *digest == first["authority"]["sessionDigest"]);
     ensure!(first["runs"][0]["receipt"]["admissionSessionDigest"] != *digest);
-    ensure!(!created.to_string().contains(digest.as_str().context("missing digest")?));
+    ensure!(
+        !created
+            .to_string()
+            .contains(digest.as_str().context("missing digest")?)
+    );
     let ledger = root.join("portable-rust/ledger");
-    let db = rusqlite::Connection::open_with_flags(&ledger, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db =
+        rusqlite::Connection::open_with_flags(&ledger, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let admitting: String = db.query_row(
         "SELECT json_extract(private,'$.session') FROM events WHERE name='additional' AND seq=1",
         [],
@@ -280,7 +301,9 @@ fn admission_binds_the_original_active_session_through_replacement_and_replay() 
     };
     ensure!(doc(&mut t.submit(&root, "additional"))?["replayed"] == true);
     let next = t.read(&root)?;
-    ensure!(next["runs"][1]["receipt"] == *receipt && next["authority"]["sessionDigest"] != *digest);
+    ensure!(
+        next["runs"][1]["receipt"] == *receipt && next["authority"]["sessionDigest"] != *digest
+    );
     send(&mut socket, &json!({"clockUnixMs":null,"inject":"IO"}))?;
     exited(new, 6, "IO\n")?;
     let db = rusqlite::Connection::open(ledger)?;
@@ -837,7 +860,11 @@ fn interrupted_drain(t: Trial) -> Result<()> {
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|x| x == "exit"))
             && let Ok(frames) = File::open(path.with_extension("frames"))
-            && rustix::fs::flock(&frames, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok()
+            && rustix::fs::flock(
+                &frames,
+                rustix::fs::FlockOperation::NonBlockingLockExclusive,
+            )
+            .is_ok()
         {
             break path;
         }

@@ -120,7 +120,7 @@ impl Worker {
     // Observe eligibility without occupying the writer slot. Takeover can
     // win here. On return, under BEGIN IMMEDIATE, compare the exact head,
     // activation, due time and owner again before committing the fire.
-    pub fn next(&self, db: &mut Ledger, launch: Option<&mut dyn crate::Launch>) -> Result<Work> {
+    pub fn next(&self, db: &mut Ledger, launch: Option<&dyn crate::Launch>) -> Result<Work> {
         let d = &self.stage.descriptor;
         let epoch = self.epoch();
         let tx = db.0.transaction()?;
@@ -181,7 +181,7 @@ impl Worker {
         })
     }
 
-    fn claim(&self, db: &mut Ledger, name: &str, launch: &mut dyn crate::Launch) -> Result<Work> {
+    fn claim(&self, db: &mut Ledger, name: &str, launch: &dyn crate::Launch) -> Result<Work> {
         let d = &self.stage.descriptor;
         let epoch = self.epoch();
         #[cfg(all(feature = "portable-test", debug_assertions))]

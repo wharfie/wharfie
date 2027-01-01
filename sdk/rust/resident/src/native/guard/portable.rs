@@ -331,7 +331,7 @@ fn synchronize(channel: &mut UnixStream, child: &Child) -> Result<()> {
     result
 }
 
-fn acknowledge(channel: &mut UnixStream) -> Result<()> {
+fn acknowledge(mut channel: &UnixStream) -> Result<()> {
     let mut reply = [0];
     channel.read_exact(&mut reply)?;
     ensure!(reply == [1], "guard refused");
@@ -362,7 +362,7 @@ pub(crate) fn guard() -> Result<()> {
     let paths = [name(pipes.scratch.path())?, name(transcript.path())?];
     codec::write(&mut channel, &serde_json::to_vec(&paths)?)?;
     for _ in 0..2 {
-        acknowledge(&mut channel)?;
+        acknowledge(&channel)?;
         stage.recheck()?;
         channel.write_all(&[1])?;
     }
@@ -479,7 +479,8 @@ impl Prepared<'_> {
     fn stopped(&self) -> bool {
         // A group stop (T) is distinct from the observer's ptrace stops (t).
         fs::read_to_string(format!("/proc/{}/stat", self.child.id())).is_ok_and(|stat| {
-            stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with("T "))
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with("T "))
         })
     }
 }
@@ -571,28 +572,28 @@ pub(crate) fn finished(directory: &Path, fence: &str) -> Result<(Vec<u8>, Value)
 }
 
 impl Launch for Prepared<'_> {
-    fn check_ready(&mut self) -> Result<()> {
+    fn check_ready(&self) -> Result<()> {
         self.host
             .stage
             .recheck()
             .context(crate::portable::Refusal::Integrity)?;
-        self.channel.write_all(&[1])?;
-        acknowledge(&mut self.channel)
+        (&self.channel).write_all(&[1])?;
+        acknowledge(&self.channel)
     }
 
     fn attempt(mut self: Box<Self>, start: &Value, _: Effects) -> Result<Event> {
         self.host.stage.recheck()?;
         codec::write(&mut self.channel, &codec::canonical(start))?;
-        acknowledge(&mut self.channel)?;
+        acknowledge(&self.channel)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         crate::portable::control::delivery("released", start)?;
         self.channel.write_all(&[1])?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         {
-            acknowledge(&mut self.channel)?;
+            acknowledge(&self.channel)?;
             crate::portable::control::delivery("mid-header", start)?;
             self.channel.write_all(&[1])?;
-            acknowledge(&mut self.channel)?;
+            acknowledge(&self.channel)?;
         }
         #[cfg(all(feature = "portable-test", debug_assertions))]
         let withheld = crate::portable::control::withhold(start)?;

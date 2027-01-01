@@ -254,7 +254,10 @@ impl Trial {
             expected["status"] = json!("REJECTED");
             expected["reason"] = json!("foreign-attempt");
         }
-        ensure!(rest.is_empty() && reply == expected, "wrong verifier answer");
+        ensure!(
+            rest.is_empty() && reply == expected,
+            "wrong verifier answer"
+        );
         Ok(())
     }
 }

@@ -133,7 +133,12 @@ fn commit(tx: rusqlite::Transaction<'_>, id: &Identity, head: Option<&History>) 
     Ok(())
 }
 
-fn confirm(db: &Connection, id: &Identity, owner: &Authority, head: Option<&History>) -> Result<()> {
+fn confirm(
+    db: &Connection,
+    id: &Identity,
+    owner: &Authority,
+    head: Option<&History>,
+) -> Result<()> {
     let actual = Authority::read(db, id)?;
     if actual.row.epoch > owner.row.epoch {
         bail!(Refusal::Stale);
