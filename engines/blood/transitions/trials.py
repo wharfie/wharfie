@@ -24,7 +24,8 @@ FILES = json.loads((CONTRACT / "timer-replay-01.json").read_bytes())["files"]
 
 def checked(mode, p, out, err, error=None):
     # Report fixed classifications only. In particular no witness stderr.
-    safe = ("STALE_EPOCH", "INTEGRITY", "WRONG_STORE", "IO", "CONTROL", "OWNER_ACTIVE")
+    safe = ("STALE_EPOCH", "INTEGRITY", "WRONG_STORE", "IO", "CONTROL", "OWNER_ACTIVE",
+            "NOT_FOUND", "foreign-attempt")
     actual = next((v for v in safe if err == (v + "\n").encode()), "other")
     assert p.returncode == int(error is not None), (mode, p.returncode, actual, len(out), len(err))
     assert err == ((error + "\n").encode() if error else b""), (mode, error, actual)
@@ -80,8 +81,57 @@ class Case:
         with closing(sqlite3.connect(f"file:{self.db}?mode=ro&immutable=1", uri=True)) as db:
             return db.execute(sql).fetchall()
 
+    def reader(self, *args, data=b"", error=None):
+        p = subprocess.run([ENGINE.with_name("reader"), *args], input=data, env=self.env,
+                           capture_output=True, timeout=LIMIT)
+        return checked("reader", p, p.stdout, p.stderr, error)
+
+    def snapshot(self):
+        obs = json.loads(self.reader())
+        assert set(obs) == {"observationVersion", "store", "authority", "runs", "work", "holds"}
+        assert obs["observationVersion"] == 1 and obs["holds"] == []
+        [run] = obs["runs"]
+        assert set(run) == {"scope", "planId", "definition", "receipt", "head", "events",
+                            "cursor", "invocations", "attempts", "timer", "outputs"}
+        app, revision, key, plan, _, _ = ids(self.spec)
+        assert obs["store"] == dict(engine="blood", appId=app, revisionId=revision, schema=SCHEMA)
+        assert run["scope"] == dict(appId=app, revisionId=revision, runId=key)
+        assert run["planId"] == plan and run["definition"] == self.spec["contract"]["workflows"]["check"]
+        [(state, epoch, token)] = self.rows("SELECT state,epoch,session FROM authority")
+        assert obs["authority"] == dict(state=state, epoch=epoch, sessionDigest=digest(token.encode()) if token else None)
+        [(session,)] = self.rows("SELECT session FROM receipts")
+        assert run["receipt"] == dict(name="check", workflowId="check", admissionEpoch=1,
+                                     admissionSessionDigest=digest(session.encode()), input=dict(path=str(self.path)),
+                                     caller=dict(metadata={}))
+        assert run["events"] == [dict(sequence=seq, transaction=txn, type=kind, observedAtUnixMs=now,
+                                      epoch=epoch, stepId=step, stepIndex=ordinal, body=json.loads(body))
+                                 for seq, txn, kind, now, epoch, step, ordinal, body in self.rows(
+                                     "SELECT seq,txn,kind,observed,epoch,step,ordinal,body FROM events ORDER BY rowid")]
+        assert run["head"] == len(run["events"])
+        assert obs["work"] == [dict(runId=rid, revisionId=rev, head=head, continuationId=cont, kind=kind,
+                                    targetId=target, dueAtUnixMs=due)
+                               for rid, _, rev, head, cont, kind, target, due in self.rows("SELECT * FROM work")]
+        public = json.loads(self.call("show"))
+        assert public["current"] == run["cursor"]["current"]
+        assert public["authority"] == dict(state=state, epoch=epoch)
+        assert public["scope"] == run["scope"]
+        output = json.loads(self.call("output"))
+        assert output["outputs"] == run["outputs"] and output["scope"] == run["scope"]
+        assert output["snapshot"] == dict(runKind="workflow", status=public["current"]["runStatus"],
+                                          lastSequence=run["head"])
+        assert output["authority"] == "none" and output["authoritative"] is False
+        assert output["integrity"] == {"verified": True} and output["disclosure"] == "application-sensitive-unredacted"
+        for private_value in [session, token, digest(session.encode()), *[r[0] for r in self.rows("SELECT fence FROM attempts")]]:
+            if private_value:
+                assert private_value not in encode([public, output])
+        return run
+
     def admit(self):
-        return self.call("admit", encode(dict(path=str(self.path))))
+        start = json.loads(self.call("admit", encode(dict(path=str(self.path)))))
+        assert set(start) == {"kind", "schemaVersion", "scope", "name", "workflowId", "replayed", "current"}
+        assert start["kind"] == "wharfie.portable.start" and start["name"] == start["workflowId"] == "check"
+        assert start["current"] == json.loads(self.call("show"))["current"]
+        return f"{encode(start['replayed'])} {start['current']['status']}"
 
     def ready(self):
         assert self.admit() == "false READY"
@@ -92,6 +142,8 @@ class Case:
         self.ready()
         assert self.call("run") == "WAITING 4"
         assert self.call("work") == f"TIMER 4 {D}"
+        assert self.snapshot()["timer"] == dict(timerId=self.rows("SELECT timer FROM timers")[0][0],
+                                               scheduledAtUnixMs=S, dueAtUnixMs=D, firedAtUnixMs=None)
         assert not list((self.root / "guard").iterdir())
 
     @contextmanager
@@ -120,6 +172,7 @@ class Case:
 
 
 def success(c):
+    assert json.loads(c.reader()) == dict(observationVersion=1, store=None, authority=None, runs=[], work=[], holds=[])
     c.waiting()
     assert c.rows("PRAGMA user_version") == [(3,)]
     assert c.rows("PRAGMA page_size") == [(8192,)]
@@ -153,12 +206,32 @@ def success(c):
     assert c.admit() == "true COMPLETED"
     assert c.call("inspect") == "COMPLETED 8 IDLE 4"
     assert c.rows("SELECT run,plan FROM receipts") == [ids(c.spec)[2:4]]
+    run = c.snapshot()
+    original, current = [dict(path=str(c.path), bytes=6, sha256=FILES[name]["sha256"]) for name in ("A", "B")]
+    result = dict(original=original, current=current, stable=False)
+    values = [original, dict(scheduledAt=S, dueAt=D, firedAt=D), result]
+    assert run["outputs"] == [dict(stepId=step, stepIndex=i, value=values[i])
+                              for i, step in enumerate(["capture", "wait", "verify"])]
+    assert json.loads(c.call("output"))["terminal"] == dict(type="completed", result=result)
+    assert run["invocations"][1]["input"] == original
+    assert run["timer"]["firedAtUnixMs"] == D
+    for a, (raw, start, frames, terminal, exit_info) in zip(run["attempts"], c.rows(
+            "SELECT transcript,start_digest,frames_digest,terminal_digest,exit FROM settlements ORDER BY rowid"), strict=True):
+        assert a["startDigest"] == start and a["settlement"] == dict(json.loads(exit_info), startDigest=start,
+                                                                      framesDigest=frames, terminalDigest=terminal)
+        length = int.from_bytes(raw[:4], "big")
+        first = json.loads(raw[4:4 + length])
+        first["fenceDigest"] = digest(first.pop("fencingToken").encode())
+        last = json.loads(raw[8 + length:])
+        assert digest(encode(first).encode()) == start and digest(encode(last).encode()) == terminal
+        assert digest(encode([last]).encode()) == frames
 
 
 def recovery(c):
     c.ready()
     with c.paused("claimed") as resume:
         assert c.call("inspect") == "CLAIMED 2 ACTIVE 2"
+        assert c.snapshot()["attempts"][0]["startDigest"] is None
         resume(kill=True)
     assert c.call("replace") == "ACTIVE 3"
     assert c.call("inspect") == "READY 3 ACTIVE 3"
@@ -172,6 +245,7 @@ def replaced(c, mode):
     c.ready()
     with c.paused(mode) as resume:
         assert c.call("inspect") == "STARTED 3 ACTIVE 2"
+        assert c.snapshot()["attempts"][0]["startDigest"]
         c.call("drain", 2)
         c.call("finish", error="STALE_EPOCH")
         assert c.call("replace") == "ACTIVE 3"
@@ -187,6 +261,8 @@ def replaced(c, mode):
     c.call("finish")
     c.call("acquire")
     assert c.admit() == "true UNCERTAIN" and c.call("work") == "EMPTY 0 -1"
+    assert c.snapshot()["attempts"][0]["settlement"] is None
+    assert json.loads(c.call("output"))["terminal"] is None
 
 
 def stale(c):
@@ -220,6 +296,11 @@ def terminal(c, variant):
     assert c.call("run") == f"{status} 4"
     assert c.call("inspect") == f"{status} 4 ACTIVE 2"
     assert c.rows("SELECT disposition FROM cursors") == [(disposition,)]
+    run = c.snapshot()
+    assert run["cursor"]["disposition"] == disposition
+    if status == "FAILED":
+        assert json.loads(c.call("output"))["terminal"] == dict(
+            type=variant, error=dict(name="Probe", code="probe", message="failed", details={}))
     if status == "UNCERTAIN":
         assert c.rows("SELECT count(*) FROM settlements") == [(0,)]
     else:

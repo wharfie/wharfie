@@ -25,7 +25,8 @@ priv fn admit(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger.S
     let prior = ledger.observe(store, app)?
     let result = ledger.begin_admission(store, app, item, prior)?
     ledger.commit(store, app, item, result)?
-    std.sys.Stdio.write_out("${result.replayed} ${result.view.status}\n")?
+    let document = ledger.start_json(app, "check", result)?
+    std.sys.Stdio.write_out("$document\n")?
 }
 
 priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
@@ -94,8 +95,17 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
     if mode == "admit" { return admit(root, app, args[1])? }
     let value = std.num.parse_u64(args[1]) ?? fail bad()
     let now = value.to_i64()
-    let store = ledger.open(root, app, mode != "inspect")?
+    let store = ledger.open(root, app, mode != "inspect" && mode != "show" && mode != "output")?
     defer { ledger.close(store) }
+    if mode == "show" || mode == "output" {
+        let value = if mode == "output" {
+            ledger.output_json(store, app, "check")?
+        } else {
+            ledger.inspect_json(store, app, "check")?
+        }
+        std.sys.Stdio.write_out("$value\n")?
+        return
+    }
     if mode == "inspect" {
         let view = ledger.inspect(store, app, "check")?
         std.sys.Stdio.write_out("${view.status} ${view.head.sequence} ${view.owner.state} ${view.owner.epoch}\n")?
