@@ -329,9 +329,9 @@ function checkPortableImports(file, text, files, report) {
     ))
       check(m[1] ?? m[2], m.index);
     for (const m of text.matchAll(
-      /(?:\binclude(?:_str|_bytes)?!\s*\(|#\[\s*path\s*=)\s*["']([^"']+)["']/gu,
+      /(?:\binclude(?:_str|_bytes)?!\s*\(|#\[\s*path\s*=)\s*(?:r(#{0,255})"([^"]+)"\1|["']([^"']+)["'])/gu,
     ))
-      check(m[1], m.index, true);
+      check(m[2] ?? m[3], m.index, true);
   }
   if (file.endsWith('/Cargo.toml') || file.endsWith('/package.blood')) {
     for (const m of text.matchAll(/\bpath\s*[:=]\s*["']([^"']+)["']/gu))

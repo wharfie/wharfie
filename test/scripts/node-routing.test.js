@@ -150,6 +150,10 @@ describe('Node orchestration review', () => {
       source.replace('it(', 'test.skip('),
       `describe.skip('group', () => { ${source} });`,
       `${source}\ntest.only('other', () => run());`,
+      `${source}\ndescribe.each(rows)('suite', () => { test.only('other', run); });`,
+      `${source}\ndescribe('suite', () => { it.concurrent.only('other', run); });`,
+      `${source}\ntest['only']('other', run);`,
+      `${source}\nfdescribe.each(rows)('other', run);`,
       `function dormant() { ${source} }`,
       `it('${title}', () => { /* expect(append(stale)) */ });`,
       `${source}\n${source}`,
@@ -158,12 +162,44 @@ describe('Node orchestration review', () => {
     for (const head of [
       `${source}\ntest('another case', () => run());`,
       source.replace('expect(', '/* only a comment */ expect('),
+      source.replace('expect(', '\n   expect(  '),
     ])
       expect(() => route(paths, maintenance, head, source)).toThrow(
         /regression/,
       );
     const active = `describe('ledger', () => { ${source} });`;
     expect(route(paths, maintenance, active)).toBe('maintenance');
+  });
+
+  it('requires a changed case even when moving it to another suite', () => {
+    const old = 'test/ledger/previous.test.js';
+    const paths = ['src/ledger/execution-ledger.js', old, suite];
+    const base = new Map([
+      [old, source],
+      ['PROJECT.md', charter],
+    ]);
+    /** @param {string} head */
+    const check = (head) =>
+      nodeRoute(
+        paths,
+        maintenance,
+        (file) => base.get(file),
+        (file) => (file === suite ? head : undefined),
+      );
+    expect(() => check(source)).toThrow(/regression/);
+    expect(() => check(`describe('new', () => { ${source} });`)).toThrow(
+      /regression/,
+    );
+    expect(check(source.replace('stale', 'olderEpoch'))).toBe('maintenance');
+  });
+
+  it('preserves meaningful whitespace in regression inputs', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    for (const input of ["'a b'", '`a b`', '/a b/u']) {
+      const base = source.replace('stale', input);
+      const head = base.replace('a b', 'a  b');
+      expect(route(paths, maintenance, head, base)).toBe('maintenance');
+    }
   });
 
   it('requires separate review for the guard, its workflow, tests and policy', () => {

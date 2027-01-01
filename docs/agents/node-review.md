@@ -28,6 +28,9 @@ Quote `PROJECT.md` or a `docs/` Markdown file **at the merge base** verbatim
 Add or change the body of one uniquely titled literal `test` or `it` with
 an inline callback, at file scope or inside plain `describe` blocks. A
 comment, renamed title, skipped case or edit to another test doesn't count.
+The router compares body tokens against all changed suites at the merge
+base, so moving a case alone doesn't count. Spaces inside literals matter.
+Remove focused registrations even in nested or parameterized suites.
 Check that the cited case actually runs, fails before the repair and passes
 afterward. Verify that the change restores the guarantee without adding a
 capability. Preserve Node checks, recovery paths and package behavior.

@@ -61,14 +61,67 @@ function declarations(body) {
 }
 
 /**
+ * Focus anywhere in a cited file can suppress an otherwise active test.
+ * Scan even inside suites we would not accept as evidence, e.g. describe.each.
+ * @param {ts.Node} node - Candidate suite syntax.
+ */
+function rejectFocus(node) {
+  if (ts.isCallExpression(node) || ts.isTaggedTemplateExpression(node)) {
+    let root = ts.isCallExpression(node) ? node.expression : node.tag;
+    let only = false;
+    while (
+      ts.isPropertyAccessExpression(root) ||
+      ts.isElementAccessExpression(root)
+    ) {
+      const key = ts.isPropertyAccessExpression(root)
+        ? root.name
+        : root.argumentExpression;
+      if (
+        (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) &&
+        key.text === 'only'
+      )
+        only = true;
+      root = root.expression;
+    }
+    if (
+      ts.isIdentifier(root) &&
+      (/^(?:fit|fdescribe)$/u.test(root.text) ||
+        (only && /^(?:it|test|describe)$/u.test(root.text)))
+    )
+      throw new Error('Remove focused tests before citing a regression.');
+  }
+  ts.forEachChild(node, rejectFocus);
+}
+
+/**
+ * Ignore comments and formatting, not spaces in strings, templates or regexes.
+ * @param {ts.Node} body - Test body.
+ * @param {ts.SourceFile} source - Containing file.
+ * @returns {string} Unambiguous token sequence.
+ */
+function bodyKey(body, source) {
+  /** @type {string[]} */
+  const tokens = [];
+  /** @param {ts.Node} node - Syntax subtree. */
+  function collect(node) {
+    if (ts.isJSDoc(node)) return;
+    if (ts.isToken(node)) tokens.push(node.getText(source));
+    else node.getChildren(source).forEach(collect);
+  }
+  collect(body);
+  return JSON.stringify(tokens);
+}
+
+/**
  * Walk only direct registrations and plain describe callbacks, never skipped
  * suites, conditionals, helpers or strings. Compare the callback itself.
  * @param {string} text - Committed Jest source.
+ * @param {boolean} [candidate] - Check focus in the new suite.
  * @returns {{title:string, body:string}[]} Literal cases with executable calls.
  */
-function cases(text) {
+function cases(text, candidate = false) {
   const source = ts.createSourceFile('test.js', text, ts.ScriptTarget.Latest);
-  const printer = ts.createPrinter({ removeComments: true });
+  if (candidate) rejectFocus(source);
   /** @type {{title:string, body:string}[]} */
   const found = [];
   /**
@@ -93,8 +146,6 @@ function cases(text) {
     }
     if (!ts.isCallExpression(node) || node.questionDotToken) return;
     const name = node.expression.getText(source);
-    if (/^(?:fit|fdescribe|(?:it|test|describe)\.only)\b/u.test(name))
-      throw new Error('Remove focused tests before citing a regression.');
     if (!ts.isIdentifier(node.expression)) return;
     const [title, fn] = node.arguments;
     if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) return;
@@ -104,8 +155,7 @@ function cases(text) {
       ts.isStringLiteralLike(title) &&
       calls(fn.body)
     ) {
-      const body = printer.printNode(ts.EmitHint.Unspecified, fn.body, source);
-      found.push({ title: title.text, body: body.replace(/\s+/gu, ' ') });
+      found.push({ title: title.text, body: bodyKey(fn.body, source) });
     }
   }
   visit(source);
@@ -176,13 +226,19 @@ export function nodeRoute(paths, body, before, after) {
     if (!regression || !paths.includes(regression[1]))
       throw new Error('Cite a changed regression test.');
     const [, file, title] = regression;
-    const matches = cases(after(file) ?? '').filter(
+    const matches = cases(after(file) ?? '', true).filter(
       (entry) => entry.title === title,
     );
+    const cited = matches[0]?.body;
+    // --no-renames includes both the old and new suites, even for a split.
     if (
       matches.length !== 1 ||
       placeholder.test(title) ||
-      cases(before(file) ?? '').some((old) => old.body === matches[0].body)
+      paths.some(
+        (path) =>
+          /^test\/.+\.test\.js$/u.test(path) &&
+          cases(before(path) ?? '').some((old) => old.body === cited),
+      )
     )
       throw new Error('Name one changed, active literal Jest regression case.');
   }
