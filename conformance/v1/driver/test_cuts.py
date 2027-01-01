@@ -77,7 +77,7 @@ class Cuts(unittest.TestCase):
             # Keep the original transcript but remove only its exit receipt.
             (t.root / "positive.exit").unlink()
             with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
-                files.exit_facts(app, fd, raw)
+                files.exit_facts(app, fd, raw, withheld=False)
             # Exercise the cleanup predicate on this isolated guard output.
             # A rename hides the original name, not the live inode.
             original = Path(os.readlink(f"/proc/self/fd/{fd}"))
