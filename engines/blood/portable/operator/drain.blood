@@ -6,15 +6,9 @@ priv fn drain_command(root: str, app: stage.Stage, epoch: i64) -> str needs { gu
     let prior = ledger.observe(store, app)?
     ledger.request_drain(store, app, prior, epoch)?
 
-    // Only the worker can finish supervision and release. Each observation
-    // ends its transaction before sleeping; a takeover must remain possible.
-    loop {
-        let owner = ledger.observe(store, app)?
-        if owner.epoch != epoch { fail ledger.Error { code: "STALE_EPOCH" } }
-        if owner.state == "IDLE" { break }
-        if owner.state != "DRAINING" || owner.session != prior.session {
-            fail ledger.Error { code: "STALE_EPOCH" }
-        }
+    // A successor may already own the slot by the time we observe release.
+    // Each read ends before sleeping; only the worker can release.
+    while !ledger.drain_released(store, app, prior)? {
         sleep_ms(10)
     }
     "{\"kind\":\"wharfie.portable.drain\",\"schemaVersion\":1,\"epoch\":$epoch}"
