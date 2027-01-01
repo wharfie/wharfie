@@ -1,0 +1,58 @@
+namespace storage
+
+priv fn run(cmd: str) needs { Sql, std.sys.Stdio, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    if cmd == "bindings" { return bindings()? }
+    let path = match cmd {
+        "restore" => c"backup.db"
+        "restored" => c"restored.db"
+        _ => c"probe.db"
+    }
+    let flags = match cmd {
+        "init" => CREATE
+        "read" | "backup" | "restore" | "restored" => READ
+        _ => WRITE
+    }
+    let db = open_db(path, flags)?
+    defer { assert Sql.close(db) == OK }
+    configure(db, flags)?
+    match cmd {
+        "init" => {
+            seed(db)?
+            let mode = text(db, c"PRAGMA journal_mode")?
+            let sync = scalar(db, c"PRAGMA synchronous")?
+            let wait = scalar(db, c"PRAGMA busy_timeout")?
+            std.sys.Stdio.write_out("journal=$mode synchronous=$sync busy_ms=$wait\n")?
+        }
+        "before-a" => race(db, 11, true)?
+        "before-b" => race(db, 22, true)?
+        "after-a" => race(db, 11, false)?
+        "after-b" => race(db, 22, false)?
+        "recover" => report(db)?
+        "stale" => reject_stale(db)?
+        "read" | "restored" => {
+            let update = prepare(db, c"UPDATE authority SET owner=99")?
+            assert complete(update) == READONLY
+            report(db)?
+        }
+        "backup" => snapshot(db, c"backup.db")?
+        "restore" => snapshot(db, c"restored.db")?
+        _ => fail Failure { op: "command", code: -1 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 { return 2 }
+    provide { Sql } {
+        try {
+            run(args[0])?
+            0u8
+        } catch {
+            Failure { op, code } => {
+                std.sys.Stdio.write_err_bytes("$op: $code\n")?
+                1u8
+            }
+            _ => ?
+        }
+    }
+}

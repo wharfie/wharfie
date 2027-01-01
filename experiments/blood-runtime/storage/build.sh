@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+here=$(dirname "$(realpath "$0")")
+source "$here/../toolchain/lock.sh"
+root=${1:?pass a verified installation directory}
+mkdir "$root/storage"
+cp "$here"/probe/* "$root/storage/"
+cd "$root/storage"
+
+sha3() {
+  local actual
+  actual=$(openssl dgst -sha3-256 -r "$1" | cut -d' ' -f1)
+  echo "SHA3-256 $actual $1"
+  [[ $actual = "$2" ]]
+}
+
+curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+  --max-time 120 "$sqlite_url" -o ../sqlite.zip
+sha3 ../sqlite.zip "$sqlite_zip_sha3"
+unzip -p ../sqlite.zip '*/sqlite3.c' >sqlite3.c
+unzip -p ../sqlite.zip '*/sqlite3.h' >sqlite3.h
+sha3 sqlite3.c "$sqlite_c_sha3"
+grep -F "$sqlite_source_id" sqlite3.h
+/usr/bin/time -f 'storage build: %e s, peak %M KiB' \
+  bash "$here/../toolchain/build.sh" "$root" storage.main "$root/host"
+cd "$root"
+stat -c '%n: %s bytes' host
+sha256sum sqlite.zip storage/*.{blood,c,h} host | tee -a digests
+nm --defined-only host >symbols
+for name in sqlite3_open_v2 sqlite3_step sqlite3_backup_step probe_bind; do
+  grep -E " [Tt] $name\$" symbols
+done
+readelf -d host
+readelf --version-info host | grep 'Name: GLIBC_'

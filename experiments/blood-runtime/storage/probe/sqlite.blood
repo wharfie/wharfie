@@ -1,0 +1,124 @@
+namespace storage
+
+@derive(Copy)
+@repr(transparent) priv struct Db { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct Stmt { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct Backup { priv raw: u64 }
+
+priv extern service Sql {
+    fn open(path: std.ffi.CStr, flags: i32, mut rc: i32) -> Option<Db> = "probe_open"
+    fn close(db: Db) -> i32 = "sqlite3_close"
+    fn prepare(db: Db, sql: std.ffi.CStr, mut rc: i32) -> Option<Stmt> = "probe_prepare"
+    fn step(s: Stmt) -> i32 = "sqlite3_step"
+    fn finish(s: Stmt) -> i32 = "sqlite3_finalize"
+    fn changes(db: Db) -> i32 = "sqlite3_changes"
+    fn bind(s: Stmt, i: i32, data: [u8]) -> i32 = "probe_bind"
+    fn bind_int(s: Stmt, i: i32, n: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_null(s: Stmt, i: i32) -> i32 = "sqlite3_bind_null"
+    fn kind(s: Stmt, i: i32) -> i32 = "sqlite3_column_type"
+    fn integer(s: Stmt, i: i32) -> i64 = "sqlite3_column_int64"
+    fn text(s: Stmt, i: i32) -> Option<std.ffi.CStr> = "sqlite3_column_text"
+    fn copy_blob(s: Stmt, i: i32, mut dst: [u8]) -> i32 = "probe_copy"
+    fn error(db: Db) -> i32 = "sqlite3_errcode"
+    fn timeout(db: Db, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn readonly(db: Db, schema: std.ffi.CStr) -> i32 = "sqlite3_db_readonly"
+    fn autocommit(db: Db) -> i32 = "sqlite3_get_autocommit"
+    fn flush(db: Db) -> i32 = "sqlite3_db_cacheflush"
+    fn version() -> std.ffi.CStr = "sqlite3_libversion"
+    fn source() -> std.ffi.CStr = "sqlite3_sourceid"
+    fn backup(dst: Db, to: std.ffi.CStr, src: Db, from: std.ffi.CStr) -> Option<Backup> = "sqlite3_backup_init"
+    fn transfer(b: Backup, pages: i32) -> i32 = "sqlite3_backup_step"
+    fn end_backup(b: Backup) -> i32 = "sqlite3_backup_finish"
+}
+
+priv const OK: i32 = 0
+priv const BUSY: i32 = 5
+priv const READONLY: i32 = 8
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+priv const READ: i32 = 1
+priv const WRITE: i32 = 2
+priv const CREATE: i32 = 6 // READWRITE | CREATE
+priv const WAIT_MS: i32 = 150
+
+priv struct Failure { op: str, code: i32 }
+
+priv fn open_db(path: std.ffi.CStr, flags: i32) -> Db needs { Sql } fails { Failure } {
+    let rc: i32 = 0
+    let handle = Sql.open(path, flags, mut rc)
+    if rc != OK {
+        if handle is .Some(db) { assert Sql.close(db) == OK }
+        fail Failure { op: "open", code: rc }
+    }
+    let db = handle ?? fail Failure { op: "null db", code: rc }
+    assert Sql.timeout(db, WAIT_MS) == OK
+    db
+}
+
+priv fn prepare(db: Db, sql: std.ffi.CStr) -> Stmt needs { Sql } fails { Failure } {
+    let rc: i32 = 0
+    let s = Sql.prepare(db, sql, mut rc)
+    s ?? fail Failure { op: "prepare", code: rc }
+}
+
+// sqlite3_finalize repeats a failed step's result. Check both and consume
+// the statement even when the driver deliberately provokes an error.
+priv fn complete(s: Stmt) -> i32 needs { Sql } {
+    let rc = Sql.step(s)
+    let closed = Sql.finish(s)
+    if rc == DONE { assert closed == OK } else { assert closed == rc }
+    rc
+}
+
+priv fn exec(db: Db, sql: std.ffi.CStr) needs { Sql } fails { Failure } {
+    let rc = complete(prepare(db, sql)?)
+    if rc != DONE { fail Failure { op: "step", code: rc } }
+}
+
+priv fn scalar(db: Db, sql: std.ffi.CStr) -> i64 needs { Sql } fails { Failure } {
+    let s = prepare(db, sql)?
+    assert Sql.step(s) == ROW
+    assert Sql.kind(s, 0) == 1
+    let n = Sql.integer(s, 0)
+    assert complete(s) == DONE
+    n
+}
+
+priv fn text(db: Db, sql: std.ffi.CStr) -> str needs { Sql } fails { Failure } {
+    let s = prepare(db, sql)?
+    assert Sql.step(s) == ROW
+    assert Sql.kind(s, 0) == 3
+    let p = Sql.text(s, 0) ?? fail Failure { op: "null text", code: Sql.error(db) }
+    let value = p.to_str() ?? fail Failure { op: "invalid text", code: -1 }
+    assert complete(s) == DONE
+    value
+}
+
+priv fn configure(db: Db, flags: i32) needs { Sql } fails { Failure } {
+    let ro: i32 = if flags == READ { 1 } else { 0 }
+    assert Sql.readonly(db, c"main") == ro
+    if flags == READ {
+        exec(db, c"PRAGMA query_only=ON")?
+    } else {
+        if flags == CREATE { assert text(db, c"PRAGMA journal_mode=DELETE")? == "delete" }
+        exec(db, c"PRAGMA synchronous=FULL")?
+        assert scalar(db, c"PRAGMA synchronous")? == 2
+    }
+    assert scalar(db, c"PRAGMA query_only")? == ro.to_i64()
+    assert scalar(db, c"PRAGMA busy_timeout")? == WAIT_MS.to_i64()
+    assert text(db, c"PRAGMA journal_mode")? == "delete"
+}
+
+priv fn snapshot(src: Db, path: std.ffi.CStr) needs { Sql } fails { Failure } {
+    let dst = open_db(path, CREATE)?
+    defer { assert Sql.close(dst) == OK }
+    configure(dst, CREATE)?
+    let b = Sql.backup(dst, c"main", src, c"main") ?? fail Failure { op: "backup", code: Sql.error(dst) }
+    let rc = Sql.transfer(b, -1)
+    let closed = Sql.end_backup(b)
+    if rc != DONE { fail Failure { op: "backup step", code: rc } }
+    if closed != OK { fail Failure { op: "backup finish", code: closed } }
+    assert text(dst, c"PRAGMA integrity_check")? == "ok"
+}

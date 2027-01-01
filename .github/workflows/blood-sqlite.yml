@@ -1,6 +1,12 @@
 name: Blood SQLite
 
 on:
+  push:
+    branches: ['master']
+    paths:
+      - '.github/workflows/blood-sqlite.yml'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'experiments/blood-runtime/storage/**'
   pull_request:
     paths:
       - '.github/workflows/blood-sqlite.yml'
@@ -17,7 +23,7 @@ concurrency:
 
 jobs:
   cold:
-    name: Blood compiler / cold ${{ matrix.copy }}
+    name: Blood SQLite / cold ${{ matrix.copy }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -31,6 +37,7 @@ jobs:
           persist-credentials: false
       - name: Ensure the matching LLVM linker is installed
         run: |
+          echo "INSTALL=$RUNNER_TEMP/blood-${{ matrix.copy }}" >> "$GITHUB_ENV"
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends lld-18
@@ -41,16 +48,22 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           echo "source=$HEAD_SHA runner=$ImageVersion"
-          bash experiments/blood-runtime/toolchain/verify.sh "$RUNNER_TEMP/blood"
+          bash experiments/blood-runtime/toolchain/verify.sh "$INSTALL"
+      - name: Link the upstream SQLite amalgamation into Blood
+        run: bash experiments/blood-runtime/storage/build.sh "$INSTALL"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: blood-cold-${{ matrix.copy }}
-          path: ${{ runner.temp }}/blood/digests
+          path: ${{ env.INSTALL }}/digests
           if-no-files-found: error
           retention-days: 7
+      - name: Run offline with only the glibc loader and libraries
+        run: bash experiments/blood-runtime/storage/relocate.sh "$INSTALL"
+      - name: Two writers, hot journal, commit cuts and fresh reopens
+        run: /usr/bin/time -v python3 -I experiments/blood-runtime/storage/trials.py "$INSTALL/host"
 
   compare:
-    name: Blood compiler / compare cold builds
+    name: Blood SQLite / compare cold builds
     needs: cold
     runs-on: ubuntu-24.04
     timeout-minutes: 3
