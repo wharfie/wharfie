@@ -15,7 +15,8 @@ from unittest.mock import patch
 
 from boundaries import admission, codec_inputs, inspect_stage, private_codec, race as admit_race
 from contract import TRIALS, Violation, canonical, identity, matrix, packed
-from probes import IDENTITY, consent_checks, extra_rows, mutation, retained_link, vector_trial
+from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
+                    vector_trial)
 from processes import Command, pipe_end, syscall_stop, until
 from recovery import delayed_reporter, fire_cut, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
@@ -92,7 +93,9 @@ class Judge(unittest.TestCase):
         with peer(options) as cfg:
             cfg.release = True
             cfg.promotion = False
-            with self.assertRaisesRegex(Violation, "^release-arm-read$"):
+            # arm() sets a timeout: its poll precedes its first read. The
+            # direct consume and peek peers below must fail at read instead.
+            with self.assertRaisesRegex(Violation, "^release-arm-wait$"):
                 run_engine(cfg)
         with peer(options, "ignore-arm") as cfg:
             cfg.release = True
@@ -347,6 +350,21 @@ class Judge(unittest.TestCase):
             for trial, link in IDENTITY["links"].items():
                 with self.subTest(trial=trial), fresh(cfg, "identity-01", trial) as t:
                     retained_link(t, link)
+
+    def test_exact_mutations_cannot_hide_a_second_change(self):
+        with peer(options, "collateral-link") as cfg:
+            with self.assertRaisesRegex(Violation, "^mutation-collateral$"):
+                with fresh(cfg, "identity-01", "swapped-domain") as t:
+                    retained_link(t, IDENTITY["links"][t.trial])
+        for fault in ("none", "collateral-facts"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with fresh(cfg, "identity-01", "fixed-vectors") as t:
+                    link_source(t)
+                    if fault == "none":
+                        corrupt(t, "changed-output", "completed-copy")
+                    else:
+                        with self.assertRaisesRegex(Violation, "^mutation-collateral$"):
+                            corrupt(t, "changed-output", "completed-copy")
 
     def test_whole_store(self):
         with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:

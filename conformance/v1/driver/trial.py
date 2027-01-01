@@ -232,7 +232,14 @@ class Trial:
         finally:
             self.observer.reading = False
         require(status == 0 and not err, "reader")
-        return decoded(raw)
+        snapshot = decoded(raw)
+        if self.case.startswith("timer-replay-") and self.trial in ("before", "after"):
+            for run in snapshot["runs"]:
+                timer = run["timer"]
+                if timer and timer["firedAtUnixMs"] is not None:
+                    require(integer(timer["firedAtUnixMs"], "early-fire") <= cmd.stdout_ms,
+                            "early-fire")
+        return snapshot
 
     def observe(self, *, stable=False, env=None):
         snapshot = self.snapshot(env)

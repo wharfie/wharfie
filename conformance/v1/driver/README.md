@@ -133,7 +133,9 @@ incorrect reap order have separate failure IDs. Neither command duration
 nor a late delivery of the exit notification establishes liveness.
 
 `schedules.py` brackets both real takeover orders, the completed empty
-poll at D−1 and the first eligible pass at D or D+1. Verification uses
+poll at D−1 and the first eligible pass at D or D+1. Every real-time
+timer read compares any stored fire time with the first observed byte
+from that reader, including reads that only finish after D. Verification uses
 the original bounded engine transcript from `before` after a validated
 release and cleanup acknowledgement. The real `after` reuses only P.
 The held `after-entry` target must still be blocked after restart and a

@@ -111,6 +111,11 @@ produce a complete engine result.
   exit 0, empty stderr. Follow the
   [per-field recipes](https://github.com/wharfie/wharfie/issues/491#issuecomment-8287478972).
   Missing fields are absent, duplicate physical members stay duplicated.
+  The judge also queries the other applicable fact families and stored
+  links on each copy. Keep them readable after unrelated mutations.
+  For an unreleased start the continuation is still capture's, work
+  contains the recovery row, and there is no exit, timer or terminal.
+  Changing the first attempt ID must change both views of that ID.
   Preserve the exact start privately; never publish that array.
 
 ## Instrumented program only

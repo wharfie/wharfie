@@ -784,6 +784,11 @@ def perform(epoch, session, i, firing=None, poll=None):
         run["attempts"][-1]["settlement"] = dict(startDigest=digest,
             framesDigest=sha(encode([reply])), terminalDigest=sha(encode(reply)),
             leaderExitCode=0, stdoutEnded=True, reporterStopped=True, groupExited=True)
+        if i == 0:
+            settlement = run["attempts"][-1]["settlement"]
+            facts = {k: settlement[k] for k in ("leaderExitCode", "stdoutEnded", "reporterStopped",
+                                                "groupExited")}
+            (root / "components").write_bytes(encode(dict(protocol=[reply], exit=[facts])))
         if kind == "completed":
             run["outputs"].append(dict(**step(i), value=reply["result"]))
         cursor(db, 1 if timer else i, "WAITING" if timer else outcome)
@@ -925,7 +930,8 @@ def check_links(run):
     if run["cursor"]["current"]["status"] != "COMPLETED":
         return
     first = run["attempts"][0]
-    if (run["timer"]["timerId"] != workflow("t", "timer", **activation(run, 1))
+    if (run["outputs"][0]["value"] != run["events"][3]["body"]["value"]
+            or run["timer"]["timerId"] != workflow("t", "timer", **activation(run, 1))
             or run["cursor"]["continuationId"] != continuation(run, 2)
             or first["attemptId"] != run["events"][1]["body"]["attemptId"]):
         sys.exit(integrity())
@@ -951,12 +957,40 @@ def probe_link(db, trial, write):
         sys.stdout.buffer.write(pack(record[key]))
 
 
+def probe_facts(db, trial):
+    run = db["runs"][0]
+    if trial.endswith("-start"):
+        rows = [json.loads((root / "start").read_bytes())]
+    elif trial.endswith("-output"):
+        rows = run["outputs"]
+    elif trial == "extra-work":
+        rows = db["work"]
+    elif trial == "duplicate-receipt":
+        rows = [run["receipt"]]
+    elif trial == "orphan-attempt":
+        rows = run["attempts"]
+    else:
+        key = "exit" if trial.endswith("-exit") else "protocol"
+        path = root / "components"
+        rows = json.loads(path.read_bytes())[key] if path.exists() else []
+    sys.stdout.buffer.write(pack(rows))
+
+
 def main():
     role = Path(sys.argv[0]).name
     if role == "probe":
         if sys.argv[1] == "mutate":
             with writer() as db:
-                probe_link(db, sys.argv[2], True)
+                if sys.argv[2] == "changed-output":
+                    db["runs"][0]["outputs"][0]["value"] = None
+                    if FAULT == "collateral-facts":
+                        (root / "components").write_bytes(encode(dict(protocol=[], exit=[])))
+                else:
+                    probe_link(db, sys.argv[2], True)
+                    if FAULT == "collateral-link":
+                        probe_link(db, "sibling-step", True)
+        elif sys.argv[1] == "stored-facts":
+            probe_facts(load(), sys.argv[2])
         elif sys.argv[1] == "stored-link":
             probe_link(load(), sys.argv[2], False)
         else:
