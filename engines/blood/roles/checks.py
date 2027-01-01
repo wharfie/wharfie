@@ -636,6 +636,11 @@ def setup_boundary(build, late):
                             require(size == -errno.EAGAIN, "setup-ack")
                             empty.add(pid)
                             hold_stop(obs, pid)
+                        elif late == "expired" and pid == clock and parent in obs.parked:
+                            # The submitter has reached kill(clock). Complete
+                            # the read audit before letting SIGKILL through.
+                            require(size == -errno.EAGAIN, "setup-still-open")
+                            hold_stop(obs, pid)
                         elif size == 0:
                             eof[pid] = time.monotonic()
                     return status
@@ -667,6 +672,10 @@ def setup_boundary(build, late):
                 replies.append(time.monotonic())
             if number == 62 and pid in obs.commands and leader:
                 target, sig = signal_target(pid, number, args)
+                if (late == "expired" and target == clock and sig == signal.SIGKILL
+                        and clock not in obs.exits):
+                    require(time.monotonic() >= cmd.begin + 60, "early-clock-retirement")
+                    return False
                 if target in (leader, -leader) and sig:
                     at = time.monotonic()
                     def signalled(rc):
@@ -691,13 +700,22 @@ def setup_boundary(build, late):
         if late == "expired":
             obs.unpark(clock)
             obs.unpark(parent)
+            # At expiry the sibling can exit on its own or be retired by
+            # the submitter. Avoid racing a ptrace continuation with the
+            # engine kill. Keep the original absolute bounds on both signals.
+            obs.wait(lambda: clock in obs.exits or {parent, clock} <= obs.parked,
+                     fork + 60.5, "setup-clock-retirement")
+            held_kill = parent in obs.parked
+            if held_kill:
+                obs.unpark(parent)
             require(cmd.finish(fork + 63) == (6, b"", b"IO\n"), "setup-expiry")
             require(obs.execs == [parent] and not obs.mappers and not published and
                     obs.exits[leader] == -signal.SIGKILL and
                     cmd.begin + 60 <= min(signals.values()) <= signals[signal.SIGKILL] < fork + 60.5,
                     "setup-bound")
             evidence = dict(case=late, firstSignalMs=int((min(signals.values())-fork)*1000),
-                            killMs=int((signals[signal.SIGKILL]-fork)*1000), handlerExecs=0, refusal="IO")
+                            killMs=int((signals[signal.SIGKILL]-fork)*1000), handlerExecs=0, refusal="IO",
+                            heldClockKill=held_kill, clockExit=obs.exits[clock])
         elif late_exec:
             # Neither reader can have sampled EOF before the setup bound.
             # Establish successful exec while both still hold stale EAGAIN.

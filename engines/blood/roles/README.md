@@ -159,7 +159,9 @@ both observers at pre-exec `EAGAIN` returns and hold the mapper at exec
 entry. Allow exec at fork +58.75 s with either observer running. Resume
 the other after +60.25 s and require a valid reply and clean exit. Keeping
 the mapper stopped at entry instead must yield `IO` at the setup bound,
-with no handler exec.
+with no handler exec. In that trial, if the submitter attempts to kill
+the sibling during a traced read, finish observing the read or sibling
+exit before continuing the kill. The original signal limits still apply.
 
 In the fourth trial, hold both readers until the mapper successfully
 executes at or after fork +60.25 s. Release the sibling alone and verify
