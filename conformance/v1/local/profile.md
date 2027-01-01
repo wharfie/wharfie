@@ -320,6 +320,9 @@ checks [below](#storage-scheduling-and-cuts).
   session bytes, unchanged across reads, replay, refusals, ordinary writes,
   death, reopen and drain entry. Require rotation at acquisition/replacement
   even after idle. Compare before and after each refusal **before** takeover.
+  In the synthetic case, compare both the replacement and draining digest
+  to SHA-256 of the known replacement bytes. Reject even a matching pair
+  carrying another session's digest or a boolean.
   Only `{state,epoch}` is public. No app or public digest. Keep private
   start, fence, settlement and original byte bindings after scratch cleanup.
   As in [M1 admission](../observations.md#admission-provenance), bind

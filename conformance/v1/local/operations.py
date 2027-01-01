@@ -642,15 +642,20 @@ def check_observations(manifest, schedules):
     first = authority("ACTIVE", 2, b"first")
     replacement = authority("ACTIVE", 3, b"next")
     idle = authority("IDLE", 3, None)
+    drain = dict(replacement, state="DRAINING")
 
     def check(refusal, takeover, drain, released):
-        require(exact(refusal, first) and takeover["state"] == "ACTIVE"
+        # The fixture owns both session byte strings. Repeating an
+        # unrelated digest in DRAINING cannot establish the replacement.
+        require(exact(refusal, first) and exact(takeover, replacement)
                 and exact(takeover["epoch"], first["epoch"] + 1)
                 and takeover["sessionDigest"] not in (None, admitting["sessionDigest"], first["sessionDigest"])
-                and exact(drain, dict(takeover, state="DRAINING")) and exact(released, idle), "authority-session")
+                and exact(drain, dict(replacement, state="DRAINING")) and exact(released, idle), "authority-session")
 
-    drain = dict(replacement, state="DRAINING")
     check(first, replacement, drain, idle)
+    for wrong in (False, None, "0" * 64, sha256(b"unrelated").hexdigest()):
+        substituted = dict(replacement, sessionDigest=wrong)
+        rejects("authority-session", check, first, substituted, dict(substituted, state="DRAINING"), idle)
     rejects("authority-session", check, authority("ACTIVE", 2, b"other"), replacement, drain, idle)
     rejects("authority-session", check, first, dict(first, epoch=3), dict(first, epoch=3, state="DRAINING"), idle)
     rejects("authority-session", check, first, replacement, authority("DRAINING", 3, b"new"), idle)
@@ -660,7 +665,8 @@ def check_observations(manifest, schedules):
         return dict(admissionEpoch=owner["epoch"], admissionSessionDigest=owner["sessionDigest"])
 
     def provenance(original, current, stored):
-        require(original["sessionDigest"] and type(original["epoch"]) is int and type(current["epoch"]) is int
+        require(any(exact(original, expected) for expected in (admitting, first))
+                and any(exact(current, expected) for expected in (offline, first, replacement, drain, idle))
                 and exact(stored, receipt(original)), "projection")
         if current["state"] != "IDLE":
             require((current["epoch"] == original["epoch"]) ==
@@ -676,6 +682,8 @@ def check_observations(manifest, schedules):
     rejects("projection", provenance, admitting, first, receipt(first))
     rejects("projection", provenance, admitting, dict(offline, epoch=True), receipt(admitting))
     rejects("projection", provenance, admitting, offline, dict(receipt(admitting), admissionEpoch=True))
+    rejects("projection", provenance, admitting, dict(replacement, sessionDigest=False), receipt(admitting))
+    rejects("projection", provenance, admitting, dict(idle, sessionDigest=first["sessionDigest"]), receipt(admitting))
 
     # One judge cell, three separate snapshots. Keep the attempt, verified
     # terminal and initial receipt independent of the field being mutated.
