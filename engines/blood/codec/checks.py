@@ -10,7 +10,7 @@ import sys
 PROBE, CONTRACT = map(Path, sys.argv[1:])
 VECTORS = CONTRACT / "vectors"
 LIMIT = 1_048_576
-SUITE = "269cbbe7623ff30c05ff45f6603a095ec7f6e555c0cc9aa22247301d96653f0f"
+SUITE = "10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb"
 
 
 def check_suite():

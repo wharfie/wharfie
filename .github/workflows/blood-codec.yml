@@ -26,7 +26,7 @@ jobs:
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       TOOLS_SHA: 451c388e04fcbf5bc025a56bbfd1897f32cfd09a
-      CONTRACT_SHA: 9446d7a37c611bdd174e8efd54cb01d0179f1e0d
+      CONTRACT_SHA: c3c20641cbc13578870dabd8195310a66ab40482
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

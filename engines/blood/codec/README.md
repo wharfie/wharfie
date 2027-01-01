@@ -1,7 +1,7 @@
 # Portable v1 · Blood codec
 
 [Issue #522](https://github.com/wharfie/wharfie/issues/522) implements the
-[draft byte and identity rules](https://github.com/wharfie/wharfie/blob/9446d7a37c611bdd174e8efd54cb01d0179f1e0d/conformance/v1/README.md#codec-01).
+[draft byte and identity rules](https://github.com/wharfie/wharfie/blob/c3c20641cbc13578870dabd8195310a66ab40482/conformance/v1/README.md#codec-01).
 The `lib` package (`codec`) has no services, FFI or third-party dependencies.
 `probe` is a separate consumer, and `checks.py` is its hosted test driver.
 Only `lib` belongs in an engine build.
@@ -52,7 +52,7 @@ authority and persistence. Never infer a scheme from an ID prefix.
 [Blood codec](../../../.github/workflows/blood-codec.yml) verifies three
 sibling checkouts: candidate head, build-only tools from
 `451c388e04fcbf5bc025a56bbfd1897f32cfd09a` and contract data from
-`9446d7a37c611bdd174e8efd54cb01d0179f1e0d`. These are interim pins pending
+`c3c20641cbc13578870dabd8195310a66ab40482`. These are interim pins pending
 integration of #486 and #484. The driver checks the 30-member suite digest
 before using the fixed vectors.
 
