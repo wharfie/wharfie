@@ -245,6 +245,56 @@ class Judge(unittest.TestCase):
                     worker.resume()
                     t.progress("WAITING", until())
 
+    def test_socket_watchdog_observes_the_grant_before_starting_the_reader(self):
+        for fault in ("socket-launch", "socket-paused-grant"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg, \
+                    fresh(cfg, "guard-01", "owner-stuck") as t:
+                obs = t.observer
+                checks = []
+
+                def check_start(worker, *, with_digest=False):
+                    release, = worker.releases
+                    self.assertIs(obs.proving, worker)
+                    self.assertTrue(release.accepted is not None or release.received is not None)
+                    self.assertFalse(obs.creations)
+                    if not with_digest:
+                        self.assertIn(release.guard, obs.parked)
+                        self.assertIsNotNone(release.accepted)
+                        self.assertIsNotNone(release.received)
+                    result = t.check_start(worker, with_digest=with_digest)
+                    checks.append(result)
+                    return result
+
+                obs.check_start = check_start
+                # Both guards use the actual transmitted clock and wait the
+                # full minute. Only the second worker pauses before sending.
+                paused = fault == "socket-paused-grant"
+                if paused:
+                    with self.assertRaisesRegex(Violation, "^exercise-watchdog$"):
+                        guard(t)
+                else:
+                    guard(t)
+                attempt = t.ids.attempt(0)
+                self.assertEqual(checks[0], (attempt, t.history.attempts[0]["startDigest"]))
+                self.assertEqual(set(checks[1:]), {attempt})  # creation can retry after a refused clone3
+                app, = obs.apps
+                child, = obs.helpers
+                release = obs.release_info[app.pid]
+                self.assertEqual(release.upper, min(release.accepted, release.received))
+                self.assertTrue(release.received <= release.spawn_ack <= release.delivery)
+                grant = release.grant_ns/1e9
+                if paused:
+                    self.assertGreaterEqual(release.at, grant+1)
+                timing, = (row for row in t.log if row["action"] == "guard-deadline")
+                self.assertEqual(timing["clockSource"], "grant")
+                for member in (app, child):
+                    term = obs.signals[member.pid][signal.SIGTERM]
+                    accepted = obs.signal_returns[member.pid][signal.SIGTERM]
+                    self.assertTrue(grant+60 <= term <= accepted <= grant+60.5)
+                    self.assertEqual(term < release.upper+60, paused)
+                    self.assertEqual(obs.exits[member.pid], -signal.SIGKILL)
+                self.assertTrue(obs.guard_reaped_at[app.pid] <= obs.exit_times[app.parent] <= grant+65)
+
     def test_watchdog_bounds_both_the_grant_clock_and_accepted_send(self):
         with peer(options, "socket-early-watchdog") as cfg:
             with self.assertRaisesRegex(Violation, "^exercise-watchdog$"):

@@ -1978,6 +1978,11 @@ class Observer:
     def release_dispatch(self):
         if self.pending_release and not self.reading:
             release, worker = self.pending_release
+            # Starting the reader blocks waitpid for both endpoints. First
+            # record a stop that bounds acceptance. The mutation check has
+            # been active since send entry; creation still needs both stops.
+            if release.accepted is None and release.received is None:
+                return
             self.pending_release = None
             gate = self.launchers[worker.proc.pid].channels[release.guard]
             release.attempt = gate.check_start(self)
