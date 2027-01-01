@@ -143,7 +143,7 @@ def union(spans):
     return total
 
 
-def worker_times(edit, broken, feedback_budget, calls):
+def worker_times(edit, broken, feedback_budget, transport):
     if not edit.get('admit') or not edit.get('execute'):
         return {}
     points = {}
@@ -177,12 +177,12 @@ def worker_times(edit, broken, feedback_budget, calls):
             and (budget is None or max(points['admitted'], points['cleaned']) - points['admit'] <= budget)
             and (elapsed is None or service <= elapsed),
             'worker interval outside client check')
-    if calls:
-        # Compare durations, not origins. Staging and final presentation
-        # cannot pay for work already acknowledged by a worker reply.
-        start, ack = calls[0]
+    if transport:
+        # The first request byte is a conservative lower bound on admission.
+        # SSH teardown and validation happen after receiving the whole reply.
+        start, ack, reply = transport
         require(points['admitted'] - points['admit'] <= ack - start
-                and points['cleaned'] - points['admit'] <= calls[-1][1] - start,
+                and points['cleaned'] - points['admit'] <= reply - start,
                 'worker interval outside SSH exchanges')
     if broken and feedback_budget is not None:
         require(points['diagnostic'] - points['admit'] <= feedback_budget,
@@ -316,15 +316,17 @@ def sample(edit, mode, header):
     # Each native invocation has its own elapsed-time origin.
     prefix = queue or 0
     measured_plan = None
-    calls = None
+    transport = None
     if plan is not None:
         captures = intervals(plan, 'plan', edit)
-        require(captures.keys() <= {'capture'} and all(plan.get(k, 0) == 0 for k in
-                ('inspections', 'sentBytes', 'receivedBytes', 'childCpuUs')), 'nonlocal plan observation')
+        offline = ('inspections', 'sentBytes', 'receivedBytes', 'childCpuUs')
+        require(captures.keys() <= {'capture'} and all(plan[k] == 0 for k in offline if k in plan),
+                'nonlocal plan observation')
         reads = captures.get('capture', [])
         if not plan['truncated'] and len(reads) == 2:
             require(reads[0][1] <= reads[1][0], 'overlapping plan captures')
-            measured_plan = plan
+            if all(k in plan for k in offline):
+                measured_plan = plan
         prefix += plan['elapsedUs']
         require(elapsed is None or prefix < elapsed, 'missing time after plan')
     if native is not None:
@@ -338,6 +340,8 @@ def sample(edit, mode, header):
         require(elapsed is None or prefix + native['elapsedUs'] <= elapsed, 'missing native execution time')
         if not native['truncated']:
             calls = exchanges(spans, integer(native['inspections'], True))
+            sent = spans['transfer'][0][0]
+            transport = sent, spans['ack'][0][1], spans['reply'][-1][1]
             require(len(spans.get('diagnostic', [])) == int(broken), 'missing or repeated native diagnostic')
             metrics['pollDelayUs'] = union(spans.get('poll_delay', []))
             metrics['sshUs'] = union(calls)
@@ -346,13 +350,13 @@ def sample(edit, mode, header):
             if broken:
                 emitted, flushed = spans['diagnostic'][0]
                 following = spans['inspect'][1:] + spans['delivery']
-                observed = next((end for i, (_, end) in enumerate(spans['inspect'])
-                                 if spans['remember'][i + 1][1] <= emitted <= flushed <= following[i][0]), None)
+                observed = next((end for i, (_, end) in enumerate(spans['reply'])
+                                  if spans['remember'][i + 1][1] <= emitted <= flushed <= following[i][0]), None)
                 require(observed is not None and (diagnostic is None or diagnostic >= prefix + emitted),
                         'invalid native feedback time')
                 # Admission through diagnostic must fit inside submit through
                 # the inspection that supplied it, regardless of reviewer delay.
-                feedback_budget = observed - calls[0][0]
+                feedback_budget = observed - sent
         metrics['inspections'] = integer(native['inspections'], True)
         metrics['transferBytes'] = integer(native['sentBytes'], True) + integer(native['receivedBytes'], True)
         if plan and all(t.get(k) is not None for t in (native, plan)
@@ -365,7 +369,7 @@ def sample(edit, mode, header):
             if 'maxRssBytes' in metrics:
                 require(metrics['maxRssBytes'] >= max(integer(t['maxRssBytes'], True) for t in (plan, native)),
                         'laptop RSS excludes native work')
-    metrics.update(worker_times(edit, broken, feedback_budget, calls))
+    metrics.update(worker_times(edit, broken, feedback_budget, transport))
     return metrics
 
 
@@ -456,7 +460,15 @@ def warm_cargo_overlaps(rows):
         points = [r['execute']['pointsUs'] for r in pair]
         prior = max(p['cleaned'] for p in points)
         if index >= 2 and len(pair) == 2:
-            count += max(p['cargo'] for p in points) < min(p['cargoFinished'] for p in points)
+            overlap = min(p['cargoFinished'] for p in points) - max(p['cargo'] for p in points)
+            if overlap > 0:
+                # Both compilers must fit inside their respective requests
+                # after FIFO. Compare durations on the two independent clocks.
+                if all(r.get(k) is not None for r in pair for k in ('startUs', 'completionUs', 'queueUs')):
+                    start = max(r['startUs'] + r['queueUs'] for r in pair)
+                    end = min(r['startUs'] + r['completionUs'] for r in pair)
+                    require(overlap <= end - start, 'Cargo overlap exceeds concurrent request time')
+                count += 1
     return count
 
 

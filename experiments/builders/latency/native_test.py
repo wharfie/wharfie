@@ -85,7 +85,8 @@ def trial(mode):
                                         cpuUs=10, maxRssBytes=100, check=receipt, certified=True, stale=False,
                                         outcome='compile-error' if broken else 'success', state='complete',
                                         releases=1, exitCode=code, native=client,
-                                        plan=dict(**trace, operation='plan', sourceDigest=source, elapsedUs=2000, childCpuUs=0,
+                                        plan=dict(**trace, operation='plan', sourceDigest=source, elapsedUs=2000,
+                                                  inspections=0, sentBytes=0, receivedBytes=0, childCpuUs=0,
                                                   spans=[['capture', 1, 10], ['capture', 20, 30]],
                                                   requestDigest=ids['requestDigest']),
                                         admit=admit, execute=execution))
@@ -208,6 +209,13 @@ class RegisteredTrials(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'worker edits out of order'):
             self.report()
 
+    def test_worker_overlap_cannot_exceed_the_shared_dispatcher_window(self):
+        # Each eight-second check fits alone, but only 1.5 seconds of the
+        # two ten-second requests overlap. Both traces claim all eight.
+        self.cold['edits'][5]['startUs'] += 8_500_000
+        with self.assertRaisesRegex(ValueError, 'Cargo overlap'):
+            self.report()
+
     def test_each_inspection_contributes_one_reply_inside_its_exchange(self):
         trace = self.cold['edits'][4]['native']
         replies = [s for s in trace['spans'] if s[0] == 'reply']
@@ -241,6 +249,25 @@ class RegisteredTrials(unittest.TestCase):
         points['diagnostic'] = row['admit']['pointsUs']['admit'] + 4_500_000
         with self.assertRaisesRegex(ValueError, 'predates worker diagnostic'):
             self.report()
+
+    def test_received_replies_cannot_borrow_time_from_ssh_exit(self):
+        for index, phase, end, error in [(6, 'ack', 13, 'outside SSH'),
+                                         (6, 'reply', 1_000_000, 'outside SSH'),
+                                         (4, 'reply', 1_000_000, 'predates worker diagnostic')]:
+            trace = self.cold['edits'][index]['native']
+            spans = deepcopy(trace['spans'])
+            next(s for s in spans if s[0] == phase)[2] = end
+            next(s for s in spans if s[0] == 'ssh_exit' and s[1] >= end)[1] = end
+            with self.subTest(index=index, phase=phase), patch.dict(trace, spans=spans), \
+                    self.assertRaisesRegex(ValueError, error):
+                self.report()
+
+    def test_missing_offline_counters_are_not_observed_zeros(self):
+        plan = self.cold['edits'][4]['plan']
+        for key in ('inspections', 'sentBytes', 'receivedBytes'):
+            with self.subTest(key=key), patch.dict(plan):
+                del plan[key]
+                self.assertEqual(self.report()['qualification'], 'pending')
 
     def test_presentation_delay_cannot_hide_work_after_the_final_inspection(self):
         row = self.cold['edits'][6]  # fix, single final inspection

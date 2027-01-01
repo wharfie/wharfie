@@ -127,7 +127,8 @@ The joined trial hash uses the same encoding (UTF-8, no trailing LF).
 These are correlation checks, not an alternative to pinned live verification.
 Direct reports recheck the same allowed timing fields, labels and worker
 clock IDs. One ordered request cannot identify two different manifests.
-An offline preview has no SSH traffic, inspections or child CPU.
+An offline preview must report explicit zeros for SSH traffic, inspections
+and child CPU. Missing counters leave qualification pending.
 
 ```sh
 n=experiments/builders/latency/native.py
@@ -148,17 +149,18 @@ Native `captureStageUs` is the union of capture and staging. `submitUs` and `ins
 contain SSH startup, authentication through greeting, packet, transfer,
 acknowledgement or reply, exit and validation. The reply can overlap most
 of the worker's execution. Each complete exchange must include its own
-ordered phases and subsequent reconciliation. Admission must fit inside
-submit, and admission through cleanup must fit between submit start and
-the last inspection's return. The worker's time from
-admission to diagnostic must fit within the native interval from submit
-through the inspection that returned that diagnostic. `outsideNativeUs`
+ordered phases and subsequent reconciliation. Measure the worker's available
+time from the start of request transfer through receipt of the corresponding
+reply: acknowledgement for admission, first diagnostic-bearing reply for
+feedback and final inspection reply for cleanup. SSH exit and validation
+cannot account for work already reported in the reply. `outsideNativeUs`
 includes the queue and time outside the two instrumented invocations.
 Protocol bytes exclude SSH framing.
 
 Worker points use a single Linux boot. Both cleanups must precede the
 next edit's first admission. `warmCargoOverlaps` counts warm
 edit indices where both workers' Cargo intervals overlap on that clock.
+The overlap cannot exceed the time both requests were active after FIFO.
 At least one such observation per mode is required for qualification;
 overlapping reviewer waits alone can hide entirely serial execution.
 The separate installed fault proof checks live compiler processes.
