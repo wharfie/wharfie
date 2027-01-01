@@ -1313,6 +1313,97 @@ fn each_wrong_writer_binding_is_refused_before_the_live_delivery_settles() -> Re
 
 #[test]
 #[ignore = "requires the hosted native witness"]
+fn takeover_rechecks_the_completed_capture_when_its_timer_overflowed() -> Result<()> {
+    let t = Trial::new()?;
+    let root = t.root("overflow")?;
+    t.start(&root)?;
+    let ready = t.read(&root)?;
+    let cut = |boundary| key(&ready["runs"][0], "stale-owner-01", boundary, 2);
+    let cuts = [
+        cut("reporter-ready"),
+        cut("stale-rejected"),
+        cut("capture-before-cleanup"),
+    ];
+    let at = 9_007_199_254_740_991_u64 - 1999;
+    let (mut socket, peer) = arm(Some(at - 1), &cuts)?;
+    let owner = t.worker(&root, None, Some(&peer))?;
+    drop(peer);
+    ensure!(receive(&mut socket)?["hit"] == cuts[0]);
+    let started = t.read(&root)?;
+    assert_eq!(started["runs"][0]["head"], 3);
+    let stale = json!({"clockUnixMs":at,"inject":"stale-fence"});
+    send(&mut socket, &stale)?;
+    ensure!(receive(&mut socket)?["hit"] == cuts[1]);
+    ensure!(t.read(&root)? == started, "stale report changed the run");
+    send(&mut socket, &json!({"clockUnixMs":at}))?;
+    let ack = receive(&mut socket)?;
+    ensure!(ack["hit"] == cuts[2] && ack["nowUnixMs"] == at);
+    let size = ack["bytes"].as_u64().context("missing capture")?;
+    ensure!((1..=2097160).contains(&size));
+    let mut bytes = vec![0; size as usize];
+    socket.read_exact(&mut bytes)?;
+    ensure!(ack["sha256"] == sha(&bytes));
+    drop(owner);
+
+    let failed = t.read(&root)?;
+    let run = &failed["runs"][0];
+    let result = json!({"bytes":6,"path":t.input,"sha256":sha(b"alpha\n")});
+    assert_eq!(run["head"], 4);
+    assert_eq!(run["events"][3]["type"], "COMPLETED");
+    assert_eq!(run["events"][3]["observedAtUnixMs"], at);
+    ensure!(run["events"][3]["body"]["value"] == result);
+    assert_eq!(run["events"][3]["body"].get("timer"), Some(&Value::Null));
+    assert_eq!(run["invocations"].as_array().unwrap().len(), 1);
+    assert!(run["timer"].is_null());
+    assert_eq!(failed["work"], json!([]));
+    assert_eq!(failed["holds"], json!([]));
+    t.verify(&root, run, &bytes, Some(result))?;
+    let output = t.output(&root)?;
+    assert_eq!(output["snapshot"]["status"], "FAILED");
+    ensure!(output["outputs"] == run["outputs"]);
+    assert_eq!(output["terminal"]["error"]["details"]["stepId"], "wait");
+
+    let entries = t.stage.path().join("witness/entries");
+    let before = fs::read(&entries)?;
+    for trial in [
+        "missing-output",
+        "missing-protocol",
+        "changed-exit",
+        "changed-settlement",
+        "extra-work",
+    ] {
+        let copy = t.root(trial)?;
+        let dir = copy.join("portable-rust");
+        mkdir(&dir)?;
+        mkdir(&dir.join("attempts"))?;
+        for file in ["binding", "ledger"] {
+            fs::copy(root.join("portable-rust").join(file), dir.join(file))?;
+        }
+        ensure!(t.read(&copy)? == failed, "invalid copy: {trial}");
+        let probe = t
+            .command(&copy, Path::new(PROBE))
+            .args(["mutate", trial])
+            .output()?;
+        ensure!(probe.status.success(), "failed mutation: {trial}");
+        let changed = fs::read(dir.join("ledger"))?;
+        let args = ["output", "--name", "run", CONFIRM, "--json"];
+        refused(&mut t.engine(&copy, &args), 6, "INTEGRITY")?;
+        refused(&mut t.submit(&copy, "run"), 6, "INTEGRITY")?;
+        let args = ["worker", "--slots", "1", "--takeover", "2", "--json"];
+        refused(&mut t.engine(&copy, &args), 6, "INTEGRITY")?;
+        ensure!(fs::read(dir.join("ledger"))? == changed, "wrote {trial}");
+    }
+
+    let replacement = t.worker(&root, Some(2), None)?;
+    t.drain(&root, replacement, 3)?;
+    ensure!(t.read(&root)?["runs"] == failed["runs"]);
+    ensure!(t.output(&root)? == output);
+    ensure!(fs::read(entries)? == before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
 fn takeover_requires_the_pause_and_a_fire_on_the_first_turn() -> Result<()> {
     let t = Trial::new()?;
     let root = t.root("missed-fire")?;

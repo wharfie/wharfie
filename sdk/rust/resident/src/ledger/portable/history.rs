@@ -64,8 +64,8 @@ fn push(data: &mut Value, table: &str, row: Value) -> Result<()> {
 
 impl History {
     pub(super) fn new(name: &str, request: Request, descriptor: &Descriptor) -> Result<Self> {
-        // Portable declarations allow the full safe-integer range. The
-        // actual schedule sum is checked at activation by Run::apply.
+        // Portable delays allow the full safe-integer range. The sum
+        // depends on the event that activates the timer.
         let run = Run::validated(name, request, &descriptor.id.app_id, codec::MAX)?;
         let request = &run.request;
         let workflow = request.workflow_id.as_deref().context("missing workflow")?;
@@ -125,6 +125,7 @@ impl History {
             Phase::Waiting { .. } => "TIMER_WAITING",
             Phase::Uncertain => "ACTIVITY_UNCERTAIN",
             Phase::Completed => "COMPLETED",
+            Phase::Failed { .. } if invocation == "COMPLETED" => "ACTIVITY_SUCCESSOR_FAILED",
             Phase::Failed { .. } if self.terminal["type"] == "protocol-failed" => "PROTOCOL_FAILED",
             Phase::Failed { .. } => "FAILED",
             _ => bail!("invalid portable disposition"),
@@ -189,6 +190,26 @@ impl History {
             _ => bail!("unsupported step"),
         }
         Ok(Value::Null)
+    }
+
+    fn activity_successor(&mut self, index: usize, generation: u32, now: u64) -> Result<Value> {
+        let run = &mut self.run;
+        // Only the checked event time and declared delay can decide overflow.
+        // All other activation and storage failures abort the transaction.
+        if let Some(Step::Timer { id, delay_ms, .. }) = run.step()
+            && *delay_ms > codec::MAX - now
+        {
+            let error = json!({"name":"WorkflowError","code":"workflow-activity-successor-failed",
+                "message":"Cannot materialize successor.","details":{"stepId":id}});
+            // Run::finish_step advanced past the verified output and reset
+            // the generation. Keep that output at its settled activation.
+            run.cursor = index;
+            run.generation = generation;
+            self.terminal = json!({"type":"failed","error":error});
+            run.phase = Phase::Failed { error };
+            return Ok(Value::Null);
+        }
+        self.activate(now)
     }
 
     pub fn start(&self) -> Result<Value> {
@@ -353,7 +374,7 @@ impl History {
                         "outputs",
                         json!({"stepId":id,"stepIndex":step_index,"value":value}),
                     )?;
-                    body["timer"] = self.activate(now)?;
+                    body["timer"] = self.activity_successor(step_index, generation, now)?;
                 }
                 (status, body)
             }
