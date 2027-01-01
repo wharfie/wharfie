@@ -25,6 +25,8 @@ python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_continuity.py
 python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
+python3 -B conformance/v1/driver/test_publication.py "$RUNNER_TEMP/handler"
+python3 -B conformance/v1/driver/test_probes.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler"
 ```
 
@@ -33,6 +35,9 @@ case-bundle files against the reviewed SHA-256
 `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
 The [schedule controls](CUTS.md) check guard exit, capture retention,
 timer observations and both first-use lock orders before the peer run.
+Allow 25 minutes for the entire hosted job including the serial process
+tests, both one-minute watchdog exercises and artifact upload. Each trial
+retains its own deadline.
 
 ## Replay a result
 
@@ -106,11 +111,12 @@ output refusal on that copy. `oracle.py` folds the unsorted committed prefix and
 exact shape and every stored projection, including work, holds, starts and
 settlement. `continuity.py` checks each admitted read against the last,
 including both sides of stable public commands and transitions during
-progress. `processes.py` stops the prepared guard at the syscall that
-creates the activity. The worker must already have flushed its acquisition
-line and committed STARTED. The guard waits for an independent read while
-the worker stays runnable; concurrent store writes fail the proof. Repeat
-the read at exec before the initializer can run. Match the guard PID through
+progress. `processes.py` observes [permission to launch](LAUNCH.md)
+on the prepared guard's channel. The worker must already have flushed its
+acquisition line and committed STARTED. Check that decision at permission,
+then again with the guard stopped at creation and the handler stopped
+at exec. The worker stays runnable during the reads; concurrent store
+writes fail the proof. Match the guard PID through
 delivery, and check the group is gone at guard exit, before reparenting.
 An orphan reaped by the judge cannot satisfy this check.
 
@@ -122,10 +128,13 @@ directly against the independent recipe. Both `effect-request` and
 After activity exec the effect probes audit outbound calls and write
 destinations, including previously opened fds and aliases. Local socket
 traffic requires an observed socketpair and the opposite endpoint in the
-other supervisor process. Check worker store writes against destinations
-observed during admission to execution. Pin the guard's private transcript
-through unlink and compare it with actual wire bytes. A second private
-record, even one immediately discarded, fails. The engine-specific
+other supervisor process. Pin the guard's private transcript through
+unlink and compare it with actual wire bytes. A separate exit receipt
+must contain exactly the permitted facts. Check worker writes against
+the declared layout; verify the contents of atomic replacement files
+regardless of their temporary names. Inspect the stored records separately
+at abandonment and after drain, including records omitted by a reader.
+The engine-specific
 held-open shutdown check is separate from these natural exits.
 For pipe stdout an `O_PATH` handle pins the inode without keeping a
 reader or writer open. After group exit the observer checks for residual
