@@ -1,5 +1,6 @@
 """Hosted consistency checks on the local candidate. No engine or SDK."""
 
+import os
 import re
 import subprocess
 from hashlib import sha256
@@ -59,7 +60,13 @@ def inventory():
         require(f"local/{name}.md" in paths, "membership")
     print(f"{len(rows)} blocker pairs (/accept + /reject); fixture controls only")
     print(f"Case bundle SHA-256 ({len(first)} files): {CASE_BUNDLE_SHA256}")
-    print(f"Local SHA-256 ({len(bundle)} files): {digest(bundle)}")
+    local_digest = digest(bundle)
+    print(f"Local SHA-256 ({len(bundle)} files): {local_digest}")
+    # The workflow is outside the measured union. Print the measurement
+    # before comparison so a changed draft can be pinned from hosted logs.
+    if "LOCAL_FIXTURE_SHA256" in os.environ:
+        require(len(bundle) == 63 and local_digest == os.environ["LOCAL_FIXTURE_SHA256"], "local-pin")
+        print("PASS: 63-file local fixture pin")
     return registry["engines"], parent, decode((M1 / parent["trialMatrix"]).read_bytes())
 
 
