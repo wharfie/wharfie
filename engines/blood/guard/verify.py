@@ -108,6 +108,15 @@ def controls(program):
     exhausted = padded[:8*(MIB+4)] + frame(canonical(logs[8]).ljust(MIB))
     check("raw-no-terminal-space", [], stream=exhausted)
     check("raw-overflow", [], stream=exhausted+frame(canonical(dict(term, sequence=10))))
+    for sequence in (10, 100, 257):
+        rows = logs[:sequence-1]
+        smallest = dict(term, sequence=sequence, result=0)
+        prefix = padded[:8*(MIB+4)] + b"".join(frame(canonical(row)) for row in rows[8:-1])
+        available = 9*MIB - (len(prefix)-4*(sequence-2)) - len(canonical(smallest))
+        body = canonical(rows[-1]).ljust(available)
+        check(f"minimum-{sequence}", rows+[smallest], 0,
+              stream=prefix+frame(body)+frame(canonical(smallest)))
+        check(f"one-short-{sequence}", [], stream=prefix+frame(body+b" ")+frame(canonical(smallest)))
     print(f"private readback: {calls} checks; full 8 MiB canonical log and 9 MiB raw boundaries", flush=True)
 
 

@@ -6,6 +6,7 @@ namespace guard
 pub extern service Os {
     fn open(dir: i32, path: [u8], flags: i32, mode: u32) -> i32 = "wf_guard_open"
     fn mkdir(dir: i32, path: [u8], mode: u32) -> i32 = "wf_guard_mkdir"
+    fn rename(dir: i32, src: [u8], dst: [u8], flags: u32) -> i32 = "wf_guard_rename"
     fn unlink(dir: i32, path: [u8], flags: i32) -> i32 = "wf_guard_unlink"
     fn stream(fd: i32) -> Option<Stream> = "fdopendir"
     fn next(d: Stream, mut error: i32) -> Option<std.ffi.CStr> = "wf_guard_next"
@@ -54,6 +55,8 @@ priv const SIGNAL_WINDOW: i64 = 500 * MS
 priv const STALL: i64 = 5000 * MS
 priv const CLEANUP: i64 = 5000 * MS
 priv const DIRECTORY: i32 = 0xb0000 // RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC
+priv const REFERENCE: i32 = 0x2a0000 // PATH | NOFOLLOW | CLOEXEC
+priv const NOREPLACE: u32 = 1
 priv const PEEK: i32 = 16777221 // WNOWAIT | WNOHANG | WEXITED
 priv const ADD_SEALS: i32 = 1033
 priv const GET_SEALS: i32 = 1034
@@ -139,20 +142,34 @@ priv fn same_inode(fd: i32, other: i32, mode: u32) -> bool needs { stage.Files }
     a.dev == b.dev && a.ino == b.ino
 }
 
+priv fn private_name() -> str needs { Os } fails { stage.Error } {
+    let random: Vec<u8> = Vec.filled(16, 0)
+    if Os.random(mut random) != 16 { fail io() }
+    std.enc.hex_str(random)
+}
+
+priv fn absent(parent: i32, name: str) -> bool needs { Os } {
+    let current = Os.open(parent, "$name\u{0}", REFERENCE, 0)
+    close(current)
+    current == -2
+}
+
+priv fn directory_matches(parent: i32, name: str, dir: i32) -> bool needs { Os, stage.Files } {
+    let current = Os.open(parent, "$name\u{0}", REFERENCE, 0)
+    defer { close(current) }
+    same_inode(dir, current, 0x41c0)
+}
+
 // A held descriptor alone does not establish a linked, private source.
 priv fn linked(parent: i32, name: str, dir: i32, frames: i32) -> bool needs { Os, stage.Files } {
-    let current = Os.open(parent, "$name\u{0}", DIRECTORY, 0)
-    defer { close(current) }
-    if !same_inode(dir, current, 0x41c0) { return false }
-    let file = stage.Files.lookup(current, c"frames")
+    if !directory_matches(parent, name, dir) { return false }
+    let file = stage.Files.lookup(dir, c"frames")
     defer { close(file) }
     same_inode(frames, file, 0x8180)
 }
 
 priv fn scratch_matches(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
-    let current = Os.open(dir, "scratch\u{0}", DIRECTORY, 0)
-    defer { close(current) }
-    same_inode(scratch, current, 0x41c0)
+    directory_matches(dir, "scratch", scratch)
 }
 
 priv fn fresh(dir: i32, scratch: i32, end: i64) -> bool needs { Os, stage.Files } {
@@ -162,16 +179,25 @@ priv fn fresh(dir: i32, scratch: i32, end: i64) -> bool needs { Os, stage.Files 
 }
 
 priv fn scratch_gone(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
-    let current = Os.open(dir, "scratch\u{0}", DIRECTORY, 0)
-    defer { close(current) }
-    current == -2 && unlinked(scratch)
+    unlinked(scratch) && absent(dir, "scratch")
 }
 
-// rmdir alone cannot establish which directory was removed. Keep the
-// original open until both its link count and the old name are checked.
-priv fn remove_scratch(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
-    scratch_matches(dir, scratch) && Os.unlink(dir, "scratch\u{0}", 512) == 0 &&
-        scratch_gone(dir, scratch)
+// Never rmdir the published name. Atomically take whatever occupies it
+// into our private namespace, then prove identity before touching contents.
+// Neither detachment nor best-effort restoration can clobber a new entry.
+priv fn remove_scratch(dir: i32, scratch: i32, budget: u64, end: i64) -> bool needs { Os, stage.Files } {
+    let name = private_name() ?? return false
+    let hidden = "$name\u{0}"
+    if !scratch_matches(dir, scratch) || !before(end) ||
+        Os.rename(dir, "scratch\u{0}", hidden, NOREPLACE) != 0 { return false }
+    let left = budget
+    if !directory_matches(dir, name, scratch) || !absent(dir, "scratch") ||
+        !empty(scratch, 32, mut left, end) || !directory_matches(dir, name, scratch) ||
+        !absent(dir, "scratch") || !before(end) || Os.unlink(dir, hidden, 512) != 0 {
+        let _ = Os.rename(dir, hidden, "scratch\u{0}", NOREPLACE)
+        return false
+    }
+    absent(dir, name) && scratch_gone(dir, scratch)
 }
 
 // Only allow removals after observed group exit. Never follow an

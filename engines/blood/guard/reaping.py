@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cuts import hold, killed
 from live import (EntryAudit, canonical, compose, config, evidence, frame, journal,
                   launch, make_start, ordinary, require, sample, trial, variant)
-from processes import group_gone, until
+from processes import EVENT_EXIT, group_gone, until
 
 
 def wait_past(obs, when):
@@ -122,30 +122,59 @@ def pending(options, dead):
               "scratch retained, unconfirmed", flush=True)
 
 
-def many(options):
-    # Even with no idle turns, one accepted direct signal and one physical
-    # wait for each of these children need more than 256 sweep iterations.
+def many(options, hold_first):
+    # A real ptrace exit stop can keep a successfully signalled helper
+    # pending in /proc/.../children until the tracer continues it.
     with trial(options, "many-adoptions") as (t, files):
         obs = t.observer
         start = make_start(t.ids, t.path)
         signals, waits = [], []
+        first, held, completed = [], [], []
+        event = obs.event
+
+        def defer_exit(pid, status):
+            if first == [pid] and status >> 16 == EVENT_EXIT:
+                held.append((pid, status))
+                return
+            event(pid, status)
 
         def audit(pid, number, args):
             if pid != cmd.release.guard:
                 return
             target = ctypes.c_int(args[0]).value
             if number == 61 and target == -1:
-                return lambda rc: waits.append(rc)
+                def waited(rc):
+                    waits.append(rc)
+                    if rc > 0:
+                        status = int.from_bytes(sample(pid, args[1], 4), sys.byteorder)
+                        require((rc, 0) in signals or rc == obs.apps[0].pid, "wait-before-signal")
+                        completed.append((rc, status))
+                return waited
             if number == 62 and target > 0 and args[1] == 9:
                 child(target, pid)
+                if not first:
+                    first.append(target)
                 return lambda rc: signals.append((target, rc))
 
         cmd = launch(t, start, audit=EntryAudit((61, 62), audit), argv=["ordinary"])
+        if hold_first:
+            obs.event = defer_exit
+            try:
+                obs.wait(lambda: held and len(completed) >= 129, until(), "starved-siblings")
+                require(len(held) == 1 and len(signals) == 129 and first[0] not in dict(completed)
+                        and -10 not in waits and cmd.release.guard in obs.live, "first-not-pending")
+                child(first[0], cmd.release.guard)
+            finally:
+                obs.event = event
+                for entry in held:
+                    event(*entry)
         require(blocked(cmd)[:5] == [0, 0, 0, 0, True], "unexpected-owner-adoption")
         app, = obs.apps
         helpers = {p for p, parent in obs.parents.items() if parent == app.pid}
         require(len(helpers) == len(signals) == 129 and set(signals) == {(p, 0) for p in helpers}
-                and [n for n in waits if n > 0] == [app.pid]+[p for p, _ in signals]
+                and len(completed) == 130 and completed[0] == (app.pid, 0)
+                and set(completed[1:]) == {(p, 9) for p in helpers}
+                and (not hold_first or completed[-1] == (first[0], 9))
                 and waits[-1] == -10 and not obs.adopted
                 and all(obs.exits[p] == -9 and not Path(f"/proc/{p}").exists() for p in helpers),
                 "physical-sweep")
@@ -163,7 +192,7 @@ def many(options):
                 and int(facts["groupAt"]) < int(facts["shutdownBy"])
                 and not any(facts[k] for k in ("eligible", "group", "ended", "cleaned")),
                 "many-sweep")
-        print("failed group KILL: 129 direct signals and 129 adopted KILL waits by the guard, "
+        print(f"failed group KILL (first held={hold_first}): 129 direct signals and 129 adopted KILL waits, "
               "then ECHILD within the original budget; no observer adoption", flush=True)
 
 
@@ -375,7 +404,8 @@ if __name__ == "__main__":
     delayed(config(root, "probe", "late"), "late-exit")
     delayed_transfer(config(root, "transfer", "late"))
     late_tail(regular)
-    many(config(root, "signal", "children"))
+    for hold_first in [False, True]:
+        many(config(root, "signal", "children"), hold_first)
     adopted(regular, "guard-death")
     short = config(root, "wait")
     delayed(short, "late-guard")

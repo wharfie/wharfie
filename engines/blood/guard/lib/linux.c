@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
@@ -27,6 +28,11 @@ int wf_guard_open(int dir, const char *s, size_t n, int flags, unsigned mode) {
 
 int wf_guard_mkdir(int dir, const char *s, size_t n, unsigned mode) {
     return cstr(s, n) ? mkdirat(dir, s, mode) : -EINVAL;
+}
+
+int wf_guard_rename(int dir, const char *src, size_t n, const char *dst, size_t m, unsigned flags) {
+    if (!cstr(src, n) || !cstr(dst, m)) return -EINVAL;
+    return renameat2(dir, src, dir, dst, flags) < 0 ? -errno : 0;
 }
 
 int wf_guard_unlink(int dir, const char *s, size_t n, int flags) {
@@ -98,6 +104,7 @@ int wf_guard_signal(int pid, int sig) { return kill(pid, sig) < 0 ? -errno : 0; 
 
 int wf_guard_wait(int pid, int *status, int options) {
     int rc = waitpid(pid, status, options);
+    if (rc > 0 && !WIFEXITED(*status) && !WIFSIGNALED(*status)) return 0;
     return rc < 0 ? -errno : rc;
 }
 

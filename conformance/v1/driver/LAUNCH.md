@@ -23,10 +23,14 @@ creation syscall to proceed.
   The guard rechecks the stage and replies `01`. Even here it cannot launch.
   After receiving that ready byte the Rust worker samples `CLOCK_MONOTONIC`
   and sends **one eight-byte big-endian nanosecond grant**. This authorizes
-  creation. The guard acknowledges spawn separately. Only then can the
-  worker send `01` for delivery. Instrumented builds also exchange `01` at
-  two delivered bytes. Neither exchange restarts the clock. Check the
-  staged attempt ID and match its frame digest to the witness journal.
+  creation. After the fork event the guard acknowledges spawn with `01`.
+  Require the worker to read that byte before permitting delivery. At the
+  first `released` hit write the worker must have read the acknowledgement
+  and issued **zero** delivery permissions. At the first `mid-header` hit
+  write require exactly one successful `01` permission and the worker's
+  receipt of the guard's `01` reply for two delivered bytes. A queued
+  reply or a read between fragments of the hit is too late. Neither
+  exchange restarts the clock.
 * The Blood guard (`4d0610de`) re-execs as `wharfie:activity-guard`.
   `BloodChannel` pins the empty start memfd on fd 7 and identifies both
   pipes by inode. The guard writes `R` on fd 9. The worker receives it,
@@ -41,9 +45,16 @@ creation syscall to proceed.
 At the first authorization write require the flushed acquisition receipt
 and request an independent STARTED read. Let the worker run while the
 reader finishes. Reject overlapping publication or worker mutation through
-exec. Repeat the read with the guard stopped at creation and the app
-stopped at exec. Preparation challenges can occur under a writer lock;
-they never trigger a reader.
+exec. Before allowing creation on either staged channel, decode the whole
+frame. Replace `fencingToken` with `fenceDigest` computed from its actual
+1..512 UTF-8 bytes; reject an existing `fenceDigest`. Hash the canonical
+body and compare with the [committed start](../observations.md#start-and-terminal-bindings)
+independently reconstructed by `History` from the attempt, claim, IDs,
+selected input and caller. This includes cuts with zero or two delivered
+bytes. For full deliveries also match the exact framed bytes against the
+witness journal. Repeat the STARTED read with the guard stopped at creation
+and the app stopped at exec. Preparation challenges can occur under a
+writer lock; they never trigger a reader.
 
 `worker.releases` gains a record at the first authorization write, even
 before an app exists. A held cut can compare this count with the prior
@@ -62,6 +73,19 @@ checks the guard image instead of opening a ledger. Require the entire
 sealed body to match that fixture. This proves physical handoff only.
 Worker commands always require the independent STARTED read. Unknown
 handoffs fail closed.
+
+## Owner loss during a socket read
+
+In Rust `a345a4b2`, `Prepared::attempt` calls `finish` to wait for guard
+exit before `finished` reads the 32-byte seal and EOF. The `socket-plain`
+peer starts that read immediately after one delivery permission. Killing
+its worker at held entry can therefore leave a read with no syscall-exit
+stop. Only on observed SIGKILL of the reading task, with no control channel,
+one accepted permission, an executed app and no guard reply yet attempted,
+may the observer retire that single pending receive. It credits no bytes
+or acknowledgement. A write, required receipt, EOF check following seal
+traffic or combined callback still needs its own return stop. The held
+entry, exact input, final EOF, group reap and no-retry checks still apply.
 
 ## Independent bounds
 

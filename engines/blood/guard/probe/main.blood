@@ -18,7 +18,10 @@ priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio, std.
     let h = guard.prepare(app, spool, settings) ?? return 7
     defer { let _ = guard.cleanup(mut h) }
     hit(trial, "prepared")?
-    if trial == "abort" { return 12 }
+    if trial == "abort" {
+        if !guard.cleanup(mut h) { return 9 }
+        return 12
+    }
     try {
         guard.check(h)?
         hit(trial, "claimed")?
