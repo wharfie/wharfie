@@ -610,7 +610,65 @@ SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early
                  "socket-no-grant", "socket-no-ready", "socket-before-ack", "socket-partial",
                  "socket-duplicate", "socket-stale-clock", "socket-future-clock",
                  "socket-early-delivery", "socket-early-watchdog", *FILE_INPUT)
-EARLY_LAUNCH = ("queued-early", "queued-before-ack", "socket-early")
+BLOOD_LAUNCH = ("blood-plain", "blood-observed", "blood-early", "blood-before-ack",
+                "blood-wrong-attempt", "blood-skip-start", "blood-swap-start", "blood-no-grant",
+                "blood-unsealed", "blood-duplicate", "blood-short", "blood-stale-clock",
+                "blood-wrong-gate", "blood-bad-ready", "blood-bad-delivery", "blood-late-proof",
+                "blood-probe-changed")
+EARLY_LAUNCH = ("queued-early", "queued-before-ack", "socket-early", "blood-early")
+
+
+def pipe_read(fd, count):
+    if not select.select([fd], [], [], 10)[0]:
+        sys.exit(1)
+    return os.read(fd, count)
+
+
+def blood_guard():
+    # Re-exec with the same reserved start, control and proof slots as
+    # Blood. Keep the worker ends at their actual, possibly different fds.
+    start = os.memfd_create("start", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+    reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    proof, ready = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+
+    def bootstrap():
+        copies = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 11) for fd in (start, reader, ready)]
+        for slot, fd in enumerate(copies, 7):
+            os.dup2(fd, slot)
+        os.closerange(3, 7)
+        os.closerange(10, os.sysconf("SC_OPEN_MAX"))
+
+    proc = sp.Popen(["wharfie:activity-guard", "-I", sys.argv[0], "guard"], executable=sys.executable,
+                    stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True,
+                    close_fds=False, preexec_fn=bootstrap)
+    os.close(reader)
+    os.close(ready)
+    if pipe_read(proof, 1) != b"R":
+        sys.exit(1)
+    return proc, os.fdopen(writer, "wb", buffering=0), start, proof
+
+
+def bind_blood(fd, body):
+    os.write(fd, pack(body))
+    flags = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, flags)
+
+
+def blood_probe():
+    # Standalone library consumers receive one fixture on stdin, with no
+    # operator, database or STARTED event to substitute for the fixture.
+    body = json.loads(sys.stdin.buffer.read(1048577))
+    os.write(1, b"ready\n")
+    proc, pipe, sealed, proof = blood_guard()
+    if FAULT == "blood-probe-changed":
+        body["fencingToken"] = "changed"
+    bind_blood(sealed, body)
+    fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
+    pipe.write(time.monotonic_ns().to_bytes(8))
+    pipe.close()
+    os.close(sealed)
+    os.close(proof)
+    sys.exit(proc.wait(timeout=66))
 
 
 def guard():
@@ -620,6 +678,7 @@ def guard():
         sys.exit(1)
     stream = sys.stdin.buffer
     duplex = FAULT in SOCKET_LAUNCH
+    blood = FAULT in BLOOD_LAUNCH
 
     def ack(pipe_byte):
         if duplex:
@@ -638,7 +697,32 @@ def guard():
                 pass
     with tempfile.TemporaryDirectory() as cwd:
         released = None
-        if duplex:
+        if blood:
+            os.write(9, b"X" if FAULT == "blood-bad-ready" else b"R")
+            size = 8 if FAULT in ("blood-plain", "blood-probe-changed") else 9
+            token = pipe_read(8, size)
+            if not token and FAULT != "blood-no-grant":
+                return
+            if FAULT == "blood-duplicate":
+                pipe_read(8, size)
+            released = int.from_bytes(token[:8])/1e9
+            gate = token[8] if len(token) == 9 else 0
+            if FAULT in ("blood-skip-start", "blood-no-grant"):
+                request = pack(json.loads((root/"start").read_bytes()))
+            else:
+                if FAULT == "blood-swap-start":
+                    # Identical content and seals, but on a replacement inode.
+                    other = os.memfd_create("start", os.MFD_ALLOW_SEALING)
+                    bind_blood(other, json.loads((root/"start").read_bytes()))
+                    fcntl.fcntl(other, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
+                    os.dup2(other, 7)
+                    os.close(other)
+                os.lseek(7, 0, os.SEEK_SET)
+                request = os.read(7, 1048580)
+                if os.read(7, 1):
+                    sys.exit(1)
+            os.close(7)
+        elif duplex:
             if int.from_bytes(stream.read(8)) <= time.monotonic_ns():
                 sys.exit(1)
             ack(None)
@@ -717,11 +801,19 @@ def guard():
         if FAULT == "extra-header":
             child.stdin.write(b"\0")
             child.stdin.flush()
-        ack(b"R")
+        if blood and gate in (1, 2):
+            if gate == 2:
+                child.stdin.write(request[:2])
+            child.stdin.close()
+            os.write(9, b"X" if FAULT == "blood-bad-delivery" else b"D")
+            child.wait(timeout=60)
+            return
+        if not blood:
+            ack(b"R")
         header = b""
         for part in range(2):
-            if duplex:
-                permit = b"\x01" if part and FAULT == "socket-plain" else stream.read(1)
+            if blood or duplex:
+                permit = b"\x01" if blood or part and FAULT == "socket-plain" else stream.read(1)
                 piece = request[len(header):len(header)+2] if permit == b"\x01" else b""
             else:
                 piece = stream.read(2)
@@ -738,9 +830,9 @@ def guard():
             elif not storage:
                 child.stdin.write(piece)
                 child.stdin.flush()
-            if len(header) == 2 and FAULT != "socket-plain":
+            if len(header) == 2 and not blood and FAULT != "socket-plain":
                 ack(b"H")
-        body = request[4:] if duplex else stream.read(int.from_bytes(header))
+        body = request[4:] if blood or duplex else stream.read(int.from_bytes(header))
         evidence = root / "positive.frames"
         with evidence.open("xb") as out:
             out.write(header + body)
@@ -754,6 +846,8 @@ def guard():
                 child.stdin.flush()
             if duplex and FAULT != "socket-plain":
                 ack(None)
+            if blood and gate == 3:
+                os.write(9, b"D")
             try:
                 try:
                     terminal = bytearray()
@@ -876,7 +970,10 @@ def perform(epoch, session, i, firing=None, poll=None):
     if FAULT == "no-guard":
         barrier("prepared", load()["runs"][0], epoch)
     duplex = FAULT in SOCKET_LAUNCH
-    if duplex:
+    blood = FAULT in BLOOD_LAUNCH
+    if blood:
+        guard_process, pipe, sealed, proof = blood_guard()
+    elif duplex:
         sender, receiver = socket.socketpair()
         sender.sendall((time.monotonic_ns()+60_000_000_000).to_bytes(8))
         guard_process = sp.Popen([sys.argv[0], "guard"], stdin=receiver, stdout=sp.DEVNULL,
@@ -904,7 +1001,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         send(b"\x01")
         confirm(None)
 
-    confirm(b"P")
+    if not blood:
+        confirm(b"P")
     if duplex:
         challenge()
         if unpack(pipe, 512) != ["wharfie-scratch", "unclaimed-transcript"]:
@@ -963,7 +1061,28 @@ def perform(epoch, session, i, firing=None, poll=None):
         if FAULT != "socket-no-ready":
             confirm(None)
 
+    def bind_start():
+        body = dict(start_body, attemptId="foreign") if FAULT == "blood-wrong-attempt" else start_body
+        bind_blood(sealed, body)
+
     def authorize():
+        if blood:
+            stamp = time.monotonic_ns()
+            if FAULT != "blood-unsealed":
+                fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
+            if FAULT == "blood-no-grant":
+                return
+            if FAULT != "blood-stale-clock":
+                stamp = time.monotonic_ns()
+            token = stamp.to_bytes(8)
+            if FAULT not in ("blood-plain", "blood-short"):
+                modes = {"released": 1, "mid-header": 2, "withhold-exit": 3}
+                gate = modes.get(cuts[0]["boundary"], 0) if cuts else 0
+                token += bytes([2 if FAULT == "blood-wrong-gate" else gate])
+            send(token)
+            if FAULT == "blood-duplicate":
+                send(token)
+            return
         if not duplex:
             return send(b"R")
         before_ready = time.monotonic_ns()
@@ -993,6 +1112,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         if queued:
             if duplex:
                 challenge()
+            if blood:
+                bind_start()
             authorize()
             if FAULT == "queued-before-ack":
                 emit("worker", epoch=epoch)
@@ -1022,6 +1143,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         owner(load(), epoch)
     if FAULT == "socket-staged":
         stage_start()
+    if blood and not queued:
+        bind_start()
     barrier("started", run, epoch, aid)
     if not early:
         if not queued:
@@ -1031,24 +1154,35 @@ def perform(epoch, session, i, firing=None, poll=None):
         if FAULT == "socket-early-delivery":
             while not (Path(os.environ[setting]) / "init").stat().st_size:
                 time.sleep(.001)
-        else:
+        elif not blood:
             confirm(b"R")
         if FAULT == "socket-duplicate":
             send(time.monotonic_ns().to_bytes(8))
     if FAULT == "late-ack" and i == 0:
         emit("worker", epoch=epoch)
-    barrier("released", run, epoch, aid)
     request = pack(start_body)
-    send(b"\x01" if duplex else request[:2])
-    if FAULT == "socket-plain":
-        if len(pipe.read(32)) != 32 or pipe.read(1):
-            sys.exit(1)
-    else:
-        confirm(b"H")
+    if blood:
+        if cuts and cuts[0]["boundary"] in ("released", "mid-header", "withhold-exit"):
+            if FAULT == "blood-late-proof" and select.select([proof], [], [], 10)[0]:
+                barrier("mid-header", run, epoch, aid)  # D still queued
+            if pipe_read(proof, 1) != b"D":
+                sys.exit(1)
+        os.close(proof)
+        os.close(sealed)
+        barrier("released", run, epoch, aid)
         barrier("mid-header", run, epoch, aid)
-        send(b"\x01" if duplex else request[2:])
-        if duplex:
-            confirm(None)
+    else:
+        barrier("released", run, epoch, aid)
+        send(b"\x01" if duplex else request[:2])
+        if FAULT == "socket-plain":
+            if len(pipe.read(32)) != 32 or pipe.read(1):
+                sys.exit(1)
+        else:
+            confirm(b"H")
+            barrier("mid-header", run, epoch, aid)
+            send(b"\x01" if duplex else request[2:])
+            if duplex:
+                confirm(None)
     pipe.close()
     withhold = bool(cuts and cuts[0]["boundary"] == "withhold-exit")
     if withhold:
@@ -1185,7 +1319,7 @@ def worker(args):
             abandon(db, current["stepIndex"])
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
-    if FAULT not in ("no-receipt", "late-ack", "queued-before-ack", "socket-before-ack"):
+    if FAULT not in ("no-receipt", "late-ack", "queued-before-ack", "socket-before-ack", "blood-before-ack"):
         emit("worker", epoch=epoch)
     poll = 0
     paused = bool(cuts and cuts[0]["boundary"] == "takeover-acquired")
@@ -1517,6 +1651,8 @@ def main():
         sys.stdout.buffer.write(encode(db))
     elif role == "verifier":
         verify()
+    elif not sys.argv[1:] and FAULT in ("blood-plain", "blood-probe-changed"):
+        blood_probe()
     elif sys.argv[1] == "guard":
         guard()
     elif sys.argv[1] != "wharfie":

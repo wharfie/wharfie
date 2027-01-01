@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -18,8 +19,8 @@ from boundaries import admission, codec_inputs, inspect_stage, private_codec, ra
 from contract import TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
-from processes import Command, pipe_end, syscall_stop, unresolved, until
-from recovery import delayed_reporter, fire_cut, held, lost_delivery, preparation, stale_binding
+from processes import Command, EntryAudit, pipe_end, syscall_stop, unresolved, until
+from recovery import delayed_reporter, fire_cut, guard, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
 from schedules import first_worker, success, verdict, waiting
@@ -498,6 +499,120 @@ class Judge(unittest.TestCase):
             with self.subTest(cut=cut), peer(options, "socket-staged") as cfg, \
                     fresh(cfg, "lost-start-01", name, name="lost-start") as t:
                 lost_delivery(t, cut)
+
+    def test_blood_sealed_start_waits_for_the_control_pipe(self):
+        for fault in ("blood-plain", "blood-observed"):
+            with self.subTest(fault=fault), peer(options, fault, combined=True) as cfg, \
+                    fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                observed = fault == "blood-observed"
+                attempt = t.ids.attempt(0)
+                worker = t.acquire(cuts=[t.cut("started", 2, attempt)] if observed else [])
+                obs = t.observer
+                if observed:
+                    t.hit(worker)
+                    prepared = obs.prepared(worker)
+                    channel = obs.launchers[worker.proc.pid].channels[prepared]
+                    self.assertTrue(channel.ready and channel.bound)
+                    self.assertIsNone(channel.ready_ns)
+                    self.assertEqual(worker.releases, [])
+                    worker.resume()
+                t.progress("WAITING", until())
+                waiting(t, worker.epoch)
+                app, = obs.apps
+                grant, = worker.releases
+                self.assertIs(obs.release_info[app.pid], grant)
+                self.assertEqual((grant.attempt, grant.gate), (attempt, 0 if observed else None))
+                self.assertTrue(worker.ack <= grant.ready_ns/1e9 <= grant.grant_ns/1e9 <= grant.at
+                                <= grant.upper <= grant.received <= obs.creations[app.pid])
+                body = (t.root/"start").read_bytes()
+                self.assertEqual(grant.digest, sha(len(body).to_bytes(4)+body))
+                if observed:
+                    self.assertEqual((grant.guard, channel.consumed), (prepared, len(body)+4))
+                t.drain(worker)
+
+    def test_blood_one_shot_token_is_bound_to_the_sealed_frame_and_attempt(self):
+        for fault, rule in [("blood-early", "dispatch-start"), ("blood-before-ack", "dispatch-before-ack"),
+                            ("blood-bad-ready", "guard-ready"),
+                            ("blood-wrong-attempt", "guard-start"), ("blood-skip-start", "guard-start"),
+                            ("blood-swap-start", "guard-seal"),
+                            ("blood-no-grant", "dispatch-unobserved"), ("blood-unsealed", "guard-seal"),
+                            ("blood-duplicate", "duplicate-release"), ("blood-short", "partial-release"),
+                            ("blood-stale-clock", "grant-clock"), ("blood-wrong-gate", "guard-gate")]:
+            with self.subTest(fault=fault), peer(options, fault, combined=True) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(cfg, "timer-replay-01", "due") as t:
+                        t.admit()
+                        t.acquire()
+                        t.progress("WAITING", until())
+                self.assertFalse(t.observer.apps)
+
+    def test_blood_standalone_probe_checks_the_whole_supplied_start(self):
+        def run(t):
+            t.write("A")
+            obs = t.observer
+            body = canonical(dict(type="start", protocol="wharfie.activity", protocolVersion=1,
+                                  attemptId=t.ids.attempt(0), invocationId=t.ids.inv[0],
+                                  runId=t.ids.run, revisionId=t.ids.revision, activityId="capture",
+                                  fencingToken="fixture", input=dict(path=str(t.path)), caller=dict(metadata={})))
+            checks, sends = [], []
+
+            def prepared(owner):
+                checks.append(obs.guards[owner.proc.pid])
+                self.assertFalse(obs.apps)
+
+            def write(pid, number, args):
+                if pid == cmd.proc.pid and args[2] == 8:
+                    self.assertNotIn(pid, obs.io_stops)
+                    sends.append(time.monotonic())
+                    obs.io_stops[pid] = lambda size: self.assertEqual(size, 8)
+
+            obs.check_start = prepared  # physical-only callback, no ledger or return value
+            obs.dispatch = lambda app, owner: self.assertEqual(app.parent, checks[0])
+            cmd = t.command("worker", argv=[], data=body, audit=EntryAudit((1,), write))
+            cmd.on_receipt = lambda owner: self.assertEqual(owner.out, b"ready\n")
+            self.assertEqual(cmd.finish(), (0, b"ready\n", b""))
+            app, = obs.apps
+            obs.stopped(app, 0)
+            self.assertEqual(checks, [app.parent, app.parent])
+            entered, = sends
+            self.assertLessEqual(entered, obs.releases[app.pid])
+            obs.check_no_reply(app, len(body).to_bytes(4)+body)
+
+        with peer(options, "blood-plain", combined=True) as cfg, \
+                fresh(cfg, "timer-replay-01", "due") as t:
+            run(t)
+        with peer(options, "blood-probe-changed", combined=True) as cfg, \
+                self.assertRaisesRegex(Violation, "^guard-start$"), \
+                fresh(cfg, "timer-replay-01", "due") as t:
+            run(t)
+
+    def test_blood_interrupted_tokens_hold_the_original_delivery_prefix(self):
+        with peer(options, "blood-observed", combined=True) as cfg:
+            for name, cut, code in [("before-release", "started", None),
+                                    ("before-delivery", "released", 1),
+                                    ("mid-header", "mid-header", 2)]:
+                with self.subTest(cut=cut), fresh(cfg, "lost-start-01", name, name="lost-start") as t:
+                    lost_delivery(t, cut)
+                    if code is None:
+                        self.assertFalse(t.observer.release_info)
+                    else:
+                        grant, = t.observer.release_info.values()
+                        self.assertEqual(grant.gate, code)
+                        self.assertLessEqual(grant.received, grant.delivery)
+            with fresh(cfg, "guard-01", "live-exit-unconfirmed") as t:
+                guard(t)
+                grant, = t.observer.release_info.values()
+                self.assertEqual(grant.gate, 3)
+                self.assertLessEqual(grant.received, grant.delivery)
+        for fault in ("blood-bad-delivery", "blood-late-proof"):
+            with self.subTest(fault=fault), peer(options, fault, combined=True) as cfg, \
+                    self.assertRaisesRegex(Violation, "^guard-delivery$"), \
+                    fresh(cfg, "lost-start-01", "mid-header", name="lost-start") as t:
+                t.admit()
+                (t.witness / "observe-header").touch(0o600)
+                worker = t.acquire(cuts=[t.cut("mid-header", t.epoch+1, t.ids.attempt(0))])
+                t.hit(worker)
 
     def test_interrupted_delivery_is_exact(self):
         for name, cut in [("before-delivery", "released"), ("mid-header", "mid-header")]:

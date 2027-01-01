@@ -21,12 +21,22 @@ creation syscall to proceed.
   `RustChannel` matches the worker's length-prefixed start writes against
   the guard's reads, including short transfers.
   The guard rechecks the stage and replies `01`. Even here it cannot launch.
-* After receiving that ready byte the Rust worker samples `CLOCK_MONOTONIC`
+  After receiving that ready byte the Rust worker samples `CLOCK_MONOTONIC`
   and sends **one eight-byte big-endian nanosecond grant**. This authorizes
   creation. The guard acknowledges spawn separately. Only then can the
   worker send `01` for delivery. Instrumented builds also exchange `01` at
   two delivered bytes. Neither exchange restarts the clock. Check the
   staged attempt ID and match its frame digest to the witness journal.
+* The Blood guard (`4d0610de`) re-execs as `wharfie:activity-guard`.
+  `BloodChannel` pins the empty start memfd on fd 7 and identifies both
+  pipes by inode. The guard writes `R` on fd 9. The worker receives it,
+  binds the frame with shrink, grow and write seals, then adds `F_SEAL_SEAL`.
+  Only the subsequent atomic token to fd 8 releases the guard. Match the
+  token and the guard's actual reads of the sealed frame before creation.
+  Plain tokens contain the eight-byte clock. Instrumented tokens add a
+  byte: `0` full, `1` no delivery, `2` two bytes, `3` withhold confirmation.
+  The last three require a matching cut. Observe the guard writing `D`
+  on fd 9 and the worker reading it before the first control hit write.
 
 At the first authorization write require the flushed acquisition receipt
 and request an independent STARTED read. Let the worker run while the
@@ -43,13 +53,15 @@ grant syscall; `upper` is the earlier observation of its
 successful return and the guard's complete receipt. Both must be seen.
 `observer.releases[app.pid]` is `at`; `observer.creations[app.pid]` is
 the subsequent creation syscall entry. These are monotonic seconds.
-`ready_ns` and `grant_ns` retain exact nanoseconds. The clock sample must
-fall between the worker's ready read return and grant send entry.
+`ready_ns` and `grant_ns` retain exact nanoseconds. The sample must fall
+between the worker's final ready read (Rust) or final seal return (Blood)
+and grant send entry. `gate` records Blood's optional ninth byte.
 
-Unknown handoffs fail closed. To support a fork-only guard such as the
-Blood process experiment, bind its inherited decision pipe at fork and
-verify the eight-byte decision on both endpoints. Add accepting and
-premature-send controls before qualifying that transport.
+The standalone Blood library probe supplies a fixture on stdin and
+checks the guard image instead of opening a ledger. Require the entire
+sealed body to match that fixture. This proves physical handoff only.
+Worker commands always require the independent STARTED read. Unknown
+handoffs fail closed.
 
 ## Independent bounds
 
@@ -76,6 +88,7 @@ the accepted count. Overwrites, truncation, ambiguous concurrent writes
 and unobserved transfers invalidate a candidate. Match the actual stdin
 at exec, at held delivery cuts and after shutdown. Check live writer
 aliases and continue observing the sealed inode through worker exit.
-The [regression controls](test_driver.py) drive a separate duplex peer
-through staged-only, granted and partial-delivery cuts. They also cover
-repaired files and a writer reopening the file after the first final check.
+The [regression controls](test_driver.py) exercise the duplex socket
+and sealed-file peers through staging, grant and partial-delivery cuts.
+They also cover repaired files and a writer reopening the file after the
+first final check.

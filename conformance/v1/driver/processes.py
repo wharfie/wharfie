@@ -187,6 +187,7 @@ class Release:
     grant_ns: int = None
     spawn_ack: float = None
     delivery: float = None
+    gate: int = None
 
     @property
     def upper(self):
@@ -214,6 +215,9 @@ class GuardChannel:
 
     def prepare(self, size):
         require(size == 1, "guard-release")
+
+    def check_start(self, observer):
+        return observer.check_start(self.worker)
 
     def token(self, payload, entered):
         require(payload == b"R", "guard-release")
@@ -255,7 +259,7 @@ class GuardChannel:
                 require(size == self.size, "partial-release")
                 self.sent = accepted_bytes(pid, vectors, size, self.size)
                 require(self.sent == payload, "guard-transfer")
-                self.release.at, self.release.accepted = entered/1e9, now
+                self.release.accepted = now
             else:
                 self.read.extend(accepted_bytes(pid, vectors, size, self.size-len(self.read)))
                 if len(self.read) == self.size:
@@ -315,7 +319,7 @@ class RustChannel(GuardChannel):
 
         return staged
 
-    def replying(self):
+    def replying(self, pid, number, args):
         if not self.release and False in self.complete:
             self.ready_sent = True
 
@@ -378,6 +382,146 @@ class RustChannel(GuardChannel):
         return delivered
 
 
+class BloodChannel(GuardChannel):
+    """An off-channel sealed start and an atomic decision on a different fd."""
+
+    CUTS = {"released": 1, "mid-header": 2, "withhold-exit": 3}
+
+    def __init__(self, worker, guard, observer):
+        fds = Path(f"/proc/{guard}/fd")
+        super().__init__(worker, guard, os.readlink(fds/"8"))
+        self.proof = os.readlink(fds/"9")
+        require(self.source.startswith("pipe:") and self.proof.startswith("pipe:")
+                and self.source != self.proof and os.readlink(fds/"7").startswith("/memfd:"),
+                "guard-channel")
+        self.start = os.open(fds/"7", os.O_RDONLY | os.O_CLOEXEC)
+        observer.retained.append(self.start)
+        info = os.fstat(self.start)
+        self.inode = info.st_dev, info.st_ino
+        require(info.st_size == 0 and fcntl.fcntl(self.start, fcntl.F_GET_SEALS) == 0, "guard-seal")
+        self.announced = self.ready = self.bound = self.reported = False
+        self.consumed = 0
+        self.probe_attempt = None
+
+    def replying(self, pid, number, args):
+        if self.release is None:
+            require(not self.announced and args[0] == 9 and number == 1
+                    and args[2] == 1 and sample(pid, args[1], 1) == b"R", "guard-ready")
+            self.announced = True
+        elif self.release.gate and not self.reported:
+            require(self.verified and args[0] == 9 and number == 1
+                    and args[2] == 1 and sample(pid, args[1], 1) == b"D", "guard-delivery")
+            self.reported = True
+
+    def response(self, pid, number, args):
+        # The proof pipe carries readiness, optional cut confirmation and
+        # eventually the receipt digest. None of those grants permission.
+        if self.ready and (not self.release or not self.release.gate or self.release.delivery):
+            return
+        vectors = channel_buffers(pid, number, args)
+
+        def received(size):
+            if size <= 0:
+                return  # the real control and proof pipes are nonblocking
+            value = accepted_bytes(pid, vectors, size, 1)
+            if not self.ready:
+                require(self.announced and value == b"R", "guard-ready")
+                self.ready = True
+            else:
+                require(self.reported and value == b"D", "guard-delivery")
+                self.release.delivery = time.monotonic()
+
+        return received
+
+    def seal(self, flags):
+        # bind() seals content first (14); release() consumes the send
+        # right (1) immediately before sampling CLOCK_MONOTONIC.
+        content = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+        require(self.ready, "guard-ready")
+        require(flags == (fcntl.F_SEAL_SEAL if self.bound else content)
+                and self.ready_ns is None, "guard-seal")
+
+        def sealed(result):
+            require(result == 0 and fcntl.fcntl(self.start, fcntl.F_GET_SEALS) == (content | flags),
+                    "guard-seal")
+            if self.bound:
+                self.ready_ns = time.monotonic_ns()
+            self.bound = True
+
+        return sealed
+
+    def prepare(self, size):
+        require(self.ready_ns and os.path.samefile(self.start, f"/proc/{self.guard}/fd/7"), "guard-seal")
+        require(size in (8, 9), "partial-release")
+        length = os.fstat(self.start).st_size
+        require(4 < length <= MIB+4, "guard-frame")
+        self.frame = os.pread(self.start, length+1, 0)
+        require(len(self.frame) == length == int.from_bytes(self.frame[:4])+4, "guard-frame")
+
+    def token(self, payload, entered):
+        self.clock(payload, entered)
+        if len(payload) == 9:
+            self.release.gate = integer(payload[8], "guard-gate", 0, 3)
+
+    def grant(self, audit, pid, vectors, sending):
+        returned = super().grant(audit, pid, vectors, sending)
+        if sending:
+            return returned
+
+        def receive_token(size):
+            if size > 0:
+                require(self.release and size == self.size == sum(n for _, n in vectors),
+                        "partial-release")
+            returned(size)
+
+        return receive_token
+
+    def deliver(self, pid, vectors, sending):
+        raise Violation("duplicate-release")  # no second message on fd 8
+
+    def read_start(self, pid, number, args):
+        require(self.release and self.release.received and
+                os.path.samefile(self.start, f"/proc/{pid}/fd/7"), "guard-seal")
+        vectors = channel_buffers(pid, number, args)
+
+        def read(size):
+            if size > 0:
+                data = accepted_bytes(pid, vectors, size, len(self.frame)-self.consumed)
+                require(data == self.frame[self.consumed:self.consumed+size], "guard-start")
+                self.consumed += size
+
+        return read
+
+    def check_start(self, observer):
+        attempt = super().check_start(observer)
+        if attempt is not None:
+            return attempt
+        # The standalone Blood process probe has no ledger. It checks the
+        # guard image at this stop and supplies the complete start on stdin.
+        # Never substitute a staged value for an operator's STARTED read.
+        require(self.worker.probe_digest and not hasattr(self.worker, "epoch"), "dispatch-start")
+        if self.probe_attempt is None:
+            require(sha(self.frame[4:]) == self.worker.probe_digest, "guard-start")
+            start = decoded(self.frame[4:])
+            require(type(start) is dict and type(start.get("attemptId")) is str, "guard-start")
+            self.probe_attempt = start["attemptId"]
+        return self.probe_attempt
+
+    def verify(self):
+        if self.verified:
+            return
+        require(self.consumed == len(self.frame), "guard-start")
+        boundary = None
+        if self.worker.cuts and self.worker.cuts[0]["attemptId"] == self.release.attempt:
+            boundary = self.worker.cuts[0]["boundary"]
+        elif self.probe_attempt and len(self.worker.argv) == 2:
+            boundary = self.worker.argv[1]
+        require((self.release.gate or 0) == self.CUTS.get(boundary, 0), "guard-gate")
+        if self.worker.control:
+            require((self.release.gate is None) == (self.worker.unread is not None), "guard-gate")
+        super().verify()
+
+
 class LaunchAudit(EntryAudit):
     CREATE = (56, 57, 58, 435)
     READ = (0, 19, 45, 47)
@@ -395,9 +539,10 @@ class LaunchAudit(EntryAudit):
         self.responses = {}
         self.responders = {}
         self.channels = {}
+        self.starts = {}
         self.mutating = set()
         super().__init__((*self.CREATE, *self.READ, *self.SEND, *self.COPY, *self.MUTATE,
-                          2, 53, 257, 437), self.observe)
+                          2, 53, 72, 257, 437), self.observe)
 
     def pair(self, pid, args):
         if args[0] != socket.AF_UNIX or args[1] & 15 != socket.SOCK_STREAM:
@@ -411,9 +556,19 @@ class LaunchAudit(EntryAudit):
 
         return accepted
 
-    def bind(self, worker, guard):
+    def bind(self, worker, guard, argv):
         source = os.readlink(f"/proc/{guard}/fd/0")
-        if source.startswith("pipe:"):
+        if argv[:1] == ["wharfie:activity-guard"]:
+            require(source == "/dev/null" and os.getsid(guard) == guard and
+                    os.path.samefile(f"/proc/{guard}/exe", f"/proc/{worker.proc.pid}/exe"),
+                    "guard-image")
+            gate = BloodChannel(worker, guard, self.observer)
+            destination = gate.source
+            require(destination not in self.queued and gate.proof not in self.queued, "guard-preloaded")
+            require(gate.inode not in self.starts and gate.proof not in self.responses, "guard-channel")
+            self.starts[gate.inode] = gate
+            self.responses[gate.proof] = self.responders[gate.proof] = gate
+        elif source.startswith("pipe:"):
             destination = source
             require(destination not in self.queued, "guard-preloaded")
             gate = GuardChannel(worker, guard, source)
@@ -464,6 +619,8 @@ class LaunchAudit(EntryAudit):
 
     def observe(self, pid, number, args):
         obs = self.observer
+        if number == 72 and (not self.starts or args[1] != fcntl.F_ADD_SEALS):
+            return
         if number in self.WRITE:
             obs.channel_write(pid, number, args)
         if number in (2, 257, 437):
@@ -477,18 +634,42 @@ class LaunchAudit(EntryAudit):
         if not worker:
             return
         if number in self.READ:
-            if not self.channels:
+            # The worker can start reading before we see the guard exec.
+            # Bind that first pipe or socket reply at the read's exit stop.
+            one_byte = number == 0 and args[2] == 1
+            candidate = owner in obs.launchers and (one_byte or bool(self.pairs))
+            if not self.channels and not candidate:
                 return
             leader = thread_group(pid)
-            if leader == owner and self.responses:
-                gate = self.responses.get(os.readlink(f"/proc/{pid}/fd/{args[0]}"))
+            if leader == owner and (self.responses or candidate):
+                name = os.readlink(f"/proc/{pid}/fd/{args[0]}")
+                gate = self.responses.get(name)
                 if gate:
                     return gate.response(pid, number, args)
+                if candidate and (one_byte and name.startswith("pipe:") or self.queued.get(name) is not None):
+                    def pending(size):
+                        bound = self.responses.get(name)
+                        if size > 0 and bound:
+                            reply = bound.response(pid, number, args)
+                            require(reply is not None, "guard-ready")
+                            reply(size)
+
+                    return pending
             gate = self.channels.get(leader)
-            if gate and not gate.verified and os.readlink(f"/proc/{pid}/fd/{args[0]}") == gate.source:
-                return gate.transfer(self, pid, number, args, False)
+            if gate and not gate.verified:
+                if isinstance(gate, BloodChannel) and args[0] == 7:
+                    return gate.read_start(pid, number, args)
+                if os.readlink(f"/proc/{pid}/fd/{args[0]}") == gate.source:
+                    return gate.transfer(self, pid, number, args, False)
             return
         leader = thread_group(pid)
+        if number == 72:
+            info = os.stat(f"/proc/{pid}/fd/{args[0]}")
+            gate = self.starts.get((info.st_dev, info.st_ino))
+            if gate:
+                require(leader == owner, "dispatch-owner")
+                return gate.seal(args[2])
+            return
         if number in self.CREATE:
             return self.create(worker, pid, number, args, leader)
         if number == 53:
@@ -498,13 +679,23 @@ class LaunchAudit(EntryAudit):
         if number in self.SEND or number in self.COPY:
             fd = f"/proc/{pid}/fd/{args[self.COPY.get(number, 0)]}"
             name = os.readlink(fd)
+            if self.starts and worker.cuts and name == worker.control_name:
+                # A proof still queued in the pipe at the first hit write
+                # cannot justify the worker's claim that delivery stopped.
+                key = worker.cuts[0]
+                code = BloodChannel.CUTS.get(key["boundary"])
+                if code:
+                    require(leader == owner and worker.releases, "guard-delivery")
+                    release = worker.releases[-1]
+                    require(release.attempt == key["attemptId"] and release.gate == code
+                            and release.delivery is not None, "guard-delivery")
             if name in self.destinations:
                 require(leader == owner, "dispatch-owner")
                 return self.destinations[name].transfer(self, pid, number, args, True)
             if name in self.responders:
                 gate = self.responders[name]
                 require(leader == gate.guard, "guard-responder")
-                return gate.replying()
+                return gate.replying(pid, number, args)
             if (leader == owner and name in self.pairs and name not in self.queued
                     and number in self.SEND):
                 self.queued[name] = None
@@ -1304,6 +1495,9 @@ class Observer:
         require(len(guards) == 1 and not self.apps, "prepared-guard")
         audit = self.launchers.get(worker.proc.pid)
         require(audit and guards[0] in audit.channels and not worker.releases, "prepared-guard")
+        gate = audit.channels[guards[0]]
+        if isinstance(gate, BloodChannel):
+            require(gate.ready, "guard-ready")
         require(self.guards.setdefault(worker.proc.pid, guards[0]) == guards[0], "prepared-guard")
         return guards[0]
 
@@ -1390,7 +1584,7 @@ class Observer:
             owner = self.caller(pid)
             if owner != pid and owner in self.launchers and owner in self.commands:
                 if f"PPid:\t{owner}" in (proc / "status").read_text().splitlines():
-                    self.launchers[owner].bind(self.commands[owner], pid)
+                    self.launchers[owner].bind(self.commands[owner], pid, argv)
             return
         # The resident may execute a sealed memfd instead of the staged inode.
         with (proc / "exe").open("rb") as image:
@@ -1557,6 +1751,10 @@ class Observer:
                 return
             if callable(result):
                 self.io_stops[pid] = combine([self.io_stops.get(pid), result])
+            if self.pending_release and self.pending_release[0].at is None:
+                # Timestamp the entry stop after all independent audits have
+                # sampled the arguments, just before allowing the real send.
+                self.pending_release[0].at = time.monotonic()
             sig = 0
         elif sig == (signal.SIGTRAP | 0x80):
             # A regular-file stdout can also be a candidate file before
@@ -1615,7 +1813,9 @@ class Observer:
         if self.pending_release and not self.reading:
             release, worker = self.pending_release
             self.pending_release = None
-            release.attempt = self.check_start(worker)
+            gate = self.launchers[worker.proc.pid].channels[release.guard]
+            release.attempt = gate.check_start(self)
+            require(release.attempt is not None, "dispatch-start")
         if self.pending_launch and not self.reading:
             pid, worker, gate = self.pending_launch
             release = gate.release
@@ -1625,7 +1825,7 @@ class Observer:
             gate.verify()
             require(release.begin <= release.at <= release.upper <= self.launch_calls[pid],
                     "release-bracket")
-            require(self.check_start(worker) == release.attempt, "dispatch-start")
+            require(gate.check_start(self) == release.attempt, "dispatch-start")
             self.unpark(pid)
         # Never overlap two private reads. If the exec stop arrived during
         # an earlier read, let that observation finish first. The new image
@@ -1742,12 +1942,16 @@ class Command:
         self.out_end = self.err_end = False
         self.input = memoryview(data)
         self.request = None
+        self.probe_digest = None
         if data and argv[0] != observer.handler.with_name("engine"):
             self.request = RequestInput(observer, data)
             audit = compose(audit, self.request)
+        elif data and len(argv) <= 2:
+            self.probe_digest = sha(data)  # standalone process probe; no operator argv
         child = None
         if cuts or offer or clock is not None:
             self.control, child = socket.socketpair()
+            self.control_name = os.readlink(f"/proc/self/fd/{child.fileno()}")
             env = {**env, CONTROL: str(child.fileno())}
             self.control.settimeout(WATCHDOG)
             arm = packed(dict(version=1, clockUnixMs=clock, cuts=list(offer or cuts)))
@@ -1882,6 +2086,7 @@ class Command:
                     and self.control_end)
         self.observer.wait(complete, end or until())
         require(all(r.app is not None for r in self.releases), "dispatch-unobserved")
+        require(all(not r.gate or r.delivery is not None for r in self.releases), "guard-delivery")
         self.close()
         require(not self.cuts and not self.pending, "missed-cut")
         if self.request:
