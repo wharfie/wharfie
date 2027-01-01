@@ -145,7 +145,10 @@ python3 -B "$n" report "$PRIVATE/cold.bound" "$PRIVATE/seeded.bound"
 p50/p90. Diagnostics use only broken edits. Require both plan captures,
 the check's explicit `--plan` read (`approvalUs`), initial capture and
 recapture inside staging, and native resource counters including child CPU.
-Native `captureStageUs` is the union of capture and staging. `submitUs` and `inspectUs`
+Native `captureStageUs` is the union of capture and staging. For the single
+mapped error it includes a third capture, after reconciling the inspection
+that returned the error and before emitting the diagnostic. This read is
+required in addition to the dispatcher's own staleness check. `submitUs` and `inspectUs`
 contain SSH startup, authentication through greeting, packet, transfer,
 acknowledgement or reply, exit and validation. The reply can overlap most
 of the worker's execution. Each complete exchange must include its own

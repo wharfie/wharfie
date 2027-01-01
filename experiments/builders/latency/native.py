@@ -249,7 +249,10 @@ def client_times(edit, plan, native, spans):
     require(len(approvals) <= 1 and len(stages) <= 1, 'repeated approval or staging')
     if approvals and captures:
         require(approvals[0][1] <= captures[0][0], 'late approval read')
-    staged = bool(stages) and len(captures) >= 2
+    # A check with one mapped error also captures the current tree before
+    # emitting it. Never let that read substitute for a staging capture.
+    expected = 3 if spans.get('diagnostic') else 2
+    staged = bool(stages) and len(captures) == expected
     if staged:
         require(captures[0][1] <= stages[0][0] <= captures[1][0]
                 and captures[1][1] <= stages[0][1] <= spans['submit'][0][0],
@@ -356,13 +359,17 @@ def sample(edit, mode, header):
             if broken:
                 emitted, flushed = spans['diagnostic'][0]
                 following = spans['inspect'][1:] + spans['delivery']
-                observed = next((end for i, (_, end) in enumerate(spans['reply'])
-                                  if spans['remember'][i + 1][1] <= emitted <= flushed <= following[i][0]), None)
+                observed = next((i for i in range(len(spans['reply']))
+                                 if spans['remember'][i + 1][1] <= emitted <= flushed <= following[i][0]), None)
                 require(observed is not None and (diagnostic is None or diagnostic >= prefix + emitted),
                         'invalid native feedback time')
+                if metrics['captureStageUs'] is not None:
+                    start, end = spans['capture'][2]
+                    require(spans['remember'][observed + 1][1] <= start <= end <= emitted,
+                            'misplaced diagnostic source check')
                 # Admission through diagnostic must fit inside submit through
                 # the inspection that supplied it, regardless of reviewer delay.
-                feedback_budget = observed - sent
+                feedback_budget = spans['reply'][observed][1] - sent
         metrics['inspections'] = integer(native['inspections'], True)
         metrics['transferBytes'] = integer(native['sentBytes'], True) + integer(native['receivedBytes'], True)
         if plan and all(t.get(k) is not None for t in (native, plan)
@@ -609,7 +616,8 @@ def report(trials, bills=None, baseline=None):
         def target(field, limit):
             data = detail['warm'][field]
             return data['p90'] <= limit if data else None
-        detail['targets'] = dict(diagnostic=target('diagnosticUs', 5_000_000) if matched else None,
+        feedback = matched and detail['warm']['captureStageUs'] is not None
+        detail['targets'] = dict(diagnostic=target('diagnosticUs', 5_000_000) if feedback else None,
                                  completion=target('completionUs', 10_000_000),
                                  stretch=target('orchestrationUs', 2_000_000),
                                  cpu=remote * 5 <= local if remote and local else None,

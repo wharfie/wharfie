@@ -59,6 +59,7 @@ def trial(mode):
                               ['remember', end, end + 1]])
             if broken:
                 inspect(25, 4_000_000)
+                spans.append(['capture', 4_000_002, 4_000_005])
                 spans.append(['diagnostic', 4_000_010, 4_000_030])
             inspect(4_000_050 if broken else 25, check_us - 10)
             spans.append(['delivery', check_us - 5, check_us - 4])
@@ -127,7 +128,7 @@ class RegisteredTrials(unittest.TestCase):
         self.assertEqual(warm['orchestrationUs']['p90'], 2_000_000)
         self.assertEqual(warm['completionUs']['p90'], 10_000_000)
         self.assertEqual(warm['outsideNativeUs']['p90'], 8000)
-        self.assertEqual(warm['captureStageUs']['p90'], 4)
+        self.assertEqual(warm['captureStageUs'], dict(p50=4, p90=7))
         self.assertEqual(warm['outsideServiceUs']['p90'], 1_999_980)
         self.assertEqual(warm['cargoDiagnosticUs']['p90'], 3_998_985)
         self.assertEqual(warm['nativeDiagnosticUs']['p90'], 4_000_030)
@@ -278,6 +279,20 @@ class RegisteredTrials(unittest.TestCase):
         points['diagnostic'] = row['admit']['pointsUs']['admit'] + 4_500_000
         with self.assertRaisesRegex(ValueError, 'predates worker diagnostic'):
             self.report()
+
+    def test_feedback_needs_the_source_check_from_that_inspection(self):
+        spans = self.cold['edits'][4]['native']['spans']
+        current = [s for s in spans if s[0] == 'capture'][-1]
+        for start in (2, 4_000_031):
+            current[1:] = [start, start + 1]
+            with self.subTest(start=start), self.assertRaisesRegex(ValueError, 'diagnostic source check'):
+                self.report()
+        spans.remove(current)
+        result = self.report()
+        self.assertEqual(result['qualification'], 'pending')
+        mode = result['modes']['cold']
+        self.assertIsNone(mode['targets']['diagnostic'])
+        self.assertIsNone(mode['computeMicrosPerUsefulEdit'])
 
     def test_received_replies_cannot_borrow_time_from_ssh_exit(self):
         for index, phase, end, error in [(6, 'ack', 13, 'outside SSH'),
