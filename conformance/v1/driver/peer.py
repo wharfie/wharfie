@@ -518,7 +518,15 @@ def read_mapper(child):
     except sp.TimeoutExpired:
         if FAULT == "refuse-before-reap":
             print("MAPPER", file=sys.stderr, flush=True)
-        child.kill()
+        if FAULT == "mapper-term-cleanup":
+            os.killpg(child.pid, signal.SIGTERM)
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            child.kill()
         child.wait()
         if FAULT == "refuse-before-reap":
             sys.exit(2)
@@ -1284,6 +1292,8 @@ def perform(epoch, session, i, firing=None, poll=None):
             time.sleep(.002)
         owner(load(), epoch)
     failed = guard_process.wait(timeout=66) != 0
+    if FAULT == "post-guard-effect":
+        os.write(2, b"effect-1")
     if FAULT == "file-open-writer":
         os.open(root / "host", os.O_WRONLY)
         (root / "host").unlink()

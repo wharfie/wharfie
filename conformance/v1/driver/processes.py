@@ -1055,7 +1055,8 @@ class NoRequests(EntryAudit):
         from private_facts import store_targets
         self.trial = trial
         self.observer = trial.observer
-        self.root = str(trial.root) + "/"
+        self.root = str(trial.root.resolve(strict=True)) + "/"
+        self.witness = trial.observer.witness.resolve(strict=True)
         self.guard_only = guard_only
         self.store = set() if guard_only else {
             self.root + name for name in store_targets(trial.build.schema)}
@@ -1083,10 +1084,15 @@ class NoRequests(EntryAudit):
         peer = self.pairs.get(name) if name.startswith("socket:") else name
         if not peer:
             return False
-        for path in Path(f"/proc/{other}/fd").iterdir():
-            with suppress(FileNotFoundError):
-                if os.readlink(path) == peer:
-                    return True
+        # The worker can still be traced after the guard has been reaped.
+        # An absent fd table cannot prove an internal endpoint.
+        if other not in self.observer.live:
+            return False
+        with suppress(FileNotFoundError):
+            for path in Path(f"/proc/{other}/fd").iterdir():
+                with suppress(FileNotFoundError):
+                    if os.readlink(path) == peer:
+                        return True
         return False
 
     def observe(self, pid, number, args):
@@ -1143,7 +1149,7 @@ class NoRequests(EntryAudit):
             return
         leader = thread_group(pid)
         if leader == app.pid:
-            require(fd == 1 or name in {str(obs.witness / k) for k in
+            require(fd == 1 or name in {str(self.witness / k) for k in
                     ("init", "entries", "wire", "synced")}, "effect-witness-write")
             return
         if name.startswith(("socket:", "pipe:")):
@@ -1291,11 +1297,18 @@ class MapperTimeout(EntryAudit):
         target, sig = signal_target(pid, number, args)
         if target not in (mapper.pid, -mapper.group) or not sig or sig in self.signals:
             return
-        state = Path(f"/proc/{mapper.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
-        require(mapper.pid in obs.live and state in (b"R", b"S", b"D")
-                and os.getpgid(mapper.pid) == mapper.group, "mapper-timeout-not-live")
+        # Only the first successful termination begins shutdown. A later
+        # group signal may race a waitable zombie or a completed reap.
+        cleanup = any(s in self.signals for s in TERMINATION)
+        if not cleanup:
+            state = Path(f"/proc/{mapper.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
+            require(mapper.pid in obs.live and mapper.pid not in obs.exiting
+                    and state in (b"R", b"S", b"D", b"t")
+                    and os.getpgid(mapper.pid) == mapper.group, "mapper-timeout-not-live")
 
         def accepted(result):
+            if cleanup and result == -errno.ESRCH:
+                return  # no delivery; cannot explain the observed death
             require(result == 0, "mapper-timeout-signal")
             if sig not in self.signals or self.signals[sig] > now:
                 self.signals[sig] = now

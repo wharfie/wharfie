@@ -166,6 +166,13 @@ Before the refusal reaches stderr, require the leader reaped and the group
 gone. Early termination, late exit, wrong exit class, unobserved signals and
 incorrect reap order have separate failure IDs. Neither command duration
 nor a late delivery of the exit notification establishes liveness.
+The first termination may find the mapper at a kernel tracing stop. An
+exit already in progress cannot establish liveness. After successful
+termination a second signal can race group disappearance; `ESRCH` then
+earns no delivery credit. The observed fatal signal still requires its
+own successful send. Effect checks compare canonical root and witness
+paths, and require a live matching endpoint for internal communication
+even during shutdown.
 
 `schedules.py` brackets both real takeover orders, the completed empty
 poll at D−1 and the first eligible pass at D or D+1. Every real-time
