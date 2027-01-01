@@ -201,14 +201,7 @@ priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Os, 
     }
 }
 
-/// Dispatch-disabled acquisition from an exact observed predecessor.
-/// Only an explicit matching epoch permits replacement. verify_all accepts
-/// solely the READY prefix: no attempt or interrupted work can be taken over.
-pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> Owner needs { Sql, Os } fails { Error } {
-    validate_stage(app)?
-    let db = store.db
-    begin_write(store)?
-    defer { rollback(db) }
+priv fn predecessor(db: Db, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> bool needs { Sql } fails { Error } {
     let owner = verify_all(db, app)?
     let held = owner.state == "ACTIVE" || owner.state == "DRAINING"
     // An ordinary worker presented no expected epoch. A winner since its
@@ -221,6 +214,18 @@ pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Opti
     // Publication alone has no head against which a worker could release.
     // Only the first offline admission can consume ABSENT and install epoch 1.
     if owner.state == "ABSENT" { fail missing() }
+    held
+}
+
+/// Dispatch-disabled acquisition from an exact observed predecessor.
+/// Only an explicit matching epoch permits replacement. verify_all accepts
+/// solely the READY prefix: no attempt or interrupted work can be taken over.
+pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> Owner needs { Sql, Os } fails { Error } {
+    validate_stage(app)?
+    let db = store.db
+    begin_write(store)?
+    defer { rollback(db) }
+    let held = predecessor(db, app, prior, replace_epoch)?
     let token = install(db, prior, "WORKER", held)?
     if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
     commit_owner(store, app, token)?

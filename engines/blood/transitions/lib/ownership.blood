@@ -1,0 +1,123 @@
+namespace ledger
+
+priv fn same_head(actual: Head, given: Head) -> bool {
+    actual.run_id == given.run_id && actual.sequence == given.sequence &&
+        actual.continuation_id == given.continuation_id && actual.invocation_id == given.invocation_id
+}
+
+// A drain can interpose while the caller is supervising. It keeps the
+// original epoch and exact capability. Only that slot may finish.
+priv fn serving(owner: Owner, token: Owner) fails { Error } {
+    if token.state != "ACTIVE" || (owner.state != "ACTIVE" && owner.state != "DRAINING") ||
+        owner.epoch != token.epoch || owner.session != token.session { fail stale() }
+}
+
+priv fn recovery_run(db: Db) -> str needs { Sql } fails { Error } {
+    let q = query(db, "SELECT run FROM work WHERE kind='RECOVERY'", [])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { return "" }
+    let run = text(q, 0)?
+    if row(q)? { fail corrupt() }
+    move run
+}
+
+/// Replacement compares the observed authority, then takes the *latest*
+/// verified head under the writer, including an intervening committed fire.
+pub fn acquire_worker(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>, now: i64) -> Owner needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    begin_write(store)?
+    let db = store.db
+    defer { rollback(db) }
+    let held = predecessor(db, app, prior, replace_epoch)?
+    let run = recovery_run(db)?
+    let token = install(db, prior, "WORKER", held)?
+    if run != "" {
+        let item = selected(db, app, run)?
+        let a = current_attempt(item.track)?
+        if !held || a.epoch != prior.epoch { fail corrupt() }
+        record(db, app, mut item.track, Fact { kind: "ABANDONED", owner: token.clone(), now })?
+    }
+    if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
+    commit_owner(store, app, token)?
+    move token
+}
+
+/// The operator waits for IDLE separately; no ownership lock spans the wait.
+pub fn request_drain(store: Store, app: stage.Stage, prior: Owner, epoch: i64) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    begin_write(store)?
+    let db = store.db
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    if prior.state != "ACTIVE" || epoch != prior.epoch || !same_owner(prior, owner) { fail stale() }
+    change(db, "UPDATE authority SET state='DRAINING' WHERE slot=1 AND state='ACTIVE' AND epoch=?1 AND session=?2",
+        [n(epoch), t(prior.session)])?
+    let wanted = Owner { state: "DRAINING", epoch, session: prior.session.clone() }
+    if !same_owner(verify_all(db, app)?, wanted) { fail corrupt() }
+    commit_owner(store, app, wanted)?
+}
+
+pub fn finish_drain(store: Store, app: stage.Stage, token: Owner) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    begin_write(store)?
+    let db = store.db
+    defer { rollback(db) }
+    let actual = verify_all(db, app)?
+    serving(actual, token)?
+    if actual.state != "DRAINING" || recovery_run(db)? != "" { fail stale() }
+    change(db, "UPDATE authority SET state='IDLE',session=NULL WHERE slot=1 AND state='DRAINING' AND epoch=?1 AND session=?2",
+        [n(token.epoch), t(token.session)])?
+    let wanted = Owner { state: "IDLE", epoch: token.epoch, session: "" }
+    if !same_owner(verify_all(db, app)?, wanted) { fail corrupt() }
+    commit_owner(store, app, wanted)?
+}
+
+pub struct Work {
+    pub kind: str
+    pub head: Head
+    pub target_id: str = ""
+    pub due: i64 = -1
+}
+
+/// Locate the next candidate in the eligibility index. For a timer, compare
+/// the sample to due outside any writer; fire rechecks both under the fence.
+pub fn poll_work(store: Store, app: stage.Stage, token: Owner) -> Work needs { Os, Sql } fails { Error } {
+    defer { rollback(store.db) }
+    let owner = snapshot(store, app)?
+    serving(owner, token)?
+    let none = Head { run_id: "", sequence: 0, continuation_id: "", invocation_id: "" }
+    if owner.state == "DRAINING" { return Work { kind: "DRAINING", head: move none } }
+    let q = query(store.db, "SELECT run,head,continuation,kind,target,due FROM work INDEXED BY eligible WHERE app=?1 AND revision=?2 ORDER BY kind,due,run LIMIT 1",
+        [t(app.app_id), t(app.revision_id)])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { return Work { kind: "EMPTY", head: move none } }
+    let kind = text(q, 3)?
+    if kind == "RECOVERY" { fail stale() }
+    let id = text(q, 4)?
+    let invocation = if kind == "ACTIVITY" { id.clone() } else { "" }
+    let head = Head {
+        run_id: text(q, 0)?, sequence: integer(q, 1)?, continuation_id: text(q, 2)?,
+        invocation_id: move invocation
+    }
+    Work { kind: move kind, head: move head, target_id: move id, due: optional_time(q, 5)? }
+}
+
+priv fn candidate(db: Db, app: stage.Stage, token: Owner, work: Work, kind: str) -> Selected needs { Sql } fails { Error } {
+    if token.state != "ACTIVE" || !same_owner(verify_all(db, app)?, token) ||
+        recovery_run(db)? != "" { fail stale() }
+    let item = selected(db, app, work.head.run_id)?
+    let due: i64 = if kind == "TIMER" { item.track.timer.due } else { -1 }
+    if work.kind != kind || kind != work_kind(item.track) || !same_head(cursor_head(item.track), work.head) ||
+        work.target_id != work_target(item.track)? || work.due != due { fail stale() }
+    move item
+}
+
+pub fn fire(store: Store, app: stage.Stage, token: Owner, work: Work, now: i64) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    begin_write(store)?
+    defer { rollback(store.db) }
+    let item = candidate(store.db, app, token, work, "TIMER")?
+    if now < item.track.timer.due { fail stale() }
+    record(store.db, app, mut item.track, Fact { kind: "TIMER_FIRED", owner: token.clone(), now })?
+    commit_event(store, app, item.track)?
+}

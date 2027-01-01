@@ -1,0 +1,104 @@
+namespace ledger
+
+// Only after verify_all and under the same BEGIN IMMEDIATE. Revisit the
+// selected history by its verified receipt, never by a caller-supplied plan.
+priv struct Selected { name: str, track: Track }
+
+priv fn selected(db: Db, app: stage.Stage, run: str) -> Selected needs { Sql } fails { Error } {
+    let q = query(db, "SELECT name,workflow,input FROM receipts WHERE run=?1", [t(run)])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { fail stale() }
+    let name = text(q, 0)?
+    let input = codec.decode(text(q, 2)?) ?? fail corrupt()
+    let item = prepare(app, text(q, 1)?, name, input) ?? fail corrupt()
+    Selected { name: move name, track: fold(db, app, item)? }
+}
+
+priv fn write_attempt(db: Db, s: Track, kind: str) needs { Sql } fails { Error } {
+    let run = s.workflow.run.id.clone()
+    let a = s.attempts[s.attempts.len() - 1]
+    if kind == "CLAIMED" {
+        change(db, "INSERT INTO attempts VALUES(?1,?2,?3,?4,?5,?6,?7,'CLAIMED',NULL,NULL)",
+            [t(run), t(a.invocation), t(a.id), n(a.generation), n(a.epoch), t(a.fence), t(codec.sha256_hex(a.fence))])?
+    } else if kind == "STARTED" {
+        change(db, "UPDATE attempts SET status='STARTED',start=?7,start_digest=?8 WHERE run=?1 AND invocation=?2 AND attempt=?3 AND generation=?4 AND epoch=?5 AND fence=?6 AND status='CLAIMED' AND start IS NULL",
+            [t(run), t(a.invocation), t(a.id), n(a.generation), n(a.epoch), t(a.fence), t(a.start), t(a.digest)])?
+    } else {
+        let prior = if a.start == "" { "CLAIMED" } else { "STARTED" }
+        change(db, "UPDATE attempts SET status=?8 WHERE run=?1 AND invocation=?2 AND attempt=?3 AND generation=?4 AND epoch=?5 AND fence=?6 AND status=?7",
+            [t(run), t(a.invocation), t(a.id), n(a.generation), n(a.epoch), t(a.fence), t(prior), t(a.status)])?
+    }
+}
+
+priv fn write_consequences(db: Db, s: Track, kind: str, acted: stage.Activation, ordinal: u64) needs { Sql } fails { Error } {
+    let run = s.workflow.run.id.clone()
+    if kind != "TIMER_FIRED" {
+        write_attempt(db, s, kind)?
+        let i = s.calls.len() - 1
+        if s.calls[i].ordinal != ordinal { i -= 1 }
+        let call = s.calls[i]
+        change(db, "UPDATE invocations SET status=?4,generation=?5 WHERE run=?1 AND invocation=?2 AND continuation=?3",
+            [t(run), t(acted.target.id), t(acted.continuation.id), t(call.status), n(call.generation)])?
+    } else {
+        change(db, "UPDATE timers SET fired=?6 WHERE run=?1 AND continuation=?2 AND timer=?3 AND scheduled=?4 AND due=?5 AND fired IS NULL AND due<=?6",
+            [t(run), t(s.timer.continuation), t(s.timer.id), n(s.timer.scheduled), n(s.timer.due), n(s.timer.fired)])?
+    }
+    if kind == "TIMER_FIRED" || kind == "COMPLETED" {
+        let value = canonical(s.outputs[ordinal])?
+        change(db, "INSERT INTO outputs VALUES(?1,?2,?3,?4,?5)",
+            [t(run), t(acted.step_id), n(ordinal.to_i64()), t(value), t(codec.sha256_hex(value))])?
+        if s.status == "WAITING" {
+            change(db, "INSERT INTO timers VALUES(?1,?2,?3,?4,?5,NULL)",
+                [t(run), t(s.timer.continuation), t(s.timer.id), n(s.timer.scheduled), n(s.timer.due)])?
+        } else if s.status == "READY" {
+            let call = s.calls[s.calls.len() - 1]
+            change(db, "INSERT INTO invocations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'RUNNABLE',0)",
+                [t(run), t(s.active.target.id), t(s.active.activity_id), t(s.active.step_id),
+                 n(s.ordinal.to_i64()), t(s.active.continuation.id), t(call.input), t(codec.sha256_hex(call.input))])?
+        }
+    }
+}
+
+priv fn write_head(db: Db, app: stage.Stage, s: Track, acted: stage.Activation) needs { Sql } fails { Error } {
+    let run = s.workflow.run.id.clone()
+    change(db, "UPDATE runs SET head=?5 WHERE run=?1 AND app=?2 AND revision=?3 AND head=?4",
+        [t(run), t(app.app_id), t(app.revision_id), n(s.seq - 1), n(s.seq)])?
+    change(db, "UPDATE cursors SET head=?5,continuation=?6,step=?7,ordinal=?8,status=?9,run_status=?10,invocation_status=NULLIF(?11,''),disposition=?12 WHERE run=?1 AND plan=?2 AND head=?3 AND continuation=?4",
+        [t(run), t(s.workflow.plan.id), n(s.seq - 1), t(acted.continuation.id),
+         n(s.seq), t(s.active.continuation.id), t(s.active.step_id), n(s.ordinal.to_i64()),
+         t(s.status), t(s.run_status), t(invocation_status(s)), t(s.disposition)])?
+    change(db, "DELETE FROM work WHERE run=?1 AND app=?2 AND revision=?3 AND head=?4 AND continuation=?5",
+        [t(run), t(app.app_id), t(app.revision_id), n(s.seq - 1), t(acted.continuation.id)])?
+    let kind = work_kind(s)
+    if kind != "" {
+        let due: i64 = if kind == "TIMER" { s.timer.due } else { -1 }
+        change(db, "INSERT INTO work VALUES(?1,?2,?3,?4,?5,?6,?7,NULLIF(?8,-1))",
+            [t(run), t(app.app_id), t(app.revision_id), n(s.seq), t(s.active.continuation.id),
+             t(kind), t(work_target(s)?), n(due)])?
+    }
+}
+
+priv fn record(db: Db, app: stage.Stage, mut s: Track, fact: Fact) needs { Sql } fails { Error } {
+    fence(db, app, fact.owner)?
+    let acted = s.active.clone()
+    let ordinal = s.ordinal
+    let body = apply(mut s, fact)?
+    change(db, "INSERT INTO events VALUES(?1,?2,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        [t(s.workflow.run.id), n(s.seq), t(fact.kind), n(fact.now), n(fact.owner.epoch),
+         t(fact.owner.session), t(acted.step_id), n(ordinal.to_i64()), t(body), t(s.seal)])?
+    write_consequences(db, s, fact.kind, acted, ordinal)?
+    write_head(db, app, s, acted)?
+}
+
+// A later owner can already have advanced this cursor when a successful
+// COMMIT loses its reply. Compare the immutable event, never a new cursor
+// or a coincidentally equal disposition. The caller always defers rollback.
+priv fn commit_event(store: Store, app: stage.Stage, s: Track) needs { Os, Sql } fails { Error } {
+    let _ = verify_all(store.db, app)?
+    same_store(store)?
+    if needs_readback(store.db)? {
+        let _ = snapshot(store, app)?
+        if scalar(store.db, "SELECT count(*) FROM events WHERE run=?1 AND seq=?2 AND seal=?3",
+            [t(s.workflow.run.id), n(s.seq), t(s.seal)])? != 1 { fail io() }
+    }
+}
