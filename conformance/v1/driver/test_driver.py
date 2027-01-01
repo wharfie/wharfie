@@ -19,7 +19,8 @@ from boundaries import admission, codec_inputs, inspect_stage, private_codec, ra
 from contract import MANIFEST, TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
-from processes import Command, EntryAudit, MapperTimeout, RustChannel, combine, pipe_end, syscall_stop, unresolved, until
+from processes import (Command, EntryAudit, EVENT_EXIT, EVENT_SECCOMP, MapperTimeout, Observer,
+                       RustChannel, combine, pipe_end, syscall_stop, unresolved, until)
 from recovery import delayed_reporter, fire_cut, guard, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
@@ -139,6 +140,46 @@ class Judge(unittest.TestCase):
                     patch("processes.ctypes.get_errno", return_value=errno.ESRCH):
                 with self.assertRaisesRegex(Violation, "^trace-continuation-lost$"):
                     t.observer.proceed(1, 0)
+
+    def test_exit_racing_a_reported_stop_requires_a_terminal_wait(self):
+        pid = 12345  # replay wait statuses only; no process control
+        exiting = (EVENT_EXIT << 16) | (signal.SIGTRAP << 8) | 0x7f
+        entry = (EVENT_SECCOMP << 16) | (signal.SIGTRAP << 8) | 0x7f
+
+        def lost(status):
+            obs = Observer(Path("handler"), None, None)
+            obs.audited[pid] = EntryAudit((1,), lambda *_: self.fail("unobserved call"))
+            obs.io_stops[pid] = lambda _: self.fail("unconfirmed write")
+            with patch("processes.libc.ptrace", return_value=-1), \
+                    patch("processes.ctypes.get_errno", return_value=errno.ESRCH):
+                obs.event(pid, status)
+            self.assertIn(pid, obs.live)
+            self.assertIn(pid, obs.exiting)
+            self.assertNotIn(pid, obs.exits)
+            self.assertNotIn(pid, obs.exit_times)
+            self.assertIn(pid, obs.io_stops)
+            return obs
+
+        for status in (entry, exiting, (signal.SIGURG << 8) | 0x7f):
+            with self.subTest(status=status):
+                obs = lost(status)
+                obs.event(pid, signal.SIGKILL)
+                self.assertEqual(obs.exits[pid], -signal.SIGKILL)
+                self.assertFalse(obs.live or obs.awaiting_exit)
+                self.assertIn(pid, obs.io_stops)
+                with self.assertRaisesRegex(Violation, "^trace-after-loss$"):
+                    lost(status).event(pid, entry)
+        with self.assertRaisesRegex(Violation, "^trace-exit-missing$"):
+            lost(entry).event(pid, 0)
+        obs = lost(entry)
+        with patch("processes.libc.ptrace", return_value=0):
+            obs.event(pid, exiting)
+        self.assertIn(pid, obs.live)
+        obs.event(pid, 0)
+        self.assertEqual(obs.exits[pid], 0)
+        self.assertIn(pid, obs.io_stops)
+        with self.assertRaisesRegex(Violation, "^trace-after-loss$"):
+            lost(exiting).event(pid, exiting)
 
     def test_duplicate_start_on_live_and_completed_channels(self):
         for fault, live in [("duplicate-start", False), ("duplicate-start", True),
