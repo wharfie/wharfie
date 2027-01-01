@@ -59,7 +59,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Verify whole-tree Git snapshot and report suite digest
+      - name: Verify whole-tree Git snapshot and report case bundle digest
         run: node scripts/layout/source-snapshot.js
       - name: Check source inventory
         run: node scripts/check-layout.js

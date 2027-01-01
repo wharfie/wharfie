@@ -306,7 +306,7 @@ export function selectors(files, report) {
           report(caller, i + 1, 'npm-script', match[1]);
       }
       for (const match of row.matchAll(
-        /(?:^|[\s'"=])(?:\.\/)?((?:scripts|test|sdk|conformance|engines|experiments\/(?:rust|blood)-runtime)\/[\w./-]+\.(?:[cm]?[jt]s|py|sh|toml|rs|blood|go|mod|c|h|cc|cpp|hpp|sql|raw|json))\b/gu,
+        /(?:^|[\s'"=])(?:\.\/)?((?:scripts|test|sdk|conformance|engines|experiments\/(?:rust|blood)-runtime)\/[\w./-]+\.(?:[cm][jt]s|[jt]sx?|py|sh|toml|rs|blood|go|mod|c|h|cc|cpp|hpp|sql|raw|json))\b/gu,
       )) {
         if (!files.has(match[1]))
           report(caller, i + 1, 'command-path', match[1]);
@@ -742,10 +742,10 @@ export function references(files, report) {
       }
     }
     const caller = codeCaller.test(file);
-    if (caller || /\.(?:[cm]?[jt]s|json)$/u.test(file)) {
+    if (caller || /\.(?:[cm][jt]s|[jt]sx?|json)$/u.test(file)) {
       for (const [i, row] of text.split('\n').entries()) {
         for (const match of row.matchAll(
-          /\b((?:test\/scripts|scripts|engines|conformance)\/[\w./-]+\.(?:[cm]?[jt]s|sh|py|rs|go|blood|c|h|cc|cpp|hpp|sql|raw|json))\b/gu,
+          /\b((?:test\/scripts|scripts|engines|conformance)\/[\w./-]+\.(?:[cm][jt]s|[jt]sx?|sh|py|rs|go|blood|c|h|cc|cpp|hpp|sql|raw|json))\b/gu,
         )) {
           if (!caller && !match[1].endsWith('.json')) continue;
           if (!files.has(match[1]))

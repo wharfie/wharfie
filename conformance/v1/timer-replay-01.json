@@ -15,10 +15,68 @@
     "committed": ["state", "epoch", "sessionDigest"],
     "sessionDigest": {
       "algorithm": "sha256",
+      "input": "exact-nonempty-session-bytes",
+      "textEncoding": "utf8",
       "encoding": "lowercase-hex",
       "present": ["ACTIVE", "DRAINING"],
       "null": ["IDLE"],
       "rotate": ["worker", "takeover"]
+    }
+  },
+  "projection": {
+    "compare": "stored-against-folded-history",
+    "cursor": ["continuationId", "current", "disposition"],
+    "disposition": {
+      "READY": "ACTIVITY_RUNNABLE",
+      "CLAIMED": "ACTIVITY_RUNNING",
+      "STARTED": "ACTIVITY_RUNNING",
+      "WAITING": "TIMER_WAITING",
+      "UNCERTAIN": "ACTIVITY_UNCERTAIN",
+      "COMPLETED": "COMPLETED",
+      "FAILED": { "failed": "FAILED", "protocol-failed": "PROTOCOL_FAILED" }
+    },
+    "receipt": [
+      "name",
+      "workflowId",
+      "input",
+      "caller",
+      "admissionEpoch",
+      "admissionSessionDigest"
+    ],
+    "admissionSessionDigest": {
+      "source": "retained-admitting-session",
+      "admissionEpoch": "ADMITTED.epoch",
+      "digestRule": "authority.sessionDigest",
+      "nullable": false,
+      "immutable": true,
+      "offline": "present-at-idle",
+      "live": "equal-at-admission",
+      "replacement": "distinct-from-new-session"
+    },
+    "controls": {
+      "projection-drift": {
+        "assertion": "projection",
+        "subprobes": [
+          {
+            "at": "timer-replay-01/before/wait-committed",
+            "field": "invocations[0].generation",
+            "from": 1,
+            "to": 2
+          },
+          {
+            "at": "wire-01/protocol-failed/inspect-failed",
+            "field": "cursor.disposition",
+            "from": "PROTOCOL_FAILED",
+            "to": "FAILED"
+          },
+          {
+            "at": "timer-replay-01/before/await-terminal",
+            "field": "receipt.admissionSessionDigest",
+            "from": "original-admission",
+            "to": "authority.sessionDigest"
+          }
+        ]
+      }
     }
   },
   "files": {

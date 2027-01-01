@@ -41,8 +41,10 @@ admission leaves IDLE 1, so the first worker must acknowledge ACTIVE 2.
 * The numbered histories below are prefixes of the manifest event arrays.
   At every read or refusal require **no change** in history, work, holds,
   [private authority including sessionDigest](observations.md#authority-session),
-  marker counts or payloads attributable to that command. A replay still
-  maps once. No second owner or duplicate run may appear.
+  [original admission pair](observations.md#admission-provenance), marker
+  counts or payloads attributable to that command. At every head check the
+  [stored disposition](observations.md#stored-disposition) against history.
+  A replay still maps once. No second owner or duplicate run may appear.
 
 ## Success actions
 
@@ -252,7 +254,29 @@ input. In these offline schedules `inspect-ready` verifies the whole
 winning decision, IDLE 1, one ACTIVITY row, no attempt, initialization,
 entry or dispatch.
 
-For interrupted drain request drain E while capture is held. Require
+Only `drain-01/interrupted`, on **both** builds, adds these three
+refusals in [schedule order](schedules.json). In `probes["drain-01"].interrupted`
+substitute `epoch` for the command's `E` token, checking `currentEpoch`
+and state independently:
+
+1. After `@ready`, `takeover-idle` uses **exactly 1** against IDLE 1.
+   `inspect-ready` must still show READY capture at head 1 with the
+   original receipt, one ACTIVITY row and no activity launch.
+2. Set `hold-entry`, acquire by ordinary worker and `await-entry` as in
+   `@held`. Require ACTIVE E=2. `takeover-older` uses **E−1=1**.
+   `inspect-held` must still show STARTED capture at head 3, ACTIVE E,
+   null timer, one RECOVERY row, one live held capture and one synced entry.
+3. While still held, `drain-older` also uses **E−1=1**. Require the same
+   `inspect-held` again. The live worker must not enter DRAINING.
+
+Each command must terminate with **exit 4**, empty stdout and exactly
+`STALE_EPOCH` + LF on stderr. For each, compare the entire private snapshot
+before and after (including both session fields), public reinspection,
+physical processes and journals. No acquisition, release, new claim,
+dispatch, signal, gate change or new marker. The held worker and group stay
+live. These probes never run inside the timed replay sequence.
+
+Now `request-drain` uses the exact E while capture is held. Require
 DRAINING E, history 3 unchanged, no drain reply or new claim. Kill and
 reap the waiting drainer, then `@interrupted`. Inspect DRAINING E again.
 Wrong E+1 and ordinary worker refuse as for ACTIVE; inspect unchanged

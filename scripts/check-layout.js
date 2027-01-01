@@ -56,7 +56,7 @@ function inventory(root, report) {
       if (/^conformance\/.*\.(?:raw|json)$/u.test(file) && stat.size > 65536)
         report(file, 1, 'fixture-size', 'generate large cases from recipes');
       const text =
-        /\.(?:[cm]?[jt]s|md|json|ya?ml|py|sh|rs|toml|html|txt|ps1|bash|blood|go|mod|sum|c|h|cc|cpp|hpp|sql)$/iu.test(
+        /\.(?:[cm][jt]s|[jt]sx?|md|json|ya?ml|py|sh|rs|toml|html|txt|ps1|bash|blood|go|mod|sum|c|h|cc|cpp|hpp|sql)$/iu.test(
           file,
         ) || file === 'bin/wharfie';
       const portable = portableTree.test(file);
