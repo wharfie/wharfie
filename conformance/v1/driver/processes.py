@@ -1055,7 +1055,8 @@ class NoRequests(EntryAudit):
         from private_facts import store_targets
         self.trial = trial
         self.observer = trial.observer
-        self.root = str(trial.root) + "/"
+        self.root = str(trial.root.resolve(strict=True)) + "/"
+        self.witness = trial.observer.witness.resolve(strict=True)
         self.guard_only = guard_only
         self.store = set() if guard_only else {
             self.root + name for name in store_targets(trial.build.schema)}
@@ -1083,10 +1084,15 @@ class NoRequests(EntryAudit):
         peer = self.pairs.get(name) if name.startswith("socket:") else name
         if not peer:
             return False
-        for path in Path(f"/proc/{other}/fd").iterdir():
-            with suppress(FileNotFoundError):
-                if os.readlink(path) == peer:
-                    return True
+        # The worker can still be traced after the guard has been reaped.
+        # An absent fd table cannot prove an internal endpoint.
+        if other not in self.observer.live:
+            return False
+        with suppress(FileNotFoundError):
+            for path in Path(f"/proc/{other}/fd").iterdir():
+                with suppress(FileNotFoundError):
+                    if os.readlink(path) == peer:
+                        return True
         return False
 
     def observe(self, pid, number, args):
@@ -1143,7 +1149,7 @@ class NoRequests(EntryAudit):
             return
         leader = thread_group(pid)
         if leader == app.pid:
-            require(fd == 1 or name in {str(obs.witness / k) for k in
+            require(fd == 1 or name in {str(self.witness / k) for k in
                     ("init", "entries", "wire", "synced")}, "effect-witness-write")
             return
         if name.startswith(("socket:", "pipe:")):
@@ -1291,11 +1297,18 @@ class MapperTimeout(EntryAudit):
         target, sig = signal_target(pid, number, args)
         if target not in (mapper.pid, -mapper.group) or not sig or sig in self.signals:
             return
-        state = Path(f"/proc/{mapper.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
-        require(mapper.pid in obs.live and state in (b"R", b"S", b"D")
-                and os.getpgid(mapper.pid) == mapper.group, "mapper-timeout-not-live")
+        # Only the first successful termination begins shutdown. A later
+        # group signal may race a waitable zombie or a completed reap.
+        cleanup = any(s in self.signals for s in TERMINATION)
+        if not cleanup:
+            state = Path(f"/proc/{mapper.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
+            require(mapper.pid in obs.live and mapper.pid not in obs.exiting
+                    and state in (b"R", b"S", b"D", b"t")
+                    and os.getpgid(mapper.pid) == mapper.group, "mapper-timeout-not-live")
 
         def accepted(result):
+            if cleanup and result == -errno.ESRCH:
+                return  # no delivery; cannot explain the observed death
             require(result == 0, "mapper-timeout-signal")
             if sig not in self.signals or self.signals[sig] > now:
                 self.signals[sig] = now
@@ -1362,6 +1375,101 @@ def group_gone(group):
     return False
 
 
+def scratch_entry(name, pid=None):
+    """Inspect the name without following links in the cleanup path."""
+    parts = Path(name).parts
+    # lookup(resolve=False) gives relative names a kernel reference to
+    # the stopped task's cwd or dirfd. Start the no-follow walk there.
+    base = 1
+    if pid and parts[:3] == ("/", "proc", str(pid)):
+        if len(parts) > 4 and parts[3] == "cwd":
+            base = 4
+        elif len(parts) > 5 and parts[3] == "fd" and parts[4].isdigit():
+            base = 5
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
+    directory = os.open(os.path.join(*parts[:base]), flags)
+    try:
+        for part in parts[base:-1]:
+            child = os.open(part, flags | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+    finally:
+        os.close(directory)
+
+
+class ScratchAudit(EntryAudit):
+    """Bracket removal of the actual exec cwd, without tracing wait loops."""
+
+    def __init__(self, observer):
+        self.observer = observer
+        self.pins = {}
+        self.pending = set()
+        self.cleaned = set()
+        self.closed = False
+        # rmdir, unlinkat(AT_REMOVEDIR), and replacement by rename[at[2]].
+        super().__init__((84, 263, 82, 264, 316), self.removal)
+
+    def pin(self, app, cwd):
+        require(not self.closed, "scratch")
+        fd = os.open(cwd, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.observer.retained.append(fd)
+        info = os.fstat(fd)
+        key = info.st_dev, info.st_ino
+        require(key not in self.pins and info.st_nlink and os.path.samestat(info, scratch_entry(app.scratch))
+                and stat.S_IMODE(info.st_mode) == 0o700
+                and not os.listdir(f"/proc/self/fd/{fd}"), "scratch")
+        self.pins[key] = app, fd
+
+    def removal(self, pid, number, args):
+        if self.closed or len(self.pins) == len(self.cleaned):
+            return
+        if number == 263 and not args[2] & 512:  # unlinkat without AT_REMOVEDIR
+            return
+        if number == 82:
+            number, args = 2, args[1:]
+        elif number in (264, 316):
+            number, args = 257, args[2:]
+        name = lookup(pid, number, args, resolve=False)
+        try:
+            target = scratch_entry(name, pid)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        pin = self.pins.get((target.st_dev, target.st_ino))
+        if pin is None:
+            return
+        app, fd = pin
+        require(app.pid not in self.pending, "scratch-overlap")
+        self.pending.add(app.pid)
+        obs = self.observer
+        # The owner can still have a waitable zombie after our final
+        # ptrace notification. Check for a linked pin *after* disappearance
+        # and before resuming the original call, never at its return alone.
+        ordered = (obs.caller(pid) == obs.caller(app.pid) and obs.group_reaped(app)
+                   and os.fstat(fd).st_nlink > 0)
+
+        def returned(result):
+            self.pending.remove(app.pid)
+            if not self.closed and ordered and result == 0 and os.fstat(fd).st_nlink == 0:
+                self.cleaned.add(app.pid)
+
+        return returned
+
+    def verify(self, app):
+        require(app.pid in self.cleaned, "scratch-reap-order")
+        try:
+            scratch_entry(app.scratch)
+        except FileNotFoundError:
+            return
+        except NotADirectoryError:
+            pass  # an ancestor was replaced, possibly by a symlink
+        raise Violation("scratch-cleanup")
+
+    def complete(self):
+        for app, _ in self.pins.values():
+            self.verify(app)
+
+
 def pipe_end(handle):
     """After shutdown, require EOF even if a live worker kept a writer alias."""
     fd = os.open(f"/proc/self/fd/{handle}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -1391,6 +1499,7 @@ class Observer:
         self.initial = set()
         self.attaching = set()
         self.early_stop = set()
+        self.exiting = set()
         self.exits = {}
         self.execs = []
         self.exec_times = {}
@@ -1407,6 +1516,7 @@ class Observer:
         self.allow_cli = False
         self.apps = []
         self.mappers = []
+        self.scratch = ScratchAudit(self)
         self.racers = {}
         self.mapped = {}
         self.outputs = {}
@@ -1499,7 +1609,7 @@ class Observer:
         children = [m for m in self.mappers if self.caller(m.pid) == command.proc.pid]
         require(len(children) == 1, "mapper-caller")
         mapper, = children
-        require(mapper.argv[1:] == [str(path)] and not mapper.scratch.exists(), "mapper-argv")
+        require(mapper.argv[1:] == [str(path)] and not os.path.lexists(mapper.scratch), "mapper-argv")
         self.stopped(mapper, code)
         if mapper.pid in self.mapped:
             require(self.mapped[mapper.pid] == b"", "mapper-reply")
@@ -1704,8 +1814,12 @@ class Observer:
         require(settings == expected and len(env) == len(expected), "handler-env")
         require(sorted(p.name for p in (proc / "fd").iterdir()) == ["0", "1", "2"]
                 and os.readlink(proc / "fd/2") == "/dev/null", "handler-fds")
-        require(int(status["Umask"], 8) == 0o077 and not any(scratch.iterdir())
-                and stat.S_IMODE(scratch.stat().st_mode) == 0o700, "scratch")
+        require(int(status["Umask"], 8) == 0o077, "scratch")
+        if self.direct:
+            require(not any(scratch.iterdir()) and stat.S_IMODE(scratch.stat().st_mode) == 0o700,
+                    "scratch")
+        else:
+            self.scratch.pin(app, proc / "cwd")
         require(app.group == pid and app.group != os.getpgrp(), "app-group")
         if mode == "activity" and not self.direct:
             self.inputs[pid] = os.open(proc / "fd/0", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -1790,23 +1904,20 @@ class Observer:
             self.launch(pid)
             sig = 0
         elif event == EVENT_EXIT:
+            self.exiting.add(pid)
             # Still before reparenting. The judge's own waitpid as subreaper
             # must never be the reason a reporter appears to have cleaned up.
-            if any(p.pid == pid for p in (*self.helpers, *self.mappers)):
+            if not self.direct and any(p.pid == pid for p in (*self.apps, *self.helpers, *self.mappers)):
                 status = Path(f"/proc/{pid}/status").read_text().splitlines()
                 if any(s == f"PPid:\t{os.getpid()}" for s in status):
                     self.adopted.add(pid)
             for mapper in self.mappers:
-                if (mapper.parent == pid and mapper.pid in self.exits
-                        and not Path(f"/proc/{mapper.pid}").exists() and group_gone(mapper.group)):
+                if mapper.parent == pid and self.group_reaped(mapper):
                     self.mapper_reaped.add(mapper.pid)
             for app in self.apps:
-                if app.parent == pid:
-                    members = [app, *(h for h in self.helpers if h.group == app.group)]
-                    if group_gone(app.group) and all(p.pid in self.exits and
-                            not Path(f"/proc/{p.pid}").exists() for p in members):
-                        self.guard_reaped.add(app.pid)
-                        self.guard_reaped_at[app.pid] = time.monotonic()
+                if app.parent == pid and self.group_reaped(app):
+                    self.guard_reaped.add(app.pid)
+                    self.guard_reaped_at[app.pid] = time.monotonic()
             sig = 0
         elif event == EVENT_SECCOMP:
             audit = self.audited.get(pid)
@@ -1880,6 +1991,11 @@ class Observer:
     def release_dispatch(self):
         if self.pending_release and not self.reading:
             release, worker = self.pending_release
+            # Starting the reader blocks waitpid for both endpoints. First
+            # record a stop that bounds acceptance. The mutation check has
+            # been active since send entry; creation still needs both stops.
+            if release.accepted is None and release.received is None:
+                return
             self.pending_release = None
             gate = self.launchers[worker.proc.pid].channels[release.guard]
             release.attempt = gate.check_start(self)
@@ -1932,6 +2048,23 @@ class Observer:
                 return
             time.sleep(0 if self.audited else .0001 if self.writers & self.live else .001)
 
+    def running(self, command):
+        pid = command.proc.pid
+        if self.commands.get(pid) is not command or pid not in self.live or pid in self.exiting:
+            return False
+        # A trace stop in /proc can be a pending PTRACE_EVENT_EXIT. Consume
+        # just this task's queued report, without advancing a new drainer.
+        found, status = os.waitpid(pid, os.WNOHANG)
+        if found:
+            self.event(found, status)
+        return pid in self.live and pid not in self.exiting and command.proc.returncode is None
+
+    def group_reaped(self, app):
+        members = [app, *(h for h in self.helpers if h.group == app.group)]
+        return (all(p.pid in self.exits and p.pid not in self.adopted
+                    and not Path(f"/proc/{p.pid}").exists() for p in members)
+                and group_gone(app.group))
+
     def mapper_owned(self, mapper):
         require(mapper.pid in self.mapper_reaped and mapper.pid not in self.adopted, "mapper-reap")
 
@@ -1946,9 +2079,12 @@ class Observer:
             require(app.pid in self.guard_reaped and app.pid not in self.adopted and
                     not any(h.pid in self.adopted for h in self.helpers if h.group == app.group),
                     "guard-reap")
+        if app.mode == "mapper":
+            self.scratch.verify(app)
 
     def close(self):
         # Cleanup after a failed assertion never counts as an observed exit.
+        self.scratch.closed = True
         self.pending_dispatch = self.pending_release = None
         self.pending_launch = self.proving = self.launch_guard = None
         for fd in self.outputs.values():

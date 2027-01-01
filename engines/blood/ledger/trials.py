@@ -194,7 +194,7 @@ class Fixture:
 
     def refused_prefix(self, root, mode, error, **kw):
         _, calls = self.trace(root, mode, error=error, **kw)
-        assert_prefix(root, calls, recovery=False)
+        assert_prefix(root, calls, recovery=False, hot=error == "MAPPER")
 
     def receipt(self, out, replayed=None, *, name="check", epoch=1, state="IDLE", workflow="check"):
         app, rev, run, *_ = ids(self.d, name, workflow)
@@ -213,22 +213,29 @@ class Fixture:
         self.receipt(out, replayed, name=name, workflow=workflow)
 
 
-def assert_prefix(root, calls, *, recovery, verified=False):
+def assert_prefix(root, calls, *, recovery, verified=False, hot=False):
     # Require the raw read and close before any SQLite handle or lock. A
     # read-only SQLite open might touch the journal too, so count all opens.
     db = f"<{root / DB}>"
     opens = [i for i, s in enumerate(calls) if " open" in s and db in s]
-    assert len(opens) == (2 if recovery or verified else 1), "unexpected main-file opens"
+    assert len(opens) == 1 + int(recovery or verified) + int(recovery or hot), "unexpected main-file opens"
     first = opens[0]
     assert "openat2(" in calls[first] and "O_RDONLY" in calls[first]
-    last = opens[-1] if recovery or verified else len(calls)
-    prefix = calls[:last]
+    prefix = calls[:opens[1]] if len(opens) > 1 else calls
     assert not any("O_RDWR" in s or "O_WRONLY" in s or "O_CREAT" in s for s in prefix)
     assert not any("F_SETLK" in s or (" open" in s and "-journal" in s) for s in prefix)
     reads = [s for s in prefix if "pread64(" in s and db in s]
     assert len(reads) == 2 and reads[0].endswith("8192, 0) = 8192") and reads[1].endswith("1, 86015) = 1")
     assert any("close(" in s and db in s and s.endswith(" = 0") for s in prefix[first + 1:])
+    if recovery or hot:
+        proof = calls[opens[1]:opens[2] if recovery else len(calls)]
+        assert "O_RDONLY" in proof[0] and not any("O_RDWR" in s or "O_CREAT" in s for s in proof)
+        locked = next(i for i, s in enumerate(proof) if db in s and "F_RDLCK" in s and "F_SETLK" in s)
+        journal = next(i for i, s in enumerate(proof) if "-journal" in s and "pread64(" in s)
+        assert locked < journal and any(db in s and "close(" in s for s in proof[journal + 1:])
+        assert not any("F_WRLCK" in s and "F_SETLK" in s or "unlink(" in s for s in proof)
     if recovery or verified:
+        last = opens[-1]
         assert "O_RDWR" in calls[last]
     if recovery:
         assert any("F_SETLK" in s and "F_WRLCK" in s and db in s for s in calls[last:])

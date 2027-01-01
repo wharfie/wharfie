@@ -191,11 +191,29 @@ fn missing(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
+pub(super) fn sqlite_unavailable(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(
+            ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+                | ErrorCode::ReadOnly
+                | ErrorCode::PermissionDenied
+                | ErrorCode::OutOfMemory
+        )
+    )
+}
+
 // The probe is both an ownership check and a real read of a potentially
 // busy database. A lock timeout or failed copy is not evidence of a
 // different owner. Missing mandatory members and invalid bytes are.
 fn probe_error(error: anyhow::Error) -> anyhow::Error {
-    use rusqlite::ErrorCode;
     if error.is::<Refusal>() {
         return error;
     }
@@ -205,21 +223,7 @@ fn probe_error(error: anyhow::Error) -> anyhow::Error {
             Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::EACCES)
         ) && e.kind() != io::ErrorKind::UnexpectedEof
     } else {
-        matches!(
-            error
-                .downcast_ref::<rusqlite::Error>()
-                .and_then(rusqlite::Error::sqlite_error_code),
-            Some(
-                ErrorCode::DatabaseBusy
-                    | ErrorCode::DatabaseLocked
-                    | ErrorCode::SystemIoFailure
-                    | ErrorCode::DiskFull
-                    | ErrorCode::CannotOpen
-                    | ErrorCode::ReadOnly
-                    | ErrorCode::PermissionDenied
-                    | ErrorCode::OutOfMemory
-            )
-        )
+        sqlite_unavailable(&error)
     };
     error.context(if unavailable {
         Refusal::Io
@@ -445,6 +449,7 @@ fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portable::diagnostic;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -590,6 +595,181 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_projection_read_after_the_admission_seal_is_io() -> Result<()> {
+        use rusqlite::ffi;
+
+        unsafe extern "C" fn fail_read(
+            ctx: *mut ffi::sqlite3_context,
+            _: libc::c_int,
+            _: *mut *mut ffi::sqlite3_value,
+        ) {
+            // SAFETY: SQLite owns the live result context for this call.
+            unsafe { ffi::sqlite3_result_error_code(ctx, ffi::SQLITE_IOERR_READ) }
+        }
+
+        let root = tempfile::tempdir()?;
+        let (d, mut store, _) = active_store(root.path())?;
+        // SAFETY: register a static, zero-argument callback on this test
+        // connection only. No application pointer or borrowed data escapes.
+        let rc = unsafe {
+            ffi::sqlite3_create_function(
+                store.0.handle(),
+                c"fail_read".as_ptr(),
+                0,
+                ffi::SQLITE_UTF8,
+                std::ptr::null_mut(),
+                Some(fail_read),
+                None,
+                None,
+            )
+        };
+        assert_eq!(rc, ffi::SQLITE_OK);
+        // Shadow only the projection read. Authority, seal and event
+        // replay still see the real committed rows.
+        AFTER_ADMISSION_COMMIT.set(Some(|db, _, _| {
+            db.execute_batch(
+                "CREATE TEMP VIEW projections AS
+                 SELECT name,fail_read() AS data,chain FROM main.projections",
+            )?;
+            Ok(())
+        }));
+        let request = d.request("live", "check", Value::Null)?;
+        for error in [
+            admit(&mut store, &d, "live", request.clone()).unwrap_err(),
+            read(&mut store, &d, "live", false).unwrap_err(),
+            admit(&mut store, &d, "live", request.clone()).unwrap_err(),
+        ] {
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code),
+                Some(rusqlite::ErrorCode::SystemIoFailure)
+            );
+            assert_eq!(diagnostic(&error), (6, "IO"));
+        }
+        store.0.execute_batch("DROP VIEW temp.projections")?;
+        assert_eq!(admit(&mut store, &d, "live", request)?["replayed"], true);
+        assert_eq!(checked(&store.0, &d, "live")?.run.seq, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sealed_admission_requires_the_run_and_projection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, _) = active_store(root.path())?;
+        let absent = read(&mut store, &d, "live", false).unwrap_err();
+        assert_eq!(diagnostic(&absent), (3, "NOT_FOUND"));
+        AFTER_ADMISSION_COMMIT.set(Some(|db, _, _| {
+            db.execute_batch("CREATE TEMP VIEW runs AS SELECT * FROM main.runs WHERE 0")?;
+            Ok(())
+        }));
+        let request = d.request("live", "check", Value::Null)?;
+        let error = admit(&mut store, &d, "live", request).unwrap_err();
+        assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
+        store.0.execute_batch("DROP VIEW temp.runs")?;
+
+        AFTER_ADMISSION_COMMIT.set(Some(|db, _, h| {
+            db.execute("DELETE FROM projections WHERE name=?1", [h.run.name()])?;
+            Ok(())
+        }));
+        let request = d.request("other", "check", Value::Null)?;
+        let error = admit(&mut store, &d, "other", request).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::QueryReturnedNoRows)
+        ));
+        assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_admission_nonce_cannot_be_the_authorizing_session() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let request = d.request("live", "check", Value::Null)?;
+        admit(&mut store, &d, "live", request.clone())?;
+        let (event, private): (String, String) = store.0.query_row(
+            "SELECT event,private FROM events WHERE name='live' AND seq=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut change: Change = serde_json::from_str(&private)?;
+        let Change::Admit { session, nonce, .. } = &mut change else {
+            bail!("missing admission")
+        };
+        assert!(Some(session.as_str()) == active.session.as_deref());
+        assert!(nonce != session);
+        nonce.clone_from(session);
+
+        // Reseal both rows. The public event and the session digest in
+        // the projection are unchanged, so only the receipt rule can fail.
+        let event: Value = serde_json::from_str(&event)?;
+        let sealed = serde_json::to_vec(&("", event, &change, codec::sha(&[])))?;
+        let chain = codec::sha(&sealed);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        tx.execute(
+            "UPDATE events SET private=?1,chain=?2 WHERE name='live' AND seq=1",
+            params![serde_json::to_string(&change)?, chain],
+        )?;
+        tx.execute("UPDATE projections SET chain=?1 WHERE name='live'", [chain])?;
+        tx.commit()?;
+        let error = admit(&mut store, &d, "live", request).unwrap_err();
+        assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
+        assert_eq!(error.root_cause().to_string(), "invalid admission receipt");
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut fresh = History::new("fresh", d.request("fresh", "check", Value::Null)?, &d)?;
+        save_request(&tx, &fresh.run)?;
+        let result = fresh.publish(&tx, change, &[], active.row.epoch, 7);
+        assert_eq!(result.unwrap_err().to_string(), "invalid admission receipt");
+        Ok(())
+    }
+
+    fn replace_and_claim(
+        db: &mut Connection,
+        d: &Descriptor,
+        original: &History,
+    ) -> Result<History> {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let next = Authority::read(&tx, &d.id)?.acquire(&tx)?;
+        commit(tx, &d.id, None)?;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let mut h = checked(&tx, d, original.run.name())?;
+        assert_eq!(h.chain, original.chain);
+        let claim = Change::Claim { nonce: nonce(&tx)? };
+        h.publish(&tx, claim, &[], next.row.epoch, now()?)?;
+        commit(tx, &d.id, Some(&h))?;
+        Ok(h)
+    }
+
+    #[test]
+    fn the_creating_start_returns_the_cursor_after_a_lost_commit_reply() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let request = d.request("live", "check", Value::Null)?;
+        AFTER_ADMISSION_COMMIT.set(Some(|db, d, original| {
+            assert_eq!(original.status(), "READY");
+            let mut peer = Connection::open(db.path().context("missing ledger path")?)?;
+            replace_and_claim(&mut peer, d, original)?;
+            Ok(())
+        }));
+        let created = admit(&mut store, &d, "live", request.clone())?;
+        let live = checked(&store.0, &d, "live")?;
+        assert_eq!(created["replayed"], false);
+        assert_eq!(created["current"]["status"], "CLAIMED");
+        assert_eq!(created["current"], live.data["cursor"]["current"]);
+        assert_eq!(live.data["receipt"]["admissionEpoch"], active.row.epoch);
+        assert_eq!(
+            live.data["receipt"]["admissionSessionDigest"],
+            active.release_key()?.1
+        );
+        let replay = admit(&mut store, &d, "live", request)?;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["current"], created["current"]);
+        Ok(())
+    }
+
+    #[test]
     fn same_millisecond_admissions_cannot_confirm_each_others_commit() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (d, mut store, active) = active_store(root.path())?;
@@ -624,13 +804,16 @@ mod tests {
         assert_ne!(rolled_back.chain, winner.chain);
         let error = commit_admission(first, &d, &mut rolled_back).unwrap_err();
         assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
-        let tx = store.0.transaction_with_behavior(Immediate)?;
-        active.acquire(&tx)?;
-        commit(tx, &d.id, None)?;
+        let original = checked(&store.0, &d, "live")?;
+        assert_eq!(original.chain, winner.chain);
+        assert_ne!(original.chain, lost.chain);
+        let advanced = replace_and_claim(&mut store.0, &d, &original)?;
         commit_admission(second, &d, &mut winner)?;
-        let actual = checked(&store.0, &d, "live")?;
-        assert_eq!(actual.chain, winner.chain);
-        assert_ne!(actual.chain, lost.chain);
+        assert_eq!(winner.run.seq, 2);
+        assert_eq!(winner.status(), "CLAIMED");
+        assert_eq!(winner.chain, advanced.chain);
+        assert_eq!(winner.data["cursor"], advanced.data["cursor"]);
+        assert_eq!(winner.data["receipt"], original.data["receipt"]);
         let reply = admit(&mut store, &d, "live", winner.run.request)?;
         assert_eq!(reply["replayed"], true);
         let receipt: String = store.0.query_row(
@@ -639,15 +822,19 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(receipt.len(), 32);
-        assert!(!actual.data.to_string().contains(&receipt));
+        assert!(!original.data.to_string().contains(&receipt));
+        assert!(!advanced.data.to_string().contains(&receipt));
         assert!(!reply.to_string().contains(&receipt));
         // Matching seal columns alone cannot validate damaged private bytes.
         store.0.execute(
-            "UPDATE events SET private=json_remove(private,'$.nonce') WHERE name='live'",
+            "UPDATE events SET private=json_remove(private,'$.nonce') WHERE name='live' AND seq=1",
             [],
         )?;
         let read = store.0.transaction()?;
-        assert!(confirm_admission(&read, &d, &actual).is_err());
+        let error = confirm_admission(&read, &d, &original)
+            .err()
+            .context("accepted damaged admission")?;
+        assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
         Ok(())
     }
 
@@ -898,6 +1085,29 @@ mod tests {
         let tx = store.0.transaction_with_behavior(Immediate)?;
         h.publish(&tx, Change::Settle { exit }, &bytes, h.run.epoch, 3)?;
         commit(tx, &store.1, Some(h))
+    }
+
+    #[test]
+    fn an_eof_decoding_retained_bytes_is_corrupt_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let original = checked(&store.0, &d, "run")?;
+        let (mut h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
+        let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+            "attemptId":start["attemptId"],"type":"completed","result":"ok"});
+        settle_attempt(&mut store, &mut h, &start, &reply)?;
+        store.0.execute(
+            "UPDATE events SET transcript=x'00' WHERE name='run' AND seq=?1",
+            [h.run.seq],
+        )?;
+        let read = store.0.transaction()?;
+        let error = confirm_admission(&read, &d, &original)
+            .err()
+            .context("accepted truncated transcript")?;
+        let cause = error.downcast_ref::<io::Error>().context("missing EOF")?;
+        assert_eq!(cause.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
+        Ok(())
     }
 
     #[test]

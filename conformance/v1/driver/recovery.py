@@ -316,7 +316,7 @@ def interrupted_drain(t):
     worker, app = held(t)
     for action in ("takeover-older", "drain-older"):
         refuse_stale(t, action)
-    drainer = t.command("drain", epoch=t.epoch)
+    drainer = t.request_drain(worker)
     t.mark("request-drain")
     def read_drain():
         snapshot = t.snapshot()

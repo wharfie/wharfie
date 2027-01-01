@@ -242,7 +242,8 @@ impl History {
                     sequence == 1
                         && *store == root::identity(&id)
                         && valid_nonce(session)
-                        && valid_nonce(nonce),
+                        && valid_nonce(nonce)
+                        && nonce != session,
                     "invalid admission receipt"
                 );
                 let mut receipt = json!({"name":run.name,"workflowId":run.request.workflow_id,

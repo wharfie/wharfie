@@ -43,7 +43,8 @@ impl Worker {
                 Refusal::Stale
             );
             #[cfg(all(feature = "portable-test", debug_assertions))]
-            let first = members(&tx)?
+            let first = members(&tx)
+                .map_err(history_error)?
                 .first()
                 .map(|name| ids::workflow_run(&d.id.app_id, name));
             drop(tx);
@@ -62,7 +63,7 @@ impl Worker {
         } else {
             ensure!(prior.row.is_idle(), Refusal::Active);
         }
-        let runs = members(&tx).context(Refusal::Integrity)?;
+        let runs = members(&tx).map_err(history_error)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         let acquired_run = takeover
             .and_then(|_| runs.first())

@@ -104,7 +104,7 @@ priv fn match_prefix(actual: [u8], expected: [u8]) fails { Error } {
 
 // Read the VFS file directly, before the pager can restore page 1 from
 // a journal. Compare to the two pages proved against empty_image at open.
-priv fn identify_locked(store: Store, file: MainFile) needs { Sql } fails { Error } {
+priv fn identify_locked(store: Store, file: MainFile) -> Vec<u8> needs { Sql } fails { Error } {
     let moved: i32 = 0
     if Sql.moved(store.db, mut moved) != 0 { fail io() }
     if moved != 0 { fail wrong() }
@@ -117,6 +117,7 @@ priv fn identify_locked(store: Store, file: MainFile) needs { Sql } fails { Erro
     let tail = Sql.read(file, mut last, IMAGE_BYTES.to_i64() - 1)
     if tail == 522 { fail corrupt() }
     if tail != 0 { fail sql_error(tail) }
+    move actual
 }
 
 priv fn configure(store: Store, app: stage.Stage, writable: bool) needs { Os, Sql } fails { Error } {

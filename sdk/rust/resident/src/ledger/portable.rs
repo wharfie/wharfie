@@ -22,6 +22,8 @@ pub(crate) use worker::Worker;
 use crate::now_ms as now;
 #[cfg(all(feature = "portable-test", debug_assertions))]
 use crate::portable::control::{self, now};
+#[cfg(test)]
+use std::cell::Cell;
 
 #[derive(Clone, PartialEq)]
 struct Authority {
@@ -93,10 +95,13 @@ impl Authority {
         ensure!(self.row.mode == "RUNNING", Refusal::Active);
         // Concurrent starts may share the entire request, session and
         // clock sample. Seal a fresh identity in event one's private bytes.
+        let session = self.session.clone().context(Refusal::Integrity)?;
+        let nonce = nonce(db)?;
+        ensure!(nonce != session, Refusal::Io);
         Ok(Change::Admit {
             store: root::identity(id),
-            session: self.session.clone().context(Refusal::Integrity)?,
-            nonce: nonce(db)?,
+            session,
+            nonce,
         })
     }
 
@@ -238,8 +243,11 @@ fn commit_or_confirm(
 
 fn require_seal(db: &Connection, h: &History) -> Result<()> {
     let present = db
-        .prepare("SELECT 1 FROM events WHERE name=?1 AND seq=?2 AND chain=?3")?
-        .exists(params![h.run.name(), h.run.seq, h.chain])?;
+        .prepare("SELECT 1 FROM events WHERE name=?1 AND seq=?2 AND chain=?3")
+        .and_then(|mut query| query.exists(params![h.run.name(), h.run.seq, h.chain]))
+        .map_err(|error| history_error(error.into()))?;
+    // A different writer may have won. Absence of our own seal alone
+    // cannot establish corruption of the winner's history.
     ensure!(present, Refusal::Io);
     Ok(())
 }
@@ -249,8 +257,17 @@ fn confirm_admission(db: &Connection, d: &Descriptor, original: &History) -> Res
     ensure!(original.run.seq == 1, Refusal::Integrity);
     require_seal(db, original)?;
     // Replay verifies the private nonce under the original seal. Return
-    // the cursor from this same snapshot even if work has advanced.
-    checked_for(db, d, original.run.name(), &current).context(Refusal::Integrity)
+    // the cursor from this same snapshot even if work has advanced. A
+    // sealed event without its run is incomplete history.
+    load_for(db, d, original.run.name(), &current)?.context(Refusal::Integrity)
+}
+
+#[cfg(test)]
+type AdmissionHook = fn(&Connection, &Descriptor, &History) -> Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_ADMISSION_COMMIT: Cell<Option<AdmissionHook>> = const { Cell::new(None) };
 }
 
 fn commit_admission(
@@ -259,6 +276,13 @@ fn commit_admission(
     admitted: &mut History,
 ) -> Result<()> {
     Authority::read(&tx, &d.id)?.check_history(admitted)?;
+    // Unit tests can finish the transaction behind the handle. The normal
+    // COMMIT then fails in autocommit mode, as for a lost acknowledgement.
+    #[cfg(test)]
+    if let Some(after) = AFTER_ADMISSION_COMMIT.take() {
+        tx.execute_batch("COMMIT")?;
+        after(&tx, d, admitted)?;
+    }
     commit_or_confirm(tx, |read| {
         *admitted = confirm_admission(read, d, admitted)?;
         Ok(())
@@ -317,6 +341,21 @@ fn confirm(
     Ok(())
 }
 
+fn history_error(error: anyhow::Error) -> anyhow::Error {
+    // A truncated frame can produce UnexpectedEof while decoding a slice
+    // already read from SQLite. Only a storage failure warrants IO.
+    let unavailable = root::sqlite_unavailable(&error)
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error().is_some())
+        || matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io));
+    error.context(if unavailable {
+        Refusal::Io
+    } else {
+        Refusal::Integrity
+    })
+}
+
 fn members(db: &Connection) -> Result<Vec<String>> {
     ensure!(
         !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
@@ -341,11 +380,20 @@ fn checked(db: &Connection, d: &Descriptor, name: &str) -> Result<History> {
 }
 
 fn checked_for(db: &Connection, d: &Descriptor, name: &str, owner: &Authority) -> Result<History> {
-    let h = History::load(db, d, name)
-        .context(Refusal::Integrity)?
-        .context(Refusal::NotFound)?;
-    owner.check_history(&h)?;
-    Ok(h)
+    load_for(db, d, name, owner)?.context(Refusal::NotFound)
+}
+
+fn load_for(
+    db: &Connection,
+    d: &Descriptor,
+    name: &str,
+    owner: &Authority,
+) -> Result<Option<History>> {
+    let history = History::load(db, d, name).map_err(history_error)?;
+    if let Some(h) = &history {
+        owner.check_history(h)?;
+    }
+    Ok(history)
 }
 
 pub(crate) fn admit(
@@ -356,11 +404,10 @@ pub(crate) fn admit(
 ) -> Result<Value> {
     let tx = db.0.transaction_with_behavior(Immediate)?;
     let prior = Authority::read(&tx, &d.id)?;
-    members(&tx).context(Refusal::Integrity)?;
-    let existing = History::load(&tx, d, name).context(Refusal::Integrity)?;
+    members(&tx).map_err(history_error)?;
+    let existing = load_for(&tx, d, name, &prior)?;
     let replayed = existing.is_some();
     let h = if let Some(h) = existing {
-        prior.check_history(&h)?;
         ensure!(h.run.request == request, Refusal::Conflict);
         h
     } else {
@@ -410,7 +457,7 @@ pub(crate) fn admit(
 
 pub(crate) fn read(db: &mut Ledger, d: &Descriptor, name: &str, output: bool) -> Result<Value> {
     let tx = db.0.transaction()?;
-    members(&tx).context(Refusal::Integrity)?;
+    members(&tx).map_err(history_error)?;
     let h = checked(&tx, d, name)?;
     let current = &h.data["cursor"]["current"];
     let scope = &h.data["scope"];
