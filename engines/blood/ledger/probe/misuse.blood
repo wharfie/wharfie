@@ -37,6 +37,86 @@ priv fn overlap(root: str, app: stage.Stage, op: str, fd: i32) needs { Gate, led
     let _ = ledger.observe(store, app)?
 }
 
+priv fn publication(root: str, app: stage.Stage, op: str, fd: i32) needs { Gate, ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error } {
+    let input = codec.decode(r#"{"path":"/nested"}"#) ?? fail fault()
+    let item = ledger.prepare(app, "check", op, input)?
+    let old = ledger.initialize(root, app, item)?
+    ledger.unlock(old)
+    let live = ledger.initialize(root, app, item)?
+    defer { ledger.unlock(live) }
+    if !old.fresh || !live.fresh { fail fault() }
+    let test = if op == "stale" { old.clone() } else { live.clone() }
+    if op == "thread" && Gate.thread(1) != 0 { fail fault() }
+    let denied = try {
+        if op == "stale" || op == "thread" {
+            ledger.publish(test, app)?
+        } else {
+            nested(root, app, item, op)?
+        }
+        false
+    } catch {
+        ledger.Error { code } => code == "IO"
+    }
+    if op == "stale" || op == "thread" { ledger.unlock(test) }
+    if op == "thread" && Gate.thread(0) != 0 { fail fault() }
+    if !denied { fail ledger.Error { code: "USAGE" } }
+    gate(fd, "publication-$op", item.run_id, 0)?
+    ledger.publish(live, app)?
+}
+
+// Every refusal must come from the operation under test. The original
+// owner will commit the exact pending decision after the external lock check.
+priv fn denied_operations(store: ledger.Store, app: stage.Stage, item: ledger.Intent, pending: ledger.Decision, foreign: bool) -> bool needs { ledger.Os, ledger.Sql, std.sys.Clock } {
+    let ops: Vec<str> = ["observe", "inspect", "ready", "begin_admission", "acquire", "draining", "release",
+        "flush", "abort", "commit"]
+    let view = pending.view.clone()
+    for i in 0..ops.len() {
+        if !foreign && ops[i] == "flush" { break }
+        let denied = try {
+            match ops[i] {
+                "observe" => { let _ = ledger.observe(store, app)? }
+                "inspect" => { let _ = ledger.inspect(store, app, "check")? }
+                "ready" => { let _ = ledger.ready(store, app, view.owner)? }
+                "begin_admission" => { let _ = ledger.begin_admission(store, app, item, view.owner)? }
+                "acquire" => { let _ = ledger.acquire(store, app, view.owner, .None)? }
+                "draining" => ledger.draining(store, app, view.owner, view.head)?
+                "release" => ledger.release(store, app, view.owner, view.head)?
+                "flush" => ledger.flush(store)?
+                "abort" => ledger.abort(store)?
+                "commit" => ledger.commit(store, app, item, pending)?
+                _ => return false
+            }
+            false
+        } catch {
+            ledger.Error { code } => code == "IO"
+        }
+        if !denied { return false }
+    }
+    if foreign { ledger.close(store) }
+    true
+}
+
+priv fn handles(root: str, app: stage.Stage, op: str, fd: i32) needs { Gate, ledger.Os, ledger.Sql, std.sys.Clock, std.sys.Stdio } fails { ledger.Error } {
+    let input = codec.decode(r#"{"path":"/nested"}"#) ?? fail fault()
+    let item = ledger.prepare(app, "check", op, input)?
+    let old = ledger.open(root, app, true)?
+    ledger.close(old)
+    let live = ledger.open(root, app, true)?
+    defer { ledger.close(live) }
+    let prior = ledger.observe(live, app)?
+    let pending = ledger.begin_admission(live, app, item, prior)?
+    if pending.replayed { fail fault() }
+    let test = if op == "stale" { old.clone() } else { live.clone() }
+    if op == "thread" && Gate.thread(1) != 0 { fail fault() }
+    let ok = denied_operations(test, app, item, pending, op != "pending")
+    if op == "thread" && Gate.thread(0) != 0 { fail fault() }
+    if !ok { fail ledger.Error { code: "USAGE" } }
+    gate(fd, "after-$op", item.run_id, prior.epoch)?
+    ledger.commit(live, app, item, pending)?
+    let owner = ledger.observe(live, app)?
+    if owner.state != "IDLE" || owner.epoch != 2 { fail fault() }
+}
+
 // A stale replay has the very same durable seal. An old, valid receipt
 // can also remain in the DB while a different new admission is pending.
 priv fn handoff(root: str, app: stage.Stage, kind: str, path: str) -> str needs { ledger.Os, ledger.Sql, std.sys.Clock } fails { ledger.Error } {

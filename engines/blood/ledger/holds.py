@@ -434,19 +434,34 @@ def overlap(f, op):
     original = (root / DB).read_bytes()
     with paused(f, root, "overlap", "after-" + op, name=op, epoch=1) as p:
         directory_lock(root, held=False)
-        with (root / DB).open("r+b") as db:
-            try:
-                fcntl.lockf(db, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0x40000001)
-            except BlockingIOError:
-                reserved = True
-            else:
-                reserved = False
+        reserved = reserved_by(root) == p.pid
         print(f"Nested {op} during admission: original writer still holds RESERVED={reserved}")
         go(p)
         finish(p, op)
         assert reserved
+    if op in ("stale", "thread", "pending"):
+        assert len(rows(root)["receipts"]) == 2
+        f.receipt(unchanged(f, root, "start", name=op, path="/nested"), True, name=op)
+        print(f"{op}: denied handle calls left original writer able to commit and replay exactly once")
+        return
     assert (root / DB).read_bytes() == original
     check(f, root, f.p)
+
+
+def publication(f, op):
+    root = private(f.base / f"publication-{op}")
+    with paused(f, root, "publication", "publication-" + op, name=op) as p:
+        directory_lock(root, held=True)
+        assert contents(root) == {}
+        anonymous = [fd.stat() for fd in Path(f"/proc/{p.pid}/fd").iterdir()
+                     if str(root) + "/" in os.readlink(fd) and fd.stat().st_nlink == 0]
+        assert len(anonymous) == 1 and anonymous[0].st_size == 21 * 4096
+        go(p)
+        assert finish(p, op) == b""
+    directory_lock(root, held=False)
+    assert (root / DB).stat().st_ino == anonymous[0].st_ino
+    empty_store(f, root)
+    print(f"Publication {op}: original flock and anonymous inode held; only owner published and unlocked")
 
 
 def handoff(f, kind):
@@ -979,7 +994,9 @@ def main(base):
     cases += [(committed_identity, normal, wrapped, change, spill) for change, spill in
               (("version", False), ("version", True), ("binding", True), ("none", True))]
     cases += [(warm_index, normal, mode) for mode in ("ready", "release")]
-    cases += [(overlap, normal, op) for op in ("preflight", "initialize", "open")]
+    nested = ("preflight", "initialize", "open", "stale", "thread")
+    cases += [(overlap, normal, op) for op in (*nested, "pending")]
+    cases += [(publication, normal, op) for op in nested]
     cases += [(handoff, normal, kind) for kind in ("stale-replay", "prior-receipt", "changed-input",
                                                  "changed-view", "changed-replay")]
     failed = []
