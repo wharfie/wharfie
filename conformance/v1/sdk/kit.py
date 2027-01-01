@@ -17,7 +17,7 @@ from scenarios import HERE, declarations, echo
 from wire import Violation, decode, require
 
 
-M1_DIGEST = "b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f"
+M1_DIGEST = "fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf"
 
 
 def digest(files):
@@ -35,7 +35,7 @@ def suite():
     registry = decode((base / "profiles.json").read_bytes())
     inherited = [base / f for f in registry["suiteFiles"]]
     inherited += [p for p in (base / "vectors").rglob("*") if p.is_file()]
-    require(len(inherited) == 31 and digest(inherited) == M1_DIGEST, "m1-lock")
+    require(len(inherited) == 32 and digest(inherited) == M1_DIGEST, "m1-lock")
     kit = [p for p in HERE.iterdir() if p.suffix in (".raw", ".py", ".json", ".md")]
     kit.extend((HERE / "native").rglob("*.go"))
     return digest(inherited + kit)

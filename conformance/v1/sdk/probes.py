@@ -43,8 +43,9 @@ def bounds():
 
 def codec():
     rows = (VECTORS / "canonical.raw").read_bytes().split(b"\n")
-    for line, name in ((12, "order"), (13, "escapes")):
+    for line, name in ((12, "order"), (12, "order-equivalent"), (13, "escapes")):
         yield name, (VECTORS / (name + ".raw")).read_bytes(), rows[line - 1]
+    yield "safe-spellings", b"[1.0,1e2,1.50]", b"[1,100,1.5]"
 
 
 def values(handler, raw, expected):

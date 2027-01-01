@@ -30,7 +30,7 @@ jobs:
         run: |
           python3 -ISB conformance/v1/sdk/kit.py self-test \
             --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" | tee "$RUNNER_TEMP/sdk-results"
-          grep -Fx 'ok 158 cases; 98 mutants' "$RUNNER_TEMP/sdk-results"
+          grep -Fx 'ok 160 cases; 98 mutants' "$RUNNER_TEMP/sdk-results"
           test "$(grep -c '^reject ' "$RUNNER_TEMP/sdk-results")" = 98
           test "$(grep -c '^accept pad-' "$RUNNER_TEMP/sdk-results")" = 2
           sed 's/^/    /' "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
@@ -54,7 +54,7 @@ jobs:
           python3 -ISB conformance/v1/sdk/external.py "$RUNNER_TEMP/compiler" \
             "$RUNNER_TEMP/handler" "$RUNNER_TEMP/sdk-results" \
             "$RUNNER_TEMP/static-compiler" "$RUNNER_TEMP/static-handler" | tee "$RUNNER_TEMP/external-results"
-          test "$(grep -Fxc 'ok 158 cases; 0 mutants' "$RUNNER_TEMP/external-results")" = 2
+          test "$(grep -Fxc 'ok 160 cases; 0 mutants' "$RUNNER_TEMP/external-results")" = 2
           test "$(grep -c '^accept-static ' "$RUNNER_TEMP/external-results")" = 2
           test "$(grep -c '^accept-loader ' "$RUNNER_TEMP/external-results")" = 2
           test "$(grep -c '^reject-external ' "$RUNNER_TEMP/external-results")" = 9

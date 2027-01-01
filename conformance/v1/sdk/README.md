@@ -38,10 +38,10 @@ of trusted programs, not a sandbox.
 the union of the [first-proof members](../README.md#qualification-unit)
 and the direct `sdk/` files ending in `.md`, `.py`, `.json`, `.raw` plus
 `sdk/native/**/*.go`, using the same relative paths, byte ordering and
-framing. The second must match the 31-member M1 case bundle:
-`b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f`. Review
+framing. The second must match the 32-member M1 case bundle:
+`fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`. Review
 changes before updating either pin. [CI](../../../.github/workflows/portable-sdk-kit.yml)
-checks out the exact candidate. All **158** [declaration](scenarios.py) and
+checks out the exact candidate. All **160** [declaration](scenarios.py) and
 [process](probes.py) cases run before the [98 named mutants](controls.py)
 and two additional valid padding peers. Only `self-test` stages private Python
 scripts with the judge's interpreter. Each mutant needs a passing counterpart,
@@ -245,8 +245,10 @@ Oversized outputs and raw JSON space padding are judge controls;
 never require a normal SDK to emit illegal bytes. Check selected-request
 overflow before dispatch, 64 authored levels independently of the outer
 128, and feed every raw rejection vector (including BOM and underflow)
-directly in `start.input`. Compare `order.raw` and `escapes.raw` to rows
-12 and 13 respectively, splitting canonical bytes only at LF.
+directly in `start.input`. Compare both `order.raw` and `order-equivalent.raw`
+to row 12 and `escapes.raw` to row 13, splitting canonical bytes only at LF.
+Also require `[1.0,1e2,1.50]` to produce `[1,100,1.5]` in the judge and
+in each independently staged handler.
 
 ## Evidence from each SDK
 
