@@ -23,7 +23,48 @@ COMBINE = False
 root = Path(os.environ["WHARFIE_DATA_ROOT"])
 descriptor = Path(os.environ["WHARFIE_PORTABLE_DESCRIPTOR"])
 handler = str(descriptor.with_name("handler"))
-spec = json.loads(descriptor.read_bytes())
+
+
+def reject_untrusted():
+    raw = descriptor.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != os.environ["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"]:
+        sys.exit(integrity())
+    try:
+        doc = json.loads(raw.decode())
+        contract = doc["contract"]
+        plan = contract["workflows"]["check"]["steps"]
+        if (doc["descriptorVersion"] != 1 or "workloads" in contract
+                or any(contract[k] != 1 for k in ["operatorVersion", "processVersion", "protocolVersion"])
+                or contract["interpreterPrefix"] or contract["roles"]["mapper"] != "handler"
+                or not 1 <= len(plan) <= 64 or len({s["id"] for s in plan}) != len(plan)
+                or any(s.get("delayMs", 1) < 1 for s in plan)
+                or any(s.get("activity", "capture") not in contract["activities"] for s in plan)):
+            raise ValueError()
+        for step in plan:
+            if step.get("input", {}).get("step") == step["id"]:
+                raise ValueError()
+        for name, path in (("engine", descriptor.with_name("engine")), ("handler", Path(handler))):
+            locked = doc["payloads"][name]
+            if len(locked["sha256"]) != 64:
+                raise ValueError()
+            data = path.read_bytes()
+            if locked != dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest()):
+                sys.exit(integrity())
+    except (TypeError, ValueError, KeyError):
+        print("DESCRIPTOR", file=sys.stderr)
+        sys.exit(2)
+    if contract["capabilities"] != ["linear", "timer", "unsafe-activity"] or contract["profile"] != "m1.timer.v1":
+        print("UNSUPPORTED", file=sys.stderr)
+        sys.exit(5)
+    return doc
+
+
+def integrity():
+    print("INTEGRITY", file=sys.stderr)
+    return 6
+
+
+spec = reject_untrusted()
 definition = spec["contract"]["workflows"]["check"]
 setting = "WHARFIE_SETTING_WITNESS"
 steps = ("capture", "wait", "verify")

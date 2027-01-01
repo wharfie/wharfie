@@ -3,6 +3,7 @@ import os
 import signal
 import time
 
+from boundaries import consent
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, frames, measured,
                       packed, require, same, sha)
 from processes import Command, until, wall
@@ -63,6 +64,8 @@ def first_worker(t, clock, collect):
 
 def success(t, *, collect=False):
     trial = t.trial
+    if collect:
+        consent(t)
     t.admit(full=True)
     controlled = trial in OFFSETS
     proof = first_worker(t, wall() if controlled else None, collect)
@@ -139,6 +142,8 @@ def success(t, *, collect=False):
     t.mark("inspect-final")
     same(t.output(), output, "immutable-output")
     t.conflict()
+    if collect:
+        consent(t)
     require(not t.path.exists(), "deleted-replay")
     same(t.actions, MANIFEST["actions"], "manifest-order")
     return proof

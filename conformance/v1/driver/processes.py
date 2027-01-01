@@ -87,7 +87,7 @@ class Observer:
             return
         require(argv[0] == str(self.handler), "handler-argv")
         if mode == "cli":
-            require(not {SETTING, CONTROL, "WHARFIE_DATA_ROOT",
+            require(not {SETTING, CONTROL, "WHARFIE_DATA_ROOT", "WHARFIE_PORTABLE_DESCRIPTOR_SHA256",
                          "WHARFIE_PORTABLE_DESCRIPTOR"}.intersection(settings), "cli-env")
             return
         require(mode in ("mapper", "activity"), "role")

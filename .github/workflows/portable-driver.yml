@@ -2,7 +2,7 @@ name: Portable driver
 
 on:
   push:
-    branches: [master, dual/491-engine-driver]
+    branches: [master]
   pull_request:
     branches: [master]
 

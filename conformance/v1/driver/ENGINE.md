@@ -26,15 +26,20 @@ and creates fresh stages per trial. For the separate uninstrumented run use
 ## Three entry points
 
 * `program`: copied as `engine` alongside `descriptor.json` and `handler`.
-  The driver sets `WHARFIE_PORTABLE_DESCRIPTOR`, `WHARFIE_DATA_ROOT` and
-  `WHARFIE_SETTING_WITNESS` per trial. Invoke the absolute `handler` directly
+  The driver sets `WHARFIE_PORTABLE_DESCRIPTOR`, `WHARFIE_DATA_ROOT`,
+  `WHARFIE_PORTABLE_DESCRIPTOR_SHA256` and `WHARFIE_SETTING_WITNESS` per
+  trial. The trusted SHA-256 (64 lowercase hex) is pinned over the exact
+  intended descriptor bytes **before staging**. Check that pin, the selected
+  engine and both measured payloads before use. Simultaneous handler and
+  descriptor substitution with the original pin must return `INTEGRITY`;
+  isolated descriptor rejections use matched pins. Invoke the absolute `handler` directly
   in each specified mode. Isolate it from the operator environment and all
   extra fds. The driver observes the process tree, so use real processes,
   an independent surviving guard, a private app group and a foreground
   worker. Flush the acquisition line before dispatch. Close inherited
   operator streams in the guard. The witness owns its journals and gates;
   engines must never read or write them.
-* `reader`: no arguments, null stdin, descriptor and root environment
+* `reader`: no arguments, null stdin, descriptor, pin and root environment
   variables as above. Exit 0, empty stderr, stdout one strict UTF-8
   [Observation 1](../observations.md#committed) document ≤16 MiB, EOF.
   Include the null-store snapshot on absence. One stable read, whole store,
@@ -42,7 +47,7 @@ and creates fresh stages per trial. For the separate uninstrumented run use
   `invocationStatus` spellings for the invocation projection, e.g.
   `RUNNABLE` for READY. Return rows in creation order. Report the whole
   retained prefix on replay, including transaction ordinals.
-* `verifier`: no arguments, same two environment variables. stdin and
+* `verifier`: no arguments, same three environment variables. stdin and
   stdout are exactly [verification-only v1](../observations.md#verification-only-v1),
   including lengths and EOF. Use the actual verifier executable's SHA-256
   in the reply. The only accepted negative reply has `status:"REJECTED"`

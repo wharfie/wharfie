@@ -12,6 +12,7 @@ import traceback
 
 from contract import (HERE, MANIFEST, PROFILE, Violation, canonical, inventory,
                       measured, require, validate_inputs)
+from boundaries import admission_checks, stage_checks
 from schedules import blocked, lose, success, verify
 from trial import build, fresh
 
@@ -88,12 +89,19 @@ def identify(config, subject):
          buildMode="release" if config.release else "instrumented")
 
 
+def probes(config):
+    for checks in (stage_checks, admission_checks):
+        for row in checks(config):
+            emit(result="pass", **row)
+
+
 def controls(args):
     require(set(PROFILE["judgeControls"]) <= set(MUTANTS) | {"valid-orderings"}, "control-inventory")
     for combined in [False, True]:
         with peer(args, combined=combined) as valid:
             identify(valid, "combined-peer" if combined else "separate-peer")
             if not combined:
+                probes(valid)
                 paired(valid)
             else:
                 one(valid, "before")
@@ -154,6 +162,7 @@ def main():
                 (args.program, args.reader, args.verifier, args.runtime_lock, args.loader_lock)), "inputs")
         cfg = build(args)
         identify(cfg, args.engine)
+        probes(cfg)
         paired(cfg)
         for trial in MANIFEST["trials"][1:]:
             if not cfg.release or trial == "after":

@@ -87,6 +87,7 @@ class Trial:
         self.descriptor.chmod(0o400)
         self.verify_stage()
         self.env = {"WHARFIE_PORTABLE_DESCRIPTOR": str(self.descriptor),
+                    "WHARFIE_PORTABLE_DESCRIPTOR_SHA256": build.descriptor_hash,
                     "WHARFIE_DATA_ROOT": str(self.root)}
         self.ids = IDs(build.descriptor, name)
         self.history = History(self.ids, self.path, build.engine, build.schema)
@@ -266,7 +267,11 @@ class Trial:
         self.mark("drain", epoch=self.epoch)
 
     def inspect(self, **kwargs):
-        same(self.call("inspect"), self.history.inspect(self.authority), "inspect")
+        expected = self.history.inspect(self.authority)
+        result = self.call("inspect")
+        if expected["timer"] is not None and result["timer"] is not None:
+            same(result["timer"]["dueAtUnixMs"], expected["timer"]["dueAtUnixMs"], "original-due")
+        same(result, expected, "inspect")
         self.stable(**kwargs)
 
     def progress(self, target, end, *, after_fire=False):
