@@ -49,7 +49,7 @@ jobs:
           echo "ledger=$(git rev-parse HEAD:engines/blood/ledger) library=$(git rev-parse HEAD:engines/blood/ledger/lib)"
           test "$tools" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$codec" = cec2615884e20bc58e9066a48e589bec00a8219d
-          test "$stage" = 64fc7ae2b1beba304cd0a6ca31bc26bfff0ce555
+          test "$stage" = 235c2d88bba2c7e3c50e5dfc085eeb5b8f9e5689
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]] || ! command -v strace; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends lld-18 strace

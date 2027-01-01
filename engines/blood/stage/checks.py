@@ -94,14 +94,33 @@ def source_locks(workspace=PROBE.parent / "stage", *, omitted=False):
             assert (workspace / name).read_bytes() == raw
             records[name.as_posix()] = measure(raw)
         assert records
-        return sha256(encode(dict(files=records, **logical))).hexdigest()
+        return encode(dict(files=records, **logical))
 
-    return dict(algorithm="sha256", source=lock([stage / "fixture/main.blood"]),
-                dependencies=lock([stage / "workspace.blood", stage / "fixture/package.blood",
-                                   stage / "probe/package.blood", codec / "package.blood"],
-                                  bloodSource=BLOOD_SOURCE),
-                runtime=lock([*codec.glob("*.blood"), *stage.glob("lib/*.blood"), *stage.glob("probe/*.blood")]),
-                loader=lock([stage / "lib/bridge.c", stage / "lib/files.blood", stage / "lib/package.blood"]))
+    documents = dict(
+        source=lock([stage / "fixture/main.blood"]),
+        dependencies=lock([stage / "workspace.blood", stage / "fixture/package.blood",
+                           stage / "probe/package.blood", codec / "package.blood"],
+                          bloodSource=BLOOD_SOURCE),
+        runtime=lock([*codec.glob("*.blood"), *stage.glob("lib/*.blood"), *stage.glob("probe/*.blood")]),
+        loader=lock([stage / "lib/bridge.c", stage / "lib/files.blood", stage / "lib/package.blood"]))
+    return documents, dict(algorithm="sha256", **{k: sha256(v).hexdigest() for k, v in documents.items()})
+
+
+def retain(name, documents, raw):
+    # Keep the bytes actually hashed. The descriptor binds all four to
+    # the two measured ELFs; workflow metadata stays outside the revision.
+    folder = EVIDENCE / name
+    folder.mkdir()
+    assert set(documents) == {"source", "dependencies", "runtime", "loader"}
+    for role, data in {**documents, "descriptor": raw}.items():
+        (folder / f"{role}.json").write_bytes(data)
+    descriptor = (folder / "descriptor.json").read_bytes()
+    assert descriptor == raw
+    pins = json.loads(descriptor)["inputs"]
+    for role, data in documents.items():
+        stored = (folder / f"{role}.json").read_bytes()
+        assert stored == data and sha256(stored).hexdigest() == pins[role]
+    print(f"{name} descriptor={sha256(descriptor).hexdigest()} inputs={encode(pins).decode()}", flush=True)
 
 
 def put(path, data, mode):
@@ -167,8 +186,12 @@ def frame(raw):
 
 
 def offline(args, raw, expected, status=0):
+    offline_wire(args, frame(raw), expected, status)
+
+
+def offline_wire(args, raw, expected, status):
     with verified_program(PROBE) as executable:
-        p = subprocess.run([executable, *args], input=frame(raw), env={}, capture_output=True, timeout=10)
+        p = subprocess.run([executable, *args], input=raw, env={}, capture_output=True, timeout=10)
     assert p.returncode == status and not p.stderr, (args, p.returncode, status, len(p.stderr))
     assert p.stdout == (frame(expected) if expected else b""), (args, len(raw), len(p.stdout))
 
@@ -186,9 +209,11 @@ class Fixture:
         self.store = root / "empty-store"
         self.store.mkdir(0o700)
         self.descriptor = json.loads((CONTRACT / "descriptor.json").read_bytes())
-        self.descriptor.update(engine="blood", inputs=source_locks(), payloads=dict(
+        documents, inputs = source_locks()
+        self.descriptor.update(engine="blood", inputs=inputs, payloads=dict(
             engine=measure(self.program), handler=measure(self.app)))
         self.raw = encode(self.descriptor)
+        retain("ordinary", documents, self.raw)
         self.pin = sha256(self.raw).hexdigest()
         put(self.engine, self.program, 0o500)
         put(self.handler, self.app, 0o500)
@@ -303,6 +328,10 @@ def identities(f, recipe, lines):
         assert invoke("generation", f.engine, ["attempt", "0", str(g)], env) == encode(expected)
     for i, g in [(0, 0), (0, SAFE + 1), (1, 1), (3, 1)]:
         invoke("invalid attempt", f.engine, ["attempt", str(i), str(g)], env, error="INTEGRITY")
+    for edit in ("timer", "sibling", "foreign", "disguised-timer", "continuation",
+                 "preimage", "digest", "id", "step", "activity"):
+        invoke(edit, f.engine, ["edit-activation", edit], env, error="INTEGRITY")
+    print("attempt: ten isolated activation substitutions refused with INTEGRITY", flush=True)
 
 
 def literal(d):
@@ -347,6 +376,20 @@ def codec_controls(f, recipe, lines):
     assert suffix == b"[]"
     f.check("matched trailing document", f.raw + suffix, "DESCRIPTOR", trace=True)
     offline(["canonical"], f.raw + suffix, None, 2)
+    # Keep a legal JSON body on both sides of each individual framing error.
+    # A decoder that discards the prefix would accept the extra whitespace.
+    for args, raw, expected in [(["canonical"], b"0", b"0"), (["decode"], b"0", None),
+                                (["identity-rows", "fixed-vectors"], f.raw,
+                                 encode(chain(f.descriptor) + [
+                                     triple("wharfie:codec-vector:v1", "wcv", line)
+                                     for line in lines[-2:]]))]:
+        offline(args, raw + b" ", expected)
+        for malformed in (b"", b"\0\0\0", bytes(4), bytes(4) + raw,
+                          (len(raw)+1).to_bytes(4, "big") + raw,
+                          (LIMIT+1).to_bytes(4, "big") + raw,
+                          frame(raw) + b" ", frame(raw) + frame(raw)):
+            offline_wire(args, malformed, None, 2)
+    print("offline: valid interior whitespace, 24 malformed lengths and EOF refusals", flush=True)
     for n in (63, 64, 65):
         data = b"[" * n + b"0" + b"]" * n
         f.check(f"authored-{n}", replace_null(template, data), "DESCRIPTOR" if n > 64 else None)
@@ -358,9 +401,18 @@ def codec_controls(f, recipe, lines):
         data = b'"' + b"x" * (n - 2) + b'"'
         offline(["canonical"], data, data if n <= LIMIT else None, 2 if n > LIMIT else 0)
         f.check(f"descriptor-{n}", f.raw.ljust(n), "DESCRIPTOR" if n > LIMIT else None)
+    # Keep all three requests well below the input cap. Each 1e15 plus
+    # comma expands to 17 bytes, so only the final number crosses the cap.
+    for exponent, n in zip((12, 13, 14), (LIMIT - 1, LIMIT, LIMIT + 1), strict=True):
+        raw = b"[" + b"1e15," * 61_680 + f"1e{exponent}]".encode()
+        canonical = b"[" + b"1000000000000000," * 61_680 + b"1" + b"0" * exponent + b"]"
+        assert len(raw) < LIMIT and len(canonical) == n
+        offline(["decode"], raw, None)
+        offline(["canonical"], raw, canonical if n <= LIMIT else None, 2 if n > LIMIT else 0)
     f.check("empty", b"", "DESCRIPTOR")
     print("codec-01: 4 raw + embedded positives, 14 paired refusals, matched [] suffix, "
-          "authored 63/64/65, document 127/128/129, descriptor/frame byte limits", flush=True)
+          "authored 63/64/65, document 127/128/129, descriptor/frame byte limits, "
+          "independent canonical replies 1048575/1048576/1048577", flush=True)
 
 
 STEPS = "contract.workflows.check.steps"
@@ -952,9 +1004,12 @@ def recheck_reads(f):
                        cwd=workspace / "probe", check=True, timeout=90)
         image = control.read_bytes()
         assert image.startswith(b"\x7fELF") and image != PROGRAM
-        inputs = source_locks(workspace, omitted=True)
+        documents, inputs = source_locks(workspace, omitted=True)
         assert inputs["dependencies"] == f.descriptor["inputs"]["dependencies"]
+        assert inputs["runtime"] != f.descriptor["inputs"]["runtime"]
+        assert inputs["loader"] != f.descriptor["inputs"]["loader"]
         raw = encode(mutate(f.descriptor, ("inputs", inputs), ("payloads.engine", measure(image))))
+        retain("omitted-reread", documents, raw)
         put(f.engine, image, 0o500)
         try:
             missing = missing_reads(f, raw, image)
@@ -1103,6 +1158,8 @@ if __name__ == "__main__":
     assert f"blood_commit={BLOOD_SOURCE}" in Path("experiments/blood-runtime/toolchain/lock.sh").read_text().splitlines()
     PROGRAM = PROBE.read_bytes()
     assert PROGRAM.startswith(b"\x7fELF")
+    EVIDENCE = PROBE.parent / "stage-locks"
+    EVIDENCE.mkdir(mode=0o700)
     check_bundle()
     TRIALS = json.loads((CONTRACT / "trials.json").read_bytes())["cases"]
     probes = json.loads((CONTRACT / "schedules.json").read_bytes())["probes"]

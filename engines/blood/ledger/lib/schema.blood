@@ -69,7 +69,7 @@ priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
 // COMMIT, page 1 can already advertise pages the writer hasn't written yet.
 // Compare the actual catalog (including implicit indexes) and binding to
 // the exact publication recipe, without consulting the pager or journal.
-priv fn identify(fd: i32, app: stage.Stage) needs { Os, Sql } fails { Error } {
+priv fn identify(fd: i32, app: stage.Stage) -> Vec<u8> needs { Os, Sql } fails { Error } {
     let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
     let last: Vec<u8> = [0]
     // Only EOF proves a partial marker. Advance both the destination and
@@ -86,7 +86,13 @@ priv fn identify(fd: i32, app: stage.Stage) needs { Os, Sql } fails { Error } {
     let tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1)
     while tail == -4 { tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1) }
     if tail < 0 { fail io() }
-    let expected = empty_image(app)?
+    match_prefix(actual, empty_image(app)?)?
+    if tail != 1 { fail corrupt() }
+    move actual
+}
+
+priv fn match_prefix(actual: [u8], expected: [u8]) fails { Error } {
+    if actual.len() != 2 * PAGE || expected.len() < actual.len() { fail io() }
     for i in 0..actual.len() {
         // Only the change counter, page count, freelist, version-valid-for
         // and last writer version are mutable. Include rollback versions,
@@ -94,16 +100,42 @@ priv fn identify(fd: i32, app: stage.Stage) needs { Os, Sql } fails { Error } {
         if (i >= 24 && i < 40) || (i >= 92 && i < 100) { continue }
         if actual[i] != expected[i] { fail wrong() }
     }
-    if tail != 1 { fail corrupt() }
 }
 
-priv fn configure(db: Db, app: stage.Stage, writable: bool) needs { Sql } fails { Error } {
+// Read the VFS file directly, before the pager can restore page 1 from
+// a journal. Compare to the two pages proved against empty_image at open.
+priv fn identify_locked(store: Store, file: MainFile) needs { Sql } fails { Error } {
+    let moved: i32 = 0
+    if Sql.moved(store.db, mut moved) != 0 { fail io() }
+    if moved != 0 { fail wrong() }
+    let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
+    let rc = Sql.read(file, mut actual, 0)
+    if rc == 522 { fail wrong() } // SQLITE_IOERR_SHORT_READ
+    if rc != 0 { fail sql_error(rc) }
+    match_prefix(actual, store.prefix)?
+    let last: Vec<u8> = [0]
+    let tail = Sql.read(file, mut last, IMAGE_BYTES.to_i64() - 1)
+    if tail == 522 { fail corrupt() }
+    if tail != 0 { fail sql_error(tail) }
+}
+
+priv fn configure(store: Store, app: stage.Stage, writable: bool) needs { Os, Sql } fails { Error } {
+    let db = store.db
     if Sql.readonly(db, c"main") != 0 { fail io() }
+    // These flags are connection-local. Force the first pager read,
+    // including all schema-dependent PRAGMAs, through the same entry gate.
     exec(db, "PRAGMA trusted_schema=OFF")?
     if !writable { exec(db, "PRAGMA query_only=ON")? }
-    exec(db, "PRAGMA synchronous=FULL")?
+    // Set this once on a fresh connection, before the guard profile can
+    // create its volatile permission table inside the STARTED transaction.
+    if writable && GUARD_SPOOL { exec(db, "PRAGMA temp_store=MEMORY")? }
+    begin_read(store, app)?
+    defer { rollback(db) }
+    // The pinned amalgamation defaults to FULL. Refuse any other setting;
+    // changing synchronous would require leaving this checked transaction.
     let query_only: i64 = if writable { 0 } else { 1 }
-    if scalar(db, "PRAGMA query_only", [])? != query_only ||
+    if scalar(db, "PRAGMA trusted_schema", [])? != 0 ||
+        scalar(db, "PRAGMA query_only", [])? != query_only ||
         scalar(db, "PRAGMA synchronous", [])? != 2 ||
         scalar(db, "PRAGMA busy_timeout", [])? != WAIT_MS.to_i64() { fail io() }
     expect(db, "PRAGMA journal_mode", "delete")?

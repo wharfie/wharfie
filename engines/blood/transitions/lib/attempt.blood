@@ -38,6 +38,7 @@ priv fn pending(db: Db, app: stage.Stage, given: Ticket, status: str) -> Selecte
 /// obtaining the SQLite writer. A failed preparation consumes no generation.
 pub fn claim(store: Store, app: stage.Stage, token: Owner, work: Work, h: guard.Handle, now: i64) -> Ticket needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
     validate_stage(app)?
+    owned(store)?
     try {
         guard.check(h)?
     } catch {
@@ -56,16 +57,14 @@ pub fn claim(store: Store, app: stage.Stage, token: Owner, work: Work, h: guard.
 
 pub fn start_attempt(store: Store, app: stage.Stage, claim: Ticket, now: i64) -> Ticket needs { Os, Sql } fails { Error } {
     validate_stage(app)?
-    // A copied ticket must not authorize a second guard. Keep one volatile
-    // send right on this connection only. Closing it loses the right; a
-    // reopened STARTED row can never mint one. No change to the main schema.
-    same_store(store)?
-    exec(store.db, "PRAGMA temp_store=MEMORY")?
-    if scalar(store.db, "PRAGMA temp_store", [])? != 2 { fail io() }
-    exec(store.db, "CREATE TEMP TABLE IF NOT EXISTS permission(slot INTEGER PRIMARY KEY, seal TEXT NOT NULL) STRICT")?
     begin_write(store)?
     defer { rollback(store.db) }
     let item = pending(store.db, app, claim, "CLAIMED")?
+    // A copied ticket must not authorize a second guard. Keep one volatile
+    // send right on this connection only. Closing it loses the right; a
+    // reopened STARTED row can never mint one. No change to the main schema.
+    if scalar(store.db, "PRAGMA temp_store", [])? != 2 { fail io() }
+    exec(store.db, "CREATE TEMP TABLE IF NOT EXISTS permission(slot INTEGER PRIMARY KEY, seal TEXT NOT NULL) STRICT")?
     let fact = Fact { kind: "STARTED", owner: current(store.db)?, now }
     prepare_journal(store)?
     record(store.db, app, mut item.track, fact)?
@@ -75,14 +74,23 @@ pub fn start_attempt(store: Store, app: stage.Stage, claim: Ticket, now: i64) ->
     move result
 }
 
-priv fn bind_start(store: Store, app: stage.Stage, given: Ticket, mut h: guard.Handle) needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
-    validate_stage(app)?
+// Even TEMP statements may consult the main schema. Enter a checked main
+// snapshot first. Commit only the in-memory spend, independently of the
+// rollback-only writer at release. Any uncertain result forbids sending.
+priv fn spend(store: Store, app: stage.Stage, given: Ticket) needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    let db = store.db
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    if scalar(db, "SELECT count(*) FROM temp.sqlite_schema WHERE name='permission'", [])? != 1 { fail stale() }
+    change(db, "DELETE FROM temp.permission WHERE slot=1 AND seal=?1", [t(given.seal)])?
     same_store(store)?
-    // Spend before bind, separately from the rollback-only writer below.
-    // Neither a failed bind nor an ambiguous release can restore permission.
-    if Sql.autocommit(store.db) != 1 ||
-        scalar(store.db, "SELECT count(*) FROM temp.sqlite_schema WHERE name='permission'", [])? != 1 { fail stale() }
-    change(store.db, "DELETE FROM temp.permission WHERE slot=1 AND seal=?1", [t(given.seal)])?
+    if Sql.state(db, c"main") != 1 || Sql.state(db, c"temp") != 2 ||
+        commit_result_lost(db)? || Sql.state(db, c"temp") != 0 { fail io() }
+}
+
+priv fn bind_start(store: Store, app: stage.Stage, given: Ticket, mut h: guard.Handle) needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
+    spend(store, app, given)?
     try {
         guard.bind(mut h, given.start)?
     } catch {

@@ -157,8 +157,9 @@ priv fn work_json(db: Db) -> str needs { Sql } fails { Error } {
 }
 
 pub fn snapshot_json(store: Store, app: stage.Stage) -> str needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     defer { rollback(store.db) }
-    let owner = snapshot(store, app)?
+    let owner = verify_all(store.db, app)?
     let q = query(store.db, "SELECT engine,app,revision,schema_id FROM binding", [])?
     defer { let _ = Sql.finish(q) }
     if !row(q)? { fail corrupt() }
@@ -178,8 +179,9 @@ pub fn snapshot_json(store: Store, app: stage.Stage) -> str needs { Os, Sql } fa
 /// A missing or ambiguous comparison anchor is a failed probe. Only
 /// guard.verify can classify an otherwise valid transcript as foreign.
 pub fn anchor(store: Store, app: stage.Stage, run_id: str, invocation_id: str, attempt_id: str, generation: i64) -> codec.Value needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     defer { rollback(store.db) }
-    let _ = snapshot(store, app)?
+    let _ = verify_all(store.db, app)?
     let q = query(store.db, "SELECT start FROM attempts WHERE run=?1 AND invocation=?2 AND attempt=?3 AND generation=?4 AND start IS NOT NULL",
         [t(run_id), t(invocation_id), t(attempt_id), n(generation)])?
     defer { let _ = Sql.finish(q) }

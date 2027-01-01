@@ -77,8 +77,9 @@ pub struct Work {
 /// Locate the next candidate in the eligibility index. For a timer, compare
 /// the sample to due outside any writer; fire rechecks both under the fence.
 pub fn poll_work(store: Store, app: stage.Stage, token: Owner) -> Work needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     defer { rollback(store.db) }
-    let owner = snapshot(store, app)?
+    let owner = verify_all(store.db, app)?
     serving(owner, token)?
     let none = Head { run_id: "", sequence: 0, continuation_id: "", invocation_id: "" }
     if owner.state == "DRAINING" { return Work { kind: "DRAINING", head: move none } }

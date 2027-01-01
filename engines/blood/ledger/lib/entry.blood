@@ -1,0 +1,94 @@
+namespace ledger
+
+// Only BUSY during entry can retry. No decision, mutation, callback or
+// COMMIT lives in this loop. Finalize before inspecting the transaction.
+priv fn entry_step(db: Db, sql: str, expected: i32) -> bool needs { Sql } fails { Error } {
+    let rc: i32 = 0
+    let statement = Sql.prepare(db, sql, mut rc)
+    if statement is .None {
+        if rc % 256 == 5 { return false }
+        fail sql_error(rc)
+    }
+    let s = statement ?? fail io()
+    let step = Sql.step(s)
+    let finished = Sql.finish(s)
+    if step % 256 == 5 { return false }
+    if step != expected { fail sql_error(step) }
+    if finished != 0 { fail sql_error(finished) }
+    true
+}
+
+priv fn enter_locked(store: Store, file: MainFile, write: bool) -> bool needs { Os, Sql } fails { Error } {
+    // The actual Unix VFS SHARED lock has succeeded, including after any
+    // contention. Neither a new SQL writer nor a recovery can now change
+    // the file until this connection upgrades or releases that lock.
+    same_store(store)?
+    identify_locked(store, file)?
+    let db = store.db
+    if write {
+        if !entry_step(db, "BEGIN IMMEDIATE", 101)? { return false }
+        require_writer(db)?
+    } else {
+        exec(db, "BEGIN")?
+        // Deferred BEGIN alone owns no pager lock. Force a main read here,
+        // while the VFS lock is still held and internal waits are off.
+        if !entry_step(db, "PRAGMA application_id", 100)? { return false }
+        if Sql.autocommit(db) != 0 || Sql.state(db, c"main") != 1 { fail io() }
+    }
+    same_store(store)?
+    if Sql.timeout(db, WAIT_MS) != 0 { fail io() }
+    true
+}
+
+// On success SQLite has adopted this same file's SHARED lock and owns its
+// downgrade/release. On refusal a transaction may not even have started.
+// End any SQL transaction first, then release an unadopted VFS lock.
+priv fn abandon_entry(db: Db, file: MainFile) needs { Sql } fails { Error } {
+    rollback(db)
+    if Sql.autocommit(db) != 1 || Sql.state(db, c"main") != 0 || Sql.unlock(file) != 0 { fail io() }
+}
+
+priv fn enter(store: Store, write: bool) needs { Os, Sql } fails { Error } {
+    owned(store)?
+    let db = store.db
+    if Sql.autocommit(db) != 1 || Sql.state(db, c"main") != 0 { fail io() }
+    same_store(store)?
+    let file = Sql.file(db) ?? fail io()
+    let start = Os.ms()
+    if start < 0 || Sql.timeout(db, 0) != 0 { fail io() }
+    let deadline = start + WAIT_MS.to_i64()
+    loop {
+        // A physical edit need not update the header change counter. No
+        // transaction or statement may pin pages from the prior snapshot.
+        if Sql.reset(db) != 0 { fail io() }
+        let rc = Sql.shared(file)
+        if rc == 0 {
+            let acquired = try {
+                enter_locked(store, file, write)?
+            } catch {
+                e => {
+                    abandon_entry(db, file)?
+                    fail e
+                }
+            }
+            if acquired { return }
+            abandon_entry(db, file)?
+        } else if rc % 256 != 5 { fail sql_error(rc) }
+        // A denied SHARED or RESERVED lock restarts the whole proof. No
+        // directory flock or SQLite transaction survives into this wait.
+        let now = Os.ms()
+        if now < 0 || now >= deadline { fail io() }
+        let wake = if now + 5 < deadline { now + 5 } else { deadline }
+        let waited = Os.wait_until(wake)
+        if waited != 0 && waited != -4 { fail io() }
+    }
+}
+
+priv fn begin_write(store: Store) needs { Os, Sql } fails { Error } {
+    enter(store, true)?
+}
+
+priv fn begin_read(store: Store, app: stage.Stage) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    enter(store, false)?
+}

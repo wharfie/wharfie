@@ -26,8 +26,9 @@ pub fn start_json(app: stage.Stage, name: str, decision: Decision) -> str fails 
 }
 
 pub fn inspect_json(store: Store, app: stage.Stage, name: str) -> str needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     defer { rollback(store.db) }
-    let owner = snapshot(store, app)?
+    let owner = verify_all(store.db, app)?
     let v = lookup(store.db, name, owner)?
     let scope = scope_json(app, v.head.run_id)
     let position = current_json(v)
@@ -124,8 +125,9 @@ priv fn safe_output(raw: str) -> str fails { Error } {
 /// Called only after operator consent. Materialize the entire checked
 /// document before the caller writes the first byte.
 pub fn output_json(store: Store, app: stage.Stage, name: str) -> str needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
     defer { rollback(store.db) }
-    let owner = snapshot(store, app)?
+    let owner = verify_all(store.db, app)?
     let v = lookup(store.db, name, owner)?
     let scope = scope_json(app, v.head.run_id)
     let outputs = outputs_json(store.db, v.head.run_id)?

@@ -321,17 +321,23 @@ def basic(f):
 
 
 @contextmanager
-def rendezvous(f, root, mode, boundary, *, path=None, epoch=None, name="check", replace=None, umask=-1):
+def rendezvous(f, root, mode, boundary, *, path=None, epoch=None, name="check", replace=None, umask=-1,
+               trace_fd=None):
     """Associate one process and request with one dedicated notification pipe."""
-    if mode in ("acquire", "draining", "preopened", "observe", "ready"):
+    if mode in ("acquire", "draining", "preopened", "observe", "ready", "release"):
         argv, env = f.command(root, mode, name=name, replace=replace or "-")
-    elif mode in ("index-ready", "index-release"):
+    elif mode in ("index-ready", "index-release", "cold-read", "cold-write", "overlap"):
         argv, env = f.command(root, mode, name=name)
     else:
         argv, env = f.command(root, mode, name=name, path=path or f.p)
     rd, wr = os.pipe()
     try:
-        p = subprocess.Popen([*argv, str(wr)], env=env, pass_fds=(wr,), umask=umask,
+        keep = (wr,)
+        if trace_fd is not None:
+            argv = [shutil.which("strace"), "--kill-on-exit", "-qq", "-yy", "-e", "trace=fcntl",
+                    "-o", f"/dev/fd/{trace_fd}", *argv]
+            keep = (wr, trace_fd)
+        p = subprocess.Popen([*argv, str(wr)], env=env, pass_fds=keep, umask=umask,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     finally:
         os.close(wr)
@@ -467,6 +473,20 @@ def stop_at_page_one(root, p, rd):
     return original
 
 
+def await_denial(rd, root, *, reserved=False):
+    buf = b""
+    while True:
+        assert select.select([rd], [], [], TIMEOUT)[0], "no read-lock evidence"
+        data = os.read(rd, 4096)
+        if not data:
+            return False
+        *lines, buf = (buf + data).split(b"\n")
+        if any(str(root / DB).encode() in s and b"F_SETLK" in s and (b"EAGAIN" in s or b"EACCES" in s)
+               and ((b"F_WRLCK" in s and b"l_start=1073741825" in s) if reserved else b"F_RDLCK" in s)
+               for s in lines):
+            return True
+
+
 def concurrent_read(f, root, writer, epoch):
     # Release only after a real SQLite read lock was denied by this writer.
     # Early WRONG_STORE must fail even if a retry after COMMIT would succeed.
@@ -479,16 +499,7 @@ def concurrent_read(f, root, writer, epoch):
     finally:
         os.close(wr)
     try:
-        blocked = False
-        buf = b""
-        while not blocked:
-            assert select.select([rd], [], [], TIMEOUT)[0], "no read-lock evidence"
-            data = os.read(rd, 4096)
-            if not data:
-                break
-            *lines, buf = (buf + data).split(b"\n")
-            blocked = any(str(root / DB).encode() in s and b"F_SETLK" in s and b"F_RDLCK" in s
-                          and (b"EAGAIN" in s or b"EACCES" in s) for s in lines)
+        blocked = await_denial(rd, root)
         go(writer)
         f.receipt(finish(writer, "commit-write"), False, name="growth")
         out = finish(proc, "concurrent inspect")
