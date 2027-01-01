@@ -1,0 +1,208 @@
+namespace supervision
+
+// An exact, deliberately tiny language of UTF-8 JSON fixtures. This process
+// probe does not accept arbitrary handler output or implement the v1 codec.
+priv fn cancel_frame() -> std.bytes.Bytes {
+    let body = r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"cancel","attemptId":"attempt-1","reason":{"code":"stop","name":"Cancel","message":"stop","details":{}}}"#
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(body.len().to_u32())
+    frame.push_str(body)
+    frame
+}
+
+priv fn matching_request() -> bool needs { Os } {
+    let expected = cancel_frame()
+    let file = Os.open(c"request", 0, 0)
+    if file < 0 { return false }
+    let data = std.bytes.Bytes.zeroed(4096)
+    let buf = data.slice_mut(0, 4096)
+    let n = Os.read(file, mut buf)
+    let extra = std.bytes.Bytes.zeroed(1)
+    let tail = extra.slice_mut(0, 1)
+    let eof = Os.read(file, mut tail) == 0
+    let _ = Os.close(file)
+    eof && n == expected.len().to_i64() && std.bytes.common_prefix_len(data, expected) == expected.len()
+}
+
+// A killed publisher leaves either disposable staging bytes or an immutable
+// request. Recheck the actual frame even when the visibility latch exists.
+priv fn publish_request(root: i32) -> u8 needs { Os } {
+    if !exists(c"request") {
+        if exists(c"authorized") { return 3 }
+        // O_WRONLY | O_CREAT | O_TRUNC. The directory lock serializes staging.
+        if !write_synced(c"request.tmp", cancel_frame(), 577, false) ||
+            Os.rename(c"request.tmp", c"request") != 0 { return 3 }
+    }
+    if !matching_request() || Os.fsync(root) != 0 { return 3 }
+    if exists(c"authorized") { return 0 }
+    if exists(c"hold-publication") {
+        if !save(c"published", "1") || !await_file(c"resume-publication") { return 4 }
+    }
+    if !save(c"authorized", "1") || Os.fsync(root) != 0 { return 4 }
+    0
+}
+
+// Success means intent persisted, never that the handler received a byte.
+priv fn request_cancel() -> u8 needs { Os } {
+    if !exists(c"synced") { return 2 }
+    let root = Os.open(c".", 65536, 0)
+    if root < 0 { return 3 }
+    let result: u8 = if Os.flock(root, 6) == 0 { publish_request(root) } else { 3 }
+    let _ = Os.close(root)
+    result
+}
+
+@derive(Copy, Eq, Show)
+priv enum Delivery { None, Pending, Sent, Failed }
+
+// One writer, O_NONBLOCK. Only a no-byte errno on a PIPE_BUF-sized frame
+// permits a later write. A positive short count can never return to Pending.
+priv fn relay(mut a: Attempt) needs { Os } {
+    if a.delivery != .Pending || a.failed { return }
+    let frame = cancel_frame()
+    if frame.len() > 4096 {
+        a.delivery = .Failed
+        a.failed = true
+        return
+    }
+    // Inject EINTR before, never after, the syscall. Real nonblocking
+    // backpressure exercises the same no-progress path with EAGAIN.
+    let interrupted = a.deferred == 0 && exists(c"inject-eintr")
+    let now = Os.ms(1)
+    if now >= a.stop { return }
+    let n: i64 = -4
+    if !interrupted {
+        n = Os.write(a.writer, frame)
+        a.cancel_writes += 1
+        a.cancel_result = n
+    }
+    if n == -11 || n == -4 {
+        if a.deferred == 0 && !save(c"deferred", "$n") { a.failed = true }
+        a.deferred += 1
+        a.last_deferred = now
+    } else if n == frame.len().to_i64() {
+        a.delivery = .Sent
+        if !save(c"relayed", frame) { a.failed = true }
+    } else {
+        a.delivery = .Failed
+        a.failed = true
+    }
+}
+
+// Two maximum frames and one trailing byte, including unparsed evidence.
+// Apply the same ceiling to the regular-file writer and both readers.
+priv const OUTPUT_LIMIT: u64 = 2097161
+
+priv struct Wire {
+    data: std.bytes.Bytes
+    offset: u64 = 0
+    size: u64 = 0
+    reads: u64 = 0
+    logged: bool = false
+    terminal: bool = false
+    terminal_at: i64 = 0
+    terminal_mono: i64 = 0
+    invalid: bool = false
+    ended: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Interruption { None, Cancel, Expired }
+
+priv fn accept(mut wire: Wire, interrupt: Interruption) -> bool {
+    let body = wire.data.to_str_range(wire.offset + 4, wire.data.len()) ?? ""
+    if !wire.logged {
+        let log = std.bytes.Bytes.new()
+        log.push_str(r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"log","attemptId":"attempt-1","sequence":1,"level":"info","message":""#)
+        log.resize(log.len() + 65536, 120)
+        log.push_str(r#"✓","fields":{}}"#)
+        // ADR 0010: only an earlier cancellation allows cleanup logs
+        // across expiry. Otherwise the next frame must be deadline-exceeded.
+        wire.logged = interrupt != .Expired && body == (log.to_str() ?? "")
+        return wire.logged
+    }
+    let expected = match interrupt {
+        .Cancel => r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"cancelled","attemptId":"attempt-1","sequence":2,"error":{"code":"stop","name":"Cancel","message":"stop","details":{}}}"#,
+        .None => r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"completed","attemptId":"attempt-1","sequence":2,"result":2}"#,
+        .Expired => r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"deadline-exceeded","attemptId":"attempt-1","sequence":2,"error":{"code":"expired","name":"Deadline","message":"expired","details":{}}}"#,
+    }
+    wire.terminal = body == expected
+    wire.terminal
+}
+
+// Only collect can promote a zero read to EOF, after checking both
+// writer exit and the time at which the read actually finished.
+@derive(Copy, Eq)
+priv enum ReadResult { More, Idle, Zero }
+
+// One bounded read per turn. While parsing, never cross a frame boundary
+// or trust an announced length. After rejection only retain raw bytes.
+priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt) -> ReadResult needs { Os } {
+    if wire.data.len() >= OUTPUT_LIMIT { return .Idle }
+    let want = OUTPUT_LIMIT - wire.data.len()
+    if !wire.invalid {
+        let used = wire.data.len() - wire.offset
+        let remaining: u64 = if used == 0 { 1 } else if used < 4 { 4 - used } else { wire.size + 4 - used }
+        if remaining < want { want = remaining }
+    }
+    if want > 4096 { want = 4096 }
+    let chunk = std.bytes.Bytes.zeroed(want)
+    let buf = chunk.slice_mut(0, want)
+    let n = Os.read(fd, mut buf)
+    if n == -4 { return .More }
+    if n == -11 { return .Idle }
+    if n == 0 { return .Zero }
+    if n < 0 {
+        wire.invalid = true
+        return .Idle
+    }
+    wire.reads += 1
+    wire.data.push_bytes(chunk.view_range(0, n.to_u64()))
+    if wire.invalid || wire.terminal {
+        wire.invalid = true
+        return .More
+    }
+    let have = wire.data.len() - wire.offset
+    if have == 4 {
+        wire.size = std.bytes.load_u32_be(wire.data, wire.offset).to_u64()
+        if wire.size == 0 || wire.size > 1048576 { wire.invalid = true }
+        // Park before the next drain iteration must read the terminal body.
+        if a.drain_mono >= 0 && wire.logged && exists(c"hold-body") {
+            if !save(c"before-body", "${Os.ms(1)} ${wire.data.len()} ${wire.size}") ||
+                !await_file(c"resume-body") { a.failed = true }
+        }
+    } else if have > 4 && have == wire.size + 4 {
+        // Re-check at observation, including buffered output after exit.
+        if a.drain_mono >= 0 { stop_at(c"stop-read", mut a) }
+        let observed = Os.ms(1)
+        interrupt(mut a, false)
+        if observed < 0 || observed >= a.stop || (a.drain_mono >= 0 && !within_budget(a.drain_mono, observed, 2000)) ||
+            !accept(mut wire, a.interrupt) {
+            wire.invalid = true
+        } else if wire.terminal {
+            if a.interrupt == .Cancel && a.delivery != .Sent {
+                wire.invalid = true
+                wire.terminal = false
+            } else {
+                // Charge validation and scheduling delay to the exit budget.
+                wire.terminal_mono = observed
+                if exists(c"hold-terminal-clock") && (!save(c"between-clocks", "1") || !await_file(c"resume-sample")) {
+                    a.failed = true
+                }
+                wire.terminal_at = Os.ms(0)
+                if exists(c"hold-cap") && (!save(c"capping", "1") || !await_file(c"resume-cap")) {
+                    a.failed = true
+                }
+                cap_stop(mut a, observed + 5000)
+                if wire.terminal_at < 0 || (a.interrupt == .Expired && wire.terminal_at < a.deadline) ||
+                    (a.interrupt == .None && wire.terminal_at >= a.deadline) ||
+                    Os.ms(1) >= a.stop || !save(c"terminal", "${wire.terminal_at}") { a.failed = true }
+            }
+        } else if !save(c"first-response", "${Os.ms(0)}") {
+            a.failed = true
+        }
+        wire.offset = wire.data.len()
+        wire.size = 0
+    }
+    return .More
+}
