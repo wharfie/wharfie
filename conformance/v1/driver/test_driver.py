@@ -1,0 +1,91 @@
+"""Judge regression checks. Use real accepted inputs before each isolated change."""
+import argparse
+from contextlib import redirect_stdout
+from copy import deepcopy
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+from contract import TRIALS, Violation, matrix, packed
+from run import Inventory, peer
+from schedules import success, verdict
+from trial import fresh
+
+
+class Judge(unittest.TestCase):
+    def test_exact_cells(self):
+        ordinary = matrix(False, False)
+        release = matrix(True, False)
+        self.assertLess(release, ordinary)
+        self.assertIn(("timer-replay-01", "after"), release)
+        self.assertFalse(any(case == "evidence-pair-01" for case, _ in release))
+        self.assertIn(("timer-replay-60", "due"), matrix(False, True) - ordinary)
+        self.assertEqual({trial for case, trial in matrix(True, True) - release
+                          if case == "timer-replay-60"}, {"before", "after"})
+        expected = sorted((key, trial) for key, values in TRIALS["controls"].items()
+                          for trial in values)
+        with redirect_stdout(io.StringIO()):
+            audit = Inventory(expected)
+            for case, trial in expected[:-1]:
+                audit.accept(dict(case=case, trial=trial, seed=1))
+            with self.assertRaisesRegex(Violation, "^missing-cells$"):
+                audit.finish()
+            with self.assertRaisesRegex(Violation, "^extra-cell$"):
+                audit.accept(dict(case=case, trial=trial, seed=1))
+            case, trial = expected[-1]
+            with self.assertRaisesRegex(Violation, "^extra-cell$"):
+                audit.accept(dict(case=case, trial=trial, seed=True))
+            audit.accept(dict(case=case, trial=trial, seed=1))
+            self.assertEqual(audit.finish(), len(expected))
+
+    def test_private_replies_do_not_launder_bad_controls(self):
+        common = dict(verificationVersion=1, verifierSha256="1"*64, transcriptSha256="2"*64)
+        reply = dict(**common, status="REJECTED", reason="foreign-attempt")
+
+        def check(response, status=0):
+            verdict(status, packed(response), b"", "1"*64, "2"*64, {}, "evidence-foreign")
+
+        check(reply)
+        for change in (dict(reason="UNSUPPORTED"), dict(verificationVersion=True),
+                       dict(transcriptSha256="0"*64), dict(verifierSha256="0"*64), dict(extra=1)):
+            with self.assertRaisesRegex(Violation, "^verifier-shape$"):
+                check(dict(reply, **change))
+        with self.assertRaisesRegex(Violation, "^verifier-transport$"):
+            check(reply, 5)
+
+    def test_whole_store(self):
+        with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:
+            success(t)
+            original = t.stable()
+            for fault in ("orphan", "receipt", "work", "hold", "missing", "start", "settlement"):
+                changed = deepcopy(original)
+                run = changed["runs"][0]
+                attempt = run["attempts"][0]
+                if fault == "orphan":
+                    run["attempts"].append(dict(attempt, invocationId="other"))
+                elif fault == "receipt":
+                    run["extraReceipt"] = run["receipt"]
+                elif fault == "work":
+                    changed["work"].append(dict(runId=t.ids.run, kind="RECOVERY"))
+                elif fault == "hold":
+                    changed["holds"].append(dict(runId=t.ids.run, attemptId=t.ids.attempt(0), group="g"))
+                elif fault == "missing":
+                    del attempt["startDigest"]
+                elif fault == "start":
+                    attempt["startDigest"] = "0"*64
+                else:
+                    attempt["settlement"]["terminalDigest"] = "0"*64
+                with self.subTest(fault=fault), self.assertRaisesRegex(Violation, "^projection$"):
+                    t.stable(snapshot=changed)
+            t.stable()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    handler = Path(sys.argv.pop())
+    toolchain = subprocess.check_output(["go", "version", "-m", handler], text=True, timeout=10)
+    options = argparse.Namespace(handler=handler, go=toolchain.splitlines()[0].split()[-1])
+    unittest.main()

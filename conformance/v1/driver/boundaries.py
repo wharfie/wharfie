@@ -2,9 +2,9 @@
 from copy import deepcopy
 import os
 
-from contract import SUITE, TRIALS, canonical, measured, require, same, sha
+from contract import SCHEDULES, SUITE, TRIALS, canonical, measured, require, same, sha
 from oracle import current, document
-from trial import HISTORY, auth, create, fresh
+from trial import HISTORY, auth, contents, create, fresh
 
 
 def declarations(template):
@@ -31,12 +31,8 @@ def declarations(template):
             caps.append("signals")
         elif change == "duplicate-capability":
             caps.append(caps[0])
-        elif change == "unsorted-activities":
-            contract["activities"].reverse()
-        elif change == "reordered-capabilities":
-            caps.reverse()
-        elif change == "missing-capability":
-            caps.pop()
+        elif change in SCHEDULES["probes"]["descriptor-01"]["contract"]:
+            contract.update(SCHEDULES["probes"]["descriptor-01"]["contract"][change])
         elif change == "invalid-profile":
             contract["profile"] = None
         elif change in ("profile", "profile-and-workloads"):
@@ -117,6 +113,8 @@ def stage_checks(config):
 def inspect_stage(t, raw, code, reason):
     config = t.build
     handler = t.stage / "handler"
+    before = t.check(), contents(t.root), contents(t.witness)
+    ordered = t.trial in SCHEDULES["probes"]["descriptor-01"]["contract"]
     try:
         if raw is None:
             replace(handler, handler.read_bytes() + b"\0")
@@ -128,9 +126,16 @@ def inspect_stage(t, raw, code, reason):
         else:
             t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = sha(raw)
         replace(t.descriptor, raw)
+        if ordered:
+            t.mark("pin-mutant")
+        t.binding.setdefault("declarations", []).append(dict(
+            bytes=len(raw), sha256=sha(raw), pin=t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"],
+            handler=measured(handler)))
         count = len(t.observer.execs)
         cmd = t.command("inspect")
         t.finish(cmd, expected=code, error=reason)
+        if ordered:
+            t.mark("inspect")
         require(t.observer.execs[count:] == [cmd.proc.pid] and not any(t.root.iterdir()),
                 "rejected-stage-mutation")
         t.history.physical(t.observer, [])
@@ -140,27 +145,24 @@ def inspect_stage(t, raw, code, reason):
         t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = config.descriptor_hash
         if code == 6:
             replace(handler, config.handler.read_bytes())
+    require((t.check(), contents(t.root), contents(t.witness)) == before, "stage-effects")
+    if ordered:
+        t.mark("check-unchanged")
+        same(t.actions, SCHEDULES["probes"]["descriptor-01"]["actions"], "descriptor-order")
 
 
 def usage_checks(config):
-    for trial in ("flag-order", "duplicate-name", "duplicate-json", "duplicate-slots",
-                  "name-alias", "unknown-flag", "missing-separator", "padded-epoch"):
+    probes = SCHEDULES["probes"]["usage-01"]
+    for trial, args in probes["argv"].items():
         with fresh(config, "usage-01", trial) as t:
-            name = t.ids.name
-            args = {
-                "flag-order": ["inspect", "--json", "--name", name],
-                "duplicate-name": ["inspect", "--name", name, "--name", name, "--json"],
-                "duplicate-json": ["inspect", "--name", name, "--json", "--json"],
-                "duplicate-slots": ["worker", "--slots", "1", "--slots", "1", "--json"],
-                "name-alias": ["inspect", "-n", name, "--json"],
-                "unknown-flag": ["inspect", "--name", name, "--unknown", "--json"],
-                "missing-separator": ["start", "check", "--name", name, "--json", str(t.path)],
-                "padded-epoch": ["drain", "--epoch", "01", "--json"],
-            }[trial]
-            t.call("usage", argv=["wharfie", *args], expected=2, error="USAGE")
-            require(not any(t.root.iterdir()), "usage-mutation")
-            t.check()
-            t.mark(trial, exit=2)
+            before = t.check(), contents(t.root), contents(t.witness)
+            tokens = dict(N=t.ids.name, P=str(t.path))
+            t.call("usage", argv=[tokens.get(a, a) for a in args], expected=2, error=probes["refusal"])
+            t.mark("invoke", exit=2)
+            require((t.check(), contents(t.root), contents(t.witness)) == before
+                    and not t.observer.cli, "usage-mutation")
+            t.mark("check-unchanged")
+            same(t.actions, probes["actions"], "usage-order")
             yield t.trace()
 
 

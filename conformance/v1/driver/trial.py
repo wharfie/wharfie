@@ -101,6 +101,7 @@ class Trial:
         self.actions = []
         self.mapper_count = 0
         self.interruption = None
+        self.binding = {}
         self.begin = time.monotonic()
         self.mark("fresh")
 
@@ -173,9 +174,16 @@ class Trial:
             return None
         return self.read_public(cmd, raw, output)
 
-    def call(self, op, *, expected=0, error=None, end=None, **kwargs):
+    def call(self, op, *, expected=0, error=None, end=None, concurrent=False, **kwargs):
+        bracket = (self.history.prefix and not concurrent and op != "drain"
+                   and (kwargs.get("overrides") or {}).get("WHARFIE_DATA_ROOT", str(self.root))
+                   == str(self.root))
+        if bracket:
+            self.history.authority(self.snapshot(), self.authority)
         cmd = self.command(op, **kwargs)
         reply = self.finish(cmd, expected=expected, error=error, end=end, output=op == "output")
+        if bracket:
+            self.history.authority(self.snapshot(), self.authority)
         if op == "start":
             self.mapper_count += 1
             require(len(self.observer.mappers) == self.mapper_count, "map-once")
@@ -252,6 +260,7 @@ class Trial:
 
     def receipt(self, worker, op):
         self.observer.wait(lambda: b"\n" in worker.out or worker.out_end, worker.begin+WATCHDOG)
+        worker.ack = time.monotonic()
         worker.receipt_ms = wall()
         require(worker.proc.returncode is None, "acquisition-alive")
         self.epoch += 1
@@ -330,6 +339,9 @@ class Trial:
         return dict(case=self.case, trial=self.trial, revision=self.ids.revision, seed=1,
                     engine=self.build.engine, buildMode="release" if self.build.release else "instrumented",
                     descriptorSha256=self.build.descriptor_hash,
+                    engineSha256=self.build.locks["engine"]["sha256"],
+                    witnessSha256=self.build.locks["handler"]["sha256"],
+                    probes=self.binding.copy(),
                     starts=len(self.observer.apps), entries=(self.witness / "synced").stat().st_size,
                     transactions=[e["transaction"] for e in self.history.prefix],
                     actions=self.actions.copy(), order=self.log.copy())

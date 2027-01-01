@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import signal
 import socket
 import subprocess as sp
@@ -98,6 +99,11 @@ def integrity():
     return 6
 
 
+if (sys.argv[1:3] == ["wharfie", "output"]
+        and sys.argv[5:] != ["--confirm-sensitive-output", "--json"]):
+    print("CONSENT", file=sys.stderr)
+    sys.exit(2)
+
 spec = reject_untrusted()
 definition = spec["contract"]["workflows"]["check"]
 setting = "WHARFIE_SETTING_WITNESS"
@@ -107,6 +113,7 @@ control = None
 clock = None
 cuts = []
 capture_key = None
+decisions = []
 
 
 def encode(value):
@@ -163,6 +170,8 @@ def barrier(name, run, epoch, attempt=None, raw=b"", poll=None):
         hit["cleaned"] = capture_key
     if poll is not None and key["case"].startswith("timer-replay-"):
         hit["pass"] = poll
+        hit.update(timerId=run["timer"]["timerId"], head=4, decisions=decisions,
+                   nowUnixMs=decisions[-1][0])
     control.write(pack(hit) + raw)
     control.flush()
     release = unpack(control, 65536)
@@ -394,7 +403,18 @@ def guard():
             child.stdin.flush()
             try:
                 try:
-                    child.wait(timeout=deadline - time.monotonic())
+                    terminal = bytearray()
+                    while True:
+                        left = max(0, deadline-time.monotonic())
+                        if not select.select([child.stdout], [], [], left)[0]:
+                            raise sp.TimeoutExpired("witness", 60)
+                        piece = os.read(child.stdout.fileno(), 65536)
+                        if not piece:
+                            break
+                        terminal.extend(piece)
+                        if len(terminal) > 2*1048580:
+                            sys.exit(1)
+                    child.wait(timeout=max(0, deadline-time.monotonic()))
                 except sp.TimeoutExpired:
                     os.killpg(child.pid, signal.SIGTERM)
                     try:
@@ -409,7 +429,6 @@ def guard():
                     pass
                 else:
                     sys.exit(1)
-                terminal = child.stdout.read(1048581)
                 out.write(terminal)
                 out.flush()
                 os.fsync(out.fileno())
@@ -555,8 +574,6 @@ def perform(epoch, i, firing=None, poll=None):
         at = observe()
         timer = None
         if i == 0 and kind == "completed":
-            if FAULT == "session-drift":
-                db["authority"]["sessionDigest"] = sha(secrets.token_bytes(32))
             timer = dict(timerId=workflow("t", "timer", **activation(run, 1)),
                          scheduledAtUnixMs=at, dueAtUnixMs=at+definition["steps"][1]["delayMs"],
                          firedAtUnixMs=None)
@@ -601,6 +618,8 @@ def worker(args):
         if "--takeover" in args:
             if (auth != previous["authority"] or auth["state"] not in ("ACTIVE", "DRAINING")
                     or int(args[args.index("--takeover")+1]) != auth["epoch"]):
+                if FAULT == "session-drift":
+                    (root.parent / "drift").write_bytes(secrets.token_bytes(32))
                 fail(4, "STALE_EPOCH")
         elif auth["state"] != "IDLE":
             fail(4, "OWNER_ACTIVE")
@@ -630,6 +649,9 @@ def worker(args):
         elif cur["status"] == "WAITING":
             poll += 1
             now = observe()
+            due = run["timer"]["dueAtUnixMs"]
+            if cuts and cuts[0]["case"].startswith("timer-replay-"):
+                decisions.append([now, due, due if now < due else None, None if now < due else 5])
             if now >= run["timer"]["dueAtUnixMs"]:
                 barrier("fire-before-commit", run, epoch)
                 if COMBINE:
@@ -640,7 +662,7 @@ def worker(args):
                     barrier("fire-committed", run, epoch, poll=poll)
             else:
                 barrier("poll-empty", run, epoch, poll=poll)
-        time.sleep(.005)
+        time.sleep(.05 if cur["status"] == "WAITING" and clock is None else .005)
 
 
 def verify():
@@ -679,6 +701,8 @@ def main():
     role = Path(sys.argv[0]).name
     if role == "reader":
         db = load()
+        if FAULT == "session-drift" and (root.parent / "drift").exists():
+            db["authority"]["sessionDigest"] = sha((root.parent / "drift").read_bytes())
         if db["runs"]:
             events = db["runs"][0]["events"]
             if FAULT == "swapped-history" and len(events) >= 3:

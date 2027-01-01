@@ -1,8 +1,9 @@
 """Linux process evidence, independent of engine replies and wall-clock control.
 
 Observe only our own test children. Stop at exec before userspace starts, so
-even a fast mapper or an unsuccessful rehearsal is observable. No syscall
-stepping, process memory reads or injection. One wait loop also drains pipes
+even a fast mapper or an unsuccessful rehearsal is observable. For three
+wire probes also count write(1) sizes and returns on the witness thread.
+No process memory reads or injection. One wait loop also drains pipes
 and the private socket: never wait on a child while its guard is stopped.
 """
 from contextlib import suppress
@@ -23,6 +24,7 @@ from contract import (VERIFICATION, WATCHDOG, Violation, decoded, integer,
 libc = ctypes.CDLL(None, use_errno=True)
 TRACEME, CONT, SETOPTIONS, GETEVENTMSG = 0, 7, 0x4200, 0x4201
 TRACE_FORK_VFORK_CLONE_EXEC = 2 | 4 | 8 | 16
+SYSCALL, GET_SYSCALL_INFO, TRACESYSGOOD = 24, 0x420e, 1
 EXITKILL = 1 << 20
 CONTROL = "WHARFIE_TEST_CONTROL_FD"
 MODE = "WHARFIE_NATIVE_MODE"
@@ -72,6 +74,10 @@ class Observer:
         self.helpers = []
         self.cli = []
         self.exit_times = {}
+        self.trace_output = self.direct = False
+        self.writers = set()
+        self.writing = {}
+        self.writes = []
 
     def launch(self, pid):
         now, ms = time.monotonic(), wall()
@@ -109,8 +115,10 @@ class Observer:
         if mode == "activity":
             expected[SETTING] = str(self.witness)
             require(transport in ("file", "pipe"), "activity-output")
-            require(len(argv) == 1 and app.parent in self.live and
-                    app.parent not in self.commands, "guard-parent")
+            require(len(argv) == 1 and (self.direct or app.parent in self.live and
+                    app.parent not in self.commands), "guard-parent")
+            if self.trace_output and not self.apps:
+                self.writers.add(pid)
             self.apps.append(app)
         else:
             require(os.readlink(proc / "fd/0") == "/dev/null", "mapper-stdin")
@@ -137,7 +145,8 @@ class Observer:
             require(sig == signal.SIGTRAP, "trace-start")
             self.initial.remove(pid)
             require(libc.ptrace(SETOPTIONS, pid, 0,
-                                TRACE_FORK_VFORK_CLONE_EXEC | EXITKILL) == 0, "trace-options")
+                                TRACE_FORK_VFORK_CLONE_EXEC | EXITKILL | TRACESYSGOOD) == 0,
+                    "trace-options")
             self.launch(pid)
             sig = 0
         elif event in (1, 2, 3):
@@ -149,9 +158,21 @@ class Observer:
         elif event == 4:
             self.launch(pid)
             sig = 0
+        elif sig == (signal.SIGTRAP | 0x80):
+            # Linux ptrace_syscall_info: u8 op, union at offset 24. Only
+            # inspect write(1) metadata on our dedicated linux/amd64 thread.
+            info = (ctypes.c_uint64 * 12)()
+            require(libc.ptrace(GET_SYSCALL_INFO, pid, ctypes.sizeof(info),
+                                ctypes.byref(info)) >= 32, "syscall-info")
+            op = info[0] & 255
+            if op == 1 and info[3] == 1 and info[4] == 1:
+                self.writing[pid] = info[6]
+            elif op == 2 and pid in self.writing:
+                self.writes.append((self.writing.pop(pid), ctypes.c_int64(info[3]).value))
+            sig = 0
         elif sig == signal.SIGSTOP:
             sig = 0  # kernel attach stop for a new descendant
-        if libc.ptrace(CONT, pid, 0, sig) != 0:
+        if libc.ptrace(SYSCALL if pid in self.writers else CONT, pid, 0, sig) != 0:
             # A sibling can already have taken a fatal group signal.
             require(ctypes.get_errno() == 3, "trace-continue")
 
@@ -173,10 +194,10 @@ class Observer:
             require(time.monotonic() <= end, rule)
             if predicate():
                 return
-            time.sleep(.001)
+            time.sleep(.0001 if self.writers & self.live else .001)
 
     def stopped(self, app, code):
-        require(self.exits.get(app.pid) == code and app.parent in self.exits,
+        require(self.exits.get(app.pid) == code and (self.direct or app.parent in self.exits),
                 "app-and-reporter-exit")
         require(not Path(f"/proc/{app.pid}").exists(), "app-reap")
         try:
@@ -220,6 +241,7 @@ class Command:
         self.cuts = list(cuts)
         self.capture_key = None
         self.pass_count = 0
+        self.samples = []
         self.control = None
         self.pending = bytearray()
         self.out, self.err = bytearray(), bytearray()
@@ -300,8 +322,13 @@ class Command:
         if boundary == "wait-committed" and self.capture_key:
             expected["cleaned"] = self.capture_key
         if key["case"].startswith("timer-replay-") and boundary in ("poll-empty", "fire-committed"):
-            self.pass_count += 1
-            expected["pass"] = self.pass_count
+            samples = header["decisions"]
+            require(type(samples) is list and len(samples) > self.pass_count, "decision-count")
+            same(samples[:self.pass_count], self.samples, "decision-prefix")
+            self.samples = samples
+            self.pass_count = len(samples)
+            expected.update(timerId=header["timerId"], head=4, decisions=samples)
+            expected["pass"] = len(samples)
         same(header, expected, "cut-key")
         self.pending.clear()
         self.cuts.pop(0)

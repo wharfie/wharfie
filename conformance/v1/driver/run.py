@@ -1,7 +1,7 @@
 """Standalone judge. stdout is an allowlisted, replayable JSONL report."""
 import argparse
 from contextlib import contextmanager
-from copy import copy
+from copy import copy, deepcopy
 import os
 from pathlib import Path
 import platform
@@ -16,7 +16,7 @@ from contract import (HERE, MANIFEST, PROFILE, TRIALS, VERIFICATION, Violation, 
 from boundaries import admission_checks, stage_checks, usage_checks
 from probes import consent_checks, corruption_checks, identity_checks, settings_checks
 from roots import root_checks
-from schedules import blocked, lose, success, verify
+from schedules import blocked, dispatch, lose, success, verify
 from recovery import fire_cut, recovery_checks
 from trial import build, fresh
 from wire import mapper_checks, wire_checks
@@ -51,15 +51,17 @@ class Inventory:
     """One build, one seed. Never interpret a subset as qualification."""
 
     def __init__(self, expected):
-        self.pending = set(expected)
+        items = list(expected)
+        self.pending = set(items)
+        require(items and len(items) == len(self.pending), "invalid-inventory")
         self.count = 0
 
     def accept(self, row):
         key = (row["case"], row["trial"])
-        require(key in self.pending and row["seed"] == 1, "extra-cell")
+        require(key in self.pending and type(row["seed"]) is int and row["seed"] == 1, "extra-cell")
         self.pending.remove(key)
         self.count += 1
-        emit(result="pass", **row)
+        emit(result="pass", schedule=["trial:"+row["trial"], *row.get("actions", [])], **row)
 
     def finish(self):
         if self.pending:
@@ -90,14 +92,18 @@ def peer(args, fault="none", combined=False):
         yield build(options)
 
 
-def paired(config, record=exercise):
+def paired(config, record=exercise, timeline=None):
     with fresh(config, "timer-replay-01", "before") as good:
         evidence = success(good, collect=not config.release)
         record(good.trace())
+        if timeline:
+            timeline(good)
         path = None if config.release else good.path
         with fresh(config, "timer-replay-01", "after", path=path) as other:
             success(other)
             record(other.trace())
+            if timeline:
+                timeline(other)
             with fresh(config, "lost-start-01", "after-entry", name=MANIFEST["negative"]["name"]) as lost:
                 lose(lost)
                 blocked(lost)
@@ -115,6 +121,10 @@ def paired(config, record=exercise):
                                     assertion=VERIFICATION[trial]["assertion"],
                                     engine=config.engine, buildMode="instrumented",
                                     revision=good.ids.revision, descriptorSha256=config.descriptor_hash,
+                                    witnessSha256=config.locks["handler"]["sha256"],
+                                    engineSha256=config.locks["engine"]["sha256"],
+                                    verifierSha256=config.locks["verifier"]["sha256"],
+                                    actions=lost.actions[split:],
                                     order=lost.actions[split:]))
 
 
@@ -157,6 +167,46 @@ def run_engine(config):
     return cells.finish()
 
 
+def dispatch_controls(t, cells):
+    """Re-time an accepted full peer run, preserving every causal link."""
+    name = "dispatch-" + t.trial
+    recipe = MANIFEST["dispatch"]["controls"]
+    invoke, ack, fire, start, execute = recipe[name]
+    delay = MANIFEST["delayMs"]
+    original = t.stable()
+    s = t.history.timer["scheduledAtUnixMs"]
+    for reset in [False, True]:
+        snapshot = deepcopy(original)
+        run = snapshot["runs"][0]
+        shift = ack+delay-fire if reset else 0
+        at = s + fire + shift
+        run["timer"]["firedAtUnixMs"] = at
+        run["outputs"][1]["value"]["firedAt"] = at
+        run["events"][4]["body"]["value"]["firedAt"] = at
+        times = [at, at, s+start+shift, s+execute+shift+1]
+        for event, observed in zip(run["events"][4:], times, strict=True):
+            event["observedAtUnixMs"] = observed
+        history = deepcopy(t.history)
+        history.prefix = history.prefix[:4]
+        history.check(snapshot, t.authority, MANIFEST["history"], history.epochs)
+        history.physical(t.observer, [0, 2])
+        output = deepcopy(t.history.output())
+        output["outputs"][1]["value"]["firedAt"] = at
+        same(history.output(), output, "dispatch-output")
+        require(run["timer"]["dueAtUnixMs"] == s+delay, "original-due")
+        offsets = [invoke, ack, fire+shift, start+shift, execute+shift]
+        try:
+            dispatch(t.trial, delay, delay, delay, invoke, ack, execute+shift)
+        except Violation as fault:
+            if not reset or str(fault) != "original-dispatch":
+                raise
+            emit(result="exercise", timing=name, offsets=offsets, assertion="original-dispatch")
+        else:
+            require(not reset, "reset-escaped")
+            cells.accept(dict(case="valid-orderings", trial=name, seed=1,
+                              descriptorSha256=t.build.descriptor_hash, offsets=offsets))
+
+
 def controls(args):
     require(set(PROFILE["judgeControls"]) == set(TRIALS["controls"]), "control-inventory")
     cells = Inventory((case, trial) for case, trials in TRIALS["controls"].items() for trial in trials)
@@ -177,11 +227,9 @@ def controls(args):
                     require(len(set(transactions[4:7])) == (1 if combined else 3), "peer-ordering")
                     name = row["trial"] + ("-combined" if combined else "-separate")
                     cells.accept(dict(row, case="valid-orderings", trial=name))
-                    if not combined and "dispatch-"+row["trial"] in TRIALS["controls"]["valid-orderings"]:
-                        cells.accept(dict(row, case="valid-orderings", trial="dispatch-"+row["trial"]))
 
             if not combined:
-                paired(valid, ordering)
+                paired(valid, ordering, lambda t: dispatch_controls(t, cells))
                 cells.accept(dict(case="valid-orderings", trial="verifier", seed=1,
                                   descriptorSha256=valid.descriptor_hash, order=VERIFICATION["actions"]))
             else:
@@ -225,6 +273,7 @@ def controls(args):
     with peer(args) as valid:
         for row in recovery_checks(valid):
             exercise(row)
+    require(cells.count == TRIALS["counts"]["controls"], "control-count")
     return cells.finish()
 
 

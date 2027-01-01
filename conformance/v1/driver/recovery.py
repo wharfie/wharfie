@@ -237,7 +237,7 @@ def interrupted_drain(t):
     t.authority = auth(t.epoch, "DRAINING")
     end = until()
     while True:
-        view = t.call("inspect", end=end)
+        view = t.call("inspect", end=end, concurrent=True)
         if view == t.history.inspect(t.authority):
             same(view, t.history.inspect(t.authority), "draining")
             break

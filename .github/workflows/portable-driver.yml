@@ -34,13 +34,13 @@ jobs:
         if: hashFiles('conformance/v1/trials.json') == ''
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: 9446d7a37c611bdd174e8efd54cb01d0179f1e0d
+          ref: 7fe906f85705c537451b4527e91efbf1fb8a0035
           path: contract-input
           persist-credentials: false
       - name: Assert the separate draft input
         if: hashFiles('conformance/v1/trials.json') == ''
         run: |
-          test "$(git -C contract-input rev-parse HEAD)" = 9446d7a37c611bdd174e8efd54cb01d0179f1e0d
+          test "$(git -C contract-input rev-parse HEAD)" = 7fe906f85705c537451b4527e91efbf1fb8a0035
           echo "DRIVER_DRAFT_SUITE=$GITHUB_WORKSPACE/contract-input/conformance/v1" >> "$GITHUB_ENV"
       - name: Build the SDK-independent witness
         run: |
@@ -48,6 +48,8 @@ jobs:
           sha256sum "$RUNNER_TEMP/handler"
       - name: Witness process controls
         run: python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
+      - name: Check whole-store, reply and inventory rejection
+        run: python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
       - name: Exercise the independent driver and command peers
         shell: bash
         run: |

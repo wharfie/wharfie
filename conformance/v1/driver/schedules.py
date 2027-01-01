@@ -4,12 +4,54 @@ import signal
 import socket
 import time
 
-from contract import (MANIFEST, VERIFICATION, WATCHDOG, canonical, frames, measured,
+from contract import (MANIFEST, VERIFICATION, WATCHDOG, canonical, frames, integer, measured,
                       packed, require, same, sha)
 from processes import Command, until, wall
 from trial import HISTORY, NEGATIVE, contents, sync_dir
 
 OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
+
+
+def correlate():
+    """Lower/upper bounds on realtime minus monotonic, in milliseconds."""
+    lower = time.monotonic_ns()
+    reading = time.time_ns()
+    upper = time.monotonic_ns()
+    return (reading-upper)/1e6, (reading-lower)/1e6
+
+
+def dispatch(trial, delay, earliest_due, latest_due, invoked, ack, executed):
+    require(invoked <= ack <= executed and executed <= max(invoked, earliest_due)+1000*WATCHDOG,
+            "dispatch-bracket")
+    if trial == "before":
+        require(latest_due-delay/2 <= invoked and ack <= earliest_due-delay/4, "takeover-before")
+    else:
+        require(invoked > latest_due, "takeover-after")
+    require(executed >= latest_due and executed-invoked < delay, "original-dispatch")
+
+
+def check_samples(t, worker, header, due, eligible, *, deferred=False):
+    samples = worker.samples
+    require(header["timerId"] == t.ids.timer and samples, "poll-identity")
+    if eligible is not None:
+        offsets = MANIFEST["timing"][t.trial]["passesFromDueMs"]
+        same([row[0] for row in samples], [due+n for n in offsets[:1 if deferred else None]],
+             "poll-offset")
+    else:
+        require((samples[0][0] < due) == (t.trial == "before"), "first-pass")
+    last = -1
+    for index, row in enumerate(samples):
+        at = integer(row[0], "poll-time", 0)
+        require(last <= at, "poll-time")
+        if not deferred and index == len(samples)-1:
+            require(at >= due, "early-fire")
+            same(row, [at, due, None, 5], "eligible-poll")
+        else:
+            require(at < due, "eligible-noop")
+            same(row, [at, due, due, None], "wake-target")
+        last = at
+    require(header["nowUnixMs"] == last, "poll-sample")
+    t.note("decisions", samples=samples)
 
 
 def waiting(t, epoch, snapshot=None):
@@ -78,6 +120,7 @@ def success(t, *, collect=False):
     trial = t.trial
     t.admit(full=True)
     controlled = trial in OFFSETS
+    offset = correlate()
     proof = first_worker(t, wall() if controlled else None, collect)
     epoch = t.epoch
     due = t.history.timer["dueAtUnixMs"]
@@ -93,7 +136,7 @@ def success(t, *, collect=False):
     t.inspect()
     t.mark("reinspect-owner")
     if not controlled:
-        target = due - t.ids.delay//2 if trial == "before" else due + 2
+        target = due - t.ids.delay//2 + 5 if trial == "before" else due + 5
         remaining = (target - wall()) / 1000
         require(remaining <= t.ids.delay / 1000 + .01, "wall-jump")
         if remaining > 0:
@@ -109,6 +152,7 @@ def success(t, *, collect=False):
         t.history.eligible = eligible
         if now < due:
             cuts.append(t.cut("poll-empty", epoch + 1))
+    if not t.build.release:
         cuts.append(t.cut("fire-committed", epoch + 1))
     worker = t.acquire(takeover=True, cuts=cuts, clock=now)
     if trial == "before":
@@ -116,32 +160,45 @@ def success(t, *, collect=False):
     if trial == "after":
         require(worker.unix_ms > due, "takeover-after")
     dispatch_from = worker.begin
-    if controlled:
-        if now < due:
-            t.hit(worker, clock=now)
+    if not controlled:
+        dispatch_from += max(0, due - worker.unix_ms) / 1000
+        if trial == "before":
+            t.inspect()
+    if cuts:
+        if controlled and now < due:
+            header, _ = t.hit(worker, clock=now)
+            check_samples(t, worker, header, due, eligible, deferred=True)
             t.inspect()
             waiting(t, epoch)
             dispatch_from = time.monotonic()
             worker.resume(eligible)
-        t.hit(worker, clock=eligible, end=dispatch_from + WATCHDOG)
+        header, _ = t.hit(worker, clock=eligible, end=dispatch_from + WATCHDOG)
         snapshot = t.snapshot()
         n = len(snapshot["runs"][0]["events"])
         require(5 <= n <= 7, "first-eligible-poll")
         # Even co-committed STARTED must not release before this observation.
         t.history.check(snapshot, t.authority, HISTORY[:n], [t.admission]+[epoch]*3+[t.epoch]*(n-4))
+        require(len({e["transaction"] for e in t.history.prefix[4:]}) == 1, "first-transaction")
         require(len(t.observer.apps) == 1, "fire-release-order")
         worker.resume(eligible)
-    else:
-        dispatch_from += max(0, due - worker.unix_ms) / 1000
-        if trial == "before":
-            t.inspect()
     end = dispatch_from + WATCHDOG
     t.observer.wait(lambda: len(t.observer.apps) >= 2, end, "dispatch-watchdog")
     release = t.observer.apps[1]
     require(dispatch_from - .002 <= release.at <= end, "dispatch-bound")
     elapsed = release.at - worker.begin
     if not controlled:
-        require(release.unix_ms >= due and 0 <= elapsed < t.ids.delay / 1000, "original-dispatch")
+        final = correlate()
+        lo, hi = min(offset[0], final[0]), max(offset[1], final[1])
+        require(hi-lo <= 2+t.ids.delay*.0005, "clock-step")
+        # Include millisecond storage precision and the full clock brackets.
+        dispatch(trial, t.ids.delay, due-hi-1, due-lo+1, worker.begin*1000,
+                 worker.ack*1000, release.at*1000)
+        t.note("dispatch-bracket", uncertaintyUs=int((hi-lo+2)*1000)+1,
+               receiptAfterInvokeUs=int((worker.ack-worker.begin)*1e6),
+               execAfterInvokeUs=int(elapsed*1e6))
+    if cuts:
+        check_samples(t, worker, header, due, eligible)
+        require(worker.samples[-1][0] == t.history.timer["firedAtUnixMs"], "sampled-fire")
     result = t.progress("COMPLETED", release.at + WATCHDOG, after_fire=controlled)
     completion(t, epoch)
     same(result, t.history.inspect(t.authority), "completed")

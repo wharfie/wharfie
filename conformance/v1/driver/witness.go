@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -59,8 +60,32 @@ func journal(name string, b []byte) {
 // on rehearsal, truncated delivery or a host that never writes anything.
 func init() {
 	if os.Getenv(mode) == "activity" {
+		if fragmented() {
+			runtime.LockOSThread()
+		}
 		require(filepath.IsAbs(os.Getenv("WHARFIE_SETTING_WITNESS")))
 		journal("init", []byte(fmt.Sprintf("{\"pid\":%d}\n", os.Getpid())))
+	}
+}
+
+func fragmented() bool {
+	return variant == "split" || variant == "regular-file" || variant == "backpressure"
+}
+
+func remainder(raw []byte) {
+	if variant != "backpressure" {
+		send(raw)
+		return
+	}
+	require(syscall.SetNonblock(1, true) == nil)
+	for len(raw) > 0 {
+		n, err := syscall.Write(1, raw)
+		if err == syscall.EAGAIN || err == syscall.EINTR {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		require(err == nil && n > 0)
+		raw = raw[n:]
 	}
 }
 
@@ -193,7 +218,17 @@ func activity() {
 	}
 	reply := terminal(start.AttemptID, result)
 	fmt.Fprintln(os.Stderr, "private-witness-sentinel")
-	if variant == "split" || variant == "regular-file" {
+	if fragmented() && start.ActivityID == "capture" {
+		if variant == "backpressure" {
+			large := make([]byte, 4+1<<20)
+			binary.BigEndian.PutUint32(large, 1<<20)
+			large[4] = '{'
+			for i := 5; i < len(large); i++ {
+				large[i] = ' '
+			}
+			copy(large[len(large)-len(reply)+5:], reply[5:])
+			reply = large
+		}
 		// Acknowledged pauses make the short writes observable even on
 		// transports that coalesce writes or report temporary EOF.
 		for i, piece := range [][]byte{reply[:1], reply[1:4], reply[4:5]} {
@@ -203,7 +238,7 @@ func activity() {
 				time.Sleep(time.Millisecond)
 			}
 		}
-		send(reply[5:])
+		remainder(reply[5:])
 	} else {
 		send(reply)
 	}

@@ -119,6 +119,7 @@ def identity_checks(config):
             elif trial == "signing":
                 doc["payloads"]["engine"].update(sha256=sha(b"signed\n"), bytes=7)
             ids = IDs(doc, "check")
+            t.binding["identity"] = dict(revision=ids.revision, engine=doc["engine"])
             result, raw, err = invoke(t, "identity", data=packed(doc))
             require(result == 0 and not err, "identity-transport")
             answer, = frames(raw, 65536)

@@ -38,7 +38,7 @@ def public(raw, secrets=()):
     def scan(value):
         if isinstance(value, dict):
             for k, v in value.items():
-                require(k not in ("fence", "fencingToken", "fenceDigest", "actor",
+                require(k not in ("fence", "fencingToken", "fenceDigest", "actor", "sessionDigest",
                                   "transcript", "input", "caller"), "redaction")
                 scan(k)
                 scan(v)
@@ -80,7 +80,7 @@ class History:
             return None
         digest = stored.get("sessionDigest")
         if public["state"] == "IDLE":
-            require(digest is None, "authority-session")
+            require("sessionDigest" in stored and digest is None, "authority-session")
         else:
             require(type(digest) is str and re.fullmatch("[a-f0-9]{64}", digest), "authority-session")
             epoch = public["epoch"]

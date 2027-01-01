@@ -1,22 +1,21 @@
 """Standalone role probes and independently bound, single-fault executables."""
-import array
 from copy import copy
 import fcntl
 import os
 from pathlib import Path
 import secrets
-import select
 import subprocess as sp
 import tempfile
-import termios
 import time
 
-from contract import (CALLER, HERE, TRIALS, canonical, fingerprint, frames,
+from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, canonical, fingerprint, frames,
                       measured, packed, require, same, sha)
 from oracle import History
-from processes import MODE, SETTING, until
+from processes import MODE, SETTING, traced_child, until, wall
 from schedules import completion, waiting
-from trial import HISTORY, NEGATIVE, build, fresh
+from trial import HISTORY, NEGATIVE, build, contents, fresh
+
+WIRE = SCHEDULES["probes"]["wire-01"]
 
 
 def variant(config, directory, name):
@@ -36,15 +35,51 @@ def variant(config, directory, name):
     return options
 
 
+def arm_fragments(t):
+    t.observer.trace_output = True
+    for n in range(3):
+        (t.witness / f"pause-{n}").touch(0o600)
+
+
+def fragments(t):
+    for n, size in enumerate([1, 4, 5]):
+        parts = t.witness / "fragments"
+        end = time.monotonic()+5
+        t.observer.wait(lambda: parts.stat().st_size == n+1, end, "partial-write")
+        app, = t.observer.apps
+        require(t.observer.writes == [(1, 1), (3, 3), (1, 1)][:n+1]
+                and app.pid in t.observer.live, "fragment-order")
+        if app.transport == "file":
+            require(Path(f"/proc/{app.pid}/fd/1").stat().st_size == size, "temporary-eof")
+        if not t.observer.direct:
+            t.check(t.authority, HISTORY[:3], [t.admission, t.epoch, t.epoch], [0], held=True)
+            t.inspect(held=True)
+        t.note("fragment", bytes=size, transport=app.transport)
+        require(time.monotonic() < end, "stalled-write")
+        (t.witness / f"pause-{n}").unlink()
+
+
+def pressure(observer):
+    return any(actual == -11 or 0 < actual < requested for requested, actual in observer.writes)
+
+
+def written(t, raw):
+    total = 4 + int.from_bytes(raw[:4])
+    require(total == len(raw) == sum(max(0, n) for _, n in t.observer.writes), "write-count")
+    transport = t.observer.apps[0].transport
+    if t.trial == "backpressure":
+        require(total == WIRE["pressureBodyBytes"]+4 and raw[4:6] == b"{ ", "pressure-body")
+        if transport == "pipe":
+            require(pressure(t.observer), "missing-pressure")
+    return dict(transport=transport, bytes=total, writes=len(t.observer.writes),
+                pressure=pressure(t.observer))
+
+
 def direct(t):
     """Exercise the handler with open stdin; do not rely on an engine pipe."""
     t.write("A")
     env = {MODE: "activity", SETTING: str(t.witness)}
     path = str(t.path)
-    # A valid 4095-byte path to the same file makes the result larger than
-    # one Linux page. Keep the reader closed to progress until one page fills.
-    if t.trial == "backpressure":
-        path = "/" * (4095-len(path)) + path
     attempt = t.ids.attempt(0)
     request = packed(dict(type="start", protocol="wharfie.activity", protocolVersion=1,
                           attemptId=attempt, revisionId=t.ids.revision, invocationId=t.ids.inv[0],
@@ -53,40 +88,47 @@ def direct(t):
     scratch = t.base / "scratch"
     scratch.mkdir(0o700)
     regular = t.trial == "regular-file"
+    obs = t.observer
+    obs.direct = True
+    arm_fragments(t)
     with (t.base / "stdout").open("x+b") as output, sp.Popen(
             [t.stage / "handler"], env=env, cwd=scratch, start_new_session=True,
+            preexec_fn=traced_child,
             stdin=sp.PIPE, stderr=sp.DEVNULL, stdout=output if regular else sp.PIPE, bufsize=0) as p:
+        obs.initial.add(p.pid)
+        obs.live.add(p.pid)
         try:
             end = until()
             if t.trial == "backpressure":
                 require(fcntl.fcntl(p.stdout, fcntl.F_SETPIPE_SZ, 4096) == 4096, "pipe-size")
             for byte in request:
-                require(select.select([], [p.stdin], [], max(0, end-time.monotonic()))[1]
-                        and p.stdin.write(bytes([byte])) == 1, "split-write")
+                require(p.stdin.write(bytes([byte])) == 1, "split-write")
+            fragments(t)
             if t.trial == "backpressure":
-                size = array.array("i", [0])
-                while size[0] < 4096:
-                    require(time.monotonic() < end and p.poll() is None, "backpressure")
-                    fcntl.ioctl(p.stdout, termios.FIONREAD, size)
-                    time.sleep(.001)
-                require(p.poll() is None, "blocked-writer")
-            if not regular:
-                raw = bytearray()
-                while True:
-                    require(select.select([p.stdout], [], [], max(0, end-time.monotonic()))[0],
-                            "wire-read")
-                    chunk = p.stdout.read(8192)
-                    if not chunk:
-                        break
-                    raw.extend(chunk)
-                    require(len(raw) <= 65540, "wire-size")
-            require(p.wait(timeout=max(0, end-time.monotonic())) == 0, "open-input-exit")
+                obs.wait(lambda: pressure(obs), end, "blocked-writer")
+            raw = bytearray()
+            if p.stdout:
+                os.set_blocking(p.stdout.fileno(), False)
+
+            def done():
+                if p.stdout:
+                    chunk = p.stdout.read(65536)
+                    if chunk:
+                        raw.extend(chunk)
+                        require(len(raw) <= MIB+4, "wire-size")
+                    if chunk != b"":
+                        return False
+                return not obs.live
+
+            obs.wait(done, end, "direct-watchdog")
+            p.returncode = obs.exits[p.pid]
+            obs.stopped(obs.apps[0], 0)
             if regular:
                 raw = (t.base / "stdout").read_bytes()
         finally:
-            if p.poll() is None:
-                p.kill()
-                p.wait(timeout=5)
+            if p.returncode is None:
+                obs.close()
+                p.returncode = obs.exits.get(p.pid)
     same(list(frames(raw)), [dict(protocol="wharfie.activity", protocolVersion=1, sequence=1,
                                   attemptId=attempt, type="completed", result=fingerprint(path, "A"))],
          "direct-reply")
@@ -96,39 +138,34 @@ def direct(t):
             and (t.witness / "synced").read_bytes() == b"\x01"
             and (t.witness / "init").read_bytes() == canonical(dict(pid=p.pid)) + b"\n",
             "direct-journal")
-    t.mark(t.trial, bytes=len(raw))
-    return dict(kind=t.trial, bytes=len(raw), entry=True)
+    require(obs.apps[0].transport == ("file" if regular else "pipe"), "direct-transport")
+    return written(t, raw)
 
 
 def good_wire(t):
+    t.actions.insert(0, "direct-handler")
     t.admit()
-    fragment = t.trial in ("split", "regular-file")
-    if fragment:
-        for n in range(3):
-            (t.witness / f"pause-{n}").touch(0o600)
+    arm_fragments(t)
     worker = t.acquire()
-    if fragment:
-        for n, size in enumerate([1, 4, 5]):
-            parts = t.witness / "fragments"
-            t.observer.wait(lambda: parts.stat().st_size == n+1, until(), "partial-write")
-            require(parts.read_bytes() == b"\1\3\1"[:n+1], "fragment-order")
-            app, = t.observer.apps
-            if app.transport == "file":
-                require(Path(f"/proc/{app.pid}/fd/1").stat().st_size == size, "temporary-eof")
-            t.check(t.authority, HISTORY[:3], [t.admission, t.epoch, t.epoch], [0], held=True)
-            t.inspect(held=True)
-            t.mark("fragment", bytes=size, transport=app.transport)
-            (t.witness / f"pause-{n}").unlink()
+    fragments(t)
     result = t.progress("WAITING", until())
     waiting(t, t.epoch)
     same(result, t.history.inspect(t.authority), "wire-wait")
+    wire = (t.witness / "wire").read_bytes()
+    transport = written(t, wire[4+int.from_bytes(wire[:4]):])
+    t.mark("wait-committed", **transport)
     t.write("B")
+    require(wall() < t.history.timer["dueAtUnixMs"], "wire-replacement")
     result = t.progress("COMPLETED", until()+t.ids.delay/1000)
     completion(t, t.epoch)
     same(result, t.history.inspect(t.authority), "wire-complete")
+    require(t.observer.apps[1].unix_ms >= t.history.timer["dueAtUnixMs"], "early-wire-release")
+    t.mark("inspect-completed")
     t.output()
     t.drain(worker)
-    t.mark("transport", observed=[app.transport for app in t.observer.apps])
+    t.inspect()
+    t.mark("inspect-idle")
+    same(t.actions, WIRE["actions"], "wire-order")
 
 
 def hostile(t):
@@ -170,9 +207,9 @@ def wire_checks(config):
     with tempfile.TemporaryDirectory() as directory:
         for name in TRIALS["cases"]["wire-01"]["both"]:
             valid = name in ("split", "regular-file", "backpressure")
-            selected = config if name == "backpressure" else variant(config, Path(directory), name)
+            selected = variant(config, Path(directory), name)
             if valid:
-                with fresh(selected, "wire-01", name) as t:
+                with fresh(selected, "wire-01", name, name="direct") as t:
                     observed = direct(t)
             with fresh(selected, "wire-01", name) as t:
                 if valid:
@@ -186,27 +223,38 @@ def wire_checks(config):
 
 
 def mapper_checks(config):
+    spec = SCHEDULES["probes"]["mapper-01"]
     with tempfile.TemporaryDirectory() as directory:
-        for name in ("zero", "multiple", "empty", "relative", "path-4095", "path-4096",
-                     "path-4097", "invalid-utf8", "timeout"):
+        for name, values in spec["suffix"].items():
             selected = variant(config, Path(directory), "mapper-timeout") if name == "timeout" else config
             with fresh(selected, "mapper-01", name) as t:
-                args = {"zero": [], "multiple": [str(t.path), str(t.other)], "empty": [""],
-                        "relative": ["relative"], "timeout": [str(t.path)],
-                        "invalid-utf8": [os.fsdecode(b"/\xff")]}
-                suffix = ["/"+"x"*(int(name[-4:])-1)] if name.startswith("path-") else args[name]
-                argv = ["wharfie", "start", "check", "--name", t.ids.name, "--json", "--", *suffix]
+                before = t.check(), contents(t.root), contents(t.witness)
+                tokens = dict(N=t.ids.name, P=str(t.path), Q=str(t.other))
+                suffix = []
+                for item in values:
+                    if item.startswith("path:"):
+                        suffix.append("/"+"x"*(int(item[5:])-3)+"é")
+                    elif item.startswith("hex:"):
+                        suffix.append(os.fsdecode(bytes.fromhex(item[4:])))
+                    else:
+                        suffix.append(tokens.get(item, item))
+                argv = [tokens.get(a, a) for a in MANIFEST["commands"]["start"][:-1]] + suffix
                 cmd = t.command("start", argv=argv)
                 t.mapper_count = 1
-                if name in ("path-4095", "path-4096"):
+                t.mark("invoke")
+                accepted = name in spec["accept"]
+                if accepted:
                     t.path = suffix[0]
                     t.history = History(t.ids, t.path, config.engine, config.schema)
                     t.admitted(t.finish(cmd))
                     t.inspect()
+                    t.mark("inspect-ready")
                 else:
                     t.finish(cmd, expected=2, error="MAPPER")
-                    t.check()
-                    require(not any(t.root.iterdir()), "mapper-mutation")
+                    require((t.check(), contents(t.root), contents(t.witness)) == before
+                            and not t.observer.cli, "mapper-mutation")
+                    t.mark("check-unchanged")
+                same(t.actions, spec["acceptActions" if accepted else "refuseActions"], "mapper-order")
                 mapper, = t.observer.mappers
                 require(mapper.argv[1:] == suffix, "mapper-argv")
                 elapsed = t.observer.exit_times[mapper.pid] - mapper.at
@@ -215,5 +263,6 @@ def mapper_checks(config):
                     require(code < 0 and 4.95 <= elapsed < 6, "mapper-timeout")
                 else:
                     require(code == (0 if t.history.prefix else 2) and elapsed < 5, "mapper-exit")
-                t.mark(name, exit=code, elapsedMs=int(elapsed*1000))
+                require(not mapper.scratch.exists() and not t.observer.live, "mapper-cleanup")
+                t.note(name, exit=code, elapsedMs=int(elapsed*1000))
                 yield dict(t.trace(), witnessSha256=selected.locks["handler"]["sha256"])

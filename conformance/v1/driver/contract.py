@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 SUITE = Path(os.environ.get("DRIVER_DRAFT_SUITE", HERE.parent))
 SAFE = 9007199254740991
 MIB = 1 << 20
-SUITE_SHA = "269cbbe7623ff30c05ff45f6603a095ec7f6e555c0cc9aa22247301d96653f0f"
+SUITE_SHA = "10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb"
 
 
 class Violation(Exception):
@@ -195,6 +195,9 @@ def matrix(release, promotion):
     for case, cut in SCHEDULES["cuts"].items():
         for trial in cut:
             require(schedule(case, trial), "empty-cut")
+    counts = TRIALS["counts"]["withPromotion" if promotion else "required"]
+    require(len(cases) == counts["cases"] and
+            len(cells) == counts["release" if release else "instrumented"], "matrix-size")
     return cells
 
 
