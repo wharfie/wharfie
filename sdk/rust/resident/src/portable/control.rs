@@ -106,6 +106,10 @@ pub fn init() -> Result<()> {
             key["case"].is_string()
                 && key["boundary"].is_string()
                 && (key["boundary"] != "withhold-exit" || key["case"] == "guard-01")
+                && (!matches!(
+                    key["boundary"].as_str(),
+                    Some("takeover-acquired" | "reporter-ready" | "stale-rejected")
+                ) || key["case"] == "stale-owner-01")
                 && key["occurrence"].as_u64().is_some_and(|n| n > 0),
             "invalid cut"
         );

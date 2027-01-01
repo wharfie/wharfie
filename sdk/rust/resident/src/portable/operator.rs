@@ -148,6 +148,8 @@ pub(super) fn run(raw: &[OsString]) -> Result<()> {
                 takeover,
             )?;
             reply("worker", json!({"epoch":worker.epoch()}))?;
+            #[cfg(all(feature = "portable-test", debug_assertions))]
+            worker.acknowledged()?;
             crate::scheduler::staged(&app, &directory, runner.as_ref(), &mut db, worker)?;
         }
     }

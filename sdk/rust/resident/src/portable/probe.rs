@@ -56,7 +56,7 @@ fn identity(bytes: &[u8], overlay: Option<Link>) -> Result<Vec<String>> {
     // Inputs only, never expected IDs. The escape lexemes also exercise the
     // noncanonical spelling accepted by the portable body parser.
     let order = include_bytes!("../../../../../conformance/v1/vectors/order.raw");
-    let escapes = br#""\u0000\u0008\u0009\u000a\u000c\u000d\u001f\u0022\u005c\u2028""#;
+    let escapes = include_bytes!("../../../../../conformance/v1/vectors/escapes.raw");
     for body in [&order[..], &escapes[..]] {
         answers.push(ids::id(
             "wcv",
@@ -243,11 +243,84 @@ fn stored_link(trial: &str) -> Result<()> {
     reply(value)
 }
 
+// Read physical rows even when their bindings no longer verify. In
+// particular, deserializing a projection into a map here would collapse
+// the duplicate receipt. Never use these reads in the regular exporter.
+fn stored_facts(trial: &str) -> Result<()> {
+    let store = offline(root::Access::Observer)?;
+    let db = &store.0;
+    let sql = match trial {
+        "missing-output" | "changed-output" => {
+            "SELECT j.value FROM projections p, json_each(p.data,'$.outputs') j ORDER BY p.rowid,j.id"
+        }
+        "missing-start" | "changed-start" => {
+            "SELECT json_extract(private,'$.start') FROM events
+             WHERE json_extract(private,'$.action')='Start' ORDER BY rowid LIMIT 1"
+        }
+        "missing-exit" | "changed-exit" => {
+            "SELECT json_extract(private,'$.exit') FROM events
+             WHERE json_extract(private,'$.action')='Settle' ORDER BY rowid LIMIT 1"
+        }
+        "orphan-attempt" => {
+            "SELECT j.value FROM projections p, json_each(p.data,'$.attempts') j ORDER BY p.rowid,j.id"
+        }
+        "duplicate-receipt" => {
+            "SELECT j.value FROM projections p, json_each(p.data) j
+             WHERE j.key='receipt' ORDER BY p.rowid,j.id"
+        }
+        "extra-work" => "SELECT work FROM pending ORDER BY rowid",
+        "missing-protocol" | "changed-protocol" | "changed-settlement" => {
+            let bytes: Vec<u8> = db.query_row(
+                "SELECT transcript FROM events WHERE json_extract(private,'$.action')='Settle'
+                 ORDER BY rowid LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut raw = bytes.as_slice();
+            let _ = codec::read(&mut raw, MAX_BYTES)?;
+            let mut bodies = Vec::new();
+            while !raw.is_empty() {
+                bodies.push(codec::parse(&codec::read(&mut raw, MAX_BYTES)?)?);
+            }
+            return reply(&bodies);
+        }
+        _ => bail!("invalid fact probe"),
+    };
+    let mut statement = db.prepare(sql)?;
+    let mut facts = Vec::new();
+    for item in statement.query_map([], |r| r.get::<_, Option<String>>(0))? {
+        if let Some(value) = item? {
+            facts.push(codec::parse(value.as_bytes())?);
+        }
+    }
+    reply(&facts)
+}
+
+fn extra_work(db: &Connection) -> Result<()> {
+    let run = projection(db)?;
+    let first = &run["invocations"][0];
+    let run_id = run["scope"]["runId"].as_str().context("missing run")?;
+    let continuation = ids::Activation {
+        run_id,
+        plan_id: run["planId"].as_str().context("missing plan")?,
+        step_id: first["stepId"].as_str().context("missing capture")?,
+        step_index: 0,
+    }
+    .continuation();
+    let work = json!({"runId":run_id,"revisionId":run["scope"]["revisionId"],"head":1,
+        "continuationId":continuation,"kind":"ACTIVITY","targetId":first["invocationId"],
+        "dueAtUnixMs":null});
+    let name = run["receipt"]["name"].as_str().context("missing name")?;
+    let rows = db.execute(
+        "INSERT INTO pending(name,seq,phase,work) VALUES(?1,1,'READY',?2)",
+        params![name, work.to_string()],
+    )?;
+    ensure!(rows == 1, "missing work");
+    Ok(())
+}
+
 fn mutate(trial: &str) -> Result<()> {
     let mut store = offline(root::Access::Writer)?;
-    if trial == "extra-work" {
-        store.0.execute_batch("PRAGMA foreign_keys=OFF")?;
-    }
     let tx = store.0.transaction()?;
     match trial {
         "swapped-domain" | "sibling-step" | "stale-generation" => change_link(&tx, trial)?,
@@ -278,16 +351,13 @@ fn mutate(trial: &str) -> Result<()> {
         )?,
         "duplicate-receipt" => one(
             &tx,
-            r#"UPDATE projections SET data='{"receipt":'||json_extract(data,'$.receipt')||','||substr(data,2)"#,
+            r#"UPDATE projections SET data=substr(data,1,length(data)-1)||',"receipt":'||json_extract(data,'$.receipt')||'}'"#,
         )?,
         "orphan-attempt" => one(
             &tx,
             "UPDATE projections SET data=json_insert(data,'$.attempts[#]',json_set(json_extract(data,'$.attempts[0]'),'$.invocationId','orphan'))",
         )?,
-        "extra-work" => one(
-            &tx,
-            "INSERT INTO pending(name,seq,phase,work) VALUES('orphan',1,'READY','{}')",
-        )?,
+        "extra-work" => extra_work(&tx)?,
         _ => bail!("unknown probe"),
     }
     tx.commit()?;
@@ -301,9 +371,14 @@ pub(super) fn run() -> Result<()> {
             codec::parse(&input()?)?;
             Ok(())
         }
+        [op] if op == "canonical" => {
+            let body = codec::canonical(&codec::parse(&input()?)?);
+            codec::write(&mut io::stdout().lock(), &body)
+        }
         [op] if op == "identity" => reply(&identity(&input()?, None)?),
         [op, trial] if op == "identity-rows" => reply(&identity_rows(&input()?, trial)?),
         [op, trial] if op == "stored-link" => stored_link(trial),
+        [op, trial] if op == "stored-facts" => stored_facts(trial),
         [op, trial] if op == "mutate" => mutate(trial),
         _ => bail!("invalid probe"),
     }

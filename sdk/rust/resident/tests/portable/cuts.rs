@@ -193,25 +193,23 @@ fn a_real_helper_is_adopted_and_reaped_on_leader_or_guard_death() -> Result<()> 
         let t = Trial::new()?;
         let root = t.root("helper")?;
         let witness = t.stage.path().join("witness");
-        // In the inherited witness the spawn gate was called hold-helper.
-        for name in ["spawn-helper", "hold-helper", "hold-entry"] {
+        for name in ["spawn-helper", "hold-entry"] {
             File::create_new(witness.join(name))?;
         }
         t.start(&root)?;
         let owner = t.worker(&root, None, None)?;
         let begin = Instant::now();
-        let helper: u32 = loop {
-            let line = fs::read_to_string(witness.join("helpers"))?;
-            if line.ends_with('\n') {
-                let record: Value = serde_json::from_str(&line)?;
-                let pid = record.get("pid").unwrap_or(&record);
-                break pid.as_u64().context("missing helper PID")?.try_into()?;
-            }
+        while fs::metadata(witness.join("helper-ready"))?.len() == 0 {
             ensure!(begin.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(5));
-        };
+        }
+        let record: Value = serde_json::from_slice(&fs::read(witness.join("helpers"))?)?;
+        let helper: u32 = record["pid"].as_u64().context("missing PID")?.try_into()?;
         let guard = child_of(owner.0.id())?;
         let leader = child_of(guard)?;
+        ensure!(record["pgid"] == leader);
+        let started = t.read(&root)?;
+        ensure!(record["attemptId"] == started["runs"][0]["attempts"][0]["attemptId"]);
         let parent = fs::read_to_string(format!("/proc/{helper}/status"))?;
         ensure!(parent.lines().any(|s| s == format!("PPid:\t{leader}")));
         let pid = Pid::from_raw(helper.try_into()?).context("invalid helper")?;
@@ -629,8 +627,8 @@ fn drain_drops_a_prepared_guard_without_loading_the_activity() -> Result<()> {
 #[test]
 #[ignore = "requires the hosted native witness"]
 fn unstarted_claim_advances_generation_but_every_lost_start_blocks() -> Result<()> {
-    let t = Trial::new()?;
     for boundary in ["claimed", "started", "released", "mid-header"] {
+        let t = Trial::new()?;
         let root = t.root(boundary)?;
         let claimed = boundary == "claimed";
         t.start(&root)?;
@@ -639,8 +637,18 @@ fn unstarted_claim_advances_generation_but_every_lost_start_blocks() -> Result<(
         } else {
             "lost-start-01"
         };
+        let witness = t.stage.path().join("witness");
+        File::create_new(witness.join("observe-header"))?;
         let (owner, _socket) = paused(&t, &root, case, boundary)?;
-        drop(owner);
+        if matches!(boundary, "released" | "mid-header") {
+            kill_interrupted(owner, &root, &witness, boundary == "mid-header")?;
+        } else {
+            let guard = child_of(owner.0.id())?;
+            drop(owner);
+            gone(guard)?;
+            ensure!(fs::read(witness.join("init"))?.is_empty());
+        }
+        ensure!(fs::read(witness.join("entries"))?.is_empty());
         let dead = t.read(&root)?;
         assert_eq!(dead["runs"][0]["head"], if claimed { 2 } else { 3 });
         let (_socket, peer) = arm(Some(1000), &[])?;
@@ -671,6 +679,46 @@ fn unstarted_claim_advances_generation_but_every_lost_start_blocks() -> Result<(
     Ok(())
 }
 
+fn kill_interrupted(owner: Owner, root: &Path, witness: &Path, partial: bool) -> Result<()> {
+    use rustix::process::{Pid, Signal, getpgid, kill_process_group};
+    let guard = child_of(owner.0.id())?;
+    let app = child_of(guard)?;
+    let pid = Pid::from_raw(app.try_into()?).context("missing PID")?;
+    let start = Instant::now();
+    while fs::metadata(witness.join("init"))?.len() == 0
+        || (partial && fs::metadata(witness.join("header"))?.len() < 2)
+    {
+        ensure!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(5));
+    }
+    let frames = fs::read_dir(root.join("portable-rust/attempts"))?
+        .next()
+        .context("no transcript")??
+        .path();
+    let expected = vec![0; if partial { 2 } else { 0 }];
+    let check = || -> Result<()> {
+        ensure!(getpgid(Some(pid))? == pid && child_of(guard)? == app);
+        ensure!(fs::read(witness.join("header"))? == expected && fs::read(&frames)? == expected);
+        // A second reader must see neither a queued extra byte nor EOF.
+        let mut pipe = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(format!("/proc/{app}/fd/0"))?;
+        ensure!(pipe.read(&mut [0]).unwrap_err().kind() == io::ErrorKind::WouldBlock);
+        Ok(())
+    };
+    check()?;
+    drop(owner);
+    check()?;
+    let kill = Instant::now();
+    kill_process_group(pid, Signal::KILL)?;
+    gone(app)?;
+    gone(guard)?;
+    ensure!(kill.elapsed() < Duration::from_secs(5));
+    ensure!(fs::read(frames)? == expected);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the hosted native witness"]
 fn equality_is_the_first_due_pass_and_takeover_fences_a_paused_fire() -> Result<()> {
@@ -698,10 +746,18 @@ fn equality_is_the_first_due_pass_and_takeover_fences_a_paused_fire() -> Result<
         ensure!(hit["hit"] == cuts[0]);
         assert_eq!(t.read(&root)?["runs"][0]["head"], 4);
         let (worker, epoch) = if replace {
-            let (_winner, peer) = arm(Some(due + 1), &[])?;
+            let acquired = key(run, "stale-owner-01", "takeover-acquired", 4);
+            let (mut gate, peer) = arm(Some(due + 1), std::slice::from_ref(&acquired))?;
             let winner = t.worker(&root, Some(3), Some(&peer))?;
+            let hit = receive(&mut gate)?;
+            ensure!(hit == json!({"hit":acquired,"bytes":0,"nowUnixMs":due+1}));
+            let held = t.read(&root)?;
+            ensure!(held["authority"]["epoch"] == 4 && held["authority"]["state"] == "ACTIVE");
+            ensure!(held["runs"] == snapshot["runs"] && held["work"] == snapshot["work"]);
             send(&mut socket, &json!({"clockUnixMs":due}))?;
             exited(owner, 4, "STALE_EPOCH\n")?;
+            ensure!(t.read(&root)? == held, "stale writer changed WAITING");
+            send(&mut gate, &json!({"clockUnixMs":due+1}))?;
             (winner, 4)
         } else {
             assert_eq!(hit["pass"], 1);
@@ -779,9 +835,11 @@ fn withholding_only_applies_to_the_matching_occurrence_and_attempt() -> Result<(
 
 #[test]
 #[ignore = "requires the hosted native witness"]
-fn wrong_head_attempt_generation_or_fence_cannot_settle_the_live_delivery() -> Result<()> {
+fn each_wrong_writer_binding_is_refused_before_the_live_delivery_settles() -> Result<()> {
     let t = Trial::new()?;
     for inject in [
+        "stale-epoch",
+        "stale-session",
         "stale-head",
         "stale-attempt",
         "stale-generation",
@@ -790,7 +848,7 @@ fn wrong_head_attempt_generation_or_fence_cannot_settle_the_live_delivery() -> R
         let root = t.root(inject)?;
         t.start(&root)?;
         let ready = t.read(&root)?;
-        let cuts = ["reporter-ready", "stale-rejected"]
+        let cuts = ["reporter-ready", "stale-rejected", "wait-committed"]
             .map(|s| key(&ready["runs"][0], "stale-owner-01", s, 2));
         let (mut socket, peer) = arm(Some(500), &cuts)?;
         let owner = t.worker(&root, None, Some(&peer))?;
@@ -798,14 +856,24 @@ fn wrong_head_attempt_generation_or_fence_cannot_settle_the_live_delivery() -> R
         ensure!(receive(&mut socket)?["hit"] == cuts[0]);
         let before = t.read(&root)?;
         assert_eq!(before["runs"][0]["head"], 3);
+        let path = root.join("portable-rust/ledger");
+        let ledger = fs::read(&path)?;
+        let authority = session(&root)?.context("missing session")?;
+        ensure!(before["authority"]["epoch"] == 2 && authority.len() == 32);
         send(&mut socket, &json!({"clockUnixMs":500,"inject":inject}))?;
         ensure!(receive(&mut socket)?["hit"] == cuts[1]);
+        ensure!(fs::read(&path)? == ledger && session(&root)?.as_ref() == Some(&authority));
         ensure!(
             t.read(&root)? == before,
             "stale submission mutated the ledger"
         );
         send(&mut socket, &json!({"clockUnixMs":500}))?;
-        wait_for(&t, &root, "WAITING")?;
+        ensure!(receive(&mut socket)?["hit"] == cuts[2]);
+        let waiting = t.read(&root)?;
+        ensure!(waiting["authority"] == before["authority"]);
+        ensure!(waiting["runs"][0]["cursor"]["current"]["status"] == "WAITING");
+        ensure!(waiting["runs"][0]["attempts"][0]["status"] == "COMPLETED");
+        send(&mut socket, &json!({"clockUnixMs":500}))?;
         t.drain(&root, owner, 2)?;
         assert_eq!(t.read(&root)?["runs"][0]["head"], 4);
     }

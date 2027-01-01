@@ -153,7 +153,7 @@ fn live_and_retained_traffic_require_exact_levels_and_order() -> Result<()> {
 }
 
 #[test]
-fn ordinary_traffic_cannot_request_an_effect_then_complete() -> Result<()> {
+fn ordinary_traffic_cannot_request_an_effect_then_complete_or_fail() -> Result<()> {
     use super::evidence::{Traffic, decode};
     let start = start_frame()?;
     let attempt = start["attemptId"].as_str().unwrap();
@@ -165,13 +165,24 @@ fn ordinary_traffic_cannot_request_an_effect_then_complete() -> Result<()> {
     let result = json!({"bytes":6,"path":"/input","sha256":sha(b"alpha\n")});
     let completed = json!({"protocol":"wharfie.activity","protocolVersion":1,
         "type":"completed","attemptId":attempt,"sequence":2,"result":result});
-    let mut traffic = Traffic::default();
-    assert!(traffic.accept(attempt, &canonical(&request)).is_err());
-    let mut bytes = Vec::new();
-    for frame in [start, request, completed] {
-        write(&mut bytes, &canonical(&frame))?;
+    let failed = json!({"protocol":"wharfie.activity","protocolVersion":1,
+        "type":"failed","attemptId":attempt,"sequence":2,
+        "error":{"code":"probe","name":"Probe","message":"failed","details":{}}});
+    assert!(
+        Traffic::default()
+            .accept(attempt, &canonical(&request))
+            .is_err()
+    );
+    for terminal in [completed, failed] {
+        let mut bytes = Vec::new();
+        for frame in [&start, &request, &terminal] {
+            write(&mut bytes, &canonical(frame))?;
+        }
+        assert!(decode(&bytes).is_err());
+        let mut alone = terminal;
+        alone["sequence"] = json!(1);
+        Traffic::default().accept(attempt, &canonical(&alone))?;
     }
-    assert!(decode(&bytes).is_err());
     Ok(())
 }
 

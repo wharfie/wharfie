@@ -1,10 +1,13 @@
 use super::*;
 
+#[cfg_attr(all(feature = "portable-test", debug_assertions), derive(Clone))]
 pub(crate) struct Worker {
     owner: Authority,
     stage: Arc<Stage>,
     directory: PathBuf,
     handoff: Arc<Handoff>,
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    acquired_run: Option<String>,
 }
 
 struct Submission {
@@ -60,6 +63,10 @@ impl Worker {
             ensure!(prior.row.is_idle(), Refusal::Active);
         }
         let runs = members(&tx).context(Refusal::Integrity)?;
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        let acquired_run = takeover
+            .and_then(|_| runs.first())
+            .map(|name| ids::workflow_run(&d.id.app_id, name));
         let owner = prior.acquire(&tx)?;
         for name in runs {
             // These are still the predecessor's live attempts. Replacing
@@ -75,7 +82,20 @@ impl Worker {
             stage,
             directory,
             handoff,
+            #[cfg(all(feature = "portable-test", debug_assertions))]
+            acquired_run,
         })
+    }
+
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    pub fn acknowledged(&self) -> Result<()> {
+        // The replacement transaction and the flushed receipt both precede
+        // this cut. The successor hasn't sampled eligibility or held a writer
+        // lock across the losing worker's attempted fire.
+        if let Some(run) = &self.acquired_run {
+            control::hit("takeover-acquired", run, None, self.epoch(), now()?, &[])?;
+        }
+        Ok(())
     }
 
     pub fn epoch(&self) -> i64 {
@@ -325,9 +345,19 @@ impl Worker {
                 &[],
             )?;
             if let Some(inject) = control::injection() {
+                // Change a single expected binding for one real writer call.
+                // In particular, leave the run, token and live authority
+                // untouched when challenging the epoch or private session.
+                let mut writer = self.clone();
                 let mut expected = run.clone();
                 let mut stale = Submission::for_run(run)?;
                 match inject.as_str() {
+                    "stale-epoch" => writer.owner.row.epoch -= 1,
+                    "stale-session" => {
+                        let token = writer.owner.session.as_mut().context("missing session")?;
+                        let digit = if token.starts_with('0') { "1" } else { "0" };
+                        token.replace_range(..1, digit);
+                    }
                     "stale-head" => {
                         expected.seq = expected.seq.checked_sub(1).context("missing prior head")?;
                     }
@@ -344,7 +374,7 @@ impl Worker {
                     "stale-generation" => stale.generation += 1,
                     _ => bail!(Refusal::Io),
                 }
-                let rejected = self
+                let rejected = writer
                     .settle(db, &expected, &stale, proof)
                     .err()
                     .context("stale report accepted")?;

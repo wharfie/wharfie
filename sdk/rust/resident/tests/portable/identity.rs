@@ -11,7 +11,7 @@ const LINKS: [(&str, usize, &str); 3] = [
     ("stale-generation", 5, "/attempts/0/attemptId"),
 ];
 
-fn answer(out: std::process::Output) -> Result<Value> {
+pub(super) fn answer(out: std::process::Output) -> Result<Value> {
     ensure!(out.status.success() && out.stderr.is_empty());
     let mut bytes = out.stdout.as_slice();
     let value = receive(&mut bytes)?;
@@ -56,30 +56,21 @@ fn exact_preimages_digests_and_typed_ids_on_each_independent_change() -> Result<
     let vectors: Value = serde_json::from_slice(include_bytes!(
         "../../../../../conformance/v1/vectors/ids.json"
     ))?;
-    let mut lines: Vec<_> = include_str!("../../../../../conformance/v1/vectors/canonical.raw")
+    let lines: Vec<_> = include_str!("../../../../../conformance/v1/vectors/canonical.raw")
         .split_terminator('\n')
         .collect();
-    // The early handoff predates row 13 in the fixture files.
-    if lines.len() == 12 {
-        lines.push(concat!(r#""\u0000\b\t\n\f\r\u001f\"\\"#, "\u{2028}\""));
-    }
     assert_eq!(lines.len(), 13);
+    assert_eq!(vectors["vectors"].as_array().unwrap().len(), 13);
     let check = |trial: &str, bytes: &[u8]| answer(probe(&["identity-rows", trial], bytes)?);
     let fixed = check("fixed-vectors", template)?;
     assert_eq!(fixed.as_array().unwrap().len(), 13);
     for (i, line) in lines.iter().enumerate() {
         let vector = &vectors["vectors"][i];
-        let (prefix, domain) = if i == 12 {
-            ("wcv", "wharfie:codec-vector:v1")
-        } else {
-            let prefix = vector["id"].as_str().unwrap().split_once('_').unwrap().0;
-            (prefix, vector["domain"].as_str().unwrap())
-        };
+        let prefix = vector["id"].as_str().unwrap().split_once('_').unwrap().0;
+        let domain = vector["domain"].as_str().unwrap();
         assert_eq!(fixed[i], row(prefix, domain, line));
-        if !vector.is_null() {
-            assert_eq!(fixed[i]["id"], vector["id"]);
-            assert_eq!(fixed[i]["sha256"], vector["sha256"]);
-        }
+        assert_eq!(fixed[i]["id"], vector["id"]);
+        assert_eq!(fixed[i]["sha256"], vector["sha256"]);
     }
     for (trial, index, _) in LINKS {
         let mut expected = fixed.clone();

@@ -79,11 +79,22 @@ exact candidate. From `sdk/rust/`, the build inputs for the driver are:
   a framed synthetic descriptor and reports the actual canonical preimages
   in hex, domain-separated hashes and IDs. `stored-link TRIAL` reads one
   physical ID before and after `mutate TRIAL`, even on a damaged copy.
+  `stored-facts TRIAL` returns ordered physical values from the selected
+  copy, including duplicate members, without replay or repair. `canonical`
+  takes one length-framed raw input and returns the framed canonical bytes.
   See `resident/tests/portable/identity.rs` for the all-table comparison.
 - `cargo build --locked -p wharfie-resident --release --features portable --bin wharfie-portable`
   → `target/release/wharfie-portable`. Use `--release` and the same
   external reader. Test controls require both `portable-test` and debug
   assertions.
+
+For the instrumented takeover race, `takeover-acquired` is after the
+successor's flushed receipt and before its first eligibility poll. Resume
+the old writer while the new one is paused. Its refusal must leave WAITING
+at the same head. `reporter-ready` can challenge a single expected epoch,
+session, head, attempt, generation or fence on an otherwise genuine write;
+`stale-rejected` follows the writer's refusal, before the intact reporter
+resumes. No private credential goes over the control channel.
 
 From a clean repository root on the trusted runner, set `CANDIDATE_SHA`
 to the exact checkout and run

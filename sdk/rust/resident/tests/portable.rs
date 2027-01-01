@@ -352,15 +352,36 @@ fn framed_peer_checks_boundaries_and_the_portable_identity_chain() -> Result<()>
     for (index, row) in vectors["vectors"].as_array().unwrap().iter().enumerate() {
         assert_eq!(ids[index], row["id"]);
     }
-    // The escape vector joins the checked-in inputs with the contract handoff.
-    assert_eq!(ids[12], "wcv_3RgzDDbxRCkaAThAUEYGai-nKFT8kOELHcZBCm0l8rM");
+    Ok(())
+}
+
+#[test]
+fn canonical_probe_reports_exact_bytes_for_equivalent_lexemes() -> Result<()> {
+    let check = |raw: &[u8], expected: &[u8]| -> Result<()> {
+        let out = probe(&["canonical"], raw)?;
+        ensure!(out.status.success() && out.stderr.is_empty());
+        ensure!(out.stdout[..4] == (expected.len() as u32).to_be_bytes());
+        ensure!(&out.stdout[4..] == expected);
+        Ok(())
+    };
+    let rows = include_str!("../../../../conformance/v1/vectors/canonical.raw");
+    let order = rows.lines().nth(11).unwrap().as_bytes();
+    let raw = include_bytes!("../../../../conformance/v1/vectors/order.raw");
+    check(raw, order)?;
+    let equivalent = br#"{"2":false,"01":9007199254740991,"10":true,
+        "4294967294":"a\u000a\"b","4294967295":null,"\ue000":1e-1,
+        "\ud800\udc00":[0.0000001,1e-6]}"#;
+    check(equivalent, order)?;
+    check(b"[1.0,1e2,1.50]", b"[1,100,1.5]")?;
+    let bad = probe(&["canonical"], b"[1.0,1e2,1.50][]")?;
+    ensure!(bad.status.code() == Some(2) && bad.stdout.is_empty() && bad.stderr.is_empty());
     Ok(())
 }
 
 #[test]
 #[ignore = "requires both staged executables"]
 fn pinned_literal_probes_use_the_original_bytes_on_both_builds() -> Result<()> {
-    let mut rejected = vec![b"1e21\n".to_vec(), b"\xef\xbb\xbf0\n".to_vec()];
+    let mut rejected = vec![b"\xef\xbb\xbf0\n".to_vec()];
     for file in fs::read_dir(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../conformance/v1/vectors/reject"
@@ -371,26 +392,34 @@ fn pinned_literal_probes_use_the_original_bytes_on_both_builds() -> Result<()> {
         let t = Trial::stage(program)?;
         let root = t.root("empty")?;
         let path = t.stage.path().join("descriptor.json");
-        let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        let capture = &mut descriptor["contract"]["workflows"]["check"]["steps"][0];
-        capture["input"] = json!({"kind":"literal","value":null});
-        let template = descriptor.to_string();
-        let (prefix, suffix) = template.split_once("null").unwrap();
-        let inspect = |raw: &[u8], accepted: bool| -> Result<()> {
-            let bytes = [prefix.as_bytes(), raw, suffix.as_bytes()].concat();
-            fs::write(&path, &bytes)?;
+        let mut original = fs::read(&path)?;
+        let mut descriptor: Value = serde_json::from_slice(&original)?;
+        let check = |bytes: &[u8], accepted: bool| -> Result<()> {
+            fs::write(&path, bytes)?;
             let mut cmd = t.engine(&root, &["inspect", "--name", "run", "--json"]);
-            cmd.env("WHARFIE_PORTABLE_DESCRIPTOR_SHA256", sha(&bytes));
+            cmd.env("WHARFIE_PORTABLE_DESCRIPTOR_SHA256", sha(bytes));
             if accepted {
                 refused(&mut cmd, 3, "NOT_FOUND")
             } else {
                 refused(&mut cmd, 2, "DESCRIPTOR")
             }
         };
+        check(&original, true)?;
+        original.extend_from_slice(b"[]");
+        check(&original, false)?;
+        let capture = &mut descriptor["contract"]["workflows"]["check"]["steps"][0];
+        capture["input"] = json!({"kind":"literal","value":null});
+        let template = descriptor.to_string();
+        let (prefix, suffix) = template.split_once("null").unwrap();
+        let inspect = |raw: &[u8], accepted: bool| {
+            let bytes = [prefix.as_bytes(), raw, suffix.as_bytes()].concat();
+            check(&bytes, accepted)
+        };
         for raw in &rejected {
             inspect(raw, false)?;
         }
         inspect(b"1e-6\n", true)?;
+        inspect(b"[1.0,1e2,1.50]", true)?;
         for depth in [63, 64, 65] {
             let raw = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
             inspect(raw.as_bytes(), depth <= 64)?;
@@ -518,9 +547,19 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
     let mut bytes = vec![0; length as usize];
     socket.read_exact(&mut bytes)?;
     ensure!(ack["sha256"] == sha(&bytes), "changed capture");
+    let dir = root.join("portable-rust/attempts");
+    let mut frames = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|x| x == "frames") {
+            frames.push(fs::read(path)?);
+        }
+    }
+    ensure!(frames.len() == 1 && frames[0] == bytes);
     send(&mut socket, &json!({"clockUnixMs":null,"release":capture}))?;
     let cleanup = receive(&mut socket)?;
     ensure!(cleanup["cleaned"] == capture, "missing cleanup");
+    ensure!(fs::read_dir(dir)?.next().is_none());
     drop(owner);
     let waiting = t.read(&root)?;
     let secret = session(&root)?.context("missing active session")?;
@@ -601,6 +640,12 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
     fs::remove_file(&t.input)?;
     assert_eq!(t.start(&root)?["current"]["status"], "COMPLETED");
     ensure!(t.output(&root)? == output, "changed after input deletion");
+    let completed = t.read(&root)?;
+    let run = &completed["runs"][0];
+    let mut raw = bytes.as_slice();
+    let start = receive(&mut raw)?;
+    let terminal = receive(&mut raw)?;
+    ensure!(raw.is_empty());
     for trial in [
         "missing-output",
         "changed-output",
@@ -622,6 +667,43 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
         for file in ["binding", "ledger"] {
             fs::copy(root.join("portable-rust").join(file), private.join(file))?;
         }
+        let facts = || {
+            let mut cmd = t.command(&copy, Path::new(PROBE));
+            identity::answer(cmd.args(["stored-facts", trial]).output()?)
+        };
+        let original = match trial {
+            "missing-output" | "changed-output" => run["outputs"].clone(),
+            "missing-start" | "changed-start" => json!([start]),
+            "missing-exit" | "changed-exit" => json!([{"leaderExitCode":0,"stdoutEnded":true,
+                "reporterStopped":true,"groupExited":true}]),
+            "orphan-attempt" => run["attempts"].clone(),
+            "duplicate-receipt" => json!([run["receipt"]]),
+            "extra-work" => completed["work"].clone(),
+            _ => json!([terminal]),
+        };
+        ensure!(t.read(&copy)? == completed && t.output(&copy)? == output);
+        ensure!(facts()? == original, "wrong original facts: {trial}");
+        let mut expected = original;
+        match trial {
+            "missing-output" | "missing-start" | "missing-protocol" | "missing-exit" => {
+                expected.as_array_mut().unwrap().remove(0);
+            }
+            "changed-output" => expected[0]["value"] = Value::Null,
+            "changed-start" => expected[0]["input"] = Value::Null,
+            "changed-protocol" => expected[0]["sequence"] = json!(0),
+            "changed-settlement" => expected[0]["result"] = Value::Null,
+            "changed-exit" => expected[0]["leaderExitCode"] = json!(1),
+            "orphan-attempt" => {
+                let mut orphan = expected[0].clone();
+                orphan["invocationId"] = json!("orphan");
+                expected.as_array_mut().unwrap().push(orphan);
+            }
+            "duplicate-receipt" => expected = json!([run["receipt"],run["receipt"]]),
+            "extra-work" => expected = before["work"].clone(),
+            _ => unreachable!(),
+        }
+        let good = fs::read(root.join("portable-rust/ledger"))?;
+        ensure!(fs::read(private.join("ledger"))? == good);
         let probe = t
             .command(&copy, Path::new(PROBE))
             .args(["mutate", trial])
@@ -631,7 +713,10 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
             "mutation failed: {trial}"
         );
         let changed = fs::read(private.join("ledger"))?;
-        ensure!(changed != fs::read(root.join("portable-rust/ledger"))?);
+        ensure!(
+            changed != good && facts()? == expected,
+            "wrong mutation: {trial}"
+        );
         refused(&mut t.command(&copy, Path::new(READER)), 6, "INTEGRITY")?;
         refused(
             &mut t.engine(&copy, &["output", "--name", "run", CONFIRM, "--json"]),
@@ -639,6 +724,7 @@ fn capture_takeover_replay_and_identical_id_fence_rejection() -> Result<()> {
             "INTEGRITY",
         )?;
         ensure!(changed == fs::read(private.join("ledger"))?);
+        ensure!(fs::read(root.join("portable-rust/ledger"))? == good);
     }
     ensure!(t.output(&root)? == output, "probe changed source");
     Ok(())
