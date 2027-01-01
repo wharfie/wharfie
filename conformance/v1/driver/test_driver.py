@@ -104,11 +104,12 @@ class Judge(unittest.TestCase):
             with fresh(ordinary, "wire-01", "effect-request") as t:
                 hostile(t)
                 self.assertEqual(t.history.current["status"], "UNCERTAIN")
-        with peer(options, "replied-effect") as cfg, tempfile.TemporaryDirectory() as directory:
-            faulty = variant(cfg, Path(directory), "effect-request")
-            with self.assertRaisesRegex(Violation, "^host-reply$"):
-                with fresh(faulty, "wire-01", "effect-request") as t:
-                    hostile(t)
+        for fault, rule in [("replied-effect", "host-reply"), ("external-effect", "effect-external-request")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg, tempfile.TemporaryDirectory() as directory:
+                faulty = variant(cfg, Path(directory), "effect-request")
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(faulty, "wire-01", "effect-request") as t:
+                        hostile(t)
 
     def test_stale_head_and_release_reporter(self):
         with peer(options) as cfg, fresh(cfg, "stale-owner-01", "stale-head") as t:

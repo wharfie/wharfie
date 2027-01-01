@@ -436,6 +436,9 @@ def guard():
                         piece = os.read(child.stdout.fileno(), 65536)
                         if not piece:
                             break
+                        if FAULT == "external-effect" and not terminal:
+                            with socket.socket(socket.AF_UNIX) as external:
+                                external.connect_ex(str(root / "absent-service"))
                         if FAULT == "replied-effect" and not terminal:
                             # A forbidden extra host frame. Even if the leader
                             # already exited, the external reader sees it.

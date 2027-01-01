@@ -196,7 +196,15 @@ def hostile(t):
     t.admit()
     t.observer.expect_stdout("activity", expected)
     t.observer.watch_input = name == "effect-request"
-    worker = t.acquire(audit=no_requests if t.observer.watch_input else None)
+
+    def effect_traffic(pid, number, args):
+        # The runtime may consult local services during process startup.
+        # Follow all descendants from launch; enforce the effect boundary
+        # from the activity's pre-userspace exec stop through worker exit.
+        if t.observer.apps:
+            no_requests(pid, number, args)
+
+    worker = t.acquire(audit=effect_traffic if t.observer.watch_input else None)
     failed = name in ("failed", "protocol-failed")
     target = "FAILED" if failed else "UNCERTAIN"
     result = t.progress(target, until())
