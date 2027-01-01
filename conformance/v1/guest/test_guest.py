@@ -92,6 +92,10 @@ class Case(unittest.TestCase):
         self.unchanged(self.read(lookup=command), mode="readback", current=current, receipt=receipt)
         self.unchanged(command, mode="replay", current=current, receipt=receipt)
 
+    def step_history(self, count, current):
+        for command, _, receipt in STEPS[:count]:
+            self.history(command, current, receipt)
+
     def through(self, count):
         self.reset()
         self.inspect(LIVE)
@@ -137,6 +141,7 @@ class Positive(Case):
               receipt=dict(TAKEN, request=command))
         self.assertEqual(self.events, ["taken", "released"])
         self.refuse(self.read(lookup=command), "wrong-scope")
+        self.inspect(DEAD)
         self.refuse(self.read(lookup=TAKE), "unresolved")
         self.inspect(DEAD)
 
@@ -157,10 +162,18 @@ class Positive(Case):
 
     def test_drain_update_rollback_and_historical_readback(self):
         self.through(4)
-        for command, _, receipt in STEPS:
-            self.history(command, BACK, receipt)
+        self.step_history(4, BACK)
         self.inspect(BACK)
         self.assertEqual(self.events, TRACE)
+
+    def test_reordered_json_replays_and_reads_the_same_receipt(self):
+        self.through(2)
+        for request, mode in ((UPDATE, "replay"), (self.read(lookup=UPDATE), "readback")):
+            # Keep fixture insertion order, including inside lookup, instead of sorting keys.
+            raw = json.dumps(request, separators=(",", ":")).encode()
+            self.assertNotEqual(raw, encode(request))
+            self.unchanged(raw, mode=mode, current=LIVE_B, receipt=STEPS[1][2])
+        self.inspect(LIVE_B)
 
     def test_busy_pause_is_not_quiescence(self):
         self.pause_busy()
@@ -173,11 +186,33 @@ class Positive(Case):
 
 
 class Refusals(Case):
-    def test_foreign_outer_lookup_cannot_read_a_local_receipt(self):
+    def refused_history(self, command, reason):
+        self.refuse(self.read(lookup=command), reason)
+        self.refuse(command, reason)
+
+    def pending_history(self, command, pending, prior=0):
+        if command["op"] == "takeover":
+            reason = "interrupted-takeover"
+            alternatives = (dict(command, coordinatorId="recovery-2"), UPDATE)
+        else:
+            reason = "interrupted-switch"
+            reverse = "rollback" if command["op"] == "update" else "update"
+            alternatives = (dict(command, target=OTHER_A), dict(command, op=reverse), TAKE)
+        self.refused_history(command, reason)
+        self.step_history(prior, pending)
+        for other in (*alternatives, dict(command, inspection=pending)):
+            self.refused_history(dict(other, requestId=command["requestId"]), "request-conflict")
+            self.refused_history(command, reason)
+
+    def test_inspection_requires_local_scope_and_exactly_one_selector(self):
         self.through(2)
         for key in SCOPE:
             foreign = {**SCOPE, key: "blood" if key == "engine" else "other"}
             self.refuse(dict(self.read(lookup=UPDATE), scope=foreign), "wrong-scope")
+            self.inspect(LIVE_B)
+        for invalid in (self.read(), self.read(selected=B, lookup=UPDATE)):
+            self.refuse(invalid, "invalid-request")
+            self.inspect(LIVE_B)
         self.history(UPDATE, LIVE_B, STEPS[1][2])
 
     def test_wrong_scope_selection_and_bytes(self):
@@ -185,13 +220,18 @@ class Refusals(Case):
         for key in SCOPE:
             foreign = {**SCOPE, key: "blood" if key == "engine" else "other"}
             self.refuse(dict(self.read(selected=A), scope=foreign), "wrong-scope")
+            self.inspect(DEAD)
             self.refuse(dict(TAKE, inspection=dict(DEAD, scope=foreign)), "wrong-scope")
+            self.inspect(DEAD)
         for wrong in (OTHER_A, B, dict(A, artifactId="b1")):
             self.refuse(self.read(selected=wrong), "wrong-selection")
+            self.inspect(DEAD)
             self.refuse(dict(TAKE, inspection=dict(DEAD, selected=wrong)), "wrong-selection")
-        self.peer.installed["a1"] = b"changed"
-        self.refuse(self.read(selected=A), "changed-bytes")
-        self.refuse(TAKE, "changed-bytes")
+            self.inspect(DEAD)
+        for request in (self.read(selected=A), TAKE):
+            with patch.dict(self.peer.installed, a1=b"changed"):
+                self.refuse(request, "changed-bytes")
+            self.inspect(DEAD)
         self.assertEqual(self.events, [])
 
     def test_explicit_confirmation_exact_epoch_snapshot_and_stopped_owner(self):
@@ -205,6 +245,13 @@ class Refusals(Case):
                        dict(authorityRef="different"), dict(status="released")):
             self.refuse(dict(TAKE, inspection=dict(DEAD, authority=dict(auth, **change))),
                         "stale-inspection")
+        for seen in (dict(DEAD, unfinished=True), dict(DEAD, retained=B),
+                     dict(DEAD, rollbackEnabled=True), dict(DEAD, pending=dict(requestId="old", phase="taken")),
+                     dict(DEAD, extra=True), {k: v for k, v in DEAD.items() if k != "pending"},
+                     dict(DEAD, authority=dict(auth, extra=True)),
+                     dict(DEAD, authority={k: v for k, v in auth.items() if k != "status"})):
+            self.refuse(dict(TAKE, inspection=seen), "stale-inspection")
+            self.inspect(DEAD)
         for worker in ("live", "unknown"):
             self.peer.worker = worker
             self.refuse(TAKE, "stale-inspection")
@@ -326,6 +373,7 @@ class Refusals(Case):
         self.refuse(UPDATE, "changed-bytes")
         self.inspect(CLOSED_A)
         self.through(3)
+        self.refuse(dict(ROLLBACK, inspection=dict(CLOSED_B, retained=OTHER_A)), "stale-inspection")
         self.refuse(dict(ROLLBACK, target=OTHER_A), "not-retained")
         self.refuse(dict(ROLLBACK, op="update"), "wrong-drain")
         self.peer.worker = "live"
@@ -374,14 +422,12 @@ class Refusals(Case):
                 elif cut == "taken":
                     partial = dict(DEAD, authority=authority("recovery-1", 8, 12),
                                    pending=dict(requestId="replace", phase="taken"))
-                    self.refuse(self.read(lookup=TAKE), "interrupted-takeover")
-                    self.refuse(TAKE, "interrupted-takeover")
+                    self.pending_history(TAKE, partial)
                     self.refuse(dict(TAKE, requestId="new", inspection=partial), "transition-pending")
                     self.blocked_event(self.peer.start_resident, "transition-pending", partial)
                     with patch.dict(self.peer.installed, a1=b"drift"):
                         self.refuse(self.read(selected=A), "changed-bytes")
-                        self.refuse(self.read(lookup=TAKE), "interrupted-takeover")
-                        self.refuse(TAKE, "interrupted-takeover")
+                        self.pending_history(TAKE, partial)
                     self.inspect(partial)
                 else:
                     with patch.dict(self.peer.installed, a1=b"drift"):
@@ -404,6 +450,7 @@ class Refusals(Case):
                     if cut == "committed":
                         with patch.dict(self.peer.installed, {after["selected"]["artifactId"]: b"drift"}):
                             self.history(command, after, receipt)
+                            self.step_history(index, after)
                             self.refuse(self.read(selected=after["selected"]), "changed-bytes")
                             self.refuse(mutation("drain", "fresh", after, direction="update",
                                                  target=before["selected"]), "changed-bytes")
@@ -414,17 +461,13 @@ class Refusals(Case):
                     if cut == "selected":
                         pending.update(selected=after["selected"], retained=after["retained"],
                                        rollbackEnabled=False, selection=after["selection"])
-                    self.refuse(self.read(lookup=command), "interrupted-switch")
-                    self.refuse(command, "interrupted-switch")
+                    self.pending_history(command, pending, index)
                     for op, target in (("update", B), ("rollback", A)):
                         self.refuse(mutation(op, "another-" + op, pending, target=target), "transition-pending")
                     self.blocked_event(self.peer.start_resident, "transition-pending", pending)
                     with patch.dict(self.peer.installed, {pending["selected"]["artifactId"]: b"drift"}):
                         self.refuse(self.read(selected=pending["selected"]), "changed-bytes")
-                        pause, _, pause_receipt = STEPS[index - 1]
-                        self.history(pause, pending, pause_receipt)
-                        self.refuse(self.read(lookup=command), "interrupted-switch")
-                        self.refuse(command, "interrupted-switch")
+                        self.pending_history(command, pending, index)
                     self.inspect(pending)
 
     def test_lost_drain_receipt_keeps_admission_closed(self):
@@ -518,29 +561,38 @@ class Mutants(Case):
     def test_redaction_malformed_ambiguous_and_unbound_replies(self):
         self.reset(worker="stopped")
         expect = dict(mode="committed", current=RELEASED, receipt=TAKEN)
-        raw = check(self.peer, TAKE, **expect)
-        good = json.loads(raw)
+        good = json.loads(check(self.peer, TAKE, **expect))
+        raw = encode(good)
         for size in (4095, 4096):
             check(lambda _: raw.ljust(size), TAKE, **expect)
         mutants = [
             (b"", "lost-reply"), (raw.ljust(4097), "unbounded-reply"),
             (raw[:-1], "malformed-reply"), (raw + raw, "malformed-reply"),
-            (b"\xff", "malformed-reply"), (encode(dict(good, v=True)), "malformed-reply"),
+            (raw + b"\xff", "malformed-reply"), (encode(dict(good, v=True)), "malformed-reply"),
             (raw.replace(b'"epoch":7', b'"epoch":6,"epoch":7'), "ambiguous-reply"),
             (encode(dict(good, error="refused")), "ambiguous-reply"),
             (encode(dict(good, replyTo="other")), "unbound-reply"),
             (encode(dict(good, mode="replay")), "wrong-mode"),
             (encode(dict(good, selectedBytes="unchecked")), "wrong-selectedBytes"),
-            (encode(dict(good, receipt=dict(TAKEN, request=dict(TAKE, requestId="foreign")))), "wrong-receipt"),
-            (encode(dict(good, receipt=dict(TAKEN, epoch=9))), "wrong-receipt"),
-            (encode(dict(good, current=DEAD)), "wrong-current"),
-            (encode(dict(good, current=dict(RELEASED, fence=PRIVATE))), "wrong-current"),
             (encode(dict(good, stderr=PRIVATE)), "unexpected-fields"),
         ]
+        for receipt in (dict(TAKEN, request=dict(TAKE, requestId="foreign")),
+                        dict(TAKEN, request=dict(TAKE, coordinatorId="recovery-2")),
+                        dict(TAKEN, request=dict(TAKE, confirm=False)),
+                        dict(TAKEN, request=dict(TAKE, inspection=dict(DEAD, selection=True))),
+                        dict(TAKEN, epoch=9), dict(TAKEN, selection=True)):
+            mutants.append((encode(dict(good, receipt=receipt)), "wrong-receipt"))
+        auth = RELEASED["authority"]
+        for current in (DEAD, dict(RELEASED, fence=PRIVATE),
+                        dict(RELEASED, authority=dict(auth, coordinatorId="recovery-2")),
+                        dict(RELEASED, authority=dict(auth, authorityRef="another-session")),
+                        dict(RELEASED, selection=True), dict(RELEASED, admission=True)):
+            mutants.append((encode(dict(good, current=current)), "wrong-current"))
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
-            for data, reason in mutants:
-                with self.subTest(reason=reason):
+            for index, (data, reason) in enumerate(mutants):
+                with self.subTest(index=index, reason=reason):
+                    self.assertNotEqual(data, raw)
                     self.violation(lambda _: data, TAKE, reason, **expect)
         self.assertFalse(output.tell(), "peer diagnostics escaped")
         self.assertEqual(self.events, ["taken", "released"])
