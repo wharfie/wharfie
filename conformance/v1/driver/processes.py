@@ -1343,6 +1343,7 @@ class Observer:
         self.launch_calls = {}
         self.pending_dispatch = None
         self.reading = False
+        self.on_capture_read = None
         self.allow_cli = False
         self.apps = []
         self.mappers = []
@@ -2086,6 +2087,8 @@ class Command:
             return (self.proc.returncode is not None and self.out_end and self.err_end
                     and self.control_end)
         self.observer.wait(complete, end or until())
+        if self.observer.reading and self.observer.on_capture_read:
+            self.observer.on_capture_read(self.stdout_ms)
         require(all(r.app is not None for r in self.releases), "dispatch-unobserved")
         require(all(not r.gate or r.delivery is not None for r in self.releases), "guard-delivery")
         self.close()

@@ -835,7 +835,10 @@ def guard():
         body = request[4:] if blood or duplex else stream.read(int.from_bytes(header))
         evidence = root / "positive.frames"
         with evidence.open("xb") as out:
-            out.write(header + body)
+            if FAULT == "split-transcript":
+                os.writev(out.fileno(), [header[:2], header[2:], body])
+            elif FAULT != "repair-transcript":
+                out.write(header + body)
             if storage:
                 if header + body != request:
                     sys.exit(1)
@@ -906,8 +909,15 @@ def guard():
                 else:
                     collect()
                     sys.exit(1)
-                out.write(terminal)
+                if FAULT == "repair-transcript":
+                    out.write(bytes(len(header) + len(body) + len(terminal)))
+                elif FAULT == "split-transcript":
+                    os.pwritev(out.fileno(), [terminal[:4], terminal[4:]], len(header) + len(body))
+                else:
+                    out.write(terminal)
                 out.flush()
+                if FAULT == "overlap-transcript":
+                    os.pwrite(out.fileno(), header, 0)
                 os.fsync(out.fileno())
                 if child.wait(timeout=5) != 0 or not terminal:
                     sys.exit(1)
@@ -1196,6 +1206,14 @@ def perform(epoch, session, i, firing=None, poll=None):
         os.open(root / "host", os.O_WRONLY)
         (root / "host").unlink()
     path = root / "positive.frames"
+    if FAULT in ("repair-transcript", "rewrite-transcript") and i == 0:
+        # After guard exit, fill its equal-length placeholder from the
+        # journal, or rewrite an already correct start through another fd.
+        replacement = ((Path(os.environ[setting]) / "wire").read_bytes()
+                       if FAULT == "repair-transcript" else request)
+        with path.open("r+b", buffering=0) as alias:
+            os.pwrite(alias.fileno(), replacement, 0)
+            os.fsync(alias.fileno())
     try:
         with path.open("rb") as evidence:
             if unpack(evidence) != start_body:
@@ -1246,6 +1264,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         at = observe()
         timer = None
         if i == 0 and kind == "completed":
+            if FAULT == "presampled-capture":
+                at = run["events"][1]["observedAtUnixMs"]  # real CLAIMED, before launch
             timer = dict(timerId=workflow("t", "timer", **activation(run, 1)),
                          scheduledAtUnixMs=at, dueAtUnixMs=at+definition["steps"][1]["delayMs"],
                          firedAtUnixMs=None)
@@ -1275,6 +1295,9 @@ def perform(epoch, session, i, firing=None, poll=None):
             if FAULT == "short-capture":
                 raw = raw[:-1]
             barrier("capture-before-cleanup", run, epoch, aid, raw)
+            if FAULT == "late-transcript":
+                with path.open("r+b", buffering=0) as alias:
+                    os.ftruncate(alias.fileno(), 0)
     finally:
         if FAULT != "uncleaned":
             if FAULT == "slow-cleanup" and timer:
