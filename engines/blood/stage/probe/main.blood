@@ -1,0 +1,233 @@
+namespace probe
+
+// Private consumer for #524. Never part of an operator or a release.
+priv fn report(r: stage.Request) -> codec.Value fails { stage.Error } {
+    // A literal can occur both in the definition and as the selected value.
+    // Measure the former on its own; never impose a combined codec budget.
+    let definition = codec.canonical(r.definition) ?? fail stage.Error { code: "INTEGRITY" }
+    let fields: Vec<codec.Member> = [
+        codec.Member { key: "runId", value: .String(r.run_id.clone()) },
+        codec.Member { key: "planId", value: .String(r.plan_id.clone()) },
+        codec.Member { key: "definitionSha256", value: .String(codec.sha256_hex(definition)) },
+        codec.Member { key: "binding", value: r.binding.clone() },
+        codec.Member { key: "stepId", value: .String(r.step_id.clone()) },
+        codec.Member { key: "activityId", value: .String(r.activity_id.clone()) },
+        codec.Member { key: "continuationId", value: .String(r.continuation_id.clone()) },
+        codec.Member { key: "invocationId", value: .String(r.invocation_id.clone()) },
+        codec.Member { key: "selected", value: r.selected.clone() }
+    ]
+    codec.Value.Object(move fields)
+}
+
+priv fn write_request(s: stage.Stage, workflow: str, name: str, input: codec.Value) needs { std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    let r = stage.request(s, workflow, name, input)?
+    let out = codec.canonical(report(r)?) ?? fail stage.Error { code: "INTEGRITY" }
+    std.sys.Stdio.write_out(out)?
+}
+
+// A second, well-formed declaration is data only. Try transplanting its
+// labels, or editing the copy exported to an ordinary library consumer.
+priv fn transplant(s: stage.Stage, field: str, operation: str) needs { stage.Files, std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+    let other = stage.declare(bytes)?
+    let app = s.clone()
+    match field {
+        "app" => { app.app_id = other.app_id.clone() }
+        "revision" => { app.revision_id = other.revision.id.clone() }
+        "both" => {
+            app.app_id = other.app_id.clone()
+            app.revision_id = other.revision.id.clone()
+        }
+        "copy" => {
+            let copy = stage.declaration(app)?
+            copy.app_id = other.app_id.clone()
+            copy.revision = other.revision.clone()
+            if copy.app_id == s.app_id || copy.revision.id == s.revision_id {
+                fail stage.Error { code: "USAGE" }
+            }
+        }
+        _ => fail stage.Error { code: "USAGE" }
+    }
+    match operation {
+        "validate" => stage.validate(app)?
+        "export" => {
+            let d = stage.declaration(app)?
+            std.sys.Stdio.write_out("${d.app_id} ${d.revision.id}\n")?
+        }
+        "request" => {
+            let input = codec.decode("{\"path\":\"/x\"}") ?? fail stage.Error { code: "USAGE" }
+            write_request(app, "check", "check", input)?
+        }
+        "recheck" => {
+            let handler = stage.recheck(app)?
+            std.sys.Stdio.write_out(codec.sha256_hex(handler))?
+        }
+        _ => fail stage.Error { code: "USAGE" }
+    }
+}
+
+priv fn edit_parent(s: stage.Stage, edit: str, operation: str) needs { std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+    let other = stage.declare(bytes)?
+    let d = stage.declaration(s)?
+    if operation == "workflow" {
+        match edit {
+            "app" => { d.app_id = other.app_id.clone() }
+            "engine" => { d.engine = other.engine.clone() }
+            "preimage" => { d.revision.value = other.revision.value.clone() }
+            "digest" => { d.revision.sha256 = other.revision.sha256.clone() }
+            "id" => { d.revision.id = other.revision.id.clone() }
+            "revision" => { d.revision = other.revision.clone() }
+            "all" => {
+                d.app_id = other.app_id.clone()
+                d.engine = other.engine.clone()
+                d.revision = other.revision.clone()
+            }
+            _ => fail stage.Error { code: "USAGE" }
+        }
+        let result = stage.workflow(d, "check", "check")?
+        std.sys.Stdio.write_out(result.plan.id)?
+        return
+    }
+    let w = stage.workflow(d, "check", "check")?
+    let foreign = stage.workflow(other, "check", "other")?
+    match edit {
+        "plan" => { w.plan = foreign.plan.clone() }
+        "plan-preimage" => { w.plan.value = foreign.plan.value.clone() }
+        "plan-digest" => { w.plan.sha256 = foreign.plan.sha256.clone() }
+        "plan-id" => { w.plan.id = foreign.plan.id.clone() }
+        "run" => { w.run = foreign.run.clone() }
+        "run-preimage" => { w.run.value = foreign.run.value.clone() }
+        "run-digest" => { w.run.sha256 = foreign.run.sha256.clone() }
+        "run-id" => { w.run.id = foreign.run.id.clone() }
+        "count" => { w.count = w.count + 1 }
+        "definition" => { w.definition = foreign.definition.clone() }
+        "all" => {
+            w.plan = foreign.plan.clone()
+            w.run = foreign.run.clone()
+            w.definition = foreign.definition.clone()
+            w.count = foreign.count
+        }
+        _ => fail stage.Error { code: "USAGE" }
+    }
+    if operation == "activate" {
+        let a = stage.activate(w, 0)?
+        std.sys.Stdio.write_out(a.target.id)?
+    } else if operation == "select" {
+        let v = stage.select_input(w, 0, .Boolean(true), [])?
+        let out = codec.canonical(v) ?? fail stage.Error { code: "USAGE" }
+        std.sys.Stdio.write_out(out)?
+    } else { fail stage.Error { code: "USAGE" } }
+}
+
+priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    if args.len() == 1 && args[0] == "inspect" {
+        let d = stage.inspect()?
+        std.sys.Stdio.write_out("${d.revision.id}\n")?
+        return
+    }
+    let s = stage.load()?
+    if args.len() == 1 && args[0] == "load" {
+        std.sys.Stdio.write_out("${s.revision_id}\n")?
+    } else if args.len() == 3 && args[0] == "transplant" {
+        transplant(s, args[1], args[2])?
+    } else if args.len() == 3 && args[0] == "edit-parent" {
+        edit_parent(s, args[1], args[2])?
+    } else if args.len() == 2 && args[0] == "stage-rows" {
+        let result = rows(stage.declaration(s)?, args[1])?
+        let bytes = codec.canonical(result) ?? fail stage.Error { code: "INTEGRITY" }
+        framed(bytes)?
+    } else if args.len() == 3 && args[0] == "attempt" {
+        let w = stage.workflow(stage.declaration(s)?, "check", "check")?
+        let index = std.num.parse_u64(args[1]) ?? fail stage.Error { code: "USAGE" }
+        let generation = std.num.parse_u64(args[2]) ?? fail stage.Error { code: "USAGE" }
+        let a = stage.activate(w, index)?
+        let value = row(stage.attempt(a, generation)?)?
+        let bytes = codec.canonical(value) ?? fail stage.Error { code: "INTEGRITY" }
+        std.sys.Stdio.write_out(bytes)?
+    } else if args.len() == 2 && args[0] == "edit-activation" {
+        let d = stage.declaration(s)?
+        let w = stage.workflow(d, "check", "check")?
+        let capture = stage.activate(w, 0)?
+        let timer = stage.activate(w, 1)?
+        let verify = stage.activate(w, 2)?
+        let a = capture.clone()
+        match args[1] {
+            "timer" => { a.target = timer.target.clone() }
+            "sibling" => { a.target = verify.target.clone() }
+            "delay" => { a.delay_ms = timer.delay_ms }
+            "foreign-target" => {
+                let other = stage.workflow(d, "check", "other")?
+                let first = stage.activate(other, 0)?
+                a.target = first.target.clone()
+            }
+            "foreign" => {
+                let other = stage.workflow(d, "check", "other")?
+                let first = stage.activate(other, 0)?
+                a.target = first.target.clone()
+                a.continuation = first.continuation.clone()
+            }
+            "disguised-timer" => {
+                a = timer.clone()
+                a.delay_ms = 0
+                a.activity_id = capture.activity_id.clone()
+                a.step_id = capture.step_id.clone()
+                a.target = capture.target.clone()
+                a.continuation = capture.continuation.clone()
+            }
+            "continuation" => { a.continuation = verify.continuation.clone() }
+            "preimage" => { a.target.value = verify.target.value.clone() }
+            "digest" => { a.target.sha256 = verify.target.sha256.clone() }
+            "id" => { a.target.id = timer.target.id.clone() }
+            "step" => { a.step_id = verify.step_id.clone() }
+            "activity" => { a.activity_id = verify.activity_id.clone() }
+            _ => fail stage.Error { code: "USAGE" }
+        }
+        let result = stage.attempt(a, 1)?
+        std.sys.Stdio.write_out(result.id)?
+    } else if args.len() == 2 && args[0] == "select" {
+        let w = stage.workflow(stage.declaration(s)?, "check", "check")?
+        let index = std.num.parse_u64(args[1]) ?? fail stage.Error { code: "USAGE" }
+        let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+        let prefix = codec.decode(bytes) ?? fail stage.Error { code: "USAGE" }
+        if prefix is .Array(outputs) {
+            let v = stage.select_input(w, index, .Null, outputs)?
+            let out = codec.canonical(v) ?? fail stage.Error { code: "INTEGRITY" }
+            std.sys.Stdio.write_out(out)?
+        } else { fail stage.Error { code: "USAGE" } }
+    } else if args.len() == 1 && args[0] == "recheck" {
+        std.sys.Stdio.write_out("ready\n")?
+        let gate = std.sys.Stdio.read_all_bytes(2)?
+        if gate.len() != 1 || gate.byte(0) != 'G' { fail stage.Error { code: "USAGE" } }
+        let bytes = stage.recheck(s)?
+        std.sys.Stdio.write_out(codec.sha256_hex(bytes))?
+    } else if args.len() == 3 && args[0] == "request" {
+        let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+        let input = codec.decode(bytes) ?? fail stage.Error { code: "MAPPER" }
+        write_request(s, args[1], args[2], input)?
+    } else { fail stage.Error { code: "USAGE" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() > 0 && (args[0] == "canonical" || args[0] == "decode" || args[0] == "identity-rows") {
+        return offline(args)?
+    }
+    provide { stage.Files } {
+        try {
+            run(args)?
+            0u8
+        } catch {
+            stage.Error { code } => {
+                std.sys.Stdio.write_err_bytes("$code\n")?
+                match code {
+                    "DESCRIPTOR" | "USAGE" | "MAPPER" => 2u8
+                    "UNSUPPORTED" => 5u8
+                    "INTEGRITY" => 6u8
+                    _ => 1u8
+                }
+            }
+            _ => ?
+        }
+    }
+}

@@ -1,0 +1,7 @@
+namespace fixture
+
+// Inert native file for binding tests only. Never run this program.
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes("unexpected handler launch\n")?
+    99
+}
