@@ -61,54 +61,17 @@ function declarations(body) {
   return fields;
 }
 
+const registration = /^(?:test|it|describe)$/u;
+const focused = /^(?:fit|fdescribe)$/u;
+
 /**
- * Focus anywhere in a cited file can suppress an otherwise active test.
- * Scan even inside suites we would not accept as evidence, e.g. describe.each.
- * @param {ts.Node} node - Candidate suite syntax.
+ * @param {ts.PropertyAccessExpression | ts.ElementAccessExpression} node
+ * @returns {string} Literal member name, if known.
  */
-function checkRegistrations(node) {
-  if (
-    ts.isBinaryExpression(node) &&
-    node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-    /^(?:(?:global|globalThis)\.)?(?:test|it|describe)$/u.test(
-      node.left.getText(),
-    )
-  )
-    throw new Error('Do not reassign Jest registrations in a regression.');
-  if (
-    ts.isCallExpression(node) ||
-    ts.isTaggedTemplateExpression(node) ||
-    ts.isPropertyAccessExpression(node) ||
-    ts.isElementAccessExpression(node)
-  ) {
-    let root = ts.isTaggedTemplateExpression(node)
-      ? node.tag
-      : ts.isCallExpression(node)
-        ? node.expression
-        : node;
-    let only = false;
-    while (
-      ts.isPropertyAccessExpression(root) ||
-      ts.isElementAccessExpression(root)
-    ) {
-      const key = ts.isPropertyAccessExpression(root)
-        ? root.name
-        : root.argumentExpression;
-      if (
-        (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) &&
-        key.text === 'only'
-      )
-        only = true;
-      root = root.expression;
-    }
-    if (
-      ts.isIdentifier(root) &&
-      (/^(?:fit|fdescribe)$/u.test(root.text) ||
-        (only && /^(?:it|test|describe)$/u.test(root.text)))
-    )
-      throw new Error('Remove focused tests before citing a regression.');
-  }
-  ts.forEachChild(node, checkRegistrations);
+function member(node) {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  const key = node.argumentExpression;
+  return ts.isStringLiteralLike(key) ? key.text : '';
 }
 
 /**
@@ -118,7 +81,6 @@ function checkRegistrations(node) {
  * @returns {(name:ts.Identifier) => boolean} Global or direct Jest import.
  */
 function jestRegistration(source) {
-  checkRegistrations(source);
   const options = { allowJs: true, noLib: true, noResolve: true, types: [] };
   const program = ts.createProgram([source.fileName], options, {
     ...ts.createCompilerHost(options),
@@ -128,6 +90,119 @@ function jestRegistration(source) {
     directoryExists: () => false,
   });
   const checker = program.getTypeChecker();
+
+  /**
+   * Follow simple aliases for focus detection only. A local alias still
+   * cannot be cited as a direct Jest registration.
+   * @param {ts.Node} node - Callee or reference.
+   * @param {Set<ts.Node>} [seen] - Break cycles between local aliases.
+   * @returns {string} Jest name, namespace, or empty for unrelated bindings.
+   */
+  function origin(node, seen = new Set()) {
+    if (seen.has(node)) return '';
+    seen.add(node);
+    if (ts.isParenthesizedExpression(node))
+      return origin(node.expression, seen);
+    if (
+      ts.isPropertyAccessExpression(node) ||
+      ts.isElementAccessExpression(node)
+    ) {
+      const base = origin(node.expression, seen);
+      if (base === '*') return member(node);
+      if (focused.test(base)) return base;
+      if (!registration.test(base)) return '';
+      return member(node) === 'only' ? 'fit' : base;
+    }
+    if (!ts.isIdentifier(node)) return '';
+    const binding = checker.getSymbolAtLocation(node)?.declarations?.[0];
+    if (!binding)
+      return /^(?:global|globalThis)$/u.test(node.text) ? '*' : node.text;
+    if (ts.isVariableDeclaration(binding) && binding.initializer)
+      return origin(binding.initializer, seen);
+    if (ts.isImportSpecifier(binding) || ts.isNamespaceImport(binding)) {
+      const clause = ts.isImportSpecifier(binding)
+        ? binding.parent.parent
+        : binding.parent;
+      const from = clause.parent.moduleSpecifier;
+      if (ts.isStringLiteral(from) && from.text === '@jest/globals')
+        return ts.isImportSpecifier(binding)
+          ? (binding.propertyName ?? binding.name).text
+          : '*';
+    }
+    return '';
+  }
+
+  /**
+   * Walk write targets, never the keys or default values in a pattern.
+   * @param {ts.Node} node - Left-hand side.
+   * @returns {boolean} Writes a global Jest registration.
+   */
+  function writes(node) {
+    if (ts.isIdentifier(node))
+      return (
+        registration.test(node.text) &&
+        !checker.getSymbolAtLocation(node)?.declarations
+      );
+    if (
+      ts.isPropertyAccessExpression(node) ||
+      ts.isElementAccessExpression(node)
+    )
+      return origin(node.expression) === '*' && registration.test(member(node));
+    if (ts.isArrayLiteralExpression(node)) return node.elements.some(writes);
+    if (ts.isObjectLiteralExpression(node)) return node.properties.some(writes);
+    if (ts.isPropertyAssignment(node)) return writes(node.initializer);
+    if (ts.isShorthandPropertyAssignment(node))
+      return (
+        registration.test(node.name.text) &&
+        !checker.getShorthandAssignmentValueSymbol(node)
+      );
+    if (ts.isBinaryExpression(node)) return writes(node.left);
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isSpreadElement(node) ||
+      ts.isSpreadAssignment(node)
+    )
+      return writes(node.expression);
+    return false;
+  }
+
+  // A focused registration anywhere, including describe.each suites, can
+  // suppress an otherwise valid case. Check the whole candidate file.
+  /** @param {ts.Node} node - Candidate suite syntax. */
+  function check(node) {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      writes(node.left)
+    )
+      throw new Error('Do not reassign Jest registrations in a regression.');
+    const target = ts.isTaggedTemplateExpression(node)
+      ? node.tag
+      : ts.isCallExpression(node)
+        ? node.expression
+        : node;
+    if (
+      ((target !== node ||
+        ts.isPropertyAccessExpression(node) ||
+        ts.isElementAccessExpression(node)) &&
+        focused.test(origin(target))) ||
+      (ts.isVariableDeclaration(node) &&
+        node.initializer &&
+        ts.isObjectBindingPattern(node.name) &&
+        registration.test(origin(node.initializer)) &&
+        node.name.elements.some((item) => {
+          const key = item.propertyName ?? item.name;
+          return (
+            (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) &&
+            key.text === 'only'
+          );
+        }))
+    )
+      throw new Error('Remove focused tests before citing a regression.');
+    ts.forEachChild(node, check);
+  }
+  check(source);
   return (name) => {
     const declarations = checker.getSymbolAtLocation(name)?.declarations;
     if (!declarations) return true;

@@ -221,6 +221,39 @@ describe('Node orchestration review', () => {
     expect(route(paths, maintenance, unrelated)).toBe('maintenance');
   });
 
+  it('distinguishes registration writes from unrelated local assignments', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    for (const write of [
+      'it &&= test.skip;',
+      '({ skip: it } = test);',
+      "globalThis['it'] = test.skip;",
+      'global.describe = xdescribe;',
+      '[it] = [test.skip];',
+    ]) {
+      const head = `${write} describe('outer', () => { ${source} });`;
+      expect(() => route(paths, maintenance, head)).toThrow(/reassign/);
+    }
+    const helper = 'function normalize(it) { it = it.trim(); return it; }';
+    for (const prefix of ['', "import { it } from '@jest/globals';"])
+      expect(route(paths, maintenance, `${prefix} ${helper} ${source}`)).toBe(
+        'maintenance',
+      );
+  });
+
+  it('rejects focus selected through literal aliases and destructuring', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    for (const alias of [
+      'const { only: run } = test;',
+      'const run = fit;',
+      "import { fit as run } from '@jest/globals';",
+      "import { test as t } from '@jest/globals'; const run = t.only;",
+      "import * as j from '@jest/globals'; const run = j.it.only;",
+    ]) {
+      const head = `${alias} run('other', () => check()); ${source}`;
+      expect(() => route(paths, maintenance, head)).toThrow(/focused/);
+    }
+  });
+
   it('ignores reflow commas without dropping sparse array elements', () => {
     const paths = ['src/ledger/execution-ledger.js', suite];
     const before = source.replace('stale', '\n  { keys: [stale,], },\n');

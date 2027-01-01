@@ -262,6 +262,43 @@ const privateModule =
   /^(?:src|sdk|engines?|scripts|packages|tests?|bin|experiments|quarantine|examples|wharfie(?:[-_][\w-]+)?)(?:[.:/]|$)/iu;
 
 /**
+ * Keep literal offsets but hide their contents and nested comments. A doc
+ * string can contain brackets, quotes or even an entire example attribute.
+ * @param {string} text - Rust source.
+ * @returns {{code:string, strings:Map<number,string>}} Masked source and paths.
+ */
+function rustSyntax(text) {
+  const strings = new Map();
+  const tokens =
+    /\/\/[^\n]*|\/\*|r(#{0,255})"([\s\S]*?)"\1|"((?:\\[\s\S]|[^"\\])*)"|'(?:\\.|[^'\\\n])'/gu;
+  const blocks = /\/\*|\*\//gu;
+  const parts = [];
+  let end = 0;
+  for (let m; (m = tokens.exec(text)); ) {
+    parts.push(text.slice(end, m.index));
+    if (m[0] === '/*') {
+      blocks.lastIndex = tokens.lastIndex;
+      let depth = 1;
+      while (depth) {
+        const marker = blocks.exec(text);
+        if (!marker) break;
+        depth += marker[0] === '/*' ? 1 : -1;
+      }
+      tokens.lastIndex = depth ? text.length : blocks.lastIndex;
+    }
+    end = tokens.lastIndex;
+    const value = m[2] ?? m[3];
+    if (value !== undefined) {
+      strings.set(m.index, value);
+      parts.push('"');
+    }
+    parts.push(' '.repeat(end - m.index - Number(value !== undefined)));
+  }
+  parts.push(text.slice(end));
+  return { code: parts.join(''), strings };
+}
+
+/**
  * Check conventional literal imports and native source inclusions. Standard
  * libraries and independent case modules need no production checkout.
  * @param {string} file - Oracle path.
@@ -359,21 +396,37 @@ function checkPortableImports(file, text, files, report) {
     for (const m of text.matchAll(/^\s*#\s*include\s*([<"])([^>"]+)/gmu))
       check(m[2], m.index, m[1] === '"');
   } else if (/\.(?:rs|blood)$/u.test(file)) {
-    for (const m of text.matchAll(
+    const rust = file.endsWith('.rs') ? rustSyntax(text) : undefined;
+    const code = rust?.code ?? text;
+    for (const m of code.matchAll(
       /\b(?:use|import|extern\s+crate)\s+(?:::)?["']?([\w./-]+)|\b(wharfie(?:[_-][\w-]+)?|engines|sdk)\s*::/gu,
     ))
       check(m[1] ?? m[2], m.index);
-    for (const m of text.matchAll(
-      /\binclude(?:_str|_bytes)?\s*!\s*[({[]\s*(?:r(#{0,255})"([^"]+)"\1|["']([^"']+)["'])/gu,
-    ))
-      check(m[2] ?? m[3], m.index, true);
-    // Check every literal path, including nested cfg_attr alternatives,
-    // independently of the target running the layout check.
-    for (const attr of text.matchAll(/#\s*!?\s*\[[^\]]*\]/gu)) {
-      for (const m of attr[0].matchAll(
-        /\bpath\s*=\s*(?:r(#{0,255})"([^"]+)"\1|"([^"]+)")/gu,
+    if (rust) {
+      // Inspect all cfg_attr alternatives, including nested token trees.
+      let brackets = 0;
+      for (const m of code.matchAll(
+        /#\s*!?\s*\[|[[\]]|\bpath\s*=\s*"|\binclude(?:_str|_bytes)?\s*!\s*[({[]\s*"/gu,
+      )) {
+        const token = m[0];
+        if (token.startsWith('#') || (brackets && token === '[')) brackets++;
+        else if (brackets && token === ']') brackets--;
+        else if (brackets || token.startsWith('include')) {
+          const name = rust.strings.get(m.index + token.length - 1);
+          if (name !== undefined) check(name, m.index, true);
+        }
+      }
+    } else {
+      for (const m of text.matchAll(
+        /\binclude(?:_str|_bytes)?\s*!\s*[({[]\s*(?:r(#{0,255})"([^"]+)"\1|["']([^"']+)["'])/gu,
       ))
-        check(m[2] ?? m[3], attr.index + m.index, true);
+        check(m[2] ?? m[3], m.index, true);
+      for (const attr of text.matchAll(/#\s*!?\s*\[[^\]]*\]/gu)) {
+        for (const m of attr[0].matchAll(
+          /\bpath\s*=\s*(?:r(#{0,255})"([^"]+)"\1|"([^"]+)")/gu,
+        ))
+          check(m[2] ?? m[3], attr.index + m.index, true);
+      }
     }
   }
   if (file.endsWith('/Cargo.toml') || file.endsWith('/package.blood')) {

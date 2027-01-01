@@ -59,7 +59,8 @@ JSX/TSX) may use Node built-ins, reviewed Jest/Ajv imports and in-tree
 conformance modules. For Python, Go, Rust, Blood and C, it flags imports, includes
 and paths to Wharfie implementations, including tracked Python namespace
 submodules, inline and continued imports, Go import and require blocks,
-and literal Rust `path` attributes in every `cfg_attr` alternative.
+and literal Rust `path` attributes in every `cfg_attr` alternative. Rust
+comments and quoted examples are data, including brackets inside them.
 Review aliases, search paths,
 generated code, dynamic loads, linked libraries and subprocesses yourself.
 Exercise engines through public commands and the wire. Never derive

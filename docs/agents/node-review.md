@@ -36,7 +36,9 @@ base, including cases from `describe.each` and `test.each`. It checks
 inline second-argument callbacks even for aliases and conditional callees.
 Moving a case, enabling a skipped case or reflowing a list with trailing
 commas doesn't count. Spaces inside literals and holes in arrays matter.
-Remove focused registrations even in nested or parameterized suites.
+Remove focused registrations even in nested or parameterized suites,
+including named imports, simple aliases and destructured `only`. Do not
+reassign global registrations. An unrelated helper parameter is local.
 Check that the cited case actually runs, fails before the repair and passes
 afterward. Verify that the change restores the guarantee without adding a
 capability. Preserve Node checks, recovery paths and package behavior.

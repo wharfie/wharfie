@@ -141,6 +141,26 @@ describe('direct product edges', () => {
     ]);
   });
 
+  it('keeps Rust comments and string data out of attribute syntax', () => {
+    expect(
+      graph({
+        'conformance/v1/probe.rs': `#[cfg_attr(unix, doc = "See [codec]",
+          path = /* local on other targets */ "../../sdk/rust/src/json.rs")]
+          #[cfg_attr(test, // [json]
+          path = r#"../../sdk/rust/src/finite.rs"#)]
+          #[cfg_attr(windows, /* nested /* ] */ path = "wrong.rs" */ path = "local.rs")]
+          #[doc = r##"Example: #[path = "wrong.rs"] mod other;"##]
+          mod codec;
+          // include!("wrong.rs");
+          include!(/* [doc] */ "local.rs");`,
+        'conformance/v1/local.rs': '',
+      }),
+    ).toEqual([
+      'conformance/v1/probe.rs:2 dependency ../../sdk/rust/src/json.rs',
+      'conformance/v1/probe.rs:4 dependency ../../sdk/rust/src/finite.rs',
+    ]);
+  });
+
   it('allows standard libraries and independent guest and witness modules', () => {
     expect(
       graph({
