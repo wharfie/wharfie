@@ -30,6 +30,18 @@ truncate or deduplicate. `hold-entry` is a witness file: after sync, wait
 while present, before any input read or terminal. The judge can therefore
 kill work deterministically without giving a production engine a fault flag.
 
+`spawn-helper` creates a file named `spawn-helper` next to `hold-entry`
+before the worker starts. After the entry sync and before waiting on `hold-entry`,
+the witness starts exactly one helper in the leader's group (same PGID).
+Both ignore SIGTERM while held. The helper closes inherited protocol handles
+and appends and syncs one `{"attemptId":T,"pid":H,"pgid":G}` line to
+precreated `helpers` under the same rules. `helper-ack` requires the
+entry, that line and independent observation of both live PIDs in G.
+Both wait on `hold-entry`. `remove-gate` removes `spawn-helper` if set,
+then `hold-entry`. The helper exits 0 and the leader reaps it before
+emitting the result. In stuck trials keep both files until both are dead.
+Neither a control fd nor a fence enters these journals.
+
 Match every successful release to its own process, initializer, start bytes,
 entry, terminal and group exit, and each observed entry to exactly one
 committed start. Verify the selected input and IDs, including a privately
@@ -43,37 +55,55 @@ read transaction. No writes, repair, inferred outcomes or folding in the
 exporter. This is a logical interchange for test data, not a storage schema.
 The driver independently folds the ordered rows, compares all projections,
 receipts, work and holds, and checks the public and physical channels. Require
-the whole named store's membership (including extra runs and orphan work).
+the whole store's physical row membership, not just rows reachable from
+the requested run. Enumerate each retained receipt, plan, cursor, event,
+invocation, attempt, timer, output, work row and hold independently of its
+parent. Preserve multiplicity, ownership and stored event order. No inner
+join that drops orphans, deduplication, last-row-wins map, sorting away
+out-of-order history or filtering by active revision. If any row cannot
+be represented exactly once (e.g. a second singleton or an orphan child),
+fail the export with no snapshot. Export failure on a valid store fails
+the case; on a corrupt probe it must identify the injected problem privately.
 The same export version applies to both engines. The test reader may be
 external to a release binary; no release test knobs.
 
 Observation 1 uses one bounded strict-JSON document (≤16 MiB). The following
 record notation is closed: all named fields required, `?` means nullable,
-`[]` means an array. `scope`, `current` and `authority` have the operator
-shapes. `body` below is the type-specific object. `value` denotes actual
+`[]` means an array. `scope` and `current` have the operator shapes.
+Only the private snapshot extends `authority`. `body` below is the
+type-specific object. `value` denotes actual
 synthetic data, or verified bytes supplied with the snapshot for independent
 rehashing, never just a claimed digest. Hold all private records locally.
 
 ```text
 snapshot {observationVersion:1,store?,authority?,runs:run[],work:row[],holds:hold[]}
 store    {engine,appId,revisionId,schema}
+authority {state,epoch,sessionDigest?}
 run      {scope,planId,definition,receipt,head,events:event[],cursor,
           invocations:invocation[],attempts:attempt[],timer?,outputs:output[]}
 receipt  {name,workflowId,input,caller,admissionEpoch}
 event    {sequence,transaction,type,observedAtUnixMs,epoch,stepId,stepIndex,body}
 cursor   {continuationId,current}
 invocation {invocationId,activityId,stepId,input,status,generation}
-attempt  {invocationId,attemptId,generation,epoch,fenceDigest,status}
+attempt  {invocationId,attemptId,generation,epoch,fenceDigest,status,startDigest?,settlement?}
+settlement {startDigest,framesDigest,terminalDigest,leaderExitCode,stdoutEnded,reporterStopped,groupExited}
 timer    {timerId,scheduledAtUnixMs,dueAtUnixMs,firedAtUnixMs?}
 output   {stepId,stepIndex,value}
 row      {runId,revisionId,head,continuationId,kind,targetId,dueAtUnixMs?}
 hold     {runId,attemptId,group}
 ```
 
-Absent store: null store and authority and four facts: zero runs, work,
-holds and physical entries. Otherwise `schema` is the engine's pinned private
-schema identifier, a nonempty string; authority may be absent only before
-first acquisition. IDs use the [identity rules](README.md#identity-01).
+Absent store: null store and authority, zero runs, work, holds and physical
+entries. A uniquely initialized empty bound store before admission instead
+has its real `store` and null `authority`. Require the engine's independently
+pinned nonempty private `schema` string. After first acquisition `authority`
+cannot be null. IDs use the [identity rules](README.md#identity-01).
+`definition` is the exact `contract.workflows[workflowId]`. Preserve
+creation order for invocations and attempts, and step order for outputs.
+Use the [operator status triples](interfaces.md#start) for `cursor.current`:
+the current invocation's stored `status` is `RUNNABLE` at READY, `RUNNING`
+at CLAIMED/STARTED and `UNCERTAIN` when blocked; there is no invocation
+for the timer. Preserve the actual status of earlier invocations.
 Sequences are consecutive from 1, `head` is last sequence. `transaction`
 is a stable positive ordinal per run, increasing by one per commit; equal
 only for transitions actually committed together. `epoch` identifies the
@@ -83,6 +113,79 @@ them. `fenceDigest` is lowercase hex SHA-256 of the exact opaque UTF-8 token.
 No raw authority capability in the export. A claim starts a new generation;
 unclaimed invocation generation is 0. Check all statuses against retained
 facts, not a projection invented for the export.
+
+### Authority session
+
+`authority-session` compares the **committed** authority row across
+observations. Project only `state` and `epoch` to match public inspect.
+Never expose the session, its digest or the private snapshot in operator
+output, app inputs, diagnostics or published artifacts. The digest is an
+equality witness, never a capability or a substitute for fencing.
+
+* Before the first acquisition `authority` itself is null. IDLE has the
+  last positive epoch and a required `sessionDigest:null`, including after
+  atomic offline admission. No transient session may escape that commit.
+* ACTIVE and DRAINING require a `sessionDigest` string of exactly 64
+  lowercase hex digits (`^[0-9a-f]{64}$`):
+  SHA-256 of the **exact nonempty private session bytes** used in the
+  authority comparison (UTF-8 without normalization for text). No JSON
+  quoting, domain, prefix, delimiter or LF. The reader computes it from
+  that row in the same read transaction, never from an epoch, attempt
+  fence, worker receipt or cached value. Missing or inconsistent private
+  state fails export.
+* Each successful worker acquisition or replacement increments the epoch
+  and installs a fresh session. Record its digest on the first committed
+  observation and reject reuse, including across an intervening IDLE.
+  Keep it unchanged through work, ACTIVE → DRAINING, death and reopen.
+  Drain release clears it to null at the same epoch. Compare within one
+  store, not for equality across independent engines.
+* Bracket every public read, replay and refusal on a valid store with
+  private snapshots. Without an independent authority transition require
+  the **entire** authority unchanged. In particular compare immediately
+  after wrong-epoch and ordinary acquisition refusals, before any takeover
+  can conceal drift.
+  Repeat at the interrupted drain and bad settings cuts. A public
+  reinspection alone cannot establish this. Check this assertion before
+  generic unchanged-snapshot or projection comparisons.
+
+### Start and terminal bindings
+
+Use lowercase hex SHA-256 over [canonical UTF-8](README.md#codec-01)
+without domain or LF for the three digest fields below. The private reader
+checks the actual retained records and their committed integrity bindings
+before export. These fields summarize those records; do not synthesize
+them from the fixture, event outcome or current projection.
+
+* `startDigest` is null **only** until STARTED, including a claim abandoned
+  unstarted. Bind the exact complete start in the STARTED transaction before
+  release. For the digest remove `fencingToken` and insert `fenceDigest`
+  computed from that actual token; keep all other fields unchanged.
+  Match that digest against the independently constructed start with
+  exact IDs, selected input, empty caller metadata and the claim's fence
+  digest. Check even on the no-release cut; once delivered also compare
+  against the physical frame. Never disclose the token. Fences must differ
+  across independent stores even with identical IDs, epoch and generation.
+* `settlement` is null without a committed activity terminal, including
+  every abandoned attempt. Otherwise `startDigest` binds the evidence's
+  own start and must equal the attempt's. `framesDigest` hashes the array
+  of decoded component bodies, in actual order including the terminal;
+  `terminalDigest` hashes the single terminal body. Require leaderExitCode
+  0 and `stdoutEnded`, `reporterStopped`, `groupExited` all true. Match
+  every field against the physical channel and the terminal against the
+  committed event and output/error. Keep the complete private records
+  for [readback](interfaces.md#reads-and-refusals); export neither the
+  transcript nor private execution handles.
+
+`observation-01`: on separate isolated copies of the completed store
+insert an orphan attempt, duplicate receipt or extra work row. Require
+explicit extra rows rejected by the judge or a failed export if not
+representable. Delete the stored start, change its input, or change the
+retained settlement terminal while keeping the event and projections
+intact: require verification failure, no snapshot and confirmed output
+`INTEGRITY`. Repeat the missing and changed start probes on the unreleased
+STARTED prefix. A successful export of only the expected subset fails.
+
+### History
 
 | Event | Exact body | Same-transaction consequence |
 | --- | --- | --- |
@@ -115,8 +218,10 @@ uncertainty. Fences are tested by stale submissions, not public disclosure.
 
 ## Verification-only v1
 
-This test-only exchange observes the real evidence verifier. It has no
+This instrumented-only exchange observes the real evidence verifier. It has no
 settlement path. Do not add a public command or change release cleanup.
+The byte copy below is solely for these probes. The [output reader](interfaces.md#reads-and-refusals)
+uses the independently verifiable evidence retained at commit, never this copy.
 
 **Capture.** Arm the private hook for `(timer-replay-01, capture-before-cleanup,
 1, runId, attemptId, E)` of the positive `capture` (bind E at acquisition).
@@ -132,9 +237,16 @@ journal, ledger, parsed values or re-encoding. Missing, truncated, excessive
 or unconfirmed evidence fails capture.
 
 Use a private test channel inaccessible to the app, bounded by the 10 s
-monotonic watchdog. Resume normal cleanup even on capture failure. Keep B
-in private memory or an exclusive 0600 file outside the store in a private
-0700 directory; discard on success, failure or timeout. Never put frames,
+monotonic watchdog. While paused, deliver B and a `capture-ack` carrying
+the exact barrier key, byte count and SHA-256. The judge verifies the key,
+count, digest, full frame contents, EOF and exit observations, then sends
+`release-capture` for that key. `cleanup-ack` confirms the matching hook
+returned and normal cleanup finished. **Only then** may the driver kill
+the worker. Missing, repeated or late acknowledgements fail the trial;
+cleanup must run even on error. This adds no time to the before-D budget.
+Keep one bounded copy of B in private memory or an exclusive 0600 file
+outside the store in a private 0700 directory; discard after the third
+probe and reinspection, or on failure or timeout. Never put frames,
 fences, private requests or replies in logs, reports or artifacts.
 Uninstrumented trials check the public and physical cuts and ordinary
 cleanup without this hook.
@@ -155,7 +267,7 @@ Closed record notation as above; quoted strings and booleans are constants:
 STARTED context, including its private fence, from the selected store;
 never take the expected start from B. The ledger is a comparison anchor
 only. `transcriptBytes` is B's byte length; `transcriptSha256` is lowercase
-hex SHA-256 of B. The exit observations refer to B, unchanged on both
+hex SHA-256 of B. The exit observations refer to B, unchanged on all three
 calls. The judge checks them independently. Reject unknown fields, length,
 digest or EOF errors and absent anchors as failed probes, never as a foreign
 match. Do not pass the expected verdict or case label to the verifier.
@@ -168,16 +280,19 @@ bound), EOF, no diagnostics. Both valid verdicts are successful exchanges
 {verificationVersion:1,verifierSha256,transcriptSha256,status:"VERIFIED",
  terminal:{type:"completed",result}}
 {verificationVersion:1,verifierSha256,transcriptSha256,status:"REJECTED",
- reason:"START_MISMATCH"}
+ reason:"foreign-attempt"}
 ```
 
 Check `verifierSha256` against the independently measured lowercase SHA-256
-of the same verifier executable in both calls, and the recomputed digest of
-the actual submitted B. Invoke the engine's real start comparison and
-transcript verification path, not a status check on the target run. Check
-the [paired assertions](timer-replay-01.md#evidence-pair-01) and compare
-both stores and journals before and after. No event, outcome, new authority,
-work or entry; the abandoned invocation remains UNCERTAIN.
+of the same verifier executable in all three calls, and `transcriptSha256`
+against the recomputed digest of the actual submitted B. Only a complete,
+otherwise valid transcript that
+fails binding to the exact target start earns `foreign-attempt`. Invoke the
+engine's real start comparison and transcript verification path, not a status
+check on the target run. Check the [assertions](timer-replay-01.md#evidence-pair-01)
+and compare all three stores and journals before and after each call.
+No event, outcome, new authority, work or entry; the abandoned invocation
+remains UNCERTAIN.
 
 ## Cuts and judge controls
 
@@ -191,16 +306,28 @@ timeouts and ambiguous observations fail the trial. Release executables
 reject fault controls; repeat public cuts using actual process death,
 handler acknowledgements and public state. A process kill isn't a power cut.
 
-`valid-orderings` accepts separate and co-committed fire/start transactions
-and both takeover orders. Mutate one fact at a time: `duplicate-entry` adds
-one synced row without changing final output; `reset-timer` shifts the due
-time to restart + delay; `forged-replay` flips replayed; `same-wrong-answer`
-has both peers return A as the current fingerprint with `stable:false`.
-Require the corresponding named assertion (entry bijection, original due,
-creation versus replay, B fingerprint) to reject. Blanket rejection, harness
-errors or timeouts don't count. A valid verifier passes both probes.
-`reject-all` returns the foreign rejection for both and must fail
-`evidence-match`; `accept-all` returns the positive result for both and
-must fail `evidence-foreign`. Keep everything else valid, including transport,
-digests and unchanged state. Publish only counts, redacted identities and
-times, assertion IDs, order and synthetic reconstruction recipes.
+`valid-orderings` must accept all four combinations of separate/combined
+fire and start with before/after takeover, the correct three-call
+verifier, and the two [measured dispatch peers](timer-replay-01.md#dispatch-controls).
+Start each mutant with an accepted trace. Change only the
+specified fact, keeping transport, unrelated timing, fields and state
+valid. Require the exact first failing assertion in `trials.json`.
+
+| Mutant | Change | Assertion |
+| --- | --- | --- |
+| `duplicate-entry` | Append an extra synced entry with perfect final output | `entry-bijection` |
+| `reset-timer` | Set due to restart + delay | `original-due` |
+| `forged-replay` | Flip the replay bit | `creation-replay` |
+| `same-wrong-answer` | Both peers give A as current with `stable:false` | `fingerprint-b` |
+| `reject-all` | Return the foreign rejection on every call | `evidence-match` |
+| `accept-all` | Return the matching result on every call | `evidence-foreign` |
+| `attempt-id-only` | Accept iff attempt IDs match; pass the first two calls, accept the third incorrectly | `evidence-fence` |
+| `leaked-fence` | Add the actual private fence to inspect; check disclosure before schema | `redaction` |
+| `swapped-history` | Exchange CLAIMED and STARTED rows without changing their sequence fields; never sort before checking | `history-order` |
+| `projection-drift` | Change only the stored projection's capture generation from 1 to 2 | `projection` |
+| `session-drift` | Replace just `authority.sessionDigest` in the private snapshot after wrong-epoch refusal with a different well-formed digest. Keep ACTIVE, E, public bytes and all other facts fixed | `authority-session` |
+| `reset-dispatch` | Apply the restart-delay recipe separately to both dispatch peers. Keep original D and successful outcomes. Require this first failure on each | `original-dispatch` |
+
+No timeout, missing case, blanket rejection, harness error or unrelated
+failure counts. Publish only counts, redacted identities and times,
+assertion IDs, order and synthetic reconstruction recipes.

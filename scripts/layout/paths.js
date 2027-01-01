@@ -5,6 +5,9 @@ import { roots } from './dependencies.js';
 /** @typedef {import('./dependencies.js').Report} Report */
 /** @typedef {Map<string,string>} Files */
 
+export const portableTree =
+  /^(?:conformance|engines|experiments\/blood-runtime|sdk\/(?:blood|go|python))\//u;
+
 const entries = [
   'src/app.js',
   'src/app.d.ts',
@@ -303,7 +306,7 @@ export function selectors(files, report) {
           report(caller, i + 1, 'npm-script', match[1]);
       }
       for (const match of row.matchAll(
-        /(?:^|[\s'"=])(?:\.\/)?((?:scripts|test|sdk|conformance|engines|experiments\/(?:rust|blood)-runtime)\/[\w./-]+\.(?:[cm]?[jt]s|py|sh|toml|rs|blood|go|mod|c|h|cc|cpp|hpp|sql|raw))\b/gu,
+        /(?:^|[\s'"=])(?:\.\/)?((?:scripts|test|sdk|conformance|engines|experiments\/(?:rust|blood)-runtime)\/[\w./-]+\.(?:[cm]?[jt]s|py|sh|toml|rs|blood|go|mod|c|h|cc|cpp|hpp|sql|raw|json))\b/gu,
       )) {
         if (!files.has(match[1]))
           report(caller, i + 1, 'command-path', match[1]);
@@ -410,6 +413,10 @@ function layout(files, report) {
     'conformance/v1/process.schema.json',
     'conformance/v1/timer-replay-01.json',
     'conformance/v1/vectors/canonical.raw',
+    'scripts/layout/node-routing.js',
+    'test/scripts/node-routing.test.js',
+    'test/scripts/portable-contract.test.js',
+    'docs/agents/node-review.md',
     '.github/workflows/portable-contract.yml',
     '.github/workflows/ci.yml',
     '.rwx/push.yaml',
@@ -436,9 +443,7 @@ function layout(files, report) {
     if (tree === 'engines' && !/^engines\/(?:blood|rust)\//u.test(file))
       report(file, 1, 'engine-root', file);
     if (
-      /^(?:conformance|engines|experiments\/blood-runtime|sdk\/(?:blood|go|python))\//u.test(
-        file,
-      ) &&
+      portableTree.test(file) &&
       /(?:\/(?:target|vendor|node_modules|__pycache__|\.venv|downloads)\/|\/sqlite3\.[ch]$|\.(?:o|a|so|dylib|exe|wasm|whl|zip|tar|gz|xz|zst|pyc)$)/iu.test(
         file,
       )
@@ -652,6 +657,7 @@ const domainPath = new RegExp(
   `\\b(?:src|test)/\\s*(?:${roots.join('|')}|recovery)/(?:\\s*[\\w-]+/)*\\s*[\\w.-]+\\.(?:[cm]?js|d\\.ts)\\b`,
   'giu',
 );
+const codeCaller = /\.(?:py|sh|rs|mjs|ya?ml|blood|go|c|h|cc|cpp|hpp)$/u;
 
 /**
  * Include paths in fixture strings, escaped regular expressions, argv arrays,
@@ -735,11 +741,13 @@ export function references(files, report) {
         );
       }
     }
-    if (/\.(?:py|sh|rs|mjs|yaml|yml|blood|go|c|h|cc|cpp|hpp)$/u.test(file)) {
+    const caller = codeCaller.test(file);
+    if (caller || /\.(?:[cm]?[jt]s|json)$/u.test(file)) {
       for (const [i, row] of text.split('\n').entries()) {
         for (const match of row.matchAll(
-          /\b((?:test\/scripts|scripts|engines|conformance)\/[\w./-]+\.(?:[cm]?[jt]s|sh|py|rs|go|blood|c|h|cc|cpp|hpp|sql|raw))\b/gu,
+          /\b((?:test\/scripts|scripts|engines|conformance)\/[\w./-]+\.(?:[cm]?[jt]s|sh|py|rs|go|blood|c|h|cc|cpp|hpp|sql|raw|json))\b/gu,
         )) {
+          if (!caller && !match[1].endsWith('.json')) continue;
           if (!files.has(match[1]))
             report(file, i + 1, 'caller-path', match[1]);
         }

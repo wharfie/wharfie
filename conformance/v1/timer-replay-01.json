@@ -10,6 +10,17 @@
   "delayMs": 2000,
   "promotionDelayMs": 60000,
   "watchdogMs": 10000,
+  "authority": {
+    "public": ["state", "epoch"],
+    "committed": ["state", "epoch", "sessionDigest"],
+    "sessionDigest": {
+      "algorithm": "sha256",
+      "encoding": "lowercase-hex",
+      "present": ["ACTIVE", "DRAINING"],
+      "null": ["IDLE"],
+      "rotate": ["worker", "takeover"]
+    }
+  },
   "files": {
     "A": {
       "utf8": "alpha\n",
@@ -46,6 +57,30 @@
     ]
   },
   "trials": ["before", "after", "due-minus-one", "due", "due-plus-one"],
+  "timing": {
+    "before": { "clock": "real", "takeover": "<D" },
+    "after": { "clock": "real", "takeover": ">D" },
+    "due-minus-one": { "clock": "controlled", "passesFromDueMs": [-1, 0] },
+    "due": { "clock": "controlled", "passesFromDueMs": [0] },
+    "due-plus-one": { "clock": "controlled", "passesFromDueMs": [1] }
+  },
+  "dispatch": {
+    "firstEligible": "fire",
+    "real": {
+      "from": "before-takeover-invocation",
+      "to": "verify-exec",
+      "before": { "invokeAtOrAfter": "S+L/2", "ackBy": "D-L/4" },
+      "after": { "invokeAfter": "D" },
+      "earliest": "D",
+      "elapsed": "<L"
+    },
+    "controls": {
+      "offsetsFromS": ["invoke", "ack", "fire", "start", "exec"],
+      "dispatch-before": [1100, 1250, 2020, 2040, 2100],
+      "dispatch-after": [2500, 2650, 2670, 2690, 2750],
+      "reset-dispatch": { "fire": "ack+L", "assertion": "original-dispatch" }
+    }
+  },
   "actions": [
     "fresh",
     "inspect-missing",
@@ -60,10 +95,14 @@
     "replace-B",
     "inspect-wait",
     "wrong-epoch",
+    "reinspect-wait",
+    "owner-active",
+    "reinspect-owner",
     "takeover",
     "await-terminal",
     "output",
     "drain",
+    "inspect-idle",
     "delete",
     "start-replay",
     "inspect-final",
@@ -89,6 +128,26 @@
     "boundary": "capture-before-cleanup",
     "maxTranscriptBytes": 2097160,
     "maxControlBytes": 65536,
+    "capture": {
+      "armBefore": "worker",
+      "insertBefore": "kill-reap",
+      "actions": ["capture-ack", "release-capture", "cleanup-ack"]
+    },
+    "fenceControl": {
+      "case": "timer-replay-01",
+      "trial": "after",
+      "samePath": true,
+      "distinctRoot": true,
+      "distinctFence": true
+    },
+    "actions": [
+      "matching-proof",
+      "foreign-proof",
+      "fence-proof",
+      "inspect-blocked",
+      "output",
+      "discard-capture"
+    ],
     "matching-proof": {
       "status": "VERIFIED",
       "assertion": "evidence-match",
@@ -96,9 +155,15 @@
     },
     "foreign-proof": {
       "status": "REJECTED",
-      "reason": "START_MISMATCH",
+      "reason": "foreign-attempt",
       "assertion": "evidence-foreign",
       "mutant": "accept-all"
+    },
+    "fence-proof": {
+      "status": "REJECTED",
+      "reason": "foreign-attempt",
+      "assertion": "evidence-fence",
+      "mutant": "attempt-id-only"
     }
   },
   "negative": {
@@ -114,14 +179,15 @@
       "kill-reap",
       "kill-group",
       "confirm-exit",
+      "inspect-abandoned",
       "takeover",
       "inspect-blocked",
+      "remove-gate",
       "drain",
       "worker",
       "start-replay",
+      "watch-no-retry",
       "drain",
-      "matching-proof",
-      "foreign-proof",
       "inspect-blocked",
       "output"
     ],

@@ -11,8 +11,10 @@
     "operator.schema.json",
     "process.schema.json",
     "profiles.json",
+    "schedules.json",
     "timer-replay-01.json",
-    "timer-replay-01.md"
+    "timer-replay-01.md",
+    "trials.json"
   ],
   "engines": ["rust", "blood"],
   "profiles": {
@@ -24,22 +26,29 @@
       "protocolVersion": 1,
       "observationVersion": 1,
       "verificationVersion": 1,
+      "trialMatrix": "trials.json",
+      "schedules": "schedules.json",
       "required": [
         "descriptor-01",
         "identity-01",
         "codec-01",
         "root-01",
         "cli-01",
+        "usage-01",
+        "mapper-01",
+        "settings-01",
         "wire-01",
         "consent-01",
         "admission-01",
+        "drain-01",
         "timer-replay-01",
         "timer-consumed-01",
         "stale-owner-01",
         "pre-start-01",
         "lost-start-01",
         "evidence-pair-01",
-        "guard-01"
+        "guard-01",
+        "observation-01"
       ],
       "promotion": ["timer-replay-60"],
       "judgeControls": [
@@ -49,7 +58,13 @@
         "forged-replay",
         "same-wrong-answer",
         "accept-all",
-        "reject-all"
+        "reject-all",
+        "attempt-id-only",
+        "leaked-fence",
+        "swapped-history",
+        "projection-drift",
+        "session-drift",
+        "reset-dispatch"
       ]
     },
     "local.v1": {
