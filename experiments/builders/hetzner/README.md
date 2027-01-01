@@ -163,6 +163,23 @@ recorded server, IP, firewall and public key, in order. `closed` requires a
 final inventory showing all four absent. Local keys and records remain in
 the private session directory.
 
+Emergency revocation does not bypass retirement checks. `down` accepts
+`revoked` from the matched kit after physical settlement and observes the
+same check deadline plus one day even when receipts have been invalidated.
+Even with a failed grant and an empty dispatcher queue, any outstanding
+native job blocks retirement. `down` names the first listed ID to inspect
+in the original paired HOME even if the worker cannot confirm drain.
+An operator SSH failure reports an exit status or timeout without printing
+the remote command, SSH diagnostics or identity paths. If both checks fail,
+the recovery ID and `worker drain unconfirmed` are reported together.
+For `unknown` follow the pre-admission fence procedure
+above; a new send is never a way to reconcile the old one.
+If an older client's list misses retained `blobs/`, archive refuses and
+names the original submission. Even if the list is empty, run
+`HOME="$PAIRED" "$BUILDER" ssh inspect --submission "$ID" --json` for that
+ID. Investigate `stage-` leftovers only with all senders stopped. Re-run
+`down` on the same journal.
+
 For a lease created before the worker cutoff was introduced, keep the original
 `profile.json`, native state and installed binaries. The operator can use that
 pairing for retirement only. Start a new lease for any new work.
