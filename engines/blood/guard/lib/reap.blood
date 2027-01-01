@@ -1,0 +1,111 @@
+namespace guard
+
+// Each supervisor is a subreaper with a single child tree. A fresh direct
+// child can appear after each signal. Never reuse a reaped PID or PGID.
+priv fn first_child() -> i32 needs { Os } {
+    let file = Os.open(-100, "/proc/thread-self/children\u{0}", 0x80000, 0)
+    if file < 0 { return -1 }
+    defer { close(file) }
+    let data: Vec<u8> = Vec.filled(8, 0)
+    let n = Os.read(file, mut data)
+    if n <= 0 { return -1 }
+    let pid: i32 = 0
+    for i in 0..n.to_u64() {
+        let c = data[i].to_i32()
+        if c == 32 { return pid }
+        if c < 48 || c > 57 { return -1 }
+        pid = pid * 10 + c - 48
+    }
+    -1
+}
+
+pub struct Reaps {
+    pub pid: i32
+    pub status: i32 = -1
+    pub adopted: i32 = 0
+    pub killed: i32 = 0
+    pub signalled: i32 = 0
+    pub complete: bool = false
+    pub timely: bool = false
+    pub secondary: bool = false
+    pub fallback: bool = false
+    pub extra: bool = false
+    priv pending: i32 = -1
+}
+
+priv fn remember(mut result: Reaps, child: i32, status: i32) {
+    if child == result.pending { result.pending = -1 }
+    if child == result.pid && result.status < 0 {
+        result.status = status
+    } else {
+        result.adopted += 1
+        if status == 9 { result.killed += 1 }
+    }
+}
+
+priv fn stop_direct(mut result: Reaps, pid: i32) needs { Os } {
+    // A dying thread group may still be visible in children with a zero
+    // waitid result. One accepted KILL is enough until its wait completes.
+    if pid > 1 && pid != result.pending && Os.peek(pid, PEEK) == 0 && Os.signal(pid, 9) == 0 {
+        result.pending = pid
+        result.signalled += 1
+    }
+}
+
+// The final bounded sweep is available even after a missed clock deadline.
+// It records the physical facts, but can never restore a missed proof.
+priv fn sweep(mut result: Reaps, end: i64, extra: bool) needs { Os } {
+    let turns: i32 = 256
+    while turns > 0 {
+        if extra { turns -= 1 } else if !before(end) { break }
+        let status: i32 = -1
+        let child = Os.wait(-1, mut status, 1)
+        if child == -10 {
+            result.complete = true
+            return
+        }
+        if child > 0 {
+            if child == result.pid && result.status < 0 { result.fallback = true }
+            remember(mut result, child, status)
+        } else if child == 0 {
+            stop_direct(mut result, first_child())
+            pause()
+        } else if child != -4 { break }
+    }
+}
+
+priv fn dedicated(mut result: Reaps, end: i64) needs { Os } {
+    while before(end) {
+        let status: i32 = -1
+        let child = Os.wait(result.pid, mut status, 1)
+        if child == result.pid {
+            remember(mut result, child, status)
+            return
+        }
+        if child < 0 && child != -4 { return }
+        pause()
+    }
+}
+
+priv fn join_guard(mut h: Handle) -> Reaps needs { Os } {
+    close(h.writer)
+    h.writer = -1
+    let r = Reaps { pid: h.pid }
+    let cap = if h.released > 0 { h.released + EXERCISE + CLEANUP + 1000 * MS } else { Os.now() + 2000 * MS }
+    dedicated(mut r, cap)
+    let on_time = r.status >= 0 && before(cap)
+    if r.status < 0 {
+        r.secondary = true
+        stop_direct(mut r, h.pid)
+        dedicated(mut r, Os.now() + 2000 * MS)
+    }
+    let end = Os.now() + 2000 * MS
+    sweep(mut r, end, false)
+    r.timely = on_time && r.complete && before(end)
+    if !r.complete {
+        r.extra = true
+        sweep(mut r, end, true)
+    }
+    h.joined = true
+    r
+}

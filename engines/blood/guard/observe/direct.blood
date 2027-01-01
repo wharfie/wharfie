@@ -1,0 +1,79 @@
+namespace guard
+
+// Instrumented build only. Replace lib/direct.blood, never add this file
+// to a release. These are physical observation points; no clock controls.
+@derive(Copy, Eq)
+priv enum Gate { Full, Released, Header, Withhold }
+priv struct Token { since: i64, gate: Gate }
+
+/// Before the release fence. The caller owns the keyed controller, not the
+/// guard. Deliberately interrupted deliveries can never be resumed.
+pub fn arm(mut h: Handle, boundary: str) fails { stage.Error } {
+    if h.tried || h.joined || h.gate != .Full { fail invalid() }
+    h.gate = match boundary {
+        "released" => Gate.Released
+        "mid-header" => Gate.Header
+        "withhold-exit" => Gate.Withhold
+        _ => fail invalid()
+    }
+}
+
+priv fn send_token(h: Handle, now: i64) -> bool needs { Os } {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_be(now.to_u64())
+    let code: u8 = match h.gate {
+        .Full => 0
+        .Released => 1
+        .Header => 2
+        .Withhold => 3
+    }
+    data.push_byte(code)
+    Os.write(h.writer, data) == 9
+}
+
+priv fn receive_token(end: i64) -> Token needs { Os } fails { stage.Error } {
+    let data = token_bytes(9, end)?
+    let gate = match data[8] {
+        0 => Gate.Full
+        1 => Gate.Released
+        2 => Gate.Header
+        3 => Gate.Withhold
+        _ => fail invalid()
+    }
+    Token { since: std.bytes.load_u64_be(data, 0).to_i64(), gate }
+}
+
+priv fn delivery_size(token: Token, size: u64) -> u64 {
+    match token.gate {
+        .Released => 0
+        .Header => 2
+        _ => size
+    }
+}
+
+priv fn delivered(token: Token) -> bool needs { Os } {
+    token.gate == .Full || Os.write(PROOF, "D") == 1
+}
+
+priv fn confirms(token: Token) -> bool { token.gate != .Withhold }
+
+/// Outside the writer lock, before reporting the corresponding control hit.
+pub fn await_cut(h: Handle) -> bool needs { Os } {
+    h.released > 0 && !h.joined && h.gate != .Full && wait_byte(h.reader, 'D', h.released + 10000 * MS)
+}
+
+/// Only after the matching durable commit. Reread the original inode, bound
+/// before allocation, with its own prefix lengths and observed guard digest.
+pub fn capture(mut h: Handle) -> Vec<u8> needs { Os, stage.Files } fails { stage.Error } {
+    if h.owner != Os.getpid() || !h.joined || h.digest.len() != 64 { fail invalid() }
+    let digest = h.digest.clone()
+    h.digest = ""
+    let raw = read_file(h.frames, 2097160)?
+    let pos = 4 + length(raw, 0)?
+    let size = length(raw, pos)?
+    if pos + 4 + size != raw.len() || codec.sha256_hex(raw) != digest ||
+        !linked(h.spool, h.name, h.dir, h.frames) { fail invalid() }
+    let terminal = codec.decode(raw[pos+4..raw.len()]) ?? fail invalid()
+    if text(terminal, "type")? != "completed" { fail invalid() }
+    raw
+}

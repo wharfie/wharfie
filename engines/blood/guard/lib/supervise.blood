@@ -1,0 +1,204 @@
+namespace guard
+
+// Single nonblocking pump: never wait for the writer while a reader could
+// need service. After rejection, retain bounded raw bytes without parsing.
+priv struct Pump {
+    wire: Sequence
+    data: std.bytes.Bytes
+    offset: u64 = 0
+    want: u64 = 4
+    sent: u64 = 0
+    received: u64 = 0
+    write_end: i64 = 0
+    read_end: i64 = 0
+    terminal_end: i64 = 0
+    exit_at: i64 = 0
+    eof_at: i64 = 0
+    group_at: i64 = 0
+    rejected: i64 = 0
+    term_at: i64 = 0
+    term_rc: i32 = 0
+    kill_at: i64 = 0
+    kill_rc: i32 = 0
+    forced: bool = false
+    truncated: bool = false
+}
+
+priv fn reject(mut p: Pump, now: i64) {
+    if p.rejected == 0 { p.rejected = now }
+}
+
+// A delayed observation cannot restart the shutdown window.
+priv fn expire(mut p: Pump, now: i64, end: i64) {
+    let cap = end
+    if p.read_end > 0 && p.read_end < cap { cap = p.read_end }
+    if p.write_end > 0 && p.write_end < cap { cap = p.write_end }
+    if p.terminal_end > 0 && p.exit_at == 0 && p.terminal_end < cap { cap = p.terminal_end }
+    if now < 0 { reject(mut p, now) }
+    if now >= cap { reject(mut p, cap) }
+}
+
+priv fn parse(mut p: Pump, now: i64) fails { stage.Error } {
+    if p.wire.terminal { fail invalid() }
+    p.read_end = now + STALL
+    let have = p.data.len() - p.offset
+    if have < p.want { return }
+    if have == 4 {
+        let n = std.bytes.load_u32_be(p.data, p.offset).to_u64()
+        if !allowed(p.wire, n) { fail invalid() }
+        p.want += n
+        return
+    }
+    let body = p.data.view_range(p.offset + 4, p.data.len())
+    let v = codec.decode(body) ?? fail invalid()
+    accept(mut p.wire, v, body.len(), encoded(v)?.len())?
+    if p.wire.terminal { p.terminal_end = now + STALL }
+    p.offset = p.data.len()
+    p.want = 4
+    p.read_end = 0
+}
+
+priv fn receive(fd: i32, mut p: Pump, end: i64) -> bool needs { Os } {
+    if p.eof_at != 0 { return false }
+    let want: u64 = 65536
+    if p.rejected == 0 { want = std.num.min(want, p.want - (p.data.len() - p.offset)) }
+    let data = std.bytes.Bytes.zeroed(want)
+    let buf = data.slice_mut(0, want)
+    let n = Os.read(fd, mut buf)
+    let now = Os.now()
+    expire(mut p, now, end)
+    if n == -11 || n == -4 { return false }
+    if n == 0 {
+        p.eof_at = now
+        if !p.wire.terminal || p.data.len() != p.offset { reject(mut p, now) }
+        return false
+    }
+    if n < 0 {
+        reject(mut p, now)
+        return false
+    }
+    p.received += n.to_u64()
+    let take = std.num.min(n.to_u64(), 9437184 + 4 * 257 + 1 - p.data.len())
+    p.data.push_bytes(data.view_range(0, take))
+    if take < n.to_u64() {
+        p.truncated = true
+        reject(mut p, now)
+    }
+    if p.rejected == 0 {
+        if p.write_end != 0 || (try parse(mut p, now)).is_err() { reject(mut p, now) }
+    }
+    true
+}
+
+priv fn deliver(fd: i32, start: [u8], limit: u64, token: Token, mut p: Pump) -> bool needs { Os } {
+    if p.write_end == 0 || p.rejected != 0 { return false }
+    let now = Os.now()
+    let end = token.since + EXERCISE
+    expire(mut p, now, end)
+    if p.rejected != 0 { return false }
+    if p.sent < limit {
+        let n = Os.write(fd, start[p.sent..limit])
+        let observed = Os.now()
+        if n == -11 || n == -4 { return false }
+        if n <= 0 {
+            reject(mut p, observed)
+            return false
+        }
+        p.sent += n.to_u64()
+        expire(mut p, observed, end)
+        p.write_end = observed + STALL
+    }
+    if p.sent == limit && p.rejected == 0 {
+        p.write_end = 0
+        if !delivered(token) { reject(mut p, Os.now()) }
+    }
+    true
+}
+
+// Pin the leader through the last group signal. A clean leader with even
+// one adopted helper is insufficient. Drain while allowing cooperative
+// close, and charge TERM, KILL, reap and EOF to the same shutdown window.
+priv fn monitor(pid: i32, reader: i32, writer: i32, start: [u8], token: Token, mut p: Pump) -> i64 needs { Os } {
+    let end = token.since + EXERCISE
+    let limit = delivery_size(token, start.len())
+    let open = true
+    let shutdown: i64 = 0
+    loop {
+        let sent = deliver(writer, start, limit, token, mut p)
+        if open && p.write_end == 0 && limit < start.len() {
+            close(writer)
+            open = false
+        }
+        let read = receive(reader, mut p, end)
+        let seen = Os.peek(pid, PEEK)
+        let now = Os.now()
+        expire(mut p, now, end)
+        if seen < 0 && seen != -4 { reject(mut p, now) }
+        if seen == pid {
+            p.exit_at = now
+            if p.sent != start.len() { reject(mut p, now) }
+        }
+        if p.rejected != 0 && shutdown == 0 { shutdown = p.rejected }
+        if seen == pid && shutdown == 0 { shutdown = now }
+        if shutdown != 0 {
+            if open {
+                close(writer)
+                open = false
+            }
+            if seen == pid || now < 0 || now >= shutdown + 400 * MS {
+                if seen != pid { p.forced = true }
+                // Only signal a group while its leader PID remains ours.
+                if seen == pid || seen == 0 {
+                    p.kill_at = Os.now()
+                    p.kill_rc = Os.signal(-pid, 9)
+                    if p.kill_rc != 0 && p.kill_rc != -3 { reject(mut p, now) }
+                }
+                return shutdown + CLEANUP
+            }
+            if p.term_at == 0 && now >= shutdown + 200 * MS && seen == 0 {
+                p.forced = true
+                p.term_at = Os.now()
+                p.term_rc = Os.signal(-pid, 15)
+            }
+        }
+        if !sent && !read { pause() }
+    }
+}
+
+priv fn finish(pid: i32, reader: i32, end: i64, deadline: i64, mut p: Pump) -> Reaps needs { Os } {
+    let r = Reaps { pid }
+    // Leave room for a bounded direct-child sweep, even if a group signal
+    // failed. ECHILD and the group probe must both be timely.
+    let reap_end = end - 1000 * MS
+    while before(reap_end) {
+        let more = receive(reader, mut p, deadline)
+        if !r.complete {
+            let status: i32 = -1
+            let child = Os.wait(-1, mut status, 1)
+            if child > 0 {
+                remember(mut r, child, status)
+                continue
+            }
+            if child == -10 { r.complete = true }
+            else if child < 0 && child != -4 { break }
+        }
+        if r.complete && p.eof_at != 0 { break }
+        if !more { pause() }
+    }
+    if r.complete && r.status >= 0 && Os.signal(-pid, 0) == -3 { p.group_at = Os.now() }
+    r.timely = p.group_at > 0 && p.group_at < reap_end
+    if !r.timely {
+        r.extra = true
+        sweep(mut r, end, true)
+        if p.group_at == 0 && r.complete && r.status >= 0 && Os.signal(-pid, 0) == -3 {
+            p.group_at = Os.now()
+        }
+    }
+    // A failed proof cannot authorize any new parsing, but preserve queued
+    // bytes even when a previously live direct child closed in the sweep.
+    if !r.timely {
+        reject(mut p, Os.now())
+        while before(end) && receive(reader, mut p, deadline) {}
+    }
+    r
+}
