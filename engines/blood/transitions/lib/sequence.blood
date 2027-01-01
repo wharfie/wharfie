@@ -101,31 +101,41 @@ priv fn timer_json(timer: Timer) -> str {
 // and its timer, or a fire and the selected successor, share one decision.
 priv fn advance(mut s: Track, value: codec.Value, now: i64) fails { Error } {
     s.outputs.push(value.clone())
-    if s.ordinal + 1 == s.workflow.count {
+    let ordinal = s.ordinal + 1
+    if ordinal == s.workflow.count {
         s.status = "COMPLETED"
         s.disposition = "COMPLETED"
         s.run_status = "COMPLETED"
         return
     }
-    s.ordinal += 1
-    s.active = stage.activate(s.workflow, s.ordinal) ?? fail corrupt()
-    if s.active.delay_ms > 0 {
+    let next = stage.activate(s.workflow, ordinal) ?? fail corrupt()
+    if next.delay_ms > 0 {
         // Observation 1 retains one timer, including after consumption.
-        let delay = s.active.delay_ms.to_i64()
-        if s.timer.id != "" || delay > MAX_SAFE - now { fail corrupt() }
+        if s.timer.id != "" { fail corrupt() }
+        let delay = next.delay_ms.to_i64()
+        if delay > MAX_SAFE - now {
+            // ADR 0019: keep the verified completion and its cursor. On
+            // replay now is the sealed COMPLETED observation again.
+            s.status = "FAILED"
+            s.run_status = "FAILED"
+            s.disposition = "ACTIVITY_SUCCESSOR_FAILED"
+            return
+        }
         s.timer = Timer {
-            id: s.active.target.id.clone(), continuation: s.active.continuation.id.clone(),
+            id: next.target.id.clone(), continuation: next.continuation.id.clone(),
             scheduled: now, due: now + delay
         }
         s.status = "WAITING"
         s.disposition = "TIMER_WAITING"
     } else {
-        let selected = stage.select_input(s.workflow, s.ordinal, s.input, s.outputs) ?? fail corrupt()
-        let call = Invocation { ordinal: s.ordinal, step: s.active.clone(), input: canonical(selected)? }
+        let selected = stage.select_input(s.workflow, ordinal, s.input, s.outputs) ?? fail corrupt()
+        let call = Invocation { ordinal, step: next.clone(), input: canonical(selected)? }
         s.calls.push(move call)
         s.status = "READY"
         s.disposition = "ACTIVITY_RUNNABLE"
     }
+    s.ordinal = ordinal
+    s.active = move next
 }
 
 priv fn claimed(mut s: Track, owner: Owner, random: str) -> str fails { Error } {

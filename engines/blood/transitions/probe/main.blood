@@ -26,8 +26,8 @@ priv fn admit(root: str, app: stage.Stage, mode: str, raw: str) needs { ledger.O
     defer { ledger.close(store) }
     let prior = ledger.observe(store, app)?
     let result = ledger.begin_admission(store, app, item, prior)?
-    ledger.commit(store, app, item, result)?
-    let document = ledger.start_json(app, name, result)?
+    let confirmed = ledger.commit(store, app, item, result)?
+    let document = ledger.start_json(app, name, confirmed)?
     std.sys.Stdio.write_out("$document\n")?
 }
 
@@ -50,7 +50,7 @@ priv fn handoff(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger
             _ => { d.view.invocation_status = "RUNNABLE" }
         }
         try {
-            ledger.commit(store, app, item, d)?
+            let _ = ledger.commit(store, app, item, d)?
             fail bad()
         } catch {
             e => { if e.code != "IO" { fail e } }
@@ -74,7 +74,7 @@ priv fn handoff(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger
             e => { if e.code != "IO" { fail e } }
         }
     }
-    ledger.commit(store, app, item, pending)?
+    let _ = ledger.commit(store, app, item, pending)?
 }
 
 priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
@@ -184,6 +184,7 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
         return
     }
     if mode == "fire" || mode == "eligible" {
+        if mode == "eligible" && (work.kind != "TIMER" || work.due > now) { fail bad() }
         pause(mode, "eligible")?
         ledger.fire(store, app, token, work, now)?
         return
@@ -232,6 +233,16 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
     let value = std.num.parse_u64(args[1]) ?? fail bad()
     let now = value.to_i64()
     if mode == "reopened" { return reopened(root, app, now)? }
+    if mode == "reader-spool" || mode == "warm-spool" || mode == "spool" {
+        // Only spool itself may supply the expected refusal.
+        let store = ledger.open(root, app, mode == "spool") ?? fail bad()
+        defer { ledger.close(store) }
+        let token = ledger.observe(store, app) ?? fail bad()
+        if token.state != "ACTIVE" { fail bad() }
+        pause(mode, "warm-spool")?
+        let _ = ledger.spool(store, app, token)?
+        return
+    }
     let store = ledger.open(root, app, mode != "inspect" && mode != "show" && mode != "output")?
     defer { ledger.close(store) }
     if mode == "show" || mode == "output" {
@@ -288,6 +299,14 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         }
     } else if mode == "drain" || mode == "observed-drain" || mode == "drain-session" {
         ledger.request_drain(store, app, token, now)?
+    } else if mode == "active-drain" {
+        // The worker retains its original ACTIVE capability across the
+        // operator's drain. Only finish may refuse an occupied slot.
+        if token.state != "ACTIVE" { fail bad() }
+        pause(mode, "active-drain")?
+        let work = ledger.poll_work(store, app, token) ?? fail bad()
+        if work.kind != "DRAINING" || work.head.sequence != 0 || work.due != -1 { fail bad() }
+        ledger.finish_drain(store, app, token)?
     } else if mode == "finish" || mode == "observed-finish" || mode == "finish-session" || mode == "finish-at" {
         if mode == "finish-at" { token.epoch = now }
         ledger.finish_drain(store, app, token)?

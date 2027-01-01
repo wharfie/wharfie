@@ -83,7 +83,7 @@ priv fn denied_operations(store: ledger.Store, app: stage.Stage, item: ledger.In
                 "release" => ledger.release(store, app, view.owner, view.head)?
                 "flush" => ledger.flush(store)?
                 "abort" => ledger.abort(store)?
-                "commit" => ledger.commit(store, app, item, pending)?
+                "commit" => { let _ = ledger.commit(store, app, item, pending)? }
                 _ => fail ledger.Error { code: "USAGE" }
             }
             false
@@ -128,7 +128,7 @@ priv fn handles(root: str, app: stage.Stage, op: str, fd: i32) needs { Gate, led
         if !ok { fail ledger.Error { code: "USAGE" } }
     }
     gate(fd, "after-$op", item.run_id, prior.epoch)?
-    ledger.commit(live, app, item, pending)?
+    let _ = ledger.commit(live, app, item, pending)?
     let owner = ledger.observe(live, app)?
     if owner.state != "IDLE" || owner.epoch != 2 { fail fault() }
 }
@@ -160,7 +160,7 @@ priv fn handoff(root: str, app: stage.Stage, kind: str, path: str) -> str needs 
         _ => fail ledger.Error { code: "USAGE" }
     }
     try {
-        ledger.commit(store, app, item, pending)?
+        let _ = ledger.commit(store, app, item, pending)?
         ""
     } catch {
         e => {
