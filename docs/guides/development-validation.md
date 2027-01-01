@@ -33,9 +33,15 @@ discovery separately from the named suite lists.
 
 For the retained-storage host preflight, validate a clean `git archive` of
 the selected commit, including tests and historical files. The source
-snapshot allows 40 MiB of tar bytes, 36 MiB of file content, 2 MiB per
+snapshot allows 40 MiB of tar bytes, 38 MiB of file content, 2 MiB per
 file and 4,096 entries including directories. The archive and extracted
 files must match the full commit tree in paths, modes and bytes.
+The [boundary tests](../../test/scripts/aws-host-retained-storage-host-preflight-sea-source.test.js)
+check exactly 38 MiB and one byte over with matching Git trees. The
+combined M1 source at `183c00f2` reached 37,934,116 bytes. Allowing 2 MiB
+more extracted content leaves the `git-archive-tar-v1` receipt limit and
+format unchanged. Tar headers, padding and directories still count toward
+40 MiB, so either limit can stop a build first.
 
 ## Portable guardrails
 
