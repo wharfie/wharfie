@@ -368,7 +368,9 @@ describe('paired M1 qualification', () => {
       're.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item.orig_filename)',
     );
     expect(unpack).toContain('stat.S_ISLNK(item.external_attr >> 16)');
-    expect(unpack).toContain('item.file_size <= expected.pop(item.filename, 0)');
+    expect(unpack).toContain(
+      'item.file_size <= expected.pop(item.filename, 0)',
+    );
     expect(unpack).toContain('raise SystemExit("Missing evidence files")');
     expect(unpack).toContain('(target / item.filename).open("xb")');
     expect(aggregate.split('\n').slice(1)).toEqual([
