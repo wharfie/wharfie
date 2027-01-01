@@ -3,8 +3,7 @@ namespace supervision
 priv fn activity(input: i32, output: i32, deadline: i64, stop: i64) -> u8 needs { Os } {
     if Os.setpgid(0, 0) != 0 || Os.chdir(c"scratch") != 0 { return 101 }
     if Os.dup2(input, 0) != 0 || Os.dup2(output, 1) != 1 { return 102 }
-    // Bound regular stdout too. Two maximum frames and one trailing byte.
-    if Os.limit(1, 2097161) != 0 || Os.close_range(3, std.u32.MAX, 0) != 0 { return 103 }
+    if Os.limit(1, OUTPUT_LIMIT) != 0 || Os.close_range(3, std.u32.MAX, 0) != 0 { return 103 }
     if Os.ms(0) >= deadline || Os.ms(1) >= stop { return 105 }
     let _ = Os.exec(c"/usr/bin/python3", c"-ISB", c"../activity.py", c"WHARFIE_NATIVE_MODE=activity")
     104
@@ -24,10 +23,14 @@ priv struct Attempt {
     interrupted: i64 = 0
     interrupt_mono: i64 = 0
     delivery: Delivery = .None
+    cancel_writes: i32 = 0
+    cancel_result: i64 = 0
     deferred: i32 = 0
     last_deferred: i64 = 0
     term: i64 = 0
     killed: i64 = 0
+    reap_mono: i64 = 0
+    drain_mono: i64 = 0
     leader_status: i32 = -1
     helper_status: i32 = -1
     reaped: i32 = 0
@@ -172,8 +175,12 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
 }
 
 priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { Os } {
-    let end = Os.ms(1) + 2000
-    while Os.ms(1) < end {
+    a.reap_mono = Os.ms(1)
+    let reap_end = a.reap_mono + 2000
+    // Fault cut: deschedule through the real reap deadline. Leave the
+    // WNOWAIT zombie for adoption by the live owner, without faking wait.
+    if exists(c"stop-reap") && Os.signal(Os.getpid(), 19) != 0 { a.failed = true }
+    while Os.ms(1) < reap_end {
         let status: i32 = -1
         let child = Os.wait(-1, mut status, 1) // WNOHANG, including adopted orphans
         if child > 0 {
@@ -190,13 +197,15 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
             pause()
         }
     }
-    // Exit uncertainty does not erase queued evidence. Drain available
-    // bytes within the same budget, but only confirmed exit makes EOF final.
+    // Even a timed-out reap gets an independent, bounded drain. Neither
+    // cleanup budget extends the watchdog or the frame acceptance window.
+    a.drain_mono = Os.ms(1)
+    let drain_end = a.drain_mono + 2000
     let confirmed = a.empty
-    while !wire.ended && !wire.invalid && Os.ms(1) < end {
+    while !wire.ended && Os.ms(1) < drain_end {
         let count = wire.reads
         let more = receive(output, mut wire, mut a, confirmed)
-        if !confirmed && !more { break }
+        if !more && (!confirmed || wire.invalid) { break }
         if wire.reads == count && !wire.ended { pause() }
     }
 }
@@ -208,8 +217,10 @@ priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } 
     info.push(" originMono=${a.origin} stopMono=${a.stop} exitMono=${a.exit_mono} termMono=${a.term_mono}")
     info.push(" interruptMono=${a.interrupt_mono} lastDeferredMono=${a.last_deferred}")
     info.push(" badRequest=${a.bad_request} delivery=${a.delivery} deferred=${a.deferred}")
+    info.push(" cancelWrites=${a.cancel_writes} cancelResult=${a.cancel_result}")
     info.push(" terminalAt=${wire.terminal_at} terminalMono=${wire.terminal_mono}")
     info.push(" term=${a.term} kill=${a.killed} status=${a.leader_status} reaped=${a.reaped} empty=${a.empty}")
+    info.push(" reapMono=${a.reap_mono} drainMono=${a.drain_mono}")
     info.push(" helperStatus=${a.helper_status} bytes=${wire.data.len()} reads=${wire.reads}")
     info.push(" logged=${wire.logged} terminal=${wire.terminal} ended=${wire.ended} invalid=${wire.invalid} valid=$valid")
     if !save(c"stdout.bin", wire.data) || !save(c"evidence", info) || !sync_root(false) { return 44 }

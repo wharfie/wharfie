@@ -70,7 +70,12 @@ priv fn relay(mut a: Attempt) needs { Os } {
     let interrupted = a.deferred == 0 && exists(c"inject-eintr")
     let now = Os.ms(1)
     if now >= a.stop { return }
-    let n: i64 = if interrupted { -4 } else { Os.write(a.writer, frame) }
+    let n: i64 = -4
+    if !interrupted {
+        n = Os.write(a.writer, frame)
+        a.cancel_writes += 1
+        a.cancel_result = n
+    }
     if n == -11 || n == -4 {
         if a.deferred == 0 && !save(c"deferred", "$n") { a.failed = true }
         a.deferred += 1
@@ -83,6 +88,10 @@ priv fn relay(mut a: Attempt) needs { Os } {
         a.failed = true
     }
 }
+
+// Two maximum frames and one trailing byte, including unparsed evidence.
+// Apply the same ceiling to the regular-file writer and both readers.
+priv const OUTPUT_LIMIT: u64 = 2097161
 
 priv struct Wire {
     data: std.bytes.Bytes
@@ -121,19 +130,19 @@ priv fn accept(mut wire: Wire, interrupt: Interruption) -> bool {
     wire.terminal
 }
 
-// One bounded read per turn, including under pressure. Never cross a frame
-// boundary or trust an announced length. Split even a buffered prefix.
+// One bounded read per turn. While parsing, never cross a frame boundary
+// or trust an announced length. After rejection only retain raw bytes.
 // True lets a drain continue after progress or EINTR. EAGAIN and a
 // provisional zero end an available-byte drain without asserting EOF.
 priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) -> bool needs { Os } {
-    if wire.invalid || wire.ended { return false }
-    let used = wire.data.len() - wire.offset
-    let want: u64 = 1
-    if used > 0 && used < 4 { want = 4 - used }
-    if used >= 4 {
-        want = wire.size + 4 - used
-        if want > 4096 { want = 4096 }
+    if wire.ended || wire.data.len() >= OUTPUT_LIMIT { return false }
+    let want = OUTPUT_LIMIT - wire.data.len()
+    if !wire.invalid {
+        let used = wire.data.len() - wire.offset
+        let remaining: u64 = if used == 0 { 1 } else if used < 4 { 4 - used } else { wire.size + 4 - used }
+        if remaining < want { want = remaining }
     }
+    if want > 4096 { want = 4096 }
     let chunk = std.bytes.Bytes.zeroed(want)
     let buf = chunk.slice_mut(0, want)
     let n = Os.read(fd, mut buf)
@@ -150,9 +159,9 @@ priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) -> bo
     }
     wire.reads += 1
     wire.data.push_bytes(chunk.view_range(0, n.to_u64()))
-    if wire.terminal {
+    if wire.invalid || wire.terminal {
         wire.invalid = true
-        return false
+        return true
     }
     let have = wire.data.len() - wire.offset
     if have == 4 {
@@ -171,6 +180,9 @@ priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) -> bo
             } else {
                 // Charge validation and scheduling delay to the exit budget.
                 wire.terminal_mono = observed
+                if exists(c"hold-terminal-clock") && (!save(c"between-clocks", "1") || !await_file(c"resume-sample")) {
+                    a.failed = true
+                }
                 wire.terminal_at = Os.ms(0)
                 if exists(c"hold-cap") && (!save(c"capping", "1") || !await_file(c"resume-cap")) {
                     a.failed = true

@@ -41,23 +41,36 @@ priv fn guard(control: i32, input: i32, writer: i32, proof: i32) -> u8 needs { O
     37
 }
 
+// Preserve the actual write result separately from the S/A control write.
+priv struct StartWrite {
+    sent: u64
+    result: i64
+    errors: i32
+}
+
+priv fn write_piece(fd: i32, bytes: [u8], mut io: StartWrite) -> i64 needs { Os } {
+    let n = Os.write(fd, bytes)
+    io.result = n
+    if n > 0 { io.sent += n.to_u64() } else if n != -11 && n != -4 { io.errors += 1 }
+    n
+}
+
 // Only this owner writes start. Offset advances on positive write counts only.
 // The guard already holds a second writer, but never has a start-send path.
-priv fn send_start(fd: i32, frame: [u8], deadline: i64) -> bool needs { Os } {
-    if Os.ms(0) >= deadline || Os.write(fd, frame[..1]) != 1 { return false }
-    let pos: u64 = 1
+priv fn send_start(fd: i32, frame: [u8], deadline: i64, mut io: StartWrite) -> bool needs { Os } {
+    if Os.ms(0) >= deadline || write_piece(fd, frame[..1], mut io) != 1 { return false }
     let short = false
     let full = false
     // Leave a whole page for the last atomic write. The reader can then
     // withhold exactly that page at acknowledgement despite short writes.
     let last = frame.len() - 4096
     let stop = Os.ms(1) + 5000
-    while pos < frame.len() && Os.ms(1) < stop && Os.ms(0) < deadline {
+    while io.sent < frame.len() && Os.ms(1) < stop && Os.ms(0) < deadline {
+        let pos = io.sent
         let end = if pos < last { last } else { frame.len() }
-        let n = Os.write(fd, frame[pos..end])
+        let n = write_piece(fd, frame[pos..end], mut io)
         if n > 0 {
-            pos += n.to_u64()
-            if pos < end { short = true }
+            if io.sent < end { short = true }
         } else if n == -11 {
             if !full {
                 if !save(c"pressure", "$pos $short") { return false }
@@ -68,14 +81,14 @@ priv fn send_start(fd: i32, frame: [u8], deadline: i64) -> bool needs { Os } {
             return false
         }
     }
-    pos == frame.len()
+    io.sent == frame.len()
 }
 
 @derive(Copy, Eq, Show)
 priv enum Start { Held, Abandoned, Written }
 
 // All paths after fork return to the same descriptor cleanup and wait.
-priv fn dispatch(release: i32, writer: i32) -> Start needs { Os } {
+priv fn dispatch(release: i32, writer: i32, mut io: StartWrite) -> Start needs { Os } {
     if !await_file(c"ready") || !await_file(c"admit") { return .Held }
     let duration: i64 = if exists(c"watchdog") { 45000 } else if exists(c"short") { 2500 } else { 10000 }
     let deadline = Os.ms(0) + duration
@@ -87,7 +100,7 @@ priv fn dispatch(release: i32, writer: i32) -> Start needs { Os } {
     decision.push_u64_be(deadline.to_u64())
     if Os.ms(0) >= deadline || Os.write(release, decision) != 8 { return .Held }
     if exists(c"hold-start") && (!save(c"released", "1") || !await_file(c"resume")) { return .Abandoned }
-    if !send_start(writer, start, deadline) { return .Abandoned }
+    if !send_start(writer, start, deadline, mut io) { return .Abandoned }
     return .Written
 }
 
@@ -124,7 +137,7 @@ priv fn reap_adopted() -> i32 needs { Os } {
     -1
 }
 
-priv fn settle(pid: i32, reader: i32, start: Start, notice: i64) -> u8 needs { Os } {
+priv fn settle(pid: i32, reader: i32, start: Start, notice: i64, io: StartWrite) -> u8 needs { Os } {
     let status: i32 = -1
     let budget: i64 = if exists(c"owner-cap") { 1500 } else { 40000 }
     let done = wait_guard(pid, mut status, budget)
@@ -138,8 +151,9 @@ priv fn settle(pid: i32, reader: i32, start: Start, notice: i64) -> u8 needs { O
     let n = Os.read(reader, mut buf)
     let _ = Os.close(reader)
     let bytes = if n > 0 { n.to_u64() } else { 0 }
-    let stored = save(c"observed", proof.view_range(0, bytes)) &&
-        save(c"owner-evidence", "start=$start notice=$notice guardStatus=$status adopted=$adopted")
+    let info = "start=$start notice=$notice guardStatus=$status adopted=$adopted"
+    info.push(" startSent=${io.sent} startResult=${io.result} startErrors=${io.errors}")
+    let stored = save(c"observed", proof.view_range(0, bytes)) && save(c"owner-evidence", info)
     let eligible = stored && start == .Written && notice == 1 && done == pid && status == 0 &&
         adopted == 0 && bytes == 2 && (proof.to_str_range(0, 2) ?? "") == "VX"
     let decision = if eligible { "ELIGIBLE" } else { "BLOCKED" }
@@ -187,7 +201,8 @@ priv fn owner() -> u8 needs { Os } {
     let _ = Os.close(proof)
     let _ = Os.close(control)
     let _ = Os.close(input)
-    let start = dispatch(release, writer)
+    let io = StartWrite { sent: 0, result: 0, errors: 0 }
+    let start = dispatch(release, writer, mut io)
     let _ = Os.close(writer)
     if start == .Written && exists(c"hold-ack") && (!save(c"hold-point", "1") || !await_file(c"resume")) {
         start = .Abandoned
@@ -201,7 +216,7 @@ priv fn owner() -> u8 needs { Os } {
     // A live owner keeps the channel open after S or A. Even EPIPE here
     // must consume the guard's status and proof, and can never qualify V.
     if notice != 1 { let _ = Os.close(release) }
-    let result = settle(pid, reader, start, notice)
+    let result = settle(pid, reader, start, notice, io)
     if notice == 1 { let _ = Os.close(release) }
     result
 }

@@ -55,7 +55,8 @@ def send(kind, seq, **fields):
         while view:
             view = view[os.write(1, view):]
         time.sleep(.003)
-    if case in ("unknown-pipe", "unknown-file", "sample-gap"):
+    if case in ("unknown-pipe", "unknown-file", "reap-pipe", "reap-file", "late-pipe", "late-file",
+                "sample-gap", "cancel-epipe"):
         mark(f"sent-{seq}", header + data)
 
 
@@ -64,10 +65,25 @@ def still_open():
     assert not select.select([0], [], [], .02)[0]
 
 
-def queued_bytes():
+def unread():
     queued, = struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))
+    return queued
+
+
+def queued_bytes():
+    queued = unread()
     assert queued == fcntl.fcntl(0, fcntl.F_GETPIPE_SZ) == 4096
     return str(queued).encode()
+
+
+def start_helper():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if not os.fork():
+        mark("helper", f"{os.getpid()} {os.getpgrp()}".encode())
+        time.sleep(60)
+        mark("escaped")
+        os._exit(1)
+    barrier("helper")
 
 
 root = Path("..")
@@ -96,6 +112,16 @@ prefix = read(1) + read(3) + read(12)
 length = int.from_bytes(prefix[:4], "big")
 assert len(prefix) == 16 and 131072 < length <= 1048576
 mark("prefix")
+if case == "start-epipe":
+    # Leave part of the first page unread. Closing the last reader must
+    # fail a real continuation write while the group remains alive.
+    barrier("pressure")
+    mark("received", prefix)
+    mark("discarded", str(unread()).encode())
+    os.close(0)
+    start_helper()
+    time.sleep(60)
+    sys.exit(1)
 if case in ("partial", "partial-live"):
     barrier("read-rest")
 if case in ("full-cancel", "no-drain"):
@@ -129,20 +155,16 @@ if case not in ("unacknowledged", "full-cancel"):
 mark("entry", str(due).encode())
 
 if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap",
-            "guard-death", "owner-cap", "ignored-chld"):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    if not os.fork():
-        mark("helper", f"{os.getpid()} {os.getpgrp()}".encode())
-        time.sleep(60)
-        mark("escaped")
-        os._exit(1)
-    barrier("helper")
-    if case not in ("leftover", "unknown", "unknown-group", "ignored-chld"):
+            "guard-death", "owner-cap", "ignored-chld", "cancel-epipe"):
+    if case == "cancel-epipe":
+        os.close(0)
+    start_helper()
+    if case not in ("leftover", "unknown", "unknown-group", "ignored-chld", "cancel-epipe"):
         time.sleep(60)
         sys.exit(1)
 
 # A regular-file handler can finish before the guard reads any notification.
-if case not in ("queued-s", "queued-eof", "guard-first"):
+if case not in ("queued-s", "queued-eof", "guard-first", "late-file"):
     barrier("proceed")
 if case == "oversize":
     os.write(1, (1048577).to_bytes(4, "big"))
@@ -158,6 +180,13 @@ if case in ("late-log", "cleanup-log"):
     assert now >= due
     mark("log-at", str(now).encode())
 send("log", 1, level="info", message="x" * 65536 + "✓", fields={})
+if case == "cancel-epipe":
+    # A matching terminal with no physical host cancellation frame must
+    # not establish cancellation, even with a persisted request.
+    barrier("authorized")
+    send("cancelled", 2, error=dict(code="stop", name="Cancel", message="stop", details={}))
+    time.sleep(60)
+    sys.exit(1)
 if case in ("finish", "between", "late-log", "altered"):
     barrier("finish")
 if case == "publication":
@@ -166,7 +195,8 @@ if case == "publication":
     barrier("check-stdin")
     still_open()
     mark("quiet", str(time.monotonic_ns() // 1_000_000).encode())
-if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication", "eintr", "cleanup-log", "late-grace"):
+if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication", "eintr", "cleanup-log", "late-grace",
+            "cancel-gap"):
     header = read(4)
     size = int.from_bytes(header, "big")
     assert 0 < size <= 4096
@@ -178,6 +208,9 @@ if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication", "
         "reason": {"code": "stop", "name": "Cancel", "message": "stop", "details": {}},
     }
     mark("delivered-at", str(time.time_ns() // 1_000_000).encode())
+    if case == "cancel-gap":
+        assert not select.select([0], [], [], 60)[0]
+        sys.exit(1)
     if case == "publication":
         assert (root / "authorized").exists()
         barrier("replayed")
@@ -199,13 +232,15 @@ elif case in ("deadline", "sample-gap"):
     send("deadline-exceeded", 2, error=dict(code="expired", name="Deadline",
                                           message="expired", details={}))
 else:
-    if case in ("unknown-pipe", "unknown-file", "late"):
+    if case in ("unknown-pipe", "unknown-file", "reap-pipe", "reap-file", "late-pipe", "late"):
         barrier("reply")
     if case == "late":
         assert time.time_ns() // 1_000_000 >= due
     if case != "unacknowledged":
         still_open()
     send("completed", 2, result=2)
+    if case == "late-pipe":
+        assert os.write(1, b"\0\xfftail") == 6
 if case in ("unknown-group", "full-cancel", "eintr", "publication"):
     barrier("terminal")
     still_open()
@@ -219,7 +254,7 @@ if case == "after-cancel":
     assert not select.select([0], [], [], 60)[0]
 if case == "trailing":
     os.write(1, b"!")
-if case in ("crossed", "late", "trailing", "terminal-hang"):
+if case in ("crossed", "late", "trailing", "terminal-hang", "terminal-gap"):
     time.sleep(60)
 if case == "nonzero":
     sys.exit(17)
