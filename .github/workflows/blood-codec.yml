@@ -2,14 +2,20 @@ name: Blood codec
 
 on:
   push:
-    branches: [master, dual/522-blood-codec]
+    branches: [master]
     paths:
       - '.github/workflows/blood-codec.yml'
       - 'engines/blood/codec/**'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'conformance/v1/*'
+      - 'conformance/v1/vectors/**'
   pull_request:
     paths:
       - '.github/workflows/blood-codec.yml'
       - 'engines/blood/codec/**'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'conformance/v1/*'
+      - 'conformance/v1/vectors/**'
   workflow_dispatch:
 
 permissions:
@@ -25,33 +31,17 @@ jobs:
     timeout-minutes: 8
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      TOOLS_SHA: 451c388e04fcbf5bc025a56bbfd1897f32cfd09a
-      CONTRACT_SHA: c3c20641cbc13578870dabd8195310a66ab40482
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ env.HEAD_SHA }}
-          path: source
-          sparse-checkout: engines/blood/codec
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ env.TOOLS_SHA }}
-          path: tools
-          sparse-checkout: experiments/blood-runtime/toolchain
-          persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ env.CONTRACT_SHA }}
-          path: contract
-          sparse-checkout: conformance/v1
-          persist-credentials: false
-      - name: Verify independent inputs and prepare the linker
+      - name: Verify the candidate and prepare the linker
         run: |
-          test "$(git -C source rev-parse HEAD)" = "$HEAD_SHA"
-          test "$(git -C tools rev-parse HEAD)" = "$TOOLS_SHA"
-          test "$(git -C contract rev-parse HEAD)" = "$CONTRACT_SHA"
-          echo "source=$HEAD_SHA tools=$TOOLS_SHA contract=$CONTRACT_SHA runner=$ImageVersion"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          tools=$(git rev-parse HEAD:experiments/blood-runtime/toolchain)
+          echo "source=$HEAD_SHA toolchain=$tools runner=$ImageVersion"
+          test "$tools" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends lld-18
@@ -59,13 +49,13 @@ jobs:
       - name: Build the Blood library and consumer from the candidate
         shell: bash
         run: |
-          tools="$PWD/tools/experiments/blood-runtime/toolchain"
+          tools="$PWD/experiments/blood-runtime/toolchain"
           root="$RUNNER_TEMP/blood"
           bash "$tools/install.sh" "$root"
           mkdir "$root/codec"
-          git -C source archive HEAD:engines/blood/codec | tar -x -C "$root/codec"
+          git archive HEAD:engines/blood/codec workspace.blood lib probe | tar -x -C "$root/codec"
           cd "$root/codec/probe"
           bash "$tools/build.sh" "$root" probe.main "$root/probe"
           sha256sum "$root/probe"
       - name: Compare exact bytes, identities, refusals and generated boundaries
-        run: python3 -I source/engines/blood/codec/checks.py "$RUNNER_TEMP/blood/probe" contract/conformance/v1
+        run: python3 -I engines/blood/codec/checks.py "$RUNNER_TEMP/blood/probe" conformance/v1

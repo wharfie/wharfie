@@ -10,10 +10,10 @@ import sys
 PROBE, CONTRACT = map(Path, sys.argv[1:])
 VECTORS = CONTRACT / "vectors"
 LIMIT = 1_048_576
-SUITE = "10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb"
+CASE_BUNDLE_SHA256 = "5384121a3f2174a01194f8992d95da078f3e5ef7fd4575d0ea67d82b488e41ff"
 
 
-def check_suite():
+def check_case_bundle():
     registry = json.loads((CONTRACT / "profiles.json").read_bytes())
     members = [CONTRACT / name for name in registry["suiteFiles"]]
     members.extend(p for p in VECTORS.rglob("*") if p.is_file())
@@ -22,8 +22,8 @@ def check_suite():
         data = path.read_bytes()
         digest.update(path.relative_to(CONTRACT).as_posix().encode() + b"\0")
         digest.update(str(len(data)).encode() + b"\0" + data)
-    assert len(members) == 30 and digest.hexdigest() == SUITE
-    print(f"contract: {len(members)} members, sha256={digest.hexdigest()}", flush=True)
+    assert len(members) == 30 and digest.hexdigest() == CASE_BUNDLE_SHA256
+    print(f"Case bundle SHA-256 ({len(members)} files): {digest.hexdigest()}", flush=True)
 
 
 def run(name, data, *args, status=0):
@@ -296,7 +296,7 @@ def construction():
 
 
 if __name__ == "__main__":
-    check_suite()
+    check_case_bundle()
     identity_controls(vectors())
     grammar()
     keys()

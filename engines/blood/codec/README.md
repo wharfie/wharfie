@@ -1,7 +1,7 @@
 # Portable v1 · Blood codec
 
 [Issue #522](https://github.com/wharfie/wharfie/issues/522) implements the
-[draft byte and identity rules](https://github.com/wharfie/wharfie/blob/c3c20641cbc13578870dabd8195310a66ab40482/conformance/v1/README.md#codec-01).
+[portable byte and identity rules](../../../conformance/v1/README.md#codec-01).
 The `lib` package (`codec`) has no services, FFI or third-party dependencies.
 `probe` is a separate consumer, and `checks.py` is its hosted test driver.
 Only `lib` belongs in an engine build.
@@ -49,27 +49,27 @@ authority and persistence. Never infer a scheme from an ID prefix.
 
 ## Focused hosted check
 
-[Blood codec](../../../.github/workflows/blood-codec.yml) verifies three
-sibling checkouts: candidate head, build-only tools from
-`451c388e04fcbf5bc025a56bbfd1897f32cfd09a` and contract data from
-`c3c20641cbc13578870dabd8195310a66ab40482`. These are interim pins pending
-integration of #486 and #484. The driver checks the 30-member suite digest
-before using the fixed vectors.
+[Blood codec](../../../.github/workflows/blood-codec.yml) uses one exact
+candidate checkout. The workflow checks the [build tools](../../../experiments/blood-runtime/toolchain)
+against the Git tree verified by [#511](https://github.com/wharfie/wharfie/pull/511).
+The external driver checks the [30-member case bundle](../../../conformance/v1/README.md#qualification-unit)
+against `CASE_BUNDLE_SHA256` before using the fixed vectors. Reconcile
+these pins explicitly when changing either input. The compiler receives
+only the codec workspace, never the expected answers.
 
-On GitHub-hosted Ubuntu 24.04 x64 with Clang and LLD 18, from the parent
-of those checkouts:
+On GitHub-hosted Ubuntu 24.04 x64 with Clang and LLD 18, from the checkout root:
 
 ```sh
-tools="$PWD/tools/experiments/blood-runtime/toolchain"
+tools="$PWD/experiments/blood-runtime/toolchain"
 root="$RUNNER_TEMP/blood"
 bash "$tools/install.sh" "$root"
 mkdir "$root/codec"
-git -C source archive HEAD:engines/blood/codec | tar -x -C "$root/codec"
+git archive HEAD:engines/blood/codec workspace.blood lib probe | tar -x -C "$root/codec"
 (
   cd "$root/codec/probe"
   bash "$tools/build.sh" "$root" probe.main "$root/probe"
 )
-python3 -I source/engines/blood/codec/checks.py "$root/probe" contract/conformance/v1
+python3 -I engines/blood/codec/checks.py "$root/probe" conformance/v1
 ```
 
 The driver sends raw bytes on stdin. It compares canonical bytes, digest and
