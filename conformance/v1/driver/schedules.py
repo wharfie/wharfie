@@ -10,7 +10,7 @@ import time
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, Violation, canonical, decoded, frames,
                       integer, measured, packed, require, same, sha)
 from processes import Command, EntryAudit, thread_group, until, wall
-from private_facts import attached_exit, check_store, exit_record
+from private_facts import attached_exit, check_store, exit_record, pin_store
 from trial import HISTORY, NEGATIVE, contents, sync_dir
 
 OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
@@ -214,6 +214,7 @@ def cleanup(t, transient, directory, end):
 
 
 def first_worker(t, clock, collect):
+    pin_store(t)
     t.history.schedule = clock
     cuts = []
     offer = []
