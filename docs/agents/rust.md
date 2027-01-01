@@ -48,6 +48,10 @@ An existing bound store needs no sibling. Never stage inside a foreign root.
 Only the worker needs `WHARFIE_SETTING_WITNESS`. Never use an installed
 application root or run a handler to check whether it is executable.
 
+The mapper has five monotonic seconds from successful exec. Poll its
+stdout and Linux process descriptor against one deadline, including EOF
+and leader exit. On timeout, stop and reap the group before `2 MAPPER`.
+
 `scheduler::coordinate` prepares a trusted guard before claim. The owner
 checks the live control channel and private settings directory before
 claim and again before STARTED. A changed stage during guard resolution

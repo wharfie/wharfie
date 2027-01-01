@@ -20,8 +20,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
-    process::{Pid, Signal, getpgid, kill_process, kill_process_group},
+    process::{Pid, PidfdFlags, Signal, getpgid, kill_process, kill_process_group, pidfd_open},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -102,10 +103,16 @@ impl Pipes {
             mut command,
             scratch,
         } = self;
-        // Launch can release the app before the guard runs again. A
-        // scheduling gap during spawn must count against the exercise.
-        let started = Instant::now();
+        // Activity release starts the exercise even if the guard then
+        // loses the CPU. A mapper instead gets five seconds from successful
+        // exec: fork and child setup are not time running the mapper.
+        let release = Instant::now();
         let mut child = command.spawn()?;
+        let started = if delivery.is_some() {
+            release
+        } else {
+            Instant::now()
+        };
         drop(command);
         let report = match exchange(&mut child, input, &mut output, delivery, started) {
             Ok(report) => report,
@@ -286,6 +293,10 @@ fn transfer(
     } else {
         None
     };
+    let mapper = delivery
+        .is_none()
+        .then(|| pidfd_open(Pid::from_child(child), PidfdFlags::empty()))
+        .transpose()?;
     let mut buffer = [0; 16384];
     loop {
         let incomplete = input.is_some() || response.end != response.bytes.len();
@@ -365,7 +376,24 @@ fn transfer(
             leader_exited = true;
             continue;
         }
-        thread::sleep(TICK);
+        if let Some(pidfd) = &mapper {
+            // No host input or activity watchdog to service. Wait for
+            // output or leader exit (even with a helper holding stdout).
+            // Neither partial output nor EOF restarts the mapper clock.
+            let mut fds = [
+                PollFd::new(pidfd, PollFlags::IN),
+                PollFd::new(&*output, PollFlags::IN),
+            ];
+            let count = if eof { 1 } else { 2 };
+            let left = end.saturating_duration_since(Instant::now());
+            let timeout = Timespec::try_from(left).unwrap();
+            match poll(&mut fds[..count], Some(&timeout)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            thread::sleep(TICK);
+        }
     }
     ensure!(
         input.is_none() && response.end == response.bytes.len() && response.terminal.is_some(),
@@ -777,6 +805,37 @@ impl Launch for Prepared<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_mapper_gets_its_full_deadline_after_slow_child_setup() -> Result<()> {
+        let (out, writer) = io::pipe()?;
+        nonblocking(&out)?;
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30").stdout(writer).process_group(0);
+        // SAFETY: poll with zero descriptors is an async-signal-safe
+        // delay in the child, entirely before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::poll(std::ptr::null_mut(), 0, 500) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let pipes = Pipes {
+            input: None,
+            output: File::from(OwnedFd::from(out)),
+            command,
+            scratch: tempfile::tempdir()?,
+        };
+        let start = Instant::now();
+        let error = pipes.run(None).unwrap_err();
+        let elapsed = start.elapsed();
+        ensure!(error.to_string() == "supervision timeout");
+        ensure!(elapsed >= GRACE + Duration::from_millis(500));
+        ensure!(elapsed < GRACE + Duration::from_secs(2));
+        Ok(())
+    }
 
     pub(crate) enum Sender {
         Orderly,
