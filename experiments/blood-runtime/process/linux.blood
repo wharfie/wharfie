@@ -1,0 +1,101 @@
+namespace supervision
+
+extern service Os {
+    fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 = "probe_open"
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access"
+    fn rename(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "rename"
+    fn fsync(fd: i32) -> i32 = "fsync"
+    fn flock(fd: i32, operation: i32) -> i32 = "flock"
+    fn close(fd: i32) -> i32 = "close"
+    fn close_range(first: u32, last: u32, flags: i32) -> i32 = "close_range"
+    fn pipe(mut reader: i32, mut writer: i32, flags: i32) -> i32 = "probe_pipe"
+    fn fcntl(fd: i32, op: i32, arg: i32) -> i32 = "probe_fcntl"
+    fn dup2(fd: i32, to: i32) -> i32 = "dup2"
+    fn read(fd: i32, mut dst: [u8]) -> i64 = "probe_read"
+    fn write(fd: i32, src: [u8]) -> i64 = "probe_write"
+    fn ms(clock: i32) -> i64 = "probe_ms"
+    fn sleep_us(us: u32) -> i32 = "usleep"
+    fn ignore(sig: i32) -> i32 = "probe_ignore"
+    fn default_signal(sig: i32) -> i32 = "probe_default_signal"
+    fn subreaper(on: i32) -> i32 = "probe_subreaper"
+    fn signal(pid: i32, sig: i32) -> i32 = "probe_signal"
+    fn wait(pid: i32, mut status: i32, options: i32) -> i32 = "probe_wait"
+    fn waitid(pid: i32, options: i32) -> i32 = "probe_waitid"
+    fn limit(resource: i32, max: u64) -> i32 = "probe_limit"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir"
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn rmdir(path: std.ffi.CStr) -> i32 = "rmdir"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn fork() -> i32 = "fork"
+    fn setsid() -> i32 = "setsid"
+    fn getpid() -> i32 = "getpid"
+    fn setpgid(pid: i32, group: i32) -> i32 = "setpgid"
+    fn getpgid(pid: i32) -> i32 = "getpgid"
+    fn exec_empty(path: std.ffi.CStr) -> i32 = "probe_exec_empty"
+    fn exec(path: std.ffi.CStr, flag: std.ffi.CStr, script: std.ffi.CStr, setting: std.ffi.CStr) -> i32 = "probe_exec"
+}
+
+priv fn pause() needs { Os } {
+    let _ = Os.sleep_us(2000)
+}
+
+priv fn exists(path: std.ffi.CStr) -> bool needs { Os } {
+    Os.access(path, 0) == 0
+}
+
+// Linux lists this thread's direct children as space-separated PIDs.
+// Only use a complete first field; the caller checks it against waitid.
+priv fn first_child() -> i32 needs { Os } {
+    let fd = Os.open(c"/proc/thread-self/children", 0, 0)
+    if fd < 0 { return -1 }
+    let data = std.bytes.Bytes.zeroed(8)
+    let buf = data.slice_mut(0, 8)
+    let n = Os.read(fd, mut buf)
+    let _ = Os.close(fd)
+    if n <= 0 { return -1 }
+    let bytes = data.view_range(0, n.to_u64())
+    let pid: i32 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let ch = bytes[i].to_i32()
+        if ch == 32 { return pid }
+        if ch < 48 || ch > 57 { return -1 }
+        pid = pid * 10 + ch - 48
+        i += 1
+    }
+    -1
+}
+
+priv fn await_file(path: std.ffi.CStr) -> bool needs { Os } {
+    let end = Os.ms(1) + 10000
+    while Os.ms(1) < end {
+        if exists(path) { return true }
+        pause()
+    }
+    false
+}
+
+priv fn save(path: std.ffi.CStr, data: [u8]) -> bool needs { Os } {
+    write_synced(path, data, 193, false) // O_WRONLY | O_CREAT | O_EXCL, 0600
+}
+
+priv fn write_synced(path: std.ffi.CStr, data: [u8], flags: i32, fail_sync: bool) -> bool needs { Os } {
+    let fd = Os.open(path, flags, 384)
+    if fd < 0 { return false }
+    let offset: u64 = 0
+    while offset < data.len() {
+        let n = Os.write(fd, data[offset..])
+        if n <= 0 { break }
+        offset += n.to_u64()
+    }
+    // Test control: inject EBADF specifically at the fsync boundary.
+    let synced = offset == data.len() && Os.fsync(if fail_sync { -1 } else { fd }) == 0
+    Os.close(fd) == 0 && synced
+}
+
+priv fn sync_root(fail_sync: bool) -> bool needs { Os } {
+    let fd = Os.open(c".", 65536, 0) // O_DIRECTORY
+    if fd < 0 { return false }
+    let ok = Os.fsync(if fail_sync { -1 } else { fd }) == 0
+    Os.close(fd) == 0 && ok
+}

@@ -1,0 +1,65 @@
+name: Blood supervision
+
+on:
+  push:
+    branches: ['master']
+    paths:
+      - '.github/workflows/blood-supervision.yml'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'experiments/blood-runtime/process/**'
+  pull_request:
+    branches: ['master']
+    paths:
+      - '.github/workflows/blood-supervision.yml'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'experiments/blood-runtime/process/**'
+
+permissions:
+  contents: read
+
+jobs:
+  supervision:
+    name: Blood process proof / Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - name: Ensure the matching LLVM linker is installed
+        run: |
+          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld-18
+          fi
+      - name: Verify the compiler and build the Blood owner and guard
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          echo "source=$HEAD_SHA runner=$ImageVersion"
+          tools="$PWD/experiments/blood-runtime/toolchain"
+          root="$RUNNER_TEMP/blood"
+          bash "$tools/verify.sh" "$root"
+          cp -R experiments/blood-runtime/process "$root/process"
+          cd "$root/process"
+          sha256sum *.blood *.c *.py
+          bash "$tools/build.sh" "$root" supervision.main "$root/supervisor"
+          readelf -h ../supervisor | grep 'Machine:.*X86-64'
+          readelf -d ../supervisor | grep NEEDED
+          sha256sum ../supervisor
+      - name: Check the release barrier and physical process witnesses
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/blood"
+          /usr/bin/python3 -I -B -u process/witness.py ./supervisor | tee trace.jsonl
+          /usr/bin/python3 -I -B process/verify_trace.py < trace.jsonl
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: blood-supervision-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/blood/trace.jsonl
+          if-no-files-found: error
+          retention-days: 7
