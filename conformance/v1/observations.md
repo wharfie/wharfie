@@ -69,14 +69,16 @@ external to a release binary; no release test knobs.
 
 Observation 1 uses one bounded strict-JSON document (≤16 MiB). The following
 record notation is closed: all named fields required, `?` means nullable,
-`[]` means an array. `scope`, `current` and `authority` have the operator
-shapes. `body` below is the type-specific object. `value` denotes actual
+`[]` means an array. `scope` and `current` have the operator shapes.
+Only the private snapshot extends `authority`. `body` below is the
+type-specific object. `value` denotes actual
 synthetic data, or verified bytes supplied with the snapshot for independent
 rehashing, never just a claimed digest. Hold all private records locally.
 
 ```text
 snapshot {observationVersion:1,store?,authority?,runs:run[],work:row[],holds:hold[]}
 store    {engine,appId,revisionId,schema}
+authority {state,epoch,sessionDigest?}
 run      {scope,planId,definition,receipt,head,events:event[],cursor,
           invocations:invocation[],attempts:attempt[],timer?,outputs:output[]}
 receipt  {name,workflowId,input,caller,admissionEpoch}
@@ -111,6 +113,40 @@ them. `fenceDigest` is lowercase hex SHA-256 of the exact opaque UTF-8 token.
 No raw authority capability in the export. A claim starts a new generation;
 unclaimed invocation generation is 0. Check all statuses against retained
 facts, not a projection invented for the export.
+
+### Authority session
+
+`authority-session` compares the **committed** authority row across
+observations. Project only `state` and `epoch` to match public inspect.
+Never expose the session, its digest or the private snapshot in operator
+output, app inputs, diagnostics or published artifacts. The digest is an
+equality witness, never a capability or a substitute for fencing.
+
+* Before the first acquisition `authority` itself is null. IDLE has the
+  last positive epoch and a required `sessionDigest:null`, including after
+  atomic offline admission. No transient session may escape that commit.
+* ACTIVE and DRAINING require a `sessionDigest` string of exactly 64
+  lowercase hex digits (`^[0-9a-f]{64}$`):
+  SHA-256 of the **exact nonempty private session bytes** used in the
+  authority comparison (UTF-8 without normalization for text). No JSON
+  quoting, domain, prefix, delimiter or LF. The reader computes it from
+  that row in the same read transaction, never from an epoch, attempt
+  fence, worker receipt or cached value. Missing or inconsistent private
+  state fails export.
+* Each successful worker acquisition or replacement increments the epoch
+  and installs a fresh session. Record its digest on the first committed
+  observation and reject reuse, including across an intervening IDLE.
+  Keep it unchanged through work, ACTIVE → DRAINING, death and reopen.
+  Drain release clears it to null at the same epoch. Compare within one
+  store, not for equality across independent engines.
+* Bracket every public read, replay and refusal on a valid store with
+  private snapshots. Without an independent authority transition require
+  the **entire** authority unchanged. In particular compare immediately
+  after wrong-epoch and ordinary acquisition refusals, before any takeover
+  can conceal drift.
+  Repeat at the interrupted drain and bad settings cuts. A public
+  reinspection alone cannot establish this. Check this assertion before
+  generic unchanged-snapshot or projection comparisons.
 
 ### Start and terminal bindings
 
@@ -271,9 +307,10 @@ reject fault controls; repeat public cuts using actual process death,
 handler acknowledgements and public state. A process kill isn't a power cut.
 
 `valid-orderings` must accept all four combinations of separate/combined
-fire and start with before/after takeover, and the correct three-call
-verifier. Start each mutant with an accepted trace. Change only the
-specified fact, keeping transport, timing, unrelated fields and state
+fire and start with before/after takeover, the correct three-call
+verifier, and the two [measured dispatch peers](timer-replay-01.md#dispatch-controls).
+Start each mutant with an accepted trace. Change only the
+specified fact, keeping transport, unrelated timing, fields and state
 valid. Require the exact first failing assertion in `trials.json`.
 
 | Mutant | Change | Assertion |
@@ -288,6 +325,8 @@ valid. Require the exact first failing assertion in `trials.json`.
 | `leaked-fence` | Add the actual private fence to inspect; check disclosure before schema | `redaction` |
 | `swapped-history` | Exchange CLAIMED and STARTED rows without changing their sequence fields; never sort before checking | `history-order` |
 | `projection-drift` | Change only the stored projection's capture generation from 1 to 2 | `projection` |
+| `session-drift` | Replace just `authority.sessionDigest` in the private snapshot after wrong-epoch refusal with a different well-formed digest. Keep ACTIVE, E, public bytes and all other facts fixed | `authority-session` |
+| `reset-dispatch` | Apply the restart-delay recipe separately to both dispatch peers. Keep original D and successful outcomes. Require this first failure on each | `original-dispatch` |
 
 No timeout, missing case, blanket rejection, harness error or unrelated
 failure counts. Publish only counts, redacted identities and times,

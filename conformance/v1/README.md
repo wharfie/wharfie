@@ -6,7 +6,8 @@ authorize a change to a released store. [ADR 0052](https://github.com/wharfie/wh
 is proposed. The [charter](../../PROJECT.md) and
 [accepted decisions](../../docs/architecture/decisions/README.md) still apply.
 
-Read [the action manifest](timer-replay-01.json) with
+Read [the trial matrix](trials.json) and [ordered probes](schedules.json)
+with [the action manifest](timer-replay-01.json),
 [the assertions and crash schedules](timer-replay-01.md),
 [the interfaces](interfaces.md) and [observation format](observations.md).
 These and the schemas, vectors and [profile registry](profiles.json) are
@@ -40,8 +41,9 @@ Expand the [trial matrix](trials.json) before running a candidate.
   nothing; a missing case, empty list or repeated trial is invalid. Every
   cell runs the full schedule, including all mutations named by its recipe.
   The real-time timer cases thus run on both builds. Controlled time,
-  capture, private verifier calls and injected faults are instrumented only.
-  Release evidence uses external observers and the read-only exporter.
+  capture, private verifier calls and internal fault injection are
+  instrumented only. Release evidence uses external observers, independently
+  staged probe handlers and the read-only exporter.
 * `controls` enumerates the independent judge's required peer trials per
   seed, once for the suite. Require all valid histories and each exact
   [mutant failure](observations.md#cuts-and-judge-controls). Reject missing,
@@ -52,10 +54,21 @@ Expand the [trial matrix](trials.json) before running a candidate.
 * [Cut sequences](schedules.json) use the `cuts[case][trial]` array in
   order, expanding each `@name` in place from `sequences` recursively.
   Unknown or cyclic references fail. Arm the named cut **before** the
-  triggering action. Other trials follow the [timer manifest](timer-replay-01.json)
-  or the single-probe recipes under the corresponding case heading.
+  triggering action. `probes` pins the three ordered-list descriptor
+  mutations, [usage and mapper inputs](interfaces.md#usage-01) and
+  [successful wire trials](interfaces.md#successful-wire-trials).
+  Other trials follow the [timer manifest](timer-replay-01.json) or
+  the single-probe recipes under the corresponding case heading.
   Compare the three channels against this fixture before comparing engines.
   No engine supplies another's transitions or reference answers.
+
+`counts` is a cross-check per engine, target and seed. PRs require 20
+cases: **124 release + 176 instrumented = 300** cells per engine (600
+across both). With promotion require 21 cases: **126 + 181 = 307** per
+engine (614 across both). Separately require **19** control cells per
+seed: seven valid orderings and twelve named mutant assertions. Every
+subprobe of a cell must pass, including both reset-dispatch inputs and
+both legs of each successful wire trial. Repeated setup is not a cell.
 
 `local.v1` inherits M1; its [blocking case pairs](decisions.md) are mandatory.
 Other profiles have independent blockers and confer no implicit capabilities.
@@ -95,14 +108,21 @@ hyphens, first character a letter. Names use the same grammar for M1.
   point mapper at `engine`, add a prefix, drop a digest, repeat a step ID,
   use zero delay, select `verify` from itself, select `verify` from `capture`,
   name an undeclared activity, repeat a capability, set profile to null,
-  or insert a 65th step.
+  or insert a 65th step. Also run `unsorted-activities` (`verify` before
+  `capture`), `reordered-capabilities` (`timer` before `linear`) and
+  `missing-capability` (omit `timer`), each separately. For these probes
+  replace only the indicated `contract` member with the exact array in
+  [schedules](schedules.json), pin those new bytes and inspect. Never sort
+  or fill the declarations to make them valid.
   Each gives `DESCRIPTOR` (2). Separately replace `timer` in capabilities
   with `signals`, append `signals`, or set the profile to `local.v1`:
   each gives `UNSUPPORTED` (5). Combine `signals` with a duplicate step ID
   or `local.v1` with `workloads`: `DESCRIPTOR` (2) wins. Test with matching
   stage locks. Use `inspect` on an absent run: valid descriptors reach
   `NOT_FOUND`; [refuse](interfaces.md#reads-and-refusals) invalid ones
-  before any app code, store or marker. For size cases generate
+  before any app code, store or marker. Require
+  [unchanged state](interfaces.md#usage-01) on every refusal.
+  For size cases generate
   distinct `s0`…`s64` timer steps of delay 1 in memory: 63 and 64 accepted,
   65 rejected. Never commit expanded boundary inputs, downloads or traces.
 

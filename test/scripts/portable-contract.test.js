@@ -18,7 +18,7 @@ const fixture = json('timer-replay-01.json');
 const registry = json('profiles.json');
 const profile = registry.profiles['m1.timer.v1'];
 const matrix = json('trials.json');
-const { sequences, cuts } = json('schedules.json');
+const { probes, sequences, cuts } = json('schedules.json');
 const { vectors, separatorHex } = json('vectors/ids.json');
 
 /** @param {string} list */
@@ -32,7 +32,8 @@ const required = {
     `valid stale-pin changed-handler matched-malformed descriptor-version
      operator-version process-version protocol-version
      workloads profile replace-capability extra-capability invalid-profile
-     duplicate-capability profile-and-workloads capability-and-duplicate-step
+     duplicate-capability unsorted-activities reordered-capabilities
+     missing-capability profile-and-workloads capability-and-duplicate-step
      mapper-role prefix missing-digest duplicate-step zero-delay self-selector
      forward-selector unknown-activity steps-63 steps-64 steps-65`,
   ],
@@ -53,6 +54,14 @@ const required = {
     'before-publication after-publication',
   ],
   'cli-01': ['passthrough'],
+  'usage-01': [
+    `flag-order duplicate-name duplicate-json duplicate-slots name-alias
+     unknown-flag missing-separator padded-epoch`,
+  ],
+  'mapper-01': [
+    `zero multiple empty relative path-4095 path-4096 path-4097
+     invalid-utf8 timeout`,
+  ],
   'settings-01': [
     'worker-missing worker-relative takeover-missing takeover-relative',
   ],
@@ -108,6 +117,8 @@ describe('portable contract data', () => {
       { profile: 'local.v1' },
       { capabilities: ['linear', 'signals', 'unsafe-activity'] },
       { capabilities: [...contract.capabilities, 'signals'] },
+      { capabilities: ['timer', 'linear', 'unsafe-activity'] },
+      { capabilities: ['linear', 'unsafe-activity'] },
       { workflows: { check: { steps: [] } } },
     ]) {
       expect(
@@ -165,6 +176,10 @@ describe('portable contract data', () => {
       timer: null,
     };
     expect(operator(inspect)).toBe(true);
+    for (const sessionDigest of [null, 'a'.repeat(64)]) {
+      const authority = { ...inspect.authority, sessionDigest };
+      expect(operator({ ...inspect, authority })).toBe(false);
+    }
     expect(operator({ ...inspect, startDigest: 'private' })).toBe(false);
     expect(operator({ ...start, fence: 'private' })).toBe(false);
     expect(operator({ ...start, scope: { ...scope, input: {} } })).toBe(false);
@@ -351,7 +366,7 @@ describe('portable contract data', () => {
     });
     expect(matrix.controls).toEqual({
       'valid-orderings': words(`before-separate before-combined
-        after-separate after-combined verifier`),
+        after-separate after-combined verifier dispatch-before dispatch-after`),
       'duplicate-entry': ['entry-bijection'],
       'reset-timer': ['original-due'],
       'forged-replay': ['creation-replay'],
@@ -362,8 +377,172 @@ describe('portable contract data', () => {
       'leaked-fence': ['redaction'],
       'swapped-history': ['history-order'],
       'projection-drift': ['projection'],
+      'session-drift': ['authority-session'],
+      'reset-dispatch': ['original-dispatch'],
     });
     expect(profile.judgeControls).toEqual(Object.keys(matrix.controls));
+    /** @param {string[]} cases */
+    function count(cases) {
+      let release = 0;
+      let instrumented = 0;
+      for (const id of cases) {
+        const row = matrix.cases[id];
+        release += row.both?.length ?? 0;
+        instrumented += row.instrumented?.length ?? 0;
+      }
+      return {
+        cases: cases.length,
+        release,
+        instrumented: release + instrumented,
+      };
+    }
+    expect(matrix.counts).toEqual({
+      required: count(profile.required),
+      withPromotion: count([...profile.required, ...profile.promotion]),
+      controls: Object.values(matrix.controls).flat().length,
+    });
+    expect(matrix.counts).toEqual({
+      required: { cases: 20, release: 124, instrumented: 176 },
+      withPromotion: { cases: 21, release: 126, instrumented: 181 },
+      controls: 19,
+    });
+  });
+
+  it('pins the private authority witness and its refusal control', () => {
+    expect(fixture.authority).toEqual({
+      public: ['state', 'epoch'],
+      committed: ['state', 'epoch', 'sessionDigest'],
+      sessionDigest: {
+        algorithm: 'sha256',
+        encoding: 'lowercase-hex',
+        present: ['ACTIVE', 'DRAINING'],
+        null: ['IDLE'],
+        rotate: ['worker', 'takeover'],
+      },
+    });
+    const observation = read('observations.md');
+    expect(observation).toContain('authority {state,epoch,sessionDigest?}');
+    expect(observation).toMatch(
+      /^\| `session-drift` .* `authority-session` \|$/mu,
+    );
+  });
+
+  it('distinguishes a fresh restart delay even inside the watchdog', () => {
+    const { dispatch, delayMs, watchdogMs } = fixture;
+    expect(dispatch).toEqual({
+      firstEligible: 'fire',
+      real: {
+        from: 'before-takeover-invocation',
+        to: 'verify-exec',
+        before: { invokeAtOrAfter: 'S+L/2', ackBy: 'D-L/4' },
+        after: { invokeAfter: 'D' },
+        earliest: 'D',
+        elapsed: '<L',
+      },
+      controls: {
+        offsetsFromS: ['invoke', 'ack', 'fire', 'start', 'exec'],
+        'dispatch-before': [1100, 1250, 2020, 2040, 2100],
+        'dispatch-after': [2500, 2650, 2670, 2690, 2750],
+        'reset-dispatch': { fire: 'ack+L', assertion: 'original-dispatch' },
+      },
+    });
+    // Offset zero is S. Both traces keep D = S + L, even after mutation.
+    const due = delayMs;
+    for (const id of ['dispatch-before', 'dispatch-after']) {
+      const [invoke, ack, fire, start, exec] = dispatch.controls[id];
+      expect(matrix.controls['valid-orderings']).toContain(id);
+      expect(ack).toBeGreaterThanOrEqual(invoke);
+      if (id === 'dispatch-before') {
+        expect(invoke).toBeGreaterThanOrEqual(delayMs / 2);
+        expect(ack).toBeLessThanOrEqual(due - delayMs / 4);
+      } else {
+        expect(invoke).toBeGreaterThan(due);
+      }
+      expect(fire).toBeGreaterThanOrEqual(Math.max(due, ack));
+      expect(start).toBeGreaterThanOrEqual(fire);
+      expect(exec).toBeGreaterThanOrEqual(start);
+      expect(exec - invoke).toBeLessThan(delayMs);
+      const resetExec = ack + delayMs + (exec - fire);
+      expect(resetExec - invoke).toBeGreaterThanOrEqual(delayMs);
+      expect(resetExec - Math.max(invoke, due)).toBeLessThan(watchdogMs);
+    }
+    expect(matrix.controls['reset-dispatch']).toEqual([
+      dispatch.controls['reset-dispatch'].assertion,
+    ]);
+  });
+
+  it('maps ordered declarations and exact operator argv to refusals', () => {
+    expect(probes['descriptor-01']).toEqual({
+      contract: {
+        'unsorted-activities': { activities: ['verify', 'capture'] },
+        'reordered-capabilities': {
+          capabilities: ['timer', 'linear', 'unsafe-activity'],
+        },
+        'missing-capability': { capabilities: ['linear', 'unsafe-activity'] },
+      },
+      actions: words('fresh pin-mutant inspect check-unchanged'),
+      refusal: 'DESCRIPTOR',
+    });
+    const usage = probes['usage-01'];
+    expect(usage).toEqual({
+      argv: {
+        'flag-order': words('wharfie inspect --json --name N'),
+        'duplicate-name': words('wharfie inspect --name N --name N --json'),
+        'duplicate-json': words('wharfie inspect --name N --json --json'),
+        'duplicate-slots': words('wharfie worker --slots 1 --slots 1 --json'),
+        'name-alias': words('wharfie inspect -n N --json'),
+        'unknown-flag': words('wharfie worker --slots 1 --other --json'),
+        'missing-separator': words('wharfie start check --name N --json P'),
+        'padded-epoch': words('wharfie drain --epoch 01 --json'),
+      },
+      actions: words('fresh invoke check-unchanged'),
+      refusal: 'USAGE',
+    });
+    expect(Object.keys(usage.argv)).toEqual(matrix.cases['usage-01'].both);
+  });
+
+  it('separates missing, empty, raw and byte-bounded mapper suffixes', () => {
+    const mapper = probes['mapper-01'];
+    expect(mapper).toEqual({
+      suffix: {
+        zero: [],
+        multiple: ['P', 'Q'],
+        empty: [''],
+        relative: ['relative'],
+        'path-4095': ['path:4095'],
+        'path-4096': ['path:4096'],
+        'path-4097': ['path:4097'],
+        'invalid-utf8': ['hex:2fc328'],
+        timeout: ['P'],
+      },
+      timeoutMs: 5000,
+      accept: ['path-4095', 'path-4096'],
+      acceptActions: words('fresh invoke inspect-ready'),
+      refuseActions: words('fresh invoke check-unchanged'),
+      refusal: 'MAPPER',
+    });
+    expect(Object.keys(mapper.suffix)).toEqual(matrix.cases['mapper-01'].both);
+    for (const size of [4095, 4096, 4097]) {
+      const path = `/${'x'.repeat(size - 3)}é`;
+      expect(Buffer.byteLength(path)).toBe(size);
+      expect(path.length).toBeLessThanOrEqual(4096);
+    }
+  });
+
+  it('requires direct and through-engine success for every wire endpoint', () => {
+    expect(probes['wire-01']).toEqual({
+      directStdout: {
+        split: 'pipe',
+        'regular-file': 'regular-file',
+        backpressure: 'saturated-pipe',
+      },
+      engineStdout: 'selected',
+      headerChunks: [1, 3],
+      minBodyChunks: 2,
+      pressureBodyBytes: 1048576,
+      actions: words(`direct-handler fresh write-A start worker wait-committed
+        replace-B inspect-completed output drain inspect-idle`),
+    });
   });
 
   it('pins public actions, entry counts and committed prefixes', () => {

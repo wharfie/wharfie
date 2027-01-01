@@ -10,6 +10,17 @@
   "delayMs": 2000,
   "promotionDelayMs": 60000,
   "watchdogMs": 10000,
+  "authority": {
+    "public": ["state", "epoch"],
+    "committed": ["state", "epoch", "sessionDigest"],
+    "sessionDigest": {
+      "algorithm": "sha256",
+      "encoding": "lowercase-hex",
+      "present": ["ACTIVE", "DRAINING"],
+      "null": ["IDLE"],
+      "rotate": ["worker", "takeover"]
+    }
+  },
   "files": {
     "A": {
       "utf8": "alpha\n",
@@ -52,6 +63,23 @@
     "due-minus-one": { "clock": "controlled", "passesFromDueMs": [-1, 0] },
     "due": { "clock": "controlled", "passesFromDueMs": [0] },
     "due-plus-one": { "clock": "controlled", "passesFromDueMs": [1] }
+  },
+  "dispatch": {
+    "firstEligible": "fire",
+    "real": {
+      "from": "before-takeover-invocation",
+      "to": "verify-exec",
+      "before": { "invokeAtOrAfter": "S+L/2", "ackBy": "D-L/4" },
+      "after": { "invokeAfter": "D" },
+      "earliest": "D",
+      "elapsed": "<L"
+    },
+    "controls": {
+      "offsetsFromS": ["invoke", "ack", "fire", "start", "exec"],
+      "dispatch-before": [1100, 1250, 2020, 2040, 2100],
+      "dispatch-after": [2500, 2650, 2670, 2690, 2750],
+      "reset-dispatch": { "fire": "ack+L", "assertion": "original-dispatch" }
+    }
   },
   "actions": [
     "fresh",

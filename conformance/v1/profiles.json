@@ -34,6 +34,8 @@
         "codec-01",
         "root-01",
         "cli-01",
+        "usage-01",
+        "mapper-01",
         "settings-01",
         "wire-01",
         "consent-01",
@@ -60,7 +62,9 @@
         "attempt-id-only",
         "leaked-fence",
         "swapped-history",
-        "projection-drift"
+        "projection-drift",
+        "session-drift",
+        "reset-dispatch"
       ]
     },
     "local.v1": {
