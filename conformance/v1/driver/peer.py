@@ -363,11 +363,10 @@ def ready(db, i, value):
     cursor(db, i, "READY")
 
 
-def start(args):
-    load()  # Existing foreign stores refuse before invoking the mapper.
+def map_input(suffix):
     try:
         with tempfile.TemporaryDirectory() as cwd:
-            result = sp.run([handler, *args[args.index("--")+1:]], cwd=cwd, timeout=5,
+            result = sp.run([handler, *suffix], cwd=cwd, timeout=5,
                             env={"WHARFIE_NATIVE_MODE": "mapper"}, start_new_session=True,
                             stdin=sp.DEVNULL, stderr=sp.DEVNULL, stdout=sp.PIPE)
     except sp.TimeoutExpired:
@@ -375,9 +374,24 @@ def start(args):
     if result.returncode or len(result.stdout) != 4 + int.from_bytes(result.stdout[:4]):
         fail(2, "MAPPER")
     try:
-        value = json.loads(result.stdout[4:])["input"]
+        return json.loads(result.stdout[4:])["input"]
     except ValueError:
         fail(2, "MAPPER")
+
+
+def start(args):
+    load()  # Existing foreign stores refuse before invoking the mapper.
+    suffix = args[args.index("--")+1:]
+    if FAULT == "mapper-owner":
+        # Two correct argv and replies in aggregate, but P runs both.
+        q = str(root.parent / "other")
+        if suffix == [q]:
+            value = dict(path=q)
+        else:
+            value = map_input(suffix)
+            map_input([q])
+    else:
+        value = map_input(suffix)
     name = args[args.index("--name")+1]
     rid = workflow("r", "run", appId="steady-file", idempotencyKey=name)
     scope = dict(appId="steady-file", revisionId=revision, runId=rid)
@@ -385,9 +399,14 @@ def start(args):
     if load()["store"] is None:
         with writer() as db:
             if db["store"] is None:
-                barrier("root-before-publication", dict(scope=scope), None)
+                if FAULT != "late-boundary":
+                    barrier("root-before-publication", dict(scope=scope), None)
                 db["store"] = dict(appId="steady-file", revisionId=revision,
                                    engine=spec["engine"], schema="peer-1")
+        if FAULT == "late-boundary":
+            barrier("root-before-publication", dict(scope=scope), None)
+        if FAULT == "second-store" and cuts and cuts[0]["boundary"] == "root-published":
+            (root / "unexpected").write_bytes((root / "peer").read_bytes())
         barrier("root-published", dict(scope=scope), None)
     with writer() as db:
         replay = bool(db["runs"])

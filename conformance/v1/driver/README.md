@@ -79,6 +79,8 @@ results by `stagedVariant`, `witnessSha256` (the compiled handler) and
 `delayMs`. The common `ordinary` witness,
 `mapper-timeout` and each of 24 named wire variants have separate byte locks.
 Require 26 partitions, or 27 with the separate 60000 ms plan.
+The driver checks each cell's primary variant and delay, rejects a
+handler shared by distinct variants and requires one lock per variant.
 Each partition must bind its own `witnessSha256`, revision and measured
 builds and compare both engines. Independently check disjoint membership
 and the complete union against the pinned matrix. The JSONL evidence is

@@ -2,6 +2,8 @@
 import argparse
 from contextlib import redirect_stdout
 from copy import deepcopy
+import ctypes
+import errno
 import io
 import os
 from pathlib import Path
@@ -11,13 +13,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from boundaries import codec_inputs, private_codec
+from boundaries import admission, codec_inputs, private_codec, race as admit_race
 from contract import TRIALS, Violation, canonical, identity, matrix, packed
 from probes import IDENTITY, consent_checks, extra_rows, mutation, retained_link, vector_trial
-from processes import until
+from processes import syscall_stop, until
 from recovery import delayed_reporter, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
-from run import Inventory, peer, run_engine
+from run import EngineInventory, Inventory, peer, run_engine
 from schedules import first_worker, success, verdict
 from trial import fresh
 from wire import hostile, variant
@@ -57,6 +59,18 @@ class Judge(unittest.TestCase):
                 audit.accept(dict(case=case, trial=trial, seed=True))
             audit.accept(dict(case=case, trial=trial, seed=1))
             self.assertEqual(audit.finish(), len(expected))
+
+    def test_wire_handlers_cannot_share_a_partition(self):
+        cfg = argparse.Namespace(release=False, promotion=False, locks={"handler": {"sha256": "1"*64}})
+        inventory = EngineInventory(cfg)
+        first = dict(seed=1, case="wire-01", trial="effect-request", stagedVariant="effect-request",
+                     delayMs=2000, witnessSha256="2"*64)
+        with redirect_stdout(io.StringIO()):
+            inventory.accept(first)
+        with self.assertRaisesRegex(Violation, "^staged-variant$"):
+            inventory.accept(dict(first, trial="effect-request-failed"))
+        with self.assertRaisesRegex(Violation, "^shared-handler$"):
+            inventory.accept(dict(first, trial="effect-request-failed", stagedVariant="effect-request-failed"))
 
     def test_private_replies_do_not_launder_bad_controls(self):
         common = dict(verificationVersion=1, verifierSha256="1"*64, transcriptSha256="2"*64)
@@ -99,6 +113,21 @@ class Judge(unittest.TestCase):
                     with fresh(cfg, "timer-replay-01", "before") as t:
                         t.admit()
                         first_worker(t, None, False)
+
+    def test_interrupted_observation_cannot_count_as_no_traffic(self):
+        for audit, role in [(True, "audit"), (False, "writer")]:
+            for number, reason in [(errno.ESRCH, "lost"), (errno.EINTR, "interrupted"),
+                                   (errno.EIO, "unavailable")]:
+                with self.subTest(role=role, error=number), patch("processes.libc.ptrace", return_value=-1):
+                    previous = ctypes.set_errno(number)
+                    try:
+                        with self.assertRaisesRegex(Violation, f"^{role}-stop-{reason}$"):
+                            syscall_stop(1, audit)
+                    finally:
+                        ctypes.set_errno(previous)
+            with patch("processes.libc.ptrace", return_value=23):
+                with self.assertRaisesRegex(Violation, "^syscall-header-short$"):
+                    syscall_stop(1, audit)
 
     def test_early_resolution_despite_consent_refusal(self):
         with peer(options, "premature-resolution") as cfg:
@@ -194,6 +223,18 @@ class Judge(unittest.TestCase):
                 race(t, other)
                 self.assertEqual(t.history.current["status"], "READY")
                 self.assertEqual(t.history.epochs, [1])
+
+    def test_publication_and_submitter_identity(self):
+        for fault, after, rule in [("late-boundary", False, "root-published"),
+                                   ("second-store", True, "publication-membership")]:
+            trial = "after-publication" if after else "before-publication"
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(cfg, "root-01", trial) as t:
+                        admission(t, after, True)
+        with peer(options, "mapper-owner") as cfg, self.assertRaisesRegex(Violation, "^mapper-caller$"):
+            with fresh(cfg, "admission-01", "conflict-race") as t:
+                admit_race(t, True, peer_first=0)
 
     def test_identity_anchors_and_cold_copies(self):
         for trial in TRIALS["cases"]["identity-01"]["instrumented"]:

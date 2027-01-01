@@ -75,6 +75,37 @@ class Inventory:
         return self.count
 
 
+class EngineInventory(Inventory):
+    """Bind each required cell to its prescribed primary stage before emission."""
+
+    def __init__(self, config):
+        super().__init__(matrix(config.release, config.promotion))
+        self.handlers = {"ordinary": config.locks["handler"]["sha256"]}
+        self.partitions = set()
+        self.promotion = config.promotion
+
+    def accept(self, row):
+        case, trial = row["case"], row["trial"]
+        variants = TRIALS["qualification"]["stagedVariant"]
+        variant = variants.get(case+"/"+trial, variants.get(case, variants["default"]))
+        if variant == "trial":
+            variant = trial
+        delay = MANIFEST["promotionDelayMs" if case == "timer-replay-60" else "delayMs"]
+        same([row["stagedVariant"], row["delayMs"]], [variant, delay], "staged-variant")
+        digest = row["witnessSha256"]
+        if variant not in self.handlers:
+            require(digest not in self.handlers.values(), "shared-handler")
+            self.handlers[variant] = digest
+        require(self.handlers[variant] == digest, "changed-handler")
+        self.partitions.add((variant, digest, delay))
+        super().accept(row)
+
+    def finish(self):
+        count = super().finish()
+        require(len(self.partitions) == 26 + int(self.promotion), "partition-count")
+        return count
+
+
 @contextmanager
 def peer(args, fault="none", combined=False):
     """Stage a closed peer variant. No runtime switch or driver imports."""
@@ -143,7 +174,7 @@ def identify(config, subject):
 
 
 def run_engine(config):
-    cells = Inventory(matrix(config.release, config.promotion))
+    cells = EngineInventory(config)
     if config.release:
         program = config.program.read_bytes()
         for marker in (b"WHARFIE_TEST_CONTROL_FD", b"capture-before-cleanup", b"verify-only",
@@ -343,7 +374,7 @@ def main():
         count = controls(args)
     else:
         require(args.release == (args.verifier is None), "verifier-mode")
-        require(not (args.release and args.probe), "release-probe")
+        require(args.release == (args.probe is None), "release-probe" if args.release else "missing-probe")
         require(args.schema and all(p is None or p.is_absolute() for p in
                 (args.program, args.reader, args.verifier, args.runtime_lock, args.loader_lock,
                  args.probe, args.root_inputs)), "inputs")

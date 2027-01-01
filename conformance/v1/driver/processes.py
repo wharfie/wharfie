@@ -171,7 +171,9 @@ def unresolved(descriptor, root, rule):
         else:
             return
         if address:
-            name = sample(pid, address, size).split(b"\0", 1)[0]
+            raw = sample(pid, address, size)
+            require(len(raw) == size or b"\0" in raw, "resolver-observation")
+            name = raw.split(b"\0", 1)[0]
             require(not any(name == p or name.startswith(p+b"/") for p in paths), rule)
 
     return EntryAudit((2, 4, 6, 21, 89, 257, 262, 267, 269, 332, 437, 439), check)
@@ -225,6 +227,7 @@ class Observer:
         self.initial = set()
         self.attaching = set()
         self.early_stop = set()
+        self.exiting = set()
         self.exits = {}
         self.execs = []
         self.exec_times = {}
@@ -407,6 +410,7 @@ class Observer:
     def event(self, pid, status):
         if not os.WIFSTOPPED(status):
             self.live.discard(pid)
+            self.exiting.discard(pid)
             self.attaching.discard(pid)
             self.early_stop.discard(pid)
             self.audited.pop(pid, None)
@@ -416,6 +420,7 @@ class Observer:
             if pid in self.commands:
                 self.commands[pid].proc.returncode = code
             return
+        require(pid not in self.exiting, "trace-continuation-lost")
         self.live.add(pid)
         sig, event = os.WSTOPSIG(status), status >> 16
         if pid in self.initial:
@@ -490,8 +495,10 @@ class Observer:
     def proceed(self, pid, sig):
         observe = pid in self.writers
         if libc.ptrace(SYSCALL if observe else CONT, pid, 0, sig) != 0:
-            # A sibling can already have taken a fatal group signal.
-            require(ctypes.get_errno() == 3, "trace-continue")
+            # A sibling can already have ended the group. Keep this task
+            # live until waitpid proves its death; no further stop is valid.
+            require(ctypes.get_errno() == errno.ESRCH, "trace-continue")
+            self.exiting.add(pid)
 
     def release_dispatch(self):
         # Never overlap two private reads. If the exec stop arrived during
