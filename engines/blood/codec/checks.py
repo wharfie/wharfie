@@ -63,11 +63,15 @@ def vectors():
         row, line = rows[name]
         data = (VECTORS / f"{file}.raw").read_bytes()
         assert identity(row, data) == (row["sha256"], row["id"], line), file
+        wrapped = b'{"value":' + data + b"}"
+        assert run(file, wrapped, "select") == b'{"value":' + line + b"}"
     rejects = sorted((VECTORS / "reject").iterdir())
     assert len(rejects) == 13
     for path in rejects:
-        run(path.name, path.read_bytes(), status=2)
-    print("codec-01 order, escapes; decode refusals:", *(p.stem for p in rejects))
+        raw = path.read_bytes()
+        run(path.name, raw, status=2)
+        run(path.name, b'{"value":' + raw + b"}", "select", status=2)
+    print("codec-01 raw + nested: order, escapes; decode refusals:", *(p.stem for p in rejects))
     return rows
 
 
@@ -123,13 +127,22 @@ def identity_controls(rows):
     changed("capture-continuation", b'"stepId":"capture"', b'"stepId":"verify"')
     changed("capture-attempt", b'"generation":1', b'"generation":2')
     for child, parent in [("invocation", "continuation"), ("attempt", "invocation")]:
-        changed(f"capture-{child}", rows[f"capture-{parent}"][0]["id"].encode(),
-                rows[f"verify-{parent}"][0]["id"].encode())
+        changed(
+            f"capture-{child}",
+            rows[f"capture-{parent}"][0]["id"].encode(),
+            rows[f"verify-{parent}"][0]["id"].encode(),
+        )
     print("identity-01 six raw locks; links, domain/prefix, revision, sibling and generation controls")
 
 
 def grammar():
+    controls = b"".join(b"\\u%04X" % i for i in range(32))
+    escaped = (
+        br"\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f"
+        br"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"
+    )
     positives = [
+        (b'"' + controls + b'"', b'"' + escaped + b'"'),
         (b"\t\n[ false, null, true, {}, [] ]\r ", b"[false,null,true,{},[]]"),
         (br'"\/\\\""', br'"/\\\""'),
         (br'"\uFEFF\udbff\udFff\u2029"', '"\ufeff\U0010ffff\u2029"'.encode()),
@@ -187,6 +200,8 @@ def numbers():
         ("1.0000000000000002", "1.0000000000000002"),
         ("1.23456789012345670", "1.2345678901234567"),
         ("1e15", "1000000000000000"),
+        # Same binary64 for .2, .25 and .3; the nearest shortest tie is .2.
+        ("1000000000000000.2", "1000000000000000.2"),
         ("4503599627370495.5", "4503599627370495.5"),
     ]
     for sign in ("", "-"):
@@ -200,6 +215,7 @@ def numbers():
         "1e20", "1e21", "-1e21", "1e9999999999999999999", "1e-9999999999999999",
         "1e-324", "4e-324", "4.9406564584124654e-324", "0.10000000000000001",
         "0.1000000000000000055511151231257827021181583404541015625",
+        "1000000000000000.25", "1000000000000000.3",
         "333333333.33333329", "4503599627370495.25", "9007199254740991.1",
         "9.007199254740992e15", "-9007199254740992", "9007199254740993",
     ]
@@ -238,7 +254,16 @@ def boundaries():
         assert run(f"padded-{n}", pad, status=2 if n > LIMIT else 0) == (
             b"" if n > LIMIT else b"0"
         )
-    print("codec-01 authored 63/64/65, document 127/128/129, raw bytes 1048575/6/7")
+    run("bytes not characters", b'"' + "é".encode() + b"x" * (LIMIT - 3) + b'"', status=2)
+    # Maximum input and output are different budgets.
+    count = (LIMIT - 1) // 5
+    compact = b"[" + b",".join([b"1e15"] * count) + b"]"
+    expanded = b"[" + b",".join([b"1000000000000000"] * count) + b"]"
+    assert len(compact) == LIMIT and run("expanded numbers", compact) == expanded
+    print(
+        "codec-01 authored 63/64/65, document 127/128/129, "
+        f"raw bytes {LIMIT-1}/{LIMIT}/{LIMIT+1}, expanded={len(expanded)}"
+    )
 
 
 def construction():
