@@ -2,7 +2,7 @@
 from copy import deepcopy
 import os
 
-from contract import SCHEDULES, SUITE, TRIALS, canonical, measured, require, same, sha
+from contract import SCHEDULES, SUITE, TRIALS, WATCHDOG, canonical, measured, require, same, sha
 from oracle import current, document
 from trial import HISTORY, auth, contents, create, fresh
 
@@ -166,12 +166,29 @@ def usage_checks(config):
             yield t.trace()
 
 
-def race(t, conflict):
+def race(t, conflict, *, peer_first=None):
     t.write("A", record=False)
     paths = [t.path, t.other if conflict else t.path]
     # Both binaries are stopped at exec before the observer allows either to run.
-    commands = [t.command("start", path=p) for p in paths]
-    replies = [cmd.finish(cmd.begin+10) for cmd in commands]
+    cuts = []
+    if peer_first is not None:
+        require(conflict and peer_first in (0, 1) and t.build.schema == "peer-1", "peer-race")
+        cuts.append(t.cut("peer-mapped", None))
+    commands = [t.command("start", path=p, cuts=cuts) for p in paths]
+    t.observer.racers = {cmd.proc.pid: str(path) for cmd, path in zip(commands, paths)}
+    if cuts:
+        # Only judge controls constrain the winner. Both mappers have exited
+        # before either peer may initialize, acquire or admit.
+        for cmd in commands:
+            t.hit(cmd)
+            require(not cmd.out and not cmd.err, "premature-reply")
+        require(not any(t.root.iterdir()), "premature-admission")
+        replies = [None, None]
+        for i in (peer_first, 1-peer_first):
+            commands[i].resume()
+            replies[i] = commands[i].finish(commands[i].begin+WATCHDOG)
+    else:
+        replies = [cmd.finish(cmd.begin+WATCHDOG) for cmd in commands]
     creates = []
     for i, (code, raw, err) in enumerate(replies):
         t.archive.append((commands[i].argv, code, raw, err))
@@ -187,15 +204,25 @@ def race(t, conflict):
                              name=t.ids.name, workflowId="check", replayed=reply["replayed"]),
              "race-creation")
     require(len(creates) == 1, "one-creation")
-    require(sorted(m.argv[1:] for m in t.observer.mappers) == sorted([str(p)] for p in paths),
-            "race-map-once")
+    require(len(t.observer.mappers) == 2 and not t.observer.racers, "race-map-once")
+    for mapper in t.observer.mappers:
+        t.observer.stopped(mapper, 0)
+        require(t.observer.mapped[mapper.pid] == b"", "mapper-reply")
+        require(not mapper.scratch.exists(), "mapper-cleanup")
     t.mapper_count = 2
-    if conflict and creates[0]:
-        t.path, t.other = t.other, t.path
-        t.history.path = t.path
     winner = creates[0]
-    t.admitted(t.read_public(commands[winner], replies[winner][1]))
-    t.mark("race-P-Q" if conflict else "race-P-P", winner=winner)
+    if peer_first is not None:
+        require(winner == peer_first, "peer-admission-order")
+    if conflict and winner:
+        t.select_other()
+    t.mark("race-P-Q" if conflict else "race-P-P", winner=winner, mapped=2)
+    snapshot = t.snapshot()
+    run, = snapshot["runs"]
+    admitted, = run["events"]
+    invocation, = run["invocations"]
+    same([admitted["body"]["input"], run["receipt"]["input"], invocation["input"]],
+         [dict(path=str(paths[winner]))]*3, "admission-winner")
+    t.admitted(t.read_public(commands[winner], replies[winner][1]), snapshot=snapshot)
     t.inspect()
     t.mark("inspect-ready")
 
@@ -234,8 +261,7 @@ def admission(t, after, root):
         t.history.physical(t.observer, [])
         t.mark("inspect-missing")
         if not root:
-            t.path, t.other = t.other, t.path
-            t.history.path = t.path
+            t.select_other()
         t.admitted(t.call("start"))
         t.mark("start" if root else "start-Q")
         if not root:

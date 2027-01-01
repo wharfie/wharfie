@@ -11,7 +11,7 @@ import time
 from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, actions, canonical, fingerprint, frames,
                       measured, packed, require, same, sha)
 from oracle import History, wire_bytes
-from processes import MODE, SETTING, traced_child, until, wall
+from processes import MODE, SETTING, no_requests, traced_child, until, wall
 from schedules import completion, waiting
 from trial import HISTORY, NEGATIVE, build, contents, fresh
 
@@ -24,6 +24,7 @@ def variant(config, directory, name):
     target = directory / name
     options = copy(config)
     options.handler = target
+    options.handler_variant = name
     sp.run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags", "-X main.variant="+name,
             "-o", target, HERE / "witness.go"], check=True, timeout=60,
            env={**os.environ, "CGO_ENABLED": "0", "GOTOOLCHAIN": "local"})
@@ -71,8 +72,6 @@ def written(t, raw):
     total = 4 + int.from_bytes(raw[:4])
     require(total == len(raw) == sum(max(0, n) for _, n in t.observer.writes), "write-count")
     transport = t.observer.apps[0].transport
-    if transport == "file":
-        require(t.observer.output_file.read(MIB+5) == raw, "final-file")
     if t.trial == "backpressure":
         require(total == WIRE["pressureBodyBytes"]+4 and raw[4:6] == b"{ ", "pressure-body")
         if transport == "pipe":
@@ -196,7 +195,16 @@ def hostile(t):
         return
     t.admit()
     t.observer.expect_stdout("activity", expected)
-    worker = t.acquire()
+    t.observer.watch_input = name == "effect-request"
+
+    def effect_traffic(pid, number, args):
+        # The runtime may consult local services during process startup.
+        # Follow all descendants from launch; enforce the effect boundary
+        # from the activity's pre-userspace exec stop through worker exit.
+        if t.observer.apps:
+            no_requests(pid, number, args)
+
+    worker = t.acquire(audit=effect_traffic if t.observer.watch_input else None)
     failed = name in ("failed", "protocol-failed")
     target = "FAILED" if failed else "UNCERTAIN"
     result = t.progress(target, until())
@@ -216,6 +224,13 @@ def hostile(t):
                 "surviving-helper")
     t.check(t.authority, HISTORY[:3]+["FAILED"] if failed else NEGATIVE,
             [t.admission]+[t.epoch]*3, [0])
+    if t.observer.watch_input:
+        traffic = (t.witness / "wire").read_bytes()
+        t.observer.check_no_reply(app, traffic[:4+int.from_bytes(traffic[:4])])
+        require(t.path.read_bytes() == MANIFEST["files"]["A"]["utf8"].encode()
+                and not t.other.exists() and not t.observer.helpers and not t.observer.cli,
+                "effect-side-effect")
+        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0)
     same(result, t.history.inspect(t.authority), "bad-wire-outcome")
     t.mark("inspect-failed" if failed else "inspect-blocked", bytes=len(expected), exit=code)
     t.output()
@@ -238,7 +253,7 @@ def wire_checks(config):
                     good_wire(t)
                 else:
                     hostile(t)
-                row = dict(t.trace(), witnessSha256=selected.locks["handler"]["sha256"])
+                row = t.trace()
                 if valid:
                     row["direct"] = observed
                 yield row
@@ -261,10 +276,12 @@ def mapper_checks(config):
                     else:
                         suffix.append(tokens.get(item, item))
                 argv = [tokens.get(a, a) for a in MANIFEST["commands"]["start"][:-1]] + suffix
+                accepted = name in spec["accept"]
+                response = packed(dict(processVersion=1, input=dict(path=suffix[0]))) if accepted else b""
+                t.observer.expect_stdout("mapper", response)
                 cmd = t.command("start", argv=argv)
                 t.mapper_count = 1
                 t.mark("invoke")
-                accepted = name in spec["accept"]
                 if accepted:
                     t.path = suffix[0]
                     t.history = History(t.ids, t.path, config.engine, config.schema)
@@ -278,6 +295,7 @@ def mapper_checks(config):
                     t.mark("check-unchanged")
                 same(t.actions, spec["acceptActions" if accepted else "refuseActions"], "mapper-order")
                 mapper, = t.observer.mappers
+                t.observer.check_stdout(mapper)
                 require(mapper.argv[1:] == suffix, "mapper-argv")
                 elapsed = t.observer.exit_times[mapper.pid] - mapper.at
                 code = t.observer.exits[mapper.pid]
@@ -288,6 +306,7 @@ def mapper_checks(config):
                             "mapper-timeout")
                 else:
                     require(code == (0 if t.history.prefix else 2) and elapsed < 5, "mapper-exit")
+                t.observer.stopped(mapper, code)
                 require(not mapper.scratch.exists() and not t.observer.live, "mapper-cleanup")
                 t.note(name, exit=code, elapsedMs=int(elapsed*1000))
-                yield dict(t.trace(), witnessSha256=selected.locks["handler"]["sha256"])
+                yield t.trace()

@@ -4,7 +4,7 @@ import signal
 import time
 
 from boundaries import replace
-from contract import SCHEDULES, require, same
+from contract import SCHEDULES, TRIALS, require, same
 from processes import until, wall
 from schedules import blocked, waiting
 from trial import HISTORY, NEGATIVE, auth, contents, fresh
@@ -229,11 +229,16 @@ def stale_binding(t):
     remove_gate(t)
     t.hit(worker, clock=now)
     t.observer.stopped(app, 0)
+    before = t.stable()
+    require(before["runs"][0]["head"] == 3, "reporter-head")
+    journals = contents(t.witness)
     t.mark("pause-reporter")
     worker.resume(now, inject=t.trial)
     t.hit(worker, clock=now)
-    t.mark("submit-stale")
-    t.inspect()
+    t.mark("submit-stale", expectedHead=2 if t.trial == "stale-head" else 3)
+    same(t.stable(), before, "stale-commit")
+    t.inspect(before=before)
+    require(contents(t.witness) == journals, "stale-journal")
     t.mark("inspect-started")
     worker.resume(now)
     t.mark("resume-reporter")
@@ -366,6 +371,9 @@ def recovery_checks(config):
     with fresh(config, "drain-01", "interrupted") as t:
         interrupted_drain(t)
         yield t.trace()
+    with fresh(config, "stale-owner-01", "delayed-reporter") as t:
+        delayed_reporter(t)
+        yield t.trace()
     if not config.release:
         for trial in ("prepare", "substitution", "claimed"):
             with fresh(config, "pre-start-01", trial) as t:
@@ -386,10 +394,9 @@ def recovery_checks(config):
                 with fresh(config, case, trial[after]) as t:
                     fire_cut(t, after=after, live=live)
                     yield t.trace()
-        with fresh(config, "stale-owner-01", "delayed-reporter") as t:
-            delayed_reporter(t)
-            yield t.trace()
-        for trial in ("stale-attempt", "stale-generation", "stale-fence"):
+        for trial in TRIALS["cases"]["stale-owner-01"]["instrumented"]:
+            if not trial.startswith("stale-"):
+                continue
             with fresh(config, "stale-owner-01", trial) as t:
                 stale_binding(t)
                 yield t.trace()

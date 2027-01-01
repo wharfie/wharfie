@@ -13,7 +13,7 @@ import traceback
 
 from contract import (HERE, MANIFEST, PROFILE, TRIALS, VERIFICATION, Violation, canonical,
                       inventory, matrix, measured, require, same, validate_inputs)
-from boundaries import admission_checks, stage_checks, usage_checks
+from boundaries import admission_checks, race, stage_checks, usage_checks
 from probes import consent_checks, corruption_checks, identity_checks, settings_checks
 from roots import root_checks
 from schedules import blocked, decisions, dispatch, lose, success, verify
@@ -34,6 +34,7 @@ MUTANTS = {
     "accept-all": "evidence-foreign",
     "reject-all": "evidence-match",
     "attempt-id-only": "evidence-fence",
+    "mixed-admission": "admission-winner",
     "wrong-cut": "cut-key",
     "short-capture": "short-frame",
 }
@@ -60,7 +61,9 @@ class Inventory:
         key = (row["case"], row["trial"])
         require(key in self.pending and type(row["seed"]) is int and row["seed"] == 1, "extra-cell")
         schedule = ["trial:"+row["trial"], *row.get("actions", [])]
-        require(len(schedule) <= 32, "schedule-bound")
+        require(len(schedule) <= 32 and
+                all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", token) for token in schedule),
+                "schedule-bound")
         self.pending.remove(key)
         self.count += 1
         emit(result="pass", schedule=schedule, **row)
@@ -121,10 +124,7 @@ def paired(config, record=exercise, timeline=None):
                     for trial in TRIALS["cases"]["evidence-pair-01"]["instrumented"]:
                         record(dict(case="evidence-pair-01", trial=trial, seed=1,
                                     assertion=VERIFICATION[trial]["assertion"],
-                                    engine=config.engine, buildMode="instrumented",
-                                    revision=good.ids.revision, descriptorSha256=config.descriptor_hash,
-                                    witnessSha256=config.locks["handler"]["sha256"],
-                                    engineSha256=config.locks["engine"]["sha256"],
+                                    **good.subject(),
                                     verifierSha256=config.locks["verifier"]["sha256"],
                                     actions=lost.actions[split:],
                                     order=lost.actions[split:]))
@@ -220,6 +220,10 @@ def controls(args):
     cells = Inventory((case, trial) for case, trials in TRIALS["controls"].items() for trial in trials)
     with peer(args) as valid:
         identify(valid, "role-peer")
+        for index, name in enumerate(("admission-p", "admission-q")):
+            with fresh(valid, "admission-01", "conflict-race") as t:
+                race(t, True, peer_first=index)
+                cells.accept(dict(t.trace(), case="valid-orderings", trial=name))
         for checks in (wire_checks, stage_checks, usage_checks, mapper_checks,
                        admission_checks, settings_checks, consent_checks):
             for row in checks(valid):
@@ -258,6 +262,8 @@ def controls(args):
             variants_to_run.append((fault, True, "before"))
         if fault == "reset-dispatch":
             variants_to_run.append((fault, False, "after"))
+        if fault == "mixed-admission":
+            variants_to_run = [(fault, False, "conflict-race")]
         if fault == "projection-drift":
             variants_to_run.extend([("disposition-drift", False, "protocol-failed"),
                                     ("admission-drift", False, "before")])
@@ -270,6 +276,9 @@ def controls(args):
                     if change == "disposition-drift":
                         with fresh(mutant, "wire-01", trial) as t:
                             hostile(t)
+                    elif change == "mixed-admission":
+                        with fresh(mutant, "admission-01", trial) as t:
+                            race(t, True, peer_first=0)
                     elif expected.startswith("evidence-"):
                         paired(mutant)
                     else:

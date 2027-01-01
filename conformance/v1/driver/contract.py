@@ -4,7 +4,6 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import re
 import stat
@@ -12,10 +11,10 @@ import subprocess
 
 
 HERE = Path(__file__).resolve().parent
-SUITE = Path(os.environ.get("DRIVER_DRAFT_SUITE", HERE.parent))
+SUITE = HERE.parent
 SAFE = 9007199254740991
 MIB = 1 << 20
-CASE_BUNDLE_SHA = "5384121a3f2174a01194f8992d95da078f3e5ef7fd4575d0ea67d82b488e41ff"
+CASE_BUNDLE_SHA = "b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f"
 
 
 class Violation(Exception):
@@ -143,12 +142,12 @@ def inventory():
 
     files = REGISTRY["suiteFiles"] + tracked(SUITE, "vectors")
     cases = bundle(SUITE, files)
-    require(cases == CASE_BUNDLE_SHA and len(files) == len(set(files)), "case-bundle-lock")
+    require(cases == CASE_BUNDLE_SHA and len(files) == len(set(files)) == 31, "case-bundle-lock")
     driver = bundle(HERE, tracked(HERE, "."))
     # The gate measures suiteSha256 over its complete oracle, including the
     # commands, witness and peers. The case bundle alone cannot certify it.
-    return dict(commit=git(HERE, "rev-parse", "HEAD").decode().strip(),
-                caseBundleCommit=git(SUITE, "rev-parse", "HEAD").decode().strip(),
+    commit = git(HERE, "rev-parse", "HEAD").decode().strip()
+    return dict(commit=commit, caseBundleCommit=commit,
                 caseBundleSha256=cases, driverSha256=driver, caseBundleFiles=len(files))
 
 

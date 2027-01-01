@@ -15,6 +15,7 @@ from pathlib import Path
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import time
 
@@ -44,6 +45,89 @@ def traced_child():
         os._exit(125)
 
 
+def sample(pid, address, size):
+    """Read a bounded syscall argument at a stop of our own test child."""
+    with open(f"/proc/{pid}/mem", "rb", buffering=0) as memory:
+        return os.pread(memory.fileno(), size, address)
+
+
+def unused_arm(receiver):
+    # Linux x86_64 syscall numbers. Compare kernel objects, not fd numbers:
+    # dup, fork and fd reuse are ordinary. A peek leaves the whole arm queued.
+    target = os.readlink(f"/proc/self/fd/{receiver.fileno()}")
+
+    def check(pid, number, args):
+        def unrelated(fd):
+            try:
+                return os.readlink(f"/proc/{pid}/fd/{fd}") != target
+            except FileNotFoundError:
+                return True
+
+        if number in (0, 17, 19, 45, 47, 295, 299, 327):  # read*, recv*
+            require(unrelated(args[0]), "release-arm-read")
+        elif number in (1, 18, 20, 44, 46, 48, 296, 307, 328):  # writes, sends, shutdown
+            require(unrelated(args[0]), "release-control")
+        elif number in (7, 271):  # poll, ppoll
+            count = args[1]
+            require(count <= 65536, "poll-bound")
+            if count:
+                rows = sample(pid, args[0], count*8)
+                require(len(rows) == count*8, "poll-observation")
+                for fd, in struct.iter_unpack("<i4x", rows):
+                    require(fd < 0 or unrelated(fd), "release-arm-wait")
+        elif number in (23, 270):  # select, pselect6
+            count = args[0]
+            require(count <= 65536, "select-bound")
+            for address in args[1:4]:
+                if address and count:
+                    size = (count+7)//8
+                    bits = sample(pid, address, size)
+                    require(len(bits) == size, "select-observation")
+                    for fd in range(count):
+                        if bits[fd//8] & (1 << (fd % 8)):
+                            require(unrelated(fd), "release-arm-wait")
+        elif number in (214, 233):  # epoll_ctl (old and current)
+            require(unrelated(args[2]), "release-arm-wait")
+        elif number in (275, 276):  # splice, tee
+            require(unrelated(args[0]) and unrelated(args[2 if number == 275 else 1]),
+                    "release-arm-read")
+        elif number == 16 and args[1] == 0x541b:  # FIONREAD
+            require(unrelated(args[0]), "release-arm-read")
+        elif number in (425, 426, 427):
+            # The synchronous fd checks cannot witness asynchronous submission.
+            raise Violation("unobserved-control-io")
+
+    return check
+
+
+def unresolved(descriptor, root, rule):
+    # Invalid syntax/consent must precede even a failed descriptor/store lookup.
+    paths = (os.fsencode(descriptor), os.fsencode(root))
+    size = max(map(len, paths))+1
+
+    def check(pid, number, args):
+        if number in (2, 4, 6, 21, 89):  # open, stat, lstat, access, readlink
+            address = args[0]
+        elif number in (257, 262, 267, 269, 332, 437, 439):  # *at, statx, openat2
+            address = args[1]
+        else:
+            return
+        if address:
+            name = sample(pid, address, size).split(b"\0", 1)[0]
+            require(not any(name == p or name.startswith(p+b"/") for p in paths), rule)
+
+    return check
+
+
+def no_requests(pid, number, args):
+    # No external services in the ordinary component trial. Local guard
+    # pipes/socketpairs are internal; an outbound connection is not.
+    if number == 41:  # socket
+        require(args[0] == socket.AF_UNIX, "effect-request-socket")
+    if number == 42 or number == 44 and args[4]:  # connect or addressed sendto
+        raise Violation("effect-external-request")
+
+
 @dataclass
 class Launch:
     pid: int
@@ -65,12 +149,16 @@ class Observer:
         self.witness = witness
         self.digest = digest
         self.live = set()
+        self.audited = {}
         self.commands = {}
         self.initial = set()
         self.exits = {}
         self.execs = []
         self.apps = []
         self.mappers = []
+        self.racers = {}
+        self.mapped = {}
+        self.parents = {}
         self.helpers = []
         self.cli = []
         self.exit_times = {}
@@ -81,6 +169,8 @@ class Observer:
         self.writing = {}
         self.writes = []
         self.output_file = None
+        self.watch_input = False
+        self.input_fd = None
 
     def expect_stdout(self, role, raw):
         require(role in ("activity", "mapper") and len(raw) <= 1048580
@@ -90,6 +180,22 @@ class Observer:
     def check_stdout(self, app):
         require(self.writers == {app.pid} and app.pid in self.exits
                 and not self.writing and self.written == len(self.expected_stdout), "stdout-eof")
+        if self.output_file:
+            require(os.pread(self.output_file.fileno(), len(self.expected_stdout)+1, 0)
+                    == self.expected_stdout, "final-file")
+
+    def check_no_reply(self, app, start):
+        # The witness consumes exactly one start. Inspect residual bytes only
+        # after the writer and receiver have both exited; never race a read.
+        require(app.pid in self.exits and app.parent in self.exits and self.input_fd is not None,
+                "host-channel")
+        if stat.S_ISREG(os.fstat(self.input_fd).st_mode):
+            require(os.pread(self.input_fd, len(start)+1, 0) == start, "host-reply")
+        else:
+            try:
+                require(os.read(self.input_fd, 1) == b"", "host-reply")
+            except BlockingIOError:
+                raise Violation("host-channel-open") from None
 
     def launch(self, pid):
         now, ms = time.monotonic(), wall()
@@ -133,6 +239,15 @@ class Observer:
         else:
             require(os.readlink(proc / "fd/0") == "/dev/null", "mapper-stdin")
             self.mappers.append(app)
+            if self.racers or self.mapped:
+                caller = app.parent
+                while caller in self.parents:
+                    caller = self.parents[caller]
+                require(caller in self.racers, "mapper-caller")
+                path = self.racers.pop(caller)
+                require(argv[1:] == [path], "mapper-argv")
+                self.mapped[pid] = packed(dict(processVersion=1, input=dict(path=path)))
+                self.writers.add(pid)
         require(settings == expected and len(env) == len(expected), "handler-env")
         require(sorted(p.name for p in (proc / "fd").iterdir()) == ["0", "1", "2"]
                 and os.readlink(proc / "fd/2") == "/dev/null", "handler-fds")
@@ -141,6 +256,10 @@ class Observer:
         require(app.group == pid and app.group != os.getpgrp(), "app-group")
         if mode == self.wire_role and not self.writers:
             self.writers.add(pid)
+            if self.watch_input:
+                self.input_fd = os.open(proc / "fd/0", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                kind = os.fstat(self.input_fd).st_mode
+                require(stat.S_ISFIFO(kind) or stat.S_ISREG(kind), "host-channel")
             if transport == "file":
                 # The guard can unlink its scratch before the next inspection.
                 self.output_file = (proc / "fd/1").open("rb", buffering=0)
@@ -149,6 +268,7 @@ class Observer:
     def event(self, pid, status):
         if not os.WIFSTOPPED(status):
             self.live.discard(pid)
+            self.audited.pop(pid, None)
             code = os.waitstatus_to_exitcode(status)
             self.exits[pid] = code
             self.exit_times[pid] = time.monotonic()
@@ -170,19 +290,23 @@ class Observer:
             require(libc.ptrace(GETEVENTMSG, pid, 0, ctypes.byref(child)) == 0, "trace-fork")
             if child.value not in self.exits:
                 self.live.add(child.value)
+                self.parents[child.value] = pid
+                if pid in self.audited:
+                    self.audited[child.value] = self.audited[pid]
             sig = 0
         elif event == 4:
             self.launch(pid)
             sig = 0
         elif sig == (signal.SIGTRAP | 0x80):
-            # Linux ptrace_syscall_info: u8 op, union at offset 24. Only
-            # inspect the pinned native fixture's write(1) on its locked thread.
+            # Linux ptrace_syscall_info: u8 op, union at offset 24.
             info = (ctypes.c_uint64 * 12)()
-            require(libc.ptrace(GET_SYSCALL_INFO, pid, ctypes.sizeof(info),
-                                ctypes.byref(info)) >= 32, "syscall-info")
+            length = libc.ptrace(GET_SYSCALL_INFO, pid, ctypes.sizeof(info), ctypes.byref(info))
             op = info[0] & 255
-            require(pid in self.writers, "unexpected-writer")
-            if op == 1 and info[3] == 1 and info[4] == 1:
+            require(op in (1, 2) and length >= (80 if op == 1 else 32), "syscall-info")
+            require(pid in self.writers or pid in self.audited, "unexpected-writer")
+            if op == 1 and pid in self.audited:
+                self.audited[pid](pid, info[3], info[4:10])
+            if op == 1 and pid in self.writers and info[3] == 1 and info[4] == 1:
                 self.writing[pid] = info[5], info[6]
             elif op == 2 and pid in self.writing:
                 address, requested = self.writing.pop(pid)
@@ -192,16 +316,23 @@ class Observer:
                     # At syscall exit the writer is still stopped with its
                     # immutable slice live. Compare just the accepted prefix;
                     # never drain, hold or substitute the engine's endpoint.
-                    end = self.written + size
-                    require(size <= requested and end <= len(self.expected_stdout), "extra-stdout")
-                    with Path(f"/proc/{pid}/mem").open("rb", buffering=0) as memory:
-                        require(os.pread(memory.fileno(), size, address)
-                                == self.expected_stdout[self.written:end], "stdout-bytes")
-                    self.written = end
+                    expected = (self.mapped[pid] if pid in self.mapped
+                                else memoryview(self.expected_stdout)[self.written:])
+                    require(size <= requested and size <= len(expected), "extra-stdout")
+                    require(sample(pid, address, size) == expected[:size], "stdout-bytes")
+                    if pid in self.mapped:
+                        self.mapped[pid] = expected[size:]
+                    else:
+                        self.written += size
             sig = 0
         elif sig == signal.SIGSTOP:
+            # A child's attach stop may be delivered before its parent's
+            # fork event. There is only one audited command per trial at once.
+            if self.audited and pid not in self.audited:
+                self.audited[pid] = next(iter(self.audited.values()))
             sig = 0  # kernel attach stop for a new descendant
-        if libc.ptrace(SYSCALL if pid in self.writers else CONT, pid, 0, sig) != 0:
+        observe = pid in self.writers or pid in self.audited
+        if libc.ptrace(SYSCALL if observe else CONT, pid, 0, sig) != 0:
             # A sibling can already have taken a fatal group signal.
             require(ctypes.get_errno() == 3, "trace-continue")
 
@@ -223,7 +354,7 @@ class Observer:
             require(time.monotonic() <= end, rule)
             if predicate():
                 return
-            time.sleep(.0001 if self.writers & self.live else .001)
+            time.sleep(0 if self.audited else .0001 if self.writers & self.live else .001)
 
     def stopped(self, app, code):
         require(self.exits.get(app.pid) == code and (self.direct or app.parent in self.exits),
@@ -239,6 +370,9 @@ class Observer:
         # Cleanup after a failed assertion never counts as an observed exit.
         if self.output_file is not None:
             self.output_file.close()
+        if self.input_fd is not None:
+            os.close(self.input_fd)
+            self.input_fd = None
         for cmd in list(self.commands.values()):
             cmd.close()
         end = time.monotonic() + 5
@@ -265,7 +399,8 @@ def receive(fd, data, maximum):
 class Command:
     """One invocation. A successful live worker line is not a process exit."""
 
-    def __init__(self, observer, argv, env, *, cuts=(), clock=None, data=b"", limit=65537):
+    def __init__(self, observer, argv, env, *, cuts=(), clock=None, offer=(), audit=None,
+                 data=b"", limit=65537):
         self.observer = observer
         self.argv = argv
         self.limit = limit
@@ -274,16 +409,25 @@ class Command:
         self.pass_count = 0
         self.samples = []
         self.control = None
+        self.unread = None
         self.pending = bytearray()
         self.out, self.err = bytearray(), bytearray()
         self.out_end = self.err_end = False
         self.input = memoryview(data)
         child = None
-        if cuts or clock is not None:
+        if cuts or offer or clock is not None:
             self.control, child = socket.socketpair()
             env = {**env, CONTROL: str(child.fileno())}
             self.control.settimeout(WATCHDOG)
-            self.control.sendall(packed(dict(version=1, clockUnixMs=clock, cuts=list(cuts))))
+            arm = packed(dict(version=1, clockUnixMs=clock, cuts=list(offer or cuts)))
+            if offer:
+                require(not cuts and clock is None and child.fileno() > 2 and not audit, "release-arm")
+                # Keep a copy of the receiving endpoint. After the process
+                # exits, a silent consumer is distinguishable from no reader.
+                self.unread = child.dup()
+                self.offer = arm
+                audit = unused_arm(self.unread)
+            self.control.sendall(arm)
             self.control.setblocking(False)
         self.control_end = self.control is None
         self.begin, self.unix_ms = time.monotonic(), wall()
@@ -300,6 +444,9 @@ class Command:
         observer.commands[pid] = self
         observer.initial.add(pid)
         observer.live.add(pid)
+        if audit:
+            require(not observer.audited, "overlapping-audits")
+            observer.audited[pid] = audit
         for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             if pipe:
                 os.set_blocking(pipe.fileno(), False)
@@ -317,8 +464,16 @@ class Command:
             self.err_end = receive(self.proc.stderr.fileno(), self.err, 65536)
         if not self.control_end:
             self.control_end = receive(self.control.fileno(), self.pending,
-                                       65540 + VERIFICATION["maxTranscriptBytes"])
+                                      65540 + VERIFICATION["maxTranscriptBytes"])
+            require(not self.unread or not (self.control_end or self.pending), "release-control")
             require(not self.pending or self.cuts, "unexpected-hit")
+            if self.unread and self.proc.returncode is not None and not self.observer.audited:
+                remaining = None
+                with suppress(BlockingIOError):
+                    remaining = self.unread.recv(len(self.offer)+1, socket.MSG_DONTWAIT)
+                require(remaining == self.offer, "release-arm-consumed")
+                self.unread.close()
+                self.unread = None
 
     def hit(self, end, expected_clock=None):
         require(self.cuts, "unarmed-cut")
@@ -334,7 +489,7 @@ class Command:
         available(4 + size)
         header = decoded(self.pending[4:4+size])
         key = self.cuts[0]
-        if key["case"] == "admission-01" and key["epoch"] is None:
+        if key["boundary"] in ("admission-before-commit", "admission-committed"):
             key = {**key, "epoch": integer(header["hit"]["epoch"], "admission-epoch")}
         now = integer(header["nowUnixMs"], "cut-time", 0)
         if expected_clock is not None:
@@ -383,6 +538,6 @@ class Command:
 
     def close(self):
         self.observer.commands.pop(self.proc.pid, None)
-        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr, self.control):
+        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr, self.control, self.unread):
             if pipe:
                 pipe.close()
