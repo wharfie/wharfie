@@ -123,7 +123,10 @@ def private_codec(t, raw, answer):
 def replace(path, data):
     staging = path.with_name("substitute")
     create(staging, data)
-    staging.chmod(0o500)
+    # Change only the bytes under test. In particular, an executable
+    # descriptor would fail stage validation before reaching the decoder.
+    modes = {"descriptor.json": 0o400, "handler": 0o500}
+    staging.chmod(modes[path.name])
     os.replace(staging, path)
 
 
