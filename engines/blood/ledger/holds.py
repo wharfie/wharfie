@@ -169,11 +169,13 @@ def hot_identity(f, mode, change, wait):
                 kill(writer)
             if change == "marker":
                 (root / "marker.partial").write_bytes(b"ambiguous")
-            else:
-                assert change == "version" and (root / DB).read_bytes()[60:64] == b"\0\0\0\2"
+            elif change == "version":
+                assert (root / DB).read_bytes()[60:64] == b"\0\0\0\2"
                 with (root / DB).open("r+b") as db:
                     db.seek(63)
                     db.write(b"\1")
+            else:
+                assert change == "none" and wait
             dirty = contents(root)
             assert (DB + "-journal") in dirty
             if wait:
@@ -184,6 +186,14 @@ def hot_identity(f, mode, change, wait):
             preserved = dirty == contents(root)
             print(f"{mode}: denied SHARED={wait}, root locked={locked}, changed {change}, "
                   f"exit={p.returncode}, preserved hot directory={preserved}")
+            if change == "none":
+                result(mode, p.returncode, out, err)
+                if mode == "before-writer":
+                    f.receipt(out, True)
+                else:
+                    f.receipt(out, state="ACTIVE", epoch=2)
+                assert not locked and not preserved and (root / DB).read_bytes() == original and rows(root) == prior
+                return
             result(mode, p.returncode, out, err, "WRONG_STORE")
             assert preserved and not locked
     if change == "marker":
@@ -196,6 +206,37 @@ def hot_identity(f, mode, change, wait):
     assert (root / DB).read_bytes() == original and rows(root) == prior
     unchanged(f, root, "inspect", name="growth", error="NOT_FOUND")
     print("Removal of only the injected change permitted exact recovery of ACTIVE 2 and the prior DB")
+
+
+def reserved_wait(f, change):
+    # This time the other writer allows SHARED. Entry must unwind a failed
+    # upgrade and check the physical prefix again on the next attempt.
+    root = private(f.base / f"reserved-{change}")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    rd, wr = os.pipe()
+    with os.fdopen(rd, "rb") as trace, os.fdopen(wr, "wb") as sink, \
+            contender(f, root, "release", wr) as p, closing(sqlite3.connect(root / DB)) as db:
+        sink.close()
+        db.execute("BEGIN IMMEDIATE")
+        go(p)
+        assert await_denial(trace.fileno(), root, reserved=True)
+        directory_lock(root, held=False)
+        if change == "version":
+            with (root / DB).open("r+b") as raw:
+                raw.seek(63)
+                raw.write(b"\1")
+        if change == "marker":
+            (root / "marker.partial").touch()
+        image = contents(root)
+        db.rollback()
+        if change == "none":
+            assert finish(p, "release") == b"released 2\n"
+            assert rows(root)["authority"] == [(1, "IDLE", 2, None)]
+        else:
+            finish(p, "release", "WRONG_STORE")
+            assert contents(root) == image
+    print(f"Denied RESERVED then {change}: revalidated before release, no root flock")
 
 
 def overlap(f, op):
@@ -742,6 +783,8 @@ def main(base):
     cases += [(hot_identity, normal, mode, "version", False) for mode in entries]
     cases += [(hot_identity, normal, mode, change, True) for mode in ("opening", *entries)
               for change in ("marker", "version")]
+    cases += [(hot_identity, normal, mode, "none", True) for mode in ("opening", "preopened", "before-writer")]
+    cases += [(reserved_wait, normal, change) for change in ("none", "marker", "version")]
     cases += [(warm_index, normal, mode) for mode in ("ready", "release")]
     cases += [(overlap, normal, op) for op in ("preflight", "initialize", "open")]
     cases += [(handoff, normal, kind) for kind in ("stale-replay", "prior-receipt", "changed-input",

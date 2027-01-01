@@ -473,7 +473,7 @@ def stop_at_page_one(root, p, rd):
     return original
 
 
-def await_denial(rd, root):
+def await_denial(rd, root, *, reserved=False):
     buf = b""
     while True:
         assert select.select([rd], [], [], TIMEOUT)[0], "no read-lock evidence"
@@ -481,8 +481,9 @@ def await_denial(rd, root):
         if not data:
             return False
         *lines, buf = (buf + data).split(b"\n")
-        if any(str(root / DB).encode() in s and b"F_SETLK" in s and b"F_RDLCK" in s
-               and (b"EAGAIN" in s or b"EACCES" in s) for s in lines):
+        if any(str(root / DB).encode() in s and b"F_SETLK" in s and (b"EAGAIN" in s or b"EACCES" in s)
+               and ((b"F_WRLCK" in s and b"l_start=1073741825" in s) if reserved else b"F_RDLCK" in s)
+               for s in lines):
             return True
 
 

@@ -4,6 +4,11 @@ namespace ledger
 @repr(transparent) priv struct Stream { priv raw: u64 }
 
 pub extern service Os {
+    fn claim() -> u64 = "wf_dir_claim"
+    fn held() -> u64 = "wf_dir_held"
+    fn drop(key: u64) -> i32 = "wf_dir_drop"
+    fn ms() -> i64 = "wf_dir_ms"
+    fn wait_until(ms: i64) -> i32 = "wf_dir_wait"
     fn open(dir: i32, path: [u8], flags: i32, mode: i32, resolve: i32) -> i32 = "wf_dir_open"
     fn stat(dir: i32, path: std.ffi.CStr, flags: i32, mut dev: u64, mut ino: u64, mut mode: u32, mut uid: u32, mut links: u64) -> i32 = "wf_dir_stat"
     fn uid() -> u32 = "getuid"
@@ -144,7 +149,7 @@ priv fn membership(dir: i32) -> Members needs { Os } fails { Error } {
     Members { present, dev, ino }
 }
 
-priv fn scan(dir: i32, app: stage.Stage) -> Members needs { Os, Sql } fails { Error } {
+priv fn scan(dir: i32, app: stage.Stage) -> (Members, Vec<u8>) needs { Os, Sql } fails { Error } {
     let files = membership(dir)?
     if files.present {
         // This read-only fd is closed before SQLite can take any POSIX lock.
@@ -153,23 +158,35 @@ priv fn scan(dir: i32, app: stage.Stage) -> Members needs { Os, Sql } fails { Er
         defer { let _ = Os.close(fd) }
         let (dev, ino) = regular(fd, c"", 4096)? // AT_EMPTY_PATH
         if dev != files.dev || ino != files.ino { fail wrong() }
-        identify(fd, app)?
+        let prefix = identify(fd, app)?
         let (now_dev, now_ino) = regular(dir, c"blood.sqlite3", 256)?
         if now_dev != dev || now_ino != ino { fail wrong() }
+        return (files, move prefix)
     }
-    files
+    (files, [])
+}
+
+// A raw preflight close can drop another connection's process-owned locks.
+// Exclude even a nested operation on the same thread, before any root access.
+priv fn reserve() -> u64 needs { Os } fails { Error } {
+    let key = Os.claim()
+    if key == 0 { fail io() }
+    key
 }
 
 /// Before letting a mapper run. Even a hot journal is left untouched here.
 pub fn preflight(path: str, app: stage.Stage) -> bool needs { Os, Sql } fails { Error } {
     validate_stage(app)?
+    let key = reserve()?
+    defer { let _ = Os.drop(key) }
     let dir = lock(path)?
     defer { let _ = Os.close(dir) }
-    let files = scan(dir, app)?
+    let (files, _) = scan(dir, app)?
     files.present
 }
 
 pub struct Publication {
+    priv key: u64
     priv dir: i32
     priv file: i32
     priv path: str
@@ -188,9 +205,9 @@ priv fn private_file(dir: i32) -> i32 needs { Os } fails { Error } {
     fd
 }
 
-priv fn stage_image(dir: i32, app: stage.Stage, path: str) -> Publication needs { Os, Sql } fails { Error } {
-    let files = scan(dir, app)?
-    if files.present { return Publication { dir: dir, file: -1, path: path.clone(), fresh: false } }
+priv fn stage_image(key: u64, dir: i32, app: stage.Stage, path: str) -> Publication needs { Os, Sql } fails { Error } {
+    let (files, _) = scan(dir, app)?
+    if files.present { return Publication { key, dir, file: -1, path: path.clone(), fresh: false } }
     let bytes = empty_image(app)?
     let size = bytes.len()
     let fd = private_file(dir)?
@@ -205,7 +222,7 @@ priv fn stage_image(dir: i32, app: stage.Stage, path: str) -> Publication needs 
         let _ = Os.close(fd)
         fail io()
     }
-    Publication { dir: dir, file: fd, path: path.clone(), fresh: true }
+    Publication { key, dir, file: fd, path: path.clone(), fresh: true }
 }
 
 priv fn anonymous(fd: i32) needs { Os } fails { Error } {
@@ -216,12 +233,15 @@ priv fn anonymous(fd: i32) needs { Os } fails { Error } {
 /// Only after successful mapping. No name is visible before publish.
 pub fn initialize(path: str, app: stage.Stage, intent: Intent) -> Publication needs { Os, Sql } fails { Error } {
     check_scope(app, intent)?
-    let dir = lock(path)?
+    let key = reserve()?
+    let dir: i32 = -1
     try {
-        stage_image(dir, app, path)?
+        dir = lock(path)?
+        stage_image(key, dir, app, path)?
     } catch {
         e => {
-            let _ = Os.close(dir)
+            if dir >= 0 { let _ = Os.close(dir) }
+            let _ = Os.drop(key)
             fail e
         }
     }
@@ -229,29 +249,39 @@ pub fn initialize(path: str, app: stage.Stage, intent: Intent) -> Publication ne
 
 pub fn publish(p: Publication, app: stage.Stage) needs { Os, Sql } fails { Error } {
     validate_stage(app)?
+    if Os.held() != p.key { fail io() }
     if !p.fresh { return }
     same_root(p.dir, p.path)?
-    if scan(p.dir, app)?.present { fail wrong() }
+    let (files, _) = scan(p.dir, app)?
+    if files.present { fail wrong() }
     // The caller may have supplied another valid stage since initialize.
     // Check the actual synced image before giving it a name.
     anonymous(p.file)?
-    identify(p.file, app)?
+    let _ = identify(p.file, app)?
     // linkat never replaces. AT_SYMLINK_FOLLOW only for our own anonymous fd.
     if Os.link(AT_CWD, "/proc/self/fd/${p.file}\u{0}", p.dir, c"blood.sqlite3", 1024) != 0 ||
         Os.fsync(p.dir) != 0 { fail io() }
 }
 
 pub fn unlock(p: Publication) needs { Os } {
+    if Os.held() != p.key { return }
     if p.file >= 0 { let _ = Os.close(p.file) }
     let _ = Os.close(p.dir)
+    let _ = Os.drop(p.key)
 }
 
 pub struct Store {
+    priv key: u64
     priv db: Db
     priv path: str
     priv dev: u64
     priv ino: u64
     priv files: Members
+    priv prefix: Vec<u8>
+}
+
+priv fn owned(store: Store) needs { Sql } fails { Error } {
+    if Sql.held() != store.key { fail io() }
 }
 
 // No second database fd while SQLite holds POSIX locks: closing it could
@@ -284,27 +314,39 @@ priv fn prepare_journal(store: Store) needs { Os, Sql } fails { Error } {
     if Os.link(AT_CWD, "/proc/self/fd/$fd\u{0}", dir, c"blood.sqlite3-journal", 1024) != 0 { fail io() }
 }
 
-/// No CREATE flag on any filesystem SQLite connection. A writer can leave
-/// a hot journal after this open but before any later reader snapshot.
-pub fn open(path: str, app: stage.Stage, writable: bool) -> Store needs { Os, Sql } fails { Error } {
-    validate_stage(app)?
+// No PRAGMA, transaction, pager lock or contention wait under the root lock.
+priv fn connect(key: u64, path: str, app: stage.Stage) -> Store needs { Os, Sql } fails { Error } {
     let dir = lock(path)?
     defer { let _ = Os.close(dir) }
-    let files = scan(dir, app)?
+    let (files, prefix) = scan(dir, app)?
     if !files.present { fail missing() }
     same_root(dir, path)?
     let (dev, ino) = identity(dir)?
     // Only after the read-only scan has proved ownership. Keep the pager
     // recovery-capable, with query_only enforced for every reader.
     let db = database("$path/blood.sqlite3", WRITE + 0x01000000)? // SQLITE_OPEN_NOFOLLOW
+    Store { key, db, path: path.clone(), dev, ino, files, prefix: move prefix }
+}
+
+/// No CREATE flag on any filesystem SQLite connection. A writer can leave
+/// a hot journal after this open but before any later reader snapshot.
+pub fn open(path: str, app: stage.Stage, writable: bool) -> Store needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    let key = reserve()?
+    let store = try {
+        connect(key, path, app)?
+    } catch {
+        e => {
+            let _ = Os.drop(key)
+            fail e
+        }
+    }
     try {
-        let store = Store { db, path: path.clone(), dev, ino, files }
-        same_store(store)?
-        configure(db, app, writable)?
+        configure(store, app, writable)?
         move store
     } catch {
         e => {
-            let _ = Sql.close(db)
+            close(store)
             fail e
         }
     }
@@ -312,5 +354,5 @@ pub fn open(path: str, app: stage.Stage, writable: bool) -> Store needs { Os, Sq
 
 pub fn close(store: Store) needs { Sql } {
     // SQLite rolls an uncommitted transaction back on close.
-    let _ = Sql.close(store.db)
+    if Sql.held() == store.key && Sql.close(store.db) == 0 { let _ = Sql.drop(store.key) }
 }

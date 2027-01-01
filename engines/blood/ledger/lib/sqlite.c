@@ -12,6 +12,35 @@ sqlite3 *wf_db_open(const char *path, size_t n, int flags, int *rc) {
     return db;
 }
 
+// Public file controls and VFS method pointers. Borrow the connection's
+// actual main file; never open, dup or close another main-file descriptor.
+sqlite3_file *wf_db_file(sqlite3 *db) {
+    sqlite3_file *f = NULL;
+    int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &f);
+    return rc == SQLITE_OK && f && f->pMethods ? f : NULL;
+}
+
+int wf_db_reset(sqlite3 *db) {
+    return sqlite3_file_control(db, "main", SQLITE_FCNTL_RESET_CACHE, NULL);
+}
+
+int wf_db_moved(sqlite3 *db, int *moved) {
+    return sqlite3_file_control(db, "main", SQLITE_FCNTL_HAS_MOVED, moved);
+}
+
+int wf_db_shared(sqlite3_file *f) {
+    return f->pMethods->xLock(f, SQLITE_LOCK_SHARED);
+}
+
+int wf_db_unlock(sqlite3_file *f) {
+    return f->pMethods->xUnlock(f, SQLITE_LOCK_NONE);
+}
+
+int wf_db_read(sqlite3_file *f, void *dst, size_t n, int64_t offset) {
+    if (n > INT_MAX) return SQLITE_TOOBIG;
+    return f->pMethods->xRead(f, dst, (int)n, offset);
+}
+
 sqlite3_stmt *wf_db_prepare(sqlite3 *db, const char *sql, size_t n, int *rc) {
     sqlite3_stmt *s = NULL;
     *rc = n > INT_MAX ? SQLITE_TOOBIG : sqlite3_prepare_v2(db, sql, (int)n, &s, NULL);

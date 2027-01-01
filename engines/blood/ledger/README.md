@@ -15,8 +15,25 @@ same Blood workspace. Add the pinned SQLite amalgamation and header to the
 staged `ledger` package as in [build.sh](build.sh). See the [consumer
 manifest](probe/package.blood) for `allow_ffi` and [probe](probe/main.blood)
 for the service boundary. The caller provides `stage.Files`, `ledger.Os`
-and `ledger.Sql` in `main`. Admission also uses `std.sys.Clock`. Keep a
-single connection per process, scoped to its operation. One start uses:
+and `ledger.Sql` in `main`. Admission also uses `std.sys.Clock`.
+
+**Serialize all storage access across the process.** One non-recursive slot
+covers `preflight` until it returns, `initialize` through `unlock`, or
+`open` through `close`. The slot covers every root, including logical reads
+and time between calls on an idle handle. A second entry returns `IO`
+before opening any file. `prepare` uses no storage. Use separate processes
+for competing operations. The slot never serializes different processes.
+
+Keep a handle on its opening thread and pair each successful acquisition
+with one deferred cleanup. Stale and cross-thread calls cannot use the
+handle's generation; `close` and `unlock` on such a handle have no effect.
+Copies alias the same resource. Do not reenter through signals or callbacks,
+fork and use an inherited handle, or operate on the raw services. A separate
+SQLite library, foreign code or another fd in the same process is outside
+this guard. Even a read-only open and close of the main inode can remove
+**all** that process's POSIX locks on it. The host must exclude those accesses.
+
+One start uses:
 
 1. `app = stage.load()?` validates the independent descriptor pin, closed
    declaration, selected engine, actual executing inode and both payloads.
@@ -32,9 +49,10 @@ single connection per process, scoped to its operation. One start uses:
    `defer { ledger.close(store) }`. Capture `prior = ledger.observe(store, app)?`
    before the writer lock. `decision = ledger.begin_admission(store, app, item, prior)?`
    is **pending**. Pass the same arguments and decision to
-   `ledger.commit(store, app, item, decision)?` before replying. `abort`
-   discards a pending transaction. Never commit an aborted decision or
-   resend a write on a lost result. `flush` forces pager spill for crash tests.
+   `ledger.commit(store, app, item, decision)?` before replying. Only `commit`,
+   `abort` or the crash-test `flush` may follow while pending. `abort`
+   discards a pending transaction. Never commit an aborted decision, use
+   it with a different transaction or resend a write on a lost result.
 5. For inspect, use `open(root, app, false)` then `ledger.inspect(store, app, name)`.
    Redact `View` explicitly: `Owner.session` is a private capability and
    `admission_digest` a private equality witness. Neither belongs in public
@@ -49,8 +67,8 @@ that accept it call `stage.validate`, directly or through `check_scope`.
 `app_id` and `revision_id` are compatibility labels. A mismatch against
 the private snapshot gives `INTEGRITY` before trusting either label, even
 if the altered revision matches the database. `publish` also checks the
-synced anonymous image against the supplied stage. An invalid handoff to
-`commit` rolls back the pending decision before returning.
+synced anonymous image against the supplied stage. See [commit
+outcomes](#commit-outcomes) for the scope of a rejected handoff.
 
 The private probe takes mapped JSON directly. [#496](https://github.com/wharfie/wharfie/issues/496)
 owns the mapper process, public operator, worker supervision, attempt and timer
@@ -61,7 +79,9 @@ and external driver are test inputs only.
 ## Storage and transaction boundaries
 
 - [Root](lib/root.blood) uses blocking `flock(LOCK_EX)` on the precreated
-  owner-only 0700 directory. Reopen without symlinks and compare device and
+  owner-only 0700 directory for preflight, initialization and opening the
+  verified scope. Return the lock before any file-backed SQL, pager lock,
+  contention wait or admission barrier. Reopen without symlinks and compare device and
   inode under the lock. Enumerate from a new file description; accept only
   empty or one owned, single-link 0600 `blood.sqlite3` with its optional
   rollback journal. Unknown members, links and partial bindings fail closed.
@@ -93,13 +113,31 @@ and external driver are test inputs only.
   filesystem connection requests `CREATE`. Only a verified binding permits
   `SQLITE_OPEN_READWRITE`. Even a reader opened without a journal needs
   pager recovery if a writer dies before a later snapshot. `observe`,
-  `inspect` and `ready` require `Os` and `Sql`. Recheck the root, membership
-  and main inode before each new read transaction, including lost-result
-  readback. Set and verify `PRAGMA query_only=ON` for logical readers.
+  `inspect` and `ready` require `Os` and `Sql`. Set and verify
+  `PRAGMA query_only=ON` for logical readers.
   Preflight never opens a SQLite connection to the file, even with a hot journal.
-  Recheck the binding and DDL through SQLite, DELETE journaling, FULL sync
-  and the 1500 ms busy timeout. This assumes private storage shared by
-  cooperating processes; it does not authenticate against the owner.
+  Check binding and DDL through SQLite, DELETE journaling, the pinned FULL
+  sync default and the 1500 ms busy timeout.
+- [Entry](lib/entry.blood) covers the first configuration read, every new
+  snapshot, `BEGIN IMMEDIATE` and ambiguous-commit readback. With no active
+  transaction, turn off SQLite's internal busy wait and discard cached pager
+  pages using `SQLITE_FCNTL_RESET_CACHE`. Borrow the main `sqlite3_file`
+  via `SQLITE_FCNTL_FILE_POINTER`. Take its Unix VFS `xLock(SHARED)`.
+  **After the grant**, re-enumerate the directory, compare the root and
+  main inode, check `SQLITE_FCNTL_HAS_MOVED`, and use `xRead` on that same
+  file to recheck the [stable prefix](#why-identify-the-stable-prefix) and
+  base tail. No journal access or recovery is needed for these reads.
+  Hand the still-locked file to the pager. `BEGIN` alone is deferred:
+  force a main read and require READ, or use `BEGIN IMMEDIATE` and require
+  WRITE. On success the pager owns release. Restore the busy timeout only
+  in the active transaction, including for COMMIT. A denied SHARED or
+  RESERVED attempt gives up any transaction and borrowed lock, waits
+  outside both locks and retries the entire entry under a monotonic
+  1500 ms budget. No transition or COMMIT is retried by that loop.
+  These guarantees depend on the pinned Unix VFS, local SQLite locking
+  and cooperating owners. SHARED excludes a conflicting main-file write.
+  It cannot stop an owner ignoring locks, replacing files or changing
+  directory entries after validation.
 - [Transactions](lib/transactions.blood) recheck root and database identity
   across `BEGIN IMMEDIATE`. Resolve an existing name first: exact canonical
   request replays the current checked projection; a different request conflicts.
@@ -136,8 +174,9 @@ and external driver are test inputs only.
   This deliberately checks the entire small proof store.
 
 SQL, decisions and recovery policy are Blood code. [sqlite.c](lib/sqlite.c)
-adapts SQLite pointers, buffers and a scoped rollback notification;
-[linux.c](lib/linux.c) adapts Linux calls and structures. The test-only
+adapts SQLite pointers, VFS methods, buffers and a scoped rollback notification;
+[linux.c](lib/linux.c) adapts Linux calls, the atomic process slot and thread
+storage. The test-only
 [gate.c](probe/gate.c) wraps `poll` and forwards the Unix VFS write calls,
 reporting only fd, offset and counts after success. The driver interprets
 the pages and decides where to stop.
@@ -145,6 +184,21 @@ the pages and decides where to stop.
 ### Commit outcomes
 
 The ledger owns its SQLite connection and rollback hook exclusively.
+`begin_admission` leaves a named **inner** savepoint in the pending writer.
+Its name binds fresh random bytes to the canonical request, scope, run,
+immutable seal, replay flag and complete returned view. Only the hex digest
+enters SQL. `commit` checks stage, scope, live writer, directory and binding,
+then releases that exact savepoint before attempting the outer COMMIT.
+Even two identical replays have distinct handoffs. An unchanged copy for
+the same transaction is equivalent. This adds no durable field.
+
+If a handoff fails **before COMMIT on the current live handle**, `commit`
+requests rollback of that handle's pending transaction before returning.
+A stale decision used during a new writer therefore aborts the new writer.
+There is no rollback of a different handle, a prior commit or a transaction
+whose COMMIT outcome is unknown. As with any storage failure, close on
+error; do not infer rollback from an error reply or retry a mutation blindly.
+
 Around the file-backed `COMMIT` step, the C adapter reports the step result
 and whether SQLite invoked its rollback hook. Blood checks both, the
 transaction state, autocommit and statement finalization.
@@ -263,6 +317,21 @@ growing COMMIT and writer death. A new foreign member must leave the
 entire hot directory untouched on each of `observe`, `inspect` and `ready`.
 Remove that member and require byte-exact recovery.
 
+The next controls keep separate unqueried and warm handles open before
+the writer starts, plus a fresh inspect during the write. Change byte 63
+in place after death or introduce a marker or version change **between**
+a traced, denied SHARED attempt and `SIGKILL`. Require `WRONG_STORE` with
+all bytes, names, inodes and mtimes intact. Undo only that change and
+recover the prior database and ACTIVE session. Clean controls must recover
+across the same wait. A separate writer allows SHARED and denies RESERVED.
+After a successful snapshot, repeat the one-byte `eligible` damage on the
+same `ready` and `release` handles. Both must refuse without changing
+authority. [The misuse probe](probe/misuse.blood) also tries nested storage
+entry while another process checks the pending writer's actual RESERVED
+byte. It submits an aborted replay, a different retained receipt, changed
+input and altered reply fields, requiring rollback before a new snapshot
+on the same connection.
+
 ### Regression evidence on pinned SQLite
 
 - [First failing PR run](https://github.com/wharfie/wharfie/actions/runs/53185635612/job/164699127166)
@@ -336,3 +405,13 @@ Remove that member and require byte-exact recovery.
   closed. The suite also checks a competing acquisition at the same epoch,
   a release before the acquisition reply, direct takeover after a hidden
   drain rollback and an incompatible version on a hot image.
+- [Review hold](https://github.com/wharfie/wharfie/pull/526#issuecomment-8290843781):
+  [PR](https://github.com/wharfie/wharfie/actions/runs/53199975826/job/164744655953)
+  and [push](https://github.com/wharfie/wharfie/actions/runs/53199971499/job/164744641866)
+  at `42ec2ca3` passed the previous 73 controls on library `97deaaf3` and
+  failed all 33 additions. All 23 interrupted growth cases changed the
+  hot directory, including writers that eventually returned `WRONG_STORE`.
+  The new opener held the root lock during contention. Both warm index
+  consumers succeeded and release cleared ACTIVE 2. Nested `preflight`,
+  `initialize` and `open` each dropped RESERVED. All five invalid handoffs
+  succeeded, four committing a new admission.
