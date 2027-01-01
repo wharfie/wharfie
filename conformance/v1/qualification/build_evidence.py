@@ -7,8 +7,9 @@ import shutil
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from compare import matches, require
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from compare import Rejected, matches, number, require
 from plan import encode, prepare, sha
 
 
@@ -60,15 +61,18 @@ def blood_tools(host, blood):
 
 
 def durations(path):
-    both = dict(coldNs={}, warmNs={})
-    for line in path.read_text().splitlines():
-        phase, step, elapsed = line.split()
-        times = both[phase + "Ns"]
-        require(step not in times and int(elapsed) > 0, "build-time")
-        times[step] = int(elapsed)
-    for times in both.values():
-        require(times.keys() == {"handlers", "rustTest", "rustRelease", "fixture", "blood"}, "build-steps")
+    lines = iter(path.read_text().splitlines())
+    both = {}
+    for phase in ("cold", "warm"):
+        times = {}
+        for step in ("handlers", "rustTest", "rustRelease", "fixture", "blood"):
+            row = next(lines, "").split()
+            require(len(row) == 3 and row[:2] == [phase, step], "build-steps")
+            times[step] = number(row[2])
+            require(times[step] > 0, "build-time")
         times["total"] = sum(times.values())
+        both[phase + "Ns"] = times
+    require(next(lines, None) is None, "build-steps")
     return both
 
 
@@ -85,9 +89,10 @@ def main(root, action):
     require(action == "finish" and record.read_bytes() == rust, "changed-tools")
     work = root / ".work"
     (root / "blood/toolchain.json").write_bytes(blood_tools(host, work / "blood"))
+    settings = {"\tbuild\t" + s for s in ("CGO_ENABLED=0", "GOARCH=amd64", "GOOS=linux")}
     for name in names:
         info = output("go", "version", "-m", root / "handlers" / name).splitlines()
-        require(info[0].split()[-1] == host["go"] and "\tbuild\tCGO_ENABLED=0" in info, "go-handler")
+        require(info[0].split()[-1] == host["go"] and settings <= set(info), "go-handler")
     files = [root / "fixture-steady-file", *(root / "handlers").iterdir(),
              *(root / "rust").iterdir(), *(root / "blood").iterdir()]
     hashes = {str(p.relative_to(root)): digest(p) for p in files}
@@ -99,4 +104,9 @@ def main(root, action):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2])
+    try:
+        main(Path(sys.argv[1]), sys.argv[2])
+    except Rejected as error:
+        sys.exit(f"build evidence: {error}")
+    except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+        sys.exit("build evidence: input-error")

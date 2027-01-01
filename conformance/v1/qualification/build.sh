@@ -65,6 +65,24 @@ build_handlers() {
   done
 }
 
+check_blood_probe() {
+  # Every unit has a package directory named probe. Only unit-probe
+  # combines the offline entry, stage vectors and physical ledger overlay.
+  local unit=$blood/unit-probe mode file
+  for file in main.blood package.blood; do
+    cmp "engines/blood/portable/probe/$file" "$unit/probe/$file"
+  done
+  cmp engines/blood/stage/probe/rows.blood "$unit/probe/rows.blood"
+  for file in damage.blood physical.blood; do
+    cmp "engines/blood/portable/probe-ledger/$file" "$unit/lib/$file"
+  done
+  grep -qF -- '-DSQLITE_ENABLE_DBPAGE_VTAB=1' "$unit/lib/package.blood"
+  for mode in release test reader verifier; do
+    unit=$blood/unit-$mode
+    [[ ! -e $unit/probe/rows.blood && ! -e $unit/lib/damage.blood && ! -e $unit/lib/physical.blood ]]
+  done
+}
+
 warm_blood() {
   # Repeat the five traced compiler calls against the original staged units.
   # The locked wrapper still checks the installation and disables object reuse.
@@ -123,6 +141,7 @@ for pass in cold warm; do
     mkdir "$outputs"
     measure blood warm_blood
   fi
+  check_blood_probe
   for mode in test release reader verifier probe; do
     retain "$outputs/$mode" "blood/$mode"
   done
