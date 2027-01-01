@@ -1,10 +1,11 @@
 """Rejections, real admission deaths and whole-decision order controls."""
 from copy import deepcopy
+import fcntl
 import os
 
 from contract import MIB, SCHEDULES, SUITE, TRIALS, WATCHDOG, canonical, measured, require, same, sha
 from oracle import current, document
-from processes import Command, unresolved
+from processes import Command, EntryAudit, thread_group, unresolved
 from trial import HISTORY, auth, contents, create, fresh, layout
 
 
@@ -115,7 +116,7 @@ def private_codec(t, raw, answer):
     t.binding.setdefault("canonical", []).append(dict(
         inputSha256=sha(raw), inputBytes=len(raw), exit=expected[0],
         stdoutBytes=len(expected[1]), stdoutSha256=sha(expected[1])))
-    t.note("canonical", bytes=len(raw), exit=expected[0])
+    t.mark("canonical", bytes=len(raw), exit=expected[0])
 
 
 def replace(path, data):
@@ -145,7 +146,7 @@ def stage_checks(config):
         require([app.argv[1:] for app in t.observer.cli] == [["ctl", "", "--"]]
                 and not any(t.root.iterdir()), "cli-launch")
         t.check()
-        t.note("ordinary-argv", exit=7)
+        t.mark("ordinary-argv", exit=7)
         yield t.trace()
 
 
@@ -153,7 +154,6 @@ def inspect_stage(t, raw, code, reason):
     config = t.build
     handler = t.stage / "handler"
     before = t.check(), contents(t.root), contents(t.witness)
-    ordered = t.trial in SCHEDULES["probes"]["descriptor-01"]["contract"]
     try:
         if raw is None:
             replace(handler, handler.read_bytes() + b"\0")
@@ -162,19 +162,23 @@ def inspect_stage(t, raw, code, reason):
                 changed["payloads"]["handler"] = measured(handler)
             raw = canonical(changed)
             require((sha(raw) != config.descriptor_hash) == (t.trial == "stale-pin"), "tamper-setup")
+            action = "retain-pin" if t.trial == "stale-pin" else "replace-handler"
         else:
             t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = sha(raw)
+            action = "pin-original" if t.trial == "valid" else "pin-mutant"
+            if t.case == "codec-01":
+                action = "pin-literal"
         replace(t.descriptor, raw)
-        if ordered:
-            t.mark("pin-mutant")
+        t.mark(action)
         t.binding.setdefault("declarations", []).append(dict(
             bytes=len(raw), sha256=sha(raw), pin=t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"],
             handler=measured(handler)))
         count = len(t.observer.execs)
-        cmd = t.command("inspect")
+        # Only a valid stage can reach the lookup that returns NOT_FOUND.
+        audit = None if code == 3 else unresolved(t.root, rule="descriptor-store")
+        cmd = t.command("inspect", audit=audit)
         t.finish(cmd, expected=code, error=reason)
-        if ordered:
-            t.mark("inspect")
+        t.mark("inspect")
         require(t.observer.execs[count:] == [cmd.proc.pid] and not any(t.root.iterdir()),
                 "rejected-stage-mutation")
         t.history.physical(t.observer, [])
@@ -185,8 +189,8 @@ def inspect_stage(t, raw, code, reason):
         if code == 6:
             replace(handler, config.handler.read_bytes())
     require((t.check(), contents(t.root), contents(t.witness)) == before, "stage-effects")
-    if ordered:
-        t.mark("check-unchanged")
+    t.mark("check-unchanged")
+    if t.trial in SCHEDULES["probes"]["descriptor-01"]["contract"]:
         same(t.actions, SCHEDULES["probes"]["descriptor-01"]["actions"], "descriptor-order")
 
 
@@ -197,7 +201,7 @@ def usage_checks(config):
             before = t.check(), contents(t.root), contents(t.witness)
             tokens = dict(N=t.ids.name, P=str(t.path))
             t.call("usage", argv=[tokens.get(a, a) for a in args], expected=2, error=probes["refusal"],
-                   audit=unresolved(t.descriptor, t.root, "usage-resolution"))
+                   audit=unresolved(t.descriptor, t.root, rule="usage-resolution"))
             t.mark("invoke", exit=2)
             require((t.check(), contents(t.root), contents(t.witness)) == before
                     and not t.observer.cli, "usage-mutation")
@@ -265,12 +269,45 @@ def race(t, conflict, *, peer_first=None):
     t.mark("inspect-ready")
 
 
+def root_exclusive(info, pid, args):
+    return (args[1] == fcntl.LOCK_EX and
+            os.path.samestat(info, os.stat(f"/proc/{pid}/fd/{args[0]}")))
+
+
+def healthy_layout(t):
+    """Observe publication and admission separately on one unarmed first use."""
+    with fresh(t.build, t.case, t.trial) as reference:
+        root = reference.root
+        info = root.stat()
+        owner = published = None
+        close, flock = 3, 73  # Linux x86_64
+
+        def check(pid, number, args):
+            nonlocal owner, published
+            if published is not None:
+                return
+            if owner is None:
+                if number == flock and root_exclusive(info, pid, args):
+                    owner = thread_group(pid), args[0]
+            elif (args[0] == owner[1] and (number == close or args[1] == fcntl.LOCK_UN)
+                  and thread_group(pid) == owner[0]):
+                # Both engines must finish publishing before releasing the
+                # root lock. Admission itself may legitimately add members.
+                require(os.path.samestat(info, os.stat(f"/proc/{pid}/fd/{args[0]}")), "root-lock")
+                published = layout(contents(root))
+
+        reference.check()
+        reference.write("A")
+        reference.admitted(reference.call("start", audit=EntryAudit((close, flock), check)))
+        reference.inspect()
+        admitted = layout(contents(root))
+        require(published and admitted, "empty-publication")
+        return published, admitted
+
+
 def admission(t, after, root):
     if root:
-        with fresh(t.build, t.case, t.trial) as reference:
-            reference.admit()
-            membership = layout(contents(reference.root))
-            require(membership, "empty-publication")
+        membership, admitted = healthy_layout(t)
     t.write("A", record=False)
     cut = ("root-before-publication", "root-published")[after] if root else (
         "admission-before-commit", "admission-committed")[after]
@@ -280,6 +317,12 @@ def admission(t, after, root):
     same(epoch, None if root else 1, "first-admission-epoch")
     require(not cmd.out and not cmd.err, "premature-reply")
     t.mark("start-to-cut")
+    if root and after:
+        # A reader or the next matching start could hide a second store.
+        # Compare the actual paused publication before either can run.
+        published = contents(t.root)
+        require(layout(published) == membership, "publication-membership")
+        t.note("publication-membership", members=len(published))
     cmd.kill()
     t.finish(cmd, expected=-9)
     t.observer.mapped_by(cmd, t.path)
@@ -295,11 +338,12 @@ def admission(t, after, root):
         t.conflict()
     else:
         files = contents(t.root)
+        if root and after:
+            require(files == published, "publication-changed")
         snapshot = t.snapshot()
         require(snapshot["store"] in (None, t.history.store), "admission-store")
         if root:
             same(snapshot["store"], t.history.store if after else None, "root-published")
-            require(not after or files, "empty-publication")
         same(snapshot, dict(store=snapshot["store"], observationVersion=1, authority=None,
                             runs=[], work=[], holds=[]), "admission-rollback")
         t.call("inspect", expected=3, error="NOT_FOUND")
@@ -311,7 +355,7 @@ def admission(t, after, root):
             t.select_other()
         t.admitted(t.call("start"))
         if root:
-            require(layout(contents(t.root)) == membership, "publication-membership")
+            require(layout(contents(t.root)) == admitted, "publication-membership")
         t.mark("start" if root else "start-Q")
         if not root:
             t.replay("replay-Q")

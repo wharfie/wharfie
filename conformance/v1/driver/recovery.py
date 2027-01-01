@@ -1,4 +1,5 @@
 """Fresh roots for interrupted transactions and stale, still-live owners."""
+from contextlib import closing, nullcontext
 import os
 import signal
 import time
@@ -6,16 +7,32 @@ import time
 from boundaries import replace
 from contract import SCHEDULES, TRIALS, WATCHDOG, canonical, require, same
 from processes import until, wall
-from schedules import blocked, waiting
+from schedules import Transcripts, blocked, waiting
 from trial import HISTORY, NEGATIVE, auth, contents, fresh
+
+
+def prepared_exit(t, pid, end):
+    # Keep pumping through the guard's own EOF/exit; worker stream EOF
+    # need not be the last event. Never grant a second watchdog after stop.
+    t.observer.wait(lambda: pid in t.observer.exits and not t.observer.live
+                    and not os.path.exists(f"/proc/{pid}"),
+                    end, "prepared-guard-exit")
+    require(not t.observer.apps, "initialization-before-release")
 
 
 def preparation(t, change):
     t.admit()
+    ready = t.stable()
+    journals = contents(t.witness)
     worker = t.acquire(cuts=[t.cut("prepared", t.epoch + 1)])
     t.hit(worker)
     guard = t.observer.prepared(worker)
-    t.inspect()
+    # The first post-ACK read might already include an illicit claim.
+    # Only acquisition may distinguish this cut from the offline receipt.
+    prepared = t.snapshot()
+    same(prepared, dict(ready, authority=prepared["authority"]), "preparation-ready")
+    t.check(t.authority, HISTORY[:1], [t.admission], snapshot=prepared)
+    t.inspect(before=prepared)
     require(t.observer.prepared(worker) == guard, "prepared-guard")
     if change:
         handler = t.stage / "handler"
@@ -23,6 +40,7 @@ def preparation(t, change):
         replace(handler, original + b"\0")
         t.mark("substitute-handler")
         try:
+            end = until()
             worker.resume()
             t.stop(worker, 6, "INTEGRITY")
             t.mark("integrity-exit")
@@ -30,12 +48,14 @@ def preparation(t, change):
             replace(handler, original)
         t.mark("restore-handler")
     else:
+        end = until()
         worker.resume(inject="IO")
         t.mark("fail-prepare")
         t.stop(worker, 6, "IO")
         t.mark("io-exit")
-    require(guard in t.observer.exits, "prepared-guard-exit")
-    t.inspect()
+    prepared_exit(t, guard, end)
+    same(t.inspect(), prepared, "preparation-ready")
+    require(contents(t.witness) == journals, "preparation-journal")
     t.mark("inspect-ready", exit=6)
 
 
@@ -44,11 +64,12 @@ def claimed(t):
     old = t.epoch + 1
     worker = t.acquire(cuts=[t.cut("claimed", old, t.ids.attempt(0))])
     t.hit(worker)
-    t.observer.prepared(worker)
+    guard = t.observer.prepared(worker)
     t.check(t.authority, HISTORY[:2], [t.admission, old])
     t.mark("after-claim")
+    end = until()
     t.kill(worker)
-    t.observer.wait(lambda: not t.observer.live, until())
+    prepared_exit(t, guard, end)
     t.inspect()
     t.mark("inspect-claimed")
     new = old + 1
@@ -56,13 +77,14 @@ def claimed(t):
     worker = t.acquire(takeover=True, clock=clock, cuts=[
         t.cut("prepared", new), t.cut("wait-committed", new, t.ids.attempt(0, 2))])
     t.hit(worker, clock=clock)
-    t.observer.prepared(worker)
+    successor = t.observer.prepared(worker)
     prefix = HISTORY[:2] + ["ABANDONED"]
     t.check(t.authority, prefix, [t.admission, old, new])
     t.inspect()
     t.mark("check-requeue")
     worker.resume(clock)
     t.hit(worker, clock=clock)
+    require(len(t.observer.apps) == 1 and t.observer.apps[0].parent == successor, "prepared-guard")
     t.check(t.authority, prefix + HISTORY[1:4], [t.admission, old]+[new]*4, [0])
     t.inspect()
     t.mark("wait-committed")
@@ -105,22 +127,24 @@ def lost_delivery(t, boundary):
     require(not (t.witness / "entries").stat().st_size, "entry-before-delivery")
     if boundary == "started":
         require(not t.observer.apps, "initialization-before-release")
-        t.observer.prepared(worker)
+        guard = t.observer.prepared(worker)
     else:
         expected = b"\0\0" if boundary == "mid-header" else b""
         t.observer.wait(lambda: (t.witness / "header").stat().st_size == 1, until(), "held-reader")
         t.observer.delivery(expected)
     t.mark(t.trial)
+    end = time.monotonic()+5
     t.kill(worker)
-    if boundary != "started":
+    if boundary == "started":
+        prepared_exit(t, guard, end)
+    else:
         app, = t.observer.apps
         require(app.pid in t.observer.live and app.parent in t.observer.live
                 and os.getpgid(app.pid) == app.group == app.pid, "partial-group")
         t.observer.delivery(expected)
         os.killpg(app.group, signal.SIGKILL)
         t.mark("kill-group")
-    t.observer.wait(lambda: not t.observer.live, time.monotonic()+5, "guard-watchdog")
-    if boundary != "started":
+        t.observer.wait(lambda: not t.observer.live, time.monotonic()+5, "guard-watchdog")
         t.observer.delivery(expected, final=True)
         t.note("delivery", bytes=len(expected), ownerReaped=True, groupReaped=True)
     t.mark("confirm-exit")
@@ -148,7 +172,7 @@ def refuse_stale(t, action):
     t.mark("inspect-held" if held else "inspect-ready")
 
 
-def held(t, boundaries=(), *, helper=False, clock=None):
+def held(t, boundaries=(), *, helper=False, clock=None, audit=None):
     t.admit()
     if t.case == "drain-01":
         refuse_stale(t, "takeover-idle")
@@ -158,7 +182,8 @@ def held(t, boundaries=(), *, helper=False, clock=None):
         (t.witness / "spawn-helper").touch(0o600)
         t.mark("spawn-helper")
     epoch = t.epoch + 1
-    old = t.acquire(cuts=[t.cut(b, epoch, t.ids.attempt(0)) for b in boundaries], clock=clock)
+    old = t.acquire(cuts=[t.cut(b, epoch, t.ids.attempt(0)) for b in boundaries],
+                    clock=clock, audit=audit)
     ready = t.witness / ("helper-ready" if helper else "synced")
     t.observer.wait(lambda: ready.stat().st_size > 0, until(), "entry-ack")
     t.check(t.authority, NEGATIVE[:3], [t.admission, epoch, epoch], [0], held=True)
@@ -178,11 +203,17 @@ def remove_gate(t):
     t.mark("remove-gate")
 
 
-def finish_app(t, app):
+def finish_app(t, app, files=None):
     remove_gate(t)
     t.observer.wait(lambda: app.parent in t.observer.exits, until())
     t.interruption = "guard-finished"
-    t.history.physical(t.observer, [0])
+    raw = t.history.physical(t.observer, [0])
+    if files is not None:
+        files.match(app, raw, retained="guard-evidence")
+        separate = t.build.schema == "rust-portable-1"
+        if separate:
+            files.rust_exit(app)
+        t.note("guard-evidence", transcript=True, separateExitFacts=separate)
     for child in t.observer.helpers:
         require(t.observer.exits.get(child.pid) == 0 and
                 t.observer.exit_times[child.pid] <= t.observer.exit_times[app.pid], "helper-exit")
@@ -193,33 +224,24 @@ def guard(t):
     helper = t.trial != "owner-finish"
     withheld = t.trial.endswith("-unconfirmed")
     live = t.trial.startswith("live-")
-    worker, app = held(t, ["withhold-exit"] if withheld else [], helper=helper)
-    if withheld:
-        t.hit(worker)
-        t.mark("withhold-exit")
-        if live:
-            worker.resume()
-    if not live:
-        t.kill(worker)
-        require(app.parent in t.observer.live and app.pid in t.observer.live, "guard-survival")
     stuck = helper and not withheld
-    if stuck:
-        child, = t.observer.helpers
-        # Trusted guard creation precedes release; app exec follows it.
-        # Use opposite endpoints for the two bounds, never a grace margin.
-        first = t.observer.fork_times[app.parent]
-        last = app.at
-        require(worker.ack <= first <= last and last-first < 5, "release-bracket")
-        t.observer.wait(lambda: app.parent in t.observer.exits, first+65, "group-watchdog")
-        for p in (app, child):
-            require(last+60 <= t.observer.exit_times[p.pid] <= first+65, "exercise-watchdog")
-            t.observer.stopped(p, -9)
-        t.mark("watchdog", elapsedMs=int((t.observer.exit_times[app.pid]-last)*1000),
-               releaseBracketUs=int((last-first)*1e6)+1,
-               reapedByMs=int((t.observer.exit_times[app.parent]-first)*1000)+1)
-        t.mark("confirm-exit")
-    else:
-        finish_app(t, app)
+    retained = not live and not stuck
+    with (closing(Transcripts(t)) if retained else nullcontext()) as files:
+        worker, app = held(t, ["withhold-exit"] if withheld else [], helper=helper, audit=files)
+        if withheld:
+            t.hit(worker)
+            t.mark("withhold-exit")
+            if live:
+                worker.resume()
+        if not live:
+            t.kill(worker)
+            require(app.parent in t.observer.live and app.pid in t.observer.live, "guard-survival")
+        if stuck:
+            child, = t.observer.helpers
+            t.mark("watchdog", **t.observer.watchdog(worker, app, child, t.note))
+            t.mark("confirm-exit")
+        else:
+            finish_app(t, app, files)
     if not live:
         t.inspect(killed=stuck)
         t.mark("inspect-abandoned")
@@ -323,6 +345,25 @@ def interrupted_drain(t):
     watch_blocked(t, worker)
 
 
+def release_winner(t, worker, due):
+    # The closed takeover-acquired hit is the pre-pass barrier, not a
+    # decision report. The real scheduler must fail a skipped first turn.
+    # Check its externally observable consequences independently at exec.
+    t.history.eligible = due+1
+    released = time.monotonic()
+    worker.resume(due+1)
+    t.mark("release-winner")
+    t.observer.wait(lambda: len(t.observer.apps) >= 2, worker.begin+WATCHDOG, "dispatch-watchdog")
+    launched = t.observer.apps[1]
+    require(worker.ack <= released <= t.observer.releases[launched.pid] <= launched.at
+            < worker.begin + t.ids.delay/1000, "original-dispatch")
+    prefix = t.history.prefix
+    same([e["type"] for e in prefix], HISTORY[:7], "takeover-dispatch")
+    same([[e["epoch"], e["observedAtUnixMs"]] for e in prefix[4:]],
+         [[worker.epoch, due+1]]*3, "takeover-clock")
+    t.note("takeover-dispatch", head=len(prefix), execAfterInvokeUs=int((launched.at-worker.begin)*1e6))
+
+
 def fire_cut(t, *, after, live):
     t.admit()
     epoch = t.epoch + 1
@@ -371,18 +412,22 @@ def fire_cut(t, *, after, live):
         t.mark("resume-takeover")
         worker = t.receipt(contender, "ack-takeover")
     else:
+        if live:
+            journals = contents(t.witness)
         cuts = [t.cut("takeover-acquired", new)] if live else []
         worker = t.acquire(takeover=True, cuts=cuts, clock=due+1)
     if live:
         if not after:
             t.mark("ack-winner")
+            require(worker.control_ms is None or worker.receipt_ms <= worker.control_ms,
+                    "takeover-before-ack")
             t.hit(worker, clock=due+1, end=worker.begin+WATCHDOG)
             t.mark("pause-winner")
             # Only the authority changes. E must see the original head
             # when it loses, not an already consumed timer.
             unchanged = t.inspect(before=waiting(t, epoch))
             same(unchanged, dict(snap, authority=unchanged["authority"]), "takeover-wait")
-            journals = contents(t.witness)
+            require(contents(t.witness) == journals, "takeover-journal")
         else:
             t.observe()
         require(old.proc.returncode is None, "stale-owner-alive")
@@ -393,16 +438,9 @@ def fire_cut(t, *, after, live):
         if not after:
             same(t.inspect(), unchanged, "loser-mutation")
             require(contents(t.witness) == journals and worker.proc.returncode is None and
-                    not worker.err and worker.out == worker.line, "loser-journal")
+                     not worker.err and worker.out == worker.line, "loser-journal")
             t.mark("check-wait", head=4, epoch=new, entries=1)
-            t.history.eligible = due+1
-            worker.resume(due+1)
-            t.mark("release-winner")
-            t.observer.wait(lambda: len(t.observer.apps) >= 2, worker.begin+WATCHDOG,
-                            "dispatch-watchdog")
-            launched = t.observer.apps[1]
-            require(worker.ack <= launched.at < worker.begin + t.ids.delay/1000, "original-dispatch")
-            t.note("takeover-dispatch", execAfterInvokeUs=int((launched.at-worker.begin)*1e6))
+            release_winner(t, worker, due)
     if count in (6, 7):
         prefix = prefix + ["ABANDONED"]
         epochs.append(new)

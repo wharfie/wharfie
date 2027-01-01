@@ -1,23 +1,26 @@
 """Concrete first-proof orders. Every cut is a real live-process boundary."""
+from contextlib import closing
 import os
+from pathlib import Path
 import signal
 import socket
+import stat
 import time
 
-from contract import (MANIFEST, VERIFICATION, WATCHDOG, canonical, frames, integer, measured,
-                      packed, require, same, sha)
-from processes import Command, until, wall
+from contract import (MANIFEST, VERIFICATION, WATCHDOG, Violation, canonical, decoded, frames,
+                      integer, measured, packed, require, same, sha)
+from processes import Command, EntryAudit, thread_group, until, wall
 from trial import HISTORY, NEGATIVE, contents, sync_dir
 
 OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
 
 
 def correlate():
-    """Lower/upper bounds on realtime minus monotonic, in milliseconds."""
+    """Lower/upper bounds on realtime minus monotonic, in nanoseconds."""
     lower = time.monotonic_ns()
     reading = time.time_ns()
     upper = time.monotonic_ns()
-    return (reading-upper)/1e6, (reading-lower)/1e6
+    return reading-upper, reading-lower
 
 
 def dispatch(trial, delay, earliest_due, latest_due, invoked, ack, executed):
@@ -51,12 +54,13 @@ def decisions(trial, samples, due, *, deferred=False):
         last = at
 
 
-def check_samples(t, worker, header, due, *, deferred=False):
+def check_samples(t, worker, header, due, *, deferred=False, received=None):
     samples = worker.samples
     require(header["timerId"] == t.ids.timer, "poll-identity")
     decisions(t.trial, samples, due, deferred=deferred)
     if t.trial not in OFFSETS:
-        require(worker.unix_ms <= samples[0][0] <= samples[-1][0] <= wall(), "poll-bracket")
+        require(received is not None and worker.unix_ms <= samples[0][0] <= samples[-1][0] <= received,
+                "poll-bracket")
     require(header["nowUnixMs"] == samples[-1][0], "poll-sample")
     t.note("decisions", samples=samples)
 
@@ -70,7 +74,101 @@ def completion(t, epoch, snapshot=None):
                    [0, 2], snapshot=snapshot)
 
 
-def capture(t, worker, end):
+class Transcripts(EntryAudit):
+    """Pin guard-written files, even if cleanup wins the race with inspect."""
+
+    def __init__(self, t):
+        self.root = t.root.resolve(strict=True)
+        self.observer = t.observer
+        self.scratch = None
+        self.files = {}
+        self.written = {}
+        # Linux x86_64 write, pwrite64, writev, pwritev, pwritev2.
+        super().__init__((1, 18, 20, 296, 328), self.writing)
+
+    def writing(self, pid, number, args):
+        if not self.observer or self.observer.caller(pid) == pid:
+            return
+        if self.scratch is None and self.observer.apps:
+            # The witness must write its initializer while the group is live.
+            # Pin the actual cwd before a rename could look like removal.
+            app = self.observer.apps[0]
+            self.scratch = os.open(f"/proc/{app.pid}/cwd", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+            require(os.path.samestat(app.scratch.lstat(), os.fstat(self.scratch)), "scratch-source")
+        source = Path(f"/proc/{pid}/fd/{args[0]}")
+        info = source.stat()
+        if not stat.S_ISREG(info.st_mode) or not source.readlink().is_relative_to(self.root):
+            return
+        owner = thread_group(pid)
+        if owner == self.observer.caller(pid) or any(app.pid == owner for app in self.observer.apps):
+            return
+        key = owner, info.st_dev, info.st_ino
+        if key not in self.files:
+            require(len(self.files) < 128, "transcript-files")
+            fd = self.files[key] = os.open(source, os.O_PATH | os.O_CLOEXEC)
+            require(os.path.samestat(info, os.fstat(fd)), "transcript-inode")
+            self.written[key] = 0
+
+        def accepted(size):
+            if size > 0:
+                self.written[key] += size
+
+        require(pid not in self.observer.io_stops, "transcript-write")
+        self.observer.io_stops[pid] = accepted
+
+    def candidates(self, app, minimum, maximum):
+        for key, fd in self.files.items():
+            size = os.fstat(fd).st_size
+            if key[0] != app.parent or not minimum <= size <= maximum or self.written[key] < size:
+                continue
+            with open(f"/proc/self/fd/{fd}", "rb", buffering=0) as stream:
+                data = stream.read(size+1)
+            require(len(data) == size, "transcript-size")
+            yield fd, data
+
+    def retained(self, fd, rule):
+        info = os.fstat(fd)
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        require(info.st_nlink and path.is_relative_to(self.root) and
+                os.path.samestat(info, path.lstat()) and not info.st_mode & 0o077, rule)
+
+    def match(self, app, raw, *, retained=None):
+        # A separately retained settlement may contain exactly the same
+        # bytes. Only a file written by this launch's guard can be the source.
+        require(0 < len(raw) <= VERIFICATION["maxTranscriptBytes"], "transcript-size")
+        matches = [fd for fd, data in self.candidates(app, len(raw), len(raw)) if data == raw]
+        require(len(matches) == 1, retained or "transcript-source")
+        fd, = matches
+        require(not os.fstat(fd).st_mode & 0o077, "transcript-private")
+        if retained:
+            self.retained(fd, retained)
+        return fd
+
+    def rust_exit(self, app):
+        # rust-portable-1 writes these facts separately from the frames.
+        # Match their value, not the engine's spelling of the private path.
+        facts = canonical(dict(leaderExitCode=0, stdoutEnded=True, groupExited=True))
+        for fd, data in self.candidates(app, 1, 4096):
+            try:
+                value = decoded(data)
+            except Violation:
+                continue
+            if canonical(value) == facts:
+                self.retained(fd, "guard-exit-evidence")
+                return
+        raise Violation("guard-exit-evidence")
+
+    def close(self):
+        self.observer = None
+        if self.scratch is not None:
+            os.close(self.scratch)
+            self.scratch = None
+        for fd in self.files.values():
+            os.close(fd)
+        self.files.clear()
+
+
+def capture(t, worker, end, files):
     header, raw = t.hit(worker, end=end)
     try:
         require(header["hit"]["boundary"] == VERIFICATION["boundary"], "capture-cut")
@@ -80,8 +178,7 @@ def capture(t, worker, end):
         require(len(list(frames(raw))) == 2, "capture-count")
         # Never source a verifier submission from the independent I/O trace.
         require(raw == t.history.physical(t.observer, [0]), "capture-bytes")
-        transient = [path for path, (_, digest) in contents(t.root).items() if digest == header["sha256"]]
-        require(len(transient) == 1, "transcript-source")
+        transient = files.match(t.observer.apps[0], raw, retained="transcript-source")
         require(wall() < t.history.timer["dueAtUnixMs"], "capture-late")
         t.mark("capture-ack")
     except Exception:
@@ -92,17 +189,29 @@ def capture(t, worker, end):
     worker.resume(release=header["hit"])
     t.mark("release-capture")
     t.hit(worker, end=end)
-    cleanup(t, raw, transient[0])
+    cleanup(t, transient, files.scratch, end)
     t.mark("cleanup-ack")
     return raw
 
 
-def cleanup(t, raw, previous=None):
-    require(not t.observer.apps[0].scratch.exists(), "scratch-cleanup")
-    files = contents(t.root)
-    digest = sha(raw)
-    require(previous not in files and all(value != digest and not path.endswith(".frames")
-            for path, (_, value) in files.items()), "transcript-cleanup")
+def cleanup(t, transient, directory, end):
+    scratch = t.observer.apps[0].scratch
+    require(directory is not None, "scratch-source")
+
+    def removed():
+        return os.fstat(directory).st_nlink == 0 and not os.path.lexists(scratch)
+
+    if t.build.release:
+        # WAITING is committed before ordinary unlink. Neither that first
+        # observation nor the last reader gives the worker a fresh deadline.
+        def complete():
+            require(wall() < t.history.timer["dueAtUnixMs"], "release-cleanup")
+            return removed() and os.fstat(transient).st_nlink == 0
+
+        t.observer.wait(complete, end, "release-cleanup")
+    require(removed(), "scratch-cleanup")
+    require(os.fstat(transient).st_nlink == 0, "transcript-cleanup")
+    t.note("capture-cleanup", scratchRemoved=True, transcriptUnlinked=True)
 
 
 def first_worker(t, clock, collect):
@@ -120,16 +229,18 @@ def first_worker(t, clock, collect):
         if collect:
             cuts.append(t.cut(VERIFICATION["boundary"], t.epoch + 1, t.ids.attempt(0)))
         cuts.append(t.cut("wait-committed", t.epoch + 1, t.ids.attempt(0)))
-    worker = t.acquire(cuts=cuts, clock=clock, offer=offer)
-    end = worker.begin + WATCHDOG
-    proof = capture(t, worker, end) if collect else None
-    if not collect:
-        if cuts:
-            t.hit(worker, clock=clock, end=end)
-        result = t.progress("WAITING", end)
-        waiting(t, t.epoch)
-        same(result, t.history.inspect(t.authority), "waiting")
-        cleanup(t, t.history.physical(t.observer, [0]))
+    with closing(Transcripts(t)) as files:
+        worker = t.acquire(cuts=cuts, clock=clock, offer=offer, audit=files)
+        end = worker.begin + WATCHDOG
+        proof = capture(t, worker, end, files) if collect else None
+        if not collect:
+            if cuts:
+                t.hit(worker, clock=clock, end=end)
+            result = t.progress("WAITING", end)
+            waiting(t, t.epoch)
+            same(result, t.history.inspect(t.authority), "waiting")
+            raw = t.history.physical(t.observer, [0])
+            cleanup(t, files.match(t.observer.apps[0], raw), files.scratch, end)
     scheduled = t.history.timer["scheduledAtUnixMs"]
     due = t.history.timer["dueAtUnixMs"]
     require(clock is not None or worker.unix_ms <= scheduled <= wall() < due, "wait-order")
@@ -139,14 +250,30 @@ def first_worker(t, clock, collect):
         attempt, = t.history.attempts
         same(offer, [t.key(VERIFICATION["boundary"], attempt["epoch"], attempt["attemptId"])],
              "release-key")
-        require(attempt["epoch"] == t.epoch and not t.observer.apps[0].scratch.exists(),
-                "release-cleanup")
+        require(attempt["epoch"] == t.epoch, "release-key")
     t.kill(worker)
     if offer:
         require(worker.control_end and worker.unread is None and not worker.pending, "release-arm")
         t.note("release-arm-ignored", unread=True, replyBytes=0)
     require(clock is not None or wall() < due, "missed-wait")
     return proof, waiting(t, t.epoch)
+
+
+def watch_wait(t, due, end):
+    """A future-dated fire can already be public long before hit or exec."""
+    count = 0
+    while wall() < due:
+        # Private reads (including receipt) are timed at their own stdout.
+        # A valid inspect can cross D and have a strictly newer post-read.
+        require(t.history.timer["firedAtUnixMs"] is None, "early-fire")
+        view = t.poll(end)
+        if view["current"]["status"] != "WAITING":
+            fired = t.history.timer["firedAtUnixMs"]
+            require(fired is not None and due <= fired <= t.poll_ms, "early-fire")
+            break
+        if t.poll_ms < due:
+            count += 1
+    t.note("pre-due-inspect", waiting=count)
 
 
 def success(t, *, collect=False):
@@ -196,8 +323,9 @@ def success(t, *, collect=False):
     if not controlled:
         dispatch_from += max(0, due - worker.unix_ms) / 1000
         if trial == "before":
-            t.inspect()
+            watch_wait(t, due, dispatch_from + WATCHDOG)
     if cuts:
+        received = None
         if controlled and now < due:
             header, _ = t.hit(worker, clock=now)
             check_samples(t, worker, header, due, deferred=True)
@@ -205,6 +333,14 @@ def success(t, *, collect=False):
             waiting(t, epoch)
             dispatch_from = time.monotonic()
             worker.resume(eligible)
+        if not controlled:
+            # Save the independent time of the first control byte, even if
+            # the rest of the hit is blocked behind a concurrent read.
+            t.observer.wait(lambda: worker.control_ms is not None or worker.control_end,
+                            dispatch_from + WATCHDOG, "cut-watchdog")
+            received = worker.control_ms
+            require(received is not None, "missed-cut")
+            require(received >= due, "early-fire")
         header, _ = t.hit(worker, clock=eligible, end=dispatch_from + WATCHDOG)
         snapshot = t.snapshot()
         n = len(snapshot["runs"][0]["events"])
@@ -217,20 +353,27 @@ def success(t, *, collect=False):
     end = dispatch_from + WATCHDOG
     t.observer.wait(lambda: len(t.observer.apps) >= 2, end, "dispatch-watchdog")
     release = t.observer.apps[1]
-    require(dispatch_from - .002 <= release.at <= end, "dispatch-bound")
+    launch = t.observer.releases[release.pid]
+    require(worker.ack <= launch <= release.at <= end and (not controlled or dispatch_from <= launch),
+            "dispatch-bound")
     elapsed = release.at - worker.begin
     if not controlled:
         final = correlate()
         lo, hi = min(offset[0], final[0]), max(offset[1], final[1])
-        require(hi-lo <= 2+t.ids.delay*.0005, "clock-step")
-        t.note("dispatch-bracket", uncertaintyUs=int((hi-lo+2)*1000)+1,
+        require(hi-lo <= 2_000_000+t.ids.delay*500, "clock-step")
+        t.note("dispatch-bracket", uncertaintyUs=(hi-lo)//1000+2001,
                receiptAfterInvokeUs=int((worker.ack-worker.begin)*1e6),
+               launchAfterInvokeUs=int((launch-worker.begin)*1e6),
                execAfterInvokeUs=int(elapsed*1e6))
         # Include millisecond storage precision and the full clock brackets.
-        dispatch(trial, t.ids.delay, due-hi-1, due-lo+1, worker.begin*1000,
+        # Subtract the Unix epoch offset before converting to milliseconds.
+        earliest = (due*1_000_000-hi)/1_000_000 - 1
+        latest = (due*1_000_000-lo)/1_000_000 + 1
+        dispatch(trial, t.ids.delay, earliest, latest, worker.begin*1000,
                  worker.ack*1000, release.at*1000)
+        require(launch*1000 >= latest, "early-release")
     if cuts:
-        check_samples(t, worker, header, due)
+        check_samples(t, worker, header, due, received=received)
         require(worker.samples[-1][0] == t.history.timer["firedAtUnixMs"], "sampled-fire")
     result = t.progress("COMPLETED", release.at + WATCHDOG, after_fire=controlled)
     completion(t, epoch)
@@ -322,6 +465,20 @@ def verdict(code, raw, err, identity, digest, original, assertion):
     same(replies[0], match if assertion == "evidence-match" else mismatch, assertion)
 
 
+def check_fences(positive, lost, sibling):
+    # History verifies each stored start digest and its physical frame
+    # against these bindings. Corresponding claims must be independent
+    # even at verify, where the paired verifier itself is never invoked.
+    fields = ("invocationId", "attemptId", "generation", "epoch")
+
+    def bindings(t):
+        return [[a[k] for k in fields] for a in t.history.attempts]
+
+    same(bindings(positive), bindings(sibling), "proof-starts")
+    fences = [a["fenceDigest"] for t in (positive, lost, sibling) for a in t.history.attempts]
+    require(len(set(fences)) == len(fences) == 5, "proof-distinct-fences")
+
+
 def verify(positive, lost, sibling, transcript):
     verifier = positive.build.verifier
     verifier_sha = measured(verifier)["sha256"]
@@ -331,8 +488,7 @@ def verify(positive, lost, sibling, transcript):
                (sibling, "fence-proof", "evidence-fence")]
     require(positive.ids.scope == sibling.ids.scope and positive.path == sibling.path
             and positive.ids.run != lost.ids.run, "proof-identity")
-    require(len({t.history.attempts[0]["fenceDigest"] for t, _, _ in targets}) == 3,
-            "proof-distinct-fences")
+    check_fences(positive, lost, sibling)
     require(len({t.root for t, _, _ in targets}) == 3 and
             all(t.ids.revision == positive.ids.revision for t, _, _ in targets), "proof-stores")
     first_request = None

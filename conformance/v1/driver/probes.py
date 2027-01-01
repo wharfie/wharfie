@@ -31,10 +31,12 @@ def finish_run(t, settings=None):
         result = t.progress("WAITING", until())
         waiting(t, old)
         same(result, t.history.inspect(t.authority), "first-wait")
+        t.mark("wait-committed")
         t.write("B")
     result = t.progress("COMPLETED", until() + t.ids.delay / 1000)
     completion(t, old)
     same(result, t.history.inspect(t.authority), "completed")
+    t.mark("inspect-completed")
     t.drain(worker)
     t.path.unlink()
     sync_dir(t.path.parent)
@@ -86,11 +88,11 @@ def consent_checks(config):
                     before = contents(t.root), contents(t.witness), len(t.observer.execs)
                     t.call("output", argv=argv, expected=2, error="CONSENT",
                            overrides={"WHARFIE_PORTABLE_DESCRIPTOR": str(descriptor)},
-                           audit=unresolved(descriptor, t.root, "consent-resolution"), caller_observes=True)
+                           audit=unresolved(descriptor, t.root, rule="consent-resolution"), caller_observes=True)
                     require(before == (contents(t.root), contents(t.witness), len(t.observer.execs)-1),
                             "consent-before-read")
                     same(t.stable() if present else t.check(), snapshot, "consent-mutation")
-                    t.note("consent-refused", resolverCalls=0, usableStage=descriptor == t.descriptor)
+                    t.mark("consent-refused", resolverCalls=0, usableStage=descriptor == t.descriptor)
             if present:
                 t.stable()
             else:
@@ -200,12 +202,17 @@ def retained_link(t, link):
                                              for p in clean), "shared-copy")
     t.mark("copy-store")
     healthy(clone, copied, "check-copy")
-    same(probe_reply(t, "stored-link", t.trial, env=copied), original, "stored-original")
+    facts = healthy_facts(t, source, copied, t.trial)
+    same(facts[t.trial], original, "stored-original")
     require(contents(clone) == clean, "link-probe-mutation")
     require(invoke(t, "mutate", t.trial, env=copied) == (0, b"", b""), "mutation-transport")
     damaged = contents(clone)
     require(damaged != clean, "missing-mutation")
-    same(probe_reply(t, "stored-link", t.trial, env=copied), replacement, "stored-replacement")
+    facts[t.trial] = replacement
+    if t.trial == "stale-generation":
+        # Both factual transports expose this physical attempt ID.
+        facts["orphan-attempt"][0]["attemptId"] = replacement
+    check_delta(t, source, copied, facts, t.trial, "stored-replacement")
     require(contents(clone) == damaged, "link-probe-mutation")
     unchanged()
     t.mark("replace-link")
@@ -299,6 +306,54 @@ def extra_rows(before, trial, changed, observed):
     same(observed, expected, "extra-row-membership")
 
 
+def stored(t, before, env, trial):
+    """One actual read per distinct field, using the named probe for the target."""
+    run = before["runs"][0]
+    families = [
+        ("missing-start", "changed-start"), ("missing-output", "changed-output"),
+        ("missing-exit", "changed-exit"), ("duplicate-receipt",), ("orphan-attempt",),
+        ("extra-work",),
+    ]
+    if run["attempts"][0]["settlement"] is not None:
+        families.append(("missing-protocol", "changed-protocol", "changed-settlement"))
+    facts = {}
+    for family in families:
+        key = trial if trial in family else family[0]
+        facts[key] = probe_reply(t, "stored-facts", key, env=env)
+    for key in IDENTITY["links"]:
+        if key != "swapped-domain" or run["timer"] is not None:
+            facts[key] = probe_reply(t, "stored-link", key, env=env)
+    return facts
+
+
+def healthy_facts(t, before, env, trial):
+    facts = stored(t, before, env, trial)
+    run = before["runs"][0]
+    links = {"sibling-step": run["cursor"]["continuationId"],
+             "stale-generation": run["attempts"][0]["attemptId"]}
+    if run["timer"] is not None:
+        links["swapped-domain"] = run["timer"]["timerId"]
+    for key, actual in facts.items():
+        if key in links:
+            same(actual, links[key], "stored-original")
+        elif key == "extra-work":
+            same(actual, before["work"], "original-work")
+        elif key.endswith("-exit") and run["attempts"][0]["settlement"] is None:
+            same(actual, [], "original-exit")
+        else:
+            # Check against the intact independent fold, including start
+            # fence, component terminal, physical receipt and row multiplicity.
+            mutation(t, before, key, actual)
+    return facts
+
+
+def check_delta(t, before, env, expected, trial, rule):
+    after = stored(t, before, env, trial)
+    same(after[trial], expected[trial], rule)
+    same(after, expected, "mutation-collateral")
+    t.note("physical-delta", fields=len(expected))
+
+
 def corrupt(t, trial, label):
     before = t.stable()
     original = contents(t.root)
@@ -311,13 +366,14 @@ def corrupt(t, trial, label):
     same(t.observe(env=env, stable=True), before, "healthy-export")
     same(t.call("output", overrides=env), t.history.output(), "healthy-output")
     same(t.observe(env=env, stable=True), before, "healthy-reopen")
-    actual = probe_reply(t, "stored-facts", trial, env=env)
-    changed = mutation(t, before, trial, actual)
+    facts = healthy_facts(t, before, env, trial)
+    changed = mutation(t, before, trial, facts[trial])
     require(contents(copy) == clean and contents(t.root) == original, "healthy-copy-mutation")
     require(invoke(t, "mutate", trial, env=env) == (0, b"", b""), "mutation-transport")
     damaged = contents(copy)
     require(damaged != clean, "missing-mutation")
-    same(probe_reply(t, "stored-facts", trial, env=env), changed, "mutation-delta")
+    facts[trial] = changed
+    check_delta(t, before, env, facts, trial, "mutation-delta")
     require(contents(copy) == damaged, "fact-read-mutation")
     extra = trial in ("orphan-attempt", "duplicate-receipt", "extra-work")
     if t.case == "observation-01":
@@ -363,5 +419,9 @@ def corruption_checks(config):
                     t.interruption = "started"
                     t.check(t.authority, NEGATIVE[:3], [t.admission, t.epoch, t.epoch], [0])
                     corrupt(t, trial, "unreleased-copy")
-                    row["unreleased"] = t.trace()["order"]
+                    # Both roots belong to this cell. Preserve the two timing
+                    # origins, but include both phases in its receipt schedule.
+                    unreleased = t.trace()
+                    row["unreleased"] = unreleased["order"]
+                    row["actions"].extend(unreleased["actions"])
             yield row
