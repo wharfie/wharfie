@@ -275,8 +275,9 @@ function checkPortableImports(file, text, files, report) {
    * @param {string} name - Literal module name or path.
    * @param {number} at - Source offset.
    * @param {boolean} [include] - Quoted local source inclusion.
+   * @param {string[]} [members] - Possible Python namespace submodules.
    */
-  function check(name, at, include = false) {
+  function check(name, at, include = false, members = []) {
     if (name.startsWith('.') || include) {
       const local = path.join(dir, name);
       if (
@@ -290,7 +291,9 @@ function checkPortableImports(file, text, files, report) {
       const externalHelper =
         file.endsWith('.py') &&
         !module.startsWith('conformance/') &&
-        (files.has(`${module}.py`) || files.has(`${module}/__init__.py`));
+        [module, ...members.map((part) => `${module}/${part}`)].some(
+          (p) => files.has(`${p}.py`) || files.has(`${p}/__init__.py`),
+        );
       if (
         !path.isAbsolute(name) &&
         !privateModule.test(name) &&
@@ -302,24 +305,53 @@ function checkPortableImports(file, text, files, report) {
     report(file, text.slice(0, at).split('\n').length, 'dependency', name);
   }
   if (file.endsWith('.py')) {
-    for (const m of text.matchAll(
-      /(?:^|;)[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import\b|import[ \t]+([^#;\n]+))|\b(?:__import__|import_module)\(\s*['"]([\w.]+)['"]/gmu,
+    // Keep offsets into the original source. A comment can contain ')' in
+    // a parenthesized import, and a backslash can join two physical lines.
+    const code = text.replace(
+      /("""|'''|"|')(?:\\[\s\S]|(?!\1)[^\\])*\1|#[^\r\n]*|\\\r?\n/gu,
+      (s) =>
+        s.startsWith('\\') ? ' '.repeat(s.length) : s.replace(/[^\r\n]/g, ' '),
+    );
+    for (const m of code.matchAll(/\b(?:__import__|import_module)\s*\(/gu)) {
+      const arg = text.slice(m.index + m[0].length);
+      const name = /^\s*['"]([\w.]+)['"]/u.exec(arg)?.[1];
+      if (name) check(name, m.index);
+    }
+    for (const m of code.matchAll(
+      /(?:^|[;:])[ \t\f]*(?:from\b[ \t\f]*([\w. \t\f]+?)[ \t\f]+import\b[ \t\f]*(\([^)]*\)|[^;\n]+)|import[ \t\f]+([^;\n]+))/gmu,
     )) {
-      for (const part of (m[1] ?? m[2] ?? m[3]).split(',')) {
-        const name = part.trim().split(/\s/u)[0];
+      const members = (m[2] ?? '')
+        .replace(/[()]/gu, '')
+        .split(',')
+        .map((part) => part.trim().split(/\s/u)[0])
+        .filter(Boolean);
+      for (const part of (m[1] ?? m[3]).split(',')) {
+        const name = part.trim().replace(/\s*\.\s*/gu, '.').split(/\s/u)[0];
         const dots = /^\.+/u.exec(name)?.[0].length ?? 0;
         const base = dots ? '../'.repeat(dots - 1) + './' : '';
-        check(base + name.slice(dots), m.index);
+        check(base + name.slice(dots), m.index, false, members);
       }
     }
-  } else if (file.endsWith('.go')) {
-    for (const m of text.matchAll(/\bimport\b\s*(\([^)]*\)|[^\n]+)/gu)) {
-      for (const spec of m[0].matchAll(/["`]([^"`]+)["`]/gu))
-        check(spec[1], m.index + spec.index);
+  } else if (file.endsWith('.go') || file.endsWith('/go.mod')) {
+    // A comment can contain a closing parenthesis or a quoted module name.
+    // Mask it without moving diagnostics or changing literal strings.
+    const code = text.replace(
+      /"(?:\\.|[^"\\\n])*"|`[^`]*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//gu,
+      (s) => (s.startsWith('/') ? s.replace(/[^\n]/g, ' ') : s),
+    );
+    if (file.endsWith('.go')) {
+      for (const m of code.matchAll(/\bimport\b\s*(\([^)]*\)|[^\n]+)/gu)) {
+        for (const spec of m[0].matchAll(/["`]([^"`]+)["`]/gu))
+          check(spec[1], m.index + spec.index);
+      }
+    } else {
+      for (const m of code.matchAll(/\brequire\s+(\([^)]*\)|[^\n]+)/gu)) {
+        for (const spec of m[1].matchAll(/^[ \t(]*["`]?([^\s()"`]+)/gmu))
+          check(spec[1], m.index + m[0].indexOf(m[1]) + spec.index);
+      }
+      for (const m of code.matchAll(/=>\s+["`]?([^\s"`]+)/gu))
+        check(m[1], m.index);
     }
-  } else if (file.endsWith('/go.mod')) {
-    for (const m of text.matchAll(/(?:=>|require)\s+(\S+)/gu))
-      check(m[1], m.index);
   } else if (/\.(?:c|h|cc|cpp|hpp)$/u.test(file)) {
     for (const m of text.matchAll(/^\s*#\s*include\s*([<"])([^>"]+)/gmu))
       check(m[2], m.index, m[1] === '"');
@@ -358,7 +390,7 @@ export function checkDependencies(files, report, note = () => {}) {
   /** @type {Edge[]} */
   const edges = [];
   for (const [from, text] of files) {
-    if (!/\.[cm]?[jt]s$/u.test(from) && from !== 'bin/wharfie') {
+    if (!/\.(?:[cm][jt]s|[jt]sx?)$/u.test(from) && from !== 'bin/wharfie') {
       if (oracle(from)) checkPortableImports(from, text, files, report);
       continue;
     }

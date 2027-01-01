@@ -11,6 +11,26 @@ Numbers refer to the [decision log](../../docs/architecture/decisions/README.md)
 0043–0050 and 0052 are **proposals**, not amendments in force. Changing
 Activity Protocol semantics requires a new protocol version and runtime lock.
 
+## M1 protocol failure and settlement
+
+For [wire-01](interfaces.md#failed-and-malformed-wire-trials) distinguish
+the adapter's classification of an invalid exchange from a verified
+component terminal. [ADR 0010](../../docs/architecture/decisions/0010-versioned-activity-attempt-protocol.md#logs-and-errors)
+classifies malformed behavior as `protocol-failed`, never an application
+`failed`. That physical diagnosis alone supplies **no** terminal frame.
+Ordinary M1 activity mode grants no effects: even a well-formed v1
+`effect-request` violates this mode and invalidates the exchange.
+
+Under [ADR 0004](../../docs/architecture/decisions/0004-logical-outcomes-and-effects.md)
+and [ADR 0019](../../docs/architecture/decisions/0019-persisted-linear-workflow-continuations.md#recovery-distinguishes-an-unstarted-claim-from-begun-work),
+unsafe STARTED work without verifiable settlement becomes ABANDONED when
+the reporter stops: invocation UNCERTAIN, run BLOCKED, cursor
+`ACTIVITY_UNCERTAIN`. Never manufacture a terminal or retry. Conversely,
+a valid, fully verified `protocol-failed` terminal **does** commit FAILED
+with `PROTOCOL_FAILED`, retaining its error. This applies existing v1
+semantics to the staged profile; no wire, runtime-lock or existing store
+change, new effect capability or resolution of `wire-02` or `effects-01`.
+
 ## Local v1
 
 | Blocking ID · basis or discrepancy | Positive probe / proposed decision | Rejection probe |

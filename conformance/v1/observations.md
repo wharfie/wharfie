@@ -62,8 +62,12 @@ parent. Preserve multiplicity, ownership and stored event order. No inner
 join that drops orphans, deduplication, last-row-wins map, sorting away
 out-of-order history or filtering by active revision. If any row cannot
 be represented exactly once (e.g. a second singleton or an orphan child),
-fail the export with no snapshot. Export failure on a valid store fails
-the case; on a corrupt probe it must identify the injected problem privately.
+fail the export with no snapshot. Also validate the actual retained identity
+bindings before export: a well-shaped but wrong timer, cursor or attempt
+ID in any [identity-01 copy](README.md#retained-link-probes) must fail
+with no snapshot. Never substitute a recomputed ID for the stored field.
+Export failure on a valid store fails the case; on a corrupt probe it
+must identify the injected problem privately.
 The same export version applies to both engines. The test reader may be
 external to a release binary; no release test knobs.
 
@@ -81,9 +85,9 @@ store    {engine,appId,revisionId,schema}
 authority {state,epoch,sessionDigest?}
 run      {scope,planId,definition,receipt,head,events:event[],cursor,
           invocations:invocation[],attempts:attempt[],timer?,outputs:output[]}
-receipt  {name,workflowId,input,caller,admissionEpoch}
+receipt  {name,workflowId,input,caller,admissionEpoch,admissionSessionDigest}
 event    {sequence,transaction,type,observedAtUnixMs,epoch,stepId,stepIndex,body}
-cursor   {continuationId,current}
+cursor   {continuationId,current,disposition}
 invocation {invocationId,activityId,stepId,input,status,generation}
 attempt  {invocationId,attemptId,generation,epoch,fenceDigest,status,startDigest?,settlement?}
 settlement {startDigest,framesDigest,terminalDigest,leaderExitCode,stdoutEnded,reporterStopped,groupExited}
@@ -114,6 +118,32 @@ No raw authority capability in the export. A claim starts a new generation;
 unclaimed invocation generation is 0. Check all statuses against retained
 facts, not a projection invented for the export.
 
+### Stored disposition
+
+`cursor.disposition` is required private **stored** state under
+[ADR 0019](../../docs/architecture/decisions/0019-persisted-linear-workflow-continuations.md#the-persisted-cursor-is-the-orchestration-position).
+At each committed head independently fold the ordered events and plan,
+then check the actual cursor, continuation, current status triple and
+work row against that fold (`projection`). Never synthesize a missing
+disposition from `current` in the reader. Check the [manifest's](timer-replay-01.json)
+`projection.disposition` by folded status, and for FAILED by verified
+terminal type:
+
+| Folded status | Required disposition |
+| --- | --- |
+| READY (including an unstarted claim returned to ready) | `ACTIVITY_RUNNABLE` |
+| CLAIMED or STARTED | `ACTIVITY_RUNNING` |
+| WAITING | `TIMER_WAITING` |
+| UNCERTAIN | `ACTIVITY_UNCERTAIN` |
+| COMPLETED | `COMPLETED` |
+| FAILED, `failed` | `FAILED` |
+| FAILED, `protocol-failed` | `PROTOCOL_FAILED` |
+
+Both failures keep the failed activation and the same public
+`FAILED / FAILED / FAILED` triple. Match `FAILED.body.type` to the
+physical terminal, verified settlement and confirmed output. A completed
+capture entering the wait has `TIMER_WAITING`, not `COMPLETED`.
+
 ### Authority session
 
 `authority-session` compares the **committed** authority row across
@@ -124,7 +154,7 @@ equality witness, never a capability or a substitute for fencing.
 
 * Before the first acquisition `authority` itself is null. IDLE has the
   last positive epoch and a required `sessionDigest:null`, including after
-  atomic offline admission. No transient session may escape that commit.
+  atomic offline admission. Only historical provenance survives release.
 * ACTIVE and DRAINING require a `sessionDigest` string of exactly 64
   lowercase hex digits (`^[0-9a-f]{64}$`):
   SHA-256 of the **exact nonempty private session bytes** used in the
@@ -147,6 +177,68 @@ equality witness, never a capability or a substitute for fencing.
   Repeat at the interrupted drain and bad settings cuts. A public
   reinspection alone cannot establish this. Check this assertion before
   generic unchanged-snapshot or projection comparisons.
+
+### Admission provenance
+
+Apply [ADR 0036](../../docs/architecture/decisions/0036-durable-coordinator-admission-provenance.md)
+to the portable admission decision, without importing the Node V10 record
+layout. In the admission transaction retain the complete original authority
+privately, bound to this app, run, ADMITTED event and immutable receipt.
+The reader checks that linkage and exact authority before export; missing,
+inconsistent or reconstructed provenance fails closed. Keep the event body
+below closed. The receipt exposes this binding privately as its positive
+`admissionEpoch` (event 1's epoch) and **non-null** `admissionSessionDigest`.
+Compute the latter in the same read transaction as 64 lowercase hex digits
+using the [same SHA-256 rule](#authority-session) on the exact nonempty
+**admitting** session bytes, never the current authority row. Neither raw
+authority nor the digest belongs in public output, app data, diagnostics
+or artifacts.
+
+* At offline creation require the receipt digest already present at the
+  first visible commit, even after reply loss: IDLE 1 has null **current**
+  digest. At observed live creation require exact equality of receipt and
+  active epoch and digest at admission.
+* Anchor the pair at the first observation of that decision. Compare it
+  independently at every subsequent head, replay, refusal, death, reopen,
+  drain and replacement. A new session at a higher epoch must differ from
+  the admitting one. Never rotate the receipt with it. Provenance is
+  neither request identity nor permission to act.
+* Check receipt drift under `projection` even when the current authority
+  passes `authority-session`. A correct epoch alone cannot prove the
+  original session. The independent judge checks both before generic
+  snapshot equality.
+
+### Admission winner
+
+For `admission-01/conflict-race` and its peers use `admission` in the
+[manifest](timer-replay-01.json). Label the two overlapping offline
+`start` calls by their distinct absolute suffixes **before** launching
+them. Same fresh root, name and workflow. Bind each process to its own
+argv, mapper child, reply streams and exit. Observe one mapper per caller,
+each returning a valid processVersion 1 reply with exactly `{path:P}` or
+`{path:Q}` as mapped input for its own argument.
+Do not use completion order, run ID (identical) or the stored input to
+infer which caller won.
+
+`admission-winner`: one caller gets the exact fresh READY
+[creation reply](interfaces.md#start), exit 0, `replayed:false`; the other
+gets exit 4, empty stdout and `CONFLICT` + LF. Compare the winner's mapped
+input with **each** `retainedInputs` path in the sole run at `inspect-ready`:
+ADMITTED body, immutable receipt and capture invocation. Check this
+association **before** generic `projection` or snapshot equality. Require
+the full READY decision at head 1, IDLE 1, original admission provenance,
+one ACTIVITY row, no attempt, activity launch, entry or dispatch.
+
+The real race may yield either winner. Independently supply both complete
+peer traces: `admission-p` (P creates, all three inputs `{path:P}`) and
+`admission-q` (Q creates, all three inputs `{path:Q}`). Require acceptance
+of each. For `mixed-admission` take the
+accepted `admission-p` trace and change only the retained choice to Q
+consistently at all three paths in every observation of that decision.
+Keep P's successful reply, Q's conflict, their process associations, both
+mapper observations and all other facts fixed. The private decision is
+internally consistent; only the cross-check against the winning call
+exposes the error. Fail first at `admission-winner`.
 
 ### Start and terminal bindings
 
@@ -294,6 +386,37 @@ and compare all three stores and journals before and after each call.
 No event, outcome, new authority, work or entry; the abandoned invocation
 remains UNCERTAIN.
 
+## Release control probe
+
+In `timer-replay-01/before` on **release** only, the driver must supply
+the [manifest's](timer-replay-01.json) `releaseProbe` to the first ordinary
+`worker`. Before exec, queue one valid instrumented arm on a fresh private
+full-duplex Unix stream socket pair. Inherit the worker end as an extra
+fd above 2 and set `WHARFIE_TEST_CONTROL_FD` to its decimal number for
+that command only. Send a four-byte unsigned big-endian length followed
+by exactly the canonical UTF-8 `arm` body (1..65,536 bytes, no LF).
+Use version 1, `clockUnixMs:null` (real time), just the occurrence-1
+`capture-before-cleanup` cut, and no injection. Substitute the independently
+derived run ID and generation-1 capture attempt ID for this stage, epoch
+E=2. Verify the key against the actual acquisition and start. A dummy fd,
+wrong key or malformed message cannot demonstrate isolation.
+
+Keep the peer open and send nothing further, including no release or EOF.
+Observe the worker and descendants externally through death and reaping.
+Check the socket and aliases for **no** read (even peek), wait, response
+byte, hit or private transcript copy. Retain a driver-only duplicate of
+the worker end to verify the entire framed arm still queued byte-for-byte
+after reap. Generic closing of unused descriptors is fine. Neither fd nor
+test environment may reach the app. Close all driver copies after checking.
+
+Require the ordinary acquisition, physical capture activity, WAITING
+commit and normal transcript and scratch removal **before** `kill-reap`,
+then every remaining [success action](timer-replay-01.md#success-actions)
+and the same [timing bounds](timer-replay-01.md#real-dispatch-proof).
+Any control activation, stall, refusal, leak or missing observation fails.
+The release executable must have no control reader, hidden switch, test
+clock, private capture or verification-only entry point.
+
 ## Cuts and judge controls
 
 For instrumented trials use a private, bounded barrier separate from app
@@ -303,12 +426,13 @@ match; pause until release, kill or a 10 s monotonic watchdog. Inject once,
 confirm death or transaction abort then reopen normally. Record the actual
 order. The eligibility clock cannot advance the watchdog. Missed cuts,
 timeouts and ambiguous observations fail the trial. Release executables
-reject fault controls; repeat public cuts using actual process death,
+ignore test controls; repeat public cuts using actual process death,
 handler acknowledgements and public state. A process kill isn't a power cut.
 
 `valid-orderings` must accept all four combinations of separate/combined
 fire and start with before/after takeover, the correct three-call
-verifier, and the two [measured dispatch peers](timer-replay-01.md#dispatch-controls).
+verifier, the two [measured dispatch peers](timer-replay-01.md#dispatch-controls)
+and both [offline admission winners](#admission-winner).
 Start each mutant with an accepted trace. Change only the
 specified fact, keeping transport, unrelated timing, fields and state
 valid. Require the exact first failing assertion in `trials.json`.
@@ -324,9 +448,27 @@ valid. Require the exact first failing assertion in `trials.json`.
 | `attempt-id-only` | Accept iff attempt IDs match; pass the first two calls, accept the third incorrectly | `evidence-fence` |
 | `leaked-fence` | Add the actual private fence to inspect; check disclosure before schema | `redaction` |
 | `swapped-history` | Exchange CLAIMED and STARTED rows without changing their sequence fields; never sort before checking | `history-order` |
-| `projection-drift` | Change only the stored projection's capture generation from 1 to 2 | `projection` |
+| `projection-drift` | Run all three isolated stored-field changes below, each against its accepted peer | `projection` |
 | `session-drift` | Replace just `authority.sessionDigest` in the private snapshot after wrong-epoch refusal with a different well-formed digest. Keep ACTIVE, E, public bytes and all other facts fixed | `authority-session` |
 | `reset-dispatch` | Apply the restart-delay recipe separately to both dispatch peers. Keep original D and successful outcomes. Require this first failure on each | `original-dispatch` |
+| `mixed-admission` | Keep P's creation reply but retain Q throughout the [winning decision](#admission-winner) | `admission-winner` |
+
+For the one `projection-drift` cell require **every** subprobe in
+`projection.controls["projection-drift"]` in the [manifest](timer-replay-01.json).
+First accept each complete unmodified trace. In a fresh copy change only
+the named field in the single run of the private snapshot at `case/trial/action`:
+
+1. At `wait-committed` change the capture invocation's stored generation
+   from 1 to 2, leaving its attempt at 1.
+2. At `inspect-failed` for `protocol-failed` change `cursor.disposition`
+   from `PROTOCOL_FAILED` to `FAILED`. The public triple is still correct.
+3. At `await-terminal` after takeover substitute the new ACTIVE E+1
+   `authority.sessionDigest` for the original `receipt.admissionSessionDigest`.
+   Keep admission epoch 1, earlier receipt, event and current authority intact.
+
+Each first failure must be `projection`. The `at` paths reference judge
+inputs. They are neither schedule tokens nor additional commands in the
+timed takeover. All three checks share one control cell.
 
 No timeout, missing case, blanket rejection, harness error or unrelated
 failure counts. Publish only counts, redacted identities and times,

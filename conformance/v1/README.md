@@ -17,20 +17,32 @@ reviewing the contract, never by adopting an implementation's answer.
 
 ## Qualification unit
 
-`suiteVersion` versions this bundle. Version the descriptor, operator, process,
-Activity Protocol, test observation and [verification-only](observations.md#verification-only-v1)
-formats independently. Pin the Git commit **and** first-proof suite SHA-256.
-The exact membership is the
-registry's `suiteFiles` (including the registry itself) plus every tracked
-file recursively in `vectors/`. No other inputs: `guest/`, `qualification/`
-and later driver/tooling bytes are independently versioned. In ascending
+`suiteVersion` versions the **case bundle**. Version the descriptor,
+operator, process, Activity Protocol, test observation and
+[verification-only](observations.md#verification-only-v1) formats
+independently. Pin the Git commit and `caseBundleSha256`. The
+[Actions snapshot](../../.github/workflows/portable-contract.yml) reports
+`Case bundle SHA-256 (31 files)`: exactly the registry's 13 `suiteFiles`
+(including the registry itself) plus all 18 tracked files recursively in
+`vectors/`. No other inputs: `guest/`, `qualification/`, driver, witness
+and tooling bytes are independently versioned. In ascending
 unsigned UTF-8 path-byte order relative to `conformance/v1/`, concatenate
 `relative/path`, NUL, decimal byte length without leading zeros, NUL, then
 exact blob bytes. No leading `./`, trailing separator or newline conversion.
-Hash that stream; report lowercase hex. The [Actions check](../../.github/workflows/portable-contract.yml)
-uses the verified whole-commit source snapshot. Keep old vectors; breaking
-changes require a new version. Review answers independently before engines.
-Never regenerate expected values from an engine, SDK or the Node host.
+Hash that stream from the verified whole-commit snapshot; report lowercase hex.
+
+For [#500 qualification](qualification/README.md#trust-boundary),
+`suiteSha256` must bind **both** this reviewed case bundle **and** the
+exact bytes of the driver, witness and every faulty peer. The printed
+`caseBundleSha256` alone cannot fill that field. Independently verify
+`inventorySha256` over the exact inventory file (including whitespace)
+and `handlerSha256` over the compiled common external handler. Never
+substitute any of these digests for another or add fields to the closed
+[qualification receipts](qualification/README.md#version-1).
+
+Keep old vectors; breaking changes require a new version. Review answers
+independently before engines. Never regenerate expected values from an
+engine, SDK or the Node host.
 
 Expand the [trial matrix](trials.json) before running a candidate.
 
@@ -41,34 +53,46 @@ Expand the [trial matrix](trials.json) before running a candidate.
   nothing; a missing case, empty list or repeated trial is invalid. Every
   cell runs the full schedule, including all mutations named by its recipe.
   The real-time timer cases thus run on both builds. Controlled time,
-  capture, private verifier calls and internal fault injection are
+  private capture, verifier calls and internal fault injection are
   instrumented only. Release evidence uses external observers, independently
-  staged probe handlers and the read-only exporter.
+  staged probe handlers and the read-only exporter. The external
+  [release control probe](observations.md#release-control-probe) must
+  demonstrate that a valid instrumented arm is ignored. Bind engine
+  results to commit, case bundle, qualification suite, driver, witness
+  and build digests, engine, target, build mode, profile, case, trial,
+  seed, toolchain, revision and minimized redacted schedule.
 * `controls` enumerates the independent judge's required peer trials per
   seed, once for the suite. Require all valid histories and each exact
   [mutant failure](observations.md#cuts-and-judge-controls). Reject missing,
   extra, duplicated, stale, skipped, unsupported or timed-out cells. Never
-  collapse trials to a case count. Bind results to commit, suite, driver,
-  witness and build digests, engine, target, build mode, profile, case,
-  trial, seed, toolchain, revision and minimized redacted schedule.
+  collapse trials to a case count.
 * [Cut sequences](schedules.json) use the `cuts[case][trial]` array in
-  order, expanding each `@name` in place from `sequences` recursively.
-  Unknown or cyclic references fail. Arm the named cut **before** the
-  triggering action. `probes` pins the three ordered-list descriptor
-  mutations, [usage and mapper inputs](interfaces.md#usage-01) and
-  [successful wire trials](interfaces.md#successful-wire-trials).
+  order. In any action list expand each `@name` in place from `sequences`
+  recursively. Unknown or cyclic references fail. Arm the named cut
+  **before** the triggering action. `probes` pins the ordered-list
+  descriptor mutations, [identity and revision inputs](#identity-01),
+  [usage and mapper inputs](interfaces.md#usage-01),
+  [consent argv](interfaces.md#root-01-and-consent-01),
+  [drain refusals](timer-replay-01.md#admission-01-and-drain-01),
+  [stale head](timer-replay-01.md#timer-consumed-01-and-stale-owner-01) and
+  [wire recipes](interfaces.md#wire-01).
   Other trials follow the [timer manifest](timer-replay-01.json) or
   the single-probe recipes under the corresponding case heading.
   Compare the three channels against this fixture before comparing engines.
   No engine supplies another's transitions or reference answers.
 
 `counts` is a cross-check per engine, target and seed. PRs require 20
-cases: **124 release + 176 instrumented = 300** cells per engine (600
-across both). With promotion require 21 cases: **126 + 181 = 307** per
-engine (614 across both). Separately require **19** control cells per
-seed: seven valid orderings and twelve named mutant assertions. Every
-subprobe of a cell must pass, including both reset-dispatch inputs and
-both legs of each successful wire trial. Repeated setup is not a cell.
+cases: **127 release + 179 instrumented = 306** cells per engine (612
+across both). With promotion require 21 cases: **129 + 184 = 313** per
+engine (626 across both). Separately require **22** control cells per
+seed: nine valid orderings and thirteen named mutant assertions. Every
+subprobe of a cell must pass, including all three `projection-drift`
+mutations, both `reset-dispatch` inputs and both legs of each successful
+wire trial. Repeated setup is not a cell. Keep the #500 schedule key
+within 32 concrete tokens including any discriminators. The longest cut,
+`drain-01/interrupted`, expands to 30 actions. Keep setup for linked
+trials and separate judge subprobes out of one another's keys; never
+truncate, reorder or omit required actions to meet the bound.
 
 `local.v1` inherits M1; its [blocking case pairs](decisions.md) are mandatory.
 Other profiles have independent blockers and confer no implicit capabilities.
@@ -77,6 +101,56 @@ before mutation. Passing this slice alone qualifies neither local v1, any SDK
 or release, nor migration or failover. The driver and witness are
 [#491](https://github.com/wharfie/wharfie/issues/491); the two-engine gate is
 [#500](https://github.com/wharfie/wharfie/issues/500).
+
+### Qualification partitions
+
+`qualification` in [trials.json](trials.json) describes the gate's mapping
+to [receipt v1](qualification/README.md#version-1), not new receipt fields.
+Before collecting results, independently expand the exact **positive**
+inventory shared by Rust and Blood. Map instrumented to `buildKind:"test"`
+and release to `"release"`. Keep `caseId` equal to the matrix case, seed 1
+and profile `m1.timer.v1`. Start each `schedule` with `trial:<trial>` and
+pin the ordered concrete action tokens for that trial and build in advance.
+Keep the trial token even when two schedules otherwise coincide. Never
+learn an expected schedule, variant or revision from results.
+
+1. Partition that inventory into nonempty disjoint sets by trusted staged
+   input variant, common compiled handler and authored delay. A staged
+   variant pins the intended descriptor and source locks for each build.
+   A deliberately locked wire or timeout handler is itself a primary
+   variant. Separate it from the ordinary witness, and `timer-replay-60`
+   from the 2000 ms plan. Promotion adds the 60000 ms trials; it does not
+   relabel the original trials.
+2. Use one inventory, candidate and results stream per partition. Require
+   a unique `inventorySha256` for each exact inventory and one common
+   `handlerSha256` within it. Across **all** partitions require the same
+   workflow run and attempt (qualification `runId`, not the app's run ID),
+   `candidateSha`, full `suiteSha256` and `platform`. Pin exactly one
+   build per engine × required `buildKind` in each partition, with its
+   artifact, toolchain and **primary** `revisionId` independently
+   [computed](#identity-01) for that variant. A matching binary digest
+   alone cannot identify a revision across variants.
+3. For refusal and corruption subjects bind the original trusted variant,
+   handler and revision. Separately verify the exact probe inputs, pins
+   and changes, including substituted bytes, invalid declarations,
+   foreign stores and corrupt copies. For example, `root-01/other-revision`
+   keeps the original 2000 ms binding and checks the 60000 ms probe and Q
+   separately. Synthetic vector inputs never replace the build identity.
+4. **Before invoking the comparator**, verify trusted producer and artifact
+   provenance, exact trial inputs, primary revisions and partition assignment
+   for **both engines**. Check every partition against its expected members
+   and the disjoint union against the full expanded matrix for each engine.
+   Reject missing, extra, duplicate or misplaced cells or partitions, even
+   if counts agree. Require every producer job and artifact, even on missing
+   receipts. Require each partition comparison to pass.
+
+Every engine trial, including an expected refusal, has `mutants:{}` and
+requires one `passed` result with `mutantId:null` and `failedAssertion:null`
+per engine. Verify the **22 independent judge controls once** for this
+suite and seed in the same run/attempt and candidate scope. Require all
+nine valid peers to pass and all thirteen mutants to fail first as named.
+Never put controls in engine inventories, duplicate them per engine, build
+or partition, or count them toward engine coverage.
 
 ## Descriptor-01
 
@@ -155,6 +229,9 @@ as written. Their canonical answers are lines 12 and 13 of
 U+E000, shortest control escapes, escaped backslash and literal U+2028.
 Split only on byte `0a`. Feed **every** [reject file](vectors/reject)
 as bytes; each must fail decoding, not merely the surrounding schema.
+Reject both [exponent.raw](vectors/reject/exponent.raw) (`1e20` + LF)
+and [exponent-upper.raw](vectors/reject/exponent-upper.raw) (`1e21` + LF)
+on both builds, below and at the formatting threshold respectively.
 `utf8.raw` is hex `22 c3 28 22 0a`, `bom.raw` starts `ef bb bf`, and
 `1e-400` cannot silently become zero. For the public probe replace
 capture's selector with `{"kind":"literal","value":null}` and substitute
@@ -208,3 +285,71 @@ codec test domain only. Fixed inputs must yield all rows on either engine.
    Verify all links again on reopen. Swapped domains, sibling step IDs,
    stale generations and a changed revision under an old request must fail.
    Never treat matching IDs in isolated test roots as shared authority.
+
+### Identity trial anchors
+
+Run every `identity-01` trial on each instrumented engine. Use
+`probes["identity-01"]` in [schedules](schedules.json). Row numbers are
+one-based; step and array indexes are zero-based. Both engines use the
+same synthetic **rust** descriptor for vector calculations, independent
+of the actual engine selected for store trials. Never execute the
+synthetic payloads. Require the engine's own identity computations and
+compare against independently constructed canonical bytes, digest and
+typed ID at every row. An inequality alone is insufficient.
+
+* `fixed-vectors`: require all 13 exact rows above. Use `steady-file`,
+  workflow and name `check`, delay 2000, and generation 1 for each
+  activity. Include the two codec rows.
+* `engine`, `source`, `loader`, `dependencies`, `runtime`, `delay`: start
+  each from that fixed anchor. Change only the declared engine to `blood`,
+  the named `inputs` digest to SHA-256 of its exact `lockUtf8` (one LF),
+  or `check.steps[1].delayMs` to 60000, respectively. Recompute the whole
+  chain, substituting the new definition as well as revision for `delay`.
+  Rows 1, 2 and 4–11 must each change in both digest and ID. The run
+  (row 3) and codec rows 12–13 stay byte-identical.
+* `signing`: model only a target signature appended to synthetic engine
+  bytes. Replace `engine` + LF by `engine` + LF + `signature` + LF and
+  recompute `payloads.engine` length and SHA-256. Require that lock to
+  change and **all 13** identity rows to stay identical. Do not add a
+  signing field to the descriptor.
+* The real changed-revision request belongs to the existing both-build
+  [root-01/other-revision](interfaces.md#root-01-and-consent-01) cell.
+  A matching run ID does not permit opening that root under a new plan.
+
+### Retained-link probes
+
+Each of the last three trials requires **both** a vector check and an
+actual corrupt-store refusal. For the vector check apply `links[trial]`
+to the indicated canonical preimage only: overlay `replace`, hash with
+the specified domain and NUL, encode with the indicated prefix. Require
+exact independently computed bytes, digest and ID, with digest **and**
+ID different from the correct row. Repeat using the **real** plan, run,
+invocation and activation anchors in `linkProbe.source`:
+
+| Trial | Only retained field changed in a copy | Replacement calculation |
+| --- | --- | --- |
+| `swapped-domain` | `timer.timerId` | Row 8, `wait/1` unchanged. Use row 7's continuation domain instead of the timer domain. Digest equals the wait continuation digest; retain `wft_`. |
+| `sibling-step` | `cursor.continuationId` | Row 9, keep the verify ordinal 2 but use `stepId:"capture"` under the continuation domain with `wfc_`. |
+| `stale-generation` | `attempts[0].attemptId` | Row 6, capture invocation, generation 2 under the attempt domain with `wla_`. The stored generation stays 1. |
+
+For each source use the [ordinary fresh fixture](timer-replay-01.md#inputs-and-notation)
+and real pinned payloads. Run `@waiting` with the eligibility clock at S,
+then set it to D. Require [single-worker completion](interfaces.md#successful-wire-trials)
+with F=J=D, both attempts at epoch 2, head 8 and verified `[A(P),T,V]`.
+Drain, confirm IDLE 2 and close. `check-source` and `check-copy` require
+healthy read-only export and exact confirmed output on cold reopen.
+
+`copy-store` takes an isolated, complete copy with no shared writable
+files. After the healthy check, `replace-link` changes the **stored**
+field alone, preserving valid encoding. Leave events, generation,
+coordinates, other links, evidence, outputs and all other facts intact.
+Verify the injected change independently. Editing an exported snapshot
+or submitting a malformed ID cannot satisfy the trial.
+
+On the copy require **both** failed read-only export identifying that
+broken link privately, with **no snapshot**, and exact confirmed `output`
+refusal: exit 6, empty stdout, `INTEGRITY` + LF on stderr. Compare bytes,
+membership and journals before and after each read. No repair, mutation,
+app launch or partial output. Recheck the clean source against its
+original bytes, snapshot and output. An unrelated open or setup failure
+does not count.

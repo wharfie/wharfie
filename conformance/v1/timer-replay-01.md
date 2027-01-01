@@ -41,8 +41,10 @@ admission leaves IDLE 1, so the first worker must acknowledge ACTIVE 2.
 * The numbered histories below are prefixes of the manifest event arrays.
   At every read or refusal require **no change** in history, work, holds,
   [private authority including sessionDigest](observations.md#authority-session),
-  marker counts or payloads attributable to that command. A replay still
-  maps once. No second owner or duplicate run may appear.
+  [original admission pair](observations.md#admission-provenance), marker
+  counts or payloads attributable to that command. At every head check the
+  [stored disposition](observations.md#stored-disposition) against history.
+  A replay still maps once. No second owner or duplicate run may appear.
 
 ## Success actions
 
@@ -70,8 +72,13 @@ Run the entire success sequence per trial. In the instrumented 2 s
 `wait-committed` **before** `kill-reap`, as specified in
 [verification-only v1](observations.md#verification-only-v1).
 Inspect WAITING while the committed hook is paused (no writer lock).
-The capture, cleanup, kill, replacement, refusals, reads and takeover
-must all fit before the original D; never pause or reset that clock.
+In the **release** 2 s `before` trial, run the mandatory external
+[ignored-arm probe](observations.md#release-control-probe) on that first
+worker. Require ordinary cleanup before `kill-reap` and the full unmodified
+success sequence. No private actions, extra cell or time allowance.
+On both builds cleanup, kill, replacement, refusals, reads and takeover
+(including capture on the instrumented build) must all fit before the
+original D; never pause or reset that clock.
 
 Use `timing[trial]` and `dispatch` for both delays. With a free slot,
 require one fire and verify dispatch within **10 seconds monotonic** of
@@ -248,11 +255,35 @@ work; now Q wins, Q replays and P conflicts. After commit require READY
 capture, one receipt, history 1 and IDLE 1; P replays and Q conflicts.
 Race two simultaneous offline starts at a fresh root: P/P gives one
 fresh and one replay, P/Q one fresh and one `CONFLICT` for the other
-input. In these offline schedules `inspect-ready` verifies the whole
-winning decision, IDLE 1, one ACTIVITY row, no attempt, initialization,
-entry or dispatch.
+input. For `conflict-race` accept **either** winner and check
+[admission-winner](observations.md#admission-winner) against the caller
+that actually received the fresh reply. In these offline schedules
+`inspect-ready` verifies the whole winning decision, IDLE 1, one ACTIVITY
+row, no attempt, initialization, entry or dispatch.
 
-For interrupted drain request drain E while capture is held. Require
+Only `drain-01/interrupted`, on **both** builds, adds these three
+refusals in [schedule order](schedules.json). In `probes["drain-01"].interrupted`
+substitute `epoch` for the command's `E` token, checking `currentEpoch`
+and state independently:
+
+1. After `@ready`, `takeover-idle` uses **exactly 1** against IDLE 1.
+   `inspect-ready` must still show READY capture at head 1 with the
+   original receipt, one ACTIVITY row and no activity launch.
+2. Set `hold-entry`, acquire by ordinary worker and `await-entry` as in
+   `@held`. Require ACTIVE E=2. `takeover-older` uses **E−1=1**.
+   `inspect-held` must still show STARTED capture at head 3, ACTIVE E,
+   null timer, one RECOVERY row, one live held capture and one synced entry.
+3. While still held, `drain-older` also uses **E−1=1**. Require the same
+   `inspect-held` again. The live worker must not enter DRAINING.
+
+Each command must terminate with **exit 4**, empty stdout and exactly
+`STALE_EPOCH` + LF on stderr. For each, compare the entire private snapshot
+before and after (including both session fields), public reinspection,
+physical processes and journals. No acquisition, release, new claim,
+dispatch, signal, gate change or new marker. The held worker and group stay
+live. These probes never run inside the timed replay sequence.
+
+Now `request-drain` uses the exact E while capture is held. Require
 DRAINING E, history 3 unchanged, no drain reply or new claim. Kill and
 reap the waiting drainer, then `@interrupted`. Inspect DRAINING E again.
 Wrong E+1 and ordinary worker refuse as for ACTIVE; inspect unchanged
@@ -291,16 +322,30 @@ E. E must recheck authority before any further mutation or release;
 its prior commit survives. `stale-exit` requires the original worker's
 post-ack `STALE_EPOCH` exit.
 
-`delayed-reporter`: takeover while the old capture is held. Confirm
-ACTIVE E+1 and blocked history 4 before letting it finish. Verify physical
-success but no stale publication. Separately pause the current reporter
-after physical completion before the writer lock. In each `stale-*`
-binding trial submit its commit once with **only** the attempt ID,
-generation or fence changed. Require a private stale rejection, unchanged
-STARTED history 3 and authority and a still-serving worker, then let the
-authentic submission commit exactly once. Hold wall time at S through
-drain. The live takeovers above
-are controlled races; otherwise confirm death before replacement.
+`delayed-reporter` runs on **both builds**, using the real synced
+`hold-entry` gate in `@held`, real time and public takeover at E. Keep E
+and its handler alive. Confirm ACTIVE E+1 and blocked history 4 before
+removing the gate. Require genuine capture success (`confirm-finish`),
+then E's `stale-exit` and `@blocked` under the replacement. No stale
+publication, private engine barrier or second launch.
+
+Separately, `@stale-binding` is instrumented only. Pause the current
+reporter after physical completion before the writer lock. `submit-stale`
+submits its real commit once with **only** the named comparison changed:
+`stale-attempt` (attempt ID), `stale-generation` (generation), `stale-fence`
+(fence) or `stale-head` (expected run head). For `stale-head` follow
+`probes["stale-owner-01"]["stale-head"]` in [schedules](schedules.json):
+submit `expectedHead:2` instead of 3 against the actual STARTED head **3**.
+Keep epoch and session, revision, cursor, invocation, attempt ID, generation,
+fence and evidence exact. Never rewind the store or change an event to
+produce the mismatch.
+
+Require a private stale refusal from the fenced write itself, unchanged
+STARTED history 3, RECOVERY row, authority and journals, and a still-serving
+worker. Resume the authentic reporter with the original bindings; require
+exactly one capture commit, WAITING at head 4 and clean drain at E. Hold
+the workflow clock at S through drain. The live takeovers above are
+controlled races; otherwise confirm death before replacement.
 
 ### Pre-start-01 and lost-start-01 cuts
 

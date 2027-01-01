@@ -9,7 +9,8 @@ const frozen =
 // Developer argv/stdio and pre-admission mapping, not attempt settlement.
 const transport = 'src/execution/activities/native-cli.js';
 const shared = /^(?:src\/|bin\/|packages\/|package(?:-lock)?\.json$)/u;
-const nodeSource = /^(?!(?:test|scripts|docs|conformance)\/).+\.[cm]?[jt]s$/u;
+const nodeSource =
+  /^(?!(?:test|scripts|docs|conformance)\/).+\.(?:[cm][jt]s|[jt]sx?)$/u;
 const controls = new Set([
   'scripts/layout/node-routing.js',
   'test/scripts/node-routing.test.js',
@@ -105,16 +106,29 @@ function bodyKey(body, source) {
   /** @param {ts.Node} node - Syntax subtree. */
   function collect(node) {
     if (ts.isJSDoc(node)) return;
-    if (ts.isToken(node)) tokens.push(node.getText(source));
-    else node.getChildren(source).forEach(collect);
+    if (ts.isToken(node)) {
+      tokens.push(node.getText(source));
+      return;
+    }
+    const children = node.getChildren(source);
+    // Reflow can add a final list comma. Preserve elisions like [item,,].
+    const last = children.length - 1;
+    if (
+      node.kind === ts.SyntaxKind.SyntaxList &&
+      last > 0 &&
+      children[last].kind === ts.SyntaxKind.CommaToken &&
+      !ts.isOmittedExpression(children[last - 1])
+    )
+      children.slice(0, last).forEach(collect);
+    else children.forEach(collect);
   }
   collect(body);
   return JSON.stringify(tokens);
 }
 
 /**
- * Walk only direct registrations and plain describe callbacks, never skipped
- * suites, conditionals, helpers or strings. Compare the callback itself.
+ * At the merge base, look for moved callbacks even inside parameterized,
+ * conditional or skipped suites. Only plain registrations count at the head.
  * @param {string} text - Committed Jest source.
  * @param {boolean} [candidate] - Check focus in the new suite.
  * @returns {{title:string, body:string}[]} Literal cases with executable calls.
@@ -136,6 +150,20 @@ function cases(text, candidate = false) {
   }
   /** @param {ts.Node} node - Suite syntax. */
   function visit(node) {
+    if (!candidate) {
+      ts.forEachChild(node, visit);
+      if (!ts.isCallExpression(node)) return;
+      // Suites also register cases through aliases and conditional callees
+      // such as (isRoot ? test.skip : test). Changing how an existing
+      // callback is registered is not new evidence. Compare its body even
+      // when we cannot resolve the callee statically.
+      let fn = node.arguments[1];
+      while (fn && ts.isParenthesizedExpression(fn)) fn = fn.expression;
+      if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)))
+        return;
+      found.push({ title: '', body: bodyKey(fn.body, source) });
+      return;
+    }
     if (
       ts.isSourceFile(node) ||
       ts.isBlock(node) ||

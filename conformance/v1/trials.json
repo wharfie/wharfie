@@ -2,9 +2,24 @@
   "builds": ["instrumented", "release"],
   "seeds": [1],
   "counts": {
-    "required": { "cases": 20, "release": 124, "instrumented": 176 },
-    "withPromotion": { "cases": 21, "release": 126, "instrumented": 181 },
-    "controls": 19
+    "required": { "cases": 20, "release": 127, "instrumented": 179 },
+    "withPromotion": { "cases": 21, "release": 129, "instrumented": 184 },
+    "controls": 22
+  },
+  "qualification": {
+    "buildKind": { "instrumented": "test", "release": "release" },
+    "trialPrefix": "trial:",
+    "partitionBy": ["stagedVariant", "handlerSha256", "delayMs"],
+    "common": ["candidateSha", "suiteSha256", "platform", "runId"],
+    "uniquePerPartition": "inventorySha256",
+    "buildKey": ["engine", "buildKind"],
+    "mutants": {},
+    "positive": {
+      "mutantId": null,
+      "status": "passed",
+      "failedAssertion": null
+    },
+    "judgeControls": "once-per-suite-and-seed"
   },
   "cases": {
     "descriptor-01": {
@@ -63,6 +78,7 @@
         "bom",
         "duplicate",
         "exponent",
+        "exponent-upper",
         "high-surrogate",
         "low-surrogate",
         "negative-zero",
@@ -144,6 +160,7 @@
         "wrong-version",
         "wrong-attempt",
         "effect",
+        "effect-request",
         "sequence-gap",
         "two-terminals",
         "trailing-byte",
@@ -192,13 +209,14 @@
       "instrumented": ["before-fire", "after-fire"]
     },
     "stale-owner-01": {
+      "both": ["delayed-reporter"],
       "instrumented": [
         "takeover-first",
         "fire-first",
-        "delayed-reporter",
         "stale-attempt",
         "stale-generation",
-        "stale-fence"
+        "stale-fence",
+        "stale-head"
       ]
     },
     "pre-start-01": {
@@ -238,7 +256,9 @@
       "after-combined",
       "verifier",
       "dispatch-before",
-      "dispatch-after"
+      "dispatch-after",
+      "admission-p",
+      "admission-q"
     ],
     "duplicate-entry": ["entry-bijection"],
     "reset-timer": ["original-due"],
@@ -251,6 +271,7 @@
     "swapped-history": ["history-order"],
     "projection-drift": ["projection"],
     "session-drift": ["authority-session"],
-    "reset-dispatch": ["original-dispatch"]
+    "reset-dispatch": ["original-dispatch"],
+    "mixed-admission": ["admission-winner"]
   }
 }

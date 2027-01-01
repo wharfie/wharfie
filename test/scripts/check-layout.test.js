@@ -72,12 +72,23 @@ describe('direct product edges', () => {
   it('flags direct SDK, engine and helper imports in portable sources', () => {
     for (const [file, text] of [
       ['probe.py', 'from sdk.python import codec'],
+      ['probe.py', 'if __name__ == "__main__": from sdk.rust import codec'],
+      ['probe.py', 'from sdk.python \\\n  import codec'],
       ['probe.py', 'import json, engines.blood as oracle'],
+      ['probe.py', 'try: import json, \\\n  engines . blood as oracle'],
       ['probe.py', 'importlib.import_module("wharfie")'],
       ['probe.py', 'from scripts.helper import encode'],
       [
         'probe.go',
         'import (\n "os"\n w "github.com/wharfie/wharfie/sdk/go"\n)',
+      ],
+      [
+        'probe.go',
+        'import (\n "os" // exit (process)\n w "github.com/wharfie/wharfie/sdk/go"\n)',
+      ],
+      [
+        'go.mod',
+        'require (\n example.org/x v1.0.0 // (indirect)\n github.com/wharfie/wharfie/sdk/go v0.0.0\n)',
       ],
       ['go.mod', 'replace codec => ../../engines/rust'],
       ['probe.rs', 'use wharfie_app::codec;'],
@@ -97,22 +108,31 @@ describe('direct product edges', () => {
       expect(graph({ [`conformance/v1/${file}`]: text })).toEqual([
         expect.stringContaining('dependency'),
       ]);
-    expect(
-      graph({
-        'conformance/v1/check.py': 'from util.shim import probe',
-        'util/shim.py': 'from engines import probe',
-      }),
-    ).toEqual([expect.stringContaining('dependency')]);
+    for (const statement of [
+      'from util.shim import probe',
+      'if ready: from util . shim import probe',
+      'from util import shim',
+      'from util import (\n  other,\n  shim as local,\n)',
+      'from util import (  # shared (test) helpers\n  shim,\n)',
+    ])
+      expect(
+        graph({
+          'conformance/v1/check.py': statement,
+          'util/shim.py': 'from engines import probe',
+        }),
+      ).toEqual([expect.stringContaining('dependency')]);
   });
 
   it('allows standard libraries and independent guest and witness modules', () => {
     expect(
       graph({
         'conformance/v1/guest/client.py': 'import json, hashlib',
+        'conformance/v1/guest/example.py':
+          '"""Example: import sdk"""\n# import engines\nif ready: import json',
         'conformance/v1/guest/test_guest.py':
           'from unittest.mock import Mock\nfrom client import encode',
         'conformance/v1/driver/witness.go':
-          'import (\n "os/exec"\n "encoding/json"\n)',
+          'import (\n "os/exec" /* "sdk" */\n "encoding/json"\n)',
         'conformance/v1/check.rs': 'use std::io; use serde_json::Value;',
         'conformance/v1/reader.rs': '#[path = r#"check.rs"#] mod check;',
         'conformance/v1/probe.blood': 'import std.ffi',
@@ -866,6 +886,16 @@ describe('checkout references', () => {
         expect.stringContaining(
           'use.js:2 [host] untracked-or-wrong-case: ./other.js',
         ),
+      ]);
+      for (const ext of ['jsx', 'tsx'])
+        write(
+          `conformance/v1/helper.${ext}`,
+          "export * from '../../src/contracts/id.js';",
+        );
+      execFileSync('git', ['add', 'conformance'], { cwd: dir });
+      expect(relevant().filter((m) => m.includes('dependency:'))).toEqual([
+        expect.stringContaining('helper.jsx:1 [conformance] dependency'),
+        expect.stringContaining('helper.tsx:1 [conformance] dependency'),
       ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -58,11 +58,13 @@ workflow ID, mapped JSON input and
 caller `{metadata:{}}` by canonical bytes. Timestamps, file contents, owner,
 attempt, delivery and worker state do not participate. A mismatch conflicts
 without mutation. Create the run, immutable request and plan, admission
-receipt, cursor and initial work in one transaction. Preserve admitting
-authority as private provenance. Offline **new** admission acquires the
-next epoch, admits and releases to IDLE in that same transaction. First
-epoch is 1. Before commit, no run, work, authority change or consumed epoch;
-after commit, one run and IDLE at its admission epoch, even before reply.
+receipt, cursor and initial work in one transaction. Retain the exact
+[admitting authority](observations.md#admission-provenance) with the
+original decision, outside the request comparison. Offline **new**
+admission acquires the next epoch, admits and releases to IDLE in that
+same transaction. First epoch is 1. Before commit, no run, work,
+authority change or consumed epoch; after commit, one run and IDLE
+at its admission epoch, even before reply.
 Store initialization can precede this transaction but grants no authority.
 With an ACTIVE owner, fence that exact session and admit at its current
 epoch without replacing it. Acceptance never authorizes dispatch by the
@@ -85,16 +87,21 @@ one on completion) and these three fields:
 | FAILED | FAILED | FAILED |
 | UNCERTAIN | BLOCKED | UNCERTAIN |
 
+The [stored cursor disposition](observations.md#stored-disposition) is
+private. Both `failed` and `protocol-failed` use the same FAILED row above.
+
 ### Reads and refusals
 
 `authority` in inspect contains only `state` and `epoch`, **not** proof of
 liveness. Compare it to those two fields of the
 [private authority observation](observations.md#authority-session).
-Never return `sessionDigest` on a public channel. Killed owners stay
-ACTIVE or DRAINING as last committed.
+Never return `sessionDigest` or `admissionSessionDigest` on a public
+channel. Killed owners stay ACTIVE or DRAINING as last committed.
 An ordinary worker refuses either state with `OWNER_ACTIVE`. Takeover
 requires an inspected matching epoch in one of these states; refuse IDLE,
-wrong epoch or changed authority predecessor with `STALE_EPOCH`. Compare
+wrong epoch or changed authority predecessor with `STALE_EPOCH`. Drain
+also refuses any epoch other than the exact ACTIVE one. See the
+[interrupted drain probes](timer-replay-01.md#admission-01-and-drain-01). Compare
 the entire captured authority (state, epoch and private session) under
 the writer lock on acquisition/replacement. Read the latest run prefixes
 under that lock: an intervening fire alone does not change the authority.
@@ -111,7 +118,9 @@ locate work and cannot authorize it.
 For output require one exact bare `--confirm-sensitive-output` in position
 before even resolving identity or opening storage. Consent isn't access
 authority. Rebuild a single committed snapshot read-only. Verify every
-link and rehash every reachable output and its supporting evidence.
+link, including the [retained identities](README.md#retained-link-probes)
+even after timer consumption, and rehash every reachable output and its
+supporting evidence.
 
 For each settled activity the outcome transaction must bind immutable,
 independently checkable private evidence to that run, step, invocation,
@@ -243,17 +252,42 @@ identity read-only before **any** write, including recovery-capable open.
 Try inspect and start against the other engine in both directions, legacy
 Node and Cargo roots, mismatched app/revision/schema, an ambiguous file
 and a partial unprovable marker: `WRONG_STORE`, bytes and membership
-unchanged. For changed revision reuse an existing name with changed path.
-For missing store inspect requires `NOT_FOUND`.
+unchanged. For missing store inspect requires `NOT_FOUND`.
 
-On a missing root and again after completion try omitted, doubled,
-`--confirm-sensitive-output=true`, abbreviated and post-`--` confirmation:
-`CONSENT` before lookup (use a failing resolver). With exact consent on
-absence require `NOT_FOUND` and no creation. Reopen after normal cleanup
-without access to scratch or the test copy: confirmed output must still
-match. On isolated copies remove or alter one retained output, protocol
-record or exit binding at a time: `INTEGRITY` with no prefix, even when
-the summary and final value are intact.
+For `other-revision` follow `probes["root-01"]` in [schedules](schedules.json).
+After fresh offline creation at P (name `check`, delay 2000, IDLE 1),
+`pin-delay` stages the same real build and locks with only the authored
+wait changed to 60000 and the new descriptor independently pinned. Verify
+different revision and plan, identical run ID. Reuse the original root:
+inspect N, then start **the same N with Q**. Each gives exit 5, empty
+stdout and `WRONG_STORE` + LF before mapping, even though Q would conflict
+under the original revision. No writes, epoch change or app launch.
+Check unchanged membership and bytes after each with the original binding.
+
+For the ten both-build `<state>-<variant>` refusals cross `missing`
+(empty root) and `present` (completed, drained) with the five variants
+below. Replace only the confirmation token in the [manifest](timer-replay-01.json)
+`output` command with `consent.variants[variant]`. Require the exact
+`probes["consent-01"].argv[variant]` array in [schedules](schedules.json).
+Between `wharfie output --name N` and the final `--json` insert exactly:
+
+| Suffix | Tokens in order |
+| --- | --- |
+| `omit` | None |
+| `double` | `--confirm-sensitive-output` `--confirm-sensitive-output` |
+| `value` | `--confirm-sensitive-output=true` |
+| `abbreviate` | `--confirm-sensitive` |
+| `after-separator` | `--` `--confirm-sensitive-output` |
+
+Require exit 2, empty stdout and `CONSENT` + LF **before** general usage,
+descriptor resolution or store lookup. Use a failing resolver and verify
+it was never called. No app launch, disclosure or [mutation](#usage-01).
+With exact consent on absence require `NOT_FOUND` and no creation.
+Reopen after normal cleanup without access to scratch or the test copy:
+confirmed output must still match. In the six instrumented corruption
+trials use **exact consent** on isolated copies. Remove or alter one
+retained output, protocol record or exit binding at a time: `INTEGRITY`
+with no prefix, even when the summary and final value are intact.
 Pass private sentinels in path, malformed input, child stderr and operator
 environment. Check redaction also on errors. No uploading private evidence.
 
@@ -269,12 +303,14 @@ Check `flag-order` (JSON flag first), `duplicate-name`, `duplicate-json`,
 `--` is operator syntax; once present, the opaque suffix belongs to the
 mapper. The separate output-consent precedence still applies.
 
-`check-unchanged` compares an independent before/after snapshot of the
+`check-unchanged` compares independent before/after observations of the
 private root, its bytes and membership, authority, work, holds, runs and
-witness journals. A fresh empty root stays empty with null store and
-authority. No initialization, admission, epoch, activity, helper left
-alive, marker or scratch residue. Check both streams exactly, including
-absence of the input and private sentinels. For descriptor and usage
+witness journals. For an intentionally corrupt link compare the stored
+bytes directly; a successful logical export is forbidden. A fresh empty
+root stays empty with null store and authority. No new initialization,
+admission, epoch, activity, surviving helper, marker or scratch residue.
+Check both streams exactly, including absence of the input and private
+sentinels. For descriptor and usage
 refusals no app role may launch; for mapper refusals observe only the
 mapper role. Do not use the failing operator as the sole observer.
 
@@ -469,19 +505,106 @@ uncertainty or a wrong projection fails.
 
 #### Failed and malformed wire trials
 
-For `failed` and `protocol-failed` emit one such terminal
-at capture with sequence 1, `error` equal to
-`{"code":"probe","name":"Probe","message":"failed","details":{}}`
-and clean exit. Require FAILED at capture, history 4 ending in FAILED,
-empty outputs, that exact terminal, no work or successor. Separately
-inject zero or oversized length, truncated
-header/body, malformed value, unknown key/version, wrong attempt, effect,
-sequence gap, duplicate terminal, trailing byte, nonzero exit and an
-unconfirmed helper (leader exits while the acknowledged helper remains).
-Use independently locked faulty handler variants with the same entry
-marker. For each, require history 3 then ABANDONED at the same live epoch,
-UNCERTAIN capture, no authoritative result, successor or resend. Prove
-group cleanup and drain. Separately send malformed JSON, an extra byte
-or a valid reply followed by exit 1 from the mapper: require `MAPPER`
-and no admission. Generate large frames from the
-[boundary recipes](decisions.md#boundary-recipes), outside Git.
+Use `probes["wire-01"]` in [schedules](schedules.json) on **both**
+builds through the actual engine. Stage a separately locked variant per
+trial. Check its actual stdout bytes, final EOF and leader exit independently
+of the engine verdict. Require exactly the named fault, ordinary valid
+inputs and all other fields unchanged. No extra log, delimiter, padding,
+diagnostic on stdout or second fault. Leader exit is **0** unless listed.
+Missing bytes, unobserved exit, wrong variant or harness timeout fail.
+
+For these trials use `framing`: `frame(body)` is the unsigned **four-byte
+big-endian byte length** of [canonical UTF-8](README.md#codec-01) followed
+by those exact bytes, without LF. Use an absolute ASCII P containing only
+letters, digits, slash, dot, underscore and hyphen. Substitute the actual
+capture attempt ID, P and the manifest's A fingerprint in `completed`;
+the result is exactly the normal sequence-1 capture success with `A(P)`.
+Substitute P in `mapper` for the normal processVersion 1 reply. Call the
+two complete frames **C** and **M** respectively. `hex` replaces the
+**entire** stream, including any prefix. Otherwise `frames` is an ordered
+list of shallow overlays, each on a **fresh** base body for its role.
+If present, frame `prependBody` as a **complete standalone body** before
+those overlays; it inherits no fields. Substitute `capture.attemptId`
+there too. Recompute each prefix, concatenate the frames, then append
+only the indicated raw `suffixHex` bytes, if any.
+
+For `failures` and `malformed` use `@ready` with A and the normal mapper.
+Require one worker at E=2, one real capture release, initializer, exact
+start and synced entry before the reply. Check history 1–3, then the
+following distinct decisions at that same live epoch:
+
+* `failed` and `protocol-failed` are **valid** terminals. In C set `type`
+  to the trial name and **replace** `result` with `error` equal to
+  `{"code":"probe","name":"Probe","message":"failed","details":{}}`.
+  Reframe once. Require clean group exit, verified settlement, event 4
+  FAILED and `inspect-failed` at capture with the FAILED public triple.
+  Require stored disposition `FAILED` or `PROTOCOL_FAILED` respectively.
+  Confirm output FAILED at 4, empty outputs and that exact `{type,error}`.
+  In `expect.terminal`, `trial` and `failures.error` refer to the trial
+  name and error object, not literal reply strings.
+* Each `malformed` row below instead requires event 4 ABANDONED with
+  `started:true`, attempt ABANDONED with null settlement, `inspect-blocked`
+  at UNCERTAIN capture, disposition `ACTIVITY_UNCERTAIN`. Confirm output
+  BLOCKED at 4, empty outputs, null terminal. No authoritative result,
+  even with a valid first terminal. As [decided for M1](decisions.md#m1-protocol-failure-and-settlement),
+  ADR 0010's `protocol-failed` classification of a protocol violation
+  cannot replace missing verified terminal evidence under ADRs 0004/0019.
+  No synthetic frame, failure commit or change to v1 compatibility.
+
+| Trial | Exact component stdout and exceptional exit facts |
+| --- | --- |
+| `zero-length` | `00000000` hex, no body. |
+| `oversize` | `00100001` hex (1,048,577), no body or large allocation. |
+| `short-header` | `0000` hex, only two prefix bytes. |
+| `short-body` | `000000027b` hex, two declared bytes but only `{`. |
+| `bad-value` | `000000017b` hex, **complete** one-byte body containing incomplete JSON `{`. |
+| `extra-key` | C with top-level `unknown:true` added. |
+| `wrong-version` | C with `protocolVersion:2`. |
+| `wrong-attempt` | C with `attemptId` set to the syntactically valid [row 11 verify-attempt ID](vectors/ids.json); require it differs from the delivered capture ID. |
+| `effect` | C with `type:"effect"`, retaining `result`. |
+| `effect-request` | `frame(prependBody)` then C with `sequence:2`. The first body is a valid v1 request forbidden in ordinary mode. |
+| `sequence-gap` | C with `sequence:2` as the first and only frame. |
+| `two-terminals` | C then another complete C with `sequence:2`, each with its own length. |
+| `trailing-byte` | C then one raw `00` byte outside the frame. |
+| `bad-exit` | C unchanged, then leader exit 1. |
+| `helper` | C unchanged, exit 0 while one acknowledged helper is still alive in the group. |
+
+For `effect-request`, the first frame has prefix `0000010b` hex (267
+body bytes). Its **entire** canonical body, with `ID` replaced by the current
+47-byte capture attempt ID, is:
+
+```json
+{"attemptId":"ID","capability":"store","effectId":"effect-1","input":{},"operation":"write","protocol":"wharfie.activity","protocolVersion":1,"requestedReplayProperties":["idempotent"],"sequence":1,"type":"effect-request"}
+```
+
+No `result` on the request. Emit both frames together without waiting
+for a reply. The trial's `expect` adds to `malformed.expect`.
+Independently witness the complete bytes including the
+otherwise valid completed terminal for that attempt and `A(P)`, EOF
+and clean exit. A missing terminal or unknown `effect` type cannot stand
+in for this mode violation. Observe **only** `start` from the host: no
+`effect-result`, even a rejection. Verify zero effect dispatches, records,
+external requests or side effects. Use no external service. A completed
+suffix cannot repair the forbidden request.
+
+For `helper` require the [helper acknowledgement](observations.md#physical)
+before C. The helper closes protocol handles, ignores SIGTERM and stays
+alive past the leader's exit until forced cleanup. Do not hold the leader
+at the entry gate. Prove cleanup and reaping of the whole group. For
+every activity row require no successor, timer, work, resend or extra
+entry. Drain the still-serving worker, require clean exit and `inspect-idle`
+at E with the same head and disposition.
+
+For `mapperFaults` start N offline at a fresh root with the valid single
+suffix P. Observe **one** mapper and no activity:
+
+| Trial | Exact mapper stdout and exceptional exit facts |
+| --- | --- |
+| `mapper-malformed` | `000000017b` hex, exactly the same framing and incomplete JSON as `bad-value`. |
+| `mapper-trailing` | M then one raw `00` byte outside the frame. |
+| `mapper-exit` | M unchanged, then mapper exit 1. |
+
+Require operator exit 2, empty stdout, exactly `MAPPER` + LF on stderr,
+confirmed group exit and [unchanged state](#usage-01) without initialization
+or admission. Generate any large [boundary recipes](decisions.md#boundary-recipes)
+outside Git.

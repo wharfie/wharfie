@@ -64,7 +64,7 @@ try {
   ];
   const summary = [
     `Candidate: ${sourceCommit}`,
-    `Suite SHA-256 (${members} files): ${digest.digest('hex')}`,
+    `Case bundle SHA-256 (${members} files): ${digest.digest('hex')}`,
     '',
     'AWS whole-tree source snapshot | Used | Limit | Remaining',
     '--- | ---: | ---: | ---:',
