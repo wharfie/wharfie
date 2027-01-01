@@ -53,6 +53,10 @@ or an acknowledgement alone cannot establish that source.
   separate JSON receipt by content, or its attached receipt bound to
   the transcript inode, process, lengths and digest. Withholding
   confirmation from settlement preserves that private observation.
+  The Blood receipt also bounds grant receipt, terminal read or request
+  rejection, group disappearance and EOF. Reject an unaccounted direct
+  signal. A rejected request's trailing frame belongs to the recorded
+  bytes only and cannot supply a terminal observation.
   A store with a different representation (for example split
   frames or database rows) needs a corresponding read-only source and
   removal adapter before its evidence can be judged. Never infer private

@@ -1,0 +1,21 @@
+namespace portable
+
+priv fn drain_command(root: str, app: stage.Stage, epoch: i64) -> str needs { guard.Os, ledger.Os, ledger.Sql } fails { ledger.Error } {
+    let store = ledger.open(root, app, true)?
+    defer { ledger.close(store) }
+    let prior = ledger.observe(store, app)?
+    ledger.request_drain(store, app, prior, epoch)?
+
+    // Only the worker can finish supervision and release. Each observation
+    // ends its transaction before sleeping; a takeover must remain possible.
+    loop {
+        let owner = ledger.observe(store, app)?
+        if owner.epoch != epoch { fail ledger.Error { code: "STALE_EPOCH" } }
+        if owner.state == "IDLE" { break }
+        if owner.state != "DRAINING" || owner.session != prior.session {
+            fail ledger.Error { code: "STALE_EPOCH" }
+        }
+        sleep_ms(10)
+    }
+    "{\"kind\":\"wharfie.portable.drain\",\"schemaVersion\":1,\"epoch\":$epoch}"
+}

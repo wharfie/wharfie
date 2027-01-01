@@ -1,0 +1,309 @@
+"""Private Linux operator regressions. No changes to the v1 cases or judge."""
+import argparse
+from contextlib import closing
+from copy import deepcopy
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+
+DRIVER = Path(__file__).resolve().parents[4] / "conformance/v1/driver"
+sys.path.insert(0, str(DRIVER))
+from contract import (IDs, MANIFEST, SAFE, SCHEDULES, Violation, canonical, inventory, require,
+                      same, sha, validate_inputs)
+from oracle import current, document
+from processes import EntryAudit, SETTING, unresolved, until
+from recovery import finish_app, held, observe_blocked, remove_gate
+from schedules import waiting
+from trial import HISTORY, auth, build, contents, fresh
+
+
+def syntax(cfg):
+    with fresh(cfg, "cli-01", "nonleading-reservation") as t:
+        argv = [os.fsdecode(b"\xff"), "wharfie", "output", "--"]
+        cmd = t.command("cli", argv=argv, audit=unresolved(t.root, rule="cli-root"),
+                        offer=[t.key("root-published", None)])
+        require(cmd.finish() == (7, b'["\\ufffd","wharfie","output","--"]\n', b"cli\n"), "cli")
+        cli, = t.observer.cli
+        require(cli.argv[1:] == argv and cli.pid == cmd.proc.pid, "cli-exec")
+
+    with fresh(cfg, "private", "precedence") as t:
+        before = contents(t.root), contents(t.witness)
+        values = dict(N=t.ids.name, P=str(t.path))
+
+        def reject(tokens, reason="USAGE"):
+            argv = [values.get(a, a) for a in tokens]
+            count = len(t.observer.execs)
+            cmd = t.command("usage", argv=argv, offer=[t.key("root-published", None)],
+                            overrides={"WHARFIE_CONFIRM_SENSITIVE_OUTPUT": "true"},
+                            audit=unresolved(t.descriptor, t.root, rule="premature-lookup"))
+            t.finish(cmd, expected=2, error=reason)
+            require(t.observer.execs[count:] == [cmd.proc.pid], "premature-exec")
+
+        for tokens in SCHEDULES["probes"]["usage-01"]["argv"].values():
+            reject(tokens)
+        for tokens in SCHEDULES["probes"]["consent-01"]["argv"].values():
+            reject(tokens, "CONSENT")
+        reject(["wharfie"])
+        reject(["wharfie", "ctl"])
+        confirm = MANIFEST["consent"]["replace"]
+        reject(["wharfie", "output", "-n", "?", "--json"], "CONSENT")
+        reject(["wharfie", "output", "--", "N", confirm, "--json"], "CONSENT")
+        reject(["wharfie", "output", "--name", "N", confirm, "--json", confirm], "CONSENT")
+        reject(["wharfie", "output", "--name", "N", confirm, "--pretty"])
+        for name in ("", "A", "1a", "a-", "a--b", "a"*64, os.fsdecode(b"\xff")):
+            reject(["wharfie", "start", "check", "--name", name, "--json", "--", "P"])
+            reject(["wharfie", "output", "--name", name, confirm, "--json"])
+        for epoch in ("", "0", "01", "+1", "-1", "1 ", "1e2", str(SAFE+1), "9"*80):
+            for op in ("takeover", "drain"):
+                reject([epoch if a == "E" else a for a in MANIFEST["commands"][op]])
+        require((contents(t.root), contents(t.witness)) == before, "syntax-mutation")
+
+
+def declarations(cfg):
+    for change in ("unsupported", "malformed-and-unsupported", "two-timers"):
+        staged = deepcopy(cfg)
+        contract = staged.descriptor["contract"]
+        if change == "two-timers":
+            contract["workflows"]["check"]["steps"].append(dict(kind="timer", id="later", delayMs=1))
+        else:
+            contract["capabilities"].append("signals")
+        malformed = change == "malformed-and-unsupported"
+        if malformed:
+            contract["workloads"] = []
+        staged.descriptor_hash = sha(canonical(staged.descriptor))
+        with fresh(staged, "private", change) as t:
+            if change == "two-timers":
+                t.call("inspect", expected=3, error="NOT_FOUND")
+            cmd = t.command("start", audit=unresolved(t.root, rule="support-before-root"))
+            t.finish(cmd, expected=2 if malformed else 5, error="DESCRIPTOR" if malformed else "UNSUPPORTED")
+            require(not t.observer.mappers and not contents(t.root), "unsupported-start")
+
+
+def offline(cfg):
+    with fresh(cfg, "private", "offline", name="unit-" + "7"*58) as t:
+        absent = t.check()
+        no_setting = {SETTING: None}
+        offer = [t.key("root-published", None)]
+        for op in ("inspect", "output"):
+            t.call(op, expected=3, error="NOT_FOUND", overrides=no_setting, offer=offer)
+        wrong_pin = {"WHARFIE_PORTABLE_DESCRIPTOR_SHA256": "0"*64}
+        cmd = t.command("start", overrides=wrong_pin, audit=unresolved(t.root, rule="pin-before-root"))
+        t.finish(cmd, expected=6, error="INTEGRITY")
+        extra = t.root / "foreign"
+        extra.touch(0o600)
+        foreign = contents(t.root)
+        t.finish(t.command("start", path="relative"), expected=5, error="WRONG_STORE")
+        require(contents(t.root) == foreign and not t.observer.mappers, "preflight")
+        extra.unlink()
+
+        prefix = [t.ids.name if a == "N" else a for a in MANIFEST["commands"]["start"][:-1]]
+        for suffix in ([], ["--json", "--"], [os.fsdecode(b"/\xc3(")]):
+            t.call("start", argv=prefix + suffix, expected=2, error="MAPPER", overrides=no_setting)
+            same(t.check(), absent, "mapper-mutation")
+            require(not contents(t.root), "mapper-initialized")
+
+        # No input file or worker setting exists at this boundary.
+        t.admitted(t.call("start", overrides=no_setting, offer=offer if cfg.release else (),
+                          audit=unresolved(t.path, rule="input-lookup")))
+        before = t.stable()
+        t.replay()
+        t.conflict()
+        t.call("takeover", epoch=SAFE, overrides=no_setting, expected=2, error="SETTINGS")
+        for op in ("takeover", "drain"):
+            t.call(op, epoch=SAFE, expected=4, error="STALE_EPOCH")
+        files = contents(t.root), contents(t.witness)
+        for op, expected in (("inspect", t.history.inspect(t.authority)), ("output", t.history.output())):
+            same(t.call(op, overrides=no_setting, offer=offer), expected, "offline-read")
+            missing = ["other" if a == "N" else a for a in MANIFEST["commands"][op]]
+            t.call(op, argv=missing, expected=3, error="NOT_FOUND")
+        same(t.stable(), before, "offline-advance")
+        require((contents(t.root), contents(t.witness)) == files, "read-mutation")
+
+
+def submitter_death(cfg, boundary):
+    publication = boundary.startswith("root-")
+    case = "root-01" if publication else "admission-01"
+    with fresh(cfg, case, boundary) as t:
+        cmd = t.command("start", cuts=[t.cut(boundary, None)])
+        header, _ = t.hit(cmd)
+        same(header["hit"]["epoch"], None if publication else 1, "cut-epoch")
+        require(not cmd.out and not cmd.err, "premature-reply")
+        if publication:
+            members = [] if boundary == "root-before-publication" else ["blood.sqlite3"]
+            require(sorted(contents(t.root)) == members, "publication-members")
+        else:
+            fd = os.open(t.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        cmd.kill()
+        t.finish(cmd, expected=-9)
+        t.observer.mapped_by(cmd, t.path)
+        t.mapper_count = 1
+        if boundary == "admission-committed":
+            t.epoch = t.admission = 1
+            t.authority = auth(1, "IDLE")
+            t.check(t.authority, HISTORY[:1], [1])
+        else:
+            store = None if boundary == "root-before-publication" else t.history.store
+            same(t.snapshot(), dict(observationVersion=1, store=store, authority=None,
+                                    runs=[], work=[], holds=[]), "uncommitted")
+            t.call("inspect", expected=3, error="NOT_FOUND")
+            if not publication:
+                t.select_other()
+            t.admitted(t.call("start"))
+        t.replay()
+        t.conflict()
+        t.inspect()
+
+
+def active_admission(cfg):
+    # Hold the scheduler outside a transaction. A new name must borrow the
+    # live session without changing its epoch, first receipt or timer.
+    with fresh(cfg, "timer-replay-01", "active-admission") as t:
+        t.admit()
+        epoch = t.epoch + 1
+        worker = t.acquire(cuts=[t.cut("wait-committed", epoch, t.ids.attempt(0))])
+        t.hit(worker)
+        before = waiting(t, epoch)
+        second = IDs(cfg.descriptor, "second")
+        tokens = dict(N=second.name, P=str(t.other))
+        argv = [tokens.get(a, a) for a in MANIFEST["commands"]["start"]]
+        work = dict(runId=second.run, revisionId=second.revision, head=1, continuationId=second.cont[0],
+                    kind="ACTIVITY", targetId=second.inv[0], dueAtUnixMs=None)
+        created = None
+        for replay in (False, True):
+            reply = t.call("start", argv=argv, overrides={SETTING: None}, caller_observes=True)
+            same(reply, document("start", scope=second.scope, name=second.name, workflowId="check",
+                                 current=current("READY", 0), replayed=replay), "active-start")
+            after = t.snapshot()
+            first, added = after["runs"]
+            same(first, before["runs"][0], "active-prefix")
+            same(after["authority"], before["authority"], "active-authority")
+            same(added["scope"], second.scope, "active-scope")
+            same(added["receipt"], dict(name=second.name, workflowId="check", caller={"metadata": {}},
+                                        input={"path": str(t.other)}, admissionEpoch=epoch,
+                                        admissionSessionDigest=before["authority"]["sessionDigest"]),
+                 "active-receipt")
+            same(after["work"], [*before["work"], work], "active-work")
+            require(added["head"] == 1 and not added["attempts"], "submitter-dispatch")
+            if replay:
+                same(after, created, "active-replay")
+            else:
+                created = after
+        t.kill(worker)
+
+
+def damaged_copy(t):
+    # Keep the output and summary intact. Remove just the retained exit facts.
+    clone = t.base / "damaged"
+    shutil.copytree(t.root, clone)
+    with closing(sqlite3.connect(clone / "blood.sqlite3")) as db:
+        require(db.execute("UPDATE settlements SET exit=NULL WHERE exit IS NOT NULL").rowcount == 1,
+                "damage-fixture")
+        db.commit()
+    before = contents(clone)
+    for op in ("output", "inspect"):
+        t.call(op, overrides={"WHARFIE_DATA_ROOT": str(clone)}, expected=6, error="INTEGRITY")
+        require(contents(clone) == before, "corruption-repaired")
+
+
+def drain(cfg, replace):
+    with fresh(cfg, "private", "drain-takeover" if replace else "drain-release") as t:
+        worker, app = held(t)
+        epoch = t.epoch
+        replies = []
+
+        def before_write(pid, number, args):
+            if args[0] == 1 and not replies:
+                # Read independently while the drainer is stopped at its first stdout write.
+                replies.append(t.snapshot())
+                same(replies[0]["authority"], dict(epoch=epoch, state="IDLE", sessionDigest=None),
+                     "reply-before-release")
+
+        cmd = t.command("drain", epoch=epoch, overrides={SETTING: None},
+                        offer=[t.key("root-published", None)], audit=EntryAudit((1, 20), before_write))
+        end = until()
+        while True:
+            view = t.call("inspect", caller_observes=True, end=end)
+            if view["authority"]["state"] == "DRAINING":
+                break
+            same(view, t.history.inspect(t.authority), "drain-predecessor")
+        t.authority = auth(epoch, "DRAINING")
+        same(view, t.history.inspect(t.authority), "drain-projection")
+        before = t.stable(stable=False, held=True)
+        t.call("drain", epoch=epoch, expected=4, error="STALE_EPOCH")
+        same(t.call("start"), t.history.start(True), "draining-replay")
+        t.call("start", path=t.other, expected=4, error="CONFLICT")
+        new = ["second" if a == "N" else str(t.other) if a == "P" else a
+               for a in MANIFEST["commands"]["start"]]
+        t.call("start", argv=new, expected=4, error="OWNER_ACTIVE")
+        same(t.stable(held=True), before, "draining-mutation")
+        require(not cmd.out and not cmd.err and cmd.proc.returncode is None, "early-drain")
+        if replace:
+            successor = t.acquire(takeover=True)
+            t.finish(cmd, expected=4, error="STALE_EPOCH")
+            observe_blocked(t, successor, held=True)
+            finish_app(t, app)
+            t.stop(worker, 4, "STALE_EPOCH")
+            t.drain(successor)
+        else:
+            remove_gate(t)
+            same(t.finish(cmd), document("drain", epoch=epoch), "drain-reply")
+            t.stop(worker, 0)
+            t.authority = auth(epoch, "IDLE")
+            require(len(replies) == 1, "unobserved-reply")
+            same(waiting(t, epoch), replies[0], "release-advance")
+            damaged_copy(t)
+        t.path.unlink()
+        t.inspect()
+        same(t.call("output", overrides={SETTING: None}), t.history.output(), "retained-output")
+        t.replay()
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    for name in ("program", "handler", "reader", "runtime-lock", "loader-lock"):
+        parser.add_argument("--" + name, required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--verifier", type=Path)
+    mode.add_argument("--release", action="store_true")
+    args = parser.parse_args()
+    require(all(p.is_absolute() for p in vars(args).values() if isinstance(p, Path)), "absolute-inputs")
+    info = inventory()
+    require(info["commit"] == os.getenv("CANDIDATE_SHA", info["commit"]), "candidate")
+    validate_inputs()
+    version = subprocess.check_output(["go", "version", "-m", args.handler], text=True, timeout=10)
+    args.go = version.splitlines()[0].split()[-1]
+    require(re.fullmatch(r"go[0-9.]+", args.go), "witness-toolchain")
+    args.engine, args.schema = "blood", "blood.m1.3"
+    cfg = build(args)
+    print(info, "release" if cfg.release else "instrumented", cfg.locks)
+    syntax(cfg)
+    declarations(cfg)
+    offline(cfg)
+    if not cfg.release:
+        for boundary in ("root-before-publication", "root-published",
+                         "admission-before-commit", "admission-committed"):
+            submitter_death(cfg, boundary)
+        active_admission(cfg)
+    drain(cfg, False)
+    drain(cfg, True)
+    print("Blood private operator checks complete")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        # Never print raw argv, application data, credentials or captured streams.
+        print("operator check failed:", str(exc) if isinstance(exc, Violation) else type(exc).__name__,
+              file=sys.stderr)
+        sys.exit(1)
