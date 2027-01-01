@@ -83,6 +83,35 @@ fn journal_churn_does_not_excuse_a_link_or_public_file() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Unix-domain sockets and the hosted native witness"]
+fn a_socket_at_the_journal_name_is_a_wrong_store_before_any_write() -> Result<()> {
+    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+
+    for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
+        let t = Trial::stage(program)?;
+        let root = t.root("socket")?;
+        t.start(&root)?;
+        let dir = root.join("portable-rust");
+        let path = dir.join("ledger-journal");
+        let _listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let inode = path.symlink_metadata()?.ino();
+        let ledger = fs::read(dir.join("ledger"))?;
+        let binding = fs::read(dir.join("binding"))?;
+        let args = ["inspect", "--name", "run", "--json"];
+        for mut cmd in [t.engine(&root, &args), t.submit(&root, "fresh")] {
+            refused(&mut cmd, 5, "WRONG_STORE")?;
+            ensure!(path.symlink_metadata()?.ino() == inode);
+            ensure!(fs::read(dir.join("ledger"))? == ledger);
+            ensure!(fs::read(dir.join("binding"))? == binding);
+            ensure!(fs::read_dir(&dir)?.count() == 4);
+            ensure!(fs::read_dir(dir.join("attempts"))?.next().is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "holds a real exclusive SQLite writer beyond the portable busy timeout"]
 fn an_exclusive_writer_timeout_is_unavailable_storage_on_both_builds() -> Result<()> {
     for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
@@ -191,7 +220,7 @@ fn a_failed_private_rollback_copy_is_io_and_leaves_the_hot_source_untouched() ->
 #[ignore = "requires Linux SQLite rollback journals and the hosted native witness"]
 fn a_growing_commit_can_die_after_page_one_before_the_file_grows() -> Result<()> {
     let t = Trial::new()?;
-    for damage in ["none", "revision", "binding"] {
+    for damage in ["none", "revision", "binding", "version"] {
         let root = t.root(damage)?;
         t.start(&root)?;
         let snapshot = t.read(&root)?;
@@ -199,11 +228,12 @@ fn a_growing_commit_can_die_after_page_one_before_the_file_grows() -> Result<()>
         let path = dir.join("ledger");
         let journal = dir.join("ledger-journal");
         let db = Connection::open(&path)?;
-        // Only the committed revision (or binding) is wrong, not the
-        // external marker. The next unrelated transaction leaves it hot.
+        // Only the committed revision, binding or database version is
+        // wrong. The marker still matches and the next write leaves it hot.
         match damage {
             "revision" => db.execute_batch("UPDATE authority SET revision='other'")?,
             "binding" => db.execute_batch("UPDATE binding SET identity='{}'")?,
+            "version" => db.execute_batch("PRAGMA user_version=101")?,
             _ => {}
         }
         let old = fs::read(&path)?;
