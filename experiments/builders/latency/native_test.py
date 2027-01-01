@@ -48,7 +48,8 @@ def trial(mode):
             client = dict(**trace, **ids, **attrs, operation='check', exitCode=code,
                           receiptDigest=n.sha(n.encode_sorted(receipt)), loopback=False,
                           sentBytes=123, receivedBytes=234, inspections=1)
-            worker = dict(kind='wharfie.builder.worker-timing', schemaVersion=1, **ids, boot='one')
+            worker = dict(kind='wharfie.builder.worker-timing', schemaVersion=1, **ids,
+                          boot='00000000-0000-0000-0000-000000000001')
             admit = dict(**worker, operation='admit', pointsUs=dict(admit=0, validated=1, reserved=2, admitted=4))
             execution = dict(**worker, operation='execute', pointsUs=dict(
                 dispatch=3, snapshot=5, verified=6, claim=7, claimed=8, stage=9, staged=10, create=11,
@@ -140,6 +141,17 @@ class RegisteredTrials(unittest.TestCase):
         self.seeded['edits'][1]['startUs'] = 20_000_000
         with self.assertRaisesRegex(ValueError, 'serial'):
             n.report(self.trials)
+
+    def test_private_export_rejects_raw_event_fields_and_unbounded_labels(self):
+        n.exportable(self.seeded)
+        row = self.seeded['edits'][0]
+        row['diagnostics'] = [dict(message='private')]
+        with self.assertRaisesRegex(ValueError, 'unexpected evidence'):
+            n.exportable(self.seeded)
+        del row['diagnostics']
+        row['native']['spans'].append(['private/path', 1, 2])
+        with self.assertRaisesRegex(ValueError, 'timing label'):
+            n.exportable(self.seeded)
 
 
 if __name__ == '__main__':

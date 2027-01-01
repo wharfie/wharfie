@@ -43,18 +43,74 @@ def optional(path):
         return None
 
 
+def fields(value, allowed):
+    # Binding produces a new private file. Refuse to carry unrecognized
+    # payloads (in particular, a full CLI event with compiler messages).
+    require(isinstance(value, dict) and value.keys() <= set(allowed.split()), 'unexpected evidence fields')
+
+
+def exportable(trial):
+    fields(trial, 'kind schemaVersion mode environment driver machine worker client registrationDigest '
+                  'placement slots seed image project qualification complete edits')
+    require(type(trial['complete']) is bool, 'invalid completion marker')
+    for row in trial['edits']:
+        fields(row, 'tree edit startUs completionUs diagnosticUs queueUs cpuUs maxRssBytes '
+                    'submission attempt planDigest registrationDigest sourceDigest requestDigest '
+                    'state releases exitCode certified stale outcome check native plan admit execute')
+        for key in ('plan', 'native'):
+            trace = row.get(key)
+            if trace is None:
+                continue
+            common = ('kind schemaVersion operation planDigest registrationDigest sourceDigest '
+                      'requestDigest elapsedUs spans truncated inspections sentBytes receivedBytes '
+                      'cpuUs childCpuUs maxRssBytes')
+            fields(trace, common + ('' if key == 'plan' else
+                   ' submission attempt placement slots image seed project loopback receiptDigest exitCode'))
+            for counter in ('cpuUs', 'childCpuUs', 'maxRssBytes', 'inspections', 'sentBytes', 'receivedBytes'):
+                if counter in trace:
+                    integer(trace[counter])
+            if key == 'native':
+                require(type(trace['loopback']) is bool, 'invalid endpoint observation')
+            for name, _, _ in trace['spans']:
+                require(name in ('capture', 'stage', 'submit', 'inspect', 'ssh_spawn', 'auth_greeting',
+                                 'verify_greeting', 'packet', 'transfer', 'ack', 'reply', 'ssh_exit',
+                                 'validate', 'remember', 'diagnostic', 'poll_delay', 'delivery'),
+                        'unknown client timing label')
+        for key in ('admit', 'execute'):
+            trace = row.get(key)
+            if trace is None:
+                continue
+            fields(trace, 'kind schemaVersion operation attempt submission requestDigest sourceDigest boot pointsUs')
+            version(trace, 'wharfie.builder.worker-timing')
+            require(trace['operation'] == key and re.fullmatch('[0-9a-f-]{36}', trace['boot'])
+                    and all(trace[k] == row[k] for k in ('attempt', 'submission', 'requestDigest', 'sourceDigest')),
+                    'wrong worker observation')
+            fields(trace['pointsUs'], 'admit validated reserved admitted' if key == 'admit' else
+                   'dispatch snapshot verified claim claimed stage staged create created start dependencies '
+                   'cargo diagnostic cargoFinished detached remove removed cleaned settled')
+            for point in trace['pointsUs'].values():
+                integer(point)
+
+
 def bind(trial, state, worker=None):
     """On the analysis machine, join only sidecars, never source or raw event logs."""
     version(trial, TRIAL)
+    require(0 < len(trial['edits']) <= 404, 'invalid trial size')
+    if worker:
+        private(worker)
     for edit in trial['edits']:
         job = job_path(private(state), edit['submission'])
         key = digest(edit['planDigest'])
-        edit['native'] = optional(job / 'timing-check.json')
+        try:
+            edit['native'] = optional(private(job) / 'timing-check.json')
+        except FileNotFoundError:
+            edit['native'] = None
         edit['plan'] = optional(state / f'timing-plan-{key}.json')
         attempt = edit['attempt']
         require(re.fullmatch('[0-9a-f]{32}', attempt), 'bad attempt')
         for phase in ('admit', 'execute'):
             edit[phase] = optional(worker / f'{attempt}-{phase}.json') if worker else None
+    exportable(trial)
     return trial
 
 
