@@ -15,6 +15,7 @@ from worker import MARGINAL, TARGET, regular, require, sha, valid_project
 TRIAL = 'wharfie.builder.native-trial'
 HASHES = ('planDigest', 'registrationDigest', 'sourceDigest', 'requestDigest')
 WASTE = ('idle', 'retention', 'cancelled', 'failed')
+OTHER = ('storage', 'network', 'logs')
 
 
 def read(path):
@@ -300,6 +301,10 @@ def cost(trial, bill):
             'incomplete or unrelated bill')
     total = sum(integer(n) for part in ('computeMicros', 'wasteMicros') for n in bill[part].values())
     require(total == integer(bill['totalComputeMicros'], True), 'unallocated compute charges')
+    if bill.get('otherMicros') is not None:
+        require(set(bill['otherMicros']) == set(OTHER), 'incomplete noncompute charges')
+        for value in bill['otherMicros'].values():
+            integer(value)
     return total
 
 
@@ -348,11 +353,17 @@ def report(trials, bills=None, baseline=None):
                 or trial['driver'] != 'marginal'):
             ready = False
             continue
-        total = cost(trial, (bills or {}).get(mode))
+        bill = (bills or {}).get(mode)
+        total = cost(trial, bill)
         local = reference(trial, baseline)
         remote = (sum(r['cpuUs'] for r in warm.values())
                   if all(r.get('cpuUs') for r in warm.values()) else None)
         detail['computeMicrosPerUsefulEdit'] = total / len(cells) if total else None
+        detail['computeMicros'] = None if total is None else dict(
+            total=total, useful=sum(bill['computeMicros'].values()), **bill['wasteMicros'])
+        detail['otherMicros'] = bill.get('otherMicros') if bill else None
+        detail['meanWarmCpuUs'] = remote / len(warm) if remote else None
+        detail['meanLimitedLocalCpuUs'] = local / len(warm) if local else None
         detail['cpuReduction'] = 1 - remote / local if remote and local else None
         def target(field, limit):
             data = detail['warm'][field]

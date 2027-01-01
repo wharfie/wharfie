@@ -87,6 +87,10 @@ class RegisteredTrials(unittest.TestCase):
     def test_thresholds_waste_and_overlap(self):
         result = self.report()
         self.assertEqual(result['qualification'], 'met')
+        self.assertEqual(result['modes']['cold']['computeMicros'],
+                         dict(total=1_200_000, useful=960_000, idle=100_000, retention=100_000,
+                              failed=20_000, cancelled=20_000))
+        self.assertIsNone(result['modes']['cold']['otherMicros'])
         warm = result['modes']['cold']['warm']
         self.assertEqual(warm['workerQueueUs']['p90'], 0)
         self.assertEqual(warm['orchestrationUs']['p90'], 2_000_000)
@@ -99,6 +103,8 @@ class RegisteredTrials(unittest.TestCase):
         self.assertEqual(n.union([(0, 8), (2, 4), (7, 10)]), 10)
         self.assertEqual(n.stats([1] * 8 + [2, 3]), dict(p50=1, p90=2))
         bill = invoice(self.cold)
+        bill['otherMicros'] = dict(storage=500, network=300, logs=100)
+        self.assertEqual(n.cost(self.cold, bill), 1_200_000)
         bill['wasteMicros']['failed'] += 1
         with self.assertRaises(ValueError):
             n.cost(self.cold, bill)
