@@ -184,8 +184,8 @@ class Trial:
                     "mapper")
         return reply
 
-    def snapshot(self):
-        cmd = Command(self.observer, [self.build.reader], self.env, limit=16*MIB)
+    def snapshot(self, env=None):
+        cmd = Command(self.observer, [self.build.reader], env or self.env, limit=16*MIB)
         status, raw, err = cmd.finish(cmd.begin + WATCHDOG)
         require(status == 0 and not err, "reader")
         return decoded(raw)
@@ -329,3 +329,13 @@ class Trial:
                     starts=len(self.observer.apps), entries=(self.witness / "synced").stat().st_size,
                     transactions=[e["transaction"] for e in self.history.prefix],
                     actions=self.actions.copy(), order=self.log.copy())
+
+
+def contents(root):
+    """Private comparison, including unreferenced files. Never follow a link."""
+    entries = {}
+    for path in root.rglob("*"):
+        require(not path.is_symlink() and (path.is_file() or path.is_dir()), "root-membership")
+        entries[str(path.relative_to(root))] = (path.stat().st_mode, None if path.is_dir()
+                                               else sha(path.read_bytes()))
+    return entries

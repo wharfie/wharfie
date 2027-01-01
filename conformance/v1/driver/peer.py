@@ -388,8 +388,12 @@ def guard():
                 try:
                     child.wait(timeout=deadline - time.monotonic())
                 except sp.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.wait(timeout=5)
+                    os.killpg(child.pid, signal.SIGTERM)
+                    try:
+                        child.wait(timeout=.1)
+                    except sp.TimeoutExpired:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        child.wait(timeout=4.9)
                     sys.exit(1)
                 try:
                     os.killpg(child.pid, signal.SIGKILL)

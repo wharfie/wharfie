@@ -136,21 +136,6 @@ def inspect_stage(t, raw, code, reason):
             replace(handler, config.handler.read_bytes())
 
 
-def consent(t):
-    flag = "--confirm-sensitive-output"
-    for variant in ([], [flag, flag], [flag+"=true"], ["--confirm-sensitive"], ["--", flag]):
-        argv = ["wharfie", "output", "--name", t.ids.name, *variant, "--json"]
-        t.call("output", argv=argv, expected=2, error="CONSENT")
-        if t.history.prefix:
-            t.stable()
-        else:
-            t.check()
-    if not t.history.prefix:
-        t.call("output", expected=3, error="NOT_FOUND")
-        t.check()
-    t.note("consent-refusals", count=5)
-
-
 def race(t, conflict):
     t.write("A", record=False)
     paths = [t.path, t.other if conflict else t.path]

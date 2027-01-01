@@ -58,6 +58,7 @@ class Observer:
     def __init__(self, handler, witness, digest):
         require(libc.prctl(36, 1, 0, 0, 0) == 0, "subreaper")
         self.handler = handler
+        self.handler_paths = {str(handler)}
         self.witness = witness
         self.digest = digest
         self.live = set()
@@ -92,7 +93,7 @@ class Observer:
             require(self.apps and app.group == self.apps[-1].group, "helper-group")
             self.helpers.append(app)
             return
-        require(argv[0] == str(self.handler), "handler-argv")
+        require(argv[0] in self.handler_paths, "handler-argv")
         if mode == "cli":
             require(not {SETTING, CONTROL, "WHARFIE_DATA_ROOT", "WHARFIE_PORTABLE_DESCRIPTOR_SHA256",
                           "WHARFIE_PORTABLE_DESCRIPTOR"}.intersection(settings), "cli-env")

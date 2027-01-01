@@ -3,11 +3,10 @@ import os
 import signal
 import time
 
-from boundaries import consent
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, canonical, frames, measured,
                       packed, require, same, sha)
 from processes import Command, until, wall
-from trial import HISTORY, NEGATIVE, sync_dir
+from trial import HISTORY, NEGATIVE, contents, sync_dir
 
 OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
 
@@ -73,8 +72,6 @@ def first_worker(t, clock, collect):
 
 def success(t, *, collect=False):
     trial = t.trial
-    if trial == "before":
-        consent(t)
     t.admit(full=True)
     controlled = trial in OFFSETS
     proof = first_worker(t, wall() if controlled else None, collect)
@@ -156,8 +153,6 @@ def success(t, *, collect=False):
     t.mark("inspect-final")
     same(t.output(), output, "immutable-output")
     t.conflict()
-    if trial == "before":
-        consent(t)
     require(not t.path.exists(), "deleted-replay")
     expected = list(MANIFEST["actions"])
     if collect:
@@ -243,6 +238,7 @@ def verify(positive, lost, sibling, transcript):
     first_request = None
     for selected, action, assertion in targets:
         before = [t.stable() for t, _, _ in targets]
+        files = [(contents(t.root), contents(t.witness)) for t, _, _ in targets]
         require(measured(verifier)["sha256"] == verifier_sha == selected.build.locks["verifier"]["sha256"],
                 "verifier-identity")
         ids = selected.ids
@@ -258,7 +254,8 @@ def verify(positive, lost, sibling, transcript):
         cmd = Command(selected.observer, [verifier], selected.env, data=request+transcript, limit=65540)
         response = cmd.finish(cmd.begin + WATCHDOG)
         require(sha(transcript) == digest and measured(verifier)["sha256"] == verifier_sha, "proof-changed")
-        for (t, _, _), snapshot in zip(targets, before):
+        for (t, _, _), snapshot, original in zip(targets, before, files):
+            require((contents(t.root), contents(t.witness)) == original, "proof-side-effect")
             same(t.stable(), snapshot, "verification-only")
         verdict(*response, verifier_sha, digest, positive.history.original, assertion)
         lost.mark(action, assertion=assertion)

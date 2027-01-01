@@ -1,6 +1,7 @@
 """Standalone judge. stdout is an allowlisted, replayable JSONL report."""
 import argparse
 from contextlib import contextmanager
+from copy import copy
 import os
 from pathlib import Path
 import platform
@@ -10,12 +11,15 @@ import sys
 import tempfile
 import traceback
 
-from contract import (HERE, MANIFEST, PROFILE, VERIFICATION, Violation, canonical,
-                      inventory, measured, require, same, validate_inputs)
+from contract import (HERE, MANIFEST, PROFILE, TRIALS, VERIFICATION, Violation, canonical,
+                      inventory, matrix, measured, require, same, validate_inputs)
 from boundaries import admission_checks, stage_checks
+from probes import consent_checks, corruption_checks, identity_checks, settings_checks
+from roots import root_checks
 from schedules import blocked, lose, success, verify
-from recovery import recovery_checks
+from recovery import fire_cut, recovery_checks
 from trial import build, fresh
+from wire import wire_checks
 
 MUTANTS = {
     "duplicate-entry": "entry-bijection",
@@ -37,6 +41,31 @@ def emit(**row):
     print(canonical(row).decode(), flush=True)
 
 
+def exercise(row):
+    emit(result="exercise", **row)
+
+
+class Inventory:
+    """One build, one seed. Never interpret a subset as qualification."""
+
+    def __init__(self, expected):
+        self.pending = set(expected)
+        self.count = 0
+
+    def accept(self, row):
+        key = (row["case"], row["trial"])
+        require(key in self.pending and row["seed"] == 1, "extra-cell")
+        self.pending.remove(key)
+        self.count += 1
+        emit(result="pass", **row)
+
+    def finish(self):
+        if self.pending:
+            emit(result="incomplete", missing=sorted(self.pending))
+            raise Violation("missing-cells")
+        return self.count
+
+
 @contextmanager
 def peer(args, fault="none", combined=False):
     """Stage a closed peer variant. No runtime switch or driver imports."""
@@ -55,22 +84,23 @@ def peer(args, fault="none", combined=False):
         options.reader, options.verifier = Path(d) / "reader", Path(d) / "verifier"
         options.runtime_lock, options.loader_lock = options.program, HERE / "peer.py"
         options.release = False
+        options.probe = options.root_inputs = None
         yield build(options)
 
 
-def paired(config):
+def paired(config, record=exercise):
     with fresh(config, "timer-replay-01", "before") as good:
         evidence = success(good, collect=not config.release)
-        emit(result="pass", **good.trace())
+        record(good.trace())
         path = None if config.release else good.path
         with fresh(config, "timer-replay-01", "after", path=path) as other:
             success(other)
-            emit(result="pass", **other.trace())
+            record(other.trace())
             with fresh(config, "lost-start-01", "after-entry", name=MANIFEST["negative"]["name"]) as lost:
                 lose(lost)
                 blocked(lost)
                 same(lost.actions, MANIFEST["negative"]["actions"], "negative-order")
-                emit(result="pass", **lost.trace())
+                record(lost.trace())
                 if not config.release:
                     split = len(lost.actions)
                     verify(good, lost, other, evidence)
@@ -78,42 +108,90 @@ def paired(config):
                     evidence = None
                     lost.mark("discard-capture")
                     same(lost.actions[split:], VERIFICATION["actions"], "proof-order")
-                    emit(result="pass", case="evidence-pair-01",
-                         controls=["evidence-match", "evidence-foreign", "evidence-fence"],
-                         order=lost.actions[split:])
+                    for trial in TRIALS["cases"]["evidence-pair-01"]["instrumented"]:
+                        record(dict(case="evidence-pair-01", trial=trial, seed=1,
+                                    assertion=VERIFICATION[trial]["assertion"],
+                                    engine=config.engine, buildMode="instrumented",
+                                    revision=good.ids.revision, descriptorSha256=config.descriptor_hash,
+                                    order=lost.actions[split:]))
 
 
-def one(config, trial):
-    with fresh(config, "timer-replay-01", trial) as t:
-        success(t, collect=trial == "before" and not config.release)
-        emit(result="pass", **t.trace())
+def one(config, trial, record=exercise, case="timer-replay-01"):
+    with fresh(config, case, trial) as t:
+        success(t, collect=case == "timer-replay-01" and trial == "before" and not config.release)
+        record(t.trace())
 
 
 def identify(config, subject):
     emit(subject=subject, payloads=config.locks, descriptorSha256=config.descriptor_hash,
+         sourceLocks=config.descriptor["inputs"], seed=1,
          buildMode="release" if config.release else "instrumented")
 
 
-def probes(config):
-    for checks in (stage_checks, admission_checks, recovery_checks):
+def run_engine(config):
+    cells = Inventory(matrix(config.release, config.promotion))
+    if config.release:
+        program = config.program.read_bytes()
+        for marker in (b"WHARFIE_TEST_CONTROL_FD", b"capture-before-cleanup", b"verify-only",
+                       b"takeover-observed", b"reporter-ready", b"stale-rejected"):
+            require(marker not in program, "release-control")
+    paired(config, cells.accept)
+    if not config.release:
+        for trial in MANIFEST["trials"][2:]:
+            one(config, trial, cells.accept)
+    for checks in (stage_checks, admission_checks, root_checks, settings_checks,
+                   consent_checks, wire_checks, recovery_checks, identity_checks, corruption_checks):
+        if checks in (identity_checks, corruption_checks) and not config.probe:
+            continue
         for row in checks(config):
-            emit(result="pass", **row)
+            cells.accept(row)
+    if config.promotion:
+        long = copy(config)
+        long.long_delay = True
+        build(long)
+        identify(long, config.engine)
+        for trial in MANIFEST["trials"][:2 if config.release else None]:
+            one(long, trial, cells.accept, "timer-replay-60")
+    return cells.finish()
 
 
 def controls(args):
-    require(set(PROFILE["judgeControls"]) <= set(MUTANTS) | {"valid-orderings"}, "control-inventory")
+    require(set(PROFILE["judgeControls"]) == set(TRIALS["controls"]), "control-inventory")
+    cells = Inventory((case, trial) for case, trials in TRIALS["controls"].items() for trial in trials)
+    with peer(args) as valid:
+        identify(valid, "role-peer")
+        for checks in (wire_checks, stage_checks, admission_checks, settings_checks, consent_checks):
+            for row in checks(valid):
+                exercise(row)
     for combined in [False, True]:
         with peer(args, combined=combined) as valid:
             identify(valid, "combined-peer" if combined else "separate-peer")
+
+            def ordering(row):
+                exercise(row)
+                if row["case"] == "timer-replay-01" and row["trial"] in ("before", "after"):
+                    transactions = row["transactions"]
+                    require(len(set(transactions[4:7])) == (1 if combined else 3), "peer-ordering")
+                    name = row["trial"] + ("-combined" if combined else "-separate")
+                    cells.accept(dict(row, case="valid-orderings", trial=name))
+
             if not combined:
-                probes(valid)
-                paired(valid)
+                paired(valid, ordering)
+                cells.accept(dict(case="valid-orderings", trial="verifier", seed=1,
+                                  descriptorSha256=valid.descriptor_hash, order=VERIFICATION["actions"]))
             else:
-                one(valid, "before")
-            for trial in MANIFEST["trials"][1 if combined else 2:]:
+                for trial in ("before", "after"):
+                    one(valid, trial, ordering)
+            for trial in MANIFEST["trials"][2:]:
                 one(valid, trial)
-    emit(control="valid-orderings", result="pass")
+            if combined:
+                for case, live, trial in [("stale-owner-01", True, "fire-first"),
+                                          ("timer-consumed-01", False, "after-fire")]:
+                    with fresh(valid, case, trial) as t:
+                        fire_cut(t, after=True, live=live)
+                        exercise(t.trace())
     for fault, expected in MUTANTS.items():
+        variants = []
         for combined in ([False, True] if fault == "same-wrong-answer" else [False]):
             with peer(args, fault, combined) as mutant:
                 identify(mutant, fault)
@@ -125,9 +203,18 @@ def controls(args):
                 except Violation as failure:
                     if str(failure) != expected:
                         raise
+                    variants.append(dict(combined=combined, descriptorSha256=mutant.descriptor_hash))
                     emit(control=fault, assertion=expected, result="caught", combined=combined)
                 else:
                     raise Violation("mutant-escaped")
+        if fault in TRIALS["controls"]:
+            cells.accept(dict(case=fault, trial=expected, seed=1, variants=variants, assertion=expected))
+    # Additional driver exercises are not candidate engine results or extra
+    # cells of the versioned controls matrix.
+    with peer(args) as valid:
+        for row in recovery_checks(valid):
+            exercise(row)
+    return cells.finish()
 
 
 def main():
@@ -138,10 +225,12 @@ def main():
     engine = sub.add_parser("engine")
     for command in (engine, synthetic):
         command.add_argument("--handler", required=True, type=Path)
-        command.add_argument("--promotion", action="store_true")
+    engine.add_argument("--promotion", action="store_true")
     engine.add_argument("--engine", choices=("rust", "blood"), required=True)
     engine.add_argument("--schema", required=True)
     engine.add_argument("--release", action="store_true")
+    engine.add_argument("--probe", type=Path)
+    engine.add_argument("--root-inputs", type=Path)
     for option in ("program", "reader", "verifier", "runtime-lock", "loader-lock"):
         engine.add_argument("--" + option, type=Path, required=option != "verifier")
     args = parser.parse_args()
@@ -156,23 +245,21 @@ def main():
     require(info["commit"] == os.getenv("CANDIDATE_SHA", info["commit"]), "candidate")
     validate_inputs()
     emit(**info, target=PROFILE["target"], profile=MANIFEST["profile"], command=args.command,
-         delayMs=MANIFEST["promotionDelayMs" if args.promotion else "delayMs"],
+         delayMs=MANIFEST["delayMs"], promotion=getattr(args, "promotion", False),
          platform=os.confstr("CS_GNU_LIBC_VERSION"), python=platform.python_version(),
          go=args.go, witnessSha256=measured(args.handler)["sha256"])
     if args.command == "controls":
-        controls(args)
+        count = controls(args)
     else:
         require(args.release == (args.verifier is None), "verifier-mode")
+        require(not (args.release and args.probe), "release-probe")
         require(args.schema and all(p is None or p.is_absolute() for p in
-                (args.program, args.reader, args.verifier, args.runtime_lock, args.loader_lock)), "inputs")
+                (args.program, args.reader, args.verifier, args.runtime_lock, args.loader_lock,
+                 args.probe, args.root_inputs)), "inputs")
         cfg = build(args)
         identify(cfg, args.engine)
-        probes(cfg)
-        paired(cfg)
-        for trial in MANIFEST["trials"][2:]:
-            if not cfg.release:
-                one(cfg, trial)
-    emit(result="complete", command=args.command, **info)
+        count = run_engine(cfg)
+    emit(result="complete", command=args.command, cells=count, **info)
 
 
 if __name__ == "__main__":
