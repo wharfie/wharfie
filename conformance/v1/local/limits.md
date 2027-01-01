@@ -74,6 +74,9 @@ recheck and return exact retained entry even after settlement. Changed
 duplicate, fresh stale append, corrupt prefix or sink rejection: no ACK,
 no second entry. Previously retained entries survive uncertainty. A stale
 reporter cannot append merely because the guard can retain a transcript.
+Order each commit against [owner death, live takeover and abandonment](interruption.md#concrete-orders).
+The earliest cuts off fresh appends, including before the stored attempt
+changes. Only an entry committed earlier can be read back later.
 Under [0022](../../../docs/architecture/decisions/0022-durable-activity-log-append.md#acknowledgement-follows-the-selected-host-sink),
 definitive sink rejection **fails the physical attempt**. Even with a clean
 terminal and group exit: no settlement, no successor, retain the accepted

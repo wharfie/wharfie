@@ -49,7 +49,7 @@ def histories():
         require(last == str(len(rows)) and uncertainty == ("-" if anchor is None else str(anchor)),
                 "public-sequence")
         traces[name] = rows
-    require(len(traces) == 22, "event-inventory")
+    require(len(traces) == 24, "event-inventory")
     return traces
 
 
@@ -74,6 +74,8 @@ def check_history(traces, stops):
         (5, 5, "TIMER_FIRED"), (6, 5, "CLAIMED"), (7, 6, "ABANDONED:unstarted"),
         (8, 7, "CLAIMED"), (9, 8, "STARTED"), (10, 9, "COMPLETED")], "claim-takeover")
     for name, events in {
+        "direct-blocked": ["CLAIMED", "STARTED", "ABANDONED:started"],
+        "direct-requested": ["CLAIMED", "STARTED", "CANCEL_DECIDED:REQUESTED", "ABANDONED:started"],
         "ready-cancel": ["CANCEL_DECIDED:CANCELLED"],
         "claimed-cancel": ["CLAIMED", "CANCEL_DECIDED:CANCELLED"],
         "wait-cancel": ["CANCEL_DECIDED:CANCELLED", "SIGNAL_REJECTED"],

@@ -341,7 +341,8 @@ path, transcript, actor, reason text or input in redacted output.
   signal, successful cancelled prefix and successor failure. Terminal null
   for RUNNING/BLOCKED, `{type:"completed",result}` on completion (repeat
   final value), else `{type,error}`. CANCELLED uses `cancelled` with durable
-  reason. FAILED uses `failed` or `protocol-failed`, plus **only timed
+  request reason even if the [component error differs](interruption.md#concrete-orders).
+  FAILED uses `failed` or `protocol-failed`, plus **only timed
   workflow** `deadline-exceeded` with verified evidence. Use the exact
   successor error on overflow. No log, input or attempt metadata.
 * `logs.scope` adds `invocationId,activityId,attemptId,generation,epoch` to

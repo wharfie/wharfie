@@ -67,32 +67,54 @@ by order even for equal clocks. Repeat refusals with otherwise perfect
 exit evidence; for begun unsafe work **no proof** means no outcome, no
 successor, block as below. The wire and the ledger are separate assertions.
 
-[orders.raw](orders.raw) contains 73 space-delimited trials:
-`trial D terminal chronologyCheck proofCheck orderedMarks…`. Dash means
+[orders.raw](orders.raw) contains 101 space-delimited fixture trials:
+`trial D terminal chronologyCheck proofCheck [U<sequence>] orderedMarks…`. Dash means
 untimed (direct `single`) or no possible proof. `ok` passes the interruption
-chronology only. A lowercase error names the required refusal; uppercase
-denotes the proved **invocation** outcome, not the run outcome.
+chronology only. A lowercase error names the fixture refusal (see
+[assertion mapping](register.md#assertions-and-inventory)); uppercase
+denotes the proved **invocation** outcome, not the run outcome. `U` supplies
+the proposed reconciliation's anchor independently of the clock journal.
 
 Each mark is `letter<UnixMs>:<monotonicMs>` in independent **evidence
 order**, not timestamp order. S is durable start, B complete start write,
 R request commit, G guard entrusted with that committed request, X observed
-owner death, A original abandonment, C host cancel acceptance, W complete cancel write, L accepted
-log, T terminal observation and K commit or later verification. K and A
-are never substitute arrival times. This is a projection of the ordered
-journal and committed facts; no public event for B/G/X/C/W/L/T. Check the
+owner death, V committed takeover fencing a still-live owner, A original
+started abandonment, C host cancel acceptance, W complete cancel write,
+L first durable log acceptance, T terminal observation and K proposed
+settlement or reconciliation. K and A are never substitute arrival times.
+This is a projection of the ordered journal and committed facts; no public
+run event for B/G/X/V/C/W/L/T. Check the
 attempt and journal binding of each mark, complete coverage and causality.
 No sorting, presumed tie winner or inference from timestamps or frame
 presence. Require independent order even when **both** clocks tie. Missing,
 repeated, ambiguous, reset or contradictory observations fail closed.
+
+For the old attempt the **first of X, V and A** ends authority. Order V
+independently of A, even at the same millisecond; takeover may precede
+abandonment. X does not clear the stored ACTIVE record. A wire success
+before or after loss cannot justify a subsequent direct commit. Require
+the actual A and **separate** anchored RECONCILED under current authority,
+even if T preceded X. No A, no resolution, or wrong U: `anchored-proof`.
+Use epoch 2 for the original attempt, finish recovery and release by IDLE
+3, then reconcile under a fresh quiescent epoch 4 in these examples.
+
+Check [run histories](events.raw) separately. Timed cases without prior R
+use `blocked` (U7), or `fenced` if R follows A (U7, head 9); prior R uses
+`cancel-recovered` through head 10 (R at 7, rejection at 8, U9, rejection
+at 10). Direct cases use `direct-blocked` (U4) or `direct-requested` (U5).
+Verify both the original sequence **and** the head immediately before
+resolution, plus attempt, original fence, A time and exact host and output
+digests. Mutate each separately; an intact terminal cannot repair a mismatch.
 
 For a prior R compare the immutable request on the abandoned attempt,
 and separately the record entrusted at G for a relay. The private fixture
 compares request ID `stop`, actor `local`, original R time, attempt, fence
 and reason. Remove either record or change just its fence or reason while
 keeping valid traffic: refuse. A later fence must leave the abandoned
-record untouched. L in these fixtures is first acceptance, not a later
-readback: L before A may be verified after A, but a fresh L after A
-cannot be committed even by a guard entitled to finish delivery.
+record untouched. L before loss may be verified by readback after loss.
+A fresh L after **any** of X, V or A cannot be committed even by an
+entrusted guard. Test `X L A` and `V L A` against `L X A` and `L V A`,
+including ties. Reclassifying a late L as readback cannot make it valid.
 
 For these paired clocks, use `mono(T)−mono(C)` or
 `mono(T)−(mono(S)+timeoutMs)` for grace, never Unix subtraction.
@@ -116,6 +138,19 @@ Alter only the reason, generation, input or component attempt. Separately
 omit, truncate or repeat the cancel; report unknown or short writes despite
 having a complete local copy; alter a captured body under its old hash;
 reject the log at the sink. None can establish a cancelled outcome.
+
+The **host cancel reason must equal R**. The component's structured
+`cancelled.error` need **not** echo it: 0010 defines physical evidence,
+0013 and 0019 require the matching host cancellation, and
+[0031](../../../docs/architecture/decisions/0031-verified-sensitive-run-output.md#L94-L102)
+selects the durable reason for disclosure. In a separate authentic capture
+change only the component message to `Cancelled by stranger.`, reframe and
+bind its fresh digest. Accept both direct and reconciled cancellation with
+the unchanged matching host frame. Preserve that component evidence exactly;
+confirmed output still says `Cancelled by operator.`. Reject disclosing
+the component message. Changing the **host** reason fails even with a new
+hash. Neither a stale digest nor a new digest substituted under a prior
+resolution is valid.
 
 | Trial | Physical facts, in order | Required result |
 | --- | --- | --- |
@@ -170,9 +205,14 @@ the independent outer watchdog.
   A**. `A96 R97 C98` cannot settle, even with a later matching write.
   `R96 G96 X97 A97 C98 W99` can: the live owner already entrusted the
   exact request, fence, attempt and reason to this guard before dying.
-  Also test relay between X and A. If C follows X or A, require R then G
-  before the first loss of authority; never infer the handoff from the
-  presence of intent. G never grants ledger authority.
+   Also test relay between X or V and A. If **W** follows loss, require R
+   then G before the first loss, whether C precedes or follows loss. For
+   each of X and V, reject `R C loss W` and `R loss C W`; accept `R G C
+   loss W` and `R G loss C W` only with exact handoff, unique writer, full
+   write, A and anchored resolution. `R C W loss` needs no relay. Test
+   both orders at a tie. A guard may finish its own already entrusted
+   write, never restart an owner's partial or ambiguous one. G never grants
+   ledger authority.
   Kill before signal, then again after possible delivery: exactly
   one complete host frame in the former, no retransmit in the latter. Missing
   delivery proof blocks cancelled settlement. Fresh cancel through a dead
@@ -189,7 +229,8 @@ the independent outer watchdog.
    killed and reaped. Require cleanup separately from settlement.
   No new release on lost start, kill, watchdog, missing terminal or live
   helper. For `cancelled` require prior R retained on that very attempt,
-  exact matching host reason/frame and terminal. A request first attached
+   exact matching host reason/frame and a valid `cancelled` terminal.
+   A request first attached
   after uncertainty does not count. Under [0013](../../../docs/architecture/decisions/0013-durable-cancellation-and-evidence-reconciliation.md#evidence-backed-reconciliation)
   **no** post-cancel `protocol-failed` transcript settles.
 * Require sender and runner quiescence for reconciliation. Compare T's
