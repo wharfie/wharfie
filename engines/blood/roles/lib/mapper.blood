@@ -20,10 +20,12 @@ priv fn channel() -> Pipe needs { Os } fails { stage.Error } {
     Pipe { reader, writer }
 }
 
-priv fn child(fd: i32, name: str, first: u64, dir: i32, null_fd: i32, out: i32, ack: i32) needs { Os } {
+priv fn child(fd: i32, name: str, first: u64, dir: i32, null_fd: i32, out: i32,
+    ack: i32, gate: i32, preparation: i64) needs { Os } {
     let _ = Os.mask(63)
     if Os.group(0, 0) == 0 && Os.chdir(dir) == 0 && Os.dup(null_fd, 0) == 0 &&
-        Os.dup(out, 1) == 1 && Os.dup(null_fd, 2) == 2 && close_on_exec() {
+        Os.dup(out, 1) == 1 && Os.dup(null_fd, 2) == 2 && close_on_exec() &&
+        released(gate, preparation) {
         let keep: Vec<u8> = []
         let _ = Os.exec(fd, name, first, c"WHARFIE_NATIVE_MODE=mapper", keep, AT_EMPTY_PATH)
     }
@@ -31,24 +33,6 @@ priv fn child(fd: i32, name: str, first: u64, dir: i32, null_fd: i32, out: i32, 
     // success CLOEXEC closes its only remaining writer inside execveat.
     while Os.write(ack, "!") == EINTR {}
     Os.quit(127)
-}
-
-priv fn now() -> i64 needs { Os } fails { stage.Error } {
-    let t = Os.ns(1)
-    if t < 0 { fail io() }
-    t
-}
-
-priv fn launched(ack: i32, preparation: i64) -> i64 needs { Os } fails { stage.Error } {
-    let byte: Vec<u8> = [0]
-    loop {
-        let n = Os.read(ack, mut byte, 0)
-        let t = now()?
-        if t >= preparation { fail io() }
-        if n == 0 { return t }
-        if n != AGAIN && n != EINTR { fail io() }
-        let _ = Os.sleep_us(1000)
-    }
 }
 
 // After waitid(WNOWAIT) the leader pins the group number and its children
@@ -172,6 +156,16 @@ priv fn finish(pid: i32, out: i32, eof: bool, mut result: Outcome) needs { Os } 
 
 priv fn supervise(fd: i32, name: str, first: u64, s: Scratch, null_fd: i32,
     mut safe: bool) -> codec.Value needs { Os } fails { stage.Error } {
+    let gate = channel()?
+    defer {
+        let _ = Os.close(gate.reader)
+        let _ = Os.close(gate.writer)
+    }
+    let stamp = channel()?
+    defer {
+        let _ = Os.close(stamp.reader)
+        let _ = Os.close(stamp.writer)
+    }
     let out = channel()?
     defer { let _ = Os.close(out.reader) }
     let ack = try { channel()? } catch {
@@ -182,9 +176,10 @@ priv fn supervise(fd: i32, name: str, first: u64, s: Scratch, null_fd: i32,
     }
     defer { let _ = Os.close(ack.reader) }
     let before = Os.ns(1)
+    let preparation = before + 60000000000
     let pid = if before < 0 { -1 } else { Os.fork() }
     if pid == 0 {
-        child(fd, name, first, s.fd, null_fd, out.writer, ack.writer)
+        child(fd, name, first, s.fd, null_fd, out.writer, ack.writer, gate.reader, preparation)
         fail io()
     }
     let a = Os.close(ack.writer)
@@ -195,7 +190,7 @@ priv fn supervise(fd: i32, name: str, first: u64, s: Scratch, null_fd: i32,
     let result = Outcome {}
     try {
         if a != 0 || b != 0 { fail io() }
-        let at = launched(ack.reader, before + 60000000000)?
+        let at = launched(ack.reader, gate.writer, stamp, preparation)?
         result.deadline = at + LIMIT
         observe(pid, out.reader, first, result.deadline, mut f)?
     } catch {

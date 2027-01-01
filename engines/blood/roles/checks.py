@@ -13,7 +13,7 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE.parents[2] / "conformance/v1/driver"
 sys.path.insert(0, str(DRIVER))
-from contract import (MANIFEST, MIB, SCHEDULES, TRIALS, canonical, inventory, measured,
+from contract import (MANIFEST, SCHEDULES, TRIALS, canonical, inventory, measured,
                       packed, read, require, sha)
 from oracle import wire_bytes
 from processes import EntryAudit, MapperTimeout, compose, group_gone, sample
@@ -140,8 +140,14 @@ def mapper(build, label, items, *, good=False, status=0, extra=False):
             obs.expect_stdout("mapper", expected)
         timeout = MapperTimeout(obs) if label == "timeout" else None
         removed = []
+        held = []
 
         def check(pid, number, args):
+            if number == 61:  # park the submitter on its first wait4
+                if timeout and pid in obs.commands and not held:
+                    held.append(pid)
+                    return False
+                return
             if number == 322:  # execveat entry, deliberately widen fork → exec
                 if timeout:
                     time.sleep(.4)
@@ -156,8 +162,13 @@ def mapper(build, label, items, *, good=False, status=0, extra=False):
             if number == 1 and args[0] in (1, 2):
                 require(removed and not app.scratch.exists(), "reply-before-cleanup")
 
-        audit = compose(EntryAudit((1, 263, 322), check), timeout, no_lookup(t))
+        audit = compose(EntryAudit((1, 61, 263, 322), check), timeout, no_lookup(t))
         cmd = t.command("start", argv=PREFIX + suffix, overrides=CONTROLS, audit=audit)
+        if timeout:
+            obs.wait(lambda: held and obs.mappers and time.monotonic() >= obs.mappers[0].at + 1.2,
+                     cmd.begin + 4, "submitter-pause")
+            require(held == [cmd.proc.pid], "unexpected-wait")
+            obs.unpark(cmd.proc.pid)
         result = cmd.finish()
         app, = obs.mappers
         require(obs.execs == [cmd.proc.pid, app.pid] and app.parent == cmd.proc.pid, "one-mapper")
@@ -219,6 +230,67 @@ def locked():
                 mapper(selected, name, SPEC["suffix"][name], good=accept, status=0 if accept else 2)
 
 
+def changes():
+    build = config(WITNESS)
+    for role in ("cli", "mapper"):
+        for cut in ("no-control", "absent", "changed", "recheck", "sealed"):
+            name = f"{role}-{cut}"
+            case = "cli-01" if cut == "sealed" and role == "cli" else "descriptor-01"
+            with trial(build, case, name) as t:
+                leaf = t.stage/"handler"
+                saved = t.base/"saved"
+                lookups = []
+                overrides = dict(CONTROLS)
+                if cut == "no-control":
+                    overrides["WHARFIE_PORTABLE_DESCRIPTOR"] = None
+                if cut in ("absent", "changed"):
+                    leaf.rename(saved)
+                    if cut == "changed":
+                        leaf.write_bytes(saved.read_bytes() + b"!")
+                        leaf.chmod(0o500)
+
+                def exchange(pid, number, args):
+                    if number == 437:  # openat2 of the bound stage directory
+                        if sample(pid, args[1], 256).split(b"\0", 1)[0] != os.fsencode(t.stage):
+                            return
+                        lookups.append(pid)
+                        # load opens then revalidates the directory. Stop on
+                        # recheck's first lookup, after admission validation.
+                        if cut == "recheck" and len(lookups) == 3:
+                            leaf.rename(saved)
+                            leaf.write_bytes(saved.read_bytes())  # same digest, new inode
+                            leaf.chmod(0o500)
+                    if number == 322 and cut == "sealed":
+                        # At execveat entry the pathname now names a different
+                        # ELF. The observer still requires the original digest.
+                        leaf.rename(saved)
+                        leaf.write_bytes(FIXTURE.read_bytes())
+                        leaf.chmod(0o500)
+
+                audit = compose(no_lookup(t), EntryAudit((437, 322), exchange))
+                argv = ["ctl"] if role == "cli" else PREFIX + [str(t.path)]
+                try:
+                    cmd = t.command(role, argv=argv, overrides=overrides, audit=audit)
+                    result = cmd.finish()
+                    if cut in ("recheck", "sealed"):
+                        require(saved.exists(), "missed-exchange")
+                    if cut == "sealed":
+                        require(len(t.observer.execs) == 2, "sealed-exec-count")
+                        if role == "cli":
+                            require(result == (7, b'["ctl"]\n', b"cli\n"), "sealed-cli")
+                        else:
+                            require(result == (0, canonical(dict(path=str(t.path))), b""), "sealed-mapper")
+                            app, = t.observer.mappers
+                            t.observer.stopped(app, 0)
+                            require(not app.scratch.exists(), "sealed-cleanup")
+                    else:
+                        require(result == (6, b"", b"INTEGRITY\n"), "stage-refusal")
+                        require(t.observer.execs == [cmd.proc.pid] and not t.observer.parents, "precheck-launch")
+                finally:
+                    if saved.exists():
+                        saved.replace(leaf)
+
+
 def adversaries():
     build = config(FIXTURE)
     cli(build, "signal", ["signal"], (-signal.SIGTERM, b"", b""))
@@ -245,4 +317,5 @@ if __name__ == "__main__":
     GO = sp.check_output(["go", "version", "-m", WITNESS], text=True).splitlines()[0].split()[-1]
     LOCKS = locks()
     locked()
+    changes()
     adversaries()
