@@ -51,6 +51,19 @@ priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, repo
     }
 }
 
+// Try a fresh guard with a copy after reaping the original, while every
+// durable field still matches STARTED. The new guard must never run the app.
+priv fn duplicate(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error, stage.Error } {
+    let h = guard.prepare(app, ledger.spool(store, app, ticket.owner)?, guard.settings()?)?
+    defer { let _ = guard.cleanup(mut h) }
+    try {
+        let _ = ledger.launch(store, app, ticket, mut h)?
+        fail bad()
+    } catch {
+        e => { if e.code != "STALE_EPOCH" { fail e } }
+    }
+}
+
 priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: str, now: i64) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files, std.sys.Stdio } fails { ledger.Error, stage.Error, std.sys.IoError } {
     let work = ledger.poll_work(store, app, token)?
     if mode == "work" {
@@ -76,6 +89,10 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
     }
     if !permission(store, app, start, mut h, mode)? { fail bad() }
     let report = guard.collect(mut h)
+    if mode == "duplicate" { duplicate(store, app, start.clone())? }
+    if mode == "delayed" {
+        if report.verified is .None { fail bad() }
+    }
     pause(mode, "reported")?
     if mode == "stale" {
         stale(store, app, start, report, now)?

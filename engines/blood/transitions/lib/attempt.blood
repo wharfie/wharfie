@@ -10,6 +10,7 @@ pub struct Ticket {
     pub fence: str
     pub start: codec.Value
     priv revision: str
+    priv seal: str
 }
 
 priv fn ticket(s: Track, owner: Owner) -> Ticket fails { Error } {
@@ -17,7 +18,7 @@ priv fn ticket(s: Track, owner: Owner) -> Ticket fails { Error } {
     let start = if s.status == "CLAIMED" { codec.Value.Null } else { codec.decode(a.start) ?? fail corrupt() }
     Ticket {
         owner: owner.clone(), head: cursor_head(s), attempt_id: a.id.clone(), generation: a.generation,
-        fence: a.fence.clone(), start: move start, revision: s.revision.clone()
+        fence: a.fence.clone(), start: move start, revision: s.revision.clone(), seal: s.seal.clone()
     }
 }
 
@@ -28,7 +29,7 @@ priv fn pending(db: Db, app: stage.Stage, given: Ticket, status: str) -> Selecte
     if given.owner.state != "ACTIVE" || given.revision != app.revision_id || item.track.status != status ||
         !same_head(cursor_head(item.track), given.head) { fail stale() }
     let expected = ticket(item.track, given.owner)?
-    if given.attempt_id != expected.attempt_id || given.generation != expected.generation ||
+    if given.seal != expected.seal || given.attempt_id != expected.attempt_id || given.generation != expected.generation ||
         given.fence != expected.fence || canonical(given.start)? != canonical(expected.start)? { fail stale() }
     move item
 }
@@ -55,6 +56,13 @@ pub fn claim(store: Store, app: stage.Stage, token: Owner, work: Work, h: guard.
 
 pub fn start_attempt(store: Store, app: stage.Stage, claim: Ticket, now: i64) -> Ticket needs { Os, Sql } fails { Error } {
     validate_stage(app)?
+    // A copied ticket must not authorize a second guard. Keep one volatile
+    // send right on this connection only. Closing it loses the right; a
+    // reopened STARTED row can never mint one. No change to the main schema.
+    same_store(store)?
+    exec(store.db, "PRAGMA temp_store=MEMORY")?
+    if scalar(store.db, "PRAGMA temp_store", [])? != 2 { fail io() }
+    exec(store.db, "CREATE TEMP TABLE IF NOT EXISTS permission(slot INTEGER PRIMARY KEY, seal TEXT NOT NULL) STRICT")?
     begin_write(store)?
     defer { rollback(store.db) }
     let item = pending(store.db, app, claim, "CLAIMED")?
@@ -62,11 +70,19 @@ pub fn start_attempt(store: Store, app: stage.Stage, claim: Ticket, now: i64) ->
     prepare_journal(store)?
     record(store.db, app, mut item.track, fact)?
     let result = ticket(item.track, claim.owner)?
+    change(store.db, "INSERT OR REPLACE INTO temp.permission VALUES(1,?1)", [t(result.seal)])?
     commit_event(store, app, item.track)?
     move result
 }
 
-priv fn bind_start(given: Ticket, mut h: guard.Handle) needs { guard.Os, stage.Files } fails { Error } {
+priv fn bind_start(store: Store, app: stage.Stage, given: Ticket, mut h: guard.Handle) needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
+    validate_stage(app)?
+    same_store(store)?
+    // Spend before bind, separately from the rollback-only writer below.
+    // Neither a failed bind nor an ambiguous release can restore permission.
+    if Sql.autocommit(store.db) != 1 ||
+        scalar(store.db, "SELECT count(*) FROM temp.sqlite_schema WHERE name='permission'", [])? != 1 { fail stale() }
+    change(store.db, "DELETE FROM temp.permission WHERE slot=1 AND seal=?1", [t(given.seal)])?
     try {
         guard.bind(mut h, given.start)?
     } catch {
@@ -89,7 +105,7 @@ priv fn release_once(store: Store, app: stage.Stage, given: Ticket, mut h: guard
 /// Supply the same unbound guard used for claim. A false or ambiguous
 /// result never authorizes retry. The caller joins and cleans up outside.
 pub fn launch(store: Store, app: stage.Stage, given: Ticket, mut h: guard.Handle) -> bool needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
-    bind_start(given, mut h)?
+    bind_start(store, app, given, mut h)?
     release_once(store, app, given, mut h)?
 }
 

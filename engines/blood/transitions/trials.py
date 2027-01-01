@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ledger"))
@@ -49,9 +50,14 @@ class Case:
         spec = json.loads((CONTRACT / "descriptor.json").read_bytes())
         spec["engine"] = "blood"
         source = CONTRACT / "driver/witness.go" if variant != "logs" else HERE.parent / "guard/fixtures/control.go"
+        runtime = [HERE.parent / "ledger/lib", HERE.parent / "guard/lib", HERE / "lib", HERE / "probe"]
+        if engine.name == "observer":
+            runtime.extend([HERE.parent / "guard/observe", HERE / "observe", HERE / "armed"])
+        elif engine.name == "instrumented":
+            runtime.append(HERE.parent / "ledger/probe/faults.c")
         spec["inputs"].update(
             source=digest(encode([variant, digest(source.read_bytes())]).encode()),
-            runtime=lock(HERE.parent / "ledger/lib", HERE.parent / "guard/lib", HERE / "lib", HERE / "probe"),
+            runtime=lock(*runtime),
             loader=lock(HERE.parent / "stage/lib", HERE / "workspace.blood", HERE / "build.sh"),
             dependencies=lock(HERE.parent / "codec/lib", Path.cwd() / "experiments/blood-runtime/toolchain/lock.sh"),
         )
@@ -279,6 +285,80 @@ def stale(c):
         assert resume() == "WAITING 4"
 
 
+def duplicate(c):
+    c.ready()
+    assert c.call("duplicate") == "WAITING 4"
+    assert len((c.witness / "init").read_text().splitlines()) == 1
+    assert (c.witness / "synced").read_bytes() == b"\1"
+    assert len(c.snapshot()["attempts"]) == 1
+    assert not list((c.root / "guard").iterdir())
+
+
+def held(c, takeover):
+    # Keep the handler and supervisor alive inside collect(). Both the drain
+    # and the optional takeover must commit before the terminal exists.
+    c.ready()
+    gate = c.witness / "hold-entry"
+    gate.touch(mode=0o600)
+    with subprocess.Popen([c.engine, "delayed", str(S)], env=c.env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        try:
+            deadline = time.monotonic() + 10
+            while not (c.witness / "synced").stat().st_size:
+                assert p.poll() is None and time.monotonic() < deadline
+                time.sleep(.005)
+            assert c.call("inspect") == "STARTED 3 ACTIVE 2"
+            c.call("drain", 2)
+            assert c.call("inspect") == "STARTED 3 DRAINING 2"
+            assert c.call("work") == "DRAINING 0 -1"
+            c.call("finish", error="STALE_EPOCH")
+            if takeover:
+                assert c.call("replace") == "ACTIVE 3"
+                assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
+            image = c.db.read_bytes()
+            assert p.poll() is None
+            gate.unlink()
+            result = checked("delayed", p, *p.communicate(timeout=LIMIT), "STALE_EPOCH" if takeover else None)
+            if takeover:
+                assert c.db.read_bytes() == image
+                assert c.snapshot()["attempts"][0]["settlement"] is None
+            else:
+                assert result == "WAITING 4"
+                c.call("finish")
+                assert c.call("inspect") == "WAITING 4 IDLE 2"
+                assert c.snapshot()["timer"]["dueAtUnixMs"] == D
+            assert (c.witness / "synced").read_bytes() == b"\1"
+        finally:
+            gate.unlink(missing_ok=True)
+            if p.poll() is None:
+                p.kill()
+
+
+def consumed(c, mode):
+    c.waiting()
+    c.write("B")
+    c.call("fire", D)
+    with c.paused(mode, D) as resume:
+        assert c.snapshot()["head"] == (6 if mode == "claimed" else 7)
+        resume(kill=True)
+    assert c.call("replace", D + 1) == "ACTIVE 3"
+    if mode == "claimed":
+        assert c.call("inspect") == "READY 7 ACTIVE 3"
+        assert c.call("run", D + 1) == "COMPLETED 10"
+        assert c.rows("SELECT generation FROM invocations WHERE ordinal=2") == [(2,)]
+        assert (c.witness / "synced").read_bytes() == b"\1\1"
+    else:
+        assert c.call("inspect") == "UNCERTAIN 8 ACTIVE 3"
+        assert (c.witness / "synced").read_bytes() == b"\1"
+        assert json.loads(c.call("output"))["terminal"] is None
+    run = c.snapshot()
+    assert run["outputs"][1]["value"] == dict(scheduledAt=S, dueAt=D, firedAt=D)
+    [abandoned] = [event for event in run["events"] if event["type"] == "ABANDONED"]
+    assert abandoned["body"]["started"] == (mode == "started")
+    assert c.rows("SELECT count(*) FROM events WHERE kind='TIMER_FIRED'") == [(1,)]
+    assert c.call("work") == "EMPTY 0 -1"
+
+
 def late_fire(c):
     c.waiting()
     with c.paused("eligible", D) as resume:
@@ -450,12 +530,17 @@ def proof(c):
     unchanged = twin.db.read_bytes()
     twin.reader(*target, data=raw, error="foreign-attempt")
     assert twin.db.read_bytes() == unchanged
-    lost = Case(private(c.base / "lost"))
+    lost = Case(private(c.base / "lost"), path=c.path)
     lost.ready()
+    with lost.paused("claimed") as resume:
+        resume(kill=True)
+    lost.call("replace")
     lost.call("abandon")
-    assert lost.call("inspect") == "UNCERTAIN 4 ACTIVE 2"
+    assert lost.call("inspect") == "UNCERTAIN 6 ACTIVE 3"
+    failed = lost.snapshot()["attempts"][1]
+    assert failed["attemptId"] != a["attemptId"] and failed["generation"] == 2
     unchanged = lost.db.read_bytes()
-    lost.reader(*target, data=raw, error="foreign-attempt")
+    lost.reader(*target[:2], failed["attemptId"], "2", data=raw, error="foreign-attempt")
     assert lost.db.read_bytes() == unchanged
 
 
@@ -505,6 +590,11 @@ if __name__ == "__main__":
     for mode in ("started", "reported"):
         exercise(f"drain and replace at {mode}", replaced, mode)
     exercise("eight stale comparisons then exact settlement", stale)
+    exercise("no repeat permission for another prepared guard", duplicate)
+    exercise("finish active supervision during drain", held, False)
+    exercise("replace during a physical entry", held, True)
+    for mode in ("claimed", "started"):
+        exercise(f"recover verify after fire at {mode}", consumed, mode)
     exercise("both writer orderings at original due", late_fire)
     for variant in ("failed", "protocol-failed", "effect-request-failed", "logs"):
         exercise(variant, terminal, variant, variant=variant)
