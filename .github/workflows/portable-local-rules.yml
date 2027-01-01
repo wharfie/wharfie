@@ -29,4 +29,7 @@ jobs:
           python3 --version
       - name: Independent fixture checks
         working-directory: conformance/v1/local
+        env:
+          # M1 + local (63 files), measured at 324cd2df in runs 53186519921 and 53186527755.
+          LOCAL_FIXTURE_SHA256: 0dfe588150dd98015d61495d7857f8ffe85baa9892ac664a1854481c3c32c116
         run: python3 -EsB checks.py
