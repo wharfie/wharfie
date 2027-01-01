@@ -154,14 +154,27 @@ of live silence from the observed exec, termination initiated by +5.5 s,
 mapper death before +6 s, both children reaped before scratch removal and
 the first refusal write after cleanup.
 
-Three independent tracers exercise the real setup bound in parallel. Stop
+Four independent tracers exercise the real setup bound in parallel. Stop
 both observers at pre-exec `EAGAIN` returns and hold the mapper at exec
 entry. Allow exec at fork +58.75 s with either observer running. Resume
 the other after +60.25 s and require a valid reply and clean exit. Keeping
 the mapper stopped at entry instead must yield `IO` at the setup bound,
-with no handler exec. Separately, kill the child at entry and at the
-successful exec stop, before the handler runs its first instruction.
-Verify both refusals and compare them with a real `ENOEXEC` return.
+with no handler exec. In that trial, if the submitter attempts to kill
+the sibling during a traced read, finish observing the read or sibling
+exit before continuing the kill. The original signal limits still apply.
+
+In the fourth trial, hold both readers until the mapper successfully
+executes at or after fork +60.25 s. Release the sibling alone and verify
+its eight-byte monotonic timestamp falls between the observed EOF and
+publication. Let the mapper finish a valid frame and exit zero before
+resuming the submitter. Require the submitter to read the same late stamp,
+reap both children and remove scratch before returning `IO` (6) with empty
+stdout. No input reaches the caller for admission. The private root stays
+empty and the witness stays unchanged.
+
+Separately, kill the child at entry and at the successful exec stop,
+before the handler runs its first instruction. Verify both refusals and
+compare them with a real `ENOEXEC` return.
 
 The tests compare raw absolute suffix bytes at pathname syscalls before
 the driver's directory and fd checks. Both accepted sizes must pass without

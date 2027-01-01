@@ -233,7 +233,9 @@ without an epoch. The driver matches its digest to the sealed start. Return
 observers compose at the same syscall stop. `NoRequests` checks the sole
 guard transcript against the entire wire. The driver's `attached_exit`
 checks the complete receipt on both request pairs and clean completions,
-including owner loss and withheld confirmation. Supplemental pre-exec refusals
+including owner loss and withheld confirmation. Replay the same completion
+receipt with the opposite confirmation expectation and require
+`guard-exit-evidence` in all three cases. Supplemental pre-exec refusals
 trace both token endpoints and require zero handler execs. [Fault copies](fixtures/faults.py)
 change one exercise at a time: a shorter preparation or primary owner wait,
 a delayed read observation, or real invalid syscall arguments during

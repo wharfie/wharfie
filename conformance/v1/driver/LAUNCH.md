@@ -43,11 +43,17 @@ creation syscall to proceed.
   on fd 9 and the worker reading it before the first control hit write.
 
 At the first authorization write require the flushed acquisition receipt
-and request an independent STARTED read. Let the worker run while the
-reader finishes. Reject overlapping publication or worker mutation through
-exec. Before allowing creation on either staged channel, decode the whole
-frame. Replace `fencingToken` with `fenceDigest` computed from its actual
-1..512 UTF-8 bytes; reject an existing `fenceDigest`. Hash the canonical
+and reject any in-flight publication. Reject worker mutation from this
+stop through exec. Resume the send and observe its successful return or
+the guard's complete receipt before starting a private reader. Synchronous
+reader startup would otherwise delay observation of both stops. An
+independent poll between batches of stops waits for the same evidence.
+
+Keep the worker runnable during the independent STARTED read. Hold the
+guard at creation until the read succeeds and **both** transfer stops
+are confirmed. Before allowing creation on either staged channel, decode
+the whole frame. Replace `fencingToken` with `fenceDigest` computed from
+its actual 1..512 UTF-8 bytes; reject an existing `fenceDigest`. Hash the canonical
 body and compare with the [committed start](../observations.md#start-and-terminal-bindings)
 independently reconstructed by `History` from the attempt, claim, IDs,
 selected input and caller. This includes cuts with zero or two delivered
@@ -98,6 +104,12 @@ untimestamped `R` pipe). The 500 ms observation window accounts for
 scheduling and tracing. It never extends cleanup. An interval too wide
 to prove both bounds fails. `guard-deadline` reports the clock
 source, send bracket, signal attempt, syscall return, death and reap.
+
+The [socket watchdog controls](test_driver.py) run `owner-stuck` with
+the original transmitted clock for a full minute each. `socket-launch`
+must pass. `socket-paused-grant` waits one second between sampling and
+sending. Its guard signals within 60.5 s of the sample, leaving less than
+60 s of exercise after authorization. Require `exercise-watchdog`.
 
 For [mapper-01](../interfaces.md#mapper-01), start at successful exec.
 Require five live seconds, successful termination by 5.5 s, exit before

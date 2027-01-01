@@ -44,17 +44,22 @@ static int before_delete(const char *path) {
 
 int __real_main(int, char **, char **);
 int __wrap_main(int argc, char **argv, char **envp) {
-    if (!fault("rewrite") && !fault("rewrite-spill")) return __real_main(argc, argv, envp);
+    if (!fault("rewrite") && !fault("rewrite-spill") && !fault("rewrite-more") && !fault("spill-only"))
+        return __real_main(argc, argv, envp);
     char *path = sqlite3_mprintf("%s/blood.sqlite3", getenv("WHARFIE_DATA_ROOT"));
     sqlite3 *db = NULL;
     sqlite3_vfs *v = sqlite3_vfs_find(NULL);
     if (!path || !v || !v->xSetSystemCall ||
         sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) ||
         sqlite3_exec(db, "PRAGMA synchronous=FULL; BEGIN IMMEDIATE", NULL, NULL, NULL)) _exit(73);
-    if (fault("rewrite-spill") &&
-        (sqlite3_exec(db, "UPDATE authority SET state='FROZEN'", NULL, NULL, NULL) ||
-         sqlite3_db_cacheflush(db) ||
+    if (!fault("rewrite") && sqlite3_exec(db, "UPDATE authority SET state='FROZEN'", NULL, NULL, NULL)) _exit(74);
+    if ((fault("rewrite-spill") || fault("spill-only")) &&
+        (sqlite3_db_cacheflush(db) ||
          sqlite3_exec(db, "UPDATE binding SET schema_id='blood.m1.2'", NULL, NULL, NULL))) _exit(74);
+    if (fault("spill-only")) {
+        pause_at('K'); // synced authority, unsynced suffix, no page 1
+        _exit(76);
+    }
     if (v->xSetSystemCall(v, "unlink", (sqlite3_syscall_ptr)before_delete)) _exit(75);
     sqlite3_exec(db, "PRAGMA user_version=2; COMMIT", NULL, NULL, NULL);
     _exit(76);
@@ -226,6 +231,11 @@ static int journal_open(const char *path, int flags, int mode) {
 int __real_sqlite3_step(sqlite3_stmt *);
 int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     static int busy, lost, aborted;
+    if (fault("reuse") && sqlite3_sql(stmt) && !strcmp(sqlite3_sql(stmt), "COMMIT") &&
+        file_db(sqlite3_db_handle(stmt))) {
+        sqlite3_vfs *v = sqlite3_vfs_find(NULL);
+        if (v->xSetSystemCall(v, "unlink", (sqlite3_syscall_ptr)before_delete)) _exit(75);
+    }
     if (fault("retry") || fault("deadline")) {
         int rc = __real_sqlite3_step(stmt);
         if (rc == SQLITE_BUSY && sqlite3_sql(stmt) && !strcmp(sqlite3_sql(stmt), "BEGIN IMMEDIATE"))
