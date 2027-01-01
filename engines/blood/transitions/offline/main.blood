@@ -13,7 +13,14 @@ priv fn read(args: Vec<str>) needs { stage.Files, ledger.Os, ledger.Sql, std.sys
     }
     let store = ledger.open(root, app, false)?
     defer { ledger.close(store) }
-    if args.len() == 0 {
+    let warm = args.len() == 1 && args[0] == "warm"
+    if warm {
+        let _ = ledger.snapshot_json(store, app)?
+        std.sys.Stdio.write_out("+")?
+        let b = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut b, 1)? != 1 || (b.to_str() ?? "") != "G" { fail bad }
+    }
+    if args.len() == 0 || warm {
         std.sys.Stdio.write_out(ledger.snapshot_json(store, app)?)?
     } else if args.len() == 4 {
         let number = std.num.parse_u64(args[3]) ?? fail bad
