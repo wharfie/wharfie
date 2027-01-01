@@ -1,0 +1,29 @@
+name: Qualification comparator controls
+
+on:
+  pull_request:
+    branches: ['master']
+  push:
+    branches: ['master']
+
+permissions:
+  contents: read
+
+jobs:
+  qualification-controls:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+      - name: Verify exact PR head or master push
+        run: |
+          actual=$(git rev-parse HEAD)
+          echo "Testing $actual"
+          test "$actual" = "$EXPECTED_SHA"
+      - name: Exercise the comparator with synthetic receipts
+        run: python3 -I -B -S conformance/v1/qualification/test_compare.py -v
