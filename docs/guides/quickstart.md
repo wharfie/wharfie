@@ -1,8 +1,8 @@
 # Quickstart: package a hello-world CLI
 
-Use Node 24.13.1 on macOS or glibc Linux. You'll run an ordinary JavaScript
-CLI, then build an executable for the same machine. Only the builder needs
-Node. You don't need a cloud account.
+Use Git, Node 24.13.1 and npm on macOS or glibc Linux (x64 or arm64).
+You'll run an ordinary JavaScript CLI, then build an executable for the
+same machine. Only the builder needs Node. You don't need a cloud account.
 
 ## 1. Run the starter
 

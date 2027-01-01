@@ -1,43 +1,53 @@
 # Wharfie documentation
 
-Wharfie turns a TypeScript, JavaScript or Rust CLI into a portable executable, then
-lets that application run as a persistent service on a trusted Linux machine.
+Wharfie packages your CLI and its workflow engine in one executable. Run
+your CLI with ordinary arguments or use `<app> wharfie …` to start and
+inspect durable work. You can try either runtime without a cloud account.
 
-**Start with [Build, share, and run a preview](guides/recipient-preview.md).**
-It follows one application from a fresh builder to a recipient without Node,
-through a durable timer, reconnect, and cleanup. Use an existing Linux server
-first, or follow its optional AWS and Hetzner routes.
-
-The published preview is
-[v0.0.20](https://github.com/wharfie/wharfie/releases/tag/v0.0.20), built from
-[`84bd9bc39e03fbf713055a4a59081c3283abb229`](https://github.com/wharfie/wharfie/commit/84bd9bc39e03fbf713055a4a59081c3283abb229).
-Install `@wharfie/wharfie@0.0.20` from npm (`preview`, not `latest`).
-The matching AWS companion is a GitHub release download only.
-[v0.0.18](../ROADMAP.md#release-state) was tagged but never published.
+**Published preview: [v0.0.20](https://github.com/wharfie/wharfie/releases/tag/v0.0.20)**
+([source `84bd9bc3`](https://github.com/wharfie/wharfie/commit/84bd9bc39e03fbf713055a4a59081c3283abb229)).
+Start with sample data and a fresh data root or new deployment. See
+[what was tested](#preview-boundaries) and [what changed after the tag](#in-the-development-checkout).
 
 ## Find the right guide
 
-| Task                                               | Guide                                                                                           |
-| -------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Build a CLI, share it, and keep it running         | [Recipient preview](guides/recipient-preview.md)                                                |
-| Install the builder or matching AWS companion      | [Installation](guides/installation.md)                                                          |
-| Write a JS or TS application                       | [Quickstart](guides/quickstart.md) and [application structure](guides/application-structure.md) |
-| Write a Rust application with Cargo                | [Rust SDK and worked example](guides/rust-applications.md)                                      |
-| Inspect and recover a crashed cloud deployment     | [Remote recovery](guides/remote-recovery.md)                                                    |
-| Operate an existing Linux service                  | [Single-host developer preview](guides/developer-preview.md)                                    |
-| Look up source and packaged commands (development) | [CLI and runtime reference](guides/cli-reference.md)                                            |
-| Share what worked or where you got stuck           | [Preview feedback](https://github.com/wharfie/wharfie/issues/new?template=preview-feedback.yml) |
+| Task | Node-hosted application | Node-free Rust application |
+| --- | --- | --- |
+| Build your first executable | [JS/TS quickstart](guides/quickstart.md) or [bring an existing CLI](guides/existing-cli.md) | [Count words and replay the result](guides/rust-applications.md) |
+| Install a worker | [Linux handoff and cleanup](guides/recipient-preview.md) | [Linux service](guides/rust/upgrade.md#install-a-linux-service) or [macOS login worker](guides/rust/upgrade.md#run-at-login-on-macos) |
+| Look up operator commands | [CLI and runtime reference](guides/cli-reference.md) | [Rust operations](guides/rust-operations.md) |
+| Check a worker | [Status and doctor](guides/operator-status.md) | [Health and run history](guides/rust/health.md) |
+| Inspect a run | [History, logs and output](guides/cli/inspection.md) | [Named runs and results](guides/rust-operations.md#choose-how-to-run-work) |
+| Recover after a crash | [Local coordinator](../src/cli/README.md#recover-a-local-coordinator) or [cloud deployment](guides/remote-recovery.md) | [Stopped coordinator](guides/rust-operations.md#recover-a-stopped-coordinator) |
+| Back up a stopped application | [Backup and restore](guides/backup-restore.md) | [Backup and restore](guides/rust-operations.md#back-up-and-restore-one-application) |
 
-These guides follow the development checkout. For a v0.0.17 executable, use
-the [historical v0.0.17 guides](https://github.com/wharfie/wharfie/tree/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides).
+**Choose the runtime before starting durable work.** The Node host uses
+LMDB and the Rust host uses SQLite. Give them separate data roots. A run
+can't resume on the other host, even with the same workflow definition.
+
+For a full handoff, [build, share, and run the preview](guides/recipient-preview.md).
+Transfer `steady-file` to a Linux account without Node, disconnect between
+two file checks and verify the same run on return.
+[Share your results](https://github.com/wharfie/wharfie/issues/new?template=preview-feedback.yml).
 
 ## Preview boundaries
 
-Wharfie is experimental and breaking changes are expected. Use disposable
-hosts and sample data. Persistent service operation currently requires Linux
-with a working systemd user manager. Generated applications do not require
-Node on the recipient; their platform and architecture must match the package.
-Windows packaging is unsupported.
+**v0.0.20 passed [hosted checks only](guides/recipient-preview.md#release-evidence).**
+These included public downloads, a disposable Linux service account and a
+Cargo project outside the checkout that replayed a recorded result. There
+was no live AWS or Hetzner check, operational soak or in-place upgrade from
+v0.0.19. The published 48-hour soak result belongs to v0.0.17.
+
+The v0.0.20 tag includes the Rust SDK source. The Cargo replay check
+doesn't replace the [48-hour service test required for a Rust preview](architecture/decisions/0051-rust-application-authoring.md#consequences).
+
+Wharfie is experimental. Use one trusted host per installation. Match the
+executable to the recipient's platform and architecture (macOS or glibc
+Linux, no Windows packaging). Neither runtime needs a separate Node install
+on the recipient. Linux user services need a running systemd user manager.
+Have an administrator enable lingering for the account first. The Node host
+refuses `service install` without it. The Rust host warns, but its service
+stops at your last logout.
 
 Closing a submitting shell leaves work with the resident service. A resident
 crash or host reboot can require explicit coordinator inspection and recovery;
@@ -46,61 +56,71 @@ application's data and, for cloud deployments, the controller's deployment
 journal and SSH authority. Destroying a cloud host removes its root-disk data.
 This preview does not provide automatic recovery from loss of that disk.
 
-**v0.0.20: hosted checks only.** No live AWS or Hetzner checks, operational
-soak or in-place upgrade from v0.0.19. Use a fresh data root or a new
-deployment. The [48-hour soak](guides/recipient-preview.md#release-evidence)
-applies only to v0.0.17.
+For older executables, check the [release history](../ROADMAP.md#release-state)
+and [historical v0.0.17 guides](https://github.com/wharfie/wharfie/tree/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides).
 
 ## Builder and packaged commands
 
-The v0.0.20 Node builder includes the [LMDB concurrency fix](https://github.com/wharfie/wharfie/issues/183)
-and the Node features below. Rebuild the application to get new packaged
-commands. `wharfie app` and `wharfie ops` run on the builder; `<app> wharfie …`
-runs the embedded operator.
+[Install the Node builder](guides/installation.md) as `@wharfie/wharfie@0.0.20`
+from npm (`preview`, not `latest`). `wharfie app` and `wharfie ops` run on the
+builder. Rebuild your application to change the embedded operator.
 
-- [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with builder-only `wharfie app init`, then optionally add one durable operation.
-- [Package a native program](guides/native-applications.md) — describe a compiled Rust, C or Go program in `wharfie.app.json` and ship one executable, with optional durable steps and no JavaScript. SDK authors can use the [activity protocol](guides/native-activity-protocol.md).
-- [Serve local MCP tools](guides/cli-reference.md#serve-local-mcp-tools) — expose selected activities and workflows from a packaged app over stdio.
-- [Start a workflow from a webhook](guides/workflow-webhooks.md) — authenticate a POST and retry the same delivery after a lost reply.
-- [Package SQL, templates and npm packages](guides/package-inputs.md) — list what an app embeds with `wharfie app prepare-inputs`, and check the local programs it needs with `<app> wharfie inputs`.
-- [Set deadlines, writer groups and calendars](guides/application-structure.md) — limit an activity's run time, hold conflicting writers and schedule work in a time zone.
-- [Run a batch that can stop and resume](guides/resumable-batches.md) — work through your own queue within a time limit, with a checkpoint per item and a check for uncertain effects.
-- [Supervise a local packaged worker](guides/cli-reference.md#supervise-one-packaged-worker) or [hand off schedules](guides/cli-reference.md#pause-drain-and-switch-revisions) between revisions.
-- [Inspect worker status](guides/operator-status.md) — see which revision is serving, what blocks a switch and when schedules are due (`wharfie ops status` or `<app> wharfie status`).
-- [Run a schedule now](guides/run-now.md) — start a coalescing schedule on demand or join the run already doing its work (`wharfie ops run-now` or `<app> wharfie run-now`).
-- [Check resident health](guides/operator-status.md#check-an-unattended-worker) — use `doctor` for an unattended worker and `--require-supervisor` to check its local parent.
-- [Report workload health](guides/workload-health.md) — declare what counts as fresh, and see stale, partial and failed work even when the worker is healthy.
-- [Back up and restore](guides/backup-restore.md) — export a stopped packaged app (`<app> wharfie backup` / `restore`) and recover to a new data root after fencing the original.
-- [Drain before updating](guides/graceful-updates.md) — let accepted work finish on the installed release before switching a packaged service or deployment. A v0.0.17 release can't drain.
-- [Roll back a settled deployment](guides/remote-recovery.md#roll-back-a-settled-deployment) — return to the retained guest release and recover an interrupted rollback.
+### Build a Node-hosted app
+
+- [Generate a manifest](guides/existing-cli.md) with `wharfie app init` or [define activities and workflows](guides/application-structure.md) yourself.
+- [Package SQL, templates and npm dependencies](guides/package-inputs.md) and check which local programs the app needs.
+- [Package a compiled program](guides/native-applications.md) with `wharfie.app.json`. SDK authors can use the [native activity protocol](guides/native-activity-protocol.md).
+- [Serve local MCP tools](guides/cli/mcp.md) over stdio or [start workflows from authenticated webhooks](guides/workflow-webhooks.md).
+- [Run a resumable batch](guides/resumable-batches.md) with a checkpoint per item and a check for uncertain effects.
+
+### Operate a Node-hosted app
+
+- [Start a workflow](guides/cli/workflows.md), [deliver a signal](guides/cli/signals.md) or [recover or cancel a run](guides/cli/recovery.md).
+- [Supervise a worker](guides/cli/resident.md#supervise-one-packaged-worker), [check its health](guides/operator-status.md#check-an-unattended-worker) and [detect stale or failed work](guides/workload-health.md) even when the worker is healthy.
+- [Run a schedule now](guides/run-now.md) or [hand off schedules between revisions](guides/cli/resident.md#pause-drain-and-switch-revisions).
+- [Install and manage a Linux service](guides/cli/service.md) or [deploy a JS/TS app to AWS or Hetzner](guides/recipient-preview.md#optional-provision-an-aws-or-hetzner-host). For AWS, install the [matching companion](guides/installation.md#aws-deployment-companion) from GitHub before you package. Native packages don't support `--self-deployable`.
+- [Drain before updating](guides/graceful-updates.md) or [roll back a settled deployment](guides/remote-recovery.md#roll-back-a-settled-deployment).
 
 ## Rust applications
 
-[Use the Rust SDK](guides/rust-applications.md#write-the-program) from the
-`v0.0.20` Git tag or a local checkout. [Operate the Node-free executable](guides/rust-operations.md)
-or package a compiled program with the v0.0.20 Node builder.
+[Use the Rust SDK](guides/rust-applications.md) with `wharfie-app` and
+`wharfie-resident` pinned to the same `v0.0.20` Git tag. Build on the target
+platform (macOS on Apple silicon or glibc Linux on x64 or arm64) with
+Rust 1.100.1 and a C toolchain. The crates aren't on crates.io.
+
+- [Start or queue work](guides/rust-operations.md#choose-how-to-run-work) and inspect it by name.
+- [Configure activity settings and external tools](guides/rust/settings.md) or [serve local MCP tools](guides/rust/mcp.md) with the `mcp` feature enabled.
+- [Set up schedules and webhooks](guides/rust/triggers.md) or [manage runtime jobs](guides/rust-operations.md#operate-runtime-jobs).
+- [Upgrade or roll back](guides/rust/upgrade.md#upgrade-or-roll-back) and [resolve uncertain writes](guides/rust-operations.md#protect-writers-and-settle-unknown-outcomes).
 
 ## In the development checkout
 
-**Not in v0.0.20:** for the Rust resident, [inspect local MCP usage](guides/rust-operations.md#inspect-local-mcp-usage)
-and [find a schedule that keeps failing](guides/rust-operations.md#find-a-schedule-that-keeps-failing).
+**[0.0.21 candidate](guides/preview-release.md#check-the-0021-candidate), not in v0.0.20:**
+rebuild your Rust app with both crates pinned to the same candidate commit to
+[inspect local MCP usage](guides/rust/mcp.md#inspect-local-mcp-usage)
+or [find a schedule that keeps failing](guides/rust/health.md#find-a-schedule-that-keeps-failing).
+For the Node builder, [test the matching starter and tarball](../README.md#try-it).
 
-To [upgrade a macOS login worker](guides/macos-upgrade.md), use the
-[contributor toolchain](../contributing/contributing.md) and the checkout's
-preflight script to check packages, calendars, separate jobs and app permissions.
+For a **Node-hosted** app that runs from the checkout's
+[macOS login profile](guides/cli/resident.md#bind-a-macos-login-worker),
+use the [contributor toolchain](../contributing/contributing.md) and the
+[upgrade preflight](guides/macos-upgrade.md) to check packages, calendars,
+separate jobs and app permissions. This doesn't apply to a Rust login worker:
+[run `service install` from the new build](guides/rust/upgrade.md#run-at-login-on-macos).
 
-**Checkout experiments (not generally available):** try the
-[JS/TS bridge to the Rust resident](../experiments/rust-runtime/README.md#build-and-run-a-javascript-application) and its
-[Linux comparison](../experiments/rust-runtime/README.md#paired-linux-proof),
-or [run the trusted-node proof](guides/trusted-node-proof.md). The latter
-uses separate processes on one host. None of them is part of the published
-preview; see the [roadmap](../ROADMAP.md) for the evidence still needed before
-changing runtimes or enabling public failover.
+These experiments are outside the preview:
+
+- [Run JS/TS on the Rust resident](../experiments/rust-runtime/README.md#build-and-run-a-javascript-application) and compare the [Linux measurements](../experiments/rust-runtime/README.md#linux-results). Node remains the JS/TS package default.
+- [Run the trusted-node proof](guides/trusted-node-proof.md). Separate processes on one host exercise worker loss and rejoin. See the [roadmap](../ROADMAP.md) for the remaining work on cross-host recovery.
+- [Check Rust edits over SSH](../experiments/builders/candidate.md) for the `count-words` example or a registered Marginal build. Use a named Linux host or the [Marginal worker pilot](../experiments/builders/hetzner/README.md). [CodeBuild](../experiments/builders/serverless/README.md) is limited to offline previews.
 
 ## Maintainers and contributors
 
+- [Source layout](../src/README.md) and [task index](../AGENTS.md): find the code, tests and guide for the decision you need to change.
 - [Development validation](guides/development-validation.md): clean installs,
   required checks, and retained failure reports.
+- [Single-host developer preview](guides/developer-preview.md): package the
+  checkout and test it on a separate Linux target.
 - [Preview releases](guides/preview-release.md): package identity, provenance,
   publication, and recipient gates.
 - [Live deployment acceptance](guides/live-deployment-acceptance.md): disposable

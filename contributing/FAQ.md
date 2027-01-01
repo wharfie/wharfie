@@ -2,54 +2,49 @@
 
 ## What is Wharfie?
 
-Wharfie is an experimental, local-first TypeScript application runtime. It aims
-to turn an ordinary CLI into a portable executable and then promote the same
-application to a durable, observable service across trusted machines.
-
-The deeper motivation is continuity: software created in a coding session
-should be able to keep carrying out its operator-approved behavior after the
-session or laptop is gone, while leaving enough durable history to understand
-and evolve it later.
+Wharfie turns a TypeScript, JavaScript or Rust CLI into an executable you
+can share. Use it locally or leave work with a service on a trusted host.
+The same executable lets you check which steps finished and what needs
+attention when you reconnect.
 
 ## What works today?
 
-The shipped source CLI exposes two top-level command groups: `wharfie app`
-and `wharfie ops`. The repository contains working foundations for loading
-manifests, invoking activities locally,
-persisting an append-only manual run → invocation → attempt ledger,
-inspecting/recovering exact runs from source or a packaged artifact, asking an
-exact live owner to cancel a foreground run, packaging target-specific Node SEA
-executables, resuming a named default workflow with packaged `wharfie run`, and
-driving bounded AWS and Hetzner single-node deployment lifecycles. Direct
-packaged activity execution is `wharfie activity run`; packaged execution and
-service stores derive from one `WHARFIE_DATA_ROOT`, while self-deployable cloud
-commands select their separate deployment journal with `--data-root`. Both
-providers have completed a live packaged apply/activate/adopt/restart/destroy
-slice with healthy guest service and independently verified Wharfie-owned
-resource cleanup. The broader
-[ADR 0035](../docs/architecture/decisions/0035-two-provider-single-node-self-deployment.md)
-acceptance proof remains partial; the
-[two-provider checkpoint](../llm/checkpoints/2026-07-29-two-provider-self-deployment-scope.md)
-records the boundary. A standalone Wharfie builder binary is withheld until
-its build-host dependencies can be embedded. It is not production ready.
+The [published preview](../ROADMAP.md#release-state) supports single-host
+workflows with activities, timers and signals. Both runtimes support
+schedules, authenticated webhooks, local MCP tools and Linux user services.
+For [Rust MCP tools](../docs/guides/rust/mcp.md),
+enable the `mcp` feature on `wharfie-resident` when building.
+The Rust operator can also install a
+[macOS login worker](../docs/guides/rust/upgrade.md#run-at-login-on-macos).
+Ordinary arguments run your application; `<app> wharfie …`
+selects its operator. In the [Node CLI](../docs/guides/cli-reference.md),
+`wharfie app` builds applications and `wharfie ops` operates them from source.
+
+v0.0.20 passed [hosted checks](../docs/guides/recipient-preview.md#release-evidence)
+only. Use sample data and a fresh data root or deployment. The live
+AWS and Hetzner soak was for v0.0.17. An in-place upgrade from v0.0.19
+hasn't been verified. The tagged Rust SDK passed result replay, but the
+release didn't include the [required Rust service soak](../docs/architecture/decisions/0051-rust-application-authoring.md#consequences).
 
 ## How do `inspect`, `recover`, and `cancel` differ?
 
-`wharfie ops inspect --run-id <run-id>` (or `<app> wharfie inspect`) is a
-read-only verified view of one existing run; it never creates a control volume
-or durable run. `recover` is a deliberate mutation after every prior runner
-has stopped and requires `--confirm-runner-stopped`. It can release an
-unstarted claim or mark a begun, abandoned attempt `UNCERTAIN`; it does not
-replay user code. A packaged recovery uses the local LMDB ownership protocol.
+On the Node host:
 
-`wharfie ops cancel --run-id <run-id> --request-id <stable-request-id>` (or
-`<app> wharfie cancel`) is narrower still. It is not a generic ledger write:
-it reaches only the same-principal, LMDB-backed foreground `ops run` owner of
-that exact `STARTED` manual attempt. The request ID is required and must be
-reused after a lost response. The owner durably records intent before beginning
-physical delivery; absent, stale, unreachable, unstarted, or merely resident
-owners cannot be bypassed with a direct write. The local command transport is
-not yet available on Windows.
+- [`inspect --run-id <run-id>`](../docs/guides/cli/inspection.md) reads the
+  run's history without disclosing its output or changing state.
+- [`recover`](../docs/guides/cli/recovery.md#recover-a-stopped-attempt)
+  requires `--confirm-runner-stopped` after all prior runners have stopped.
+  It can release an unstarted claim or mark an abandoned attempt `UNCERTAIN`.
+  It doesn't replay application code.
+- [`cancel`](../docs/guides/cli/recovery.md#cancel-a-run) requests a stop.
+  A running manual attempt needs its live owner.
+  A workflow can also be cancelled while queued or waiting for a timer or
+  signal. Reuse the same `--request-id` after a lost reply. Cancellation
+  doesn't undo committed writes or settle an uncertain outcome.
+
+On the [Rust host](../docs/guides/rust-operations.md#choose-how-to-run-work),
+address runs by `--name`. See [cancellation](../docs/guides/rust-operations.md#cancel-a-run)
+and [coordinator recovery](../docs/guides/rust-operations.md#recover-a-stopped-coordinator).
 
 ## Is this the old Athena and table framework?
 
@@ -65,46 +60,50 @@ Linux node with restricted SSH access and application state on its root disk.
 Provider-native application infrastructure remains application code or external
 IaC.
 
-Package an application with `wharfie app package --self-deployable` to use
-AWS and Hetzner `preview`, `apply`, `status`, `update`, `recover`, `exec`, and
-`destroy` through its executable. This remains an experimental operator
-surface with a partial broader ADR 0035 acceptance artifact.
+Package a JS/TS application with `wharfie app package --self-deployable`
+to use `preview`, `apply`, `status`, `update`, `rollback`, `recover`, `exec`
+and confirmed `destroy` through its executable. AWS needs the
+[matching companion](../docs/guides/installation.md#aws-deployment-companion)
+at build time. Keep the controller journal and SSH identity for
+[recovery](../docs/guides/remote-recovery.md). Destroying a host deletes
+its root-disk data.
 
 ## Does Wharfie require a hosted control plane?
 
-No. Local and single-node operation should not require an external Wharfie
-service. Automatic coordinator replacement in a future multi-node deployment
-will initially require a provider-backed linearizable durable store.
+No. Local and single-host operation require no external Wharfie service.
 
 ## What does “mesh” mean here?
 
 A Wharfie mesh is a small set of explicitly enrolled, mutually trusted nodes.
 It is not a trustless, Byzantine, or internet-scale peer-to-peer network. The
-multi-node mesh is roadmap work, not part of the current product proof.
+[trusted-node tests](../docs/guides/trusted-node-proof.md) run separate
+processes on one machine. There is no public cross-host failover.
 
 ## Does Wharfie guarantee exactly-once execution?
 
-It cannot honestly guarantee that arbitrary user code physically executes only
-once. Durable work can use at-least-once dispatch while fencing which attempt
+No. Durable work can use at-least-once dispatch while fencing which attempt
 may commit Wharfie-managed state. An external exactly-once claim is possible
 only when a managed effect adapter and its destination atomically enforce a
 stable effect identity. Ambiguous unmanaged effects must be exposed for
-reconciliation instead of silently retried.
+reconciliation instead of silently retried. The Rust host can repeat
+[explicitly retryable work](../docs/guides/rust-operations.md#recover-a-stopped-coordinator)
+after an interruption.
 
 ## Which languages are supported?
 
-TypeScript and Node are the initial authoring and orchestration model. The
-intended activity boundary leaves room for target-specific Node-API
-dependencies, WASI/WASM, or persistent subprocess workers later. Clean moved
-Darwin and hosted Linux SEA proofs already exercise a real target-specific
-LMDB Node-API dependency with Node absent from `PATH`. Wharfie is not a general
-multi-language build system.
+Use [TypeScript or JavaScript](../docs/guides/application-structure.md) with
+the Node builder or [Rust](../docs/guides/rust-applications.md) with Cargo.
+You can also [package a compiled program](../docs/guides/native-applications.md)
+with Node, including mixed native and JS/TS activities. The Node and Rust
+hosts use different stores and recovery procedures. Don't share data roots
+or switch hosts under a run.
 
 ## Do target machines need Node installed?
 
-Not for packaged applications. Wharfie currently uses Node SEA to produce one
-executable for each selected platform and architecture. Authors still use Node
-and the repository's pinned toolchain while developing and packaging.
+No. Node packages embed Node; Cargo-built Rust applications don't use it
+at all. Match the executable to the recipient's platform and architecture.
+The [standalone Wharfie CLI download](../docs/guides/preview-release.md)
+is a separate, provider-free build for Linux x64 glibc.
 
 ## Where is the canonical scope?
 

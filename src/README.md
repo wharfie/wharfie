@@ -1,7 +1,8 @@
 # Source layout
 
 Start with the decision you need to change. Tests follow the same path under
-`test/`. Task guides and domain boundaries live in [docs/agents](../docs/agents/).
+`test/`. The [task index](../AGENTS.md) links each decision to its guide
+and domain boundaries. Process-death tests live in [`test/recovery/`](../test/recovery/).
 
 - `contracts/` defines identities and wire formats; `host/` handles platform access.
 - `storage/` owns adapters, payloads and locks. `ledger/` owns durable transitions.
@@ -13,3 +14,7 @@ Start with the decision you need to change. Tests follow the same path under
   also prepares revisions and builds standalone executables.
 
 Public app and single-node deployment entry points remain at this directory's root.
+
+The [Rust SDK and Node-free resident](../sdk/rust/) use a separate Cargo
+workspace. The experimental [JS/TS bridge](../experiments/rust-runtime/)
+runs Node children under that resident.

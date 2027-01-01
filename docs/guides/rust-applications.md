@@ -7,7 +7,8 @@ input, and it runs the workflow's activities. You write no JavaScript.
 Cargo fetches the SDK from the `v0.0.20` Git tag, so your project doesn't need
 a checkout of Wharfie. The crates aren't on crates.io.
 Build on the target platform: macOS on Apple silicon or glibc Linux on x64
-or arm64. CI uses Rust 1.100.1.
+or arm64. Use Rust 1.100.1, the version CI tests. The crates use the 2024
+edition and don't declare support for an older compiler.
 
 For the Node-free host, see [settings and tools](rust/settings.md),
 [schedules and webhooks](rust/triggers.md), [MCP](rust/mcp.md),

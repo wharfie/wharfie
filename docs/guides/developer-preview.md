@@ -1,12 +1,11 @@
 # Single-host developer preview
 
-This is Wharfie's shortest supported preview path: create a verified npm
-tarball, install it into a clean builder workspace, copy the packaged starter,
-build one application SEA, and let that executable install and operate its own
-Linux service.
+For the published version, use the [recipient preview](recipient-preview.md).
+This guide tests a development checkout: create a verified npm tarball,
+install it into a clean builder workspace, copy the packaged starter, build
+one application SEA and let that executable operate its own Linux service.
 
-The tarball handoff, clean builder/target acceptance harness, and Linux
-lifecycle are implemented and accepted. The
+The July 2026
 [checksummed checkpoint](../../llm/checkpoints/2026-07-29-single-host-developer-preview.md)
 proves that a later process observes the same unfinished work before systemd
 completes it.
@@ -123,8 +122,9 @@ Transfer that packaged handoff to the target; do not copy the builder's
 
 ## Carry work beyond the shell
 
-On a non-root Linux target with a usable systemd user manager, call the
-generated executable `<steady-file>`:
+Use a non-root Linux account with a working systemd user manager. Have an
+administrator run `loginctl enable-linger <account>` first. `service install`
+refuses to continue without it. Call the generated executable `<steady-file>`:
 
 ```bash
 <steady-file> /absolute/path/to/artifact.tar
