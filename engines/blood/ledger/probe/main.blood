@@ -179,7 +179,7 @@ priv fn run(args: Vec<str>) needs { Gate, stage.Files, ledger.Os, ledger.Sql, st
         if code != "" { fail ledger.Error { code: move code } }
     } else if args.len() == 3 && args[0] == "overlap" {
         match args[1] {
-            "stale" | "thread" | "pending" => handles(root, app, args[1], channel(args[2])?)?
+            "stale" | "thread" | "pending" | "idle-stale" | "idle-thread" => handles(root, app, args[1], channel(args[2])?)?
             _ => overlap(root, app, args[1], channel(args[2])?)?
         }
         if !ledger.preflight(root, app)? { fail fault() }

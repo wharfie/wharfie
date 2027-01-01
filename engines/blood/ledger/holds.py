@@ -253,7 +253,20 @@ def committed_identity(f, instrumented, change, spill):
         kind = "rewrite-spill" if spill else "rewrite"
         with fault(instrumented, root, kind, "inspect") as (rewriter, expect):
             expect(b"K")
-            kill(rewriter)
+            if change == "none":
+                kill(rewriter)
+            else:
+                rd, wr = os.pipe()
+                with os.fdopen(rd, "rb") as trace, os.fdopen(wr, "wb") as sink, \
+                        contender(f, root, "opening", wr) as opener:
+                    sink.close()
+                    assert await_denial(trace.fileno(), root)
+                    directory_lock(root, held=False)
+                    image = contents(root)
+                    kill(rewriter)
+                    finish(opener, "opening", "WRONG_STORE")
+                    assert contents(root) == image
+                    print("Denied SHARED before writer death: opener refused incompatible rollback unchanged")
         dirty = contents(root)
         main = dirty[DB][-1]
         # The physical header and binding now pass, including user_version.
@@ -274,12 +287,22 @@ def committed_identity(f, instrumented, change, spill):
               f"SQLite witness restored committed page {page} and exact prior DB")
         if change == "none":
             # A compatible identity cannot excuse an ambiguous journal.
-            for field in ("checksum", "count", "size"):
+            for field in ("checksum", "count", "size", "extension"):
                 damaged = shutil.copytree(root, f.base / ("journal-" + field))
                 journal = damaged / (DB + "-journal")
                 data = bytearray(journal.read_bytes())
-                index = {"checksum": -1, "count": 8, "size": 19}[field]
-                data[index] ^= 1
+                if field == "extension":
+                    # Keep all headers consistent with one another.
+                    at = 0
+                    for pages in segments:
+                        assert data[at + 19] == 21
+                        data[at + 19] = 22
+                        sector = int.from_bytes(data[at + 20:at + 24], "big")
+                        at += sector + len(pages) * 4104
+                        at = (at + sector - 1) // sector * sector
+                else:
+                    index = {"checksum": -1, "count": 8, "size": 19}[field]
+                    data[index] ^= 1
                 journal.write_bytes(data)
                 image = contents(damaged)
                 f.call(damaged, "inspect", error="WRONG_STORE")
@@ -302,6 +325,19 @@ def committed_identity(f, instrumented, change, spill):
             f.call(root, mode, error="WRONG_STORE", **kw)
             assert contents(root) == dirty
         print("Committed mismatch: warm read and write, fresh inspect and start refused unchanged")
+
+
+def grown_recovery(f):
+    root = private(f.base / "grown-recovery")
+    f.start(root, "/" + "x" * 4095)
+    original = (root / DB).read_bytes()
+    assert len(original) > 21 * 4096
+    with paused(f, root, "before-commit", "before-commit", name="next", epoch=2) as writer:
+        kill(writer)
+    assert journal_pages(root, original)
+    f.receipt(f.call(root, "inspect"))
+    assert set(contents(root)) == {DB} and (root / DB).read_bytes() == original
+    print(f"Recovered prior grown image of {len(original) // 4096} pages byte for byte")
 
 
 @contextmanager
@@ -439,7 +475,7 @@ def overlap(f, op):
         go(p)
         finish(p, op)
         assert reserved
-    if op in ("stale", "thread", "pending"):
+    if op in ("stale", "thread", "pending", "idle-stale", "idle-thread"):
         assert len(rows(root)["receipts"]) == 2
         f.receipt(unchanged(f, root, "start", name=op, path="/nested"), True, name=op)
         print(f"{op}: denied handle calls left original writer able to commit and replay exactly once")
@@ -990,12 +1026,12 @@ def main(base):
     cases += [(hot_identity, normal, mode, "none", True) for mode in ("opening", "preopened", "before-writer")]
     cases += [(reserved_wait, wrapped, change) for change in ("none", "marker", "version", "padding")]
     cases += [(expired_wait, wrapped, exclusive) for exclusive in (False, True)]
-    cases += [(live_journal, normal)]
+    cases += [(live_journal, normal), (grown_recovery, normal)]
     cases += [(committed_identity, normal, wrapped, change, spill) for change, spill in
               (("version", False), ("version", True), ("binding", True), ("none", True))]
     cases += [(warm_index, normal, mode) for mode in ("ready", "release")]
     nested = ("preflight", "initialize", "open", "stale", "thread")
-    cases += [(overlap, normal, op) for op in (*nested, "pending")]
+    cases += [(overlap, normal, op) for op in (*nested, "pending", "idle-stale", "idle-thread")]
     cases += [(publication, normal, op) for op in nested]
     cases += [(handoff, normal, kind) for kind in ("stale-replay", "prior-receipt", "changed-input",
                                                  "changed-view", "changed-replay")]

@@ -94,19 +94,12 @@ priv fn identify(fd: i32, app: stage.Stage) -> Vec<u8> needs { Os, Sql } fails {
 
 priv fn match_prefix(actual: [u8], expected: [u8]) fails { Error } {
     if actual.len() != 2 * PAGE || expected.len() < actual.len() { fail io() }
-    match_identity_page(1, actual[0..PAGE], expected)?
-    match_identity_page(2, actual[PAGE..actual.len()], expected)?
-}
-
-priv fn match_identity_page(number: u64, page: [u8], expected: [u8]) fails { Error } {
-    if (number != 1 && number != 2) || page.len() != PAGE || expected.len() < 2 * PAGE { fail io() }
-    let offset = (number - 1) * PAGE
-    for i in 0..PAGE {
+    for i in 0..actual.len() {
         // Only the change counter, page count, freelist, version-valid-for
         // and last writer version are mutable. Include rollback versions,
         // schema cookie, user/application versions and both entire b-trees.
-        if number == 1 && ((i >= 24 && i < 40) || (i >= 92 && i < 100)) { continue }
-        if page[i] != expected[offset + i] { fail wrong() }
+        if (i >= 24 && i < 40) || (i >= 92 && i < 100) { continue }
+        if actual[i] != expected[i] { fail wrong() }
     }
 }
 

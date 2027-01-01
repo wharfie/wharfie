@@ -126,14 +126,18 @@ and external driver are test inputs only.
   **After the grant**, re-enumerate the directory, compare the root and
   main inode, check `SQLITE_FCNTL_HAS_MOVED`, and use `xRead` on that same
   file to recheck the [stable prefix](#why-identify-the-stable-prefix) and
-  base tail. No journal access or recovery is needed for these reads.
-  Hand the still-locked file to the pager. `BEGIN` alone is deferred:
+  base tail. Then [check the rollback journal](lib/journal.blood) through
+  a read-only descriptor before handing the still-locked file to the pager.
+  `BEGIN` alone is deferred:
   force a main read and require READ, or use `BEGIN IMMEDIATE` and require
   WRITE. On success the pager owns release. Restore the busy timeout only
   in the active transaction, including for COMMIT. A denied SHARED or
   RESERVED attempt gives up any transaction and borrowed lock, waits
   outside both locks and retries the entire entry under a monotonic
-  1500 ms budget. No transition or COMMIT is retried by that loop.
+  1500 ms budget. Check the clock before attempting SHARED on each pass,
+  including after an interrupted sleep, and after the lock grants. A caller
+  resumed after its deadline gets `IO` even if the blocker has now left.
+  No transition or COMMIT is retried by that loop.
   These guarantees depend on the pinned Unix VFS, local SQLite locking
   and cooperating owners. SHARED excludes a conflicting main-file write.
   It cannot stop an owner ignoring locks, replacing files or changing
@@ -257,6 +261,34 @@ The format forbids DDL, VACUUM, auto-vacuum and binding changes after
 publication. A future format must prove its own stable layout. The Python
 observer uses `immutable=1` only on quiescent, journal-free stores.
 
+### What recovery may restore
+
+An interrupted `PRAGMA user_version=2` can leave **physical v2 but committed
+v1**. Reading only the main file would let recovery overwrite it and remove
+the journal before a SQL check could refuse the old version. The initial
+read-only preflight still checks just the physical binding and directory.
+Every recovery-capable entry also checks what SQLite could restore, after
+obtaining SHARED and before preparing the transaction.
+
+For this single-database, FULL synchronous, DELETE-mode format:
+
+- A live RESERVED writer can create a private empty journal or populate an
+  unsynced one with zero first byte. Readers can see the committed main
+  image. The writer needs EXCLUSIVE to sync a hot header and write the main
+  file. Retry on a disappearing journal or a nonzero header with another
+  reservation. A retry drops the borrowed lock and repeats both proofs.
+- For a hot journal, verify the descriptor and name, original page count
+  and presence of the entire original image, including any earlier growth,
+  page and sector sizes, record counts and SQLite checksums. Walk each
+  sector-aligned header with its own checksum seed, using fixed-size page
+  buffers. Stop at the unsynced suffix. No database or journal bytes are
+  changed during this check.
+- Require every logged page 1 and 2 to match the same identity as the
+  physical pages, with the same mutable header exceptions. A page absent
+  from the journal retains its physical identity. An incompatible image
+  gives `WRONG_STORE` with the hot directory intact. Only SQLite performs
+  rollback. The locked SQL snapshot still checks the full history.
+
 ## Hosted evidence
 
 [Blood ledger](../../../.github/workflows/blood-ledger.yml) checks out the
@@ -323,12 +355,39 @@ in place after death or introduce a marker or version change **between**
 a traced, denied SHARED attempt and `SIGKILL`. Require `WRONG_STORE` with
 all bytes, names, inodes and mtimes intact. Undo only that change and
 recover the prior database and ACTIVE session. Clean controls must recover
-across the same wait. A separate writer allows SHARED and denies RESERVED.
+across the same wait. A separate SQLite process allows SHARED and denies
+RESERVED. Verify its PID with `F_GETLK` before the edit and after the
+snapshot. Only after explicit rollback may the contender retry. Observe
+the new VFS prefix read separately from SQL `BEGIN IMMEDIATE`; a changed
+padding byte on the binding page still passes SQLite's own integrity check.
+In two more cases `SIGSTOP` suspends the contender after a real wait. Let
+the blocker roll back, then resume past 1500 ms and require `IO` without
+another SHARED attempt.
+
+The wrapped link can also act as a separate fixture writer using the
+pinned SQLite object. Stop just before DELETE unlinks the journal and
+kill it after the new main image is synced. In the spill cases an unrelated
+page occupies the first segment. Check the actual logged pages against the
+old database and let SQLite recover a disposable witness copy. Require the
+warm reader, warm writer, fresh inspect, start and an opener denied SHARED
+before writer death to preserve all bytes, inodes and mtimes if either
+committed identity page is incompatible. A matching two-header control
+must recover and allow release. Refuse copies with damaged count, checksum
+or original size, including a size that would extend the physical file.
+
 After a successful snapshot, repeat the one-byte `eligible` damage on the
 same `ready` and `release` handles. Both must refuse without changing
 authority. [The misuse probe](probe/misuse.blood) also tries nested storage
 entry while another process checks the pending writer's actual RESERVED
-byte. It submits an aborted replay, a different retained receipt, changed
+byte. Repeat nested entries during publication and verify the flock and
+unpublished inode survive. Check stale aliases and wrong-thread operations
+on idle and pending handles, including `close` and `unlock`. Reenter the
+same store on the owning thread during admission as a separate control.
+The [Linux x64 test helper](probe/thread.c) parks the owner on another
+stack while a second pthread runs the refused calls, verifies kernel thread
+IDs and joins before returning. No TLS check is substituted. The owner
+must still publish the same inode or commit and replay its pending decision.
+The probe also submits an aborted replay, a different retained receipt, changed
 input and altered reply fields, requiring rollback before a new snapshot
 on the same connection.
 
@@ -415,3 +474,14 @@ on the same connection.
   consumers succeeded and release cleared ACTIVE 2. Nested `preflight`,
   `initialize` and `open` each dropped RESERVED. All five invalid handoffs
   succeeded, four committing a new admission.
+- At `04ef061c`, [PR](https://github.com/wharfie/wharfie/actions/runs/53204896932/job/164760205512)
+  and [push](https://github.com/wharfie/wharfie/actions/runs/53204891646/job/164760189809)
+  on library `881c6cb0` reproduced five failures. Three matching physical
+  prefixes allowed recovery of incompatible committed versions or binding
+  before `WRONG_STORE`. Both stopped contenders succeeded after the deadline;
+  release changed the store. The reworked RESERVED proof passed on that
+  same library, including the SQL-invisible padding edit.
+- [PR](https://github.com/wharfie/wharfie/actions/runs/53205902377/job/164763452224)
+  and [push](https://github.com/wharfie/wharfie/actions/runs/53205898090/job/164763440214)
+  at `44838326` passed all 128 controls, including the five regressions,
+  publication overlap, pending reentry and stale and cross-thread cleanup.

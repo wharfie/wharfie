@@ -20,7 +20,7 @@ priv fn journal_read(fd: i32, at: u64, mut bytes: Vec<u8>) needs { Os } fails { 
     }
 }
 
-priv fn journal_record(record: [u8], seed: u64, original: u64, prefix: [u8]) fails { Error } {
+priv fn journal_record(record: [u8], seed: u64, original: u64, prefix: Vec<u8>) fails { Error } {
     let number = journal_word(record, 0)
     if number == 0 || number > original { fail wrong() }
     let data = record[4..PAGE + 4]
@@ -32,10 +32,17 @@ priv fn journal_record(record: [u8], seed: u64, original: u64, prefix: [u8]) fai
         sum += data[i].to_u64()
     }
     if sum % 4294967296 != journal_word(record, PAGE + 4) { fail wrong() }
-    if number == 1 || number == 2 { match_identity_page(number, data, prefix)? }
+    if number == 1 || number == 2 {
+        // Substitute only this page into the proven prefix. Keep the exact
+        // identity policy (including its mutable offsets) in schema.blood.
+        let restored = prefix.clone()
+        let offset = (number - 1) * PAGE
+        for j in 0..PAGE { restored[offset + j] = data[j] }
+        match_prefix(restored, prefix)?
+    }
 }
 
-priv fn journal_segments(fd: i32, size: u64, prefix: [u8], deadline: i64) needs { Os } fails { Error } {
+priv fn journal_segments(fd: i32, size: u64, prefix: Vec<u8>, file: MainFile, deadline: i64) needs { Os, Sql } fails { Error } {
     let header: Vec<u8> = Vec.filled(28, 0)
     let record: Vec<u8> = Vec.filled(PAGE + 8, 0)
     let at: u64 = 0
@@ -58,6 +65,15 @@ priv fn journal_segments(fd: i32, size: u64, prefix: [u8], deadline: i64) needs 
             let power: u64 = 32
             while power < sector { power = power * 2 }
             if power != sector { fail wrong() }
+            // A growing COMMIT can advertise unwritten new pages, but its
+            // original image must still exist. Never authorize extension
+            // from a spurious original-size field during rollback.
+            if original * PAGE > IMAGE_BYTES {
+                let last: Vec<u8> = [0]
+                let rc = Sql.read(file, mut last, (original * PAGE).to_i64() - 1)
+                if rc == 522 { fail wrong() }
+                if rc != 0 { fail sql_error(rc) }
+            }
         }
         if journal_word(header, 16) != original || journal_word(header, 20) != sector ||
             journal_word(header, 24) != PAGE || size - at < sector { fail wrong() }
@@ -105,7 +121,7 @@ priv fn check_journal(store: Store, file: MainFile, deadline: i64) -> bool needs
     let size = Os.seek(fd, 0, 2) // SEEK_END, independent of pread
     if size < 0 { fail io() }
     if size == 0 || size > MAX_SAFE { fail wrong() }
-    journal_segments(fd, size.to_u64(), store.prefix, deadline)?
+    journal_segments(fd, size.to_u64(), store.prefix, file, deadline)?
     let (now_dev, now_ino) = regular(dir, c"blood.sqlite3-journal", 256)?
     if now_dev != dev || now_ino != ino { fail wrong() }
     true
