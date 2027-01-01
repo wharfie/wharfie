@@ -1,0 +1,38 @@
+namespace reader
+
+priv fn observation() -> str needs { roles.Os, stage.Files, ledger.Os, ledger.Sql } fails { stage.Error, ledger.Error } {
+    let bad = ledger.Error { code: "INTEGRITY" }
+    if roles.argc() != 0 { fail bad }
+    let app = stage.offline()?
+    let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail bad
+    let root = path.to_str() ?? fail bad
+    // Only preflight can establish absence. A lookup failure while exporting
+    // a bound store must never turn a damaged snapshot into an empty one.
+    let present = try {
+        ledger.preflight(root, app)?
+    } catch {
+        e => {
+            if e.code != "NOT_FOUND" { fail e }
+            false
+        }
+    }
+    if !present { return ledger.absent_json() }
+    let store = ledger.open(root, app, false)?
+    defer { ledger.close(store) }
+    ledger.snapshot_json(store, app)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { roles.Os, stage.Files, ledger.Os, ledger.Sql } {
+        try {
+            let document = observation()?
+            std.sys.Stdio.write_out(document)?
+            0u8
+        } catch {
+            _ => {
+                let _ = try std.sys.Stdio.write_err_bytes("INTEGRITY\n")
+                6u8
+            }
+        }
+    }
+}
