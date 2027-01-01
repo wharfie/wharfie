@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import os
+import re
 import select
 import shutil
 import sqlite3
@@ -36,7 +37,7 @@ def checked(mode, p, out, err, error=None):
 
 
 class Case:
-    def __init__(self, base, variant="handler", engine=ENGINE, path=None):
+    def __init__(self, base, variant="handler", engine=ENGINE, path=None, delay=2000):
         self.base = base
         self.root = private(base / "root")
         self.witness = private(base / "witness")
@@ -49,7 +50,8 @@ class Case:
         self.db = self.root / DB
         spec = json.loads((CONTRACT / "descriptor.json").read_bytes())
         spec["engine"] = "blood"
-        source = CONTRACT / "driver/witness.go" if variant != "logs" else HERE.parent / "guard/fixtures/control.go"
+        spec["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = delay
+        source = HERE.parent / "guard/fixtures/control.go" if variant in ("logs", "request") else CONTRACT / "driver/witness.go"
         runtime = [HERE.parent / "ledger/lib", HERE.parent / "guard/lib", HERE / "lib", HERE / "probe"]
         if engine.name == "observer":
             runtime.extend([HERE.parent / "guard/observe", HERE / "observe", HERE / "armed"])
@@ -294,6 +296,63 @@ def duplicate(c):
     assert not list((c.root / "guard").iterdir())
 
 
+def permission(c):
+    # Trace only the real owner process. Track the Unix VFS reservation byte
+    # (PENDING_BYTE + 1), the actual nonblocking pipe and successful write.
+    # No buffer contents, children or trace artifacts leave this fixture.
+    c.ready()
+    trace = c.base / "owner.trace"
+    cmd = [shutil.which("strace"), "-qq", "-yy", "-s", "0", "-o", trace,
+           "-e", "trace=pipe2,fcntl,write,close,wait4,unlink,unlinkat", c.engine, "run", str(S)]
+    p = subprocess.run(cmd, env=c.env, capture_output=True, timeout=LIMIT)
+    assert checked("permission", p, p.stdout, p.stderr) == "WAITING 4"
+    calls = trace.read_text().splitlines()
+    trace.unlink()
+    pipes = set()
+    reserved = False
+    commits = sends = waits = 0
+    for raw in calls:
+        line = " ".join(raw.split())
+        if line.startswith("pipe2(") and "O_NONBLOCK" in line and line.endswith(" = 0"):
+            pipes.update(re.findall(r"pipe:\[\d+\]", line))
+        if str(c.db) in line:
+            if line.startswith("unlink") and f"{DB}-journal" in line and line.endswith(" = 0"):
+                commits += 1
+            if line.startswith("close(") and f"{DB}>" in line and line.endswith(" = 0"):
+                reserved = False
+            if line.startswith("fcntl(") and "F_SETLK," in line and line.endswith(" = 0"):
+                lock = re.search(r"l_type=(F_\w+), l_whence=SEEK_SET, l_start=(\d+), l_len=(\d+)", line)
+                assert lock
+                offset, length = map(int, lock.groups()[1:])
+                if offset <= 1073741825 and (not length or 1073741825 < offset + length):
+                    reserved = lock[1] == "F_WRLCK"
+        if line.startswith("write(") and any(pipe in line for pipe in pipes):
+            assert reserved and commits == 2 and line.endswith(", 8) = 8"), (reserved, commits)
+            sends += 1
+        if line.startswith("wait4("):
+            assert sends == 1 and not reserved
+            waits += 1
+    assert (sends, commits) == (1, 3) and waits > 0, (sends, commits, waits)
+
+
+def delayed_timer(base):
+    # This is the workflow clock, independent of the guard's monotonic limits.
+    c = Case(base, delay=60000, path=base / "a\n\x7f\u202e\U0001f642")
+    due = S + 60000
+    c.ready()
+    assert c.call("run") == "WAITING 4"
+    assert c.call("replace", due - 1) == "ACTIVE 3"
+    assert c.call("work") == f"TIMER 4 {due}"
+    c.call("fire", due - 1, error="STALE_EPOCH")
+    c.write("B")
+    c.call("fire", due + 1)
+    assert c.call("run", due + 1) == "COMPLETED 8"
+    assert c.rows("SELECT scheduled,due,fired FROM timers") == [(S, due, due + 1)]
+    raw = c.call("output")
+    assert all(32 <= ord(char) <= 126 for char in raw)
+    assert json.loads(raw)["terminal"]["result"]["current"]["path"] == str(c.path)
+
+
 def held(c, takeover):
     # Keep the handler and supervisor alive inside collect(). Both the drain
     # and the optional takeover must commit before the terminal exists.
@@ -377,9 +436,19 @@ def terminal(c, variant):
     status, disposition = {
         "failed": ("FAILED", "FAILED"), "protocol-failed": ("FAILED", "PROTOCOL_FAILED"),
         "effect-request-failed": ("UNCERTAIN", "ACTIVITY_UNCERTAIN"),
+        "request": ("UNCERTAIN", "ACTIVITY_UNCERTAIN"),
         "logs": ("WAITING", "TIMER_WAITING")
     }[variant]
+    started = time.monotonic()
     assert c.call("run") == f"{status} 4"
+    if variant == "request":
+        # The request-only sender stays alive with stdout open. Require
+        # shutdown without waiting for a second message or the 60 s bound.
+        assert time.monotonic() - started < 5
+        wire = (c.witness / "wire").read_bytes()
+        end = 4 + int.from_bytes(wire[:4], "big")
+        assert len(wire) == end + 4 + 267 and int.from_bytes(wire[end:end + 4], "big") == 267
+        assert json.loads(wire[end + 4:])["type"] == "effect-request"
     assert c.call("inspect") == f"{status} 4 ACTIVE 2"
     assert c.rows("SELECT disposition FROM cursors") == [(disposition,)]
     run = c.snapshot()
@@ -398,6 +467,18 @@ def terminal(c, variant):
 def commit_race(c, trial):
     # The original operation pauses *after* SQLite COMMIT or ROLLBACK has
     # completed but before the status reaches Blood. A peer acts in the gap.
+    if trial == "lost-claim":
+        c.ready()
+        with fault(c, c.root, "lost-pause", "run", arg=S) as (p, expect):
+            expect(b"L")
+            assert c.call("inspect") == "CLAIMED 2 ACTIVE 2"
+            assert c.call("replace") == "ACTIVE 3"
+            checked(trial, p, *p.communicate(b"G", timeout=LIMIT), "STALE_EPOCH")
+            # Exact immutable readback, then the next writer observes loss.
+            expect(b"SIAIA")
+        assert c.call("inspect") == "READY 3 ACTIVE 3"
+        assert not (c.witness / "init").read_bytes()
+        return
     if trial == "late-drain":
         c.ready()
         with c.paused("started") as resume:
@@ -591,12 +672,16 @@ if __name__ == "__main__":
         exercise(f"drain and replace at {mode}", replaced, mode)
     exercise("eight stale comparisons then exact settlement", stale)
     exercise("no repeat permission for another prepared guard", duplicate)
+    exercise("reserved lock at permission write, unlocked at wait", permission)
+    with TemporaryDirectory() as directory:
+        delayed_timer(Path(directory))
+    print("passed: 60 s authored delay, late eligibility and escaped output")
     exercise("finish active supervision during drain", held, False)
     exercise("replace during a physical entry", held, True)
     for mode in ("claimed", "started"):
         exercise(f"recover verify after fire at {mode}", consumed, mode)
     exercise("both writer orderings at original due", late_fire)
-    for variant in ("failed", "protocol-failed", "effect-request-failed", "logs"):
+    for variant in ("failed", "protocol-failed", "effect-request-failed", "request", "logs"):
         exercise(variant, terminal, variant, variant=variant)
     exercise("guard membership and changed prepared image", ownership)
     exercise("withheld group confirmation", withhold, engine=ENGINE.with_name("observer"))
@@ -604,5 +689,5 @@ if __name__ == "__main__":
     exercise("isolated prefix, retained evidence and projection damage", corruption)
     with TemporaryDirectory() as directory:
         wrapped = instrument(Path(directory))
-        for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain"):
+        for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain", "lost-claim"):
             exercise("ambiguous commit: " + trial, commit_race, trial, engine=wrapped)

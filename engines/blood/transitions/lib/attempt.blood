@@ -99,7 +99,9 @@ priv fn release_once(store: Store, app: stage.Stage, given: Ticket, mut h: guard
     defer { rollback(store.db) }
     let _ = pending(store.db, app, given, "STARTED")?
     same_store(store)?
-    guard.release(mut h)
+    let sent = guard.release(mut h)
+    abort(store)?
+    sent
 }
 
 /// Supply the same unbound guard used for claim. A false or ambiguous

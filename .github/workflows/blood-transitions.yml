@@ -55,9 +55,9 @@ jobs:
           test "$(git rev-parse HEAD:engines/blood/guard/observe)" = e14a963a39aefaaf8ecb395848fd31c699d8eedf
           test "$(git rev-parse HEAD:engines/blood/guard/fixtures/control.go)" = cc45fdd82a3009d40d4f2f321468ef928526a404
           test "$(git rev-parse HEAD:conformance/v1/driver/witness.go)" = d40a61c5762f1a5b84d301d36921c40f91b62ce0
-          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
+          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]] || ! command -v strace; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends lld-18
+            sudo apt-get install -y --no-install-recommends lld-18 strace
           fi
       - name: Link private Blood consumer and pinned SQLite
         run: bash engines/blood/transitions/build.sh "$RUNNER_TEMP/blood"
@@ -70,8 +70,10 @@ jobs:
             go build -trimpath -buildvcs=false -ldflags "-X main.variant=$variant" \
               -o "$root/$variant" conformance/v1/driver/witness.go
           done
-          go build -trimpath -buildvcs=false -ldflags "-X main.variant=logs" \
-            -o "$root/logs" engines/blood/guard/fixtures/control.go
-          sha256sum "$root"/{handler,failed,protocol-failed,effect-request-failed,logs}
+          for variant in request logs; do
+            go build -trimpath -buildvcs=false -ldflags "-X main.variant=$variant" \
+              -o "$root/$variant" engines/blood/guard/fixtures/control.go
+          done
+          sha256sum "$root"/{handler,failed,protocol-failed,effect-request-failed,request,logs}
       - name: Exercise durable decisions and real evidence
         run: python3 -I -B -u engines/blood/transitions/trials.py "$RUNNER_TEMP/blood/engine" conformance/v1

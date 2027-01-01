@@ -1,6 +1,6 @@
 namespace ledger
 
-// One physical schema. Only the empty image constructor executes DDL. Compare
+// One physical schema. Only the empty image constructor changes it. Compare
 // the actual catalog (including explicit indexes) on every subsequent open.
 priv fn schema() -> Vec<str> {
     let ddl: Vec<str> = [
@@ -37,7 +37,7 @@ priv fn binding(db: Db, app: stage.Stage) needs { Sql } fails { Error } {
         text(s, 4)? != "READY" || row(s)? { fail wrong() }
 }
 
-// Physical layout pinned per build in profile.blood. No DDL,
+// Physical layout pinned per build in profile.blood. No main-schema DDL,
 // VACUUM, auto-vacuum or binding updates are allowed after publication.
 priv const IMAGE_BYTES: u64 = PAGES * PAGE
 
