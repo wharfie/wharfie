@@ -206,12 +206,17 @@ class LeaseTests(unittest.TestCase):
         # outstanding IDs too, even when the dispatcher reports none.
         host.mi = Mock(return_value=dict(grant=None, enabled=False, unresolved=[]))
         with patch.object(node.subprocess, 'check_output') as native:
-            native.return_value = encode(dict(jobs=[dict(submission='lost')]))
-            with self.assertRaisesRegex(ValueError, 'native sends'):
+            native.return_value = encode(dict(jobs=[dict(submission='Lost', attempt=None)]))
+            with self.assertRaisesRegex(ValueError, r'native sends.*ssh inspect --submission Lost$'):
                 host.retire()
+            host.mi.return_value = dict(grant=dict(host=self.plan['name'], state='failed'),
+                                        enabled=False, unresolved=[])
+            with self.assertRaisesRegex(ValueError, r'ssh inspect --submission Lost$'):
+                host.retire()
+            self.assertEqual(native.call_args.args[0][1:], ['ssh', 'list', '--json'])
             native.return_value = encode(dict(jobs=[]))
             self.assertEqual(host.retire(), dict(state='draining'))
-        self.assertEqual(host.operator.call_count, 3)
+        self.assertEqual(host.operator.call_count, 4)
 
     def test_pre_cutoff_pairing_can_only_be_recovered_for_retirement(self):
         self.state.update(phase='installing', address='192.0.2.22')

@@ -261,7 +261,13 @@ print(json.dumps(dict(count=count, busy=busy)))
         pending = decode(subprocess.check_output(
             [self.checked('builder'), 'ssh', 'list', '--json'],
             env=dict(ENV, HOME=str(self.paired)), cwd=self.paired, timeout=60))
-        require(pending['jobs'] == [], 'resolve pending native sends before retiring')
+        if pending['jobs'] != []:
+            # A failed or disabled grant can still have a published native
+            # recording. Do not infer a non-send from dispatcher status.
+            key = pending['jobs'][0]['submission']
+            job_path(self.paired, key)  # validate the opaque ID before displaying it
+            raise ValueError('resolve pending native sends in the paired HOME before retiring: '
+                             f'wharfie-builder ssh inspect --submission {key}')
 
     def ledger_script(self):
         config = {k: v for k, v in self.state['registration'].items()

@@ -166,6 +166,10 @@ the private session directory.
 Emergency revocation does not bypass retirement checks. `down` accepts
 `revoked` from the matched kit after physical settlement and observes the
 same check deadline plus one day even when receipts have been invalidated.
+Even with a failed grant and an empty dispatcher queue, any published
+native job blocks retirement. `down` names the first ID to inspect in the
+original paired HOME. For `unknown` follow the pre-admission fence procedure
+above; a new send is never a way to reconcile the old one.
 If an older client's list misses retained `blobs/`, archive refuses and
 names the original submission. Even if the list is empty, run
 `HOME="$PAIRED" "$BUILDER" ssh inspect --submission "$ID" --json` for that
