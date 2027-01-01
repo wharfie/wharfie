@@ -1,0 +1,75 @@
+namespace supervision
+
+priv fn start_frame(deadline: i64) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(0)
+    frame.push_str(r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"start","attemptId":"attempt-1","activityId":"check","runId":"run-1","invocationId":"invocation-1","revisionId":"wrv1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","fencingToken":"fence-1","caller":{"metadata":{}},"deadlineUnixMs":"#)
+    frame.push_str("$deadline,\"input\":\"")
+    frame.resize(frame.len() + 131072, 97)
+    frame.push_str("\"}")
+    let n = frame.len() - 4
+    frame.put_u32_be(0, n.to_u32())
+    frame
+}
+
+priv fn guard(control: i32, input: i32, writer: i32) -> u8 needs { Os } {
+    let sink = Os.open(c"/dev/null", 2, 0)
+    if sink < 0 || Os.dup2(sink, 1) != 1 || Os.setsid() < 0 { return 30 }
+    if Os.subreaper(1) != 0 || Os.mkdir(c"scratch", 448) != 0 { return 31 }
+    if !save(c"ready", "${Os.getpid()}") { return 32 }
+    let release = std.bytes.Bytes.zeroed(8)
+    let until = Os.ms(1) + 15000
+    while Os.ms(1) < until {
+        let bytes = release.slice_mut(0, 8)
+        let n = Os.read(control, mut bytes)
+        if n == 0 {
+            if Os.rmdir(c"scratch") != 0 { return 33 }
+            return 0
+        }
+        if n == 8 {
+            let deadline = std.bytes.load_u64_be(release, 0).to_i64()
+            if deadline <= 0 || !exists(c"started") { return 34 }
+            let _ = Os.close(input)
+            let _ = Os.close(writer)
+            return 35
+        }
+        if n != -11 && n != -4 { return 36 }
+        pause()
+    }
+    37
+}
+
+priv fn owner() -> u8 needs { Os } {
+    let _ = Os.umask(63)
+    if Os.close_range(3, std.u32.MAX, 0) != 0 || Os.clearenv() != 0 || Os.ignore(13) != 0 { return 10 }
+    let control: i32 = -1
+    let release: i32 = -1
+    let input: i32 = -1
+    let writer: i32 = -1
+    if Os.pipe(mut control, mut release, 2048) != 0 || Os.pipe(mut input, mut writer, 0) != 0 { return 11 }
+    // Force short writes even on runners with large default pipes.
+    if Os.fcntl(writer, 1031, 4096) != 4096 || Os.fcntl(writer, 4, 2048) != 0 { return 12 }
+    let pid = Os.fork()
+    if pid < 0 { return 13 }
+    if pid == 0 {
+        let _ = Os.close(release)
+        return guard(control, input, writer)
+    }
+    let _ = Os.close(control)
+    let _ = Os.close(input)
+    if !await_file(c"ready") || !await_file(c"admit") { return 14 }
+    let deadline = Os.ms(0) + 10000
+    let start = start_frame(deadline)
+    if !save(c"pending", start) || Os.rename(c"pending", c"started") != 0 || !sync_root() { return 15 }
+    if !save(c"synced", "$deadline") || !await_file(c"release") { return 16 }
+    let decision = std.bytes.Bytes.new()
+    decision.push_u64_be(deadline.to_u64())
+    if Os.write(release, decision) != 8 { return 17 }
+    18
+}
+
+pub fn main() -> u8 {
+    provide { Os } {
+        owner()
+    }
+}
