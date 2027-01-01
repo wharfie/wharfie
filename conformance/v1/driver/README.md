@@ -35,6 +35,9 @@ case-bundle files against the reviewed SHA-256
 `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
 The [schedule controls](CUTS.md) check guard exit, capture retention,
 timer observations and both first-use lock orders before the peer run.
+Allow 25 minutes for the entire hosted job including the serial process
+tests, both one-minute watchdog exercises and artifact upload. Each trial
+retains its own deadline.
 
 ## Replay a result
 
@@ -108,11 +111,12 @@ output refusal on that copy. `oracle.py` folds the unsorted committed prefix and
 exact shape and every stored projection, including work, holds, starts and
 settlement. `continuity.py` checks each admitted read against the last,
 including both sides of stable public commands and transitions during
-progress. `processes.py` stops the prepared guard at the syscall that
-creates the activity. The worker must already have flushed its acquisition
-line and committed STARTED. The guard waits for an independent read while
-the worker stays runnable; concurrent store writes fail the proof. Repeat
-the read at exec before the initializer can run. Match the guard PID through
+progress. `processes.py` observes [permission to launch](LAUNCH.md)
+on the prepared guard's channel. The worker must already have flushed its
+acquisition line and committed STARTED. Check that decision at permission,
+then again with the guard stopped at creation and the handler stopped
+at exec. The worker stays runnable during the reads; concurrent store
+writes fail the proof. Match the guard PID through
 delivery, and check the group is gone at guard exit, before reparenting.
 An orphan reaped by the judge cannot satisfy this check.
 
