@@ -153,6 +153,13 @@ on public inspect. Neither emits a bracket. The positive ordering passes
 must reproduce their checked setup exercises, including both the capture
 and dispatch brackets.
 
+For both real legs the verify dispatch must follow takeover and precede
+`dispatch-bracket`. On instrumented legs (including controlled clocks)
+it must follow the committed fire hit. In `before`, acquisition takes at
+most a quarter delay and launch follows acknowledgement by at least a
+quarter delay. Check the independent 10 s dispatch watchdog from eligibility
+even in interrupted replays: a timeout cannot count as `reset-dispatch`.
+
 ## Synthetic checks
 
 From the checkout root, with Python 3.10+:

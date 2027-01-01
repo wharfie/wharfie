@@ -509,7 +509,7 @@ def schedule_bracket(report, order, case, trial):
             "schedule-bracket")
 
 
-def takeover(order, leg, delay, *, reset=False, interrupted=False):
+def takeover(order, leg, delay, *, armed=True, reset=False, interrupted=False):
     """Both actual real-time legs, distinct from the retimed judge exercises."""
     due = original_due(order, delay)
     (invoke, ack), = order.brackets
@@ -524,19 +524,28 @@ def takeover(order, leg, delay, *, reset=False, interrupted=False):
     receipt = integer(bounds["receiptAfterInvokeUs"])
     launch = integer(bounds["launchAfterInvokeUs"], receipt)
     elapsed = integer(bounds["execAfterInvokeUs"], launch)
-    require((elapsed >= delay*1000) == reset and launch + error >= (due-invoke)*1000,
-            "dispatch-window")
-    require(abs(elapsed - receipt - order.after_ack[-1]) <= 1, "dispatch-clock")
+    # The dispatch note is made at exec. Only the successor's launch can
+    # supply X, and the instrumented worker stays paused through the fire hit.
+    fire_hit = ["@fire-committed"] if armed else []
+    order.sequence("worker", "dispatch", "kill-reap", "takeover", *fire_hit,
+                   "dispatch", "dispatch-bracket")
+    # A reset must still be observed within the independent watchdog.
+    wait = max(0, due-invoke)
+    require(elapsed <= (wait + 10000)*1000 and (elapsed >= delay*1000) == reset
+            and launch + error >= wait*1000, "dispatch-window")
+    if armed:
+        integer(order.clocks[-1], max(due, invoke), invoke + (elapsed + error)//1000)
     if leg == "before":
+        # O >= D-L/2 and R <= D-L/4 on the same monotonic timeline.
+        require(receipt <= delay*250 and launch - receipt >= delay*250, "dispatch-window")
         order.sequence("takeover", "pre-due-inspect", "dispatch-bracket")
-    else:
-        order.sequence("takeover", "dispatch-bracket")
+    require(abs(elapsed - receipt - order.after_ack[-1]) <= 1, "dispatch-clock")
     if reset or interrupted:
         return due, None
     terminal = order.one("await-terminal", "fired started takeoverToExecMs releaseAfterEligibilityMs")
     integer(terminal["takeoverToExecMs"], elapsed//1000, elapsed//1000)
     eligible = integer(terminal["releaseAfterEligibilityMs"], 0, 10000)
-    require(abs(eligible + max(0, due-invoke) - elapsed//1000) <= 1, "eligibility-clock")
+    require(abs(eligible + wait - elapsed//1000) <= 1, "eligibility-clock")
     fire = integer(terminal["fired"], max(invoke, due))
     integer(terminal["started"], fire, invoke + (elapsed + error)//1000)
     order.sequence("dispatch-bracket", "await-terminal")
@@ -551,7 +560,7 @@ def timer_evidence(order, case, trial, mode, delay):
     order.expect("capture-cleanup", dict(scratchRemoved=True, transcriptUnlinked=True))
     order.sequence("worker", "capture-cleanup", "kill-reap", "takeover")
     if real:
-        due, fire = takeover(order, trial, delay)
+        due, fire = takeover(order, trial, delay, armed=mode == "instrumented")
     else:
         due = original_due(order, delay)
         fire = due + int(trial == "due-plus-one")
@@ -591,7 +600,8 @@ def timer_evidence(order, case, trial, mode, delay):
     else:
         defer = [[due-1, due, due, None]] if trial == "due-minus-one" else []
         early = ["@poll-empty", "decisions"] if defer else []
-        order.sequence("takeover", *early, "@fire-committed", "decisions", "await-terminal")
+        order.sequence("worker", "dispatch", "kill-reap", "takeover", *early,
+                       "@fire-committed", "dispatch", "decisions", "await-terminal")
         expected = [dict(samples=defer)] if defer else []
         expected.append(dict(samples=defer + [[fire, due, None, 5]]))
         same(samples, expected, "controlled-samples")
@@ -984,10 +994,13 @@ def interrupted(report, replay, change, leg, lost):
             reset = change == "reset-dispatch"
             due, _ = takeover(order, trial, 2000, reset=reset, interrupted=True)
             if not reset:
+                order.sequence("dispatch-bracket", "decisions")
                 samples = order.one("decisions", "samples")["samples"]
-                require(len(samples) >= 2 and order.clocks[-1] >= due, "peer-samples")
+                require(type(samples) is list and len(samples) >= 2, "peer-samples")
+                last = order.brackets[0][0]
                 for sample in samples[:-1]:
-                    same(sample, [integer(sample[0], 0, due-1), due, due, None], "peer-defer")
+                    last = integer(sample[0], last, due-1)
+                    same(sample, [last, due, due, None], "peer-defer")
                 same(samples[-1], [order.clocks[-1], due, None, 5], "peer-fire")
     order.finish(cuts)
 

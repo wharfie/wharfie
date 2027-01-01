@@ -633,6 +633,40 @@ class Receipts(unittest.TestCase):
             with self.subTest(case=case, trial=trial), self.assertRaises(Rejected):
                 self.read(stream(rows))
 
+    def test_verify_exec_requires_the_successor_and_committed_fire(self):
+        for kind, trial in (("test", "before"), ("test", "due-minus-one"), ("release", "after")):
+            rows = self.f.engine_rows(kind=kind)
+            order = item(rows, case=TIMER, trial=trial)["order"]
+            dispatch = item(order, action="dispatch", head=7)
+            order.remove(dispatch)
+            if kind == "release":
+                anchor = item(order, action="takeover")
+                dispatch["epoch"] = 2  # still the dead owner's epoch
+            else:
+                anchor = item(order, action="fire-committed")
+            dispatch["ms"] = anchor["ms"]
+            order.insert(order.index(anchor), dispatch)
+            with self.subTest(kind=kind, trial=trial), self.assertRaisesRegex(Rejected, "observation-order"):
+                self.read(stream(rows), kind=kind)
+
+    def test_dispatch_clocks_must_fit_the_real_window(self):
+        rows = deepcopy(self.engine)
+        order = item(rows, case=TIMER, trial="before")["order"]
+        bounds = item(order, action="dispatch-bracket")
+        bounds["receiptAfterInvokeUs"] = 600000
+        item(order, action="dispatch", head=7)["afterAckUs"] = bounds["execAfterInvokeUs"] - 600000
+        with self.assertRaisesRegex(Rejected, "dispatch-window"):
+            self.read(stream(rows))
+
+        for leg in ("before", "after"):
+            rows = deepcopy(self.judge)
+            order = item(rows, change="reset-dispatch", timing=leg)["replay"]["order"]
+            bounds = item(order, action="dispatch-bracket")
+            bounds["execAfterInvokeUs"] = 12000000
+            item(order, action="dispatch", head=7)["afterAckUs"] = 12000000 - bounds["receiptAfterInvokeUs"]
+            with self.subTest(leg=leg), self.assertRaisesRegex(Rejected, "dispatch-window"):
+                receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects, pins=self.f.pins)
+
     def test_known_probe_bytes(self):
         vectors = json.loads((SUITE / "vectors/ids.json").read_bytes())["vectors"]
         identity = item(self.engine, trial="fixed-vectors")["probes"]["identity"]
