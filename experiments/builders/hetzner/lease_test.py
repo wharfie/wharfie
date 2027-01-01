@@ -4,14 +4,16 @@ import base64
 from copy import deepcopy
 import io
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from dispatch import decode, encode
-from hetzner import cloud, lease, node
+from dispatch import decode, encode, job_path
+from hetzner import cloud, evidence, lease, node, worker_export
+from latency import native
 from worker import marginal_project, sha
 
 
@@ -505,6 +507,44 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(self.saves[-1]['phase'], 'draining')
         self.assertIn('servers', self.api.objects)
 
+    def test_comparison_is_an_explicit_allocation_choice(self):
+        repo = self.dir / 'repo'
+        repo.mkdir()
+        (repo / 'Cargo.toml').write_bytes(b'toml')
+        (repo / 'Cargo.lock').write_bytes(b'lock')
+        lease.write(self.dir / 'builder-candidate.json', dict(source='commit'))
+        for name in ('mi', 'builder'):
+            (self.dir / name).write_bytes(b'fake')
+            (self.dir / name).chmod(0o700)
+        args = SimpleNamespace(api=self.api, command='plan', marginal=repo, candidate=self.dir,
+                               mi=self.dir / 'mi', builder=self.dir / 'builder', paired=False,
+                               sums='a' * 64, source='1.1.1.1', size='cpx42')
+        keys = ['ssh-ed25519 ' + char * 68 for char in 'abcde']
+        with patch.object(lease, 'ROOT', self.dir), patch.object(lease, 'inputs'), \
+                patch.object(lease, 'key', side_effect=keys), \
+                patch.object(lease.subprocess, 'check_output', return_value='tip\n'):
+            single = lease.execute(args)
+            self.assertNotIn('paired', single['plan'])
+            self.assertEqual(single['plan']['controller'], keys[1])
+            args.paired = True
+            paired = lease.execute(args)
+            plan = paired['plan']
+            self.assertTrue(plan['paired'] and plan['timing'])
+            self.assertNotIn('controller', plan)
+            self.assertEqual(plan['controllers'], dict(cold=keys[3], seeded=keys[4]))
+            self.assertEqual(plan['placements'], ['host-' + plan['name'] + '-' + mode for mode in node.MODES])
+            self.assertEqual((plan['slots'], plan['lifetime'], plan['idle'], plan['receiptRetention']),
+                             (2, 7200, 900, 86400))
+            self.assertEqual(plan['quote']['hourly'], '0.1110')
+            self.assertEqual(paired['digest'], sha(encode(plan)))
+            for approval in (single['digest'], sha(encode(dict(plan, paired=False)))):
+                with self.assertRaisesRegex(ValueError, 'approval'):
+                    lease.execute(SimpleNamespace(api=self.api, command='up', approve=approval))
+            self.assertEqual(self.api.writes, [])
+            result = lease.execute(SimpleNamespace(api=self.api, command='up', approve=paired['digest']))
+            self.assertEqual(result['modes'], {mode: dict(stage='new') for mode in node.MODES})
+            self.assertEqual(self.api.writes.count(('POST', 'servers')), 1)
+
     def test_only_approved_pair_and_public_material_cross_admin_ssh(self):
         pair = {'Cargo.toml': b'toml', 'Cargo.lock': b'lock'}
         client = 'wharfie-builder-aarch64-apple-darwin'
@@ -543,8 +583,614 @@ class LeaseTests(unittest.TestCase):
                 node.inputs(dict(self.plan, sums=sha(old_sums)))
             (self.dir / 'builder-candidate.json').write_bytes(assets['builder-candidate.json'])
             (self.dir / 'SHA256SUMS').write_bytes(sums)
+        with self.subTest('paired bootstrap'):
+            paired = dict(self.plan, paired=True, helpers={k: sha((node.HERE / k).read_bytes()) for k in node.HELPERS},
+                          controllers=dict(cold='ssh-ed25519 ' + 'a' * 68, seeded='ssh-ed25519 ' + 'b' * 68))
+            del paired['controller']
+            with self.assertRaisesRegex(ValueError, 'host kit'):
+                node.inputs(paired)
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+                archive.addfile(tarfile.TarInfo('wharfie-builder-host/experiments/builders/host/timing.py'))
+            kit = buffer.getvalue()
+            (self.dir / 'wharfie-builder-host.tar.gz').write_bytes(kit)
+            revised = sums.replace(sha(b'kit').encode(), sha(kit).encode())
+            (self.dir / 'SHA256SUMS').write_bytes(revised)
+            paired['sums'] = sha(revised)
+            with self.assertRaisesRegex(ValueError, 'paired installer'):
+                node.inputs(dict(paired, helpers={}))
+            with self.assertRaisesRegex(ValueError, 'separate restricted keys'):
+                node.payload(dict(self.state, plan=dict(paired, controllers=dict.fromkeys(node.MODES, PUBLIC))))
+            with tarfile.open(fileobj=io.BytesIO(node.payload(dict(self.state, plan=paired)))) as tar:
+                self.assertEqual(set(tar.getnames()), {'kit.tar.gz', 'kit.digest', 'install.sh', 'Cargo.toml',
+                                 'Cargo.lock', 'inputs.sha256', 'address', 'cold.pub', 'seeded.pub', 'name',
+                                 'fingerprint', 'deadline', 'rate', 'paired.sh', 'worker_export.py'})
+                for mode in node.MODES:
+                    self.assertEqual(tar.extractfile(mode + '.pub').read(), paired['controllers'][mode].encode())
+            (self.dir / 'wharfie-builder-host.tar.gz').write_bytes(assets['wharfie-builder-host.tar.gz'])
+            (self.dir / 'SHA256SUMS').write_bytes(sums)
         (self.dir / 'Cargo.lock').write_bytes(b'different')
         with self.assertRaisesRegex(ValueError, 'unapproved Cargo'):
             node.payload(self.state)
         with self.assertRaises(ValueError):
             node.pin(self.state, 'not-a-console-key')
+
+
+class ComparisonTests(unittest.TestCase):
+    """No networking, actual operator journal, fake cloud and pinned peer."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.api = Project()
+        self.project = marginal_project({'Cargo.toml': b'toml', 'Cargo.lock': b'lock'})
+        cold = dict(image='a' * 64, project=self.project)
+        self.qualified = dict(cold=cold, seeded=dict(cold, seed='c' * 64))
+        self.name = 'mi-' + 'b' * 24
+        self.directory = evidence.directory(self.root / self.name)
+        self.plan = dict(name=self.name, repo=str(self.root), revision='tip', project=self.project,
+                         admin=PUBLIC, source='1.1.1.1', admitUntil=True, paired=True, timing=True,
+                         binding=self.api.binding, excluded=cloud.baseline(self.api),
+                         quote=cloud.quote(self.api, 'cpx42'), builder_digest='e' * 64)
+        self.state = dict(phase='creating', plan=self.plan, ids={}, removed=[], deadline=2**40,
+                          modes={mode: dict(stage='new') for mode in node.MODES})
+        self.cloud = cloud.Resources(self.api, self.state, self.save)
+        self.cloud.create()
+        self.state.update(phase='installing', address=self.cloud.address())
+        self.state['pin'] = node.pin(self.state, KEY)
+        self.profiles = {}
+        for mode in node.MODES:
+            evidence.directory(self.directory / mode)
+            profile = dict(schemaVersion=2, placement='host-' + self.name + '-' + mode,
+                           host=self.state['address'], port=22, user='builder', public_key=PUBLIC,
+                           slots=2, builds=False, project=self.project,
+                           profile=dict(image=cold['image'], target='x86_64-unknown-linux-gnu',
+                                        destination=self.state['pin']['fingerprint'], max_seconds=180,
+                                        max_bytes=1048576, micros_per_second=node.registered_rate(self.plan['quote'])))
+            if mode == 'seeded':
+                profile.update(seed=self.qualified[mode]['seed'])
+            self.profiles[mode] = profile
+        self.save()
+        self.calls = []
+        self.loss = None
+        self.disabled = set()
+        self.pending = {mode: [] for mode in node.MODES}
+        self.until = dict(cold=None, seeded=None)
+        self.rows = {mode: [] for mode in node.MODES}
+        self.traces = {mode: {} for mode in node.MODES}
+        self.clock = 1000
+        for obj, attr, value in [
+                (lease, 'ROOT', self.root), (lease.time, 'time', lambda: self.clock),
+                (node.Host, 'ssh', lambda h, *a, **kw: self.ssh(h, *a, **kw)),
+                (node.Host, 'operator', lambda h, script: self.operator(h, script)),
+                (node.Host, 'checked', lambda h, name: self.root / name),
+                (node.Host, 'client', lambda h, action, *args: self.client(h, action, *args)),
+                (node.Host, 'mi', lambda h, action, *args: self.mi(h, action, *args)),
+                (node.subprocess, 'check_output', self.list_jobs)]:
+            handle = patch.object(obj, attr, value)
+            handle.start()
+            self.addCleanup(handle.stop)
+
+    def save(self):
+        lease.write(self.root / 'active.json', self.state)
+
+    def command(self, command, mode=None, **options):
+        try:
+            return lease.execute(SimpleNamespace(api=self.api, command=command, mode=mode, **options))
+        finally:
+            self.state = decode((self.root / 'active.json').read_bytes())
+
+    def host(self, mode):
+        return node.Host(self.directory, self.state, mode)
+
+    def observe(self, host, action):
+        self.calls.append((host.mode, action))
+        if self.loss == (host.mode, action):
+            raise TimeoutError('lost reply')
+
+    def ssh(self, host, command, **kwargs):
+        if command.startswith('head '):
+            return encode(self.qualified)
+        action, mode = command.split()[-2:]
+        self.assertEqual(mode, host.mode)
+        self.observe(host, action)
+        if action in ('seal', 'prepare'):
+            return encode(self.profiles[mode])
+        return b''
+
+    def operator(self, host, script):
+        self.assertIn('/srv/wharfie/forge-' + host.mode, script)
+        if 'service.ledger.retire' in script:
+            self.observe(host, 'drain')
+            revoked = 'retire(True)' in script
+            return dict(placement=host.state['registration']['placement'], outstanding=0,
+                        state='revoked' if revoked else 'draining', last_receipt_expiry=self.until[host.mode])
+        if 'collect(service)' in script:
+            self.observe(host, 'export')
+            return dict(jobs=self.rows[host.mode], worker=self.traces[host.mode])
+        if 'ORDER BY submission LIMIT' in script:
+            self.observe(host, 'archive')
+            return self.rows[host.mode]
+        if 'count(*)' in script:
+            return dict(count=len(self.rows[host.mode]), busy=0)
+        self.assertIn(str(self.state['deadline']), script)
+        return True
+
+    def client(self, host, action, name, *args):
+        self.assertEqual(name, self.name + '-' + host.mode)
+        self.observe(host, action)
+        if action == 'import':
+            state = evidence.directory(evidence.directory(host.paired / '.wharfie-builder') / 'ssh-v1')
+            self.assertEqual(args[-1], host.directory / 'controller')
+            evidence.preserve(state / f'host-{name}.json',
+                              dict(config=self.profiles[host.mode], identity=str(args[-1])))
+            return {}
+        if action == 'describe':
+            return dict(host=self.profiles[host.mode], registrationDigest=host.registration_digest())
+        self.assertEqual(action, 'probe')
+        return dict(capabilities=dict(state='accepting'), sourceTransferred=False)
+
+    def mi(self, host, action, *args):
+        self.observe(host, action)
+        if action == 'preview':
+            self.assertEqual(args, (self.root / 'builder', host.paired, host.plan['name']))
+            return dict(digest=host.mode, baseline='tip')
+        self.assertIn(action, ('status', 'disable'))
+        if action == 'disable':
+            self.disabled.add(host.mode)
+        active = host.mode not in self.disabled and host.state.get('proof') == 'passed'
+        return dict(grant=dict(state='active' if active else 'disabled', host=host.plan['name']),
+                    enabled=active, unresolved=[])
+
+    def list_jobs(self, argv, *, env, cwd, timeout):
+        self.assertEqual(argv[1:], ['ssh', 'list', '--json'])
+        self.assertEqual(str(cwd), env['HOME'])
+        self.assertIn(cwd, [self.directory / mode / 'paired' for mode in node.MODES])
+        evidence.directory(evidence.directory(cwd / '.wharfie-builder') / 'ssh-v1')
+        return encode(dict(jobs=self.pending[cwd.parent.name]))
+
+    def proven(self, mode):
+        self.command('pair', mode)
+        # Existing tests exercise enable/check and both live receipts. Stub
+        # those two submissions only, keeping the per-mode approval journal.
+        with patch.object(node.Host, 'prove', return_value=dict(checks=[], grant=mode)):
+            self.command('prove', mode, grant=mode, after_fence=None)
+
+    def test_isolated_handoffs_and_one_way_switch_without_automatic_uploads(self):
+        with self.assertRaisesRegex(ValueError, 'mode'):
+            self.command('pair')
+        with self.assertRaisesRegex(ValueError, 'cold'):
+            self.command('pair', 'seeded')
+        self.proven('cold')
+        machine = '1' * 64
+        cold = self.command('handoff', 'cold', machine=machine)
+        with self.assertRaisesRegex(ValueError, 'cold'):
+            self.command('pair', 'seeded')
+        self.loss = ('cold', 'stop')
+        with self.assertRaises(TimeoutError):
+            self.command('finish', 'cold')
+        self.assertEqual(self.state['modes']['cold']['stage'], 'closing')
+        with self.assertRaisesRegex(ValueError, 'cold'):
+            self.command('pair', 'seeded')
+        self.loss = None
+        self.command('finish', 'cold')
+        self.pending['cold'] = [dict(submission='Cold-Original')]
+        with self.assertRaisesRegex(ValueError, 'ssh inspect --submission Cold-Original'):
+            self.command('pair', 'seeded')
+        self.assertNotIn(('seeded', 'prepare'), self.calls)
+        self.pending['cold'].clear()
+        self.command('pair', 'seeded')
+        with self.assertRaisesRegex(ValueError, 'review'):
+            self.command('prove', 'seeded', grant='cold', after_fence=None)
+        with patch.object(node.Host, 'grant', return_value=dict(digest='cold', baseline='tip')):
+            with self.assertRaisesRegex(ValueError, 'separate grant'):
+                self.command('prove', 'seeded', grant='cold', after_fence=None)
+        with self.assertRaisesRegex(ValueError, 'proof'):
+            self.command('handoff', 'seeded', machine=machine)
+        with patch.object(node.Host, 'prove', return_value=dict(checks=[], grant='seeded')):
+            self.command('prove', 'seeded', grant='seeded', after_fence=None)
+        seeded = self.command('handoff', 'seeded', machine=machine)
+        for field in ('HOME', 'pairedHome', 'MI_HOME', 'host', 'worker', 'state'):
+            self.assertNotEqual(cold[field], seeded[field])
+        for item in (cold, seeded):
+            self.assertEqual(item['client'], str(self.root / 'builder'))
+            self.assertEqual(item['WHARFIE_BUILDER_TIMING'], '1')
+            self.assertEqual(Path(item['header']).parent, Path(item['evidence']))
+            self.assertEqual(native.read(Path(item['qualification'])), self.qualified[item['mode']])
+        headers = [native.read(Path(item['header'])) for item in (cold, seeded)]
+        self.assertEqual(native.report(headers)['qualification'], 'pending')
+        self.assertEqual([h['qualification'] for h in headers], list(self.qualified.values()))
+        self.assertNotEqual(headers[0]['registrationDigest'], headers[1]['registrationDigest'])
+        self.assertEqual(headers[0]['worker'], headers[1]['worker'])
+        self.assertLess(self.calls.index(('cold', 'export')), self.calls.index(('seeded', 'prepare')))
+        self.assertFalse({'check', 'enable'} & {action for _, action in self.calls})
+        with self.assertRaisesRegex(ValueError, 'used'):
+            self.command('pair', 'cold')
+        with self.assertRaisesRegex(ValueError, 'controller'):
+            self.command('handoff', 'seeded', machine='2' * 64)
+
+    def test_idle_between_modes_cannot_be_reset_by_switch(self):
+        self.proven('cold')
+        self.command('finish', 'cold')
+        self.clock += cloud.IDLE
+        with self.assertRaisesRegex(ValueError, 'idle'):
+            self.command('pair', 'seeded')
+        self.assertNotIn(('seeded', 'prepare'), self.calls)
+        self.command('watch')
+        self.assertTrue((self.directory / 'cold/jobs.json').exists())
+        self.assertNotIn('servers', self.api.objects)
+
+    def test_deadline_closes_both_even_after_lost_start(self):
+        self.proven('cold')
+        self.command('finish', 'cold')
+        self.loss = ('seeded', 'start')
+        with self.assertRaises(TimeoutError):
+            self.command('pair', 'seeded')
+        self.assertEqual(self.state['modes']['seeded']['stage'], 'pairing')
+        self.assertEqual(self.state['modes']['seeded']['registrationDigest'],
+                         self.host('seeded').registration_digest())
+        self.assertLess(self.calls.index(('seeded', 'describe')), self.calls.index(('seeded', 'start')))
+        self.clock = self.state['deadline']
+        self.calls.clear()
+        self.pending['cold'] = [dict(submission='Unresolved')]
+        with patch.object(node.Host, 'activity', side_effect=AssertionError('expired')):
+            with self.assertRaisesRegex(ValueError, 'cold: .*ssh inspect --submission Unresolved'):
+                self.command('watch')
+        self.assertTrue(all((mode, 'drain') in self.calls for mode in node.MODES))
+        self.assertIn('servers', self.api.objects)
+        self.assertEqual(self.state['phase'], 'draining')
+        self.pending['cold'].clear()
+        self.command('down')
+        self.assertNotIn('servers', self.api.objects)
+
+    def test_absence_requires_unpublished_prepare_and_confirmed_seal(self):
+        self.loss = ('cold', 'prepare')
+        with self.assertRaises(TimeoutError):
+            self.command('pair', 'cold')
+        self.loss = ('cold', 'seal')
+        with self.assertRaisesRegex(ValueError, 'cold'):
+            self.command('down')
+        self.assertIn('servers', self.api.objects)
+        self.loss = None
+        self.profiles['cold'] = None
+        self.command('down')
+        self.assertEqual(self.state['modes']['cold']['stage'], 'absent')
+        self.assertNotIn('servers', self.api.objects)
+
+    def test_missing_published_side_never_means_uninstalled(self):
+        self.proven('cold')
+        self.command('finish', 'cold')
+        self.proven('seeded')
+        self.profiles['cold'] = None
+        with self.assertRaisesRegex(ValueError, 'cold: missing original service'):
+            self.command('down')
+        self.assertIn('servers', self.api.objects)
+        self.assertIn('seeded', self.disabled)
+        self.assertEqual(self.state['modes']['seeded']['stage'], 'stopped')
+
+    def test_missing_controller_directory_still_drains_both_remote_ledgers(self):
+        self.proven('cold')
+        self.command('finish', 'cold')
+        self.proven('seeded')
+        self.calls.clear()
+        original = self.directory / 'seeded'
+        moved = original.rename(self.directory / 'missing')
+        with self.assertRaisesRegex(ValueError, 'seeded: operation unconfirmed'):
+            self.command('revoke')
+        self.assertTrue(all((mode, 'drain') in self.calls for mode in node.MODES))
+        self.assertIn('servers', self.api.objects)
+        self.assertFalse(original.exists())
+        moved.rename(original)
+        self.command('down')
+        self.assertNotIn('servers', self.api.objects)
+
+    def test_lost_proof_never_sends_again_or_allows_handoff(self):
+        self.command('pair', 'cold')
+        with patch.object(node.Host, 'prove', side_effect=TimeoutError('lost proof')) as send:
+            with self.assertRaises(TimeoutError):
+                self.command('prove', 'cold', grant='cold', after_fence=None)
+            with self.assertRaisesRegex(ValueError, 'already requested'):
+                self.command('prove', 'cold', grant='cold', after_fence=None)
+            with self.assertRaisesRegex(ValueError, 'unchanged approval'):
+                self.command('prove', 'cold', grant='other', after_fence='Original')
+            with self.assertRaisesRegex(ValueError, 'proof'):
+                self.command('handoff', 'cold', machine='1' * 64)
+            send.assert_called_once_with('cold')
+
+    def test_partial_registration_lost_replies_and_pinned_recovery(self):
+        self.loss = ('cold', 'prepare')
+        with self.assertRaises(TimeoutError):
+            self.command('pair', 'cold')
+        self.assertEqual(self.state['modes']['cold']['stage'], 'preparing')
+        self.loss = ('cold', 'probe')
+        with self.assertRaises(TimeoutError):
+            self.command('pair', 'cold')
+        self.assertEqual(self.state['modes']['cold']['registration'], self.profiles['cold'])
+        self.profiles['cold']['seed'] = 'a' * 64
+        with self.assertRaisesRegex(ValueError, 'registration'):
+            self.command('pair', 'cold')
+        del self.profiles['cold']['seed']
+        self.loss = ('cold', 'drain')
+        with self.assertRaisesRegex(ValueError, 'cold'):
+            self.command('down')
+        self.assertEqual(self.state['phase'], 'draining')
+        self.assertIn('servers', self.api.objects)
+        self.loss = None
+        self.command('down')
+        self.assertNotIn('servers', self.api.objects)
+        self.assertEqual(self.calls.count(('cold', 'import')), 1)
+
+    def test_lost_import_cannot_expose_a_key_or_create_a_second_placement(self):
+        self.loss = ('cold', 'describe')
+        with self.assertRaises(TimeoutError):
+            self.command('pair', 'cold')
+        self.assertEqual(self.state['modes']['cold']['stage'], 'importing')
+        self.assertNotIn(('cold', 'start'), self.calls)
+        self.assertNotIn('registrationDigest', self.state['modes']['cold'])
+        with self.assertRaisesRegex(ValueError, 'cold'):
+            self.command('down')
+        self.assertIn('servers', self.api.objects)
+        self.assertIn(('cold', 'drain'), self.calls)
+        self.loss = None
+        self.command('watch')
+        self.assertEqual(self.calls.count(('cold', 'import')), 1)
+        self.assertNotIn('servers', self.api.objects)
+
+    def test_lost_start_never_repairs_a_missing_native_pin(self):
+        self.loss = ('cold', 'start')
+        with self.assertRaises(TimeoutError):
+            self.command('pair', 'cold')
+        self.loss = None
+        pin = self.state['modes']['cold'].pop('registrationDigest')
+        self.save()
+        for command in ('pair', 'down', 'watch'):
+            with self.assertRaisesRegex(ValueError, 'missing native registration pin'):
+                self.command(command, 'cold' if command == 'pair' else None)
+        self.assertEqual(self.calls.count(('cold', 'import')), 1)
+        self.assertEqual(self.calls.count(('cold', 'start')), 1)
+        self.assertIn('servers', self.api.objects)
+        self.state['modes']['cold']['registrationDigest'] = pin
+        self.save()
+        self.command('down')
+        self.assertNotIn('servers', self.api.objects)
+
+    def test_cross_mode_drift_refused_before_start(self):
+        self.qualified['seeded']['image'] = 'd' * 64
+        with self.assertRaisesRegex(ValueError, 'qualifications'):
+            self.command('pair', 'cold')
+        self.qualified['seeded']['image'] = self.qualified['cold']['image']
+        self.profiles['cold']['profile']['image'] = 'd' * 64
+        with self.assertRaisesRegex(ValueError, 'unqualified'):
+            self.command('pair', 'cold')
+        self.assertNotIn(('cold', 'start'), self.calls)
+        self.profiles['cold']['profile']['image'] = 'a' * 64
+        self.command('down')
+        self.assertIn(('cold', 'drain'), self.calls)
+
+    def test_both_drains_latest_hold_and_both_archives_required(self):
+        self.proven('cold')
+        self.until.update(cold=98000, seeded=95000)
+        self.command('finish', 'cold')
+        self.proven('seeded')
+        self.calls.clear()
+        for mode in node.MODES:
+            self.loss = (mode, 'drain')
+            with self.assertRaisesRegex(ValueError, mode):
+                self.command('revoke')
+            self.assertEqual(self.state['phase'], 'draining')
+            self.assertIn('servers', self.api.objects)
+            self.assertTrue(all((m, 'drain') in self.calls for m in node.MODES))
+            self.calls.clear()
+        self.loss = None
+        self.assertEqual(self.command('down')['until'], 98000)
+        self.clock = 96000
+        self.assertEqual(self.command('down')['phase'], 'retaining')
+        self.clock = 98001
+        self.command('down')
+        self.loss = ('seeded', 'archive')
+        with self.assertRaisesRegex(ValueError, 'seeded'):
+            self.command('down')
+        self.assertTrue((self.directory / 'cold/jobs.json').is_file())
+        self.assertIn('servers', self.api.objects)
+        self.loss = None
+        self.command('down')
+        self.assertTrue((self.directory / 'seeded/jobs.json').is_file())
+        self.assertNotIn('servers', self.api.objects)
+
+    def test_blocked_delete_rechecks_both_until_provider_intent(self):
+        self.proven('cold')
+        self.command('finish', 'cold')
+        self.proven('seeded')
+        self.api.objects['servers']['locked'] = True
+        self.assertEqual(self.command('down')['phase'], 'deleting')
+        self.assertNotIn('deleting', self.state)
+        self.api.objects['servers']['locked'] = False
+        self.calls.clear()
+        self.pending['cold'] = [dict(submission='Late')]
+        with self.assertRaisesRegex(ValueError, 'cold: .*ssh inspect --submission Late'):
+            self.command('watch')
+        self.assertIn('servers', self.api.objects)
+        self.assertTrue(all((m, 'drain') in self.calls for m in node.MODES))
+        self.pending['cold'].clear()
+        self.command('watch')
+        self.assertNotIn('servers', self.api.objects)
+        self.calls.clear()
+        self.command('watch')
+        self.assertEqual(self.calls, [])
+
+    def test_cannot_forget_cold_registration_or_ledger(self):
+        self.proven('cold')
+        self.command('finish', 'cold')
+        self.proven('seeded')
+        cold = self.state['modes']['cold']
+        cold['count'] = 1
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'cold: missing jobs'):
+            self.command('down')
+        self.assertIn('servers', self.api.objects)
+        del self.state['modes']['cold']['registration']
+        self.save()
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, 'cold: missing journaled registration'):
+            self.command('down')
+        self.assertIn(('cold', 'drain'), self.calls)
+        self.assertNotIn('registration', self.state['modes']['cold'])
+        self.assertIn('servers', self.api.objects)
+
+    def test_lost_shutdown_history_stays_blocked_across_retries(self):
+        self.proven('cold')
+        self.command('finish', 'cold')
+        self.proven('seeded')
+        del self.state['modes']['cold']['history']
+        self.save()
+        for command in ('down', 'watch'):
+            with self.assertRaisesRegex(ValueError, 'cold: missing shutdown history'):
+                self.command(command)
+            self.assertEqual(self.state['modes']['cold']['stage'], 'stopped')
+            self.assertNotIn('history', self.state['modes']['cold'])
+            self.assertEqual(self.state['modes']['seeded']['stage'], 'stopped')
+            self.assertIn('seeded', self.disabled)
+            self.assertIn('servers', self.api.objects)
+
+    def test_missing_cold_pin_blocks_switch_and_retirement(self):
+        self.proven('cold')
+        self.command('finish', 'cold')
+        del self.state['modes']['cold']['registrationDigest']
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'cold'):
+            self.command('pair', 'seeded')
+        self.assertNotIn(('seeded', 'prepare'), self.calls)
+        with self.assertRaisesRegex(ValueError, 'missing native registration pin'):
+            self.command('down')
+        self.assertIn('servers', self.api.objects)
+
+    def test_ready_mode_never_repins_after_a_failed_close(self):
+        self.command('pair', 'cold')
+        del self.state['modes']['cold']['registrationDigest']
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'missing native registration pin'):
+            self.command('prove', 'cold', grant='cold', after_fence=None)
+        self.assertNotIn('proof', self.state['modes']['cold'])
+        for command in ('down', 'watch'):
+            with self.assertRaisesRegex(ValueError, 'missing native registration pin'):
+                self.command(command)
+            self.assertIn('servers', self.api.objects)
+        self.assertEqual(self.calls.count(('cold', 'drain')), 2)
+
+    def test_changed_native_registration_blocks_approval_and_deletion(self):
+        self.command('pair', 'cold')
+        host = self.host('cold')
+        registration = host.paired / '.wharfie-builder/ssh-v1' / (host.state['registration']['placement'] + '.json')
+        original = registration.read_bytes()
+        registration.write_bytes(original + b' ')
+        with self.assertRaisesRegex(ValueError, 'changed native registration'):
+            self.command('prove', 'cold', grant='cold', after_fence=None)
+        self.assertNotIn('proof', self.state['modes']['cold'])
+        with self.assertRaisesRegex(ValueError, 'changed native registration'):
+            self.command('down')
+        self.assertIn(('cold', 'drain'), self.calls)
+        self.assertIn('servers', self.api.objects)
+        registration.write_bytes(original)
+        self.command('down')
+        self.assertNotIn('servers', self.api.objects)
+
+    def test_private_export_joins_only_original_sidecars(self):
+        self.proven('cold')
+        handoff = self.command('handoff', 'cold', machine='1' * 64)
+        host = self.host('cold')
+        state = host.paired / '.wharfie-builder/ssh-v1'
+        key, attempt, plan = 'Trial-A', 'a' * 32, 'f' * 64
+        job = evidence.directory(job_path(state, key))
+        request = dict(manifest=dict(files={'private-filename': 'private-source'}))
+        lease.write(job / 'request', request)
+        digest = sha((job / 'request').read_bytes())
+        source = sha(encode(request['manifest']))
+        settled = dict(submission=key, digest=digest, attempt=attempt, deadline=1500,
+                       state='complete', outcome='success')
+        lease.write(job / 'settled', settled)
+        (job / 'attempt').write_bytes(attempt.encode())
+        (job / 'deadline').write_bytes(encode(settled['deadline']))
+        lease.write(job / 'record', dict(submission=key, digest=digest, plan_digest=plan,
+                    registration=dict(config=self.profiles['cold'], identity=str(host.directory / 'controller'))))
+        row = dict(settled, placement=self.profiles['cold']['placement'], releases=1)
+        self.rows['cold'].append(row)
+        trace = dict(kind='wharfie.builder.worker-timing', schemaVersion=1, operation='admit',
+                     attempt=attempt, submission=key, requestDigest=digest, sourceDigest=source,
+                     boot='00000000-0000-0000-0000-000000000000', pointsUs=dict(admit=1))
+        name = attempt + '-admit.json'
+        self.traces['cold'][name] = trace
+        trace['pointsUs']['unexpected'] = 'private-source'
+        with self.assertRaisesRegex(ValueError, 'worker timing'):
+            self.command('finish', 'cold')
+        del trace['pointsUs']['unexpected']
+        preview = dict(kind='wharfie.builder.native-timing', schemaVersion=1, operation='plan',
+                       registrationDigest=host.state['registrationDigest'], planDigest=plan, sourceDigest=source,
+                       requestDigest=digest, elapsedUs=1, spans=[], truncated=False)
+        file = state / f'timing-plan-{plan}.json'
+        lease.write(file, dict(preview, messages='private-source'))
+        with self.assertRaisesRegex(ValueError, 'unexpected evidence'):
+            self.command('finish', 'cold')
+        lease.write(file, preview)
+        receipt = dict(kind='wharfie.builder.check.v2', source=source, recipe=native.MARGINAL,
+                       project=self.project, image=self.qualified['cold']['image'], target=native.TARGET,
+                       submission=key, digest=digest, attempt=attempt, exit_code=0,
+                       seed=None, fresh=False, reused_dependency=False)
+        check = dict(preview, operation='check', submission=key, attempt=attempt, placement=row['placement'],
+                     project=self.project, image=receipt['image'], slots=2, loopback=False, exitCode=0, seed=None,
+                     diagnosticDigest=None, receiptDigest=sha(native.encode_sorted(receipt)), inspections=1,
+                     sentBytes=123, receivedBytes=234, truncated=True)
+        lease.write(job / 'timing-check.json', dict(check, attempt='b' * 32))
+        with self.assertRaisesRegex(ValueError, 'wrong check'):
+            self.command('finish', 'cold')
+        lease.write(job / 'timing-check.json', dict(check, receiptDigest='0' * 64))
+        with self.assertRaisesRegex(ValueError, 'wrong check settlement'):
+            self.command('finish', 'cold')
+        lease.write(job / 'timing-check.json', check)
+        self.command('finish', 'cold')
+        trial = native.read(Path(handoff['header']))
+        trial['edits'] = [dict(submission=key, attempt=attempt, planDigest=plan,
+                               requestDigest=digest, sourceDigest=source, tree=0, edit=1,
+                               registrationDigest=check['registrationDigest'], state='complete',
+                               outcome='success', check=receipt, certified=True, stale=False, releases=1, exitCode=0)]
+        root = host.directory / 'evidence'
+        edit = native.bind(trial, root / 'state', root / 'worker')['edits'][0]
+        native.validate(trial)
+        self.assertEqual(edit['admit'], trace)
+        self.assertEqual(edit['plan'], preview)
+        self.assertEqual(edit['native'], check)
+        self.assertIsNone(edit['execute'])
+        for path in root.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'private-', path.read_bytes())
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+        lease.write(file, dict(preview, elapsedUs=2))
+        with self.assertRaisesRegex(ValueError, 'conflicting private evidence'):
+            self.command('down')
+        lease.write(file, preview)
+        (job / 'deadline').write_bytes(b'0')
+        with self.assertRaisesRegex(ValueError, 'conflicting native attempt or deadline'):
+            self.command('down')
+        self.assertIn('servers', self.api.objects)
+        (job / 'deadline').write_bytes(encode(settled['deadline']))
+        self.assertEqual(self.command('down')['until'], settled['deadline'] + 86400)
+
+    def test_worker_projection_rejects_unsafe_paths_and_oversized_files(self):
+        timing = evidence.directory(self.root / 'timing')
+        row = dict(submission='Id', digest='a' * 64, attempt='a' * 32, placement='host-a',
+                   deadline=1234, state='complete', outcome='success', releases=1)
+        service = SimpleNamespace(root=self.root, placement='host-a', db=Mock())
+        service.db.execute.return_value = [row]
+        (timing / 'unrelated').write_bytes(b'private')
+        self.assertEqual(decode(worker_export.collect(service))['worker'], {})
+        file = timing / (row['attempt'] + '-execute.json')
+        lease.write(file, 'a' * 5000)
+        with self.assertRaisesRegex(ValueError, 'oversized'):
+            worker_export.collect(service)
+        file.unlink()
+        file.symlink_to(timing / 'unrelated')
+        with self.assertRaises((ValueError, OSError)):
+            worker_export.collect(service)
+        row['attempt'] = '../unrelated'
+        with self.assertRaisesRegex(ValueError, 'terminal'):
+            worker_export.collect(service)
+        subprocess.run(['/bin/bash', '-n', node.HERE / 'paired.sh'], check=True)

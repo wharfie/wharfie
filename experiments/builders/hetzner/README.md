@@ -17,6 +17,10 @@ missing, incomplete or unsupported coverage as pending. Neither a working
 `mi` grant nor installing the pilot dispatcher covers Wharfie's workspace,
 TypeScript, Jest, Cargo tests or release builds.
 
+The default is one seeded worker with timing off. For the independent-host
+comparison, read [Paired lease](#paired-lease) **before** planning. The
+choice is part of the reviewed allocation; an existing lease cannot switch.
+
 ## Preview and allocate
 
 Use a dedicated personal or Wharfie-owned Hetzner project with a project-scoped
@@ -142,6 +146,116 @@ baseline with a new ID. It requires the original approval digest, a failed
 grant, no unresolved submissions, and the same single fenced job in the
 paired home and on the worker. A lost cancellation reply, `busy`,
 an admitted cancellation or a previous completion cannot authorize that step.
+
+## Paired lease
+
+Use the same prerequisites and verified download, including `host/timing.py`
+and the matching native client. Have the trusted, separately installed
+Marginal dispatcher and its private measurement driver ready first. Use
+one stable opaque 64-lowercase-hex controller hash `MACHINE` across both
+runs and the independently observed reference. Verify physical separation.
+
+```sh
+python3 -I -B "$op" plan --paired --size cpx42 --source "$SOURCE" --candidate "$DIST" \
+    --sums "$SUMS" --marginal "$REPO" --mi "$MI" --builder "$BUILDER"
+```
+
+Review both placements, private timing, separate controller keys, installer
+digests, revision and Cargo hashes, and the **one** server plus IPv4 quote.
+Use the reviewed digest for `up`, keep the watcher running and use `install`
+with the independently verified console key as above. The two-hour cutoff
+starts at allocation. Bootstrap builds one seeded image and independently
+qualifies its exact ID without a seed, using the same approved locked graph.
+Bootstrap alone enables neither placement. No source approval is implied.
+
+```sh
+python3 -I -B "$op" pair --mode cold
+python3 -I -B "$op" preview --mode cold
+# Only after reviewing this transfer and grant:
+python3 -I -B "$op" prove --mode cold --grant "$COLD_GRANT"
+python3 -I -B "$op" handoff --mode cold --machine "$MACHINE"
+```
+
+`pair` saves the two actual qualification objects, checks the selected
+ledger and cutoff, imports and pins the native profile, then starts that
+supervisor and timer and probes without source. `prove` sends the same baseline and
+combined checks as the single-worker procedure. Keep these outside the
+measured sequence. The 15-minute idle watch begins with the first pairing;
+it continues **between modes**. A new mode gets no extra lease time.
+
+### Dispatcher handoff and export
+
+`handoff` prints private JSON for the trusted owner. It runs no workload.
+Use `repo` as cwd, the absolute `mi`, `HOME` and `MI_HOME` for Marginal,
+and the exact `client`, `pairedHome` (native HOME) and `host` for its
+already enabled grant. Propagate `WHARFIE_BUILDER_TIMING=1` to both native
+plan and check, only for the measurement. Keep the owner shell's HOME
+unchanged for `lease.py`. Never give reviewers the handoff or operator keys.
+
+Have that driver perform the [two-tree sequence and clocks](../latency/native.md#workload-and-clocks)
+with distinct opaque IDs and approvals. Use at most 404 measured edits
+and 512 total submissions per mode including fences, proofs and failures.
+Record every intent and reconcile by original ID. Join all processes before
+`finish`. In a new private trial file copy the object at `header`, fill in
+`edits` with the dispatcher's validated rows and set `complete` only after
+successful completion and reconciliation. Keep the original header intact.
+Never put the handoff itself, keys, grant store, filenames, logs, messages,
+source, entire HOME or spool in that file.
+
+```sh
+python3 -I -B "$op" finish --mode cold
+python3 -I -B "$op" pair --mode seeded
+python3 -I -B "$op" preview --mode seeded
+# Review and authorize this second grant independently:
+python3 -I -B "$op" prove --mode seeded --grant "$SEEDED_GRANT"
+python3 -I -B "$op" handoff --mode seeded --machine "$MACHINE"
+# Run the same edits through the separate dispatcher and join all senders.
+python3 -I -B "$op" finish --mode seeded
+python3 -I -B "$op" down
+```
+
+`finish` permanently closes that mode. It disables its grant, drains and
+checks settlement, stops and disables its unit, and exports private observations
+under `<name>/<mode>/evidence/`. `state` and `worker` in the handoff name
+the **copies** for [offline binding](../latency/native.md#evidence-v1):
+
+```sh
+n=experiments/builders/latency/native.py
+python3 -I -B "$n" bind "$COLD_TRIAL" --state "$COLD_STATE" --worker "$COLD_WORKER" --output "$PRIVATE/cold.bound"
+python3 -I -B "$n" bind "$SEEDED_TRIAL" --state "$SEEDED_STATE" --worker "$SEEDED_WORKER" --output "$PRIVATE/seeded.bound"
+python3 -I -B "$n" report "$PRIVATE/cold.bound" "$PRIVATE/seeded.bound"
+```
+
+Only the qualification, header and allowlisted plan/check and admit/execute
+sidecars belong in `evidence/`. Missing observations stay missing. A
+repeated approval cannot supply two plan timings. Treat incomplete trials
+as pending. Keep failed work in the cost accounting; allocate the one
+observed bill, including idle and retention, once across both modes.
+
+### Interrupted comparison
+
+Use `status` to read both stages. Never replay `install` or a requested
+proof. Resume `preparing`, `importing` or `pairing` with the same `pair --mode …`;
+use `preview` for `ready`. Each mode has its own `profile.json`, `proof.json`,
+`paired/` and `dispatch/` under `<name>/<mode>/`. Use that mode's homes and
+the original binaries for `mi builder status`, `mi builder reconcile ID`
+and the native inspect/cancel procedure above, including `--mode` on any
+authorized `prove --after-fence`. Resume `closing` with `finish` or use
+`down` to abandon further work. A lost reply never licenses a fresh send.
+
+On the VM, `/srv/wharfie/forge-{cold,seeded}` have separate ledgers,
+private timing directories, forced keys, `wharfie-builder-<mode>.service`
+and `wharfie-drain-<mode>.timer`. The second service requires confirmed
+drain and shutdown of the first. Control remains available on the original
+keys through retention. `down` and the watcher close all attempted modes,
+including a partially installed one. For emergency invalidation, `revoke`
+also requests cancellation of claimed jobs and invalidates receipts on
+both. Reconcile every unresolved ID even after revocation. Failures on
+either side block retirement. Keep the controller and VM available until
+the later receipt hold expires, both ledgers and native settlements have
+been checked again, and each installed mode's `jobs.json` is archived.
+Worker timing files disappear with the VM. Retain the private local
+records through analysis; never publish them.
 
 ## Stop and recover
 

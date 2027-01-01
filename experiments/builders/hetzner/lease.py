@@ -11,32 +11,20 @@ import re
 import secrets
 import subprocess
 import sys
-import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from dispatch import decode, encode, private
+from hetzner import comparison, evidence
 from hetzner.cloud import Cloud, IDLE, LIFETIME, Resources, baseline, quote, rules
-from hetzner.node import ENV, Host, inputs, pin
-from worker import marginal_project, read_marginal, regular, require, sha
+from hetzner.evidence import write
+from hetzner.node import ENV, HELPERS, MODES, Host, inputs, pin
+from worker import marginal_project, read_marginal, regular, require, sha, withdrawal_requested
 
 
 ROOT = Path.home() / '.config/wharfie-builder'
-ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError, InvalidOperation, subprocess.SubprocessError)
-
-
-def write(path, value):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
-        output.write(encode(value) + b'\n')
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(output.name, path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+ERRORS = (*comparison.FAILURES, HTTPException, InvalidOperation)
 
 
 @contextmanager
@@ -75,16 +63,30 @@ def plan(args, api):
         require(repo not in binary.parents and os.access(binary, os.X_OK),
                 'install the pilot binaries outside the repository')
         doc[name], doc[name + '_digest'] = str(binary), sha(regular(binary, 64 * 1024 * 1024))
+    if args.paired:
+        doc.update(paired=True, timing=True, order=list(MODES),
+                   placements=['host-' + doc['name'] + '-' + mode for mode in MODES],
+                   helpers={name: sha(regular(HERE / name, 16384)) for name in HELPERS})
     inputs(doc)
     directory = ROOT / doc['name']
     directory.mkdir(mode=0o700)
-    doc.update(admin=key(directory, 'admin'), controller=key(directory, 'controller'))
+    doc['admin'] = key(directory, 'admin')
     state = dict(phase='preview', plan=doc, ids={}, removed=[])
+    if args.paired:
+        doc['controllers'] = {mode: key(evidence.directory(directory / mode), 'controller') for mode in MODES}
+        require(len({doc['admin'], *doc['controllers'].values()}) == 3, 'need distinct pilot keys')
+        state['modes'] = {mode: dict(stage='new') for mode in MODES}
+    else:
+        doc['controller'] = key(directory, 'controller')
     write(current, state)
     return dict(plan=doc, digest=sha(encode(doc)))
 
 
 def expiration(state, host, now, close):
+    if state['plan'].get('paired') and state['phase'] in ('installing', 'pairing', 'ready'):
+        if close or comparison.expired(host.directory, state, now):
+            state['phase'] = 'draining'
+        return
     if state['phase'] in ('creating', 'allocated', 'installing'):
         if close or now >= state['deadline']:
             # Before the pairing journal, an interrupted import could leave
@@ -105,9 +107,19 @@ def expiration(state, host, now, close):
 
 def progress(state, host, cloud, close=False):
     now = int(time.time())
+    # A locked server or an interruption can leave both archives written
+    # but no DELETE intent. Recheck both pairings while the VM still exists.
+    # Once the intent is recorded the reply may be lost: use inventory only.
+    if (state['phase'] == 'deleting' and state['plan'].get('paired')
+            and ('mode' in state or any(arm != dict(stage='new') for arm in state['modes'].values()))
+            and 'deleting' not in state and 'servers' not in state['removed']):
+        state['phase'] = 'draining'
     expiration(state, host, now, close)
     cloud.save()
     draining = state['phase'] in ('draining', 'archiving')
+    if draining and state['plan'].get('paired'):
+        comparison.retire(host.directory, state, cloud, now)
+        draining = False
     if draining:
         # A missing firewall action reply must not keep the grant or worker
         # open. Reconcile it before advancing to retention or deletion.
@@ -139,8 +151,45 @@ def progress(state, host, cloud, close=False):
 
 
 def summary(state):
-    return {key: state[key] for key in ('phase', 'ids', 'removed', 'address', 'creating', 'deleting',
-                                       'deadline', 'active', 'count', 'until', 'proof', 'moving') if key in state}
+    result = {key: state[key] for key in ('phase', 'ids', 'removed', 'address', 'creating', 'deleting',
+              'deadline', 'active', 'count', 'until', 'proof', 'moving', 'mode', 'revoke') if key in state}
+    if state['plan'].get('paired'):
+        result['modes'] = {mode: {k: arm[k] for k in ('stage', 'proof', 'count', 'until') if k in arm}
+                           for mode, arm in state['modes'].items()}
+    return result
+
+
+def prove(args, state, host, save):
+    doc = state['plan']
+    arm = state['modes'][args.mode] if doc.get('paired') else state
+    if args.after_fence:
+        require(arm.get('proof') == 'requested' and 'fence' not in arm and arm.get('grant') == args.grant,
+                'only the first failed baseline with unchanged approval can be recovered')
+    else:
+        require('proof' not in arm, 'proof already requested; inspect the original')
+    require(not withdrawal_requested(host.directory / 'proof.json'), 'preserve the original proof')
+    preview = host.grant('preview')
+    require(preview['digest'] == args.grant and preview['baseline'] == doc['revision'],
+            'review the exact pilot inputs first')
+    if doc.get('paired'):
+        require(all(other.get('grant') != args.grant for mode, other in state['modes'].items()
+                    if mode != host.mode), 'need a separate grant per mode')
+    host.probe()
+    if args.after_fence:
+        arm['fence'] = host.confirm_fence(args.after_fence)
+    require(time.time() < state['deadline'], 'outside pilot window')
+    if doc.get('paired'):
+        comparison.window(state)
+    arm.update(proof='requested', grant=args.grant)
+    state['active'] = int(time.time())
+    save()
+    result = host.prove(args.grant)
+    evidence.preserve(host.directory / 'proof.json', result)
+    observed = len(result['checks']) + int('fence' in arm)
+    arm.update(proof='passed', count=max(arm['count'], observed))
+    state['active'] = int(time.time())
+    save()
+    return result
 
 
 def execute(args):
@@ -151,6 +200,11 @@ def execute(args):
         state = decode(regular(ROOT / 'active.json', 65536))
         doc = state['plan']
         require(re.fullmatch('mi-[a-f0-9]{24}', doc['name']), 'invalid pilot name')
+        paired = doc.get('paired') is True
+        require(paired == ('modes' in state), 'inconsistent comparison journal')
+        if args.command in ('pair', 'preview', 'prove', 'handoff', 'finish'):
+            require(paired == (getattr(args, 'mode', None) in MODES), 'use --mode only with a paired lease')
+            require(paired or args.command not in ('handoff', 'finish'), 'need a paired lease')
         if args.command == 'watch':
             if getattr(args, 'watching', doc['name']) != doc['name']:
                 return dict(phase='closed')
@@ -190,9 +244,14 @@ def execute(args):
         elif args.command == 'status':
             observed = cloud.inventory()  # may reconcile and persist a lost create reply
             return {**summary(state), 'observed': {k: obj['id'] for k, obj in observed.items()}}
-        elif args.command in ('down', 'watch'):
+        elif args.command in ('down', 'watch', 'revoke'):
             require(phase != 'preview', 'no active pilot')
-            return progress(state, host, cloud, args.command == 'down')
+            if args.command == 'revoke':
+                require(paired and phase not in ('deleting', 'closed'), 'need a live paired lease')
+                state['revoke'] = True
+                if phase == 'retaining':
+                    state['phase'] = 'draining'
+            return progress(state, host, cloud, args.command != 'watch')
         else:
             require(phase in ('allocated', 'installing', 'pairing', 'ready') and now < state['deadline'],
                     'outside pilot window')
@@ -206,6 +265,35 @@ def execute(args):
                 state['phase'] = 'installing'
                 save()
                 host.install()
+            elif paired:
+                require(phase in ('installing', 'pairing', 'ready'), 'install the worker first')
+                require(not comparison.expired(directory, state, int(time.time())), 'idle or expired; use down')
+                save()
+                host = Host(directory, state, args.mode)
+                private(host.directory)
+                if args.command == 'pair':
+                    return comparison.pair(host, save)
+                require(phase == 'ready' and state['mode'] == args.mode, 'pair this mode first')
+                arm = host.state
+                if args.command == 'finish':
+                    require(arm['stage'] in ('ready', 'closing', 'stopped') and arm.get('proof') == 'passed',
+                            'finish a proven mode or use down')
+                    comparison.close(host, save)
+                    return summary(state)
+                require(arm['stage'] == 'ready', 'mode closed to new work')
+                require('registrationDigest' in arm, 'missing native registration pin')
+                host.validate_registration(arm['registration'])
+                host.registration_digest()
+                if args.command == 'handoff':
+                    require(state.get('machine', args.machine) == args.machine, 'changed controller')
+                    result = evidence.handoff(host, args.machine)
+                    comparison.window(state)
+                    state['machine'] = args.machine
+                    save()
+                    return result
+                if args.command == 'prove':
+                    return prove(args, state, host, save)
+                return host.grant('preview')
             elif args.command == 'pair':
                 require(phase in ('installing', 'pairing'), 'expected an installed host')
                 registration = host.registration()
@@ -225,27 +313,7 @@ def execute(args):
                 return host.grant('preview')
             elif args.command == 'prove':
                 require(phase == 'ready', 'pair the worker first')
-                if args.after_fence:
-                    require(state.get('proof') == 'requested' and 'fence' not in state
-                            and state.get('grant') == args.grant,
-                            'only the first failed baseline with unchanged approval can be recovered')
-                else:
-                    require('proof' not in state, 'proof already requested; inspect the original')
-                preview = host.grant('preview')
-                require(preview['digest'] == args.grant and preview['baseline'] == doc['revision'],
-                        'review the exact pilot inputs first')
-                host.probe()
-                if args.after_fence:
-                    state['fence'] = host.confirm_fence(args.after_fence)
-                require(time.time() < state['deadline'], 'outside pilot window')
-                state.update(proof='requested', grant=args.grant, active=now)
-                save()
-                result = host.prove(args.grant)
-                write(directory / 'proof.json', result)
-                observed = len(result['checks']) + int('fence' in state)
-                state.update(proof='passed', active=int(time.time()), count=max(state['count'], observed))
-                save()
-                return result
+                return prove(args, state, host, save)
         return summary(state)
 
 
@@ -255,6 +323,7 @@ def main():
     parser.add_argument('--token-stdin', action='store_true', help='read only from a private pipe')
     commands = parser.add_subparsers(dest='command', required=True)
     preview = commands.add_parser('plan')
+    preview.add_argument('--paired', action='store_true', help='sequential cold and seeded with private timing')
     for arg in ('candidate', 'marginal', 'builder', 'mi'):
         preview.add_argument('--' + arg, required=True, type=Path)
     preview.add_argument('--sums', required=True, help='Actions summary SHA-256 of SHA256SUMS')
@@ -268,7 +337,12 @@ def main():
     proof = commands.add_parser('prove')
     proof.add_argument('--grant', required=True)
     proof.add_argument('--after-fence', metavar='ID', help='recover only a fenced, never-admitted first baseline')
-    for command in ('status', 'pair', 'preview', 'watch', 'down'):
+    handoff = commands.add_parser('handoff')
+    handoff.add_argument('--machine', required=True, help='opaque SHA-256 identifying the controller')
+    for command in (proof, handoff, commands.add_parser('pair'), commands.add_parser('preview'),
+                    commands.add_parser('finish')):
+        command.add_argument('--mode', choices=MODES)
+    for command in ('status', 'watch', 'down', 'revoke'):
         commands.add_parser(command)
     args = parser.parse_args()
     args.api = Cloud(None if args.token_stdin else private(ROOT) / 'hetzner.token')
