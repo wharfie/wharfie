@@ -90,7 +90,15 @@ class Host:
     def ssh(self, command, data=b'', timeout=45):
         with connection(self.state['address'], 'root', self.directory / 'admin',
                         self.state['pin']['key']) as (_, ssh):
-            return subprocess.check_output([*ssh, command], input=data, env=ENV, timeout=timeout)
+            # Neither SSH diagnostics nor Python's exception text (which
+            # includes the entire argv) belong in down/watch output.
+            try:
+                return subprocess.check_output([*ssh, command], input=data, env=ENV, timeout=timeout,
+                                               stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                raise ValueError('operator SSH timed out') from None
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f'operator SSH failed (exit {error.returncode})') from None
 
     def install(self):
         # Never repeat a partial bootstrap. systemd owns it across SSH disconnects.
@@ -308,11 +316,11 @@ require(sha(encode(service.config)) == "{sha(encode(config))}" and getattr(servi
 service.ledger.retire()
 print(encode(drained(root)).decode())
 ''')
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
+            except (OSError, ValueError, subprocess.SubprocessError):
                 # A still-claimed job also fails drained(). Keep its original
                 # recovery ID in the message printed by down and watch.
                 if controller_error is not None:
-                    raise ValueError(f'{controller_error}; worker drain unconfirmed: {error}') from error
+                    raise ValueError(f'{controller_error}; worker drain unconfirmed') from None
                 raise
         return result
 

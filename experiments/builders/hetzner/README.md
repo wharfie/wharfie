@@ -169,6 +169,9 @@ same check deadline plus one day even when receipts have been invalidated.
 Even with a failed grant and an empty dispatcher queue, any outstanding
 native job blocks retirement. `down` names the first listed ID to inspect
 in the original paired HOME even if the worker cannot confirm drain.
+An operator SSH failure reports an exit status or timeout without printing
+the remote command, SSH diagnostics or identity paths. If both checks fail,
+the recovery ID and `worker drain unconfirmed` are reported together.
 For `unknown` follow the pre-admission fence procedure
 above; a new send is never a way to reconcile the old one.
 If an older client's list misses retained `blobs/`, archive refuses and

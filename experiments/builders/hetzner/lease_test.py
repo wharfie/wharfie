@@ -214,13 +214,25 @@ class LeaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r'ssh inspect --submission Lost$'):
                 host.retire()
             self.assertEqual(native.call_args.args[0][1:], ['ssh', 'list', '--json'])
-            host.operator.side_effect = subprocess.CalledProcessError(1, ['drained'])
-            with self.assertRaisesRegex(ValueError, r'ssh inspect --submission Lost; worker drain unconfirmed'):
+            host.operator.side_effect = subprocess.CalledProcessError(1, ['ssh', '-i', '/private/admin'])
+            with self.assertRaisesRegex(ValueError, r'ssh inspect --submission Lost; worker drain unconfirmed$'):
                 host.retire()
             host.operator.side_effect = None
             native.return_value = encode(dict(jobs=[]))
             self.assertEqual(host.retire(), dict(state='draining'))
         self.assertEqual(host.operator.call_count, 5)
+
+    def test_unconfirmed_drain_does_not_print_the_operator_command(self):
+        self.state.update(registration={}, address='192.0.2.22', pin=dict(key=PUBLIC))
+        host = node.Host(self.dir, self.state)
+        host.stop_sends = Mock()
+        command = ['ssh', '-i', '/private/admin', self.state['address']]
+        for failure, reason in [(subprocess.CalledProcessError(1, command), r'failed \(exit 1\)'),
+                                (subprocess.TimeoutExpired(command, 45), 'timed out')]:
+            with self.subTest(reason=reason), patch.object(node.subprocess, 'check_output',
+                    side_effect=failure) as ssh, self.assertRaisesRegex(ValueError, f'^operator SSH {reason}$'):
+                host.retire()
+            self.assertEqual(ssh.call_args.kwargs['stderr'], subprocess.DEVNULL)
 
     def test_pre_cutoff_pairing_can_only_be_recovered_for_retirement(self):
         self.state.update(phase='installing', address='192.0.2.22')
