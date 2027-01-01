@@ -71,6 +71,63 @@ def vectors():
     return rows
 
 
+def identity_controls(rows):
+    descriptor = json.loads((CONTRACT / "descriptor.json").read_bytes())
+    locks = {k: v for k, v in descriptor["inputs"].items() if k != "algorithm"}
+    locks.update({k: v["sha256"] for k, v in descriptor["payloads"].items()})
+    assert len(locks) == 6
+    for key, expected in locks.items():
+        assert run(key, (key + "\n").encode(), "hash") == expected.encode(), key
+
+    # Re-use the locked preimages. Check links before testing substitutions;
+    # the consumer never supplies a projection or an expected result.
+    def link(child, field, parent):
+        _, data = rows[child]
+        parent_id = rows[parent][0]["id"].encode()
+        assert data.count(b'"' + field.encode() + b'":"' + parent_id + b'"') == 1
+
+    link("plan", "revisionId", "revision")
+    for step in ("capture", "wait", "verify"):
+        activation = f"{step}-continuation"
+        link(activation, "runId", "run")
+        link(activation, "planId", "plan")
+        if step != "wait":
+            link(f"{step}-invocation", "continuationId", activation)
+            link(f"{step}-attempt", "invocationId", f"{step}-invocation")
+            for kind in ("invocation", "attempt"):
+                link(f"{step}-{kind}", "runId", "run")
+
+    wait, data = rows["wait-continuation"]
+    timer, timer_data = rows["timer"]
+    assert data == timer_data and timer["sha256"] != wait["sha256"]
+    sha, token, _ = identity(timer, data, domain=wait["domain"])
+    assert sha == wait["sha256"] and token != timer["id"]
+    sha, token, _ = identity(timer, data, prefix="other")
+    assert sha == timer["sha256"] and token == "other_" + timer["id"].partition("_")[2]
+    for domain, prefix in [("", "wft"), ("test", ""), ("test", "a_b")]:
+        run("bad label", data, "identity", domain, prefix, status=4)
+
+    def changed(name, original, replacement):
+        row, before = rows[name]
+        assert before.count(original) == 1
+        after = before.replace(original, replacement)
+        sha, token, canonical = identity(row, after)
+        assert canonical == after and sha != row["sha256"] and token != row["id"], name
+        return token.encode()
+
+    revision = changed("revision", b'"engine":"rust"', b'"engine":"blood"')
+    changed("plan", rows["revision"][0]["id"].encode(), revision)
+    for key in ("source", "dependencies", "runtime", "loader"):
+        changed("revision", locks[key].encode(), locks["handler"].encode())
+    changed("revision", b'"delayMs":2000', b'"delayMs":60000')
+    changed("capture-continuation", b'"stepId":"capture"', b'"stepId":"verify"')
+    changed("capture-attempt", b'"generation":1', b'"generation":2')
+    for child, parent in [("invocation", "continuation"), ("attempt", "invocation")]:
+        changed(f"capture-{child}", rows[f"capture-{parent}"][0]["id"].encode(),
+                rows[f"verify-{parent}"][0]["id"].encode())
+    print("identity-01 six raw locks; links, domain/prefix, revision, sibling and generation controls")
+
+
 def boundaries():
     for mode, limit in [("authored", 64), ("document", 128)]:
         for n in (limit - 1, limit, limit + 1):
@@ -89,5 +146,5 @@ def boundaries():
 
 if __name__ == "__main__":
     check_suite()
-    vectors()
+    identity_controls(vectors())
     boundaries()

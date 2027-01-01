@@ -1,4 +1,1 @@
-Package {
-    name: "codec"
-    toolchain: "0.0.30"
-}
+Package { name: "codec" }

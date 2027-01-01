@@ -1,6 +1,5 @@
 Package {
     name: "probe"
     entry: "probe.main"
-    toolchain: "0.0.30"
     deps: [Dep { name: "codec" }]
 }
