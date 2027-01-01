@@ -143,6 +143,23 @@ def expected_actions():
     return expected
 
 
+def expected_partitions(mode):
+    """Choose the primary executable and delay before looking at any index."""
+    groups = {}
+    for (case, trial, kind), actions in expected_actions().items():
+        if case == "timer-replay-60" and mode == "pr":
+            continue
+        variant = "ordinary"
+        if case == "wire-01":
+            variant = trial
+        elif (case, trial) == ("mapper-01", "timeout"):
+            variant = "mapper-timeout"
+        delay = 60000 if case == "timer-replay-60" else 2000
+        groups.setdefault((variant, delay), []).append(dict(
+            caseId=case, profile=PROFILE, buildKind=kind, seed=1, schedule=actions))
+    return groups
+
+
 def controls():
     # The catches come from the fixed peer contract, independently of
     # index.json. Both the pass summary and every catch must agree with it.
@@ -197,7 +214,12 @@ def controls():
 
 
 class PlanControls(unittest.TestCase):
+    def check_index(self, index, groups):
+        actual = [(p["file"], p["stagedVariant"], p["delayMs"]) for p in index["partitions"]]
+        self.assertCountEqual(actual, [(f"{v}-{d}.json", v, d) for v, d in groups])
+
     def stage(self, mode="pr"):
+        groups = expected_partitions(mode)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -207,13 +229,15 @@ class PlanControls(unittest.TestCase):
         self.mode = mode
         self.index = json.loads((self.directory / "index.json").read_bytes())
         self.controls = controls()
-        oracle = expected_actions()
+        self.check_index(self.index, groups)
+        by_file = {p["file"]: p for p in self.index["partitions"]}
         self.handlers = {}
         self.stages = []
         self.streams = {}
         self.rows = {}
-        for part in self.index["partitions"]:
-            name, variant, delay = part["file"], part["stagedVariant"], part["delayMs"]
+        for (variant, delay), cases in sorted(groups.items()):
+            name = f"{variant}-{delay}.json"
+            part = by_file[name]
             self.handlers[variant] = digest("handler", variant)
             images = {(e, k): build(e, k, variant, delay) for e in ("rust", "blood")
                       for k in ("test", "release")}
@@ -222,10 +246,9 @@ class PlanControls(unittest.TestCase):
             results = []
             raw = (self.directory / name).read_bytes()
             self.assertEqual(sha(raw), part["inventorySha256"])
-            for case in json.loads(raw)["cases"]:
-                self.assertEqual(case.pop("mutants"), {})
-                key = case["caseId"], case["schedule"][0].removeprefix("trial:"), case["buildKind"]
-                case["schedule"] = oracle.pop(key)
+            self.assertCountEqual([encode(row) for row in json.loads(raw)["cases"]],
+                                  [encode(row | dict(mutants={})) for row in cases])
+            for case in cases:
                 for engine in ("blood", "rust"):
                     subject = case | images[engine, case["buildKind"]]
                     results.append(dict(kind="wharfie.qualification.result", schemaVersion=1,
@@ -235,7 +258,6 @@ class PlanControls(unittest.TestCase):
             self.rows[name] = results
             self.streams[name] = self.root / (name + "l")
             self.write(name, results[::-1])
-        self.assertEqual({case for case, _, _ in oracle}, {"timer-replay-60"} if mode == "pr" else set())
         self.batch = self.bind()
 
     def bind(self):
@@ -279,6 +301,17 @@ class PlanControls(unittest.TestCase):
             self.assertEqual(self.check(), 2 * sum(counts))
             print(mode, partitions, "partitions;", 2 * sum(counts), "synthetic receipts matched;",
                   "22 controls, 19 caught variants, two retimed probes")
+
+    def test_swapped_index_metadata_preserves_files_and_digests(self):
+        groups = expected_partitions("promotion")
+        for field, a, b in (("stagedVariant", "effect-request-2000.json", "effect-request-failed-2000.json"),
+                            ("delayMs", "ordinary-2000.json", "ordinary-60000.json")):
+            index, _ = prepare("promotion")
+            by_file = {p["file"]: p for p in index["partitions"]}
+            left, right = by_file[a], by_file[b]
+            left[field], right[field] = right[field], left[field]
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                self.check_index(index, groups)
 
     def test_concrete_recipes(self):
         _, files = prepare("promotion")

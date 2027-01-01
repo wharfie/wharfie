@@ -102,8 +102,11 @@ legs independently. Keep the controls separate from the two engine streams.
 The synthetic receipts use an independent action list for every trial and
 build. The test reads the locked cuts and timer sequences directly and
 spells out the other actions, including the separate direct-handler leg.
-It also supplies its own mutant variants. A preparation error therefore
-cannot change the matching synthetic receipt. Each admission peer must
+It assigns each trial to its handler and authored delay before reading
+the index, then checks the full partition membership and each filename,
+variant and delay. Swapping variant or delay labels while retaining the
+original inventories must fail. The test also supplies its own mutant
+variants. Each admission peer must
 report transaction `[1]`. The separate timer peer reports ordinals 1–8;
 the combined peer reports `[1,2,3,4,5,5,5,6]`. These fixed histories apply
 only to the judge controls. Real writers can also group fire and claim.
