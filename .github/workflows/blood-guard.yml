@@ -84,3 +84,9 @@ jobs:
           go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/blood/handler" conformance/v1/driver/witness.go
           sha256sum conformance/v1/driver/witness.go "$RUNNER_TEMP/blood/handler"
           python3 -I -B engines/blood/guard/live.py "$RUNNER_TEMP/blood"
+      - name: Observe abort, immutable launch, owner death and capture
+        run: python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood"
+      - name: Observe original 60 + 5 second bounds with live and dead owners
+        run: |
+          python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood" live
+          python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood" dead
