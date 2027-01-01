@@ -338,10 +338,18 @@ def mi_output(event, directory):
                              files[0]))
 
 
+# Fixed preflight output, before Cargo's first byte. Only this exact prefix
+# gets its own allowance when private timing is enabled.
+TIMING_BOUNDARIES = (
+    ('mkdir /work/home', 'wharfie-preparing-v1', 'dependencies'),
+    ('exec "$@"', 'wharfie-check-v1', 'cargo'),
+)
+
+
 class Evidence:
     """Accept only the selected, newly checked binary. Never return arbitrary worker output."""
 
-    def __init__(self, record, manifest, emit, linked=False, seeded=False, *, project=None):
+    def __init__(self, record, manifest, emit, linked=False, seeded=False, *, project=None, timing=None):
         self.record = record
         self.paths = manifest['files']
         self.source_digest = sha(json.dumps(manifest, separators=(',', ':'),
@@ -357,22 +365,18 @@ class Evidence:
         self.binary = None
         self.seeded = seeded
         self.reused_dependency = False
-        self.timing = None
-        self.prepared = False
+        self.timing = timing
+        self.boundary = 0
         self.project = project
         if project is not None:
             require(not linked and valid_project(project), 'invalid registered check')
 
     def observe(self, line):
-        if self.timing and not self.prepared:
-            # Only the fixed preflight can precede Cargo's JSON. Once it
-            # hands off, apply the original parser to every byte as usual.
-            if line == b'wharfie-preparing-v1':
-                self.timing('dependencies')
-                return
-            require(line == b'wharfie-check-v1', 'missing Cargo timing boundary')
-            self.prepared = True
-            self.timing('cargo')
+        if self.timing and self.boundary < len(TIMING_BOUNDARIES):
+            _, marker, label = TIMING_BOUNDARIES[self.boundary]
+            require(line == marker.encode(), 'missing Cargo timing boundary')
+            self.boundary += 1
+            self.timing(label)
             return
         if self.linked and self.finished is True and self.artifact:
             if self.binary is None:
@@ -517,6 +521,8 @@ exec base64 -w 65536 "$file"''')
 def consume(process, evidence, stopping, seconds):
     deadline = time.monotonic() + seconds + 10
     remaining = 4 * MIB
+    if evidence.timing:
+        remaining += sum(len(marker) + 1 for _, marker, _ in TIMING_BOUNDARIES)
     pending = b''
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
@@ -649,8 +655,8 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
 exec "$@"''')
 
     if timing:
-        prepare = prepare.replace('mkdir /work/home', 'echo wharfie-preparing-v1\nmkdir /work/home')
-        prepare = prepare.replace('exec "$@"', 'echo wharfie-check-v1\nexec "$@"')
+        for command, marker, _ in TIMING_BOUNDARIES:
+            prepare = prepare.replace(command, f'echo {marker}\n{command}')
 
     def unstarted():
         # Docker was never called and no staged source remains.
@@ -696,8 +702,8 @@ exec "$@"''')
         outcome = 'worker-error'
         failure = None
         expired = False
-        evidence = Evidence(record, plan['manifest'], emit, linked, seeded='seed' in plan, project=project)
-        evidence.timing = timing
+        evidence = Evidence(record, plan['manifest'], emit, linked, seeded='seed' in plan,
+                            project=project, timing=timing)
         try:
             if created:
                 created(container)
@@ -729,7 +735,7 @@ exec "$@"''')
     mark('cleaned')
     result = ledger.settle(key, attempt, outcome, stopped=True,
                            withdrawal=job / 'cancelled', expired=expired,
-                            publish=(lambda db, row: publish(db, row, evidence)) if publish else None)
+                           publish=(lambda db, row: publish(db, row, evidence)) if publish else None)
     mark('settled')
     if failure is not None:
         raise failure

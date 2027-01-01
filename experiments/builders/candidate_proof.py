@@ -157,6 +157,8 @@ def prove(root, dist, registered, pairs=0, driver=None):
             if registered:
                 require(db.execute('SELECT admit_until FROM service').fetchone()[0] == cutoff,
                         'installed kit lost the pilot admission deadline')
+                timing = service / 'timing'
+                timing.mkdir(mode=0o700)
             started = time.time()
             process = subprocess.Popen([*supervisor, 'serve'], cwd=root,
                                        env={'HOME': str(root), 'PATH': '/usr/bin:/bin'})
@@ -167,6 +169,17 @@ def prove(root, dist, registered, pairs=0, driver=None):
 
                 until(ready)
                 checks(home, image, network, db, registered)
+                if registered:
+                    for row in db.execute('SELECT * FROM jobs').fetchall():
+                        path = timing / (row['attempt'] + '-execute.json')
+                        until(path.is_file, 10)
+                        sample = decode(path.read_bytes())
+                        points = sample['pointsUs']
+                        require(sample['attempt'] == row['attempt'] and sample['requestDigest'] == row['digest']
+                                and points['dependencies'] <= points['cargo'] <= points['cargoFinished']
+                                <= points['detached'] <= points['removed'] <= points['settled']
+                                and ('diagnostic' in points) == (row['outcome'] == 'compile-error'),
+                                'missing or inconsistent installed worker observations')
                 subprocess.check_call([*supervisor, 'drain'], cwd=root)
                 operator('register.py', 'drained', '--root', service)
             finally:

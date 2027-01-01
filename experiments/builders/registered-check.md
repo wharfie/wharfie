@@ -76,7 +76,10 @@ recapture. Use interval unions, never sum nested spans.
 
 On Linux create a builder-owned `0700` directory `timing` under the original
 service root to opt in separately. Collect `ATTEMPT-{admit,execute}.json`
-privately after settlement. `wharfie.builder.worker-timing` schemaVersion 1
+privately after settlement. Publication is atomic and best effort; the
+execute file can appear shortly **after** the terminal reply. The two
+fixed timing markers do not count against the 4 MiB Cargo output limit.
+`wharfie.builder.worker-timing` schemaVersion 1
 uses monotonic `pointsUs` on one `boot`; join on attempt, submission,
 request and source hashes. No cross-machine timestamp subtraction.
 `dependencies` through `cargo` includes the private Cargo copy, metadata

@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 
 from dispatch import encode, private
@@ -38,8 +39,11 @@ class Timeline:
                          boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                          pointsUs=self.points)
             path = private(self.directory) / f'{attempt}-{operation}.json'
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, 'wb') as output:
+            # A collector can see the settlement before this write. Publish
+            # only a complete file, without replacing an earlier observation.
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.timing-') as output:
                 output.write(encode(value))
+                output.flush()
+                os.link(output.name, path)
         except (OSError, ValueError):
             pass

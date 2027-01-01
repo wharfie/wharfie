@@ -66,16 +66,44 @@ fn recorded_pre_transfer_failure_is_unresolved_and_never_reauthorizes_send() {
         let list = f.command(&["ssh", "list", "--json"]).env("HOME", &home).output().unwrap();
         let jobs = serde_json::from_slice::<Value>(&list.stdout).unwrap();
         assert_eq!(jobs["jobs"][0]["digest"], events[0]["digest"]);
-        let path = home.join(".wharfie-builder/ssh-v1/job-_edit/timing-check.json");
+        let op = if retry { "retry" } else { "check" };
+        let path = home.join(format!(".wharfie-builder/ssh-v1/job-_edit/timing-{op}.json"));
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let trace: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(trace["operation"], "check");
+        assert_eq!(trace["operation"], op);
+        assert_eq!(trace["inspections"], if retry { 1 } else { 0 });
         assert_eq!(trace["requestDigest"], events[0]["digest"]);
         assert_eq!(trace["exitCode"], 3);
         assert_eq!(trace["sentBytes"], 0);
         assert!(!trace.to_string().contains("unsafe"));
         assert!(events[1].get("spans").is_none());
     }
+}
+
+#[test]
+fn plan_timing_is_private_opt_in_and_bound_to_the_approval() {
+    let (f, _) = registered(MANIFEST, LOCK);
+    write(&f.app, "dispatcher/private-name", "private");
+    let state = f.state.join("ssh-v1");
+    f.ok(PLAN);
+    assert!(fs::read_dir(&state).unwrap().all(|entry| {
+        !entry.unwrap().file_name().to_string_lossy().starts_with("timing-")
+    }));
+    let out = f.command(PLAN).env("WHARFIE_BUILDER_TIMING", "1").output().unwrap();
+    assert!(out.status.success());
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let digest = plan["digest"].as_str().unwrap();
+    let path = state.join(format!("timing-plan-{digest}.json"));
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let trace: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(trace["operation"], "plan");
+    assert_eq!(trace["planDigest"], digest);
+    for field in ["requestDigest", "sourceDigest", "registrationDigest"] {
+        assert_eq!(trace[field], plan[field]);
+    }
+    assert!(plan["localExclusions"].to_string().contains("private-name"));
+    assert!(!trace.to_string().contains("private-name"));
+    assert!(plan.get("spans").is_none());
 }
 
 #[test]
