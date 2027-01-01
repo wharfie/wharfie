@@ -3,14 +3,20 @@ name: Portable foreign root inputs
 on:
   pull_request:
     branches: ['master']
-    paths:
+    paths: &fixture-inputs
       - 'conformance/v1/qualification/foreign/**'
       - '.github/workflows/portable-foreign-roots.yml'
+      - 'src/host/local-app-storage.js'
+      - 'src/storage/**'
+      - 'test/fixtures/local-store-host-*.js'
+      - 'test/fixtures/lmdb-open-recorder.cjs'
+      - 'sdk/rust/**'
+      - '.nvmrc'
+      - 'package.json'
+      - 'package-lock.json'
   push:
     branches: ['master']
-    paths:
-      - 'conformance/v1/qualification/foreign/**'
-      - '.github/workflows/portable-foreign-roots.yml'
+    paths: *fixture-inputs
 
 permissions:
   contents: read
