@@ -45,8 +45,9 @@ and creates fresh stages per trial. For the separate uninstrumented run use
 * `verifier`: no arguments, same two environment variables. stdin and
   stdout are exactly [verification-only v1](../observations.md#verification-only-v1),
   including lengths and EOF. Use the actual verifier executable's SHA-256
-  in the reply. `foreign-attempt` is the negative case, `START_MISMATCH`
-  the exact wire reason. No expected verdict is supplied. The reader and
+  in the reply. The only accepted negative reply has `status:"REJECTED"`
+  and `reason:"foreign-attempt"` (assertion `evidence-foreign`).
+  No expected verdict is supplied. The reader and
   verifier can be separate test builds, never release operator verbs.
 
 ## Instrumented program only
