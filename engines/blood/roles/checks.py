@@ -141,6 +141,7 @@ def mapper(build, label, items, *, good=False, status=0, extra=False):
         timeout = MapperTimeout(obs) if label == "timeout" else None
         removed = []
         held = []
+        pending = []
 
         def check(pid, number, args):
             if number == 61:  # park the submitter on its first wait4
@@ -150,7 +151,8 @@ def mapper(build, label, items, *, good=False, status=0, extra=False):
                 return
             if number == 322:  # execveat entry, deliberately widen fork → exec
                 if timeout:
-                    time.sleep(.4)
+                    pending.append(pid)
+                    return False
                 return
             if not obs.mappers or pid not in obs.commands:
                 return
@@ -165,9 +167,13 @@ def mapper(build, label, items, *, good=False, status=0, extra=False):
         audit = compose(EntryAudit((1, 61, 263, 322), check), timeout, no_lookup(t))
         cmd = t.command("start", argv=PREFIX + suffix, overrides=CONTROLS, audit=audit)
         if timeout:
-            obs.wait(lambda: held and obs.mappers and time.monotonic() >= obs.mappers[0].at + 1.2,
+            obs.wait(lambda: held and pending and time.monotonic() >= obs.fork_times[pending[0]] + .4,
+                     cmd.begin + 2, "exec-pause")
+            require(held == [cmd.proc.pid] and not obs.mappers, "unexpected-wait")
+            obs.unpark(pending[0])
+            obs.wait(lambda: obs.mappers and time.monotonic() >= obs.mappers[0].at + 1.2,
                      cmd.begin + 4, "submitter-pause")
-            require(held == [cmd.proc.pid], "unexpected-wait")
+            print("submitter held through exec +", int((time.monotonic()-obs.mappers[0].at)*1000), "ms")
             obs.unpark(cmd.proc.pid)
         result = cmd.finish()
         app, = obs.mappers
@@ -243,17 +249,21 @@ def changes():
                 overrides = dict(CONTROLS)
                 if cut == "no-control":
                     overrides["WHARFIE_PORTABLE_DESCRIPTOR"] = None
-                if cut in ("absent", "changed"):
+                if cut == "changed":
                     leaf.rename(saved)
-                    if cut == "changed":
-                        leaf.write_bytes(saved.read_bytes() + b"!")
-                        leaf.chmod(0o500)
+                    leaf.write_bytes(saved.read_bytes() + b"!")
+                    leaf.chmod(0o500)
 
                 def exchange(pid, number, args):
                     if number == 437:  # openat2 of the bound stage directory
                         if sample(pid, args[1], 256).split(b"\0", 1)[0] != os.fsencode(t.stage):
                             return
                         lookups.append(pid)
+                        # The judge identifies the initial engine exec by
+                        # comparing inodes. Remove the handler immediately
+                        # afterwards, before the first stage directory open.
+                        if cut == "absent" and len(lookups) == 1:
+                            leaf.rename(saved)
                         # load opens then revalidates the directory. Stop on
                         # recheck's first lookup, after admission validation.
                         if cut == "recheck" and len(lookups) == 3:
@@ -272,7 +282,7 @@ def changes():
                 try:
                     cmd = t.command(role, argv=argv, overrides=overrides, audit=audit)
                     result = cmd.finish()
-                    if cut in ("recheck", "sealed"):
+                    if cut in ("absent", "recheck", "sealed"):
                         require(saved.exists(), "missed-exchange")
                     if cut == "sealed":
                         require(len(t.observer.execs) == 2, "sealed-exec-count")
