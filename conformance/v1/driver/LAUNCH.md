@@ -65,13 +65,14 @@ handoffs fail closed.
 
 ## Independent bounds
 
-For [guard-01](../timer-replay-01.md#guard-01), use the validated grant
-clock for all three bounds. Require both members live through 60 s,
-successful termination attempts by 60.5 s, then SIGKILL, both exits,
-confirmed group reap and reporter exit by 65 s. The 500 ms observation
-window accounts for scheduling and tracing. It never extends cleanup.
-For the untimestamped `R` pipe require liveness from `upper` and bound
-termination and cleanup from `at`. `guard-deadline` reports the clock
+For [guard-01](../timer-replay-01.md#guard-01), require both members
+live through `upper` + 60 s. A pause between sampling the grant clock
+and sending permission cannot count as exercise. Bound successful
+termination attempts by 60.5 s and SIGKILL, both exits, confirmed group
+reap and reporter exit by 65 s from the grant sample (`at` for the
+untimestamped `R` pipe). The 500 ms observation window accounts for
+scheduling and tracing. It never extends cleanup. An interval too wide
+to prove both bounds fails. `guard-deadline` reports the clock
 source, send bracket, signal attempt, syscall return, death and reap.
 
 For [mapper-01](../interfaces.md#mapper-01), start at successful exec.

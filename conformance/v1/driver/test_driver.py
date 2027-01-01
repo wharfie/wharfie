@@ -245,7 +245,7 @@ class Judge(unittest.TestCase):
                     worker.resume()
                     t.progress("WAITING", until())
 
-    def test_watchdog_keeps_the_clock_sampled_before_the_grant_send(self):
+    def test_watchdog_bounds_both_the_grant_clock_and_accepted_send(self):
         with peer(options, "socket-early-watchdog") as cfg:
             with self.assertRaisesRegex(Violation, "^exercise-watchdog$"):
                 with fresh(cfg, "guard-01", "owner-stuck") as t:
@@ -255,9 +255,9 @@ class Judge(unittest.TestCase):
                     child, = obs.helpers
                     obs.watchdog(worker, app, child, t.note)
 
-            # Replay the observed one-second exercise at sixty seconds.
-            # Model two seconds descheduled between sampling and sending:
-            # the grant must still expire 58 seconds after the actual send.
+            # Move the sampled clock two seconds back, then replay the
+            # observed one-second exercise at grant + 60. This used to pass
+            # even though the signal arrived only 58 s after authorization.
             release, = worker.releases
             self.assertLessEqual(release.ready_ns, release.grant_ns)
             self.assertLessEqual(release.grant_ns/1e9, release.at)
@@ -265,19 +265,30 @@ class Judge(unittest.TestCase):
             obs.fork_times[app.parent] -= 2
             release.ready_ns -= 2_000_000_000
             release.grant_ns -= 2_000_000_000
-            for member in (app, child):
-                for stamps in (obs.signals[member.pid], obs.signal_returns[member.pid]):
-                    for sig in stamps:
-                        stamps[sig] += 57
-                obs.exit_times[member.pid] += 57
-            obs.guard_reaped_at[app.pid] += 57
-            obs.exit_times[app.parent] += 57
-            obs.watchdog(worker, app, child, t.note)
+
+            def replay_at(first):
+                shift = first - min(min(obs.signals[p.pid].values()) for p in (app, child))
+                for member in (app, child):
+                    for stamps in (obs.signals[member.pid], obs.signal_returns[member.pid]):
+                        for sig in stamps:
+                            stamps[sig] += shift
+                    obs.exit_times[member.pid] += shift
+                obs.guard_reaped_at[app.pid] += shift
+                obs.exit_times[app.parent] += shift
+                obs.watchdog(worker, app, child, t.note)
+
+            with self.assertRaisesRegex(Violation, "^exercise-watchdog$"):
+                replay_at(release.grant_ns/1e9 + 60.05)
             self.assertEqual(t.log[-1]["clockSource"], "grant")
             self.assertGreaterEqual(t.log[-1]["releaseSendUs"], 2_000_000)
-            # A reap one second before send + 65 is already one second late.
-            obs.guard_reaped_at[app.pid] = release.at+64
-            obs.exit_times[app.parent] = release.at+64.01
+            # Waiting 60 s from receipt cannot reset the upper bound.
+            with self.assertRaisesRegex(Violation, "^watchdog-signal-late$"):
+                replay_at(release.upper + 60.05)
+            # A small, measured send interval leaves room for both bounds.
+            release.grant_ns += 1_900_000_000
+            replay_at(release.upper + 60.05)
+            obs.guard_reaped_at[app.pid] = release.at+64.95
+            obs.exit_times[app.parent] = release.at+64.96
             with self.assertRaisesRegex(Violation, "^group-watchdog$"):
                 obs.watchdog(worker, app, child, t.note)
 

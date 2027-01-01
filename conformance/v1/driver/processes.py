@@ -1512,9 +1512,10 @@ class Observer:
         bracket = int((release.upper-release.at)*1e6)+1
         first, last = release.at, release.upper
         if release.grant_ns is not None:
-            # The worker sampled CLOCK_MONOTONIC before the send. Neither
-            # tracing the send nor delaying its receipt can restart exercise.
-            first = last = release.grant_ns/1e9
+            # Sampling cannot authorize the guard. A worker may pause
+            # before the write. Keep the original outer deadline, but
+            # prove liveness through 60 s from the accepted handoff.
+            first = release.grant_ns/1e9
             require(guard <= release.ready_ns/1e9 <= first <= release.at, "grant-clock")
         deadline = first+60
         cleanup = deadline+5

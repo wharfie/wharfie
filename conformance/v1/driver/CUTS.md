@@ -19,10 +19,12 @@ set before resume or kill. No app may have launched. On requeue bind the
 new prepared guard to the parent of the eventual activity.
 
 For [the two watchdogs](../timer-replay-01.md#guard-01), the observer
-brackets release by guard creation and the guard's app launch syscall.
-The **first** termination attempt on each member must be at least 60 s
-after the later endpoint. Require whole-group escalation, both deaths
-and confirmed reaping by the guard tree by the earlier endpoint + 65 s.
+brackets [the accepted authorization](LAUNCH.md#worker-to-guard)
+by the grant sample (or send entry) and the earlier of the successful
+send return and full guard receipt. The **first** termination attempt on
+each member must be at least 60 s after the later endpoint. Require
+whole-group escalation, both deaths and confirmed reaping by the guard
+tree by the earlier endpoint + 65 s.
 Exec, signal and death are separate observations. Compare monotonic times
 before converting offsets for the report. Keep the entry gate closed
 through the blocked inspection.
