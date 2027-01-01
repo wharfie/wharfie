@@ -17,6 +17,9 @@ REPORT_LIMIT = 8 << 20
 LINE_LIMIT = 256 << 10
 BASE = "ordinary-2000.json"
 LONG = "ordinary-60000.json"
+# Publication.members counts the database, plus two directories and a
+# binding on rust-portable-1. The peer has only its private document.
+ROOT_MEMBERS = {"rust": 4, "blood": 1}
 INVENTORY = ("commit", "caseBundleCommit", "caseBundleSha256", "driverSha256", "caseBundleFiles")
 HEADER = (*INVENTORY, "target", "profile", "command", "delayMs", "promotion", "platform",
           "python", "go", "witnessSha256")
@@ -93,7 +96,8 @@ def steps(doc):
 class Report:
     """Read the trusted schedule and build locks before interpreting any cells."""
 
-    def __init__(self, raw, info, batch, subjects, pins, command, engine="rust", kind="test"):
+    def __init__(self, raw, info, batch, subjects, pins, command, engine="rust", kind="test",
+                 contender_payload=None):
         require(engine in ENGINES and kind in ("test", "release"), "report-build")
         self.rows = parse(raw)
         _, self.matrix, schedules, self.timer = bundle()
@@ -101,6 +105,7 @@ class Report:
         self.template = json.loads(read_input(SUITE / "descriptor.json", 1 << 20))
         self.mode = "instrumented" if kind == "test" else "release"
         self.engine = engine
+        self.contender_payload = contender_payload
         self.handlers = {}
         self.cells, self.builds, self.shared = {}, {}, {}
         for name, (inventory, manifest) in batch.subjects.items():
@@ -895,10 +900,11 @@ def observations(report, row, case, trial, order, exits, peer_race):
         if peer_race:
             return [("peer-mapped", None)]*2
     elif case == "root-01":
+        members = 1 if report.complete["command"] == "controls" else ROOT_MEMBERS[report.engine]
         if trial.endswith("-publication"):
             if trial == "after-publication":
                 order.sequence("@root-published", "start-to-cut", "publication-membership", "kill-submitter")
-                integer(order.one("publication-membership", "members")["members"], 1)
+                order.expect("publication-membership", dict(members=members))
                 return [("root-published", None)]
             order.sequence("@root-before-publication", "start-to-cut", "kill-submitter")
             return [("root-before-publication", None)]
@@ -911,7 +917,9 @@ def observations(report, row, case, trial, order, exits, peer_race):
             won = order.one("one-winner", "contender payload members")
             require(won["contender"] == other and
                     lock(won["payload"])["sha256"] == report.contender["artifactSha256"], "contender")
-            integer(won["members"], 1)
+            if report.contender_payload is not None:
+                same(won["payload"], report.contender_payload, "contender-payload")
+            integer(won["members"], members, members)
         elif trial == "other-revision":
             for action in ("inspect", "start-Q"):
                 order.expect(action, dict(exit=5))
@@ -986,10 +994,10 @@ def trace(report, row, key, stage, *, result="pass", renamed=None):
 
 
 @checked
-def engine(raw, info, batch, engine, build_kind, subjects, *, pins=None):
+def engine(raw, info, batch, engine, build_kind, subjects, *, pins=None, contender_payload=None):
     """Return filename -> flat result-v1 rows for exactly one engine build."""
     fields(subjects, batch.subjects)
-    report = Report(raw, info, batch, subjects, pins, "engine", engine, build_kind)
+    report = Report(raw, info, batch, subjects, pins, "engine", engine, build_kind, contender_payload)
     stages = {}
     for name, record in subjects.items():
         variant, delay = name.removesuffix(".json").rsplit("-", 1)

@@ -89,6 +89,12 @@ and five reports (up to 8 MiB each): `controls.jsonl`, `rust-test.jsonl`,
 The manifest records cold and warm build nanoseconds, toolchain records,
 per-process elapsed nanoseconds, destination namespaces, store inventory
 digests and report sizes and hashes. It contains no absolute store paths.
+The verifier requires a different READY digest for every build and five
+distinct inventories within a build. READY, other-schema and partial-marker
+each have four members on Rust or one on Blood, matching the publication
+and first-use race layouts. The legacy Node and Cargo layouts have twelve
+and two members respectively. The producer checks the actual private bytes
+and paths; the verifier can check only the retained counts and digests.
 Use `coldNs.total`, `warmNs.total` and `reports.*.elapsedNs` for cost
 comparisons; runner setup, queueing and upload time are separate.
 

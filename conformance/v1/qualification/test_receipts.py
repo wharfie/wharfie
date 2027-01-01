@@ -215,7 +215,8 @@ class Fixture:
                 other = "rust" if engine == "blood" else "blood"
                 facts = dict(holder=engine, waiter=other)
             elif action == "one-winner":
-                facts = dict(contender=other, members=3, payload=payload(f"{other}:{kind}:None"))
+                facts = dict(contender=other, members=4 if engine == "rust" else 1,
+                             payload=payload(f"{other}:{kind}:None"))
             elif name == "other-revision" and action in ("inspect", "start-Q"):
                 facts = dict(exit=5)
             elif action == "ordinary-argv":
@@ -366,7 +367,7 @@ class Fixture:
                 if case == "admission-01":
                     note("admission-root-unlocked")
                 elif name == "after-publication":
-                    note("publication-membership", members=3)
+                    note("publication-membership", members=4 if engine == "rust" and not peer else 1)
             if action == "worker" and epoch == 2:
                 if log is not row["order"]:
                     hit("started")
@@ -908,6 +909,8 @@ class Receipts(unittest.TestCase):
                 ("backpressure", lambda r: r["direct"].update(pressure=False)),
                 ("effect-request-failed", lambda r: item(r["order"], action="ordinary-component").update(writes=2)),
                 ("first-use-race", lambda r: item(r["order"], action="one-winner").update(contender="rust")),
+                ("first-use-race", lambda r: item(r["order"], action="one-winner").update(members=1)),
+                ("after-publication", lambda r: item(r["order"], action="publication-membership").update(members=3)),
                 ("timeout", lambda r: item(r["order"], action="mapper-deadline").update(signalUs=1)),
                 ("live-watchdog", lambda r: item(r["order"], action="guard-deadline")["members"].pop()),
                 ("due-minus-one", lambda r: item(r["order"], action="decisions").update(samples=[])),

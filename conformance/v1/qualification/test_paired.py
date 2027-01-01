@@ -53,10 +53,13 @@ class Streams(Reports):
         return row
 
 
-def stores():
-    summary = dict(members=2, sha256=sha(b"private inventory"))
-    return dict(ready=summary, fixtures={k: summary for k in (
-        "other-schema", "partial-marker", "legacy-node", "legacy-cargo")})
+def stores(name):
+    def inventory(role, count):
+        return dict(members=count, sha256=sha(encode([name, role])))
+
+    native = 4 if name.startswith("rust-") else 1
+    fixtures = {"other-schema": native, "partial-marker": native, "legacy-node": 12, "legacy-cargo": 2}
+    return dict(ready=inventory("ready", native), fixtures={k: inventory(k, n) for k, n in fixtures.items()})
 
 
 def origin(mode):
@@ -73,7 +76,7 @@ class Paired(unittest.TestCase):
         self.origin = origin("pr")
         self.reports = {name: encode([name]) for name in provenance.REPORTS}
         self.runs = {name: dict(namespace=f"101.2/{name}", elapsedNs=1, exit=0,
-                                stores=None if name == "controls" else stores()) for name in self.reports}
+                                stores=None if name == "controls" else stores(name)) for name in self.reports}
 
     def test_snapshot_and_attempt(self):
         head = provenance.git("rev-parse", "HEAD").decode().strip()
@@ -133,7 +136,7 @@ class Paired(unittest.TestCase):
     def test_incomplete_proof_even_with_matching_digest(self):
         for i, change in enumerate((dict(exit=1), dict(exit=False), dict(elapsedNs=0),
                                     dict(namespace="101.2/blood-test"), dict(stores=None),
-                                    dict(stores=dict(stores(), fixtures={})))):
+                                    dict(stores=dict(stores("rust-test"), fixtures={})))):
             with self.subTest(change=change):
                 runs = deepcopy(self.runs)
                 runs["rust-test"].update(change)
@@ -141,6 +144,26 @@ class Paired(unittest.TestCase):
                 digest = paired.seal(folder, self.origin, {}, runs, self.reports)
                 with self.assertRaises(Rejected):
                     paired.unseal(folder, digest, self.origin)
+
+    def test_store_summaries_are_role_and_build_specific(self):
+        for mutation in ("reuse", "cross-engine", "unchanged", "duplicate", "legacy"):
+            runs = deepcopy(self.runs)
+            source = runs["rust-test"]["stores"]
+            fixtures = source["fixtures"]
+            if mutation == "reuse":
+                runs["rust-release"]["stores"] = source
+            elif mutation == "cross-engine":
+                runs["blood-test"]["stores"] = source
+            elif mutation == "unchanged":
+                fixtures["other-schema"] = source["ready"]
+            elif mutation == "duplicate":
+                fixtures["partial-marker"] = fixtures["other-schema"]
+            else:
+                fixtures["legacy-node"], fixtures["legacy-cargo"] = fixtures["legacy-cargo"], fixtures["legacy-node"]
+            folder = self.path / mutation
+            digest = paired.seal(folder, self.origin, {}, runs, self.reports)
+            with self.subTest(mutation=mutation), self.assertRaises(Rejected):
+                paired.unseal(folder, digest, self.origin)
 
     def test_bounded_process_envelope(self):
         def run(script, timeout=5):
@@ -164,7 +187,8 @@ class Paired(unittest.TestCase):
         @contextmanager
         def inputs(directory, selected, other, node, cargo):
             supplied.append((selected, other))
-            yield directory / "inputs", stores()
+            kind = "release" if selected.release else "test"
+            yield directory / "inputs", stores(f"{selected.engine}-{kind}")
 
         with patch.object(ready, "inputs", inputs):
             for engine, kind in BUILDS:
@@ -201,6 +225,13 @@ class Paired(unittest.TestCase):
                 directory = self.path / mode
                 digest = paired.seal(directory, ctx, inputs, self.runs, reports)
                 self.assertEqual(paired.aggregate(directory, digest, ctx, index, files), total)
+                rows = f.engine_rows("rust", "release")
+                race = item(rows, trial="first-use-race")
+                item(race["order"], action="one-winner")["payload"]["bytes"] += 1
+                wrong = self.path / (mode + "-contender")
+                digest = paired.seal(wrong, ctx, inputs, self.runs, reports | {"rust-release": stream(rows)})
+                with self.assertRaisesRegex(Rejected, "contender-payload"):
+                    paired.aggregate(wrong, digest, ctx, index, files)
                 bad = deepcopy(inputs)
                 bad["payloads"]["rust-test"]["engine"]["sha256"] = "a" * 64
                 with self.assertRaisesRegex(Rejected, "source-payload"):

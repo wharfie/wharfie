@@ -8,8 +8,10 @@ invalidates the report. Discard all results for the attempt on any error.
 ```python
 import receipts
 
-groups = receipts.engine(raw, info, batch, engine, build_kind, subjects)
-selected = receipts.controls(judge_raw, judge_info, batch, peer_subjects)
+groups = receipts.engine(raw, info, batch, engine, build_kind, subjects,
+                         pins=measurements, contender_payload=opposite_image)
+selected = receipts.controls(judge_raw, judge_info, batch, peer_subjects,
+                             pins=measurements)
 ```
 
 Both functions also accept `pins=measurements` as a keyword argument.
@@ -18,6 +20,10 @@ the substituted handler.** The two calls have separate expected headers
 and subject collections. Construct those inputs before reading stdout.
 With `measured = subjects.measure(...)`, pass `measured.engine[engine, build_kind]`
 and `measured.peers` respectively, and `pins=measured.pins` to both calls.
+For `opposite_image`, use the opposite engine's independently measured
+`payloads["engine"]` at the same build kind and ordinary 2000 ms stage.
+The batch pins its digest. The paired gate also supplies this record to
+check the byte count in `one-winner`.
 
 ## Inputs
 

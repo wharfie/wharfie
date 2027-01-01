@@ -9,7 +9,7 @@ import subprocess
 from batch import workflow
 from compare import fields, matches, read_input, require, unique_object
 from plan import CASE_SHA, SUITE, bundle, encode, sha
-from receipts import REPORT_LIMIT
+from receipts import REPORT_LIMIT, ROOT_MEMBERS
 from subjects import BUILDS
 
 
@@ -111,6 +111,7 @@ def unseal(directory, expected, origin):
     require(encode(obj) == raw and encode(obj["origin"]) == encode(origin), "artifact-origin")
     fields(obj["reports"], REPORTS)
     reports = {}
+    admissions = set()
     for name in REPORTS:
         record = obj["reports"][name]
         fields(record, ("bytes", "sha256", "elapsedNs", "exit", "namespace", "stores"))
@@ -122,11 +123,21 @@ def unseal(directory, expected, origin):
             require(stores is None, "control-stores")
         else:
             fields(stores, ("ready", "fixtures"))
-            fields(stores["fixtures"], ("legacy-node", "legacy-cargo", "other-schema", "partial-marker"))
-            for summary in (stores["ready"], *stores["fixtures"].values()):
+            # Both detached variants keep the READY names. The two legacy
+            # layouts are independently fixed by foreign/legacy.py.
+            native = ROOT_MEMBERS[name.split("-")[0]]
+            counts = {"legacy-node": 12, "legacy-cargo": 2, "other-schema": native, "partial-marker": native}
+            fields(stores["fixtures"], counts)
+            digests = set()
+            for role, summary in dict(ready=stores["ready"], **stores["fixtures"]).items():
                 fields(summary, ("members", "sha256"))
-                require(type(summary["members"]) is int and summary["members"] > 0
-                        and matches(summary["sha256"], "[0-9a-f]{64}"), "store-inventory")
+                require(type(summary["members"]) is int and summary["members"] == counts.get(role, native)
+                        and matches(summary["sha256"], "[0-9a-f]{64}")
+                        and summary["sha256"] not in digests, "store-inventory")
+                digests.add(summary["sha256"])
+            ready = stores["ready"]["sha256"]
+            require(ready not in admissions, "repeated-admission")
+            admissions.add(ready)
         data = read_input(directory / (name + ".jsonl"), REPORT_LIMIT)
         require(data and encode(record) == encode(dict(record, **stamp(data))), "report-digest")
         reports[name] = data

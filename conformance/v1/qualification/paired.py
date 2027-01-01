@@ -96,7 +96,10 @@ def read_report(name, data, origin, inputs, measured, bound):
     if name == "controls":
         return receipts.controls(data, info, bound, measured.peers, pins=measured.pins)
     key = tuple(name.split("-"))
-    return receipts.engine(data, info, bound, *key, measured.engine[key], pins=measured.pins)
+    other = "blood" if key[0] == "rust" else "rust"
+    contender = measured.engine[other, key[1]][receipts.BASE]["payloads"]["engine"]
+    return receipts.engine(data, info, bound, *key, measured.engine[key], pins=measured.pins,
+                           contender_payload=contender)
 
 
 def negative_controls(bound, control, partitions, results):
