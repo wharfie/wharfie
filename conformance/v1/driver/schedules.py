@@ -10,6 +10,7 @@ import time
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, Violation, canonical, decoded, frames,
                       integer, measured, packed, require, same, sha)
 from processes import Command, EntryAudit, thread_group, until, wall
+from private_facts import attached_exit, check_store, exit_record
 from trial import HISTORY, NEGATIVE, contents, sync_dir
 
 OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
@@ -144,19 +145,15 @@ class Transcripts(EntryAudit):
             self.retained(fd, retained)
         return fd
 
-    def rust_exit(self, app):
-        # rust-portable-1 writes these facts separately from the frames.
-        # Match their value, not the engine's spelling of the private path.
-        facts = canonical(dict(leaderExitCode=0, stdoutEnded=True, groupExited=True))
-        for fd, data in self.candidates(app, 1, 4096):
-            try:
-                value = decoded(data)
-            except Violation:
-                continue
-            if canonical(value) == facts:
-                self.retained(fd, "guard-exit-evidence")
-                return
-        raise Violation("guard-exit-evidence")
+    def exit_facts(self, app, source, raw):
+        # Accept a guard-written receipt or facts attached to the exact
+        # guard-written transcript. Neither can be inferred from waitpid.
+        receipts = [fd for fd, data in self.candidates(app, 1, 4096)
+                    if fd != source and exit_record(data)]
+        if attached_exit(source, app, raw):
+            receipts.append(source)
+        require(len(receipts) == 1, "guard-exit-evidence")
+        self.retained(receipts[0], "guard-exit-evidence")
 
     def close(self):
         self.observer = None
@@ -256,7 +253,10 @@ def first_worker(t, clock, collect):
         require(worker.control_end and worker.unread is None and not worker.pending, "release-arm")
         t.note("release-arm-ignored", unread=True, replyBytes=0)
     require(clock is not None or wall() < due, "missed-wait")
-    return proof, waiting(t, t.epoch)
+    snapshot = waiting(t, t.epoch)
+    if t.build.release:
+        check_store(t, snapshot, capture=raw)
+    return proof, snapshot
 
 
 def watch_wait(t, due, end):
@@ -348,12 +348,14 @@ def success(t, *, collect=False):
         # Even co-committed STARTED must not release before this observation.
         t.history.check(snapshot, t.authority, HISTORY[:n], [t.admission]+[epoch]*3+[t.epoch]*(n-4))
         require(len({e["transaction"] for e in t.history.prefix[4:]}) == 1, "first-transaction")
-        require(len(t.observer.apps) == 1, "fire-release-order")
+        require(len(t.observer.apps) == 1 and not t.observer.pending_launch, "fire-release-order")
+        resumed = time.monotonic()
         worker.resume(eligible)
     end = dispatch_from + WATCHDOG
     t.observer.wait(lambda: len(t.observer.apps) >= 2, end, "dispatch-watchdog")
     release = t.observer.apps[1]
     launch = t.observer.releases[release.pid]
+    require(not cuts or resumed <= launch, "fire-release-order")
     require(worker.ack <= launch <= release.at <= end and (not controlled or dispatch_from <= launch),
             "dispatch-bound")
     elapsed = release.at - worker.begin
@@ -391,12 +393,21 @@ def success(t, *, collect=False):
     t.path.unlink()
     sync_dir(t.path.parent)
     t.mark("delete")
+    retained = contents(t.root)
+
+    def unchanged():
+        require(contents(t.root) == retained and not os.path.lexists(t.path)
+                and not os.path.lexists(t.other), "deleted-replay")
+
     t.replay()
+    unchanged()
     t.inspect()
+    unchanged()
     t.mark("inspect-final")
     same(t.output(), output, "immutable-output")
+    unchanged()
     t.conflict()
-    require(not t.path.exists(), "deleted-replay")
+    unchanged()
     expected = list(MANIFEST["actions"])
     if collect:
         insert = expected.index(VERIFICATION["capture"]["insertBefore"])
@@ -488,7 +499,6 @@ def verify(positive, lost, sibling, transcript):
                (sibling, "fence-proof", "evidence-fence")]
     require(positive.ids.scope == sibling.ids.scope and positive.path == sibling.path
             and positive.ids.run != lost.ids.run, "proof-identity")
-    check_fences(positive, lost, sibling)
     require(len({t.root for t, _, _ in targets}) == 3 and
             all(t.ids.revision == positive.ids.revision for t, _, _ in targets), "proof-stores")
     first_request = None

@@ -16,7 +16,7 @@ from contract import (HERE, MANIFEST, PROFILE, TRIALS, VERIFICATION, Violation, 
 from boundaries import admission_checks, race, stage_checks, usage_checks
 from probes import consent_checks, corruption_checks, identity_checks, settings_checks
 from roots import root_checks
-from schedules import blocked, decisions, dispatch, lose, success, verify
+from schedules import blocked, check_fences, decisions, dispatch, lose, success, verify
 from recovery import fire_cut, recovery_checks
 from trial import build, fresh
 from wire import hostile, mapper_checks, variant, wire_checks
@@ -134,8 +134,7 @@ def paired(config, record=exercise, timeline=None):
         record(good.trace())
         if timeline:
             timeline(good)
-        path = None if config.release else good.path
-        with fresh(config, "timer-replay-01", "after", path=path) as other:
+        with fresh(config, "timer-replay-01", "after", path=good.path) as other:
             success(other)
             record(other.trace())
             if timeline:
@@ -145,6 +144,7 @@ def paired(config, record=exercise, timeline=None):
                 blocked(lost)
                 same(lost.actions, MANIFEST["negative"]["actions"], "negative-order")
                 record(lost.trace())
+                check_fences(good, lost, other)
                 if not config.release:
                     split = len(lost.actions)
                     verify(good, lost, other, evidence)

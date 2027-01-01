@@ -7,6 +7,7 @@ import errno
 import io
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,11 +18,11 @@ from boundaries import admission, codec_inputs, inspect_stage, private_codec, ra
 from contract import TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
-from processes import Command, pipe_end, syscall_stop, until
+from processes import Command, pipe_end, syscall_stop, unresolved, until
 from recovery import delayed_reporter, fire_cut, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
-from schedules import first_worker, success, verdict
+from schedules import first_worker, success, verdict, waiting
 from trial import fresh
 from wire import hostile, mapper_checks, variant
 
@@ -146,6 +147,29 @@ class Judge(unittest.TestCase):
                     with fresh(cfg, "timer-replay-01", "due") as t:
                         held(t) if live else success(t)
 
+    def test_regular_input_retains_all_accepted_writes_through_shutdown(self):
+        def run(cfg):
+            with fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                worker = t.acquire(cuts=[t.cut("wait-committed", 2, t.ids.attempt(0))])
+                t.hit(worker)
+                self.assertEqual(len(t.observer.file_inputs.bound), 1)
+                waiting(t, worker.epoch)
+                worker.resume()
+                t.drain(worker)
+
+        with peer(options, "file-input") as cfg:
+            run(cfg)
+        with peer(options, "file-prefix") as cfg, \
+                fresh(cfg, "lost-start-01", "mid-header", name="lost-start") as t:
+            lost_delivery(t, "mid-header")
+        for fault in ("file-repair", "file-repair-before-exec", "file-repair-path",
+                      "file-overwrite", "file-open-writer", "file-late-write"):
+            rule = "host-channel-open" if fault == "file-open-writer" else "host-reply"
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    run(cfg)
+
     def test_judge_cannot_reap_for_the_guard(self):
         with peer(options, "orphan-helper") as cfg, tempfile.TemporaryDirectory() as directory:
             faulty = variant(cfg, Path(directory), "helper")
@@ -165,8 +189,49 @@ class Judge(unittest.TestCase):
             self.assertEqual(timing["action"], "guard-deadline")
             for member in timing["members"]:
                 self.assertLess(member["signalUs"], 60_000_000)
+                self.assertLessEqual(member["signalUs"], member["signalAcceptedUs"])
                 self.assertLess(member["signalUs"], member["killUs"])
+                self.assertLessEqual(member["killUs"], member["killAcceptedUs"])
                 self.assertLessEqual(member["killUs"], member["exitUs"])
+                self.assertLessEqual(member["exitUs"], timing["reapedByUs"])
+
+            # Replay the measured signal sequence, deaths and real reap.
+            # Extend just the held interval; long preparation is independent.
+            obs = t.observer
+            obs.fork_times[app.parent] -= 8
+            worker.ack -= 8
+            for member in (app, child):
+                for stamps in (obs.signals[member.pid], obs.signal_returns[member.pid]):
+                    for sig in stamps:
+                        stamps[sig] += 59
+                obs.exit_times[member.pid] += 59
+            obs.exit_times[app.parent] += 59
+            obs.guard_reaped_at[app.pid] += 59
+            obs.watchdog(worker, app, child, t.note)
+            self.assertEqual(t.log[-1]["cleanupBoundUs"], 65_000_000)
+            release = obs.release_info[app.pid]
+            # Move only the accepted handoff two seconds earlier. A restart
+            # at clone still kills and reaps well inside the cleanup bound.
+            for key in ("begin", "at", "accepted", "received"):
+                setattr(release, key, getattr(release, key)-2)
+            # A successful non-terminating probe at +60 must not cover
+            # for actual termination delayed until +62.
+            for member in (app, child):
+                obs.signals[member.pid][signal.SIGCONT] = release.upper+60
+                obs.signal_returns[member.pid][signal.SIGCONT] = release.upper+60.001
+            with self.assertRaisesRegex(Violation, "^watchdog-signal-late$"):
+                obs.watchdog(worker, app, child, t.note)
+            self.assertLess(t.log[-1]["reapedByUs"], 65_000_000)
+            for member in (app, child):
+                del obs.signals[member.pid][signal.SIGCONT]
+                del obs.signal_returns[member.pid][signal.SIGCONT]
+            for key in ("begin", "at", "accepted", "received"):
+                setattr(release, key, getattr(release, key)+2)
+            # A timely first attempt buys no additional reap time.
+            obs.guard_reaped_at[app.pid] = release.at+65.01
+            obs.exit_times[app.parent] = release.at+65.02
+            with self.assertRaisesRegex(Violation, "^group-watchdog$"):
+                obs.watchdog(worker, app, child, t.note)
 
     def test_guard_identity_survives_the_prepare_cut(self):
         with peer(options, "switch-guard") as cfg:
@@ -217,6 +282,7 @@ class Judge(unittest.TestCase):
 
     def test_live_mapper_deadline_and_refusal_order(self):
         for fault, rule in [("early-timeout", "early"), ("late-timeout", "late"),
+                            ("late-signal", "late"),
                             ("refuse-before-reap", "reap-order")]:
             with self.subTest(fault=fault), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, f"^mapper-timeout-{rule}$") as caught:
@@ -226,12 +292,71 @@ class Judge(unittest.TestCase):
                 self.assertEqual(observation["exit"], -9)
                 self.assertEqual(observation["reapedBeforeRefusal"], rule != "reap-order")
                 self.assertLessEqual(observation["signalUs"], observation["exitUs"])
+                self.assertLessEqual(observation["signalUs"], observation["signalAcceptedUs"])
+                if fault == "late-signal":
+                    self.assertGreater(observation["signalUs"], observation["signalBoundUs"])
+                    self.assertLess(observation["exitUs"], 6_000_000)
+
+    def test_mapper_starts_at_exec_and_requires_an_engine_reap(self):
+        with peer(options, "slow-mapper-setup") as cfg:
+            row, = (row for row in mapper_checks(cfg) if row["trial"] == "timeout")
+            fact, = (e for e in row["order"] if e["action"] == "mapper-deadline")
+            self.assertGreaterEqual(fact["forkToExecUs"], 750_000)
+            self.assertTrue(fact["engineReapConfirmed"])
+            self.assertLessEqual(5_000_000, fact["signalUs"])
+            self.assertLessEqual(fact["signalUs"], fact["signalBoundUs"])
+            self.assertLessEqual(fact["exitUs"], fact["reapedByUs"])
+        for fault in ("orphan-mapper", "orphan-timeout"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, "^mapper-reap$") as caught:
+                    if fault == "orphan-timeout":
+                        list(mapper_checks(cfg))
+                    else:
+                        with fresh(cfg, "timer-replay-01", "due") as t:
+                            t.admit()
+                if fault == "orphan-timeout":
+                    fact = caught.exception.replay["order"][-1]
+                    self.assertTrue(fact["reapedBeforeRefusal"])
+                    self.assertFalse(fact["engineReapConfirmed"])
+
+    def test_hit_clock_is_bound_at_first_byte(self):
+        for clock, bad in [(None, "before"), (None, "after"), (1, None), (1, "after")]:
+            with self.subTest(clock=clock, bad=bad), peer(options) as cfg, \
+                    fresh(cfg, "pre-start-01", "claimed") as t:
+                t.admit()
+                worker = t.acquire(cuts=[t.cut("prepared", 2)], clock=clock)
+                t.observer.wait(lambda: len(worker.pending) >= 4 and
+                                len(worker.pending) == 4+int.from_bytes(worker.pending[:4]), until())
+                if bad:
+                    original = bytes(worker.pending)
+                    stamp = worker.unix_ms-1 if bad == "before" else worker.control_ms+1
+                    worker.pending[:] = packed(dict(hit=worker.cuts[0], nowUnixMs=stamp, bytes=0))
+                    rule = "cut-time" if clock is None else "clock-sample"
+                    with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                        t.hit(worker)
+                    worker.pending[:] = original
+                header, _ = t.hit(worker)
+                if clock is not None:
+                    self.assertEqual(header["nowUnixMs"], clock)
+                t.kill(worker)
+                t.observer.wait(lambda: not t.observer.live, until())
 
     def test_early_resolution_despite_consent_refusal(self):
         for fault in ("premature-resolution", "relative-resolution", "dirfd-resolution", "chdir-root"):
             with self.subTest(fault=fault), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, "^consent-resolution$"):
                     next(consent_checks(cfg))
+
+    def test_even_failed_metadata_lookups_are_resolution(self):
+        for call in ("os.statvfs(p)", "os.listxattr(p)", "os.getxattr(p, 'user.missing')",
+                     "os.link('missing', p)", "os.rename('missing', p)"):
+            with self.subTest(call=call), peer(options) as cfg, \
+                    self.assertRaisesRegex(Violation, "^usage-resolution$"), \
+                    fresh(cfg, "usage-01", "flag-order") as t:
+                script = "import os, sys\np = sys.argv[1]\n" + call
+                cmd = Command(t.observer, [sys.executable, "-I", "-c", script, t.root/"missing"],
+                              {}, audit=unresolved(t.root, rule="usage-resolution"))
+                cmd.finish()
 
     def test_integrity_before_store_lookup(self):
         with peer(options, "premature-store") as cfg:
@@ -253,6 +378,46 @@ class Judge(unittest.TestCase):
                 with self.assertRaisesRegex(Violation, f"^{rule}$"):
                     with fresh(cfg, "pre-start-01", "prepare") as t:
                         preparation(t, False)
+
+    def test_guard_cannot_queue_permission_then_delay_creation_until_commit(self):
+        for fault, rule in [("queued-early", "dispatch-start"),
+                            ("queued-before-ack", "dispatch-before-ack"),
+                            ("queued-twice", "duplicate-release"),
+                            ("socket-early", "dispatch-start"),
+                            ("socket-wrong-attempt", "guard-start")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(cfg, "timer-replay-01", "due") as t:
+                        t.admit()
+                        t.acquire()
+                        t.progress("WAITING", until())
+                self.assertFalse(t.observer.apps)
+
+    def test_accept_and_receive_the_prepared_guards_release_before_creation(self):
+        for fault in ("none", "socket-launch"):
+            with self.subTest(fault=fault), peer(options, fault) as cfg, \
+                    fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                obs = t.observer
+                attempt = t.ids.attempt(0)
+                worker = t.acquire(cuts=[t.cut(key, 2, attempt) for key in ("started", "released")])
+                t.hit(worker)
+                guard = obs.prepared(worker)
+                self.assertEqual(worker.releases, [])
+                worker.resume()
+                t.hit(worker)
+                obs.wait(lambda: len(obs.apps) == 1, until())
+                app, = obs.apps
+                handoff, = worker.releases
+                self.assertEqual((handoff.guard, handoff.app, handoff.attempt), (guard, app.pid, attempt))
+                self.assertEqual(handoff.digest is not None, fault == "socket-launch")
+                self.assertEqual(obs.releases[app.pid], handoff.at)
+                self.assertTrue(worker.ack <= handoff.begin <= handoff.at <= handoff.upper
+                                <= handoff.received <= obs.creations[app.pid]
+                                <= obs.fork_times[app.pid] <= app.at)
+                worker.resume()
+                t.progress("WAITING", until())
+                t.drain(worker)
 
     def test_interrupted_delivery_is_exact(self):
         for name, cut in [("before-delivery", "released"), ("mid-header", "mid-header")]:
