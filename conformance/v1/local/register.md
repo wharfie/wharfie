@@ -35,21 +35,25 @@ string replacement. For example:
 * `codec-02/reject` → `strict-value` for canonical drift or accepting a
   second top-level value with a matching pin. An old pin masks this fault.
 * `successor-02/reject` → `successor-atomic` for `fire-prefix`, `timer-locator`,
-  `activity-locator`, `activation`, `pre-release` or `fire-time`. A stale
-  row on unstarted recovery or resume instead fails `schedule-work-02` →
+  `activity-locator`, `activation`, `pre-release`, `failure-projection`
+  or `fire-time`. A stale row on unstarted recovery or resume instead
+  fails `schedule-work-02` →
   `cursor-work` even if detected by `restored-locator` or `receipt-shape`.
-* `cancel-02/reject` → `intent-order` for a changed `winner` (including
-  work, generation or hold), `replacement-order`, `replacement-intent`,
-  second decision or missing fence, even if a receipt comparison detects
-  it. `recovery-02/reject` → `current-fence` for an impossible `takeover`
+* `cancel-02/reject` → `intent-order` for `bound-head`, `bound-activation`,
+  a changed `winner` (including work, generation or hold),
+  `replacement-order`, `replacement-intent` (including a boolean result
+  for numeric 1), second decision, missing fence or changed blocked work
+  or holder, even if a receipt comparison detects it.
+  `recovery-02/reject` → `current-fence` for an impossible `takeover`
   such as X then V. A malformed foreground receipt in `operator-02/reject`
   instead maps to `receipt-shape`.
-* `relay-02/reject` → `relay-once` for `relay` or late `intent`;
+* `relay-02/reject` → `relay-once` for `relay` or invalid `intent`;
   `cancel-proof-02/reject` → `cancel-evidence` for `cancel-link`,
   `delivery`, `abandoned-request` or `insufficient`. A wrong disclosed
   reason goes to `disclosure-02/reject` → `confirmed-read`. In
-  `reconcile-02/reject` a substituted journal or mismatched resolution
-  (`capture-link` or `anchored-proof`) fails `anchored-proof`. Authentic
+  `reconcile-02/reject` a substituted journal, already resolved prefix
+  or mismatched resolution (`capture-link` or `anchored-proof`) fails
+  `anchored-proof`. Authentic
   but late deadline evidence fails `recovered-deadline-02` → `observation-window`.
 * `wire-02/reject` → `stdout-envelope` for ordinary-mode `type`,
   `effect-leak`, `invalid-settlement` or waiting past `log-count` or

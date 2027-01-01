@@ -216,7 +216,13 @@ or 7, or require engines to choose the same grouping.
 
 [successors.raw](successors.raw) gives the fixed rows in order: source,
 settlement path, retained status, attempt or delivery status (`-` for
-timer), disposition and code. Apply each to both causes. The hosted
+timer), disposition, code, `runStatus`, `invocationStatus` (`-` means
+explicit JSON null) and app releases of `next`. Apply each to both
+causes. Require FAILED on the run, COMPLETED on an activity invocation
+even after reconciliation, null invocation on timer and signal, and
+integer zero releases. Omit each field separately. Change just the run,
+blame the invocation, drop it or invent one for a wait, or report a
+release despite no successor. Boolean `false` is not a count. The hosted
 controls use a `first` step with output `0`, empty metadata, `p` as above
 (`"go"` for a signal) and `next`. They check the actual selector in a
 validated plan and rehash the retained output. Use the independently

@@ -135,7 +135,7 @@ def reject_locators(reason, verify, row, other_target, other_continuation):
 def verify_activity_cut(source, fact, selected, event, ids):
     head, tx = event["sequence"], event["transaction"]
     status = fact["status"]
-    require(status in ("READY", "CLAIMED", "STARTED") and fact["releases"] == 0, "pre-release")
+    require(status in ("READY", "CLAIMED", "STARTED"), "pre-release")
     claimed = status != "READY"
     suffix = []
     started_at = None
@@ -192,9 +192,15 @@ def verify_successor(plan, mode, fact, retained, event, ids=None):
         signal(canonical(value))
 
     head = event["sequence"]
+    # Count releases of next only. Every measured cut is before release,
+    # including a failed continuation, where next must never exist.
+    require(type(fact.get("releases")) is int and fact["releases"] == 0, "pre-release")
     if fact["status"] == "FAILED":
         require(fact["step"] == "p" and fact["work"] == [] and fact["created"] is None
                 and fact["head"] == head and fact["suffix"] == [], "no-successor")
+        require(fact.get("runStatus") == "FAILED" and "invocationStatus" in fact
+                and fact["invocationStatus"] == ("COMPLETED" if source == "activity" else None),
+                "failure-projection")
     if target["kind"] == "timer":
         delay = target["delayMs"]
         if observed <= SAFE - delay:
@@ -284,9 +290,10 @@ def passing_neighbors(plan, mode, failure, raw, event, selected):
         timer = dict(timerId=timer_id, scheduledAt=at, dueAt=due)
         row = dict(runId=ids["run"], revisionId=ids["revision"], head=head, kind="TIMER",
                    continuationId=ids["next-continuation"], targetId=timer_id, dueAtUnixMs=due)
-        wait = dict(advanced, status="WAITING", runStatus="RUNNING", invocationStatus=None,
+        wait = dict(advanced, status="WAITING", runStatus="RUNNING", invocationStatus=None, releases=0,
                     disposition="TIMER_WAITING", work=[row], created=timer)
         verify(wait)
+        rejects("pre-release", verify, dict(wait, releases=1))
         reject_locators("timer-locator", lambda work: verify(dict(wait, work=work)), row,
                         ids.get("p-timer", ids["first-invocation"]), ids["p-continuation"])
         rejects("next-wait", verify, dict(wait, created=dict(timer, scheduledAt=at - 1, dueAt=due - 1),
@@ -301,6 +308,7 @@ def passing_neighbors(plan, mode, failure, raw, event, selected):
                  disposition="ACTIVITY_RUNNABLE", releases=0,
                  work=[row], created=activation)
     verify(ready)
+    rejects("pre-release", verify, dict(ready, releases=1))
     reject_locators("activity-locator", lambda work: verify(dict(ready, work=work)), row,
                     ids["first-invocation"], ids["p-continuation"])
     if plan[1]["kind"] == "timer":
@@ -356,7 +364,7 @@ def check_successors():
     observed = SAFE - 5
     seen = []
     for line in (LOCAL / "successors.raw").read_text().splitlines():
-        source, mode, retained, detail, cursor, code = line.split(" ")
+        source, mode, retained, detail, cursor, code, run, invocation, releases = line.split(" ")
         seen.append((source, mode))
         for delta in (-1, 0, 1):
             large = "x" * (983040 + delta - len(b'{"caller":{"metadata":{}},"input":""}'))
@@ -374,6 +382,8 @@ def check_successors():
             error = dict(name="WorkflowError", code=code, message="Cannot materialize successor.",
                          details=dict(stepId="next"))
             fact = dict(retained=retained, detail=detail, step="p", status="FAILED",
+                        runStatus=run, invocationStatus=None if invocation == "-" else invocation,
+                        releases=decode(releases.encode()),
                         prefix=[0, value], work=[], created=None, disposition=cursor,
                         head=head, suffix=[], observedAtUnixMs=observed,
                         terminal=dict(type="failed", error=error))
@@ -385,10 +395,20 @@ def check_successors():
                     passing_neighbors(plan, mode, fact, raw, event, large)
                     continue
                 verify_successor(plan, mode, fact, raw, event)
+                for key in ("runStatus", "invocationStatus", "releases"):
+                    reason = "pre-release" if key == "releases" else "failure-projection"
+                    missing = {k: v for k, v in fact.items() if k != key}
+                    rejects(reason, verify_successor, plan, mode, missing, raw, event)
                 for reason, mutation in [
                     ("event-time", dict(observedAtUnixMs=observed - 1)),
                     ("prefix", dict(prefix=[0])), ("no-successor", dict(step="next")),
                     ("no-successor", dict(created=True)), ("no-successor", dict(work=["next"])),
+                    ("no-successor", dict(head=head + 1)),
+                    ("no-successor", dict(suffix=[(head + 1, head, "CLAIMED")])),
+                    ("failure-projection", dict(runStatus="RUNNING")),
+                    ("failure-projection", dict(invocationStatus="FAILED")),
+                    ("failure-projection", dict(invocationStatus=None if source == "activity" else "COMPLETED")),
+                    ("pre-release", dict(releases=1)), ("pre-release", dict(releases=False)),
                     ("cursor", dict(disposition="FAILED")),
                     ("failure", dict(terminal=dict(type="failed", error=dict(error, details={"stepId": "p"})))),
                     ({"activity": "attempt", "signal": "delivery", "timer": "fire"}[source],
@@ -423,3 +443,4 @@ def check_successors():
                 passing_neighbors(unselected, mode, fact, raw, event, None)
     require(seen == [("activity", "direct"), ("activity", "reconciled"),
                      ("timer", "direct"), ("signal", "direct")], "successor-inventory")
+    print("PASS: both overflow causes for four settlement paths; failed run, predecessor invocation and zero releases")

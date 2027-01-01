@@ -41,10 +41,16 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    cancels and their exact winning work sets](operator.md#dispatch-stops)), 128 [ordered interruption
    examples](interruption.md#concrete-orders) and six fixed frame bodies.
    Distinguish [live takeover, dead ACTIVE and explicit replacement after death](operator.md#replacement-intent).
-   Check all nine request fields, the sole writer and direct U4 vs FENCED
-   at 5. Delay only K and swap tied [observations](interruption.md#capture-and-later-decisions)
-   under retained resolutions. Check [first log excess](limits.md#ordinary-wire-and-logs)
-   before malformed tails and mutate individual [work coordinates](profile.md#storage-scheduling-and-cuts).
+   Check the bound head and activation before each race, then the winning
+   head and each locator. At blocked replay and conflict check empty work
+   and the exact `pages` holder. Verify all six open reconciliation prefixes,
+   all nine fields of R and its copies, the sole writer and direct U4 vs
+   FENCED at 5. Delay only K and swap tied [observations](interruption.md#capture-and-later-decisions)
+   under retained resolutions. Reject an already resolved prefix even
+   with fresh hashes, or `true` replacing numeric `1` in a replacement
+   trial. Check [first log excess](limits.md#ordinary-wire-and-logs)
+   before malformed tails and the [run, invocation and release count
+   on overflow](limits.md#six-continuation-trials).
    [Peer observations](peers.py) and [partition examples](matrix.py) are
    synthetic. A fixture pass is not an engine verdict.
    The [independent driver](https://github.com/wharfie/wharfie/issues/494)
@@ -56,8 +62,10 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    checks), relative to `conformance/v1/`. The **63-file local pin** (32 M1
    + 31 local) lives outside that set in the [focused workflow](../../../.github/workflows/portable-local-rules.yml)
    as `LOCAL_FIXTURE_SHA256`. Compare its value with `Local SHA-256` from
-   both hosted jobs at the exact head. On changes measure the new union
-   in Actions and review the delta before refreshing the pin.
+   both hosted jobs at the exact head. To prepare a new pin, review the
+   delta and hash the tracked bytes in unsigned UTF-8 path order, feeding
+   `path`, NUL, decimal byte length, NUL, then unchanged file bytes for
+   each member. Require the independent Actions measurements on push and PR.
    Bind [#515](https://github.com/wharfie/wharfie/pull/515) at
    [`db6fcf5b1f06a06fc611e321ef9a23c9c70feb72`](https://github.com/wharfie/wharfie/actions/runs/53179873093/job/164680908646):
    32 members (13 registry files + 19 vectors), SHA-256

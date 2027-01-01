@@ -264,6 +264,11 @@ don't compare the **new** head to the **old** head on receipt lookup.
   The former returns 0 and the original FENCED or REQUESTED with
   `replayed:true`, current BLOCKED/UNCERTAIN; the latter conflicts in
   **both** histories. Never convert the earlier REQUESTED to a new fence.
+  At each of these four cuts require U7 (`fenced`) or U9 (`requested`),
+  explicit `work:[]` and exactly the original `pages` hold for `print`'s
+  `write` attempt. Omit either observation, restore the last RECOVERY
+  row at U−1 or at 9, invent a READY locator, or remove or change just
+  the run, group or attempt on the hold. A correct reply cannot mask drift.
 * Only the explicit `cancel` command creates an operator request in this
   proposal. No implicit request ID or host cancel on foreground `SIGINT`
   or `SIGTERM`. If the owner dies, apply the ordinary loss and recovery
@@ -327,6 +332,10 @@ rebuild an otherwise valid epoch-2 request and proof: reject as a
 replacement. Copy either complete order over the other: reject even
 with self-consistent times and hashes. Also reject a substituted epoch,
 wrong U, `X R H`, H without X, or a guard handoff or delivery from H's R.
+On each successful route reframe the completion with JSON `true` in
+place of numeric `1`. Refresh both bindings and the resolution. This
+passes ordinary frame and proof checks but fails the named replacement
+trial at `replacement-intent`: require the exact typed completion.
 
 ## Dispatch stops
 
@@ -395,12 +404,25 @@ All start with ADMITTED. Use the original `publish` for `fire-wins`,
 `signal-wins` and `rejection-wins`, direct `single` for the two direct
 cuts. For both combined cuts use a fresh two-step `publish`: keep `wait`,
 remove `go`, select literal 1 at `write` index 1. Derive `@pair-revision`,
-`@pair-continuation` and `@pair-attempt` from that plan and generation 1
-in the [ID chain](profile.md#locks-and-ids). Independently reconstruct
-the two-step plan, continuation, invocation and first attempt to check the
-expanded locator and holder. The `print` run ID is the same but the three
-links differ. Substitute original links individually, then substitute the
-same wrong attempt on both the locator and hold.
+`@pair-wait` (the `wait` continuation), `@pair-timer`, `@pair-continuation`
+(the `write` continuation) and `@pair-attempt` from that plan and generation
+1 in the [ID chain](profile.md#locks-and-ids). Independently reconstruct
+the two-step plan, both continuations, timer, invocation and first attempt.
+The `print` run ID is the same but those links differ. Substitute original
+links individually, then substitute the same wrong attempt on both the
+locator and hold.
+
+Observe `bound={head,activation}` privately **at the pause**. Check the
+head immediately before the winner's entire last transaction. Check the
+activation at that head: run, revision, step ID and index, status and
+continuation (null for direct), plus timer ID and due, signal wait ID,
+or invocation ID, generation, attempt ID and fence as applicable. A
+never-claimed direct activation has generation 0, null attempt and fence.
+Remove or substitute each coordinate separately. For `fire-claim` and
+`fire-start`, move **only** the bound head from 1 to each interior sequence
+and the winning head. Then keep the bound head at 1 and change only the
+winning head, then only the locator head, to each earlier sequence. In
+particular, 2 is never a visible cut there, nor is 3 in `fire-start`.
 
 Match every event and transaction ordinal, including equal-length prefixes.
 In all seven cuts stop before app release. Verify the **whole** work set
@@ -414,8 +436,9 @@ consumptions. Check the runtime's actual [fire boundary](limits.md#six-continuat
 
 [stops.raw](stops.raw) fixes private cross-checks, one trial then a space
 and JSON. Foreground rows start at IDLE 3. `document` is the exact public
-shape or null for empty stdout. Outside the seven races, `hold` gives the
-surviving holder's attempt ID or null. `releases` counts app releases.
+shape or null for empty stdout. The seven races and four blocked replay
+and conflict cuts use the full `hold` shape above. Elsewhere `hold` gives
+the surviving holder's attempt ID or null. `releases` counts app releases.
 `resume-held` uses the `held` history.
 `retry-unstarted` checks the private READY cut at 3 before direct
 generation 2. Compare the [full locator](profile.md#storage-scheduling-and-cuts)

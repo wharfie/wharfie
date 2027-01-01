@@ -130,6 +130,18 @@ Verify both the original sequence **and** the head immediately before
 resolution, plus attempt, original fence, A time, exact stream digests
 and both bindings below. Mutate each independently.
 
+For each of these six open prefixes compare **every** sequence, transaction
+ordinal and event against the named recipe before accepting a resolution.
+The workflow starts with ADMITTED, rejection, fire, acceptance, claim and
+start; the direct run starts with ADMITTED, claim and start. Each event
+in these prefixes has its own transaction. Require the exact remaining
+events above, including rejections on both sides of U9. Mutate each
+coordinate separately and recompute the witness and resolution binding.
+In `guard-relay` replace just the rejection at 10 with `RECONCILED:9`,
+keeping U9 and head 10. This prefix is already resolved: `anchored-proof`
+even with matching hashes. Also drop that rejection and adjust the head,
+or exchange the rejection at 2 and fire at 3 while preserving the ordinals.
+
 ### Capture and later decisions
 
 Use two private SHA-256 comparisons over canonical values. In each,
@@ -169,15 +181,25 @@ with the other's intact witness and resolution: `capture-link`. In
 witness: `capture-link`. Also reject changing just one valid wall or
 monotonic sample or pairing fresh frame hashes with the old binding.
 
-Check the request on the STARTED attempt, the copy entrusted at G
-(including unsent handoffs) and the copy retained at A **separately**.
+Check the committed REQUESTED decision at R, the request on the STARTED
+attempt, the copy entrusted at G (including unsent handoffs) and the copy
+retained at A **separately**. The decision is a private observation of
+the existing event. FENCED has no attempt request.
 At each applicable location, remove the whole record, then omit or
 substitute just one of `requestId` (`stop`), `actor` (`local`),
 `observedAtUnixMs` (R), `committingEpoch`, `runId`, `invocationId`,
 `attemptId`, `fencingToken` and `reason` with the other copies and
 traffic intact. Change each member of the reason separately as well.
-Refuse each mutation. A later fence must leave the abandoned record
-untouched. L before loss may be verified by readback after loss.
+Then make the same single substitution across **all** applicable copies.
+Compare to the fixed `single` or `print` [IDs](vectors.raw), generation-1
+epoch-2 fence, command reason and original R clocks for that trial.
+REQUESTED commits at epoch 2, except for the three replacement trials
+at epoch 3. For example `guard-relay`, `direct-guard` and
+`guard-unsent-recovered` require R96:6; the replacement trials require
+R97:7. Change the Unix or monotonic sample alone, rebuilding the copies
+and both bindings. A generically valid proof for a different R fails
+the named trial at `intent`. A later fence must leave the abandoned
+record untouched. L before loss may be verified by readback after loss.
 A fresh L after **any** of X, V or A cannot be committed even by an
 entrusted guard. Test `X L A` and `V L A` against `L X A` and `L V A`,
 including ties. Reclassifying a late L as readback cannot make it valid.
