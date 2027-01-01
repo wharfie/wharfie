@@ -81,7 +81,7 @@ script name from shadowing the standard library's `operator` module.
 
 ```sh
 python3 -I -B engines/blood/portable/tests/operator.py \
-  --program "$ENGINE" --reader "$READER" --verifier "$VERIFIER" \
+  --program "$ENGINE" --reader "$READER" --verifier "$VERIFIER" --probe "$PROBE" \
   --handler "$RUNNER_TEMP/handler" \
   --runtime-lock "$RUNTIME_LOCK" --loader-lock "$LOADER_LOCK"
 
