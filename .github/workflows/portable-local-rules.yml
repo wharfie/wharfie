@@ -29,4 +29,4 @@ jobs:
           python3 --version
       - name: Independent fixture checks
         working-directory: conformance/v1/local
-        run: python3 -EsB identities.py
+        run: python3 -EsB checks.py

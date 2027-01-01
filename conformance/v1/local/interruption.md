@@ -1,0 +1,159 @@
+# Interruption, uncertainty and reconciliation
+
+**Disposition:** propose the timed-workflow and verified recovered-deadline
+subset of [0043](../../../docs/architecture/decisions/0043-workflow-activity-deadlines.md)
+for local.v1 **only**, including explicit [operator 2 disclosure](operator.md#sensitive-reads).
+Do **not** adopt 0043 as an ADR or allow its deadline cleanup logs: without
+prior cancellation [0010](../../../docs/architecture/decisions/0010-versioned-activity-attempt-protocol.md)
+permits only a deadline terminal from expiry. [0019](../../../docs/architecture/decisions/0019-persisted-linear-workflow-continuations.md)
+still excludes deadline reconciliation; [0031](../../../docs/architecture/decisions/0031-verified-sensitive-run-output.md)
+still excludes deadline disclosure. The new profile and reader decision
+requires review. No reinterpretation of those histories, untimed attempts,
+manual runs, managed effects or existing 250 ms and 5 s host behavior.
+
+## What is ordered
+
+1. Prepare trusted guard, settings check, pipes and private scratch **before**
+   claim. Adopt the execution barrier of proposed 0049, not its retry policy.
+   No app code, import, constructor, expired rehearsal or bundle evaluation.
+   Fail preparation: same READY head and generation, no marker. Claim assigns
+   an unused positive generation and private epoch-bound fence. Recheck
+   immutable launch bytes. Kill before fenced STARTED: abandon the claimed
+   generation, restore the **same** invocation to READY; no marker. Next
+   claim increments generation. Changed bytes before claim leave it untouched.
+2. At durable STARTED only, record original Unix ms `S` and (timed step
+   only) `D=S+timeoutMs`, rejecting unsafe addition **before** STARTED,
+   release or any initializer. Overflow leaves the proven unstarted claim
+   recoverable; never wrap, clamp or substitute an untimed start. Bind the
+   same D to retained expected start and actual start. Replay re-derives D
+   from S and the pinned step; no fresh time, release or delivery. Release
+   exactly once after commit. Startup consumes deadline budget. Probe all
+   post-STARTED cuts, including no first frame and zero markers.
+3. Persist request `R` at exact head/cursor/fence **before** accepting a
+   cancellation for delivery `C`. Retain actor (authenticated local principal),
+   request ID, observed time, target, canonical reason
+   `{code:"cancelled",name:"Cancelled",message:"Cancelled by operator.",details:{}}`.
+   Only the authorized session or its already entrusted guard may deliver.
+   Serialize delivery acceptance with observed complete frames. Record C
+   before writing, stop sending on ambiguous write, never resend. Require
+   exact host cancel bytes in the proof; neither R nor C proves delivery.
+   If the terminal was already accepted, send nothing.
+4. Observation `T` is host/guard acceptance of a **complete** ordered frame,
+   not handler timestamp, first byte, log timestamp, exit, ledger commit or
+   operator time. Retain immutable per-frame receipt order, Unix ms and
+   monotonic elapsed times, bound to the captured bytes and attempt, including
+   host writes. Require consistent ordering, no reset on owner death. At D
+   expiry wins a tie, even if R came first. Prior C strictly before D wins
+   through expiry. If no deadline, the same cancel rule applies. At equal
+   pre-deadline times use recorded order; absent order is insufficient.
+5. From the winning interruption allow **[0,5000) ms** cooperative grace.
+   Use monotonic time, never extend by late observation, re-open, I/O, logs
+   or later cancel. Anchor deadline grace to D, not a delayed polling pass;
+   debit already elapsed time at first detection. A backward clock cannot
+   extend a running bound; contradictory timing fails proof. On expiry of
+   grace stop accepting frames and force cleanup. Keep M1's separate
+   [process bounds](../interfaces.md#entry-and-supervision) for preparation,
+   stall, exit and group cleanup. A valid terminal stops the cooperative
+   clock; allow bounded exit and verification to finish later.
+
+## Concrete orders
+
+Use `S=90, timeoutMs=10, D=100` with synchronized test clocks, all times
+below in ms. Unless stated otherwise: complete start, exact bindings,
+clean exit 0, EOF, all helpers confirmed reaped. `R` is committed before
+any corresponding `C`; `A` denotes the original abandonment. Record events
+by order even for equal clocks. Repeat refusals with otherwise perfect
+exit evidence; for begun unsafe work **no proof** means no outcome, no
+successor, block as below. The wire and the ledger are separate assertions.
+
+[orders.raw](orders.raw) contains space-delimited examples:
+`trial R C logTime terminal T A commitOrVerificationTime wireCheck proofCheck`.
+Dash means absent; a named lowercase error is the required refusal, `ok`
+passes the physical check, uppercase denotes the proved **invocation**
+outcome. On equal arrival/abandonment times the positive observation is
+ordered first; reverse that order as a negative. Test both a wrong host
+reason and unconfirmed group exit with an otherwise valid proof.
+
+| Trial | Physical facts, in order | Required result |
+| --- | --- | --- |
+| normal | completed T=99, commit 110 | COMPLETED, retain result; no expiry rewrite |
+| request first | R=97, completed T=99 before C, commit 110 | No host cancel. Preserve invocation success; final completes, nonfinal run CANCELLED with that output and no successor. |
+| request later | completed T=98, R=99, commit 101 | Same continuation decision. Reverse **commit** and R on a final step: completion stands, cancellation conflicts. |
+| failure | R=97, failed T=98 or protocol-failed T=98, no C | FAILED with exact error and prior prefix even after request |
+| cancel owns | R=97, C=98, exact host cancel, cleanup log 101, cancelled T=5097 | Wire and proof valid, CANCELLED; output reason from R |
+| too late | Same, T=5098 or 5099 | No proof; grace expired, even if a log arrived at 5097 |
+| crossed | C=98 then completed, failed or deadline-exceeded at 99 or 100 | Invalid wire, no synthetic cancelled result |
+| **cancel then protocol-failed** | R=97, C=98, exact host cancel, protocol-failed T=101 | **Valid wire, insufficient settlement**, both direct and reconciled. Even a subsequently confirmed exit cannot cure it. |
+| expiry | deadline-exceeded T=99 / 100 / 101 | Invalid early / valid / valid. Both valid cases FAILED, no output for this step. |
+| equality | R=99, attempted C=100, deadline-exceeded T=100 | No host cancel. Expiry owns; FAILED, not CANCELLED. Also test R=101 and T=102. |
+| expiry only | Log, completed, failed, protocol-failed or cancelled T=100 without prior C | Reject even a cleanup log; no later terminal repairs that transcript. |
+| untouched | cancelled without host cancel, deadline on untimed start, truncated, malformed or duplicate terminal, trailing byte or nonzero exit | No proof; exit and elapsed time are never terminals. |
+| recovered | Deadline terminal observed at 100 or 101, A=101, reconcile 200 | If **T precedes A in evidence order**, accept, logical FAILED, physical ABANDONED unchanged. |
+| late proof | A=101, first observed at 102, reconcile 200; separately A=99, T=100 | Refuse both even with authentic terminal bytes. Missing T, contradictory order, missing start deadline or operator time alone also fail. |
+
+Without a prior C the only valid terminal at/after D is `deadline-exceeded`,
+including at D+4999 but not D+5000. A valid deadline **requires** original
+persisted D, exact start, `T >= D`, and no host cancellation. For recovery
+also prove `T <= A` and observation before abandonment in the original
+order. An already accepted normal terminal before D can likewise be proved
+after D; its acceptance time still governs. The test wall clock never drives
+the independent outer watchdog.
+
+## Ledger winner, guard and proof
+
+* Cancellation at READY or CLAIMED consumes the cursor, cancels the
+  invocation and any real claim, no fabricated attempt. At either wait
+  cancel without dispatch, no new output. Race each of timer fire and
+  signal consumption against cancellation on the same head. If cancellation
+  wins, no fire or consumption; a declared signal arriving after that is
+  late. If consumption wins, retain that one output and acceptance. A new
+  cancellation acts on the resulting successor or conflicts on terminal.
+  Never apply a stale mutation to a different cursor. A winning no-continuation
+  decision suppresses even attempted materialization of a nonfinal successor.
+* At STARTED, R alone leaves the attempt STARTED and invocation/run RUNNING.
+  On reporter loss, explicit takeover fences the predecessor; append
+  ABANDONED **once** for that exact generation. A delayed stale reporter
+  cannot commit. Preserve invocation UNCERTAIN, run BLOCKED, disposition
+  ACTIVITY_UNCERTAIN, no result/error, terminal or work. A later cancellation
+  fences future continuation only, leaves these facts intact. A verified
+  failure remains failure, a final success completes, a nonfinal success
+  retains its value but cannot continue past that fence.
+* The guard survives owner death, can finish draining and enforce the original
+  D, and may relay a **previously authorized** R once, including after owner
+  death. Kill before signal, then again after possible delivery: exactly
+  one complete host frame in the former, no retransmit in the latter. Missing
+  delivery proof blocks cancelled settlement. Fresh cancel through a dead
+  ACTIVE owner: `OWNER_ACTIVE`, no unfenced fallback. After takeover and
+  uncertainty `FENCED` cannot authorize a past or new cancelled outcome.
+  This deliberately differs from the [Cargo relay trial](../../../sdk/rust/apps/tests/native/interruption.rs#L257-L272).
+  The guard cannot create a request, commit an outcome or release a hold.
+* Before **any** settlement require full verified host-owned start and
+  transcript, exact ordered bytes and time evidence through the sole terminal,
+  clean leader exit and stdout end, stopped runner and all supervised helpers.
+  Confirm helper status independently, including on busy finish or watchdog.
+  No new release on lost start, kill, watchdog, missing terminal or live
+  helper. For `cancelled` require prior R retained on that very attempt,
+  exact matching host reason/frame and terminal. A request first attached
+  after uncertainty does not count. Under [0013](../../../docs/architecture/decisions/0013-durable-cancellation-and-evidence-reconciliation.md#evidence-backed-reconciliation)
+  **no** post-cancel `protocol-failed` transcript settles.
+* Require sender and runner quiescence for reconciliation. Compare T's
+  attempt identity (operator token `--attempt-id`), exact uncertainty event
+  and immutable evidence against retained plan, selected input, caller,
+  expected start, epoch, generation, fence, group and cancellation decision.
+  Verify hash and every frame again on rebuild. Reject wrong app, sibling
+  run/attempt, altered value, missing prefix, loose payload or operator
+  assertion; no status override. Append one resolution under the current
+  authority, retaining original ABANDONED attempt and uncertainty evidence
+  byte-identical. Reapply the same continuation and [overflow](limits.md)
+  checks. Drop reply, replay after advancement: one resolution, no second
+  successor. Change anchor, actor, request content or proof: no new decision.
+* Acquire a declared writer hold `(appId,group)` transactionally with claim;
+  retain through uncertainty, restart and cancellation intent. A second
+  ready member remains unclaimed. Release only with a proven unstarted
+  disposition or authoritative resolution. For `save`, sync an independent
+  append immediately after synced entry. Kill just **before** that append,
+  then in a separate trial just **after** it before terminal. Exactly zero
+  vs one external writes, one entry each, both unresolved and holding
+  `pages`. Restart twice; no repeat or same-group entry. A separate safe
+  trial with valid proof releases once. Neither log nor external write
+  settles the invocation; no claim of physical exactly-once execution.

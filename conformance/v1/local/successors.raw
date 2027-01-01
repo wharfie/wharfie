@@ -1,0 +1,4 @@
+activity direct COMPLETED COMPLETED ACTIVITY_SUCCESSOR_FAILED workflow-activity-successor-failed
+activity reconciled COMPLETED ABANDONED ACTIVITY_SUCCESSOR_FAILED workflow-activity-successor-failed
+timer direct FIRED - TIMER_SUCCESSOR_FAILED workflow-timer-successor-failed
+signal direct CONSUMED ACCEPTED SIGNAL_SUCCESSOR_FAILED workflow-signal-successor-failed

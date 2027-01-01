@@ -1,0 +1,191 @@
+# Inputs, identity and durable observations
+
+## Local descriptor 2
+
+Use the [descriptor 1 schema](../descriptor.schema.json) and
+[semantic checks](../README.md#descriptor-01) **with exactly these substitutions**
+for `local.v1`. Revalidate independently at build and engine entry. Closed
+records, all fields required except where explicitly optional.
+
+* `descriptorVersion:2`; in `contract`, `profile:"local.v1"`,
+  `capabilities:["linear","signals","timer","unsafe-activity"]`,
+  `operatorVersion:2`, `processVersion:2`, `protocolVersion:1`.
+  The staged proof retains the three roles, empty interpreter prefix and
+  witness setting. No author-supplied settings values or live dependencies.
+* Add `contract.writerGroups`, an object mapping zero or more **declared**
+  activity IDs to logical group IDs. Omission of a key means no declared
+  exclusion. All ordinary handlers are unsafe after `STARTED`, grouped or not.
+* Add step `{id,kind:"signal"}`; `id` names the wait. An activity step only
+  may add `timeoutMs` (positive safe integer). Keep the three selectors
+  exactly. Select one entire rehashed value, including null. A forward or
+  self reference, another workflow's step, duplicate ID, extra selector
+  key, dynamic input, `workloads`, timeout on a wait or missing group binding
+  target is `DESCRIPTOR` before any app load or store creation. Reject
+  unsupported capabilities; never translate by discarding fields.
+* Use [M1 process isolation](../interfaces.md#process) for each role. Invoke
+  the pure mapper once per creation call, including repeats, with the exact
+  suffix after `--`; one reply `{processVersion:2,input,caller:{metadata}}`
+  where metadata is an authored object, then EOF and exit 0. Test mapper
+  accepts one token `a` or `b`, returning that string with empty
+  metadata; `nil` returns null with empty metadata; `meta` returns `"a"` with
+  `{"m":1}`. Other input including `bad` exits 2 with no reply.
+  No settings, activity initialization or input file access. For large tests
+  give the mapper a short recipe key in a separately locked fixture.
+* [Process schema 1](../process.schema.json) activity branch still applies,
+  replacing only the fixture-specific empty `caller` constraint by the exact
+  mapped `caller` above. Require the exact selected input, current attempt,
+  IDs, fence and timed/untimed deadline presence, in addition to shape.
+  [Activity Protocol v1](../../../docs/architecture/decisions/0010-versioned-activity-attempt-protocol.md)
+  already separates caller metadata from runtime identity. No new frame type.
+
+## Locks and IDs
+
+Use [codec-01](../README.md#codec-01) before interpreting **any** JSON, including
+object keys and nested options. No native parser rounding, collapsing duplicate
+keys, Unicode normalization or implicit defaults. See [limits](limits.md).
+For [accepted.raw](accepted.raw) split each LF line at the first ASCII space:
+input bytes → canonical bytes; for [rejected.raw](rejected.raw), reason then
+input. LF is a delimiter, never part of a hashed value. Also require every
+[M1 rejection](../vectors/reject) verbatim (in particular `22 c3 28 22 0a`).
+`1e-7` and `0.000001` straddle the lower cutover; `1e20`, `1e21` and even
+larger integers are invalid **before** applying upper-cutover formatting.
+
+[descriptor.raw](descriptor.raw) is a synthetic identity input, not a launch
+manifest: as in M1 each lock or payload hashes its role name in ASCII plus LF.
+For actual staging, seal a private regular-file snapshot without links,
+unstable reads or paths escaping the snapshot. Take each `inputs` hash over
+the exact canonical bytes of a target-free lock:
+
+```text
+{schemaVersion:1,role,policy,entries:[{path,bytes,sha256},…]}
+```
+
+`role` is the field name. `policy` is the SHA-256 of the exact versioned
+interpretation/build rules for this role, including any code generator.
+Each path is a unique root-relative UTF-8 slash path (no empty, dot, parent,
+backslash or NUL segments); sort by unsigned UTF-8 path bytes. Lengths are
+nonnegative safe bytes; hashes lowercase 64 hex. Bind handler sources and
+all behavior assets in `source`, resolved dependencies and lockfiles in
+`dependencies`, selected engine, guard, language runtime sources and wire
+rules in `runtime`, loader and bootstrap sources in `loader`. Empty
+dependencies still have a lock. Include transitive inputs; reject missing,
+shadowed, unlocked or off-snapshot code. Verify closure and actual bytes
+against independently trusted build inputs, not the descriptor alone.
+
+Version the portable revision preimage separately from ADR 0008's
+`wharfie:revision:v1` and Cargo's `wharfie:native-executable-revision:v1`.
+Require explicit `revisionScheme:"wharfie:portable-revision:v1"` and bind it
+in stage, store and retained history. **No scheme detection by prefix.**
+SHA-256 input is UTF-8 domain, exactly one NUL byte, canonical UTF-8 JSON,
+no LF. Compare lowercase hex and `prefix` concatenated with unpadded base64url
+of the **raw** 32 bytes (43 ASCII characters, zero spare bits). The table
+prefix includes `_`. A prefix or length check alone is insufficient.
+
+| Identity | Prefix | Domain | Exact preimage fields |
+| --- | --- | --- | --- |
+| revision | `wrv1_` | `wharfie:portable-revision:v1` | `{kind:"portableRevision",schemaVersion:1,descriptorVersion,engine,contract,inputs}` |
+| plan | `wfp_` | `wharfie:workflow-plan:v1` | `{kind:"workflowPlan",schemaVersion:1,appId,revisionId,workflowId,definition}` |
+| workflow run | `wfr_` | `wharfie:workflow-run:v1` | `{appId,idempotencyKey:name}` |
+| continuation | `wfc_` | `wharfie:workflow-continuation:v1` | X = `{planId,runId,stepId,stepIndex}` |
+| timer | `wft_` | `wharfie:workflow-timer:v1` | X |
+| signal wait | `wfs_` | `wharfie:workflow-signal-wait:v1` | X |
+| workflow invocation | `wfi_` | `wharfie:workflow-invocation:v1` | `{runId,continuationId,stepId,stepIndex,activityId}` |
+| direct run | `wfr_` | `wharfie:portable-activity-run:v1` | `{appId,idempotencyKey:name}` |
+| direct invocation | `wfi_` | `wharfie:portable-activity-invocation:v1` | `{runId,revisionId,activityId}` |
+| either attempt | `wla_` | `wharfie:execution-ledger-attempt:v10` | `{runId,invocationId,generation}` |
+
+See [vectors.raw](vectors.raw): one LF-delimited row per answer, first four
+ASCII spaces separate name, domain, digest, ID and exact preimage. Use plan
+`publish` (definition is the whole workflows entry), name `print`, zero-based
+steps. `write` invokes **save**. Direct `save` uses name `single`; its second
+generation follows a proven unstarted claim. Validate [all M1 rows](../vectors/ids.json)
+too. Refuse domain swaps, padded IDs, changed ordinals, sibling outputs,
+generation zero/reuse, stale generation or changed request under a matching
+run ID. Never use a digest match to skip checking scope, contents or authority.
+
+Change one lock, asset, engine, timeout or writer binding: revision **and**
+plan rotate; run keyed by app/name does not. Change signing only: revision
+stays; final byte digest and `waf1_` plus base64url digest change. Require a
+separate trusted record binding actual final engine and handler bytes, lengths,
+loader/runtime, toolchain, target, engine, descriptor bytes and revision.
+Recheck at launch. An installation binds those records to an isolated root
+and settings. Neither a copied 0030 path receipt nor a fabricated `nodeVersion`
+is evidence. A portable package receipt belongs to `artifact-01`, not M1 or
+this staged contract.
+
+## Storage, scheduling and cuts
+
+* Serialize root selection **across engines** before any DB creation. Under
+  exclusive ownership, bind `{engine,appId,revisionScheme,revisionId,schema}`
+  to a private empty root, durably claim initialization, then publish one
+  complete matching store. Kill before claim (empty), after claim (only that
+  exact owner identity may finish a provably intact partial initialization),
+  and after publication (cold reopen). Unknown files, ambiguous interruption,
+  Cargo/Node legacy state, unsupported schema or a mismatch in either
+  direction: `WRONG_STORE` before mutation, including on adoption/restore.
+  Race both engines from empty; one complete owner, one refusal. Reads on
+  absence never create a root, lock or DB. Fence legacy producers separately.
+* A mutation compares the exact stable active tuple (schema/kind, app,
+  coordinator, unique session, epoch, active status) **in the same transaction**,
+  plus revision, head, cursor, expected work, generation and private fence
+  where applicable. Authority changes compare the entire observed predecessor,
+  including version. Absent → first epoch 1; each new session increments
+  exactly once; release keeps the epoch. Idle and dead-active differ. Compare
+  epoch **and** session, never heartbeat age. Retain stable operation receipts;
+  resolve ambiguous commit by strong readback, never by guessing a new owner.
+  Late predecessor before takeover: retain that whole commit. After takeover:
+  its append, log, terminal and release all fail, even if a helper finishes.
+* Per-run sequence from 1 orders facts, never timestamps. Admission stores
+  the request, receipt, exact plan if any, private admitting tuple, cursor
+  and first activation together. Admission provenance is **not** request
+  identity, a physical attempt fence or execution authority. Work is one
+  exact locator: READY → ACTIVITY, CLAIMED/STARTED → RECOVERY, waiting
+  timer → TIMER with original due, otherwise none. Match app, revision, run,
+  head, continuation and target. Signal waits, terminals and uncertainty
+  consume no slot. A stale row cannot dispatch; a missing one cannot be
+  replaced by a history scan to authorize work.
+* Persist `scheduledAt=S` on entering a timer and `dueAt=S+delayMs` once.
+  At due−1, due, due+1 observe no fire, one eligible fire, one eligible fire
+  in separate trials. Only the exact waiting timer can commit
+  `{scheduledAt,dueAt,firedAt}` with `firedAt >= dueAt`. Replay never
+  resets time. Preserve [M1 timing and race controls](../timer-replay-01.md).
+* Append each terminal or wait consumption atomically with its evidence
+  links, output, updated head, cursor, receipt, work and hold change. On
+  success either install **one** immediate successor with selected bytes,
+  complete, honor a winning cancellation, or record [overflow](limits.md).
+  Failure adds no output. No plan recomputation or activity call on read.
+* Test `run` and queued `submit` with direct echo of `null` (mapper recipe
+  `nil`); `run` and queued `start` on a linear variant: echo workflow input
+  `"a"` at `first`, literal `null` at `second`, then the **first** output
+  at `third`. Require three starts, prefix `["a",null,"a"]`, final `"a"`.
+  Change second to `failed` then `protocol-failed` with
+  `{name:"Test",code:"bad",message:"no",details:{n:1}}`. Two starts,
+  prefix `["a"]`, exact error, failed second cursor, no third. Repeat on
+  reconciliation. A final timer or signal completes with no invocation.
+* Kill immediately before and after admission, claim, STARTED, release,
+  partial header/body, synced entry, terminal capture, payload staging,
+  outcome, timer fire, signal, cancel, reconciliation, takeover and release
+  of authority. For each compound transaction abort after each internal
+  event, reference, receipt, cursor, work and hold write: recover the
+  **old** prefix. After commit before reply recover the **entire new** one;
+  exact repeat cannot duplicate it. Fire plus next claim/start can share
+  a commit. A staged payload alone authorizes nothing. Cut recovery itself:
+  reopen at the actual epoch, take over explicitly if needed, finish only
+  unfinished recovery; never abandon a generation twice.
+* Contention beyond the bounded wait, full disk, sync failure or hot journal:
+  refuse unavailable reads/writes with `IO`; recover under exclusive matching
+  ownership. A precommit abort retains old, a confirmed commit new, an
+  indeterminate commit requires readback of one complete prefix before any
+  further decision. Missing/corrupt payload, locator or required hold:
+  `INTEGRITY`, no work or disclosure based on damaged state. Compare
+  independently with a stopped verified copy. No clock-based repair.
+
+Use [M1's three observations](../observations.md). For local trials export
+also the original request/decision and current projection separately, all
+signal decisions (including rejections), timed start and observed arrival,
+cancellation binding, abandonment/reconciliation linkage, append-only logs,
+group holds and authority/pause transitions. Record actual transaction
+boundaries. Supply bounded private chunks from the **same** read snapshot
+for large values; verify count, order, complete bytes and hashes. Don't
+truncate to fit the M1 reader. Reader transport extension and executable
+case inventory are [#494](https://github.com/wharfie/wharfie/issues/494).
