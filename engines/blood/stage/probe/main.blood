@@ -1,0 +1,62 @@
+namespace probe
+
+// Private consumer for #524. Never part of an operator or a release.
+priv fn report(r: stage.Request) -> codec.Value {
+    let fields: Vec<codec.Member> = [
+        codec.Member { key: "runId", value: .String(r.run_id.clone()) },
+        codec.Member { key: "planId", value: .String(r.plan_id.clone()) },
+        codec.Member { key: "definition", value: r.definition.clone() },
+        codec.Member { key: "binding", value: r.binding.clone() },
+        codec.Member { key: "stepId", value: .String(r.step_id.clone()) },
+        codec.Member { key: "activityId", value: .String(r.activity_id.clone()) },
+        codec.Member { key: "continuationId", value: .String(r.continuation_id.clone()) },
+        codec.Member { key: "invocationId", value: .String(r.invocation_id.clone()) },
+        codec.Member { key: "selected", value: r.selected.clone() }
+    ]
+    codec.Value.Object(move fields)
+}
+
+priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    if args.len() == 1 && args[0] == "inspect" {
+        let d = stage.inspect()?
+        std.sys.Stdio.write_out("${d.revision.id}\n")?
+        return
+    }
+    let s = stage.load()?
+    if args.len() == 1 && args[0] == "load" {
+        std.sys.Stdio.write_out("${s.revision_id}\n")?
+    } else if args.len() == 1 && args[0] == "recheck" {
+        std.sys.Stdio.write_out("ready\n")?
+        let gate = std.sys.Stdio.read_all_bytes(2)?
+        if gate.len() != 1 || gate[0] != 'G' { fail stage.Error { code: "USAGE" } }
+        let bytes = stage.recheck(s)?
+        std.sys.Stdio.write_out(codec.sha256_hex(bytes))?
+    } else if args.len() == 3 && args[0] == "request" {
+        let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+        let input = codec.decode(bytes) ?? fail stage.Error { code: "MAPPER" }
+        let r = stage.request(s, args[1], args[2], input)?
+        let out = codec.canonical(report(r)) ?? fail stage.Error { code: "INTEGRITY" }
+        std.sys.Stdio.write_out(out)?
+    } else { fail stage.Error { code: "USAGE" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    provide { stage.Files } {
+        try {
+            run(args)?
+            0u8
+        } catch {
+            stage.Error { code } => {
+                std.sys.Stdio.write_err_bytes("$code\n")?
+                match code {
+                    "DESCRIPTOR" | "USAGE" | "MAPPER" => 2u8
+                    "UNSUPPORTED" => 5u8
+                    "INTEGRITY" => 6u8
+                    _ => 1u8
+                }
+            }
+            _ => ?
+        }
+    }
+}

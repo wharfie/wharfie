@@ -1,0 +1,11 @@
+Package {
+    name: "stage"
+    deps: [Dep { name: "codec" }]
+    ffi: Ffi {
+        symbols: [
+            "wf_stage_env", "wf_stage_uid", "wf_stage_dir", "wf_stage_open",
+            "wf_stage_self", "wf_stage_stat", "wf_stage_read", "wf_stage_close"
+        ]
+        linux: Link { c_sources: ["bridge.c"] }
+    }
+}

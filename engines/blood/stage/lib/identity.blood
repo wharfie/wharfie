@@ -1,0 +1,200 @@
+namespace stage
+
+/// Keep the exact projection available for independent verification.
+pub struct Projection {
+    pub value: codec.Value
+    pub sha256: str
+    pub id: str
+}
+
+priv fn member(key: str, value: codec.Value) -> codec.Member {
+    codec.Member { key: key.clone(), value: value.clone() }
+}
+
+priv fn project(domain: str, prefix: str, value: codec.Value) -> Projection fails { Error } {
+    let digest = codec.identity(domain, prefix, value) ?? fail integrity()
+    Projection { value: value.clone(), sha256: digest.sha256.clone(), id: digest.id.clone() }
+}
+
+priv fn revision(v: codec.Value) -> Projection fails { Error } {
+    let fields: Vec<codec.Member> = [
+        member("kind", .String("portableRevision")),
+        member("schemaVersion", .Number(1.0)),
+        member("contract", field(v, "contract")?),
+        member("descriptorVersion", field(v, "descriptorVersion")?),
+        member("engine", field(v, "engine")?),
+        member("inputs", field(v, "inputs")?)
+    ]
+    project(string(v, "revisionScheme")?, "wrv1", .Object(move fields))?
+}
+
+pub struct Workflow {
+    pub plan: Projection
+    pub run: Projection
+    pub definition: codec.Value
+    pub count: u64
+}
+
+pub fn workflow(d: Declaration, workflow_id: str, name: str) -> Workflow fails { Error } {
+    if !valid_id(workflow_id) || !valid_id(name) { fail Error { code: "USAGE" } }
+    let definition = field(d.workflows, workflow_id) ?? fail Error { code: "USAGE" }
+    let plan: Vec<codec.Member> = [
+        member("kind", .String("workflowPlan")),
+        member("schemaVersion", .Number(1.0)),
+        member("appId", .String(d.app_id.clone())),
+        member("workflowId", .String(workflow_id.clone())),
+        member("revisionId", .String(d.revision.id.clone())),
+        member("definition", definition)
+    ]
+    let run: Vec<codec.Member> = [
+        member("appId", .String(d.app_id.clone())),
+        member("idempotencyKey", .String(name.clone()))
+    ]
+    let steps = field(definition, "steps")?
+    if steps is .Array(items) {
+        return Workflow {
+            plan: project("wharfie:workflow-plan:v1", "wfp", .Object(move plan))?,
+            run: project("wharfie:workflow-run:v1", "wfr", .Object(move run))?,
+            definition: move definition, count: items.len()
+        }
+    }
+    fail integrity()
+}
+
+priv fn step_at(w: Workflow, index: u64) -> codec.Value fails { Error } {
+    let steps = field(w.definition, "steps")?
+    if steps is .Array(items) {
+        if index < items.len() { return items[index].clone() }
+    }
+    fail integrity()
+}
+
+/// target is the timer for a positive delay, the invocation otherwise.
+pub struct Activation {
+    pub step_id: str
+    pub activity_id: str
+    pub delay_ms: u64
+    pub continuation: Projection
+    pub target: Projection
+    priv run_id: str
+}
+
+pub fn activate(w: Workflow, index: u64) -> Activation fails { Error } {
+    let step = step_at(w, index)?
+    let key = string(step, "id")?
+    let fields: Vec<codec.Member> = [
+        member("planId", .String(w.plan.id.clone())),
+        member("runId", .String(w.run.id.clone())),
+        member("stepIndex", .Number(index.to_f64())),
+        member("stepId", .String(key.clone()))
+    ]
+    let coordinates = codec.Value.Object(move fields)
+    let continuation = project("wharfie:workflow-continuation:v1", "wfc", coordinates)?
+    if string(step, "kind")? == "timer" {
+        return Activation {
+            step_id: move key, run_id: w.run.id.clone(), activity_id: "",
+            delay_ms: positive(step, "delayMs", SAFE)?, continuation: move continuation,
+            target: project("wharfie:workflow-timer:v1", "wft", coordinates)?
+        }
+    }
+    let activity = string(step, "activity")?
+    let invocation: Vec<codec.Member> = [
+        member("activityId", .String(activity.clone())),
+        member("continuationId", .String(continuation.id.clone())),
+        member("runId", .String(w.run.id.clone())),
+        member("stepIndex", .Number(index.to_f64())),
+        member("stepId", .String(key.clone()))
+    ]
+    Activation {
+        step_id: move key, run_id: w.run.id.clone(), activity_id: move activity,
+        delay_ms: 0, continuation: move continuation,
+        target: project("wharfie:workflow-invocation:v1", "wfi", .Object(move invocation))?
+    }
+}
+
+pub fn attempt(a: Activation, generation: u64) -> Projection fails { Error } {
+    if a.delay_ms != 0 || generation == 0 || generation > SAFE { fail integrity() }
+    let fields: Vec<codec.Member> = [
+        member("generation", .Number(generation.to_f64())),
+        member("invocationId", .String(a.target.id.clone())),
+        member("runId", .String(a.run_id.clone()))
+    ]
+    project("wharfie:execution-ledger-attempt:v10", "wla", .Object(move fields))?
+}
+
+pub struct Request {
+    pub plan_id: str
+    pub run_id: str
+    pub definition: codec.Value
+    pub step_id: str
+    pub activity_id: str
+    pub continuation_id: str
+    pub invocation_id: str
+    pub selected: codec.Value
+    pub binding: codec.Value
+}
+
+priv fn mapped(input: codec.Value) -> bool {
+    if input is .Object(fields) {
+        if fields.len() == 1 && fields[0].key == "path" {
+            if fields[0].value is .String(path) {
+                return path.len() > 0 && path.len() <= 4096 && path.byte(0) == '/' && !path.contains("\u{0}")
+            }
+        }
+    }
+    false
+}
+
+priv fn caller() -> codec.Value {
+    let fields: Vec<codec.Member> = [member("metadata", .Object([]))]
+    codec.Value.Object(move fields)
+}
+
+// Outputs are the already verified whole-value prefix for this run, in
+// ordinal order. The ledger must check their scope and rehash before use.
+pub fn select_input(w: Workflow, index: u64, input: codec.Value, outputs: Vec<codec.Value>) -> codec.Value fails { Error } {
+    if outputs.len() != index { fail integrity() }
+    let step = step_at(w, index)?
+    if string(step, "kind")? != "activity" { fail Error { code: "UNSUPPORTED" } }
+    let select = field(step, "input")?
+    match string(select, "kind")? {
+        "workflow-input" => return input.clone()
+        "literal" => return field(select, "value")?
+        "step-output" => {
+            let prior = string(select, "step")?
+            let steps = field(w.definition, "steps")?
+            if steps is .Array(items) {
+                for i in 0..index {
+                    if string(items[i], "id")? == prior { return outputs[i].clone() }
+                }
+            }
+        }
+        _ => fail integrity()
+    }
+    fail integrity()
+}
+
+/// Only a verified Stage can supply an admission. The immutable comparison
+/// is separate from both the app/name run key and the selected activity input.
+pub fn request(s: Stage, workflow_id: str, name: str, input: codec.Value) -> Request fails { Error } {
+    let w = workflow(s.declaration, workflow_id, name)?
+    if !mapped(input) { fail Error { code: "MAPPER" } }
+    let first = activate(w, 0)?
+    let selected = select_input(w, 0, input, [])?
+    let envelope: Vec<codec.Member> = [member("caller", caller()), member("input", selected)]
+    let bytes = codec.canonical(.Object(move envelope)) ?? fail invalid()
+    if bytes.len() > 983040 { fail invalid() }
+    let binding: Vec<codec.Member> = [
+        member("revisionId", .String(s.revision_id.clone())),
+        member("planId", .String(w.plan.id.clone())),
+        member("workflowId", .String(workflow_id.clone())),
+        member("input", input),
+        member("caller", caller())
+    ]
+    Request {
+        plan_id: w.plan.id.clone(), run_id: w.run.id.clone(), definition: w.definition.clone(),
+        step_id: first.step_id.clone(), activity_id: first.activity_id.clone(),
+        continuation_id: first.continuation.id.clone(), invocation_id: first.target.id.clone(),
+        selected: move selected, binding: .Object(move binding)
+    }
+}
