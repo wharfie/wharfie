@@ -74,7 +74,7 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
         let _ = ledger.abandon(store, app, start, now)?
         return
     }
-    if !ledger.launch(store, app, start, mut h)? { fail bad() }
+    if !permission(store, app, start, mut h, mode)? { fail bad() }
     let report = guard.collect(mut h)
     pause(mode, "reported")?
     if mode == "stale" {
@@ -118,8 +118,9 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         let owner = ledger.acquire_worker(store, app, token, epoch, now)?
         std.sys.Stdio.write_out("${owner.state} ${owner.epoch}\n")?
         if owner.state == "DRAINING" {
+            // Validate the returned capability directly. A separate finish
+            // call keeps this fault probe to exactly one COMMIT.
             if ledger.poll_work(store, app, owner)?.kind != "DRAINING" { fail bad() }
-            ledger.finish_drain(store, app, owner)?
         }
     } else if mode == "drain" {
         ledger.request_drain(store, app, token, now)?

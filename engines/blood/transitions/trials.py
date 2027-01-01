@@ -14,6 +14,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ledger"))
 from trials import CONTRACT, DB, ENGINE, PIN, check_bundle, digest, encode, ids, lock, private
+from holds import fault, instrument
 
 S = 1700000000000
 D = S + 2000
@@ -76,6 +77,11 @@ class Case:
     def call(self, mode, arg=S, *, error=None):
         p = subprocess.run([self.engine, mode, str(arg)], env=self.env, capture_output=True, timeout=LIMIT)
         return checked(mode, p, p.stdout, p.stderr, error)
+
+    def command(self, root, mode, *, arg):
+        # The #526 test-only linker wrapper consumes this argv and environment.
+        assert root == self.root
+        return [self.engine, mode, str(arg)], self.env
 
     def rows(self, sql):
         with closing(sqlite3.connect(f"file:{self.db}?mode=ro&immutable=1", uri=True)) as db:
@@ -309,6 +315,183 @@ def terminal(c, variant):
         assert (c.witness / "wire").stat().st_size > 5 * 1048576
 
 
+def commit_race(c, trial):
+    # The original operation pauses *after* SQLite COMMIT or ROLLBACK has
+    # completed but before the status reaches Blood. A peer acts in the gap.
+    if trial == "late-drain":
+        c.ready()
+        with c.paused("started") as resume:
+            resume(kill=True)
+        c.call("drain", 2)
+        with fault(c, c.root, "lost-pause", "replace", arg=S) as (p, expect):
+            expect(b"L")
+            assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 3"
+            c.call("drain", 3)
+            assert checked(trial, p, *p.communicate(b"G", timeout=LIMIT)) == "DRAINING 3"
+            # Readback and a second snapshot using the recovered capability.
+            expect(b"SIASIA")
+        c.call("finish")
+        assert c.call("inspect") == "UNCERTAIN 4 IDLE 3"
+        assert c.rows("SELECT count(*) FROM events WHERE kind='ABANDONED'") == [(1,)]
+        return
+    c.waiting()
+    before = c.db.read_bytes()
+    with fault(c, c.root, trial, "fire", arg=D) as (p, expect):
+        if trial == "lost-pause":
+            expect(b"L")
+            # The fire's event still proves this writer's commit after a
+            # replacement and a terminal commit at a strictly later head.
+            assert c.call("replace", D) == "ACTIVE 3"
+            assert c.call("run", D) == "COMPLETED 8"
+            checked(trial, p, *p.communicate(b"G", timeout=LIMIT))
+            expect(b"SIA")
+        elif trial == "lost-read-error":
+            checked(trial, p, *p.communicate(timeout=LIMIT), "IO")
+            expect(b"LSE")
+        else:
+            expect(b"V")
+            assert c.db.read_bytes() == before
+            c.call("fire", D)  # identical clock, epoch, session, head and body
+            checked(trial, p, *p.communicate(b"G", timeout=LIMIT), "IO")
+            if trial == "blind-veto":
+                expect(b"SIA")
+    assert c.rows("SELECT count(*) FROM events WHERE kind='TIMER_FIRED'") == [(1,)]
+    assert c.rows("SELECT fired FROM timers") == [(D,)]
+
+
+def damage(c, changes):
+    # Each mutation has its own quiescent private DB copy. Never open the
+    # original through a writable Python connection or consult guard scratch.
+    for name, sql, args in changes:
+        root = private(c.base / name)
+        db = root / DB
+        shutil.copyfile(c.db, db)
+        db.chmod(0o600)
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute(sql, args).rowcount == 1, name
+            conn.commit()
+        image = db.read_bytes()
+        assert image != c.db.read_bytes(), name
+        c.env["WHARFIE_DATA_ROOT"] = str(root)
+        try:
+            c.reader(error="INTEGRITY")
+            for mode in ("show", "output", "replace"):
+                c.call(mode, error="INTEGRITY")
+            assert db.read_bytes() == image and list(root.iterdir()) == [db], name
+        finally:
+            c.env["WHARFIE_DATA_ROOT"] = str(c.root)
+
+
+def start_damage(c):
+    [(raw,)] = c.rows("SELECT start FROM attempts WHERE rowid=1")
+    altered = encode(dict(json.loads(raw), input=None))
+    return [("missing-start", "UPDATE attempts SET start=NULL WHERE rowid=1", ()),
+            ("changed-start", "UPDATE attempts SET start=? WHERE rowid=1", (altered,))]
+
+
+def corruption(c):
+    c.ready()
+    with c.paused("started") as resume:
+        damage(c, [("early-" + name, sql, args) for name, sql, args in start_damage(c)])
+        assert resume() == "WAITING 4"
+    c.call("fire", D)
+    assert c.call("run", D) == "COMPLETED 8"
+    [(raw, exit_info)] = c.rows("SELECT transcript,exit FROM settlements WHERE rowid=1")
+    end = 4 + int.from_bytes(raw[:4], "big")
+    terminal = json.loads(raw[end + 4:])
+    changed = encode(dict(terminal, result=None)).encode()
+    damaged = raw[:end] + len(changed).to_bytes(4, "big") + changed
+    # Even when the attacker's changed blob agrees with the updated digest
+    # columns, the terminal must still match both the sealed event and output.
+    forged = (damaged, digest(damaged), digest(changed), digest(b"[" + changed + b"]"))
+    damage(c, start_damage(c) + [
+        ("missing-output", "DELETE FROM outputs WHERE ordinal=0", ()),
+        ("changed-output", "UPDATE outputs SET value='null',digest=? WHERE ordinal=0", (digest(b"null"),)),
+        ("missing-protocol", "UPDATE settlements SET transcript=? WHERE rowid=1", (raw[:end],)),
+        ("changed-protocol", "UPDATE settlements SET transcript=? WHERE rowid=1", (damaged,)),
+        ("changed-settlement", "UPDATE settlements SET transcript=?,raw_digest=?,terminal_digest=?,frames_digest=? WHERE rowid=1", forged),
+        ("missing-exit", "UPDATE settlements SET exit=NULL WHERE rowid=1", ()),
+        ("changed-exit", "UPDATE settlements SET exit=? WHERE rowid=1", (encode(dict(json.loads(exit_info), leaderExitCode=1)),)),
+        ("missing-eof", "UPDATE settlements SET exit=? WHERE rowid=1", (encode(dict(json.loads(exit_info), stdoutEnded=False)),)),
+        ("changed-generation", "UPDATE invocations SET generation=2 WHERE ordinal=0", ()),
+        ("changed-selection", "UPDATE invocations SET input='null',digest=? WHERE ordinal=2", (digest(b"null"),)),
+        ("wrong-attempt", "UPDATE attempts SET attempt=(SELECT attempt FROM attempts WHERE rowid=2) WHERE rowid=1", ()),
+        ("wrong-cursor", "UPDATE cursors SET continuation=(SELECT continuation FROM timers)", ()),
+        ("consumed-id", "UPDATE timers SET timer='wft_'||substr(continuation,5)", ()),
+        ("consumed-due", "UPDATE timers SET due=due+1", ()),
+        ("consumed-fire", "UPDATE timers SET fired=NULL", ()),
+        ("missing-timer", "DELETE FROM timers", ()),
+        ("reordered", "UPDATE events SET rowid=12 WHERE seq=2", ()),
+        ("wrong-ordinal", "UPDATE events SET txn=txn-1 WHERE seq=6", ()),
+        ("wrong-fence", "UPDATE attempts SET fence=fence_digest WHERE rowid=2", ()),
+        ("orphan-attempt", "INSERT INTO attempts SELECT run,'orphan',attempt,generation,epoch,fence,fence_digest,status,start,start_digest FROM attempts WHERE rowid=1", ()),
+        ("orphan-output", "INSERT INTO outputs SELECT 'orphan',step,ordinal,value,digest FROM outputs WHERE ordinal=0", ()),
+        ("extra-work", "INSERT INTO work SELECT run,app,revision,1,'x','ACTIVITY','y',NULL FROM runs", ()),
+        ("old-session", "UPDATE receipts SET session=(SELECT session FROM authority)", ()),
+        ("receipt-nonce", "UPDATE receipts SET admission_id=session", ()),
+    ])
+    assert c.snapshot()["head"] == 8
+
+
+def proof(c):
+    c.waiting()
+    a = c.snapshot()["attempts"][0]
+    target = [ids(c.spec)[2], a["invocationId"], a["attemptId"], "1"]
+    raw = (c.witness / "wire").read_bytes()
+    image = c.db.read_bytes()
+    assert c.reader(*target, data=raw) == "verified"
+    c.reader(*target[:-1], "2", data=raw, error="NOT_FOUND")
+    c.reader(*target, data=raw[:-1], error="INTEGRITY")
+    assert image == c.db.read_bytes()
+    twin = Case(private(c.base / "twin"), path=c.path)
+    twin.waiting()
+    other = twin.snapshot()["attempts"][0]
+    assert a["attemptId"] == other["attemptId"] and a["fenceDigest"] != other["fenceDigest"]
+    unchanged = twin.db.read_bytes()
+    twin.reader(*target, data=raw, error="foreign-attempt")
+    assert twin.db.read_bytes() == unchanged
+    lost = Case(private(c.base / "lost"))
+    lost.ready()
+    lost.call("abandon")
+    assert lost.call("inspect") == "UNCERTAIN 4 ACTIVE 2"
+    unchanged = lost.db.read_bytes()
+    lost.reader(*target, data=raw, error="foreign-attempt")
+    assert lost.db.read_bytes() == unchanged
+
+
+def ownership(c):
+    guard = private(c.root / "guard")
+    c.reader(error="WRONG_STORE")
+    c.call("admit", encode(dict(path=str(c.path))), error="WRONG_STORE")
+    assert list(c.root.iterdir()) == [guard]
+    guard.rmdir()
+    c.ready()
+    (c.root / "guard").symlink_to(c.witness)
+    c.call("replace", error="WRONG_STORE")
+    (c.root / "guard").unlink()
+    with c.paused("prepared") as resume:
+        handler = c.engine.with_name("handler")
+        saved = c.base / "saved"
+        handler.rename(saved)
+        shutil.copyfile(saved, handler)
+        handler.chmod(0o500)
+        resume("INTEGRITY")
+        saved.replace(handler)
+    assert c.call("inspect") == "READY 1 ACTIVE 2"
+    assert not (c.witness / "init").read_bytes()
+
+
+def withhold(c):
+    c.ready()
+    assert c.call("withhold-exit") == "UNCERTAIN 4"
+    assert (c.witness / "synced").read_bytes() == b"\1"
+    raw = (c.witness / "wire").read_bytes()
+    assert json.loads(raw[8 + int.from_bytes(raw[:4], "big"):])["type"] == "completed"
+    run = c.snapshot()
+    assert not run["outputs"] and run["attempts"][0]["settlement"] is None
+    assert run["events"][-1]["type"] == "ABANDONED" and run["events"][-1]["body"]["started"]
+
+
 def exercise(name, test, *args, variant="handler", engine=ENGINE):
     with TemporaryDirectory() as root:
         test(Case(Path(root), variant, engine), *args)
@@ -325,3 +508,11 @@ if __name__ == "__main__":
     exercise("both writer orderings at original due", late_fire)
     for variant in ("failed", "protocol-failed", "effect-request-failed", "logs"):
         exercise(variant, terminal, variant, variant=variant)
+    exercise("guard membership and changed prepared image", ownership)
+    exercise("withheld group confirmation", withhold, engine=ENGINE.with_name("observer"))
+    exercise("separate verifier and foreign fences", proof)
+    exercise("isolated prefix, retained evidence and projection damage", corruption)
+    with TemporaryDirectory() as directory:
+        wrapped = instrument(Path(directory))
+        for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain"):
+            exercise("ambiguous commit: " + trial, commit_race, trial, engine=wrapped)

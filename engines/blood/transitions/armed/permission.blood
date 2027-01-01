@@ -1,0 +1,8 @@
+namespace controls
+
+// Same release fence with the guard's real withheld-exit observation.
+priv fn permission(store: ledger.Store, app: stage.Stage, start: ledger.Ticket, mut h: guard.Handle, mode: str) -> bool needs { guard.Os, ledger.Os, ledger.Sql, stage.Files } fails { ledger.Error } {
+    if mode != "withhold-exit" { return ledger.launch(store, app, start, mut h)? }
+    if !ledger.launch_armed(store, app, start, mut h, mode)? { return false }
+    guard.await_cut(h)
+}

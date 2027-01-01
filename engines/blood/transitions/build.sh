@@ -35,6 +35,7 @@ done
 
 # Only the isolated verifier/reader includes these two additions.
 cp -R "$unit" "$root/offline"
+rm "$root/offline/probe/permission.blood"
 cd "$source_root"
 git archive HEAD:engines/blood/transitions/reader-stage | tar -x -C "$root/offline/stage"
 git archive HEAD:engines/blood/transitions/reader | tar -x -C "$root/offline/lib"
@@ -42,3 +43,13 @@ git archive HEAD:engines/blood/transitions/offline | tar -x -C "$root/offline/pr
 cd "$root/offline/probe"
 bash "$tools/build.sh" "$root" controls.main "$root/reader"
 sha256sum "$root/reader"
+
+# Exercise the separate armed build without adding controls to the plain one.
+cd "$source_root"
+cp -R "$unit" "$root/armed"
+git archive HEAD:engines/blood/guard/observe | tar -x -C "$root/armed/guard"
+git archive HEAD:engines/blood/transitions/observe | tar -x -C "$root/armed/lib"
+git archive HEAD:engines/blood/transitions/armed | tar -x -C "$root/armed/probe"
+cd "$root/armed/probe"
+bash "$tools/build.sh" "$root" controls.main "$root/observer"
+sha256sum "$root/observer"
