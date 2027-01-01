@@ -116,8 +116,8 @@ def handoff(host, machine, save):
     # Local operator metadata is deliberately separate from the trial.
     return dict(mode=host.mode, client=str(builder), mi=str(mi), repo=str(host.repo),
                 HOME=str(host.directory), MI_HOME=str(host.store), pairedHome=str(host.paired),
-                 TMPDIR=str(private(host.directory / 'tmp')), approvalDigest=state['grant'],
-                 host=plan['name'], WHARFIE_BUILDER_TIMING='1', deadline=lease['deadline'],
+                TMPDIR=str(private(host.directory / 'tmp')), approvalDigest=state['grant'],
+                host=plan['name'], WHARFIE_BUILDER_TIMING='1', deadline=lease['deadline'],
                 evidence=str(root), qualification=str(root / 'qualification.json'),
                 header=str(root / 'header.json'), state=str(directory(root / 'state')),
                 worker=str(directory(root / 'worker')))

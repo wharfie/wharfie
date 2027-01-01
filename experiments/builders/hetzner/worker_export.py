@@ -9,8 +9,8 @@ from dispatch import decode, encode, job_path, private
 from worker import OUTCOMES, regular, require, sha
 
 
-MAX_JOBS = 512  # 404 measured edits plus proofs, failures and fences
 MAX_UPLOADS = 128
+MAX_JOBS = 2 * MAX_UPLOADS  # Include control-only fences when reconciling a failed run.
 MAX_BYTES = 5 << 20
 POINTS = {
     'admit': set('admit validated reserved admitted'.split()),
