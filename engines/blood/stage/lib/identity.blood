@@ -77,6 +77,10 @@ pub struct Activation {
     pub continuation: Projection
     pub target: Projection
     priv run_id: str
+    // A caller can edit the exported projections. Only an activity gets
+    // an invocation here, tied to this run and its original continuation.
+    priv invocation_id: str
+    priv continuation_id: str
 }
 
 pub fn activate(w: Workflow, index: u64) -> Activation fails { Error } {
@@ -93,7 +97,8 @@ pub fn activate(w: Workflow, index: u64) -> Activation fails { Error } {
     if string(step, "kind")? == "timer" {
         return Activation {
             step_id: move key, run_id: w.run.id.clone(), activity_id: "",
-            delay_ms: positive(step, "delayMs", SAFE)?, continuation: move continuation,
+            delay_ms: positive(step, "delayMs", SAFE)?, invocation_id: "",
+            continuation_id: continuation.id.clone(), continuation: move continuation,
             target: project("wharfie:workflow-timer:v1", "wft", coordinates)?
         }
     }
@@ -105,18 +110,28 @@ pub fn activate(w: Workflow, index: u64) -> Activation fails { Error } {
         member("stepIndex", .Number(index.to_f64())),
         member("stepId", .String(key.clone()))
     ]
+    let target = project("wharfie:workflow-invocation:v1", "wfi", .Object(move invocation))?
     Activation {
         step_id: move key, run_id: w.run.id.clone(), activity_id: move activity,
-        delay_ms: 0, continuation: move continuation,
-        target: project("wharfie:workflow-invocation:v1", "wfi", .Object(move invocation))?
+        delay_ms: 0, continuation_id: continuation.id.clone(), continuation: move continuation,
+        invocation_id: target.id.clone(), target: move target
     }
 }
 
+priv fn check_projection(p: Projection, domain: str, prefix: str, expected: str) fails { Error } {
+    let digest = codec.identity(domain, prefix, p.value) ?? fail integrity()
+    if p.id != expected || digest.id != expected || digest.sha256 != p.sha256 { fail integrity() }
+}
+
 pub fn attempt(a: Activation, generation: u64) -> Projection fails { Error } {
-    if a.delay_ms != 0 || generation == 0 || generation > SAFE { fail integrity() }
+    if a.invocation_id.is_empty() || a.delay_ms != 0 || generation == 0 || generation > SAFE { fail integrity() }
+    check_projection(a.continuation, "wharfie:workflow-continuation:v1", "wfc", a.continuation_id)?
+    check_projection(a.target, "wharfie:workflow-invocation:v1", "wfi", a.invocation_id)?
+    if string(a.target.value, "stepId")? != a.step_id ||
+        string(a.target.value, "activityId")? != a.activity_id { fail integrity() }
     let fields: Vec<codec.Member> = [
         member("generation", .Number(generation.to_f64())),
-        member("invocationId", .String(a.target.id.clone())),
+        member("invocationId", .String(a.invocation_id.clone())),
         member("runId", .String(a.run_id.clone()))
     ]
     project("wharfie:execution-ledger-attempt:v10", "wla", .Object(move fields))?

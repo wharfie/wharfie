@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
@@ -13,11 +14,12 @@ from unittest.mock import patch
 from boundaries import admission
 from contract import Violation
 from processes import EntryAudit, until
-from recovery import finish_app, fire_cut, guard, held, prepared_exit
+from recovery import delayed_reporter, finish_app, fire_cut, guard, held, interrupted_drain, prepared_exit
 from roots import race
 from run import paired, peer
 from schedules import Transcripts, check_samples, cleanup, dispatch, first_worker, success, watch_wait
 from trial import create, fresh
+from wire import hostile, variant
 
 
 class Cuts(unittest.TestCase):
@@ -72,9 +74,10 @@ class Cuts(unittest.TestCase):
             finish_app(t, app, files)
             raw = t.history.physical(t.observer, [0])
             fd = files.match(app, raw, retained="guard-evidence")
-            # The peer's valid transcript is not a separate exit receipt.
+            # Keep the original transcript but remove only its exit receipt.
+            (t.root / "positive.exit").unlink()
             with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
-                files.rust_exit(app)
+                files.exit_facts(app, fd, raw)
             # Exercise the cleanup predicate on this isolated guard output.
             # A rename hides the original name, not the live inode.
             original = Path(os.readlink(f"/proc/self/fd/{fd}"))
@@ -83,6 +86,15 @@ class Cuts(unittest.TestCase):
                 cleanup(t, fd, files.scratch, until())
             create(t.root / "settlement.frames", raw)
             renamed.unlink()
+            # The link count alone cannot establish a complete observation.
+            # Model an unlink whose return stop is still outstanding.
+            t.build.release = True
+            t.observer.io_stops[pid := os.getpid()] = lambda _: None
+            with self.assertRaisesRegex(Violation, "^release-cleanup$"), \
+                    patch.object(t.history, "timer", dict(dueAtUnixMs=9_000_000_000_000)):
+                cleanup(t, fd, files.scratch, time.monotonic()+.02)
+            del t.observer.io_stops[pid]
+            t.build.release = False
             cleanup(t, fd, files.scratch, until())
             # A missing original path cannot vindicate a live directory.
             directory = os.open(t.root, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -101,6 +113,48 @@ class Cuts(unittest.TestCase):
                     with fresh(cfg, "guard-01", trial) as t:
                         guard(t)
                 self.assertEqual(caught.exception.replay["actions"][-2:], ["kill-reap", "remove-gate"])
+
+    def test_guard_facts_and_live_settlement(self):
+        for fault, trial, rule in [("none", "owner-exit-unconfirmed", None),
+                                   ("none", "live-exit-unconfirmed", None),
+                                   ("drop-exit", "owner-finish", "guard-exit-evidence"),
+                                   ("early-abandon", "live-exit-unconfirmed", "live-before-stop")]:
+            with self.subTest(fault=fault, trial=trial), peer(options, fault) as cfg:
+                if rule:
+                    with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                        with fresh(cfg, "guard-01", trial) as t:
+                            guard(t)
+                else:
+                    with fresh(cfg, "guard-01", trial) as t:
+                        guard(t)
+
+    def test_unchanged_replay_and_no_private_release_copy(self):
+        for fault, rule in [("release-copy", "release-capture"), ("replay-file", "deleted-replay")]:
+            with self.subTest(fault=fault), peer(options, fault) as cfg:
+                cfg.release = fault == "release-copy"
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
+                    with fresh(cfg, "timer-replay-01", "before" if cfg.release else "due") as t:
+                        success(t)
+
+    def test_losing_reporter_must_wait_and_stale_drainer_cannot_signal(self):
+        with peer(options, "early-stale") as cfg, self.assertRaisesRegex(Violation, "^stale-supervision$"):
+            with fresh(cfg, "stale-owner-01", "delayed-reporter") as t:
+                delayed_reporter(t)
+        with peer(options, "signal-on-refusal") as cfg, self.assertRaisesRegex(Violation, "^stale-signal$"):
+            with fresh(cfg, "drain-01", "interrupted") as t:
+                interrupted_drain(t)
+
+    def test_ordinary_storage_is_checked_beyond_the_public_observation(self):
+        # Both writers change a normal snapshot. Only one leaves an
+        # unexported effect record. Both guards write separate exit facts.
+        name = "effect-request"
+        with peer(options, "unique-transactions") as cfg, tempfile.TemporaryDirectory() as directory:
+            with fresh(variant(cfg, Path(directory), name), "wire-01", name) as t:
+                hostile(t)
+        with peer(options, "stored-effect") as cfg, tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(Violation, "^effect-record$"):
+                with fresh(variant(cfg, Path(directory), name), "wire-01", name) as t:
+                    hostile(t)
 
     def test_early_real_fire_hidden_behind_timely_hit(self):
         with peer(options, "early-fire") as cfg:
@@ -150,11 +204,14 @@ class Cuts(unittest.TestCase):
     def test_same_verify_fence_in_two_successful_stores(self):
         # All physical starts and persisted facts match within each store.
         # Only verify reuses a token; the three capture fences are fresh.
-        completed = []
-        with peer(options, "reuse-verify-fence") as cfg:
-            with self.assertRaisesRegex(Violation, "^proof-distinct-fences$"):
-                paired(cfg, lambda row: completed.append(row["trial"]))
-        self.assertEqual(completed, ["before", "after", "after-entry"])
+        for release in (False, True):
+            completed = []
+            with self.subTest(release=release), peer(options, "release-reused-fence" if release
+                                                     else "reuse-verify-fence") as cfg:
+                cfg.release = release
+                with self.assertRaisesRegex(Violation, "^proof-distinct-fences$"):
+                    paired(cfg, lambda row: completed.append(row["trial"]))
+            self.assertEqual(completed, ["before", "after", "after-entry"])
 
     def test_takeover_first_includes_the_pause_and_dispatch(self):
         for combined in (False, True):

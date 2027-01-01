@@ -6,7 +6,7 @@ import time
 
 from boundaries import replace
 from contract import SCHEDULES, TRIALS, WATCHDOG, canonical, require, same
-from processes import until, wall
+from processes import EntryAudit, until, wall
 from schedules import Transcripts, blocked, waiting
 from trial import HISTORY, NEGATIVE, auth, contents, fresh
 
@@ -209,11 +209,9 @@ def finish_app(t, app, files=None):
     t.interruption = "guard-finished"
     raw = t.history.physical(t.observer, [0])
     if files is not None:
-        files.match(app, raw, retained="guard-evidence")
-        separate = t.build.schema == "rust-portable-1"
-        if separate:
-            files.rust_exit(app)
-        t.note("guard-evidence", transcript=True, separateExitFacts=separate)
+        source = files.match(app, raw, retained="guard-evidence")
+        files.exit_facts(app, source, raw)
+        t.note("guard-evidence", transcript=True, separateExitFacts=True)
     for child in t.observer.helpers:
         require(t.observer.exits.get(child.pid) == 0 and
                 t.observer.exit_times[child.pid] <= t.observer.exit_times[app.pid], "helper-exit")
@@ -226,8 +224,24 @@ def guard(t):
     live = t.trial.startswith("live-")
     stuck = helper and not withheld
     retained = not live and not stuck
+    stopped = False
+
+    def before_exit(pid, number, args):
+        # The command is still running at the guard's exit_group syscall.
+        # Only the external judge can see this pause. An early ABANDONED
+        # remains observable even if the worker then waits for a real reap.
+        nonlocal stopped
+        if t.observer.apps and pid == t.observer.apps[0].parent:
+            require(not stopped and not t.observer.reading, "reporter-stop")
+            same(t.snapshot(), started, "live-before-stop")
+            stopped = True
+
     with (closing(Transcripts(t)) if retained else nullcontext()) as files:
-        worker, app = held(t, ["withhold-exit"] if withheld else [], helper=helper, audit=files)
+        audit = EntryAudit((231,), before_exit) if live else files
+        started = None
+        worker, app = held(t, ["withhold-exit"] if withheld else [], helper=helper, audit=audit)
+        if live:
+            started = t.stable(held=True)
         if withheld:
             t.hit(worker)
             t.mark("withhold-exit")
@@ -242,6 +256,7 @@ def guard(t):
             t.mark("confirm-exit")
         else:
             finish_app(t, app, files)
+    require(not live or stopped, "reporter-stop")
     if not live:
         t.inspect(killed=stuck)
         t.mark("inspect-abandoned")
@@ -261,6 +276,8 @@ def delayed_reporter(t):
     require(old.proc.returncode is None, "stale-owner-alive")
     finish_app(t, app)
     t.stop(old, 4, "STALE_EPOCH")
+    require(t.observer.exit_times[app.parent] <= t.observer.exit_times[old.proc.pid],
+            "stale-supervision")
     t.mark("stale-exit")
     watch_blocked(t, successor)
 

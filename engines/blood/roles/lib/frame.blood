@@ -1,0 +1,78 @@
+namespace roles
+
+// The mapper gets every suffix, including malformed input. Only a successful
+// reply is compared to the original bytes, without decoding or repairing argv.
+priv fn reply(body: [u8], first: u64) -> codec.Value needs { Os } fails { stage.Error } {
+    let envelope = codec.decode(body) ?? fail invalid()
+    if envelope is .Object(fields) {
+        if fields.len() != 2 || argc() != first + 1 { fail invalid() }
+        let input: codec.Value = .Null
+        for i in 0..fields.len() {
+            match fields[i].key {
+                "processVersion" => {
+                    if fields[i].value is .Number(n) {
+                        if n != 1.0 { fail invalid() }
+                    } else { fail invalid() }
+                }
+                "input" => { input = fields[i].value.clone() }
+                _ => fail invalid()
+            }
+        }
+        // codec.decode has already rejected duplicate decoded keys.
+        if input is .Object(entries) {
+            if entries.len() != 1 || entries[0].key != "path" { fail invalid() }
+            if entries[0].value is .String(path) {
+                if path.len() > 0 && path.len() <= 4096 && path.byte(0) == '/' &&
+                    !path.contains("\u{0}") && Os.equal(first, path) == 1 { return input }
+            }
+        }
+    }
+    fail invalid()
+}
+
+@derive(Copy, Eq)
+priv enum Part { Header, Body, End }
+
+priv struct Frame {
+    part: Part
+    data: Vec<u8>
+    used: u64
+    input: codec.Value
+    eof: bool
+}
+
+priv fn frame() -> Frame {
+    Frame { part: .Header, data: [0, 0, 0, 0], used: 0, input: .Null, eof: false }
+}
+
+// One bounded nonblocking read per turn. Even a continuous stream returns
+// to the original clock and child checks. End requires a positive-size EOF.
+priv fn receive(fd: i32, first: u64, mut f: Frame) -> bool needs { Os } fails { stage.Error } {
+    if f.eof { return false }
+    let offset = f.used
+    let n = Os.read(fd, mut f.data, offset)
+    if n == AGAIN || n == EINTR { return false }
+    if n < 0 { fail io() }
+    if n == 0 {
+        f.eof = true
+        if f.part != .End { fail invalid() }
+        return true
+    }
+    if f.part == .End { fail invalid() }
+    f.used += n.to_u64()
+    if f.used == f.data.len() {
+        if f.part == .Header {
+            let size: u64 = 0
+            for i in 0..4 { size = size * 256 + f.data[i].to_u64() }
+            if size == 0 || size > codec.MAX_BYTES { fail invalid() }
+            f.data = Vec.filled(size, 0)
+            f.part = .Body
+        } else {
+            f.input = reply(f.data, first)?
+            f.data = [0]
+            f.part = .End
+        }
+        f.used = 0
+    }
+    true
+}

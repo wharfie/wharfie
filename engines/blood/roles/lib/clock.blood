@@ -1,0 +1,76 @@
+namespace roles
+
+priv fn now() -> i64 needs { Os } fails { stage.Error } {
+    let t = Os.ns(1)
+    if t < 0 { fail io() }
+    t
+}
+
+// Until this token the mapper cannot exec. In particular the operator
+// will already have closed its copies of the output and exec-status writers.
+priv fn released(gate: i32, preparation: i64) -> bool needs { Os } {
+    let byte: Vec<u8> = [0]
+    loop {
+        let n = Os.read(gate, mut byte, 0)
+        let t = Os.ns(1)
+        if t < 0 || t >= preparation { return false }
+        if n == 1 { return byte[0] == 'G' }
+        if n != AGAIN && n != EINTR { return false }
+        let _ = Os.sleep_us(1000)
+    }
+}
+
+// A trusted sibling timestamps CLOEXEC independently of the submitter.
+// Never timestamp before exec (slow setup would shorten the deadline) or
+// on return to the operator (a stopped operator would extend it). No app
+// code and no access to the mapper's stdin/stdout or operator channels.
+priv fn timestamp(ack: i32, gate: i32, stamp: i32, preparation: i64) -> i32 needs { Os } {
+    if Os.dup(ack, 0) != 0 || Os.dup(stamp, 1) != 1 || Os.dup(gate, 2) != 2 ||
+        Os.mark(3, std.u32.MAX, 0) != 0 || Os.write(2, "G") != 1 { return 1 }
+    let byte: Vec<u8> = [0]
+    loop {
+        let n = Os.read(0, mut byte, 0)
+        let t = Os.ns(1)
+        if t <= 0 || t >= preparation { return 1 }
+        if n == 0 {
+            let record = std.bytes.Bytes.new()
+            record.push_u64_be(t.to_u64())
+            if Os.write(1, record) != 8 { return 1 }
+            return 0
+        }
+        // Any byte means setup/exec failed; it never starts a mapper clock.
+        if n != AGAIN && n != EINTR { return 1 }
+        let _ = Os.sleep_us(1000)
+    }
+}
+
+priv fn launched(ack: i32, gate: i32, stamp: Pipe, preparation: i64) -> i64 needs { Os } fails { stage.Error } {
+    let clock = Os.fork()
+    if clock < 0 { fail io() }
+    if clock == 0 {
+        Os.quit(timestamp(ack, gate, stamp.writer, preparation))
+        fail io()
+    }
+    loop {
+        let status: i32 = 0
+        let seen = Os.wait(clock, mut status, 1)
+        if seen == clock {
+            if status != 0 { fail io() }
+            break
+        }
+        if seen != 0 && seen != -4 { fail io() }
+        let t = Os.ns(1)
+        if t < 0 || t >= preparation {
+            // finish() also collects any outstanding trusted child.
+            let _ = Os.signal(clock, 9)
+            fail io()
+        }
+        let _ = Os.sleep_us(1000)
+    }
+    let bytes: Vec<u8> = Vec.filled(8, 0)
+    if Os.read(stamp.reader, mut bytes, 0) != 8 || bytes[0] >= 128 { fail io() }
+    let at: i64 = 0
+    for i in 0..8 { at = at * 256 + bytes[i].to_i64() }
+    if at <= 0 || at > now()? || at >= preparation { fail io() }
+    at
+}

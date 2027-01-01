@@ -11,7 +11,8 @@ import time
 from contract import (HERE, IDs, MANIFEST, MIB, SCHEDULES, WATCHDOG, canonical, decoded,
                       integer, measured, read, require, same, schedule, sha)
 from oracle import History, document, public
-from processes import Command, Observer, SETTING, compose, guard_signals, launch_audit, until
+from processes import (Command, EntryAudit, Observer, SETTING, SIGNAL_CALLS, compose, guard_signals,
+                       launch_audit, signal_target, until)
 
 HISTORY = MANIFEST["history"]
 NEGATIVE = MANIFEST["negative"]["history"]
@@ -172,6 +173,18 @@ class Trial:
         return header, data
 
     def command(self, op, *, epoch=None, path=None, argv=None, overrides=None, **kwargs):
+        if self.case == "drain-01" and op in ("takeover", "drain") and epoch <= self.epoch:
+            # Even a successful SIGCONT could leave the entire export and
+            # process tree intact. Observe attempted sends by the old command.
+            def refusal(pid, number, args):
+                if number in (129, 297):  # rt_sigqueueinfo, rt_tgsigqueueinfo
+                    sig = args[1 if number == 129 else 2]
+                else:
+                    _, sig = signal_target(pid, number, args)
+                require(sig == 0, "stale-signal")
+
+            if epoch < self.epoch or self.authority["state"] == "IDLE":
+                kwargs["audit"] = compose(EntryAudit((*SIGNAL_CALLS, 129, 297), refusal), kwargs.get("audit"))
         if op in ("worker", "takeover"):
             kwargs["audit"] = compose(launch_audit(self.observer), kwargs.get("audit"))
         if argv is None:
@@ -233,13 +246,17 @@ class Trial:
             self.observer.reading = False
         require(status == 0 and not err, "reader")
         snapshot = decoded(raw)
-        if self.case.startswith("timer-replay-") and self.trial in ("before", "after"):
+        if self.real_timer():
             for run in snapshot["runs"]:
                 timer = run["timer"]
                 if timer and timer["firedAtUnixMs"] is not None:
                     require(integer(timer["firedAtUnixMs"], "early-fire") <= cmd.stdout_ms,
                             "early-fire")
         return snapshot
+
+    def real_timer(self):
+        return ((self.case.startswith("timer-replay-") and self.trial in ("before", "after"))
+                or (self.case == "wire-01" and self.trial in SCHEDULES["probes"]["wire-01"]["directStdout"]))
 
     def observe(self, *, stable=False, env=None):
         snapshot = self.snapshot(env)
@@ -389,6 +406,9 @@ class Trial:
         result = self.finish(cmd, end=end)
         self.poll_ms = cmd.stdout_ms
         self.observe()
+        if self.real_timer() and result["current"]["status"] != "WAITING" and lower >= 4:
+            fired = self.history.timer["firedAtUnixMs"]
+            require(fired is not None and fired <= self.poll_ms, "early-fire")
         require(not (after_fire and result["current"]["status"] == "WAITING"), "committed-fire")
         # Only a whole committed prefix between the reads is possible.
         # A co-committed claim cannot be inspected on its own.

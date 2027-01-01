@@ -1,0 +1,232 @@
+namespace roles
+
+priv const LIMIT: i64 = 5000000000 // CLOCK_MONOTONIC nanoseconds
+priv const EXITED: i32 = 16777221 // WEXITED | WNOHANG | WNOWAIT
+
+priv struct Pipe { reader: i32, writer: i32 }
+
+priv fn channel() -> Pipe needs { Os } fails { stage.Error } {
+    let r: i32 = -1
+    let w: i32 = -1
+    if Os.pipe(mut r, mut w, CLOEXEC) != 0 { fail io() }
+    let reader = private_fd(r)
+    let writer = private_fd(w)
+    // F_SETFL on the read end only. The witness writes a blocking pipe.
+    if reader < 0 || writer < 0 || Os.fcntl(reader, 4, NONBLOCK) != 0 {
+        let _ = Os.close(reader)
+        let _ = Os.close(writer)
+        fail io()
+    }
+    Pipe { reader, writer }
+}
+
+priv fn child(fd: i32, name: str, first: u64, dir: i32, null_fd: i32, out: i32,
+    ack: i32, gate: i32, preparation: i64) needs { Os } {
+    let _ = Os.mask(63)
+    if Os.group(0, 0) == 0 && Os.chdir(dir) == 0 && Os.dup(null_fd, 0) == 0 &&
+        Os.dup(out, 1) == 1 && Os.dup(null_fd, 2) == 2 && close_on_exec() &&
+        released(gate, preparation) {
+        let keep: Vec<u8> = []
+        let _ = Os.exec(fd, name, first, c"WHARFIE_NATIVE_MODE=mapper", keep, AT_EMPTY_PATH)
+    }
+    // The unused pipe has room for exactly this failure indication. On
+    // success CLOEXEC closes its only remaining writer inside execveat.
+    while Os.write(ack, "!") == EINTR {}
+    Os.quit(127)
+}
+
+// After waitid(WNOWAIT) the leader pins the group number and its children
+// have been reparented to this single-threaded subreaper. Refuse a helper
+// even when it closed stdout. Require the complete procfs field and EOF.
+priv fn alone(pid: i32) -> bool needs { Os } fails { stage.Error } {
+    let fd = Os.open(-100, "/proc/thread-self/children", CLOEXEC)
+    if fd < 0 { fail io() }
+    defer { let _ = Os.close(fd) }
+    let expected = "$pid "
+    let bytes: Vec<u8> = Vec.filled(32, 0)
+    let n = Os.read(fd, mut bytes, 0)
+    if n <= 0 { fail io() }
+    if n.to_u64() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if bytes[i] != expected.byte(i) { return false }
+    }
+    let end = Os.read(fd, mut bytes, 0)
+    if end < 0 { fail io() }
+    end == 0
+}
+
+priv fn observe(pid: i32, out: i32, first: u64, deadline: i64, mut f: Frame) needs { Os } fails { stage.Error } {
+    let exited = false
+    loop {
+        if now()? >= deadline { fail invalid() }
+        let progress = receive(out, first, mut f)?
+        if !exited {
+            let seen = Os.waitid(pid, EXITED)
+            if seen == pid {
+                if !alone(pid)? { fail invalid() }
+                exited = true
+            } else if seen != 0 && seen != -4 { fail io() }
+        }
+        if now()? >= deadline { fail invalid() }
+        if exited && f.eof { return }
+        if !progress { let _ = Os.sleep_us(1000) }
+    }
+}
+
+priv fn stop(pid: i32, sig: i32) -> bool needs { Os } {
+    let rc = Os.signal(-pid, sig)
+    // Preparation may have failed before setpgid. The leader is pinned.
+    if rc == -3 { return Os.signal(pid, sig) == 0 }
+    rc == 0
+}
+
+priv struct Outcome {
+    code: str = ""
+    deadline: i64 = 0
+    reaped: bool = false
+}
+
+// Latch refusal before shutdown. Discard bytes only; later traffic can
+// never repair an invalid frame. Keep the leader waitable until the last
+// possible group signal, then collect the leader and every adopted helper.
+priv fn finish(pid: i32, out: i32, eof: bool, mut result: Outcome) needs { Os } {
+    let start = Os.ns(1)
+    let discard: Vec<u8> = Vec.filled(65536, 0)
+    let closed = eof
+    let collect = result.code == ""
+    let term = false
+    let leader = false
+    let turns: u64 = 0
+    loop {
+        let t = Os.ns(1)
+        let broken = start < 0 || t < start
+        if broken { result.code = "IO" }
+        let elapsed = if broken { LIMIT } else { t - start }
+        let progress = false
+        if !closed {
+            let n = Os.read(out, mut discard, 0)
+            if n == 0 { closed = true }
+            if n < 0 && n != AGAIN && n != EINTR { result.code = "IO" }
+            progress = n > 0
+        }
+        if !collect {
+            if Os.waitid(pid, EXITED) == pid {
+                collect = alone(pid) ?? false
+            }
+            // Give a cooperative writer already exiting a chance to finish
+            // its prescribed bytes and status, inside the one cleanup bound.
+            if !collect && !term && elapsed >= 50000000 {
+                if !stop(pid, 15) { result.code = "IO" }
+                term = true
+            }
+            if !collect && elapsed >= 200000000 {
+                if !stop(pid, 9) { result.code = "IO" }
+                collect = true
+            }
+        }
+        if collect && !result.reaped {
+            let status: i32 = 0
+            let seen = Os.wait(-1, mut status, 1) // WNOHANG
+            if seen > 0 {
+                if seen == pid { leader = true }
+                if result.code == "" && (seen != pid || status != 0) { result.code = "MAPPER" }
+                progress = true
+            } else if seen == -10 { // ECHILD, independently confirm ESRCH
+                if !leader || Os.signal(-pid, 0) != -3 {
+                    result.code = "IO"
+                    return
+                }
+                result.reaped = true
+            } else if seen != 0 && seen != -4 { result.code = "IO" }
+        }
+        if result.reaped && closed {
+            let end = Os.ns(1)
+            if end < start || end - start >= LIMIT { result.code = "IO" }
+            if result.code == "" && end >= result.deadline { result.code = "MAPPER" }
+            return
+        }
+        turns += 1
+        if (!broken && elapsed >= LIMIT) || (broken && turns >= 1000) {
+            result.code = "IO"
+            return
+        }
+        if !progress { let _ = Os.sleep_us(1000) }
+    }
+}
+
+priv fn supervise(fd: i32, name: str, first: u64, s: Scratch, null_fd: i32,
+    mut safe: bool) -> codec.Value needs { Os } fails { stage.Error } {
+    let gate = channel()?
+    defer {
+        let _ = Os.close(gate.reader)
+        let _ = Os.close(gate.writer)
+    }
+    let stamp = channel()?
+    defer {
+        let _ = Os.close(stamp.reader)
+        let _ = Os.close(stamp.writer)
+    }
+    let out = channel()?
+    defer { let _ = Os.close(out.reader) }
+    let ack = try { channel()? } catch {
+        e => {
+            let _ = Os.close(out.writer)
+            fail e
+        }
+    }
+    defer { let _ = Os.close(ack.reader) }
+    let before = Os.ns(1)
+    let preparation = before + 60000000000
+    let pid = if before < 0 { -1 } else { Os.fork() }
+    if pid == 0 {
+        child(fd, name, first, s.fd, null_fd, out.writer, ack.writer, gate.reader, preparation)
+        fail io()
+    }
+    let a = Os.close(ack.writer)
+    let b = Os.close(out.writer)
+    if pid < 0 { fail io() }
+    safe = false
+    let f = frame()
+    let result = Outcome {}
+    try {
+        if a != 0 || b != 0 { fail io() }
+        let at = launched(ack.reader, gate.writer, stamp, preparation)?
+        result.deadline = at + LIMIT
+        observe(pid, out.reader, first, result.deadline, mut f)?
+    } catch {
+        stage.Error { code } => { result.code = code }
+    }
+    finish(pid, out.reader, f.eof, mut result)
+    safe = result.reaped
+    if result.code != "" { fail stage.Error { code: result.code.clone() } }
+    f.input.clone()
+}
+
+/// One synchronous invocation. The operator owns syntax, read-only store
+/// preflight and the subsequent admission decision. No other child owners.
+pub fn mapper(app: stage.Stage, first: u64) -> codec.Value needs { Os, stage.Files } fails { stage.Error } {
+    if first > argc() { fail stage.Error { code: "USAGE" } }
+    let name = display_name()?
+    let fd = image(app)?
+    defer { let _ = Os.close(fd) }
+    if Os.reset(17) != 0 || Os.subreaper(1) != 0 { fail io() }
+    let null_fd = private_fd(Os.open(-100, "/dev/null", CLOEXEC + 2))
+    if null_fd < 0 { fail io() }
+    defer { let _ = Os.close(null_fd) }
+    let parent = Os.open(-100, "/tmp", DIRECTORY)
+    if parent < 0 { fail io() }
+    defer { let _ = Os.close(parent) }
+    let s = scratch(parent)?
+    defer { let _ = Os.close(s.fd) }
+    let safe = true
+    let input = try {
+        supervise(fd, name, first, s, null_fd, mut safe)?
+    } catch {
+        e => {
+            if !safe || !remove(s) { fail io() }
+            fail e
+        }
+    }
+    if !safe || !remove(s) { fail io() }
+    input
+}
