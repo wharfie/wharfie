@@ -44,13 +44,14 @@ def check_locks():
         "loader": {"bootstrap": b"loader\n"},
     }
     descriptor = decode((LOCAL / "descriptor.raw").read_bytes())
-    print("Policy SHA-256:", digest(policy))
-    for role, files in inventory.items():
-        rows = [entry(p, files[p]) for p in sorted(files, key=str.encode)]
-        lock = dict(schemaVersion=1, role=role, policy=digest(policy), entries=rows)
-        raw = canonical(lock)
+    records = (LOCAL / "locks.raw").read_bytes().split(b"\n")
+    require(len(records) == len(inventory) + 1 and records[-1] == b"", "lock-inventory")
+    for (role, files), record in zip(inventory.items(), records[:-1], strict=True):
+        expected, raw = record.split(b" ", 1)
         descriptor["inputs"][role] = verify(raw, role, policy, files)
-        print(f"{role} lock SHA-256:", descriptor["inputs"][role])
+        require(descriptor["inputs"][role] == expected.decode("ascii"), "lock-digest")
+        lock = decode(raw)
+        rows = lock["entries"]
         rejects("lock-bytes", verify, raw + b"\n", role, policy, files)
         rejects("lock-link", verify, raw, role, policy + b"\n", files)
         rejects("lock-link", verify, canonical(dict(lock, target="linux")), role, policy, files)
@@ -68,4 +69,6 @@ def check_locks():
             rejects("lock-link", verify, raw, role, policy, {**files, "text/\ue000": b"bravo\n"})
             rejects("closure", verify, raw, role, policy, dict(files, hidden=b"extra\n"))
     sealed = chain(descriptor, "publish", "print", "single")
-    print("Locked fixture revision:", sealed[0][0]["id"], "plan:", sealed[1][0]["id"])
+    require(sealed[0][0]["id"] == "wrv1_Fh3VBT0Hzffz1wS5fDxYJGP9jgps6Uvp-pdQ6ND7-PM"
+            and sealed[1][0]["id"] == "wfp_eFSM30RwRKD10mT7hT2C5obuFS6zYKp7pqiuoIN8NDQ",
+            "sealed-identities")

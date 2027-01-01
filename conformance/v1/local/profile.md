@@ -93,10 +93,15 @@ After the common `text/` bytes, `ee 80 80` **precedes** `f0 90 80 80`.
 Sorting paths as JSON keys places `d800 dc00` before `e000` and must
 fail `path-order` even with matching hashes. Reject an extra or omitted
 asset, repeated/escaping path, changed byte count or policy, target field,
-or a trailing LF in a hashed lock. Substitute the four lock digests together
-for the four `inputs` fields in `descriptor.raw`, retaining `algorithm`,
-and rederive revision and plan. This is an additional identity exercise;
-never replace the original synthetic vectors or infer executable support.
+or a trailing LF in a hashed lock. [locks.raw](locks.raw) fixes the four
+answers in table order: lowercase SHA-256, space, exact canonical lock
+bytes, LF delimiter. No domain or delimiter in either policy or lock hash.
+Substitute the four digests together for the four `inputs` fields in
+`descriptor.raw`, retaining `algorithm`. Require revision
+`wrv1_Fh3VBT0Hzffz1wS5fDxYJGP9jgps6Uvp-pdQ6ND7-PM` and `publish` plan
+`wfp_eFSM30RwRKD10mT7hT2C5obuFS6zYKp7pqiuoIN8NDQ`. This is an additional
+identity exercise; never replace the original synthetic vectors or infer
+executable support.
 
 ### Identity domains
 
