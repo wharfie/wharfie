@@ -11,6 +11,105 @@
       "actions": ["fresh", "pin-mutant", "inspect", "check-unchanged"],
       "refusal": "DESCRIPTOR"
     },
+    "identity-01": {
+      "fixed-vectors": {
+        "descriptor": "descriptor.json",
+        "canonical": "vectors/canonical.raw",
+        "answers": "vectors/ids.json",
+        "rows": 13,
+        "match": ["canonicalBytes", "sha256", "id"]
+      },
+      "changes": {
+        "engine": { "engine": "blood" },
+        "source": { "lockUtf8": "source-v2\n" },
+        "loader": { "lockUtf8": "loader-v2\n" },
+        "dependencies": { "lockUtf8": "dependencies-v2\n" },
+        "runtime": { "lockUtf8": "runtime-v2\n" },
+        "delay": { "stepIndex": 1, "delayMs": 60000 }
+      },
+      "changedRows": [1, 2, 4, 5, 6, 7, 8, 9, 10, 11],
+      "sameRows": [3, 12, 13],
+      "signing": {
+        "payload": "engine",
+        "beforeUtf8": "engine\n",
+        "afterUtf8": "engine\nsignature\n",
+        "sameRows": "all"
+      },
+      "changedRequestRevision": "root-01/other-revision",
+      "links": {
+        "swapped-domain": {
+          "field": "timer.timerId",
+          "row": 8,
+          "domain": "wharfie:workflow-continuation:v1",
+          "prefix": "wft",
+          "replace": {}
+        },
+        "sibling-step": {
+          "field": "cursor.continuationId",
+          "row": 9,
+          "domain": "wharfie:workflow-continuation:v1",
+          "prefix": "wfc",
+          "replace": { "stepId": "capture" }
+        },
+        "stale-generation": {
+          "field": "attempts[0].attemptId",
+          "row": 6,
+          "domain": "wharfie:execution-ledger-attempt:v10",
+          "prefix": "wla",
+          "replace": { "generation": 2 }
+        }
+      },
+      "linkProbe": {
+        "source": [
+          "@waiting",
+          "set-due",
+          "inspect-completed",
+          "output",
+          "drain",
+          "inspect-idle"
+        ],
+        "sourceExpect": {
+          "head": 8,
+          "status": "COMPLETED",
+          "authority": { "state": "IDLE", "epoch": 2, "sessionDigest": null },
+          "outputs": ["A(P)", "T", "V"],
+          "fire": "D",
+          "verifyStart": "D"
+        },
+        "actions": [
+          "check-source",
+          "copy-store",
+          "check-copy",
+          "replace-link",
+          "export",
+          "output",
+          "check-unchanged",
+          "check-source"
+        ],
+        "expect": {
+          "digest": "different",
+          "id": "different",
+          "export": "failed",
+          "snapshotEmitted": false,
+          "output": { "exit": 6, "stdout": "", "stderr": "INTEGRITY\n" },
+          "unchanged": ["mutated-copy", "clean-source", "journals"]
+        }
+      }
+    },
+    "root-01": {
+      "other-revision": {
+        "actions": [
+          "@ready",
+          "pin-delay",
+          "inspect",
+          "start-Q",
+          "check-unchanged"
+        ],
+        "delayMs": 60000,
+        "expectEach": { "exit": 5, "stdout": "", "stderr": "WRONG_STORE\n" },
+        "mapperLaunchesAfterPin": 0
+      }
+    },
     "usage-01": {
       "argv": {
         "flag-order": ["wharfie", "inspect", "--json", "--name", "N"],
@@ -81,6 +180,39 @@
       "refuseActions": ["fresh", "invoke", "check-unchanged"],
       "refusal": "MAPPER"
     },
+    "drain-01": {
+      "interrupted": {
+        "refusals": {
+          "takeover-idle": {
+            "command": "takeover",
+            "epoch": 1,
+            "state": "IDLE",
+            "currentEpoch": 1,
+            "head": 1
+          },
+          "takeover-older": {
+            "command": "takeover",
+            "epoch": 1,
+            "state": "ACTIVE",
+            "currentEpoch": 2,
+            "head": 3
+          },
+          "drain-older": {
+            "command": "drain",
+            "epoch": 1,
+            "state": "ACTIVE",
+            "currentEpoch": 2,
+            "head": 3
+          }
+        },
+        "expect": {
+          "exit": 4,
+          "stdout": "",
+          "stderr": "STALE_EPOCH\n",
+          "unchanged": ["inspect", "snapshot", "journals", "activity-group"]
+        }
+      }
+    },
     "wire-01": {
       "directStdout": {
         "split": "pipe",
@@ -103,7 +235,103 @@
         "output",
         "drain",
         "inspect-idle"
-      ]
+      ],
+      "framing": {
+        "length": "uint32be",
+        "body": "canonical-utf8",
+        "completed": {
+          "attemptId": "capture.attemptId",
+          "protocol": "wharfie.activity",
+          "protocolVersion": 1,
+          "result": { "bytes": 6, "path": "P", "sha256": "A.sha256" },
+          "sequence": 1,
+          "type": "completed"
+        },
+        "mapper": { "input": { "path": "P" }, "processVersion": 1 }
+      },
+      "failures": {
+        "error": {
+          "code": "probe",
+          "name": "Probe",
+          "message": "failed",
+          "details": {}
+        },
+        "trials": {
+          "failed": "FAILED",
+          "protocol-failed": "PROTOCOL_FAILED"
+        },
+        "exit": 0,
+        "actions": [
+          "@ready",
+          "worker",
+          "inspect-failed",
+          "output",
+          "drain",
+          "inspect-idle"
+        ],
+        "expect": {
+          "history": ["ADMITTED", "CLAIMED", "STARTED", "FAILED"],
+          "status": "FAILED",
+          "runStatus": "FAILED",
+          "settlement": "verified",
+          "outputs": [],
+          "terminal": { "type": "trial", "error": "failures.error" },
+          "work": []
+        }
+      },
+      "malformed": {
+        "trials": {
+          "zero-length": { "hex": "00000000", "exit": 0 },
+          "oversize": { "hex": "00100001", "exit": 0 },
+          "short-header": { "hex": "0000", "exit": 0 },
+          "short-body": { "hex": "000000027b", "exit": 0 },
+          "bad-value": { "hex": "000000017b", "exit": 0 },
+          "extra-key": { "frames": [{ "unknown": true }], "exit": 0 },
+          "wrong-version": { "frames": [{ "protocolVersion": 2 }], "exit": 0 },
+          "wrong-attempt": {
+            "frames": [
+              {
+                "attemptId": "wla_kCO8msYh1a2x1G5IofEFtGROAS0Ro77QCD2YtF81xJI"
+              }
+            ],
+            "exit": 0
+          },
+          "effect": { "frames": [{ "type": "effect" }], "exit": 0 },
+          "sequence-gap": { "frames": [{ "sequence": 2 }], "exit": 0 },
+          "two-terminals": { "frames": [{}, { "sequence": 2 }], "exit": 0 },
+          "trailing-byte": { "frames": [{}], "suffixHex": "00", "exit": 0 },
+          "bad-exit": { "frames": [{}], "exit": 1 },
+          "helper": { "frames": [{}], "exit": 0, "liveHelperAtExit": true }
+        },
+        "actions": [
+          "@ready",
+          "worker",
+          "inspect-blocked",
+          "output",
+          "drain",
+          "inspect-idle"
+        ],
+        "expect": {
+          "history": ["ADMITTED", "CLAIMED", "STARTED", "ABANDONED"],
+          "started": true,
+          "status": "UNCERTAIN",
+          "runStatus": "BLOCKED",
+          "disposition": "ACTIVITY_UNCERTAIN",
+          "settlement": null,
+          "outputs": [],
+          "terminal": null,
+          "work": []
+        }
+      },
+      "mapperFaults": {
+        "trials": {
+          "mapper-malformed": { "hex": "000000017b", "exit": 0 },
+          "mapper-trailing": { "frames": [{}], "suffixHex": "00", "exit": 0 },
+          "mapper-exit": { "frames": [{}], "exit": 1 }
+        },
+        "actions": ["fresh", "start", "check-unchanged"],
+        "expect": { "exit": 2, "stdout": "", "stderr": "MAPPER\n" }
+      }
     }
   },
   "sequences": {
@@ -181,7 +409,16 @@
     },
     "drain-01": {
       "interrupted": [
-        "@held",
+        "@ready",
+        "takeover-idle",
+        "inspect-ready",
+        "hold-entry",
+        "worker",
+        "await-entry",
+        "takeover-older",
+        "inspect-held",
+        "drain-older",
+        "inspect-held",
         "request-drain",
         "inspect-draining",
         "kill-drainer",

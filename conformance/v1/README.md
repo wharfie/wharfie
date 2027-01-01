@@ -17,20 +17,32 @@ reviewing the contract, never by adopting an implementation's answer.
 
 ## Qualification unit
 
-`suiteVersion` versions this bundle. Version the descriptor, operator, process,
-Activity Protocol, test observation and [verification-only](observations.md#verification-only-v1)
-formats independently. Pin the Git commit **and** first-proof suite SHA-256.
-The exact membership is the
-registry's `suiteFiles` (including the registry itself) plus every tracked
-file recursively in `vectors/`. No other inputs: `guest/`, `qualification/`
-and later driver/tooling bytes are independently versioned. In ascending
+`suiteVersion` versions the **case bundle**. Version the descriptor,
+operator, process, Activity Protocol, test observation and
+[verification-only](observations.md#verification-only-v1) formats
+independently. Pin the Git commit and `caseBundleSha256`. The
+[Actions snapshot](../../.github/workflows/portable-contract.yml) reports
+`Case bundle SHA-256 (30 files)`: exactly the registry's 13 `suiteFiles`
+(including the registry itself) plus all 17 tracked files recursively in
+`vectors/`. No other inputs: `guest/`, `qualification/`, driver, witness
+and tooling bytes are independently versioned. In ascending
 unsigned UTF-8 path-byte order relative to `conformance/v1/`, concatenate
 `relative/path`, NUL, decimal byte length without leading zeros, NUL, then
 exact blob bytes. No leading `./`, trailing separator or newline conversion.
-Hash that stream; report lowercase hex. The [Actions check](../../.github/workflows/portable-contract.yml)
-uses the verified whole-commit source snapshot. Keep old vectors; breaking
-changes require a new version. Review answers independently before engines.
-Never regenerate expected values from an engine, SDK or the Node host.
+Hash that stream from the verified whole-commit snapshot; report lowercase hex.
+
+For [#500 qualification](qualification/README.md#trust-boundary),
+`suiteSha256` must bind **both** this reviewed case bundle **and** the
+exact bytes of the driver, witness and every faulty peer. The printed
+`caseBundleSha256` alone cannot fill that field. Independently verify
+`inventorySha256` over the exact inventory file (including whitespace)
+and `handlerSha256` over the compiled common external handler. Never
+substitute any of these digests for another or add fields to the closed
+[qualification receipts](qualification/README.md#version-1).
+
+Keep old vectors; breaking changes require a new version. Review answers
+independently before engines. Never regenerate expected values from an
+engine, SDK or the Node host.
 
 Expand the [trial matrix](trials.json) before running a candidate.
 
@@ -48,15 +60,18 @@ Expand the [trial matrix](trials.json) before running a candidate.
   seed, once for the suite. Require all valid histories and each exact
   [mutant failure](observations.md#cuts-and-judge-controls). Reject missing,
   extra, duplicated, stale, skipped, unsupported or timed-out cells. Never
-  collapse trials to a case count. Bind results to commit, suite, driver,
-  witness and build digests, engine, target, build mode, profile, case,
-  trial, seed, toolchain, revision and minimized redacted schedule.
+  collapse trials to a case count. Bind results to commit, case bundle,
+  qualification suite, driver, witness and build digests, engine,
+  target, build mode, profile, case, trial, seed, toolchain, revision
+  and minimized redacted schedule.
 * [Cut sequences](schedules.json) use the `cuts[case][trial]` array in
-  order, expanding each `@name` in place from `sequences` recursively.
-  Unknown or cyclic references fail. Arm the named cut **before** the
-  triggering action. `probes` pins the three ordered-list descriptor
-  mutations, [usage and mapper inputs](interfaces.md#usage-01) and
-  [successful wire trials](interfaces.md#successful-wire-trials).
+  order. In any action list expand each `@name` in place from `sequences`
+  recursively. Unknown or cyclic references fail. Arm the named cut
+  **before** the triggering action. `probes` pins the ordered-list
+  descriptor mutations, [identity and revision inputs](#identity-01),
+  [usage and mapper inputs](interfaces.md#usage-01),
+  [drain refusals](timer-replay-01.md#admission-01-and-drain-01) and
+  [wire recipes](interfaces.md#wire-01).
   Other trials follow the [timer manifest](timer-replay-01.json) or
   the single-probe recipes under the corresponding case heading.
   Compare the three channels against this fixture before comparing engines.
@@ -67,8 +82,13 @@ cases: **124 release + 176 instrumented = 300** cells per engine (600
 across both). With promotion require 21 cases: **126 + 181 = 307** per
 engine (614 across both). Separately require **19** control cells per
 seed: seven valid orderings and twelve named mutant assertions. Every
-subprobe of a cell must pass, including both reset-dispatch inputs and
-both legs of each successful wire trial. Repeated setup is not a cell.
+subprobe of a cell must pass, including all three `projection-drift`
+mutations, both `reset-dispatch` inputs and both legs of each successful
+wire trial. Repeated setup is not a cell. Keep the #500 schedule key
+within 32 concrete tokens including any discriminators. The longest cut,
+`drain-01/interrupted`, expands to 30 actions. Keep setup for linked
+trials and separate judge subprobes out of one another's keys; never
+truncate, reorder or omit required actions to meet the bound.
 
 `local.v1` inherits M1; its [blocking case pairs](decisions.md) are mandatory.
 Other profiles have independent blockers and confer no implicit capabilities.
@@ -208,3 +228,71 @@ codec test domain only. Fixed inputs must yield all rows on either engine.
    Verify all links again on reopen. Swapped domains, sibling step IDs,
    stale generations and a changed revision under an old request must fail.
    Never treat matching IDs in isolated test roots as shared authority.
+
+### Identity trial anchors
+
+Run every `identity-01` trial on each instrumented engine. Use
+`probes["identity-01"]` in [schedules](schedules.json). Row numbers are
+one-based; step and array indexes are zero-based. Both engines use the
+same synthetic **rust** descriptor for vector calculations, independent
+of the actual engine selected for store trials. Never execute the
+synthetic payloads. Require the engine's own identity computations and
+compare against independently constructed canonical bytes, digest and
+typed ID at every row. An inequality alone is insufficient.
+
+* `fixed-vectors`: require all 13 exact rows above. Use `steady-file`,
+  workflow and name `check`, delay 2000, and generation 1 for each
+  activity. Include the two codec rows.
+* `engine`, `source`, `loader`, `dependencies`, `runtime`, `delay`: start
+  each from that fixed anchor. Change only the declared engine to `blood`,
+  the named `inputs` digest to SHA-256 of its exact `lockUtf8` (one LF),
+  or `check.steps[1].delayMs` to 60000, respectively. Recompute the whole
+  chain, substituting the new definition as well as revision for `delay`.
+  Rows 1, 2 and 4–11 must each change in both digest and ID. The run
+  (row 3) and codec rows 12–13 stay byte-identical.
+* `signing`: model only a target signature appended to synthetic engine
+  bytes. Replace `engine` + LF by `engine` + LF + `signature` + LF and
+  recompute `payloads.engine` length and SHA-256. Require that lock to
+  change and **all 13** identity rows to stay identical. Do not add a
+  signing field to the descriptor.
+* The real changed-revision request belongs to the existing both-build
+  [root-01/other-revision](interfaces.md#root-01-and-consent-01) cell.
+  A matching run ID does not permit opening that root under a new plan.
+
+### Retained-link probes
+
+Each of the last three trials requires **both** a vector check and an
+actual corrupt-store refusal. For the vector check apply `links[trial]`
+to the indicated canonical preimage only: overlay `replace`, hash with
+the specified domain and NUL, encode with the indicated prefix. Require
+exact independently computed bytes, digest and ID, with digest **and**
+ID different from the correct row. Repeat using the **real** plan, run,
+invocation and activation anchors in `linkProbe.source`:
+
+| Trial | Only retained field changed in a copy | Replacement calculation |
+| --- | --- | --- |
+| `swapped-domain` | `timer.timerId` | Row 8, `wait/1` unchanged. Use row 7's continuation domain instead of the timer domain. Digest equals the wait continuation digest; retain `wft_`. |
+| `sibling-step` | `cursor.continuationId` | Row 9, keep the verify ordinal 2 but use `stepId:"capture"` under the continuation domain with `wfc_`. |
+| `stale-generation` | `attempts[0].attemptId` | Row 6, capture invocation, generation 2 under the attempt domain with `wla_`. The stored generation stays 1. |
+
+For each source use the [ordinary fresh fixture](timer-replay-01.md#inputs-and-notation)
+and real pinned payloads. Run `@waiting` with the eligibility clock at S,
+then set it to D. Require [single-worker completion](interfaces.md#successful-wire-trials)
+with F=J=D, both attempts at epoch 2, head 8 and verified `[A(P),T,V]`.
+Drain, confirm IDLE 2 and close. `check-source` and `check-copy` require
+healthy read-only export and exact confirmed output on cold reopen.
+
+`copy-store` takes an isolated, complete copy with no shared writable
+files. After the healthy check, `replace-link` changes the **stored**
+field alone, preserving valid encoding. Leave events, generation,
+coordinates, other links, evidence, outputs and all other facts intact.
+Verify the injected change independently. Editing an exported snapshot
+or submitting a malformed ID cannot satisfy the trial.
+
+On the copy require **both** failed read-only export identifying that
+broken link privately, with **no snapshot**, and exact confirmed `output`
+refusal: exit 6, empty stdout, `INTEGRITY` + LF on stderr. Compare bytes,
+membership and journals before and after each read. No repair, mutation,
+app launch or partial output. Recheck the clean source against its
+original bytes, snapshot and output. An unrelated open or setup failure
+does not count.
