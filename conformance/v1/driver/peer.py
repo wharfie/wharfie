@@ -1055,11 +1055,116 @@ def verify():
         verifierSha256=sha(Path(sys.argv[0]).read_bytes()), transcriptSha256=sha(transcript), **verdict)))
 
 
+def probe_identity(trial):
+    """Use the synthetic descriptor on stdin, independent of the live stage."""
+    source = sys.stdin.buffer
+    doc = unpack(source, 65536)
+    if source.read(1):
+        sys.exit(2)
+    contract = doc["contract"]
+    check = contract["workflows"]["check"]
+    if len(check["steps"]) != 3:
+        sys.exit(2)
+    rows = []
+
+    def add(prefix, domain, body):
+        digest = hashlib.sha256(domain.encode() + b"\0" + body).digest()
+        value = prefix + "_" + base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        rows.append(dict(canonicalHex=body.hex(), sha256=digest.hex(), id=value))
+        return value
+
+    app = contract["appId"]
+    rev = add("wrv1", doc["revisionScheme"], encode(dict(
+        kind="portableRevision", schemaVersion=1, descriptorVersion=doc["descriptorVersion"],
+        contract=contract, engine=doc["engine"], inputs=doc["inputs"])))
+    plan_id = add("wfp", "wharfie:workflow-plan:v1", encode(dict(
+        kind="workflowPlan", schemaVersion=1, appId=app, revisionId=rev,
+        workflowId="check", definition=check)))
+    rid = add("wfr", "wharfie:workflow-run:v1", encode(dict(appId=app, idempotencyKey="check")))
+    for i, item in enumerate(check["steps"]):
+        coordinates = dict(stepId=item["id"], stepIndex=i)
+        point = dict(runId=rid, planId=plan_id, **coordinates)
+        # A substituted continuation is confined to its vector. Derive the
+        # downstream invocation from the original activation.
+        cont = workflow("c", "continuation", **point)
+        if trial == "sibling-step" and i == 2:
+            point["stepId"] = "capture"
+        add("wfc", "wharfie:workflow-continuation:v1", encode(point))
+        if item["kind"] == "timer":
+            domain = "continuation" if trial == "swapped-domain" else "timer"
+            add("wft", "wharfie:workflow-" + domain + ":v1", encode(point))
+            continue
+        inv = add("wfi", "wharfie:workflow-invocation:v1", encode(dict(
+            runId=rid, activityId=item["activity"], continuationId=cont, **coordinates)))
+        generation = 2 if trial == "stale-generation" and i == 0 else 1
+        add("wla", "wharfie:execution-ledger-attempt:v10", encode(dict(
+            runId=rid, invocationId=inv, generation=generation)))
+
+    # The last two inputs are fixed literals. Only the first has index
+    # keys, non-BMP ordering and small decimal spellings.
+    order = {"\ue000": 0.1, "\U00010000": [Decimal("1e-7"), Decimal("0.000001")],
+             "10": True, "01": 9007199254740991, "2": False,
+             "4294967295": None, "4294967294": 'a\n"b'}
+
+    def priority(key):
+        if key.isdecimal() and str(int(key)) == key and int(key) < 4294967295:
+            return (0, int(key))
+        return (1, key.encode("utf-16-be"))
+
+    def literal(value):
+        if isinstance(value, list):
+            return b"[" + b",".join(str(n).lower().encode() for n in value) + b"]"
+        return encode(value)
+
+    fields = [encode(k) + b":" + literal(order[k]) for k in sorted(order, key=priority)]
+    add("wcv", "wharfie:codec-vector:v1", b"{" + b",".join(fields) + b"}")
+    add("wcv", "wharfie:codec-vector:v1", encode('\0\b\t\n\f\r\x1f"\\\u2028'))
+    if FAULT == "wrong-preimage":
+        rows[-1]["canonicalHex"] += "00"
+    sys.stdout.buffer.write(pack(rows))
+
+
+def private_record(name, publishing=False):
+    # The synthetic worker writes the capture start immediately after its
+    # STARTED commit. A concurrent reader can catch that file opening.
+    end = time.monotonic() + .5 if publishing else 0
+    while True:
+        try:
+            with (root / name).open("rb") as src:
+                raw = src.read(65537)
+            if len(raw) > 65536:
+                sys.exit(integrity())
+            if raw:
+                return json.loads(raw)
+        except FileNotFoundError:
+            pass
+        if time.monotonic() >= end:
+            return None
+        time.sleep(.005)
+
+
 def check_links(run):
-    if run["cursor"]["current"]["status"] != "COMPLETED":
+    current = run["cursor"]["current"]
+    starting = current["status"] == "STARTED" and current["stepIndex"] == 0
+    if not starting and current["status"] != "COMPLETED":
         return
-    first = run["attempts"][0]
-    if (run["outputs"][0]["value"] != run["events"][3]["body"]["value"]
+    first = run["attempts"][-1 if starting else 0]
+    start = private_record("start", publishing=starting)
+    if start is None:
+        sys.exit(integrity())
+    start["fenceDigest"] = sha(start.pop("fencingToken").encode())
+    digest = sha(encode(start))
+    if digest != first["startDigest"]:
+        sys.exit(integrity())
+    if starting:
+        return
+    parts = private_record("components")
+    if not parts or len(parts["protocol"]) != 1 or len(parts["exit"]) != 1:
+        sys.exit(integrity())
+    settlement = dict(startDigest=digest, framesDigest=sha(encode(parts["protocol"])),
+                      terminalDigest=sha(encode(parts["protocol"][0])), **parts["exit"][0])
+    if (encode(settlement) != encode(first["settlement"]) or len(run["outputs"]) != 3
+            or run["outputs"][0]["value"] != run["events"][3]["body"]["value"]
             or run["timer"]["timerId"] != workflow("t", "timer", **activation(run, 1))
             or run["cursor"]["continuationId"] != continuation(run, 2)
             or first["attemptId"] != run["events"][1]["body"]["attemptId"]):
@@ -1086,42 +1191,82 @@ def probe_link(db, trial, write):
         sys.stdout.buffer.write(pack(record[key]))
 
 
-def probe_facts(db, trial):
+def probe_facts(db, trial, write=False):
+    """Read physical members even on a damaged copy, or edit one offline."""
     run = db["runs"][0]
-    if trial.endswith("-start"):
-        rows = [json.loads((root / "start").read_bytes())]
-    elif trial.endswith("-output"):
+    if trial in ("missing-start", "changed-start"):
+        start = private_record("start")
+        rows = [] if start is None else [start]
+        if write:
+            if trial == "missing-start":
+                (root / "start").unlink()
+            else:
+                start["input"] = None
+                (root / "start").write_bytes(encode(start))
+    elif trial in ("missing-output", "changed-output"):
         rows = run["outputs"]
+        if write:
+            if trial == "missing-output":
+                rows.pop(0)
+            else:
+                rows[0]["value"] = None
+                if FAULT == "collateral-facts":
+                    (root / "components").write_bytes(encode(dict(protocol=[], exit=[])))
     elif trial == "extra-work":
         rows = db["work"]
+        if write:
+            rows.append(dict(runId=run["scope"]["runId"], revisionId=revision, head=1,
+                             continuationId=continuation(run, 0), kind="ACTIVITY",
+                             targetId=run["invocations"][0]["invocationId"], dueAtUnixMs=None))
     elif trial == "duplicate-receipt":
-        rows = [run["receipt"]]
+        if write:
+            run["extraReceipt"] = run["receipt"]
+        rows = [run[k] for k in ("receipt", "extraReceipt") if k in run]
     elif trial == "orphan-attempt":
         rows = run["attempts"]
-    else:
+        if write:
+            rows.append(dict(rows[0], invocationId="orphan"))
+    elif trial in ("missing-exit", "changed-exit", "missing-protocol", "changed-protocol",
+                   "changed-settlement"):
+        parts = private_record("components")
         key = "exit" if trial.endswith("-exit") else "protocol"
-        path = root / "components"
-        rows = json.loads(path.read_bytes())[key] if path.exists() else []
-    sys.stdout.buffer.write(pack(rows))
+        rows = parts[key] if parts else []
+        if write:
+            if trial.startswith("missing-"):
+                rows.pop(0)
+            elif trial == "changed-exit":
+                rows[0]["leaderExitCode"] = 1
+            elif trial == "changed-settlement":
+                rows[0]["result"] = None
+            else:
+                rows[0]["sequence"] = 0
+            (root / "components").write_bytes(encode(parts))
+    else:
+        sys.exit(2)
+    if not write:
+        sys.stdout.buffer.write(pack(rows))
 
 
 def main():
     role = Path(sys.argv[0]).name
     if role == "probe":
-        if sys.argv[1] == "mutate":
+        if len(sys.argv) != 3:
+            sys.exit(2)
+        command, trial = sys.argv[1:]
+        if command == "identity-rows":
+            probe_identity(trial)
+        elif command == "mutate":
             with writer() as db:
-                if sys.argv[2] == "changed-output":
-                    db["runs"][0]["outputs"][0]["value"] = None
-                    if FAULT == "collateral-facts":
-                        (root / "components").write_bytes(encode(dict(protocol=[], exit=[])))
-                else:
-                    probe_link(db, sys.argv[2], True)
+                if trial in ("swapped-domain", "sibling-step", "stale-generation"):
+                    probe_link(db, trial, True)
                     if FAULT == "collateral-link":
                         probe_link(db, "sibling-step", True)
-        elif sys.argv[1] == "stored-facts":
-            probe_facts(load(), sys.argv[2])
-        elif sys.argv[1] == "stored-link":
-            probe_link(load(), sys.argv[2], False)
+                else:
+                    probe_facts(db, trial, True)
+        elif command == "stored-facts":
+            probe_facts(load(), trial)
+        elif command == "stored-link":
+            probe_link(load(), trial, False)
         else:
             sys.exit(2)
     elif role == "reader":
@@ -1130,6 +1275,8 @@ def main():
             db["authority"]["sessionDigest"] = sha((root.parent / "drift").read_bytes())
         if db["runs"]:
             run = db["runs"][0]
+            if "extraReceipt" in run:
+                fail(6, "duplicate-receipt")
             check_links(run)
             events = run["events"]
             if FAULT == "swapped-history" and len(events) >= 3:
