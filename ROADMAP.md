@@ -308,8 +308,9 @@ that proof. A committed outcome doesn't imply exactly-once execution.
 ## Not now
 
 The [project boundaries](PROJECT.md#deliberate-boundaries) still apply.
-Defer multi-active coordinators and a web UI. Add single-host orchestration
-features to the Rust/Blood contract only when a real application needs them.
+Defer multi-active coordinators and a web UI. Add single-host features only
+when a real application needs them. Route new orchestration behavior through
+the common conformance contract to both Rust and Blood.
 More providers, topologies or resource types need both a passing two-provider
 proof and an explicit capability decision.
 

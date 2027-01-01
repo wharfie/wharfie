@@ -125,9 +125,9 @@ can overlap. Rust and Blood submit independent traces to E.
 | Stream | Needs | Deliverable and exit test |
 | --- | --- | --- |
 | A · Contract | Freeze | `conformance/v1/` with descriptor, profiles, operator and process schemas, vectors, driver, mapper and standalone handler. Prove the judge accepts valid histories and detects intentional errors. |
-| B · Rust baseline | A first-proof kit | Adapt the [resident](../../sdk/rust/resident/src/native.rs) for external programs. Pass the first proof, then each mandatory case. Keep existing Cargo apps working. |
+| B · Rust baseline | A first-proof kit | Adapt the [resident](../../sdk/rust/resident/src/native.rs) for external programs. Pass the first proof including [matched and foreign evidence](dual-engine-first-proof.md#evidence-verifier-controls), then the full local v1 cases including reconciliation. Keep existing Cargo apps working. |
 | C · Blood feasibility | Freeze | `experiments/blood-runtime/`: pass the [toolchain and systems probes](dual-engine-first-proof.md#blood-feasibility-gate) or publish a minimal blocker. |
-| D · Independent Blood engine | A draft, C storage for admission; A kit and all C for dispatch | `engines/blood/`: implement local authority, transactional ledger, queue, cursor, attempt process and operator in Blood. Pass the first proof, then add signals, interruptions, evidence and reconciliation. |
+| D · Independent Blood engine | A draft, C storage for admission; A kit and all C for dispatch | `engines/blood/`: implement local authority, transactional ledger, queue, cursor, attempt process and operator in Blood. Pass the first proof including [matched and foreign evidence](dual-engine-first-proof.md#evidence-verifier-controls), then add signals, interruptions and full reconciliation for local v1. |
 | E · Core qualification | B, D | Pass all mandatory cases on each engine plus independent replay and crash checks. Close discrepancies or version the contract. No suppressed mismatches. |
 | P · Package | A descriptor, one working engine | Seal and relocate an app with each available engine. Require tamper and cold-cache cases before counting a packaged pair. |
 | F · SDKs | A wire kit; E and P for release | Prove a thin Rust handler and a second language early; then qualify five equivalent examples against the harness and both engines. All ten packaged pairs gate the complete portable profile. |
@@ -322,6 +322,12 @@ network. Repeat with altered handler and runtime bytes. No silent engine fallbac
   new epoch, pinned histories and stale-owner refusal. Restore to an absent
   root with source fenced; reject foreign, incomplete or incompatible copies.
   Prove systemd and launchd separately.
+- **Rust preview support:** before advertising any Rust support in a preview,
+  verify the SDK and builder together from a clean external consumer project,
+  run the relocated package on every claimed target and pass recovery,
+  update, rollback and a 48-hour service soak. [ADR 0051](decisions/0051-rust-application-authoring.md#consequences)
+  and the [preview release guide](../guides/preview-release.md#check-the-0021-candidate)
+  require this even when service support is not separately advertised.
 - **Deployment:** the [remote controller](../../src/deployment/single-node-remote-exec.js)
   expects Node guest operations such as `coordinator inspect` that Rust
   doesn't expose. Define a versioned guest contract for inspection, takeover,

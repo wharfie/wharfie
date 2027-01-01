@@ -19,10 +19,10 @@ Review each implementation against the same pinned case bundle.
 | 02 [#486](https://github.com/wharfie/wharfie/issues/486) | Blood | — | Pin and verify the compiler and upstream SQLite, compile on a GitHub Linux runner, link a minimal Blood-only host and exercise SQLite from two processes. | Terminate around a transaction, reopen, prove old-or-new state, contender exclusion, busy timeout and stale epoch rejection. Capture actual compiler, library and target metadata. |
 | 03 [#488](https://github.com/wharfie/wharfie/issues/488) | Blood | 02 toolchain pin | Prove supervision separately: child plus helper, partial framed I/O, bounded reads, cooperative cancel, stuck child, parent death and guard cleanup. | No inherited operator secrets, no orphan in the supervised group and no success inferred from a kill. Provide a reproducible blocker for any unsupported primitive. |
 | 04 [#491](https://github.com/wharfie/wharfie/issues/491) | Harness | 01 | Add a standalone driver, correct and deliberately faulty command peers, plus a small external mapper and handler with an independent entry journal. | Accept valid histories. Detect duplicate physical entries even with a perfect final reply, reset timers, forged replay flags and two peers returning the same incorrect result. |
-| 05 [#493](https://github.com/wharfie/wharfie/issues/493) | Rust | 04 | Adapt the resident's program launch and guard behind `Host`/`Runner`/`Launch`. Add portable commands and a read-only history exporter for tests. | Pass `timer-replay-01` and its negative cases with the production scheduler, fencing and persistence. Existing Rust consumer and identity jobs still pass. |
+| 05 [#493](https://github.com/wharfie/wharfie/issues/493) | Rust | 04 | Adapt the resident's program launch and guard behind `Host`/`Runner`/`Launch`. Add portable commands and a read-only history exporter for tests. | Pass `timer-replay-01`, its negative cases and both [verifier controls](#evidence-verifier-controls) with the production scheduler, fencing and persistence. Existing Rust consumer and identity jobs still pass. |
 | 06 [#492](https://github.com/wharfie/wharfie/issues/492) | Blood | 01, 02 | Implement validated descriptor, revision and request identities, root ownership, transactional run history, cursor and indexed work in Blood. | Concurrent starts give one durable request; a changed request conflicts. Stale epochs and wrong roots fail. An interrupted commit cannot expose a partial run. |
-| 07 [#496](https://github.com/wharfie/wharfie/issues/496) | Blood | 03, 04, 06 | Implement claim, start, supervisor, completion, timer, explicit takeover, operator and test history exporter in Blood. | Pass the same fixtures without loading a Rust/Node coordinator. A lost started attempt with no evidence blocks. |
-| 08 [#500](https://github.com/wharfie/wharfie/issues/500) | Qualification | 05, 07 | Add the two-engine GitHub Actions gate. Stage both engines with the same handler digest, each with its own revision and data root. | Produce one comparison for a single SHA and suite digest, including expected failures of faulty peers. Removing a case or one engine fails the aggregate. |
+| 07 [#496](https://github.com/wharfie/wharfie/issues/496) | Blood | 03, 04, 06 | Implement claim, start, supervisor, completion, timer, explicit takeover, operator and test history exporter in Blood. | Pass the same fixtures and both [verifier controls](#evidence-verifier-controls) without loading a Rust/Node coordinator. A lost started attempt with no evidence blocks. |
+| 08 [#500](https://github.com/wharfie/wharfie/issues/500) | Qualification | 05, 07 | Add the two-engine GitHub Actions gate. Stage both engines with the same handler digest, each with its own revision and data root. | Produce one comparison for a single SHA and suite digest, including both [verifier controls](#evidence-verifier-controls) per engine and expected failures of faulty peers. Removing a case or one engine fails the aggregate. |
 
 Start 01 and 02 together. Start 03 from the toolchain commit in 02 without
 waiting for SQLite. A failed Blood probe blocks the affected implementation and all
@@ -107,12 +107,29 @@ a ten-second test watchdog after both eligibility and takeover. This bounds
 the test, not production latency. Compare the fire and next start times, not
 the time of a later inspection. Missing a required ordering fails that trial.
 
-**Separate negative:** kill after the first physical entry and prevent a
-verified terminal. Let the supervisor account for the entire process group.
-After explicit takeover require `UNCERTAIN`, no successor and no automatic
-second entry, even on restart or duplicate submission. Reject a transcript
-from the positive case. This is the counterexample to treating the timer
-scenario's two entries as a general exactly-once claim.
+**Separate negative:** use a distinct request name, kill after the first
+physical entry and prevent a verified terminal. Let the supervisor account
+for the entire process group. After explicit takeover require an `UNCERTAIN`
+invocation, a `BLOCKED` run, no successor and no automatic second entry,
+even on restart or duplicate submission. The timer scenario's two entries
+are not a general exactly-once claim.
+
+### Evidence verifier controls
+
+On each engine, exercise the same engine evidence verifier twice:
+
+1. **Match:** take the separate successful `capture` attempt from the timer
+   case. Require acceptance of its complete, ordered transcript through the
+   verified terminal against its own exact committed start, attempt ID and
+   fence, with the runner and all supervised helpers confirmed stopped.
+2. **Mismatch:** present that same transcript against the lost attempt's
+   start. Require rejection specifically for the foreign attempt binding.
+   Verify that the lost invocation remains `UNCERTAIN` and its run `BLOCKED`,
+   with no outcome, successor or repeat entry.
+
+These are verification-only calls. Neither authorizes settlement of the lost
+attempt. A missing verifier, unsupported command or blanket rejection fails
+M1. The full reconciliation command belongs to M2.
 
 ## Decisions for PR 01 and local v1
 
@@ -201,7 +218,8 @@ time from ledger commit time and test each order:
 | Winner or evidence | Proposed portable rule |
 | --- | --- |
 | Terminal accepted before host interruption | A verified terminal can commit later. Preserve its outcome. A durable cancellation that wins the continuation race prevents a successor. |
-| Host accepts cancel before expiry | Follow [ADR 0010](decisions/0010-versioned-activity-attempt-protocol.md): cancellation owns grace even across expiry. Accept only allowed cleanup and matching `cancelled` or `protocol-failed`. A crossed success cannot substitute for a valid terminal. |
+| Host accepts cancel before expiry | Under [Activity Protocol v1](decisions/0010-versioned-activity-attempt-protocol.md), cancellation owns grace even across expiry. The wire permits cleanup logs and a `cancelled` or `protocol-failed` terminal, never a crossed success. |
+| Ledger evidence after host `cancel` | Under [ADR 0013](decisions/0013-durable-cancellation-and-evidence-reconciliation.md), `protocol-failed` after `cancel` cannot prove the handler stopped or settle the attempt, even on reconciliation. `cancelled` requires a complete verified transcript matching the exact prior request and host frame. Without a verified outcome, recovery leaves the invocation `UNCERTAIN` and the run `BLOCKED`. |
 | Expiry first, including a tie | A later cancel cannot displace expiry. Require `deadline-exceeded` at or after the persisted instant. A kill or expired clock alone leaves no verified terminal. |
 | Owner dies | The guard can relay a later cancellation but cannot publish an outcome. Require a request retained on the abandoned attempt and an exact host cancel frame for `cancelled` reconciliation. A request first recorded after uncertainty fences continuation only. Test the different [Rust relay and settlement case](../../sdk/rust/apps/tests/native/interruption.rs) explicitly. |
 | Recovered deadline | ADR 0019 excludes it. [Proposed ADR 0043](decisions/0043-workflow-activity-deadlines.md) and [Rust recovery tests](../../sdk/rust/apps/tests/native/interruption.rs) support an extension. Require an explicit decision before enabling it, including proof of observation by abandonment time. A later operator clock cannot suffice. |

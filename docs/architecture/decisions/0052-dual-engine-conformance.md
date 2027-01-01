@@ -49,10 +49,12 @@ contract from services, provider deployment and eventual distributed work.
 Its [first milestone](../dual-engine-first-proof.md) can proceed as an
 experiment. Before sealing the portable contract, record the disposition
 of existing [identity](0008-immutable-identity-spine.md),
+[cancellation and reconciliation](0013-durable-cancellation-and-evidence-reconciliation.md),
 [continuation](0019-persisted-linear-workflow-continuations.md),
 [log durability](0022-durable-activity-log-append.md),
 [log disclosure](0023-sensitive-activity-log-disclosure.md),
 [receipt](0028-versioned-durable-operation-receipts.md),
-[packaging](0030-versioned-application-package-receipt.md) and
-[output disclosure](0031-verified-sensitive-run-output.md) rules. This proposal
-alone does not supersede those decisions.
+[packaging](0030-versioned-application-package-receipt.md),
+[output disclosure](0031-verified-sensitive-run-output.md) and
+[coordinator epoch authority](0033-explicit-coordinator-epoch-authority.md)
+rules. This proposal alone does not supersede those decisions.
