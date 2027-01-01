@@ -1,0 +1,153 @@
+namespace ledger
+
+/// Internal snapshot. Do not serialize this: it includes private authority.
+pub struct View {
+    pub owner: Owner
+    pub head: Head
+    pub admission_epoch: i64
+    pub admission_digest: str
+    pub workflow: str
+    pub step: str
+    pub ordinal: i64
+    pub status: str
+    pub run_status: str
+    pub invocation_status: str
+    pub disposition: str
+    priv seal: str
+}
+
+pub struct Decision { pub replayed: bool, pub view: View }
+
+// Only after verify_all, in the very same snapshot. Fetch the current
+// projection, not the ADMITTED event's original view of the cursor.
+priv fn lookup(db: Db, name: str, owner: Owner) -> View needs { Sql } fails { Error } {
+    let s = query(db, "SELECT r.run,r.workflow,r.epoch,r.session,r.event_seal,c.head,c.continuation,c.step,c.ordinal,c.status,c.run_status,c.invocation_status,c.disposition,i.invocation FROM receipts r JOIN cursors c ON c.run=r.run JOIN invocations i ON i.run=c.run AND i.continuation=c.continuation WHERE r.name=?1",
+        [t(name)])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? { fail missing() }
+    let head = Head { run_id: text(s, 0)?, sequence: integer(s, 5)?, continuation_id: text(s, 6)?, invocation_id: text(s, 13)? }
+    let view = View {
+        owner: owner.clone(), head: move head, admission_epoch: integer(s, 2)?,
+        admission_digest: codec.sha256_hex(text(s, 3)?), workflow: text(s, 1)?,
+        step: text(s, 7)?, ordinal: integer(s, 8)?, status: text(s, 9)?,
+        run_status: text(s, 10)?, invocation_status: text(s, 11)?,
+        disposition: text(s, 12)?, seal: text(s, 4)?
+    }
+    if row(s)? { fail corrupt() }
+    move view
+}
+
+priv fn rollback(db: Db) needs { Sql } {
+    if Sql.autocommit(db) == 0 { let _ = try exec(db, "ROLLBACK") }
+}
+
+pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Sql } fails { Error } {
+    let db = store.db
+    exec(db, "BEGIN")?
+    defer { rollback(db) }
+    verify_all(db, app)?
+}
+
+pub fn inspect(store: Store, app: stage.Stage, name: str) -> View needs { Sql } fails { Error } {
+    let db = store.db
+    exec(db, "BEGIN")?
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    lookup(db, name, owner)?
+}
+
+priv fn decide(db: Db, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
+    let owner = verify_all(db, app)?
+    if scalar(db, "SELECT count(*) FROM receipts WHERE name=?1", [t(item.name)])? != 0 {
+        // Receipt resolution precedes stale-owner classification. No time,
+        // session, worker state or delivery metadata participates.
+        if scalar(db, "SELECT count(*) FROM receipts WHERE name=?1 AND run=?2 AND request=?3",
+            [t(item.name), t(item.run_id), t(canonical(item.request.binding)?)])? != 1 {
+            fail Error { code: "CONFLICT" }
+        }
+        return Decision { replayed: true, view: lookup(db, item.name, owner)? }
+    }
+    if !same_owner(owner, prior) { fail stale() }
+    let offline = prior.state != "ACTIVE"
+    let token = if offline { install(db, prior, "OFFLINE")? } else { prior.clone() }
+    let observed = std.sys.Clock.wall().ns / 1000000
+    if observed < 0 || observed > MAX_SAFE { fail io() }
+    let head = append(db, app, item, token, observed)?
+    if offline { relinquish(db, app, token, head)? }
+    let actual = verify_all(db, app)?
+    let view = lookup(db, item.name, actual)?
+    if view.admission_epoch != token.epoch || view.admission_digest != codec.sha256_hex(token.session) {
+        fail corrupt()
+    }
+    Decision { replayed: false, view: move view }
+}
+
+/// Pending until commit. On any error discard the whole proposed prefix.
+pub fn begin_admission(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
+    check_scope(app, item)?
+    exec(store.db, "BEGIN IMMEDIATE")?
+    try {
+        decide(store.db, app, item, prior)?
+    } catch {
+        e => {
+            rollback(store.db)
+            fail e
+        }
+    }
+}
+
+pub fn flush(store: Store) needs { Sql } fails { Error } {
+    require_writer(store.db)?
+    if Sql.flush(store.db) != 0 { fail io() }
+}
+
+pub fn abort(store: Store) needs { Sql } fails { Error } {
+    exec(store.db, "ROLLBACK")?
+    if Sql.autocommit(store.db) != 1 { fail io() }
+}
+
+/// A failed COMMIT is not permission to repeat the mutation. End any
+/// remaining transaction and verify the exact immutable decision afresh.
+pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Sql } fails { Error } {
+    require_writer(store.db)?
+    if (try exec(store.db, "COMMIT")).is_err() {
+        rollback(store.db)
+        let check = inspect(store, app, item.name) ?? fail io()
+        if check.seal != decision.view.seal { fail io() }
+    }
+}
+
+priv fn commit_owner(store: Store, app: stage.Stage, wanted: Owner) needs { Sql } fails { Error } {
+    if (try exec(store.db, "COMMIT")).is_err() {
+        rollback(store.db)
+        let actual = observe(store, app)?
+        if !same_owner(actual, wanted) { fail io() }
+    }
+}
+
+/// Dispatch-disabled acquisition from the exact observed IDLE predecessor.
+pub fn acquire(store: Store, app: stage.Stage, prior: Owner) -> Owner needs { Sql, Os } fails { Error } {
+    let db = store.db
+    exec(db, "BEGIN IMMEDIATE")?
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    if !same_owner(prior, owner) { fail stale() }
+    if owner.state == "ACTIVE" { fail Error { code: "OWNER_ACTIVE" } }
+    let token = install(db, prior, "WORKER")?
+    if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
+    commit_owner(store, app, token)?
+    move token
+}
+
+/// Conditional release while work is still READY. Shares the real offline
+/// release fence; no takeover, attempt transition or dispatch is implied.
+pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Sql } fails { Error } {
+    let db = store.db
+    exec(db, "BEGIN IMMEDIATE")?
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    relinquish(db, app, token, head)?
+    let released = Owner { state: "IDLE", epoch: token.epoch, session: "" }
+    if !same_owner(verify_all(db, app)?, released) { fail corrupt() }
+    commit_owner(store, app, released)?
+}

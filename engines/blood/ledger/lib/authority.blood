@@ -1,0 +1,111 @@
+namespace ledger
+
+// Private capability, not an operator response. ABSENT exists only in memory.
+pub struct Owner {
+    pub state: str
+    pub epoch: i64
+    pub session: str
+}
+
+priv fn same_owner(a: Owner, b: Owner) -> bool {
+    a.state == b.state && a.epoch == b.epoch && a.session == b.session
+}
+
+priv fn valid_session(session: str) -> bool {
+    if session.len() != 64 { return false }
+    for i in 0..session.len() {
+        let b = session.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn current(db: Db) -> Owner needs { Sql } fails { Error } {
+    let s = query(db, "SELECT slot,state,epoch,session FROM authority", [])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? { return Owner { state: "ABSENT", epoch: 0, session: "" } }
+    let state = text(s, 1)?
+    let epoch = integer(s, 2)?
+    if integer(s, 0)? != 1 || epoch < 1 || epoch > MAX_SAFE { fail corrupt() }
+    let session = if state == "IDLE" {
+        if Sql.kind(s, 3) != 5 { fail corrupt() }
+        ""
+    } else {
+        if state != "ACTIVE" { fail corrupt() }
+        let raw = text(s, 3)?
+        if !valid_session(raw) { fail corrupt() }
+        move raw
+    }
+    if row(s)? { fail corrupt() }
+    Owner { state: move state, epoch: epoch, session: move session }
+}
+
+// Acquisitions provide the epoch high-water mark even after IDLE clears
+// the capability. Every offline epoch must have exactly one admission.
+priv fn check_authority(db: Db) -> Owner needs { Sql } fails { Error } {
+    let owner = current(db)?
+    let s = query(db, "SELECT epoch,session,origin FROM acquisitions ORDER BY epoch", [])?
+    defer { let _ = Sql.finish(s) }
+    let epoch: i64 = 0
+    while row(s)? {
+        epoch += 1
+        let session = text(s, 1)?
+        let origin = text(s, 2)?
+        if integer(s, 0)? != epoch || epoch > owner.epoch || !valid_session(session) { fail corrupt() }
+        if origin == "OFFLINE" {
+            if scalar(db, "SELECT count(*) FROM receipts WHERE epoch=?1", [n(epoch)])? != 1 { fail corrupt() }
+        } else if origin != "WORKER" { fail corrupt() }
+        if epoch == owner.epoch && owner.state == "ACTIVE" &&
+            (origin != "WORKER" || owner.session != session) { fail corrupt() }
+    }
+    if epoch != owner.epoch { fail corrupt() }
+    owner
+}
+
+priv fn install(db: Db, prior: Owner, origin: str) -> Owner needs { Sql, Os } fails { Error } {
+    require_writer(db)?
+    if prior.epoch >= MAX_SAFE { fail stale() }
+    let bytes: Vec<u8> = Vec.filled(32, 0)
+    if Os.random(mut bytes) != 32 { fail io() }
+    let session = std.enc.hex_str(bytes)
+    let epoch = prior.epoch + 1
+    if prior.state == "ABSENT" && prior.epoch == 0 && prior.session == "" {
+        change(db, "INSERT INTO authority SELECT 1,'ACTIVE',1,?1 WHERE NOT EXISTS (SELECT 1 FROM authority)", [t(session)])?
+    } else if prior.state == "IDLE" && prior.session == "" {
+        change(db, "UPDATE authority SET state='ACTIVE',epoch=epoch+1,session=?2 WHERE slot=1 AND state='IDLE' AND epoch=?1 AND session IS NULL",
+            [n(prior.epoch), t(session)])?
+    } else { fail stale() }
+    change(db, "INSERT INTO acquisitions VALUES(?1,?2,?3)", [n(epoch), t(session), t(origin)])?
+    Owner { state: "ACTIVE", epoch: epoch, session: move session }
+}
+
+// Check the presented session bytes, never an epoch-derived or exported
+// digest. No check made before BEGIN IMMEDIATE substitutes for this one.
+priv fn fence(db: Db, app: stage.Stage, token: Owner) needs { Sql } fails { Error } {
+    require_writer(db)?
+    binding(db, app)?
+    if token.state != "ACTIVE" || !same_owner(current(db)?, token) { fail stale() }
+}
+
+pub struct Head {
+    pub run_id: str
+    pub sequence: i64
+    pub continuation_id: str
+    pub invocation_id: str
+}
+
+priv fn ready_fence(db: Db, app: stage.Stage, token: Owner, head: Head) needs { Sql } fails { Error } {
+    fence(db, app, token)?
+    if scalar(db, "SELECT count(*) FROM runs WHERE run=?1 AND app=?2 AND revision=?3 AND head=?4",
+        [t(head.run_id), t(app.app_id), t(app.revision_id), n(head.sequence)])? != 1 ||
+        scalar(db, "SELECT count(*) FROM cursors WHERE run=?1 AND head=?2 AND continuation=?3 AND disposition='ACTIVITY_RUNNABLE'",
+        [t(head.run_id), n(head.sequence), t(head.continuation_id)])? != 1 ||
+        scalar(db, "SELECT count(*) FROM invocations WHERE run=?1 AND invocation=?2 AND continuation=?3 AND status='RUNNABLE'",
+        [t(head.run_id), t(head.invocation_id), t(head.continuation_id)])? != 1 { fail stale() }
+}
+
+priv fn relinquish(db: Db, app: stage.Stage, token: Owner, head: Head) needs { Sql } fails { Error } {
+    ready_fence(db, app, token, head)?
+    change(db, "UPDATE authority SET state='IDLE',session=NULL WHERE slot=1 AND state='ACTIVE' AND epoch=?1 AND session=?2",
+        [n(token.epoch), t(token.session)])?
+}

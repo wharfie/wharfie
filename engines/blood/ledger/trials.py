@@ -1,0 +1,229 @@
+"""Independent, dispatch-disabled Linux proof. Never log private rows."""
+
+from base64 import urlsafe_b64encode
+from contextlib import closing, contextmanager
+from copy import deepcopy
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+
+ENGINE, CONTRACT = map(Path, sys.argv[1:])
+HERE = Path(__file__).resolve().parent
+BUNDLE = "fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf"
+SCHEMA = "blood.m1.1"
+DB = "blood.sqlite3"
+PIN = "WHARFIE_PORTABLE_DESCRIPTOR_SHA256"
+EXIT = {"USAGE": 2, "MAPPER": 2, "DESCRIPTOR": 2, "NOT_FOUND": 3,
+        "CONFLICT": 4, "OWNER_ACTIVE": 4, "STALE_EPOCH": 4,
+        "WRONG_STORE": 5, "UNSUPPORTED": 5, "INTEGRITY": 6, "IO": 6}
+TIMEOUT = 10
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def encode(value):
+    # Independent subset: ASCII non-index keys and small integer numbers.
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def identity(domain, prefix, body):
+    raw = sha256(domain.encode() + b"\0" + encode(body).encode()).digest()
+    return prefix + "_" + urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def check_bundle():
+    members = json.loads((CONTRACT / "profiles.json").read_bytes())["suiteFiles"]
+    files = [CONTRACT / p for p in members]
+    files += [p for p in (CONTRACT / "vectors").rglob("*") if p.is_file()]
+    h = sha256()
+    for p in sorted(files, key=lambda p: p.as_posix().encode()):
+        data = p.read_bytes()
+        h.update(p.relative_to(CONTRACT).as_posix().encode() + b"\0")
+        h.update(str(len(data)).encode() + b"\0" + data)
+    assert len(files) == 32 and h.hexdigest() == BUNDLE
+    print("Case bundle SHA-256 (32 files):", BUNDLE)
+
+
+def lock(*paths):
+    files = [p for path in paths for p in (path.rglob("*") if path.is_dir() else [path]) if p.is_file()]
+    return digest(encode({str(p.relative_to(Path.cwd())): digest(p.read_bytes()) for p in files}).encode())
+
+
+def descriptor():
+    d = json.loads((CONTRACT / "descriptor.json").read_bytes())
+    d["engine"] = "blood"
+    d["inputs"].update(
+        source=lock(HERE / "sentinel"),
+        dependencies=lock(Path.cwd() / "experiments/blood-runtime/toolchain/lock.sh"),
+        runtime=lock(HERE / "lib", HERE / "probe", HERE.parent / "codec/lib"),
+        loader=lock(HERE.parent / "stage/lib", HERE / "workspace.blood", HERE / "build.sh"),
+    )
+    for name in ("engine", "handler"):
+        raw = ENGINE.with_name(name).read_bytes()
+        d["payloads"][name] = {"bytes": len(raw), "sha256": digest(raw)}
+    return d
+
+
+def ids(d, name="check", workflow="check"):
+    c = d["contract"]
+    app, definition = c["appId"], c["workflows"][workflow]
+    revision = identity("wharfie:portable-revision:v1", "wrv1", dict(
+        kind="portableRevision", descriptorVersion=1, schemaVersion=1, engine="blood",
+        inputs=d["inputs"], contract=c))
+    plan = identity("wharfie:workflow-plan:v1", "wfp", dict(
+        kind="workflowPlan", schemaVersion=1, appId=app, workflowId=workflow,
+        revisionId=revision, definition=definition))
+    run = identity("wharfie:workflow-run:v1", "wfr", dict(appId=app, idempotencyKey=name))
+    first = definition["steps"][0]
+    step = dict(runId=run, stepId=first["id"], stepIndex=0)
+    cont = identity("wharfie:workflow-continuation:v1", "wfc", dict(step, planId=plan))
+    invocation = identity("wharfie:workflow-invocation:v1", "wfi", dict(
+        step, activityId=first["activity"], continuationId=cont))
+    return app, revision, run, plan, cont, invocation
+
+
+def private(path):
+    path.mkdir(mode=0o700)
+    return path
+
+
+def contents(root):
+    result = {}
+    for p in root.rglob("*"):
+        data = os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None
+        st = p.lstat()
+        result[str(p.relative_to(root))] = (st.st_mode, st.st_ino, st.st_mtime_ns, data)
+    return result
+
+
+def result(mode, rc, out, err, error=None):
+    expected = (EXIT[error], (error + "\n").encode()) if error else (0, b"")
+    # Never dump arbitrary process output, environment, rows or request data.
+    actual = next((k for k in EXIT if err == (k + "\n").encode()), "other")
+    assert (rc, err) == expected, (mode, error, rc, actual, len(out), len(err))
+    assert not error or not out, mode
+    return out
+
+
+class Fixture:
+    def __init__(self, base):
+        self.base = base
+        self.stage = private(base / "stage")
+        self.engine = self.stage / "engine"
+        self.file = self.stage / "descriptor.json"
+        for name in ("engine", "handler"):
+            path = self.stage / name
+            shutil.copyfile(ENGINE.with_name(name), path)
+            path.chmod(0o500)
+        self.d = descriptor()
+        self.p, self.q = str(base / "input"), str(base / "other")
+        self.pin(encode(self.d).encode())
+
+    def pin(self, data):
+        self.file.unlink(missing_ok=True)
+        self.file.write_bytes(data)
+        self.file.chmod(0o400)
+        self.env = {"WHARFIE_PORTABLE_DESCRIPTOR": str(self.file), PIN: digest(data)}
+
+    def command(self, root, mode, name="check", path=None, workflow="check", raw=None):
+        argv = [self.engine, mode, name]
+        if path is not None or raw is not None:
+            argv.extend([workflow, raw if raw is not None else encode(dict(path=path))])
+        return argv, dict(self.env, WHARFIE_DATA_ROOT=str(root))
+
+    def call(self, root, mode, *, error=None, **kw):
+        argv, env = self.command(root, mode, **kw)
+        proc = subprocess.run(argv, env=env, capture_output=True, timeout=TIMEOUT)
+        return result(mode, proc.returncode, proc.stdout, proc.stderr, error)
+
+    def receipt(self, out, replayed=None, *, name="check", epoch=1, state="IDLE", workflow="check"):
+        app, rev, run, *_ = ids(self.d, name, workflow)
+        first = self.d["contract"]["workflows"][workflow]["steps"][0]
+        doc = dict(schemaVersion=1, scope=dict(appId=app, revisionId=rev, runId=run),
+                   current=dict(stepId=first["id"], stepIndex=0, status="READY",
+                                runStatus="RUNNING", invocationStatus="RUNNABLE"))
+        if replayed is None:
+            doc.update(kind="wharfie.portable.inspect", authority=dict(state=state, epoch=epoch), timer=None)
+        else:
+            doc.update(kind="wharfie.portable.start", name=name, workflowId=workflow, replayed=replayed)
+        assert out.endswith(b"\n") and out.count(b"\n") == 1 and json.loads(out) == doc
+
+    def start(self, root, path, replayed=False, name="check", workflow="check"):
+        out = self.call(root, "start", name=name, path=path, workflow=workflow)
+        self.receipt(out, replayed, name=name, workflow=workflow)
+
+
+def rows(root):
+    # Never allow the external observer to perform SQLite recovery.
+    assert set(contents(root)) == {DB}
+    uri = (root / DB).as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("BEGIN")
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        tables = {t for (t,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        assert tables == {"binding", "acquisitions", "authority", "events", "receipts",
+                          "runs", "plans", "cursors", "invocations", "work"}
+        return {t: db.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall() for t in tables}
+
+
+def check(f, root, path):
+    app, rev, run, plan, cont, invocation = ids(f.d)
+    definition = f.d["contract"]["workflows"]["check"]
+    before = contents(root)
+    data = rows(root)
+    assert data["binding"] == [("blood", app, rev, SCHEMA, "READY")]
+    assert data["authority"] == [(1, "IDLE", 1, None)]
+    [(epoch, session, origin)] = data["acquisitions"]
+    assert (epoch, origin) == (1, "OFFLINE") and len(bytes.fromhex(session)) == 32
+    session_hash = digest(session.encode())
+    caller, value = {"metadata": {}}, {"path": path}
+    binding = dict(caller=caller, input=value, workflowId="check", planId=plan, revisionId=rev)
+    body = dict(caller=caller, input=value, workflowId="check", planId=plan, name="check")
+    [(rid, seq, txn, kind, observed, ep, raw, step, ordinal, payload, seal)] = data["events"]
+    assert (rid, seq, txn, kind, ep, raw, step, ordinal) == (run, 1, 1, "ADMITTED", 1, session, "capture", 0)
+    assert payload == encode(body) and 0 < observed <= time.time_ns() // 1_000_000
+    assert seal == digest("\0".join([SCHEMA, "blood", app, rev, run, "1", "1", "ADMITTED",
+                                     str(observed), "1", session, "capture", "0", payload]).encode())
+    assert data["receipts"] == [(run, "check", "check", plan, encode(value), encode(caller),
+                                 1, session, session_hash, seal, encode(binding))]
+    assert data["runs"] == [(run, app, rev, 1)]
+    assert data["plans"] == [(run, plan, encode(definition))]
+    assert data["cursors"] == [(run, 1, plan, cont, "capture", 0, "READY", "RUNNING", "RUNNABLE", "ACTIVITY_RUNNABLE")]
+    assert data["invocations"] == [(run, invocation, "capture", "capture", 0, cont,
+                                    encode(value), digest(encode(value).encode()), "RUNNABLE", 0)]
+    assert data["work"] == [(run, app, rev, 1, cont, "ACTIVITY", invocation, None)]
+    f.receipt(f.call(root, "inspect"))
+    assert f.call(root, "audit") == f"1 {session_hash} null\n".encode()
+    assert before == contents(root)
+
+
+def basic(f):
+    root = private(f.base / "basic")
+    f.call(root, "inspect", error="NOT_FOUND")
+    f.call(root, "start", path="relative", error="MAPPER")
+    assert not contents(root)
+    f.start(root, f.p)
+    check(f, root, f.p)
+    before = contents(root)
+    f.start(root, f.p, True)
+    f.call(root, "start", path=f.q, error="CONFLICT")
+    assert before == contents(root)
+    print("Cold read, immutable request, exact replay and changed-input conflict passed")
+
+
+if __name__ == "__main__":
+    check_bundle()
+    with TemporaryDirectory() as tmp:
+        basic(Fixture(Path(tmp)))

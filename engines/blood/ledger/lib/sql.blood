@@ -1,0 +1,131 @@
+namespace ledger
+
+pub struct Error { pub code: str }
+
+priv fn io() -> Error { Error { code: "IO" } }
+priv fn corrupt() -> Error { Error { code: "INTEGRITY" } }
+priv fn wrong() -> Error { Error { code: "WRONG_STORE" } }
+priv fn missing() -> Error { Error { code: "NOT_FOUND" } }
+priv fn stale() -> Error { Error { code: "STALE_EPOCH" } }
+
+@derive(Copy)
+@repr(transparent) priv struct Db { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct Stmt { priv raw: u64 }
+
+pub extern service Sql {
+    fn open(path: [u8], flags: i32, mut rc: i32) -> Option<Db> = "wf_db_open"
+    fn close(db: Db) -> i32 = "sqlite3_close"
+    fn prepare(db: Db, sql: [u8], mut rc: i32) -> Option<Stmt> = "wf_db_prepare"
+    fn step(s: Stmt) -> i32 = "sqlite3_step"
+    fn finish(s: Stmt) -> i32 = "sqlite3_finalize"
+    fn changes(db: Db) -> i32 = "sqlite3_changes"
+    fn bind(s: Stmt, i: i32, data: [u8]) -> i32 = "wf_db_bind"
+    fn bind_int(s: Stmt, i: i32, n: i64) -> i32 = "sqlite3_bind_int64"
+    fn kind(s: Stmt, i: i32) -> i32 = "sqlite3_column_type"
+    fn integer(s: Stmt, i: i32) -> i64 = "sqlite3_column_int64"
+    fn bytes(s: Stmt, i: i32) -> i32 = "sqlite3_column_bytes"
+    fn copy(s: Stmt, i: i32, mut dst: [u8]) -> i32 = "wf_db_copy"
+    fn timeout(db: Db, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn readonly(db: Db, schema: std.ffi.CStr) -> i32 = "sqlite3_db_readonly"
+    fn autocommit(db: Db) -> i32 = "sqlite3_get_autocommit"
+    fn state(db: Db, schema: std.ffi.CStr) -> i32 = "sqlite3_txn_state"
+    fn flush(db: Db) -> i32 = "sqlite3_db_cacheflush"
+    fn serialize(db: Db, schema: std.ffi.CStr, mut dst: [u8]) -> i64 = "wf_db_image"
+}
+
+priv const WAIT_MS: i32 = 1500
+priv const MAX_SAFE: i64 = 9007199254740991
+priv const READ: i32 = 1
+priv const WRITE: i32 = 2
+
+priv fn database(path: str, flags: i32) -> Db needs { Sql } fails { Error } {
+    let rc: i32 = 0
+    let db = Sql.open("$path\u{0}", flags, mut rc) ?? fail io()
+    if rc != 0 || Sql.timeout(db, WAIT_MS) != 0 {
+        let _ = Sql.close(db)
+        fail io()
+    }
+    db
+}
+
+priv enum Param { Text(str), Int(i64) }
+
+priv fn t(value: str) -> Param { .Text(value.clone()) }
+priv fn n(value: i64) -> Param { .Int(value) }
+
+priv fn query(db: Db, sql: str, args: Vec<Param>) -> Stmt needs { Sql } fails { Error } {
+    let rc: i32 = 0
+    let s = Sql.prepare(db, sql, mut rc) ?? fail io()
+    for i in 0..args.len() {
+        let index = i.to_i32() + 1
+        rc = match args[i] {
+            .Text(p) => Sql.bind(s, index, p)
+            .Int(v) => Sql.bind_int(s, index, v)
+        }
+        if rc != 0 {
+            let _ = Sql.finish(s)
+            fail io()
+        }
+    }
+    s
+}
+
+priv fn row(s: Stmt) -> bool needs { Sql } fails { Error } {
+    match Sql.step(s) {
+        100 => true
+        101 => false
+        11 | 26 => fail corrupt()
+        _ => fail io()
+    }
+}
+
+priv fn integer(s: Stmt, i: i32) -> i64 needs { Sql } fails { Error } {
+    if Sql.kind(s, i) != 1 { fail corrupt() }
+    Sql.integer(s, i)
+}
+
+// Never treat a NUL-terminated prefix or a pointer into a finalized statement
+// as a retained value. Validate storage class before SQLite can coerce it.
+priv fn text(s: Stmt, i: i32) -> str needs { Sql } fails { Error } {
+    if Sql.kind(s, i) != 3 { fail corrupt() }
+    let size = Sql.bytes(s, i)
+    if size <= 0 || size.to_u64() > codec.MAX_CANONICAL { fail corrupt() }
+    let bytes: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    if Sql.copy(s, i, mut bytes) != size { fail io() }
+    std.text.from_utf8_slice(bytes) ?? fail corrupt()
+}
+
+priv fn execute(db: Db, sql: str, args: Vec<Param>) needs { Sql } fails { Error } {
+    let s = query(db, sql, args)?
+    defer { let _ = Sql.finish(s) }
+    if row(s)? { fail io() }
+}
+
+priv fn exec(db: Db, sql: str) needs { Sql } fails { Error } {
+    execute(db, sql, [])?
+}
+
+priv fn change(db: Db, sql: str, args: Vec<Param>) needs { Sql } fails { Error } {
+    execute(db, sql, args)?
+    if Sql.changes(db) != 1 { fail stale() }
+}
+
+priv fn scalar(db: Db, sql: str, args: Vec<Param>) -> i64 needs { Sql } fails { Error } {
+    let s = query(db, sql, args)?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? { fail corrupt() }
+    let value = integer(s, 0)?
+    if row(s)? { fail corrupt() }
+    value
+}
+
+priv fn expect(db: Db, sql: str, value: str) needs { Sql } fails { Error } {
+    let s = query(db, sql, [])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? || text(s, 0)? != value || row(s)? { fail corrupt() }
+}
+
+priv fn require_writer(db: Db) needs { Sql } fails { Error } {
+    if Sql.autocommit(db) != 0 || Sql.state(db, c"main") != 2 { fail io() }
+}

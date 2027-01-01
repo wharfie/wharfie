@@ -1,0 +1,80 @@
+namespace ledger
+
+pub const SCHEMA: str = "blood.m1.1"
+
+// One physical schema. Only the empty image constructor executes DDL. Compare
+// the actual catalog (including explicit indexes) on every subsequent open.
+priv fn schema() -> Vec<str> {
+    [
+        "CREATE TABLE binding(engine TEXT NOT NULL, app TEXT NOT NULL, revision TEXT NOT NULL, schema_id TEXT NOT NULL, phase TEXT NOT NULL) STRICT",
+        "CREATE TABLE authority(slot INTEGER PRIMARY KEY CHECK(slot=1), state TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT) STRICT",
+        "CREATE TABLE acquisitions(epoch INTEGER PRIMARY KEY, session TEXT NOT NULL UNIQUE, origin TEXT NOT NULL) STRICT",
+        "CREATE TABLE runs(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL) STRICT",
+        "CREATE TABLE plans(run TEXT PRIMARY KEY, plan TEXT NOT NULL, definition TEXT NOT NULL) STRICT",
+        "CREATE TABLE events(run TEXT NOT NULL, seq INTEGER NOT NULL, txn INTEGER NOT NULL, kind TEXT NOT NULL, observed INTEGER NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, body TEXT NOT NULL, seal TEXT NOT NULL, PRIMARY KEY(run,seq)) STRICT",
+        "CREATE TABLE receipts(run TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, workflow TEXT NOT NULL, plan TEXT NOT NULL, input TEXT NOT NULL, caller TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, session_digest TEXT NOT NULL, event_seal TEXT NOT NULL, request TEXT NOT NULL) STRICT",
+        "CREATE TABLE cursors(run TEXT PRIMARY KEY, head INTEGER NOT NULL, plan TEXT NOT NULL, continuation TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, status TEXT NOT NULL, run_status TEXT NOT NULL, invocation_status TEXT, disposition TEXT NOT NULL) STRICT",
+        "CREATE TABLE invocations(run TEXT NOT NULL, invocation TEXT NOT NULL, activity TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, continuation TEXT NOT NULL, input TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(run,invocation)) STRICT",
+        "CREATE TABLE work(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL, continuation TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, due INTEGER) STRICT",
+        "CREATE INDEX eligible ON work(app,revision,kind,due,run)"
+    ]
+}
+
+priv fn binding(db: Db, app: stage.Stage) needs { Sql } fails { Error } {
+    if scalar(db, "PRAGMA application_id", [])? != 1464222257 ||
+        scalar(db, "PRAGMA user_version", [])? != 1 { fail wrong() }
+    let catalog = query(db, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid", [])?
+    defer { let _ = Sql.finish(catalog) }
+    let expected = schema()
+    for i in 0..expected.len() {
+        if !row(catalog)? || text(catalog, 0)? != expected[i] { fail wrong() }
+    }
+    if row(catalog)? { fail wrong() }
+    let s = query(db, "SELECT engine,app,revision,schema_id,phase FROM binding", [])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? || text(s, 0)? != "blood" || text(s, 1)? != app.app_id ||
+        text(s, 2)? != app.revision_id || text(s, 3)? != SCHEMA ||
+        text(s, 4)? != "READY" || row(s)? { fail wrong() }
+}
+
+// Only the schema and immutable binding are read without SQLite locks.
+// Neither is ever updated by a writer. immutable=1 ignores the journal;
+// a mismatched DB (even with a hot journal) cannot trigger recovery.
+priv fn identify(dir: i32, app: stage.Stage) needs { Sql } fails { Error } {
+    let path = "file:/proc/self/fd/$dir/blood.sqlite3?immutable=1"
+    let db = database(path, READ + 64)? // SQLITE_OPEN_URI
+    defer { let _ = Sql.close(db) }
+    if Sql.readonly(db, c"main") != 1 { fail wrong() }
+    binding(db, app)?
+}
+
+priv fn empty_image(app: stage.Stage, mut bytes: [u8]) -> u64 needs { Sql } fails { Error } {
+    let db = database(":memory:", 6)? // CREATE applies only in memory
+    defer { let _ = Sql.close(db) }
+    exec(db, "BEGIN IMMEDIATE")?
+    exec(db, "PRAGMA application_id=1464222257")?
+    exec(db, "PRAGMA user_version=1")?
+    let declarations = schema()
+    for i in 0..declarations.len() { exec(db, declarations[i])? }
+    change(db, "INSERT INTO binding VALUES('blood',?1,?2,?3,'READY')",
+        [t(app.app_id), t(app.revision_id), t(SCHEMA)])?
+    exec(db, "COMMIT")?
+    binding(db, app)?
+    let size = Sql.serialize(db, c"main", mut bytes)
+    if size <= 0 { fail io() }
+    size.to_u64()
+}
+
+priv fn configure(db: Db, app: stage.Stage, writable: bool, flags: i32) needs { Sql } fails { Error } {
+    let ro: i32 = if flags == READ { 1 } else { 0 }
+    if Sql.readonly(db, c"main") != ro { fail io() }
+    exec(db, "PRAGMA trusted_schema=OFF")?
+    if !writable { exec(db, "PRAGMA query_only=ON")? }
+    exec(db, "PRAGMA synchronous=FULL")?
+    let query_only: i64 = if writable { 0 } else { 1 }
+    if scalar(db, "PRAGMA query_only", [])? != query_only ||
+        scalar(db, "PRAGMA synchronous", [])? != 2 ||
+        scalar(db, "PRAGMA busy_timeout", [])? != WAIT_MS.to_i64() { fail io() }
+    expect(db, "PRAGMA journal_mode", "delete")?
+    binding(db, app)?
+}

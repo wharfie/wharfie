@@ -1,0 +1,20 @@
+Package {
+    name: "ledger"
+    deps: [Dep { name: "codec" }, Dep { name: "stage", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "wf_db_open", "wf_db_prepare", "wf_db_bind", "wf_db_copy", "wf_db_image",
+            "sqlite3_step", "sqlite3_finalize", "sqlite3_close", "sqlite3_changes",
+            "sqlite3_bind_int64", "sqlite3_column_int64", "sqlite3_column_type",
+            "sqlite3_column_bytes", "sqlite3_busy_timeout", "sqlite3_db_readonly",
+            "sqlite3_get_autocommit", "sqlite3_txn_state", "sqlite3_db_cacheflush",
+            "wf_dir_open", "wf_dir_stat", "wf_dir_next", "wf_dir_link",
+            "wf_dir_write", "wf_dir_random", "getuid", "fdopendir",
+            "closedir", "flock", "close", "fsync"
+        ]
+        linux: Link {
+            c_sources: ["sqlite3.c", "sqlite.c", "linux.c"]
+            c_flags: ["-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION=1", "-DSQLITE_DQS=0"]
+        }
+    }
+}

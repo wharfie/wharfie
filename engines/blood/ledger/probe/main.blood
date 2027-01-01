@@ -1,0 +1,139 @@
+namespace admission
+
+// Private, dispatch-disabled consumer. Cuts live outside the library.
+priv extern service Gate {
+    fn wait(fd: i32, ms: i32) -> i32 = "wf_probe_wait"
+}
+
+priv fn fault() -> ledger.Error { ledger.Error { code: "IO" } }
+
+priv fn gate(fd: i32, boundary: str, run: str, epoch: i64) needs { Gate, ledger.Os, std.sys.Stdio } fails { ledger.Error } {
+    let value = if epoch == 0 { "null" } else { "$epoch" }
+    let line = "$boundary 1 $run null $value\n"
+    if fd < 3 || ledger.Os.write(fd, line) != line.len().to_i64() || Gate.wait(0, 10000) != 1 { fail fault() }
+    let input = std.bytes.Bytes.new()
+    let got = std.sys.Stdio.read_in_max(mut input, 1) ?? fail fault()
+    if got != 1 || (input.to_str() ?? "") != "G" { fail fault() }
+}
+
+priv fn initialize(root: str, app: stage.Stage, item: ledger.Intent, mode: str, fd: i32) needs { Gate, ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error } {
+    let p = ledger.initialize(root, app, item)?
+    defer { ledger.unlock(p) }
+    if p.fresh && mode == "before-publication" { gate(fd, "root-before-publication", item.run_id, 0)? }
+    ledger.publish(p, app)?
+    if p.fresh && mode == "after-publication" { gate(fd, "root-published", item.run_id, 0)? }
+}
+
+priv fn scope(app: stage.Stage, v: ledger.View) -> str {
+    "{\"appId\":\"${app.app_id}\",\"revisionId\":\"${app.revision_id}\",\"runId\":\"${v.head.run_id}\"}"
+}
+
+priv fn current(v: ledger.View) -> str {
+    "{\"stepId\":\"${v.step}\",\"stepIndex\":${v.ordinal},\"status\":\"${v.status}\",\"runStatus\":\"${v.run_status}\",\"invocationStatus\":\"${v.invocation_status}\"}"
+}
+
+priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate, ledger.Os, ledger.Sql, std.sys.Stdio, std.sys.Clock } fails { ledger.Error, std.sys.IoError } {
+    let _ = ledger.preflight(root, app)?
+    // This seam consumes an actual mapped value, not handler argv. Process
+    // supervision and the public operator belong to the dispatch integration.
+    let input = codec.decode(args[3]) ?? fail ledger.Error { code: "MAPPER" }
+    let item = ledger.prepare(app, args[2], args[1], input)?
+    if args[0] == "race" { gate(fd, "before-initialization", item.run_id, 0)? }
+    initialize(root, app, item, args[0], fd)?
+    let store = ledger.open(root, app, true)?
+    defer { ledger.close(store) }
+    let prior = ledger.observe(store, app)?
+    if args[0] == "before-writer" { gate(fd, "before-writer", item.run_id, prior.epoch)? }
+    let result = ledger.begin_admission(store, app, item, prior)?
+    let epoch = result.view.admission_epoch
+    if args[0] == "abort" {
+        ledger.flush(store)?
+        ledger.abort(store)?
+        std.sys.Stdio.write_out("rolled-back $epoch\n")?
+        return
+    }
+    if args[0] == "before-commit" {
+        ledger.flush(store)?
+        gate(fd, "before-commit", item.run_id, epoch)?
+    }
+    ledger.commit(store, app, item, result)?
+    if args[0] == "after-commit" { gate(fd, "after-commit", item.run_id, epoch)? }
+    let run = scope(app, result.view)
+    let now = current(result.view)
+    std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.start\",\"schemaVersion\":1,\"scope\":$run,\"name\":\"${args[1]}\",\"workflowId\":\"${result.view.workflow}\",\"replayed\":${result.replayed},\"current\":$now}\n")?
+}
+
+priv fn control(root: str, app: stage.Stage, mode: str, name: str) needs { ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    let store = ledger.open(root, app, mode != "inspect" && mode != "audit")?
+    defer { ledger.close(store) }
+    let view = ledger.inspect(store, app, name)?
+    if mode == "inspect" {
+        let run = scope(app, view)
+        let now = current(view)
+        std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.inspect\",\"schemaVersion\":1,\"scope\":$run,\"current\":$now,\"authority\":{\"state\":\"${view.owner.state}\",\"epoch\":${view.owner.epoch}},\"timer\":null}\n")?
+    } else if mode == "audit" {
+        // Only for the private observer, never printed in Actions.
+        let digest = if view.owner.state == "IDLE" { "null" } else { codec.sha256_hex(view.owner.session) }
+        std.sys.Stdio.write_out("${view.admission_epoch} ${view.admission_digest} $digest\n")?
+    } else if mode == "acquire" {
+        let token = ledger.acquire(store, app, view.owner)?
+        std.sys.Stdio.write_out("acquired ${token.epoch}\n")?
+    } else {
+        match mode {
+            "release" => ()
+            "stale-epoch" => { view.owner.epoch -= 1 }
+            "stale-session" => {
+                let replacement = codec.sha256_hex(view.owner.session)
+                if replacement == view.owner.session || replacement.len() != view.owner.session.len() { fail fault() }
+                view.owner.session = move replacement
+            }
+            "stale-head" => { view.head.sequence += 1 }
+            "stale-cursor" => { view.head.continuation_id = view.head.invocation_id.clone() }
+            _ => fail ledger.Error { code: "USAGE" }
+        }
+        ledger.release(store, app, view.owner, view.head)?
+        std.sys.Stdio.write_out("released ${view.owner.epoch}\n")?
+    }
+}
+
+priv fn run(args: Vec<str>) needs { Gate, stage.Files, ledger.Os, ledger.Sql, std.sys.Stdio, std.sys.Clock } fails { stage.Error, ledger.Error, std.sys.IoError } {
+    let app = stage.load()?
+    let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail fault()
+    let root = path.to_str() ?? fail fault()
+    if args.len() == 2 {
+        control(root, app, args[0], args[1])?
+    } else if args.len() == 4 || args.len() == 5 {
+        let fd: i32 = if args.len() == 5 {
+            let number = std.num.parse_u64(args[4]) ?? fail fault()
+            if number > 65535 { fail fault() }
+            number.to_i32()
+        } else { -1 }
+        start(root, app, args, fd)?
+    } else { fail ledger.Error { code: "USAGE" } }
+}
+
+priv fn refuse(code: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes("$code\n")?
+    match code {
+        "DESCRIPTOR" | "MAPPER" | "USAGE" => 2u8
+        "NOT_FOUND" => 3u8
+        "CONFLICT" | "STALE_EPOCH" | "OWNER_ACTIVE" => 4u8
+        "UNSUPPORTED" | "WRONG_STORE" => 5u8
+        "IO" | "INTEGRITY" => 6u8
+        _ => 1u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    provide { Gate, stage.Files, ledger.Os, ledger.Sql } {
+        try {
+            run(args)?
+            0u8
+        } catch {
+            stage.Error { code } => refuse(code)?
+            ledger.Error { code } => refuse(code)?
+            _ => ?
+        }
+    }
+}
