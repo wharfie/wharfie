@@ -121,8 +121,10 @@ For pipe stdout an `O_PATH` handle pins the inode without keeping a
 reader or writer open. After group exit the observer checks for residual
 bytes and requires EOF; a retained writer fails even if the leader exited.
 For file stdout it compares the final size and bytes after shutdown.
-For every activity check the input channel for extra host bytes at held
-cuts and after shutdown. Decoder, identity and verifier commands must read
+For every activity bind the prefilled input at exec and each subsequent
+accepted pipe write to the same start. Check the queue at held cuts and
+require EOF after shutdown. Even draining a duplicate before the final
+check cannot undo its write. Decoder, identity and verifier commands must read
 the complete supplied bytes and then EOF, even for a refusal. Inherited
 Linux syscall-entry filters cover the worker and descendants; incomplete
 stops or lost continuations fail the exercise. Resolver checks use each
@@ -130,6 +132,12 @@ stopped caller's own working directory or directory fd.
 The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.
 The controlled clock cannot advance the monotonic watchdog.
+`Observer.watchdog` reports `guard-deadline` offsets for the first signal,
+hard kill, both member exits and reporter exit from both guard creation
+and launch syscall entry. Require live members before successful guard
+signalling, at least 60 s from the later endpoint to the first signal,
+and group cleanup by 65 s from the earlier endpoint. Neither exec nor
+delivery restarts the clock.
 
 For `mapper-01/timeout`, `mapper-deadline` records the fork-to-exec interval,
 then offsets in microseconds from the observed exec stop to the first engine

@@ -134,10 +134,12 @@ class History:
         self.check(snapshot, authority, kinds, epochs, stable=stable)
 
     def authority(self, snapshot, public):
+        require("authority" in snapshot, "authority")
         stored = snapshot["authority"]
         if public is None:
             same(stored, None, "authority")
             return None
+        require(type(stored) is dict, "authority")
         digest = stored.get("sessionDigest")
         if public["state"] == "IDLE":
             require("sessionDigest" in stored and digest is None, "authority-session")

@@ -109,20 +109,8 @@ def launch_audit(observer):
         at = time.monotonic()
         worker = observer.commands.get(observer.caller(pid))
         if number not in create:
-            if number in writes and args[0] == 1 and observer.stdout:
-                # An ordinary Go activity may migrate from its exec thread.
-                # Observe only its writes, including on a replacement thread.
-                leader = thread_group(pid)
-                if leader in observer.stdout:
-                    require(number == 1 and pid not in observer.io_stops, "activity-write")
-                    def accepted(size):
-                        if size > 0:
-                            output = observer.stdout[leader]
-                            require(size <= args[2] and len(output)+size <= 1048580, "extra-stdout")
-                            data = sample(pid, args[1], size)
-                            require(len(data) == size, "activity-write")
-                            output.extend(data)
-                    observer.io_stops[pid] = accepted
+            if number in writes:
+                observer.channel_write(pid, number, args)
             if worker and observer.proving is worker and pid != observer.launch_guard:
                 if number in writes:
                     fd = f"/proc/{pid}/fd/{ctypes.c_int(args[0]).value}"
@@ -441,14 +429,31 @@ def guard_signals(observer):
         if not observer.apps:
             return
         app = observer.apps[0]
-        if thread_group(pid) != app.parent:
+        if os.getpgid(pid) == app.group:
             return
         target, sig = signal_target(pid, number, args)
         if not sig:
             return
+        first = []
         for member in [app, *observer.helpers]:
             if target in (member.pid, -member.group):
-                observer.signals.setdefault(member.pid, {}).setdefault(sig, now)
+                require(thread_group(pid) == app.parent, "guard-sender")
+                signals = observer.signals.get(member.pid, {})
+                if sig not in signals:
+                    state = Path(f"/proc/{member.pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
+                    require(member.pid in observer.live and state in (b"R", b"S", b"D", b"t"),
+                            "guard-not-live")
+                    first.append(member.pid)
+        if first:
+            # Retain the conservative syscall-entry timestamp, but credit
+            # the signal only after its sender reports kernel success.
+            def accepted(result):
+                require(result == 0, "guard-signal-failed")
+                for target_pid in first:
+                    observer.signals.setdefault(target_pid, {}).setdefault(sig, now)
+
+            require(pid not in observer.io_stops, "guard-signal-stop")
+            observer.io_stops[pid] = accepted
 
     return EntryAudit(SIGNAL_CALLS, check)
 
@@ -608,6 +613,8 @@ class Observer:
         self.first_write = {}
         self.watch_input = False
         self.inputs = {}
+        self.host_pipes = {}
+        self.prefilled = {}
         self.retained = []
         self.input_fd = None
 
@@ -636,6 +643,50 @@ class Observer:
         require(self.stdout[app.pid] == expected, "activity-stdout")
         self.final_output(app, expected)
 
+    def channel_write(self, pid, number, args):
+        # Identify the actual pipe, including dup aliases and writes made
+        # after the recipient exited. Merely checking FIONREAD would miss
+        # extra bytes that the host itself consumed before the next cut.
+        output = None
+        if self.host_pipes:
+            name = os.readlink(f"/proc/{pid}/fd/{args[0]}")
+            output = self.host_pipes.get(name)
+        if output is None and args[0] == 1 and self.stdout:
+            # An ordinary Go activity may migrate from its exec thread.
+            output = self.stdout.get(thread_group(pid))
+        if output is None:
+            return
+        require(pid not in self.io_stops and pid not in self.writers, "channel-write")
+        if number == 1:
+            buffers = [args[1:3]]
+        else:
+            require(number == 20 and args[2] <= 1024, "channel-write")
+            rows = sample(pid, args[1], args[2]*16)
+            require(len(rows) == args[2]*16, "channel-vector")
+            buffers = list(struct.iter_unpack("QQ", rows))
+
+        def accepted(size):
+            if size <= 0:
+                return
+            require(len(output)+size <= 1048580, "extra-channel-bytes")
+            for address, length in buffers:
+                take = min(size, length)
+                if take:
+                    data = sample(pid, address, take)
+                    require(len(data) == take, "channel-write")
+                    output.extend(data)
+                    size -= take
+            require(size == 0, "channel-write")
+
+        self.io_stops[pid] = accepted
+
+    def host_bytes(self, fd, expected, rule):
+        name = os.readlink(f"/proc/self/fd/{fd}")
+        # A prefilled prefix at the exec stop is bound by the exact journal
+        # (or the held unread queue). Every later write is observed directly.
+        first = self.prefilled[name]
+        require(first <= len(expected) and self.host_pipes[name] == expected[first:], rule)
+
     def mapped_by(self, command, path, code=0):
         children = [m for m in self.mappers if self.caller(m.pid) == command.proc.pid]
         require(len(children) == 1, "mapper-caller")
@@ -653,6 +704,7 @@ class Observer:
         if stat.S_ISREG(os.fstat(fd).st_mode):
             require(os.pread(fd, len(start)+1, 0) == start, "host-reply")
             return
+        self.host_bytes(fd, start, "host-reply")
         require(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)) == bytes(4), "host-reply")
         if not held:
             require(app.pid in self.exits and app.parent in self.exits, "host-channel")
@@ -672,6 +724,7 @@ class Observer:
         queued, = struct.unpack("i", fcntl.ioctl(self.input_fd, termios.FIONREAD, bytes(4)))
         require(queued == len(expected), "delivery-cut")
         if final:
+            self.host_bytes(self.input_fd, expected, "delivery-cut")
             require(os.read(self.input_fd, len(expected)+1) == expected
                     and os.read(self.input_fd, 1) == b"", "delivery-cut")
 
@@ -703,18 +756,25 @@ class Observer:
         def offset(at):
             return None if at is None else int((at-last)*1e6)
 
+        def from_guard(at):
+            return None if at is None else int((at-first)*1e6)
+
+        def timing(member):
+            observed = self.signals.get(member.pid, {})
+            start = min(observed.values(), default=None)
+            kill = observed.get(signal.SIGKILL)
+            exit_time = self.exit_times.get(member.pid)
+            return dict(signalUs=offset(start), signalFromGuardUs=from_guard(start),
+                        killUs=offset(kill), killFromGuardUs=from_guard(kill),
+                        exitUs=offset(exit_time), exitFromGuardUs=from_guard(exit_time))
+
         try:
             self.wait(lambda: app.parent in self.exits, first+65, "group-watchdog")
         finally:
+            end = self.exit_times.get(app.parent)
             note("guard-deadline", releaseBracketUs=int((last-first)*1e6)+1,
-                 execUs=offset(app.at), reporterExitUs=offset(self.exit_times.get(app.parent)),
-                 reporterFromGuardUs=offset(self.exit_times.get(app.parent)) + int((last-first)*1e6)
-                 if app.parent in self.exits else None,
-                 members=[dict(signalUs=offset(min(self.signals.get(p.pid, {}).values(), default=None)),
-                               signalFromGuardUs=int((min(self.signals[p.pid].values())-first)*1e6)
-                               if p.pid in self.signals else None,
-                               killUs=offset(self.signals.get(p.pid, {}).get(signal.SIGKILL)),
-                               exitUs=offset(self.exit_times.get(p.pid))) for p in members])
+                 execUs=offset(app.at), reporterExitUs=offset(end), reporterFromGuardUs=from_guard(end),
+                 members=[timing(p) for p in members])
         require(self.exit_times[app.parent] <= first+65, "group-watchdog")
         for p in members:
             signals = self.signals.get(p.pid, {})
@@ -796,6 +856,12 @@ class Observer:
             self.inputs[pid] = os.open(proc / "fd/0", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             kind = os.fstat(self.inputs[pid]).st_mode
             require(stat.S_ISFIFO(kind) or stat.S_ISREG(kind), "host-channel")
+            if stat.S_ISFIFO(kind):
+                name = os.readlink(proc / "fd/0")
+                require(name not in self.host_pipes, "shared-host-channel")
+                self.host_pipes[name] = bytearray()
+                self.prefilled[name], = struct.unpack("i", fcntl.ioctl(
+                    self.inputs[pid], termios.FIONREAD, bytes(4)))
             if self.watch_input:
                 require(self.input_fd is None, "extra-host-channel")
                 self.input_fd = self.inputs[pid]

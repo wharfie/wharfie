@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from boundaries import admission, codec_inputs, inspect_stage, private_codec, race as admit_race
-from contract import TRIALS, Violation, canonical, identity, matrix, packed
+from contract import TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
 from processes import Command, pipe_end, syscall_stop, until
@@ -139,8 +139,9 @@ class Judge(unittest.TestCase):
                     t.observer.proceed(1, 0)
 
     def test_duplicate_start_on_live_and_completed_channels(self):
-        for live in (False, True):
-            with self.subTest(live=live), peer(options, "duplicate-start") as cfg:
+        for fault, live in [("duplicate-start", False), ("duplicate-start", True),
+                            ("drained-duplicate", False)]:
+            with self.subTest(fault=fault, live=live), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, "^host-reply$"):
                     with fresh(cfg, "timer-replay-01", "due") as t:
                         held(t) if live else success(t)
@@ -185,10 +186,20 @@ class Judge(unittest.TestCase):
                     with fresh(cfg, "codec-01", "trailing") as t:
                         private_codec(t, b"{}[]", None)
         with peer(options, "skip-verifier-eof") as cfg:
-            with self.assertRaisesRegex(Violation, "^input-eof$"):
-                with fresh(cfg, "evidence-pair-01", "match") as t:
-                    data = packed(dict(transcriptBytes=1, transcriptSha256="0"*64))+b"x"
-                    Command(t.observer, [cfg.verifier], t.env, data=data).finish()
+            with fresh(cfg, "timer-replay-01", "before") as t:
+                transcript = success(t, collect=True)
+                target = dict(scope=t.ids.scope, invocationId=t.ids.inv[0],
+                              attemptId=t.ids.attempt(0), generation=1)
+                data = packed(dict(verificationVersion=1, operation="verify-only", target=target,
+                                   transcriptBytes=len(transcript), transcriptSha256=sha(transcript),
+                                   exit=dict(leaderExitCode=0, stdoutEnded=True, reporterStopped=True,
+                                             groupExited=True))) + transcript
+                cmd = Command(t.observer, [cfg.verifier], t.env, data=data)
+                with self.assertRaisesRegex(Violation, "^input-eof$"):
+                    cmd.finish()
+                verdict(cmd.proc.returncode, bytes(cmd.out), bytes(cmd.err),
+                        cfg.locks["verifier"]["sha256"], sha(transcript), t.history.original,
+                        "evidence-match")
 
     def test_pipe_end_requires_the_last_writer_to_close(self):
         reader, writer = os.pipe()
@@ -262,10 +273,13 @@ class Judge(unittest.TestCase):
     def test_replay_pre_read_is_a_whole_observation(self):
         with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:
             t.admit()
-            for field, rule in [("runs", "run-membership"), ("receipt", "projection")]:
+            for field, rule in [("runs", "run-membership"), ("receipt", "projection"),
+                                ("authority", "authority")]:
                 changed = deepcopy(t.history.anchor)
                 if field == "runs":
                     changed["runs"] = []
+                elif field == "authority":
+                    changed["authority"] = None
                 else:
                     changed["runs"][0]["receipt"]["name"] = "other"
                 with self.subTest(field=field), patch.object(t, "snapshot", return_value=changed):

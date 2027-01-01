@@ -582,6 +582,14 @@ def guard():
                         if len(terminal) > 2*1048580:
                             sys.exit(1)
                     child.wait(timeout=max(0, deadline-time.monotonic()))
+                    if FAULT == "drained-duplicate":
+                        reader = os.open(f"/proc/self/fd/{child.stdin.fileno()}", os.O_RDONLY)
+                        try:
+                            os.write(child.stdin.fileno(), header + body)
+                            if os.read(reader, len(header + body)) != header + body:
+                                sys.exit(1)
+                        finally:
+                            os.close(reader)
                 except sp.TimeoutExpired:
                     os.killpg(child.pid, signal.SIGTERM)
                     try:
