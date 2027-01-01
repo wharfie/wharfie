@@ -6,7 +6,16 @@ Package a JavaScript, TypeScript or Rust CLI, leave work running on a trusted
 host, then reconnect with the same executable to see what happened and change
 what runs next. That's the [product goal](PROJECT.md).
 
-**Next, prove single-host operation beyond hosted checks.** Verify that
+**Engineering priority, 2027-01-01:** Node orchestration is
+[maintenance-only](docs/architecture/dual-engine-plan.md#freeze-and-baseline).
+The [proposed design](docs/architecture/dual-engine-plan.md) pairs five
+authoring front ends with two independent engines. Start the conformance
+contract and Blood feasibility probes together, then run the
+[same crash and replay proof](docs/architecture/dual-engine-first-proof.md)
+on Rust and Blood. Follow [#476](https://github.com/wharfie/wharfie/issues/476)
+for progress. Existing service support and release qualification continue.
+
+**For the next preview, prove single-host operation beyond hosted checks.** Verify that
 operators can inspect a busy service, recover after a crash and roll back an
 update on AWS and Hetzner.
 
@@ -223,6 +232,7 @@ prerelease and check anonymous downloads. Update the public entry points
   disk with it, and `deployment exec` can't run the [cold backup](docs/guides/backup-restore.md)
   because it requires a running service. Design and prove a retained-data
   capability before claiming durability beyond the root disk's lifetime.
+  Route any new engine behavior through the Rust/Blood contract.
   Abrupt power and disk loss are untested.
 - **Trim the first install.** The [August 6 measurement](docs/product/magnetic-first-run.md#acceptance-check)
   was 205 npm packages and a 148.5 MiB macOS executable. Measure the next
@@ -231,6 +241,11 @@ prerelease and check anonymous downloads. Update the public entry points
 <a id="in-parallel-measure-the-rust-resident"></a>
 
 ## In parallel: evaluate the JS/TS bridge
+
+Carry the experiment's test cases into the proposed
+[JS/TS front end](docs/architecture/dual-engine-plan.md#front-end-delivery)
+for both engines. In that design Node runs application code; the selected
+engine schedules and recovers work.
 
 The [bridge](experiments/rust-runtime/README.md#build-and-run-a-javascript-application)
 runs JS/TS in Node children under the Rust resident. It is separate from
@@ -259,6 +274,10 @@ storage compatibility and the same operator commands as the Node host.
 
 ## Later: recover on a second trusted machine
 
+Route new work to a separate Rust/Blood distributed profile after single-host
+qualification. Preserve the Node proofs below as evidence. The Node
+orchestration freeze includes activation of internal features.
+
 The [trusted-node proof](docs/guides/trusted-node-proof.md) exercises enrollment,
 revocation, exact revision and capability checks, mutual TLS, single-use
 leases and recovery under a newer coordinator epoch. It now covers worker
@@ -270,8 +289,9 @@ is separate. The activation-readiness decision remains **NO-GO**: the public
 DynamoDB resident gate stays closed, and there is no packaged mesh command or
 public automatic failover.
 
-Provision restricted lease redemption, cross-host service ownership and real
-cross-host payload and snapshot storage. On two machines, pin one
+For the proposed profile, provision restricted lease redemption, cross-host
+service ownership and real cross-host payload and snapshot storage.
+On two machines, pin one
 single-Region, non-global DynamoDB table, close admission and seal a settled
 checkpoint (this does not claim arbitrary crash-time recovery without a sealed
 copy). Lose the coordinator host, reconstruct on the second machine, adopt
@@ -289,8 +309,10 @@ that proof. A committed outcome doesn't imply exactly-once execution.
 
 The [project boundaries](PROJECT.md#deliberate-boundaries) still apply.
 Defer multi-active coordinators and a web UI. Add single-host features only
-when a real application needs them. More providers, topologies or resource
-types need both a passing two-provider proof and an explicit capability decision.
+when a real application needs them. Route new orchestration behavior through
+the common conformance contract to both Rust and Blood.
+More providers, topologies or resource types need both a passing two-provider
+proof and an explicit capability decision.
 
 End each item with a proof someone can run. Keep historical results in
 checkpoints, ADRs and tests. Run privileged, native, Docker, systemd, block-device

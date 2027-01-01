@@ -1,6 +1,6 @@
 # Wharfie project charter
 
-**Status:** experimental single-host preview · **Last updated:** 2026-12-30
+**Status:** experimental single-host preview · **Last updated:** 2027-01-01
 
 ## One sentence
 
@@ -39,13 +39,29 @@ Wharfie closes that authoring-to-operation gap. It carries an operator-approved 
 
 Wharfie does not preserve an abstract "will" or a chat transcript. It preserves executable behavior and the legible history required to understand and evolve that behavior.
 
+## Engine direction
+
+**Policy from 2027-01-01: Node orchestration is maintenance-only.**
+Maintain existing deployments, stores and recovery paths. Apply the
+[maintenance rule](docs/architecture/dual-engine-plan.md#freeze-and-baseline)
+to behavior, including changes through shared modules. JS/TS authoring,
+activity adapters and transport, packaging and build tooling remain active.
+
+New orchestration behavior starts in one versioned conformance suite and
+targets two independent implementations, Rust and Blood. Under
+[proposed ADR 0052](docs/architecture/decisions/0052-dual-engine-conformance.md),
+authors would choose Rust, JS/TS, Blood, Go or Python independently of the
+engine. The [delivery plan](docs/architecture/dual-engine-plan.md) describes
+the proofs required. The [current hosts and defaults](#language-boundary)
+still apply. A new default, data migration or retirement needs a separate decision.
+
 ## North-star experience
 
 A developer should be able to:
 
-1. Write a normal CLI in TypeScript, JavaScript or Rust and run it locally with ordinary argv, stdio, and exit semantics.
+1. Write a normal CLI in Rust, JS/TS, Blood, Go or Python and run it locally with ordinary argv, stdio, and exit semantics.
 2. Mark named operations as durable activities and compose them into workflows or schedules.
-3. Package the application as one approachable executable that does not require Node, a container runtime, Kubernetes, or a hosted orchestration service on the target machine.
+3. Package the application as one executable with its runtime included. The target needs no separate language installation, container runtime, Kubernetes, or hosted orchestration service.
 4. Give that executable credentials through a provider's normal credential chain and preview the narrow runtime substrate it needs.
 5. Deploy it as a persistent service, close the laptop, and let the declared work continue.
 6. Return later with the same executable to inspect revisions, runs, attempts, effects, logs, and node health; intervene when necessary; and upgrade or roll back explicitly.
@@ -56,6 +72,8 @@ Local and single-node operation require no external Wharfie control plane. The d
 ## Product model
 
 - **Application:** the developer-owned CLI plus its declared operational behavior.
+- **Front end:** the language tools for declaring an application, mapping arguments and implementing its CLI and activities.
+- **Engine:** the implementation that owns durable state, scheduling, recovery and operator decisions for one installation.
 - **Revision:** an immutable logical version of application behavior, configuration, and locked inputs. A revision owns target-specific artifacts, and runs pin the revision.
 - **Artifact:** a content-addressed executable or component payload for one target that belongs to a revision. "One executable" means one file for the selected target, not one binary that runs on every platform.
 - **Activity:** a named, serializable unit of work. This is the durable execution and placement boundary.
@@ -75,10 +93,9 @@ These are the public concepts. Existing build-resource abstractions and provider
 
 Wharfie should provide:
 
-- TypeScript/JavaScript and Rust authoring with one workflow model and a shared operator interface;
+- Rust, JS/TS, Blood, Go and Python authoring with one workflow model and a shared operator interface;
 - a normal local CLI experience before any deployment is required;
-- portable application executables built with Cargo for Node-free Rust applications
-  or the Node SEA toolchain for Node-hosted applications;
+- target-specific application executables with an explicit engine and all required runtime inputs;
 - durable single-node execution with an inspectable run, invocation, attempt, and effect ledger;
 - schedules, workflows, retries, cancellation, intervention, and recovery;
 - a trusted-node mesh with explicit enrollment, capability-aware placement, and fenced leases;
@@ -101,7 +118,7 @@ Wharfie is not:
 - a general cloud infrastructure-as-code system;
 - a trustless, Byzantine, or internet-scale peer-to-peer mesh;
 - a hosted orchestration service requirement;
-- a general multi-language application framework or build system;
+- a general application framework or build system for arbitrary languages;
 - an agent framework, prompt store, or chat-session persistence layer; or
 - a promise that arbitrary user code physically executes exactly once.
 
@@ -154,6 +171,9 @@ Applications declare portable needs. Deployment profiles map those needs to AWS,
 Provisioning must use normal credential chains, preview mutations, distinguish managed resources from external references, record ownership receipts, bootstrap narrowly scoped runtime identities, and destroy only resources Wharfie owns.
 
 ### Language boundary
+
+These are the current hosts. See [engine direction](#engine-direction) for
+the proposed design.
 
 TypeScript/JavaScript and [Rust](docs/guides/rust-applications.md) are first-class ways to write an application. Rust authors can implement the CLI, durable argument mapper and typed activities without writing JavaScript. Both paths use the same workflow definitions, revision pinning, fencing and rules for uncertain outcomes.
 
