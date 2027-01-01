@@ -297,6 +297,16 @@ class Judge(unittest.TestCase):
                     with self.assertRaisesRegex(Violation, "^canonical-transport$"):
                         private_codec(t, raw, answer)
 
+    def test_literal_schedule_preserves_both_documents_and_private_probes(self):
+        with peer(options) as cfg, fresh(cfg, "codec-01", "trailing") as t:
+            for descriptor, _, raw, answer in dict(codec_inputs(cfg.descriptor))["trailing"]:
+                inspect_stage(t, descriptor, 2, "DESCRIPTOR")
+                private_codec(t, raw, answer)
+            self.assertEqual(t.trace()["actions"], ["fresh"] + 2 * [
+                "pin-literal", "inspect", "check-unchanged", "canonical"])
+            self.assertEqual(len({p["inputSha256"] for p in t.binding["canonical"]}), 2)
+            self.assertEqual(len({p["pin"] for p in t.binding["declarations"]}), 2)
+
     def test_forbidden_effect_response(self):
         for name in ("effect-request", "effect-request-failed"):
             with self.subTest(name=name), peer(options) as cfg, tempfile.TemporaryDirectory() as directory:

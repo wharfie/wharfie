@@ -55,6 +55,13 @@ whole command, including the fresh-root setup that precedes a fault.
 * `result:"pass"` is one matrix key. `schedule` begins with `trial:<name>`.
   `actions` records the order actually exercised; `order` adds elapsed
   milliseconds, heads, counts, epoch brackets, cuts and timer observations.
+  For descriptor and codec probes include each pin or substitution,
+  inspect and unchanged check. Include each private canonical call only
+  when exercised. Consent refusals record both resolver conditions.
+  For missing and changed STARTED evidence the same cell includes the
+  completed copy and a second fresh run stopped before release; its
+  `unreleased` observations have their own time origin. The gate checks
+  these schedules against preselected inputs, never against a peer run.
   `transactions` are observed ordinals in event order. Compare times
   **within** a trial. New runs have different roots, wall times, sessions
   and fences. Never use one engine's answers to judge another.

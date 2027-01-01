@@ -116,7 +116,7 @@ def private_codec(t, raw, answer):
     t.binding.setdefault("canonical", []).append(dict(
         inputSha256=sha(raw), inputBytes=len(raw), exit=expected[0],
         stdoutBytes=len(expected[1]), stdoutSha256=sha(expected[1])))
-    t.note("canonical", bytes=len(raw), exit=expected[0])
+    t.mark("canonical", bytes=len(raw), exit=expected[0])
 
 
 def replace(path, data):
@@ -146,7 +146,7 @@ def stage_checks(config):
         require([app.argv[1:] for app in t.observer.cli] == [["ctl", "", "--"]]
                 and not any(t.root.iterdir()), "cli-launch")
         t.check()
-        t.note("ordinary-argv", exit=7)
+        t.mark("ordinary-argv", exit=7)
         yield t.trace()
 
 
@@ -154,7 +154,6 @@ def inspect_stage(t, raw, code, reason):
     config = t.build
     handler = t.stage / "handler"
     before = t.check(), contents(t.root), contents(t.witness)
-    ordered = t.trial in SCHEDULES["probes"]["descriptor-01"]["contract"]
     try:
         if raw is None:
             replace(handler, handler.read_bytes() + b"\0")
@@ -163,11 +162,14 @@ def inspect_stage(t, raw, code, reason):
                 changed["payloads"]["handler"] = measured(handler)
             raw = canonical(changed)
             require((sha(raw) != config.descriptor_hash) == (t.trial == "stale-pin"), "tamper-setup")
+            action = "retain-pin" if t.trial == "stale-pin" else "replace-handler"
         else:
             t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = sha(raw)
+            action = "pin-original" if t.trial == "valid" else "pin-mutant"
+            if t.case == "codec-01":
+                action = "pin-literal"
         replace(t.descriptor, raw)
-        if ordered:
-            t.mark("pin-mutant")
+        t.mark(action)
         t.binding.setdefault("declarations", []).append(dict(
             bytes=len(raw), sha256=sha(raw), pin=t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"],
             handler=measured(handler)))
@@ -176,8 +178,7 @@ def inspect_stage(t, raw, code, reason):
         audit = None if code == 3 else unresolved(t.root, rule="descriptor-store")
         cmd = t.command("inspect", audit=audit)
         t.finish(cmd, expected=code, error=reason)
-        if ordered:
-            t.mark("inspect")
+        t.mark("inspect")
         require(t.observer.execs[count:] == [cmd.proc.pid] and not any(t.root.iterdir()),
                 "rejected-stage-mutation")
         t.history.physical(t.observer, [])
@@ -188,8 +189,8 @@ def inspect_stage(t, raw, code, reason):
         if code == 6:
             replace(handler, config.handler.read_bytes())
     require((t.check(), contents(t.root), contents(t.witness)) == before, "stage-effects")
-    if ordered:
-        t.mark("check-unchanged")
+    t.mark("check-unchanged")
+    if t.trial in SCHEDULES["probes"]["descriptor-01"]["contract"]:
         same(t.actions, SCHEDULES["probes"]["descriptor-01"]["actions"], "descriptor-order")
 
 
