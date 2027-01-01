@@ -17,7 +17,8 @@ from processes import EntryAudit, until
 from recovery import delayed_reporter, finish_app, fire_cut, guard, held, interrupted_drain, prepared_exit
 from roots import race
 from run import paired, peer
-from schedules import Transcripts, check_samples, cleanup, dispatch, first_worker, success, watch_wait
+from schedules import (CaptureClock, Transcripts, check_samples, cleanup, dispatch, first_worker,
+                       success, watch_wait)
 from trial import create, fresh
 from wire import hostile, variant
 
@@ -66,6 +67,42 @@ class Cuts(unittest.TestCase):
                     first_worker(t, None, False)
             self.assertNotIn("kill-reap", caught.exception.replay["actions"])
 
+    def test_only_the_guard_can_write_the_complete_source(self):
+        with peer(options, "split-transcript") as cfg, fresh(cfg, "timer-replay-01", "before") as t:
+            t.admit()
+            proof, _ = first_worker(t, None, True)
+            self.assertTrue(proof == (t.witness / "wire").read_bytes())
+            self.assertIn("cleanup-ack", t.actions)
+        for fault, release in [("repair-transcript", False), ("repair-transcript", True),
+                               ("rewrite-transcript", False), ("overlap-transcript", False),
+                               ("late-transcript", False)]:
+            with self.subTest(fault=fault, release=release), peer(options, fault) as cfg:
+                cfg.release = release
+                with self.assertRaisesRegex(Violation, "^transcript-source$") as caught:
+                    with fresh(cfg, "timer-replay-01", "after" if release else "before") as t:
+                        t.admit()
+                        first_worker(t, None, not release)
+                # All frames agree at settlement. A mutation after the
+                # capture ACK must still be observed through cleanup.
+                self.assertEqual(t.history.current["status"], "WAITING")
+                actions = caught.exception.replay["actions"]
+                self.assertEqual("capture-ack" in actions, fault == "late-transcript")
+                self.assertNotIn("kill-reap", actions)
+
+    def test_retained_file_must_match_the_accepted_guard_bytes(self):
+        with peer(options) as cfg, fresh(cfg, "guard-01", "owner-finish") as t, \
+                closing(Transcripts(t)) as files:
+            worker, app = held(t, audit=files)
+            t.kill(worker)
+            finish_app(t, app, files)
+            # Change the pinned file outside the traced tree. Only the
+            # accepted-byte digest distinguishes this same-size substitute.
+            path = t.root / "positive.frames"
+            substitute = bytes(path.stat().st_size)
+            path.write_bytes(substitute)
+            with self.assertRaisesRegex(Violation, "^guard-evidence$"):
+                files.match(app, substitute, retained="guard-evidence")
+
     def test_cleanup_tracks_the_source_not_its_name_or_a_settlement_copy(self):
         with peer(options) as cfg, fresh(cfg, "guard-01", "owner-finish") as t, \
                 closing(Transcripts(t)) as files:
@@ -77,7 +114,7 @@ class Cuts(unittest.TestCase):
             # Keep the original transcript but remove only its exit receipt.
             (t.root / "positive.exit").unlink()
             with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
-                files.exit_facts(app, fd, raw)
+                files.exit_facts(app, fd, raw, withheld=False)
             # Exercise the cleanup predicate on this isolated guard output.
             # A rename hides the original name, not the live inode.
             original = Path(os.readlink(f"/proc/self/fd/{fd}"))
@@ -164,6 +201,54 @@ class Cuts(unittest.TestCase):
             replay = caught.exception.replay
             self.assertEqual(replay["actions"][-1], "takeover")
             self.assertNotIn("fire-committed", [e["action"] for e in replay["order"]])
+
+    def test_real_wait_cannot_be_scheduled_at_claim(self):
+        for release, collect in [(False, True), (False, False), (True, False)]:
+            with self.subTest(release=release, collect=collect), peer(options, "presampled-capture") as cfg:
+                cfg.release = release
+                with self.assertRaisesRegex(Violation, "^schedule-bracket$") as caught:
+                    with fresh(cfg, "timer-replay-01", "before" if collect else "after") as t:
+                        t.admit()
+                        first_worker(t, None, collect)
+                replay = caught.exception.replay
+                stamp, = [e for e in replay["order"] if e["action"] == "schedule-bracket"]
+                self.assertEqual(stamp["scheduled"], t.history.prefix[1]["observedAtUnixMs"])
+                self.assertLess(stamp["scheduled"], stamp["captureReapedMs"])
+                self.assertLessEqual(stamp["captureReapedMs"], stamp["firstWaitingMs"])
+                self.assertEqual(stamp["hitMs"] is None, release)
+                self.assertNotIn("capture-ack", replay["actions"])
+                self.assertNotIn("kill-reap", replay["actions"])
+        # An intentionally fixed workflow clock need not follow host time.
+        with peer(options) as cfg, fresh(cfg, "timer-replay-01", "due") as t:
+            t.admit()
+            first_worker(t, 1, False)
+            self.assertEqual(t.history.timer["scheduledAtUnixMs"], 1)
+            self.assertFalse(any(e["action"] == "schedule-bracket" for e in t.log))
+
+    def test_schedule_uses_first_visible_wait_and_clock_uncertainty(self):
+        observer = SimpleNamespace(apps=[SimpleNamespace(pid=3, at=.5)],
+                                   exit_times={3: .9}, guard_reaped_at={3: 1.0})
+        t = SimpleNamespace(observer=observer, ids=SimpleNamespace(delay=2000),
+                            history=SimpleNamespace(timer=None), note=lambda *a, **k: None)
+        worker = SimpleNamespace(unix_ms=100)
+        with patch("schedules.correlate", return_value=(0, 0)) as offset, \
+                closing(CaptureClock(t, None)) as clock:
+            observer.on_capture_read(900)  # STARTED
+            observer.on_capture_read(1010)  # first WAITING
+            t.history.timer = dict(scheduledAtUnixMs=1010)
+            observer.on_capture_read(1050)
+            clock.check(worker, 1020)
+            for scheduled, hit, public, high in [(1011, None, 1020, 0), (1010, None, 1009, 0),
+                                                 (1010, 1009, None, 0), (1000, 1010, None, 1_000_000)]:
+                t.history.timer["scheduledAtUnixMs"] = scheduled
+                clock.hit_ms = hit
+                offset.return_value = (0, high)
+                with self.subTest(stamp=(scheduled, hit, public, high)), \
+                        self.assertRaisesRegex(Violation, "^schedule-bracket$"):
+                    clock.check(worker, public)
+            offset.return_value = (0, 3_000_001)
+            with self.assertRaisesRegex(Violation, "^clock-step$"):
+                clock.check(worker, 1020)
 
     def test_visibility_uses_first_bytes_not_time_of_processing(self):
         # In both cases the post-read contains a valid fire at D. Only the
