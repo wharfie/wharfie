@@ -1,5 +1,11 @@
 namespace probe
 
+priv fn render(value: codec.Value) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = codec.canonical(value) ?? return 5
+    std.sys.Stdio.write_out(bytes)?
+    0
+}
+
 // A separate, test-only consumer. No access to files or expected answers.
 // Distinct exits let the driver insist that malformed input fails in decode.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
@@ -11,7 +17,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
         return 0
     }
     let value = codec.decode(input) ?? return 2
-    if args[0] == "authored" {
+    if args[0] == "wrap" && args.len() == 3 {
+        let fields: Vec<codec.Member> = []
+        fields.push(codec.Member { key: args[1].clone(), value: move value })
+        fields.push(codec.Member { key: args[2].clone(), value: .Null })
+        return render(.Object(move fields))?
+    } else if args[0] == "bits" && args.len() == 2 {
+        let bits = std.num.parse_u64(args[1]) ?? return 1
+        return render(.Number(std.f64.from_bits(bits)))?
+    } else if args[0] == "authored" {
         if (try codec.check_authored(value)).is_err() { return 3 }
     } else if args[0] == "select" {
         if value is .Object(fields) {
@@ -22,7 +36,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
         let result = codec.identity(args[1], args[2], value) ?? return 4
         std.sys.Stdio.write_out("${result.sha256}\n${result.id}\n")?
     } else if args[0] != "document" { return 1 }
-    let bytes = codec.canonical(value) ?? return 5
-    std.sys.Stdio.write_out(bytes)?
-    0
+    render(value)?
 }

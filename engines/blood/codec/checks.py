@@ -128,6 +128,90 @@ def identity_controls(rows):
     print("identity-01 six raw locks; links, domain/prefix, revision, sibling and generation controls")
 
 
+def grammar():
+    positives = [
+        (b"\t\n[ false, null, true, {}, [] ]\r ", b"[false,null,true,{},[]]"),
+        (br'"\/\\\""', br'"/\\\""'),
+        (br'"\uFEFF\udbff\udFff\u2029"', '"\ufeff\U0010ffff\u2029"'.encode()),
+        (br'{"\u0065\u0301":1,"\u00e9":2}', '{"e\u0301":1,"é":2}'.encode()),
+        (br'{"b":{"01":0,"0":1},"a":[2,1]}', b'{"a":[2,1],"b":{"0":1,"01":0}}'),
+    ]
+    for i, (raw, expected) in enumerate(positives):
+        assert run(f"text-{i}", raw) == expected, i
+    bad = [
+        b"", b"\t\r\n ", b"true false", b"null\0", b"\x0b1", b"[0,\x0c1]",
+        b"nul", b"True", b"fals", b"undefined", b"[1 2]", b"[1,]", b"[,1]",
+        b'{"key":}', b'{1:2}', b'{"x":1,}', b'{"a":1 "b":2}', b'{"x"0}',
+        b'"\t"', b'"a\x00"', b'"', b'"\\', br'"\v"', br'"\u12x4"', br'"\u123"',
+        br'"\ud800\u0061"', br'"\udfff\ud800"', br'{"\uDABC":0}', br'{"\uDD00":0}',
+        br'[{"a":1,"\u0061":2}]', br'{"x":{"\u0000":0,"\u0000":1}}',
+        b'"\x80"', b'"\xc0\xaf"', b'"\xe0\x80\x80"', b'"\xed\xa0\x80"',
+        b'"\xf4\x90\x80\x80"', b'"\xf0\x90\x80"', b'{"\xff":0}', b'[\xef\xbb\xbf0]',
+        b'"' + b"x" * 256 + b'\xc3("',
+    ]
+    for i, raw in enumerate(bad):
+        run(f"grammar-{i}", raw, status=2)
+    print(f"grammar: {len(positives)} canonical, {len(bad)} refused")
+
+
+def keys():
+    def object_bytes(names):
+        return b"{" + b",".join(b'"' + k.encode() + b'":0' for k in names) + b"}"
+
+    ordered = [
+        "0", "2", "10", "4294967294", "", "-1", "00", "01", "1e2", "4294967295",
+        "4294967296", "99999999999", "a", "a\ud7ff", "a\U00010000", "a\U0010ffff",
+        "a\ue000", "a\uffff", "\ud7ff", "\U00010000", "\U00100000", "\ue000", "\uffff",
+    ]
+    assert run("index/UTF-16", object_bytes(reversed(ordered))) == object_bytes(ordered)
+    # Cross the small-vector sort path, including a duplicate at opposite ends.
+    many = [str(i) for i in range(16384)]
+    assert run("wide", object_bytes(reversed(many))) == object_bytes(many)
+    run("wide duplicate", object_bytes([*many, many[0]]), status=2)
+    print("keys: array indices, UTF-16 boundaries, 16384 members and duplicate")
+
+
+def numbers():
+    # Fixed decimal expectations, no conversion through the driver's floats.
+    positive = [
+        ("0.000e-123456789012345678901", "0"),
+        ("1.0", "1"),
+        ("-10.01000E+0002", "-1001"),
+        ("100000000000000000000000000e-27", "0.1"),
+        ("1E-6", "0.000001"),
+        ("-1.000e-7", "-1e-7"),
+        ("0.000000123456789", "1.23456789e-7"),
+        ("10e-324", "1e-323"),
+        ("-5e-324", "-5e-324"),
+        ("2.2250738585072014e-308", "2.2250738585072014e-308"),
+        ("1.0000000000000002", "1.0000000000000002"),
+        ("1.23456789012345670", "1.2345678901234567"),
+        ("1e15", "1000000000000000"),
+        ("4503599627370495.5", "4503599627370495.5"),
+    ]
+    for sign in ("", "-"):
+        for n in (2**53 - 2, 2**53 - 1):
+            positive.append((f"{sign}{n}0e-1", f"{sign}{n}"))
+    for raw, expected in positive:
+        assert run(raw, raw.encode()) == expected.encode(), raw
+    negative = [
+        "+1", "-", "01", "-01", ".5", "-.1", "1.", "1.e5", "1e", "1e+", "1e-",
+        "1e+-2", "1E1e1", "0x10", "NaN", "Infinity", "-Infinity", "-0.00e-999",
+        "1e20", "1e21", "-1e21", "1e9999999999999999999", "1e-9999999999999999",
+        "1e-324", "4e-324", "4.9406564584124654e-324", "0.10000000000000001",
+        "0.1000000000000000055511151231257827021181583404541015625",
+        "333333333.33333329", "4503599627370495.25", "9007199254740991.1",
+        "9.007199254740992e15", "-9007199254740992", "9007199254740993",
+    ]
+    for raw in negative:
+        run(raw, raw.encode(), status=2)
+    zeros = b"0" * (LIMIT - 16)
+    assert run("padded exponent", b"1e+" + zeros + b"1") == b"10"
+    assert run("cancelled exponent", b"1" + zeros + b"e-" + str(len(zeros)).encode()) == b"1"
+    run("hidden precision", b"0.1" + zeros + b"1", status=2)
+    print(f"numbers: {len(positive)} canonical, {len(negative)} refused, 3 long tokens")
+
+
 def boundaries():
     for mode, limit in [("authored", 64), ("document", 128)]:
         for n in (limit - 1, limit, limit + 1):
@@ -136,15 +220,50 @@ def boundaries():
             assert run(f"{mode}-{n}", data, mode, status=status) == (
                 b"" if status else data
             )
+            obj = b'{"x":' * n + b"0" + b"}" * n
+            assert run(f"{mode}-object-{n}", obj, mode, status=status) == (
+                b"" if status else obj
+            )
+            if mode == "authored":
+                envelope = b'{"value":' + data + b"}"
+                assert run(f"select-{n}", envelope, "select", status=status) == (
+                    b"" if status else envelope
+                )
     for n in (LIMIT - 1, LIMIT, LIMIT + 1):
         data = b'"' + b"x" * (n - 2) + b'"'
         assert run(f"bytes-{n}", data, status=2 if n > LIMIT else 0) == (
             b"" if n > LIMIT else data
         )
+        pad = b"0" + b" " * (n - 1)
+        assert run(f"padded-{n}", pad, status=2 if n > LIMIT else 0) == (
+            b"" if n > LIMIT else b"0"
+        )
     print("codec-01 authored 63/64/65, document 127/128/129, raw bytes 1048575/6/7")
+
+
+def construction():
+    wrapped = run("built object", b'[0,{"k":"v"}]', "wrap", "z", "a")
+    assert wrapped == b'{"a":null,"z":[0,{"k":"v"}]}'
+    run("built duplicate", b"0", "wrap", "same", "same", status=5)
+    full = b"[" * 128 + b"0" + b"]" * 128
+    run("built over-depth", full, "wrap", "z", "a", status=5)
+    assert run("built subnormal", b"0", "bits", "1") == b"5e-324"
+    for name, bits in [
+        ("negative zero", 0x8000000000000000),
+        ("positive infinity", 0x7FF0000000000000),
+        ("negative infinity", 0xFFF0000000000000),
+        ("NaN", 0x7FF8000000000001),
+        ("unsafe integer", 0x4340000000000000),
+    ]:
+        run(name, b"0", "bits", str(bits), status=5)
+    print("constructed values: decoded subtree, duplicate keys, depth, binary64 controls")
 
 
 if __name__ == "__main__":
     check_suite()
     identity_controls(vectors())
+    grammar()
+    keys()
+    numbers()
     boundaries()
+    construction()
