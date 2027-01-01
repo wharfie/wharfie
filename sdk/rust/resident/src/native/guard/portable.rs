@@ -277,11 +277,18 @@ impl Pipes {
             command.stdin(Stdio::null());
             None
         };
-        command
-            .process_group(0)
-            .current_dir(&scratch.path)
-            .stderr(Stdio::null())
-            .stdout(writer);
+        command.process_group(0).stderr(Stdio::null()).stdout(writer);
+        let cwd = scratch.dir.as_raw_fd();
+        // SAFETY: the pinned descriptor stays open through spawn and is
+        // CLOEXEC. The child only calls async-signal-safe fchdir here.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(cwd) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         Ok(Self {
             input,
             output: File::from(OwnedFd::from(out)),
@@ -1279,6 +1286,26 @@ pub(crate) mod tests {
         fs::set_permissions(&scratch.path, fs::Permissions::from_mode(0o700))?;
         assert!(scratch.ready().is_err() && scratch.remove().is_err());
         assert!(original.is_dir() && scratch.path.is_dir());
+        fs::remove_dir(&scratch.path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_exchange_after_the_last_check_cannot_redirect_child_cwd() -> Result<()> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-ec").arg("printf worked > child");
+        let pipes = Pipes::new(cmd, false)?;
+        let original = tempfile::tempdir_in("/tmp")?;
+        let moved = original.path().join("moved");
+        let mut scratch = pipes.scratch;
+        scratch.ready()?;
+        fs::rename(&scratch.path, &moved)?;
+        fs::create_dir(&scratch.path)?;
+        let mut cmd = pipes.command;
+        assert!(cmd.status()?.success());
+        assert_eq!(fs::read(moved.join("child"))?, b"worked");
+        assert!(fs::read_dir(&scratch.path)?.next().is_none());
+        assert!(scratch.remove().is_err());
         fs::remove_dir(&scratch.path)?;
         Ok(())
     }
