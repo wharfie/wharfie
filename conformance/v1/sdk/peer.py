@@ -341,6 +341,8 @@ def receive():
 
 def control(request):
     cancel = read_frame()
+    if FAULT == "second-leak":
+        PROTOCOL_ERROR["details"] = {"rejected": cancel["fencingToken"]}
     if FAULT == "rewrite":
         os.pwrite(1, b"!", 0)
     check(set(cancel) == set("protocol protocolVersion type attemptId reason".split()))
@@ -361,7 +363,8 @@ def control(request):
 
 def shutdown(request, emit, *, early=False):
     try:
-        control(request)
+        if FAULT != "unread-cancel":
+            control(request)
     except (Refusal, ValueError, InvalidOperation, RecursionError):
         if FAULT in ("control-refusal", "control-json-exit"):
             raise Refusal()
@@ -489,6 +492,9 @@ def activity():
             data = data.replace(b"/", b"\\u002f")
         if FAULT == "setting-leak":
             data = data.replace(b"WHARFIE_", b"\\u0057HARFIE_")
+        if FAULT == "second-leak" and kind == "protocol-failed":
+            token = fields["error"]["details"]["rejected"].encode()
+            data = data.replace(token, b"\\u00" + token[:1].hex().encode() + token[1:])
         if FAULT.startswith("pad-") and kind == "log":
             terminal = encode(dict(common, type="completed", sequence=10, result=""))
             delta = {"pad-minus": -1, "pad-exact": 0, "pad-over": 1}[FAULT]

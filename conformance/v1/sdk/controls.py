@@ -89,6 +89,8 @@ MUTANTS = {
     "bad-error": ("cancel-file", "error-shape", 0),
     "path-leak": ("cancel-file", "witness-leak", 0),
     "setting-leak": ("cancel-extra", "witness-leak", 0),
+    "second-leak": ("cancel-second-start", "fence-leak", 0),
+    "unread-cancel": ("cancel-across", "cancel-unread", 0),
     "wrong-control": ("cancel-second-start", "bad-interruption", 0),
     "late-control": ("cancel-second-start", "late-control", 0),
     "control-duplicate": ("cancel-duplicate-key", "bad-interruption", 0),
@@ -240,6 +242,10 @@ def timing(job, fault):
                 "control-expired-return")
     elif fault == "expiry-wins":
         require(due < job.control_sent <= job.first_ms, "control-prior")
+    elif fault == "unread-cancel":
+        require(job.control_sent < due <= job.first_ms <= job.last_ms
+                and job.unread == job.control_size > 0, "control-unread")
+        print("evidence", fault, "pending-bytes", job.unread, "control-bytes", job.control_size)
     elif fault == "untimed-success":
         require("deadlineUnixMs" not in job.request, "control-untimed")
     elif fault in ("eof-cancel", "eof-protocol"):
@@ -320,7 +326,7 @@ def activity(job, fault, raw):
                     else record(request, 1, "protocol-failed", error=protocol)]
     elif fault in BAD_CONTROL:
         expected.extend([log(request, 2, "cleanup"), record(request, 3, "cancelled", error=stopped)])
-    elif fault in ("early-entry", "rewrite", "cancel-first", "bad-error", "path-leak"):
+    elif fault in ("early-entry", "rewrite", "cancel-first", "bad-error", "path-leak", "unread-cancel"):
         if fault == "early-entry":
             expected = [log(request, 1, "ready"), log(request, 2, "cleanup")]
         if fault == "path-leak":
@@ -330,10 +336,15 @@ def activity(job, fault, raw):
                                error={} if fault == "bad-error" else stopped))
     elif fault in ("crossed", "pressure-crossed", "untimed-success"):
         expected.append(result(request, None, 3))
-    elif fault in ("wrong-control", "late-control", "setting-leak"):
+    elif fault in ("wrong-control", "late-control", "setting-leak", "second-leak"):
         if fault == "setting-leak":
             protocol["details"] = {SETTING: True}
             require(b"\\u0057HARFIE_" in raw and SETTING.encode() not in raw, "control-escaped-key")
+        if fault == "second-leak":
+            token, = job.other_fences
+            protocol["details"] = {"rejected": token}
+            require(token != request["fencingToken"] and token.encode() not in raw
+                    and b"\\u00" in raw, "control-escaped-fence")
         kind = "failed" if fault == "wrong-control" else "protocol-failed"
         expected.append(record(request, 2, kind, error=protocol))
     verify_bytes(raw, expected, fault)

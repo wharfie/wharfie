@@ -130,7 +130,7 @@ def _error(error):
     depth(error["details"], 64)
 
 
-def transcript(data, start, *, interrupted=False):
+def transcript(data, start, *, interrupted=False, other_fences=()):
     """Check the entire physical prefix, independently of the expected values."""
     frames = bodies(data)
     log_bytes = 0
@@ -144,7 +144,9 @@ def transcript(data, start, *, interrupted=False):
         require(record.get("attemptId") == start["attemptId"], "attempt")
         require(type(record.get("sequence")) is int
                 and record["sequence"] == sequence, "sequence")
-        require(start["fencingToken"].encode() not in canonical(record), "fence-leak")
+        decoded = canonical(record)
+        for token in (start["fencingToken"], *other_fences):
+            require(token.encode() not in decoded, "fence-leak")
         fields = set(record) - {"type", "protocol", "protocolVersion", "attemptId", "sequence"}
         kind = record.get("type")
         if kind == "log":

@@ -43,7 +43,7 @@ framing. The second must match the 30-member M1 draft at
 `10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb`. Review
 changes before updating either pin. [CI](../../../.github/workflows/portable-sdk-kit.yml)
 checks out the exact candidate. All **142** [declaration](scenarios.py) and
-[process](probes.py) cases run before the [92 named mutants](controls.py)
+[process](probes.py) cases run before the [94 named mutants](controls.py)
 and two additional valid padding peers. Only `self-test` stages private Python
 scripts with the judge's interpreter. Each mutant needs a passing counterpart,
 the named rejection **and** evidence of the specific fault: actual wait
@@ -51,8 +51,9 @@ status, affected records and accompanying observations. A crash after a
 good echo is distinct from exit 9. Timeouts never count.
 
 The [external check](external.py) repeats the same ordered inventory on
-the native fixtures. It checks both allowed glibc paths against actual
-`PT_INTERP` segments using `readelf`, one per role. Nine refusals cover
+the native fixtures, once dynamically linked and once statically linked.
+Use `readelf` to check both allowed glibc paths against actual `PT_INTERP`
+segments, one per role, and their absence in both static files. Nine refusals cover
 three altered pins, a reused path, identical bytes, and a script and
 disallowed loader for each role. For the loader controls replace only the
 interpreter bytes with a non-resolving path beneath `/dev/null`, pin the
@@ -186,7 +187,10 @@ in nested details or keys. Compare decoded strings including JSON escapes.
   (while output is blocked for `pressure`). Require one initializer, one
   matching entry, no other new rows, then identical files through exit.
   A valid cancel requires cleanup and `cancelled`, including with no
-  deadline, with a decimal `0.1` in details, and across expiry.
+  deadline, with a decimal `0.1` in details, and across expiry. Before
+  closing the writer, require no unread input after exit. The `unread-cancel`
+  peer gives an on-time cleanup and cancellation with the full frame still
+  queued; writing a cancel alone does not prove consumption.
 * Invalid control confers no cancellation grace. After `ready`, require
   `protocol-failed` at sequence 2, exit **0**, no cleanup and the **last
   terminal byte strictly before expiry**. Exercise duplicate decoded
@@ -194,7 +198,9 @@ in nested details or keys. Compare decoded strings including JSON escapes.
   `details`, and a truncated body (valid JSON missing a declared trailing
   space, then EOF), as well as foreign, repeated or extra control, zero
   length, effect traffic and duplicate and distinct second starts. The
-  `late-control` peer sends an on-time header and delays the body.
+  `late-control` peer sends an on-time header and delays the body. Check
+  both distinct start fences in every decoded reply, including escaped
+  strings in error details (`second-leak`).
   These are wire observations; durable acceptance and settlement are separate.
 
 The judge verifies kernel consumption between individual bytes. Withhold

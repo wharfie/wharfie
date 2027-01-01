@@ -245,6 +245,7 @@ def attempt(handler, request, *, entered=True, regular=False, gate=None, sealed=
         # Test-side release point: no activity program has run in preflight.
         with handler.run("activity", witness=witness.path, regular=regular, sealed=sealed) as job:
             job.request = request
+            job.other_fences = ()
             job.witness_path = str(witness.path)
             job.entered = entered
             job.barrier = None
@@ -341,7 +342,7 @@ def interruption(job, logs, kind, assertion):
     # The SDK owns the structured error, including its text. transcript()
     # checks every field, ID, sequence, length and terminal position first.
     exited(job.proc.returncode, 0, "activity-exit")
-    actual = transcript(job.data, job.request)
+    actual = transcript(job.data, job.request, other_fences=job.other_fences)
     same(actual[:-1], logs, assertion)
     require(actual[-1]["type"] == kind, assertion)
     # Check decoded strings (including keys). Raw-byte scans miss escaped
@@ -442,6 +443,10 @@ def cancellation(handler, variant):
     with attempt(handler, request, entered=not early, regular=variant == "file") as job:
         job.expected = logs
         job.control_sent = None
+        if variant == "second-start":
+            second, = bodies(control)
+            require(second["fencingToken"] != request["fencingToken"], "control-recipe")
+            job.other_fences = (second["fencingToken"],)
         request_bytes = frame(canonical(request))
         if pressure:
             job.restrict_pipe()
@@ -479,8 +484,13 @@ def cancellation(handler, variant):
             if deadline is not None and variant != "prior":
                 require(job.control_sent < deadline, "missed-cancel")
             job.finish()
+            if valid:
+                job.control_size = len(control)
+                job.unread = job.pending_input()
     interruption(job, logs, "cancelled" if valid else "protocol-failed",
                  "cancel-outcome" if valid else "bad-interruption")
+    if valid:
+        require(job.unread == 0, "cancel-unread")
     if not valid:
         # The validated terminal is the final record. Require its last
         # byte, not just its header, strictly before the absolute deadline.

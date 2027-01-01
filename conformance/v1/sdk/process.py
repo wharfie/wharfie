@@ -334,6 +334,11 @@ class Job:
             time.sleep(0.001)
         self.hold_pipe()
 
+    def pending_input(self):
+        # Keep the writer open through exit: Linux reports the unread
+        # bytes even after the last reader has closed its end.
+        return _pending(self.proc.stdin)
+
     def _read(self):
         self._tick()
         limit = min(self.maximum + 1 - len(self.data), 65536)

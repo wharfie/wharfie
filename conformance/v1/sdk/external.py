@@ -34,17 +34,18 @@ def change_loader(role, source, target):
     target.chmod(0o500)
 
 
-def main(compiler, handler, results):
+def main(compiler, handler, results, static_compiler, static_handler):
     suite = (HERE / "suite.sha256").read_text().strip()
     pins = {"suite-sha256": suite, "compiler": compiler, "compiler-sha256": digest(compiler),
             "handler": handler, "handler-sha256": digest(handler)}
     passed = [line for line in results.read_text().splitlines() if line.startswith("pass ")]
     declarations = passed[:passed.index("pass cli")]
-    roles = [name + " " + pins[name + "-sha256"] for name in LOADERS]
 
     def check(label, reason=None, **changes):
         args = [sys.executable, "-ISB", HERE / "kit.py", "check", "--sdk", "go"]
-        for key, value in (pins | changes).items():
+        inputs = pins | changes
+        roles = [name + " " + inputs[name + "-sha256"] for name in LOADERS]
+        for key, value in inputs.items():
             args.extend(["--" + key, value])
         run = subprocess.run(args, capture_output=True, text=True, timeout=90)
         lines = run.stdout.splitlines()
@@ -66,6 +67,14 @@ def main(compiler, handler, results):
         print("reject-external", label, reason)
 
     check("positive")
+    static = {"compiler": static_compiler, "handler": static_handler}
+    for role, path in static.items():
+        headers = subprocess.check_output(["readelf", "-lW", path], text=True)
+        if any(line.lstrip().startswith("INTERP ") for line in headers.splitlines()):
+            sys.exit("unexpected interpreter for static " + role)
+    check("static", **static, **{name + "-sha256": digest(path) for name, path in static.items()})
+    for name, path in static.items():
+        print("accept-static", name, digest(path))
     for name in ("suite", "compiler", "handler"):
         check(name + "-pin", "suite-lock" if name == "suite" else "program-lock",
               **{name + "-sha256": "0" * 64})

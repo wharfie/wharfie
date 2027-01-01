@@ -30,8 +30,8 @@ jobs:
         run: |
           python3 -ISB conformance/v1/sdk/kit.py self-test \
             --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" | tee "$RUNNER_TEMP/sdk-results"
-          grep -Fx 'ok 142 cases; 92 mutants' "$RUNNER_TEMP/sdk-results"
-          test "$(grep -c '^reject ' "$RUNNER_TEMP/sdk-results")" = 92
+          grep -Fx 'ok 142 cases; 94 mutants' "$RUNNER_TEMP/sdk-results"
+          test "$(grep -c '^reject ' "$RUNNER_TEMP/sdk-results")" = 94
           test "$(grep -c '^accept pad-' "$RUNNER_TEMP/sdk-results")" = 2
           sed 's/^/    /' "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
       - name: Check the public two-file command, locks and glibc interpreters
@@ -49,9 +49,13 @@ jobs:
           go build -trimpath -o "$RUNNER_TEMP/handler" \
             -ldflags='-linkmode=external -extldflags=-Wl,--dynamic-linker=/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2' \
             "$src"/handler/*.go
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/static-compiler" "$src"/compiler/*.go
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/static-handler" "$src"/handler/*.go
           python3 -ISB conformance/v1/sdk/external.py "$RUNNER_TEMP/compiler" \
-            "$RUNNER_TEMP/handler" "$RUNNER_TEMP/sdk-results" | tee "$RUNNER_TEMP/external-results"
-          grep -Fx 'ok 142 cases; 0 mutants' "$RUNNER_TEMP/external-results"
+            "$RUNNER_TEMP/handler" "$RUNNER_TEMP/sdk-results" \
+            "$RUNNER_TEMP/static-compiler" "$RUNNER_TEMP/static-handler" | tee "$RUNNER_TEMP/external-results"
+          test "$(grep -Fxc 'ok 142 cases; 0 mutants' "$RUNNER_TEMP/external-results")" = 2
+          test "$(grep -c '^accept-static ' "$RUNNER_TEMP/external-results")" = 2
           test "$(grep -c '^accept-loader ' "$RUNNER_TEMP/external-results")" = 2
           test "$(grep -c '^reject-external ' "$RUNNER_TEMP/external-results")" = 9
           sed 's/^/    /' "$RUNNER_TEMP/external-results" >> "$GITHUB_STEP_SUMMARY"
