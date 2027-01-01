@@ -1,0 +1,4 @@
+Workspace {
+    members: ["lib", "probe"]
+    toolchain: "0.0.30"
+}

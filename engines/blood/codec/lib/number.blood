@@ -1,0 +1,127 @@
+namespace codec
+
+// Signed integer digits times 10^power. Remove insignificant zeros *before*
+// conversion: binary equality alone would silently change some requests.
+priv struct Decimal {
+    negative: bool
+    digits: str
+    power: i64
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn digits(s: str, mut at: u64) fails { Invalid } {
+    if !digit(peek(s, at)) { fail Invalid {} }
+    while digit(peek(s, at)) { at += 1 }
+}
+
+priv fn decimal(s: str, mut at: u64) -> Decimal fails { Invalid } {
+    let negative = take(s, mut at, '-')
+    let start = at
+    if take(s, mut at, '0') {
+        if digit(peek(s, at)) { fail Invalid {} }
+    } else {
+        digits(s, mut at)?
+    }
+    let fraction: i64 = 0
+    if take(s, mut at, '.') {
+        let point = at
+        digits(s, mut at)?
+        fraction = (at - point).to_i64()
+    }
+    let end = at
+    let exponent: i64 = 0
+    if take(s, mut at, 'e') || take(s, mut at, 'E') {
+        let minus = take(s, mut at, '-')
+        if !minus { let _ = take(s, mut at, '+') }
+        if !digit(peek(s, at)) { fail Invalid {} }
+        while digit(peek(s, at)) {
+            // Beyond twice the byte limit no decimal point or run of zeros
+            // can cancel this exponent. Consume every digit even for zero.
+            if exponent < 2 * MAX_BYTES.to_i64() {
+                exponent = exponent * 10 + (s.byte(at) - '0').to_i64()
+            }
+            at += 1
+        }
+        if minus { exponent = -exponent }
+    }
+
+    let sig = std.bytes.Bytes.new()
+    let zeros: u64 = 0
+    for i in start..end {
+        let c = s.byte(i)
+        if c == '.' { continue }
+        if c == '0' {
+            if sig.len() > 0 { zeros += 1 }
+            continue
+        }
+        // A shortest binary64 decimal has at most 17 significant digits.
+        if sig.len() + zeros >= 17 { fail Invalid {} }
+        for _ in 0..zeros { sig.push_byte('0') }
+        zeros = 0
+        sig.push_byte(c)
+    }
+    if sig.len() == 0 {
+        if negative { fail Invalid {} }
+        return Decimal { negative: false, digits: "0", power: 0 }
+    }
+    let power = exponent + zeros.to_i64() - fraction
+    let magnitude = power + sig.len().to_i64() - 1
+    if magnitude < -324 || magnitude > 15 { fail Invalid {} }
+    Decimal { negative, digits: sig.to_str() ?? fail Invalid {}, power }
+}
+
+priv fn shortest(n: f64) -> Decimal fails { Invalid } {
+    // Above the safe bound every binary64 is integral. Positive tests also
+    // exclude infinities and NaN; check the sign bit of zero separately.
+    if !(n >= -9007199254740991.0 && n <= 9007199254740991.0) { fail Invalid {} }
+    if n == 0.0 && n.to_bits() != 0 { fail Invalid {} }
+    let text: str = ""
+    std.text.push_f64_shortest_compact(mut text, n)
+    let at: u64 = 0
+    let d = decimal(text, mut at)?
+    if at != text.len() { fail Invalid {} }
+    d
+}
+
+priv fn read_number(s: str, mut at: u64) -> f64 fails { Invalid } {
+    let d = decimal(s, mut at)?
+    if d.digits == "0" { return 0.0 }
+    // The pinned nearest-even converter sees only a bounded significand
+    // and exponent, even for a megabyte of cancelling decimal zeros.
+    let abs = std.num.parse_f64("${d.digits}e${d.power}") ?? fail Invalid {}
+    let n = if d.negative { -abs } else { abs }
+    let back = shortest(n)?
+    if back.negative != d.negative || back.digits != d.digits || back.power != d.power {
+        fail Invalid {}
+    }
+    n
+}
+
+priv fn write_number(mut out: std.bytes.Bytes, n: f64) fails { Invalid } {
+    let d = shortest(n)?
+    if d.negative { out.push_byte('-') }
+    let len = d.digits.len()
+    let point = len.to_i64() + d.power
+    // The upper ECMAScript exponential range (>= 1e21) is already unsafe.
+    if point <= -6 {
+        out.push_byte(d.digits.byte(0))
+        if len > 1 {
+            out.push_byte('.')
+            out.push_str(d.digits[1..len])
+        }
+        out.push_byte('e')
+        out.push_i64(point - 1)
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-point).to_u64() { out.push_byte('0') }
+        out.push_str(d.digits)
+    } else if point.to_u64() >= len {
+        out.push_str(d.digits)
+        for _ in len..point.to_u64() { out.push_byte('0') }
+    } else {
+        out.push_str(d.digits[0..point.to_u64()])
+        out.push_byte('.')
+        out.push_str(d.digits[point.to_u64()..len])
+    }
+}
