@@ -221,12 +221,12 @@ or private transcripts are checked in or uploaded.
 
 | Control | Independent check |
 | --- | --- |
-| [verify.py](verify.py) | Raw readback, missing exit facts, foreign starts, failure shapes, exact log and raw limits. |
+| [verify.py](verify.py) | Compare the returned terminal and all three digests. Reject malformed anchors, noncanonical starts, mismatched terminal attempts and missing exit facts before classifying foreign starts. Check failure shapes, exact log and raw limits. |
 | [live.py](live.py) | Locked external [handler](../../../conformance/v1/driver/witness.go), capture, verify, large start, all 21 linked variants on both builds, including pressure, one-write request pairs and no effects. |
 | [cuts.py](cuts.py) | Preclaim abort and replacement, sealed launch, death at delivery cuts, real capture arm ignored vs consumed, nested scratch cleanup, withheld exit and three real 60 s watchdogs (live, dead, delayed send and fork). |
 | [boundaries.py](boundaries.py) | Queued versus late write and empty pipe at expiry, over-wide bracket, scratch substitutions through actual detachment and removal, partial setup, incomplete abort join, direct vs group signal results on failed setup. |
 | [limits.py](limits.py) | Held-open request alone, terminal hang, blocked start, header write during a parked read, five full-size logs and raw exhaustion, one byte short and exact fit. [Additional senders](fixtures/control.go) are separate from the driver witness. |
-| [reaping.py](reaping.py) | Delayed terminal read and zero exit, queued suffix past shutdown, late waits, missing EOF, changed evidence, guard death, pending helper with live and dead owner, [129 live helpers](fixtures/children.c) through direct waits and `ECHILD`, including a held first exit. |
+| [reaping.py](reaping.py) | Delayed terminal read and zero exit, queued suffix past shutdown, late waits, missing EOF, changed evidence, guard death, pending helper with live and dead owner. For [129 live helpers](fixtures/children.c), independently time the guard's first `waitid` return showing leader exit through `ECHILD` and group disappearance within five seconds, including a held first exit. |
 
 The standalone worker probe supplies the complete fixture body on stdin
 without an epoch. The driver matches its digest to the sealed start. Return

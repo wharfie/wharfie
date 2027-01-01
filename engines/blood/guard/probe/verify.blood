@@ -15,7 +15,9 @@ priv fn replay() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     try {
         let proof = guard.verify(v, data.view_of()[end+1..data.len()], facts)?
+        let terminal = codec.canonical(proof.terminal) ?? return 2
         std.sys.Stdio.write_out("${proof.start_digest} ${proof.frames_digest} ${proof.terminal_digest}\n")?
+        std.sys.Stdio.write_out(terminal)?
         0u8
     } catch {
         stage.Error { code } => if code == "foreign-attempt" { 3u8 } else { 2u8 }

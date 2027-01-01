@@ -54,19 +54,23 @@ def controls(program):
     calls = 0
 
     def check(label, bodies, code=2, *, anchor=start, source=start, mask=0,
-              tail=b"", stream=None):
+              tail=b"", stream=None, start_bytes=None):
         nonlocal calls
-        raw = frame(canonical(source))
+        raw = frame(canonical(source) if start_bytes is None else start_bytes)
         if stream is None:
             stream = b"".join(frame(canonical(body)) for body in bodies)
         p = subprocess.run([program, "replay"], capture_output=True, timeout=40,
                            input=frame(canonical(anchor))+bytes([mask])+raw+stream+tail)
-        out = (" ".join(digests(source, bodies))+"\n").encode() if not code else b""
+        out = b""
+        if not code:
+            out = (" ".join(digests(source, bodies))+"\n").encode() + canonical(bodies[-1])
         require(p.returncode == code and p.stdout == out and not p.stderr,
                 f"{label}: exit={p.returncode}, lengths={len(p.stdout)},{len(p.stderr)}")
         calls += 1
 
     check("complete", [term], 0)
+    check("nested-result", [log, dict(term, sequence=2, result={"x": [True, 7, "✓"]})], 0)
+    check("noncanonical-start", [term], start_bytes=canonical(start)+b" ")
     check("absent", [])
     check("truncated", [], tail=b"\0\0")
     check("trailing", [term], tail=b"\0")
@@ -82,10 +86,14 @@ def controls(program):
                        ("input", "x"*983040), ("runId", "wfr_"+"."*43)):
         bad = dict(start, **{key: value})
         check("start-"+key, [term], source=bad, anchor=bad)
+        check("invalid-anchor-"+key, [term], anchor=bad)
+    other = make_start(ids, "/x", generation=2)
+    check("reply-matches-anchor-only", [dict(term, attemptId=other["attemptId"])], anchor=other)
     for mask in range(1, 5):
         check("missing-exit", [term], mask=mask)
+        check("missing-exit-before-foreign", [term], anchor=other, mask=mask)
     for anchor in [dict(start, fencingToken=secrets.token_hex(32)),
-                   make_start(ids, "/x", generation=2), dict(start, input=False)]:
+                   other, dict(start, input=False)]:
         check("foreign", [term], 3, anchor=anchor)
         check("invalid-before-foreign", [term], anchor=anchor, tail=b"\0")
     error = SCHEDULES["probes"]["wire-01"]["failures"]["error"]
