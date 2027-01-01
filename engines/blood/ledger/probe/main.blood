@@ -74,7 +74,7 @@ priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate
 }
 
 priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Option<i64>, fd: i32) needs { Gate, ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
-    let reader = mode == "inspect" || mode == "audit" || mode == "ready" || mode == "preopened" || mode == "query-only"
+    let reader = mode == "inspect" || mode == "audit" || mode == "ready" || mode == "observe" || mode == "preopened" || mode == "query-only"
     let store = ledger.open(root, app, !reader)?
     defer { ledger.close(store) }
     // No run exists yet. Don't let an inspect-by-name refusal mask acquire.
@@ -94,6 +94,9 @@ priv fn control(root: str, app: stage.Stage, mode: str, name: str, expected: Opt
         let run = run_scope(app, view)
         let now = current(view)
         std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.inspect\",\"schemaVersion\":1,\"scope\":$run,\"current\":$now,\"authority\":{\"state\":\"${view.owner.state}\",\"epoch\":${view.owner.epoch}},\"timer\":null}\n")?
+    } else if mode == "observe" {
+        let owner = ledger.observe(store, app)?
+        std.sys.Stdio.write_out("${owner.state} ${owner.epoch}\n")?
     } else if mode == "audit" {
         // Only for the private observer, never printed in Actions.
         let digest = if view.owner.state == "IDLE" { "null" } else { codec.sha256_hex(view.owner.session) }
@@ -157,7 +160,8 @@ priv fn run(args: Vec<str>) needs { Gate, stage.Files, ledger.Os, ledger.Sql, st
         } else {
             ledger.release(store, app, prior.owner, prior.head)?
         }
-    } else if args.len() == 4 && (args[0] == "acquire" || args[0] == "draining" || args[0] == "preopened") {
+    } else if args.len() == 4 && (args[0] == "acquire" || args[0] == "draining" ||
+        args[0] == "preopened" || args[0] == "observe" || args[0] == "ready") {
         let expected: Option<i64> = if args[2] == "-" { .None } else {
             .Some((std.num.parse_u64(args[2]) ?? fail fault()).to_i64())
         }

@@ -41,6 +41,28 @@ int __wrap_wf_dir_open(int dir, const char *path, size_t n, int flags, int mode,
 
 ssize_t __real_pread(int, void *, size_t, off_t);
 ssize_t __wrap_pread(int fd, void *dst, size_t n, off_t at) {
+    if ((fault("short") || fault("short-eof") || fault("short-error")) && at + n == 8192) {
+        // Split across both the header and the page boundary. The driver
+        // requires each next call to request exactly the remaining span.
+        if (at == 0 || at == 19) {
+            size_t part = at == 0 ? 19 : 4096;
+            ssize_t got = __real_pread(fd, dst, part, at);
+            if (got != (ssize_t)part) _exit(80);
+            report(at == 0 ? '1' : '2');
+            return got;
+        }
+        if (at != 4115) _exit(81);
+        if (fault("short-eof")) {
+            report('F');
+            return 0;
+        }
+        if (fault("short-error")) {
+            report('E');
+            errno = EIO;
+            return -1;
+        }
+        report('3');
+    }
     if ((fault("prefix") && n == 8192 && at == 0) ||
         (fault("tail") && n == 1 && at == 86015)) {
         report('E');
@@ -91,11 +113,29 @@ sqlite3_stmt *__wrap_wf_db_prepare(sqlite3 *db, const char *sql, size_t n, int *
 
 static int veto(void *unused) { return 1; }
 
+// Pause at return from the Unix VFS's actual open syscall, before SQLite
+// has a chance to fix permissions or write a single byte to the journal.
+static int (*original_open)(const char *, int, int);
+static int journal_open(const char *path, int flags, int mode) {
+    int fd = original_open(path, flags, mode);
+    const char *name = strrchr(path, '/');
+    if (fd >= 0 && (flags & O_CREAT) && name && !strcmp(name, "/blood.sqlite3-journal"))
+        pause_at('J');
+    return fd;
+}
+
 int __real_sqlite3_step(sqlite3_stmt *);
 int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     static int busy, lost, aborted;
-    int vetoed = fault("veto") || fault("veto-lost");
-    if (!stmt || !(fault("busy") || vetoed || fault("lost") || fault("lost-read-error")))
+    if (fault("journal-open") && !original_open) {
+        sqlite3_vfs *v = sqlite3_vfs_find(NULL);
+        if (!v || v->iVersion < 3 || !v->xGetSystemCall || !v->xSetSystemCall) _exit(82);
+        original_open = (void *)v->xGetSystemCall(v, "open");
+        if (!original_open || v->xSetSystemCall(v, "open", (sqlite3_syscall_ptr)journal_open)) _exit(83);
+    }
+    int vetoed = fault("veto") || fault("veto-lost") || fault("blind-veto");
+    int suppress = fault("lost") || fault("lost-read-error") || fault("lost-pause");
+    if (!stmt || !(fault("busy") || vetoed || suppress))
         return __real_sqlite3_step(stmt);
     // SQLite can step its own internal statements without saved SQL.
     const char *sql = sqlite3_sql(stmt);
@@ -106,6 +146,9 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     if (!strcmp(sql, "COMMIT")) {
         if (sqlite3_get_autocommit(db) || sqlite3_txn_state(db, "main") != SQLITE_TXN_WRITE) _exit(94);
         if (vetoed) sqlite3_commit_hook(db, veto, NULL);
+        // Deliberately hide *both* outcomes to isolate the durable evidence
+        // check. The native veto and veto-lost cases retain the real hook.
+        if (fault("blind-veto")) sqlite3_rollback_hook(db, NULL, NULL);
         int rc = __real_sqlite3_step(stmt);
         int ended = sqlite3_get_autocommit(db) && sqlite3_txn_state(db, "main") == SQLITE_TXN_NONE;
         if (fault("busy")) {
@@ -115,15 +158,21 @@ int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
             report('B');
         } else if (vetoed) {
             if (rc != SQLITE_CONSTRAINT || !ended) _exit(96);
+            if (fault("blind-veto")) {
+                lost = 1;
+                pause_at('V');
+                return SQLITE_IOERR;
+            }
             aborted = 1;
             pause_at('V'); // SQLite itself rolled back before returning.
             // Same apparent error and autocommit state as the lost-success
             // control. The rollback observation must still distinguish them.
             if (fault("veto-lost")) return SQLITE_IOERR;
-        } else if (fault("lost") || fault("lost-read-error")) {
+        } else if (suppress) {
             if (rc != SQLITE_DONE || !ended || lost) _exit(97);
             lost = 1;
-            report('L');
+            if (fault("lost-pause")) pause_at('L');
+            else report('L');
             return SQLITE_IOERR; // Suppress only the successful return status.
         }
         return rc;
