@@ -273,7 +273,7 @@ epoch, locator and zero new initializers/entries after restart.
   `ABANDONED(started:false)`, release that claim's hold and restore the
   same READY invocation, generation 1 consumed, ACTIVITY locator at the
   new head. No start binding, deadline, terminal, uncertainty or automatic
-  re-claim. Following [0028](../../../docs/architecture/decisions/0028-versioned-durable-operation-receipts.md#L88-L99),
+  re-claim. Following [0028](../../../docs/architecture/decisions/0028-versioned-durable-operation-receipts.md#a-durable-negative-decision-or-explicit-absence-is-still-a-receipt),
   emit the durable `run` (`replayed:false`) or `resume` document before
   exit 1 `IN_PROGRESS`: READY, RUNNING/RUNNABLE, ACTIVITY_RUNNABLE,
   `attempt:{generation:1,status:"ABANDONED"}` at `write` index 0/head 3

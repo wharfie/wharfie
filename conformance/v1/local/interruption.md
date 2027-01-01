@@ -142,7 +142,7 @@ reject the log at the sink. None can establish a cancelled outcome.
 The **host cancel reason must equal R**. The component's structured
 `cancelled.error` need **not** echo it: 0010 defines physical evidence,
 0013 and 0019 require the matching host cancellation, and
-[0031](../../../docs/architecture/decisions/0031-verified-sensitive-run-output.md#L94-L102)
+[0031](../../../docs/architecture/decisions/0031-verified-sensitive-run-output.md#publish-one-strict-schema-version-1-document)
 selects the durable reason for disclosure. In a separate authentic capture
 change only the component message to `Cancelled by stranger.`, reframe and
 bind its fresh digest. Accept both direct and reconciled cancellation with
