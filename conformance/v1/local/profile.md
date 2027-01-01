@@ -146,7 +146,16 @@ this staged contract.
   resolve ambiguous commit by strong readback, never by guessing a new owner.
   Late predecessor before takeover: retain that whole commit. After takeover:
   its append, log, terminal and release all fail, even if a helper finishes.
-* Per-run sequence from 1 orders facts, never timestamps. Admission stores
+* Preserve the [private authority witness](../observations.md#authority-session).
+  Null until first acquisition; thereafter `{state,epoch,sessionDigest}`.
+  IDLE clears the digest; ACTIVE/DRAINING bind SHA-256 hex of exact private
+  session bytes, unchanged across reads, replay, refusals, ordinary writes,
+  death, reopen and drain entry. Require rotation at acquisition/replacement
+  even after idle. Compare before and after each refusal **before** takeover.
+  Only `{state,epoch}` is public. No app or public digest. Keep private
+  start, fence, settlement and original byte bindings after scratch cleanup.
+* [Per-run sequence from 1](operator.md#events-and-public-sequences) orders
+  facts, never timestamps. Admission stores
   the request, receipt, exact plan if any, private admitting tuple, cursor
   and first activation together. Admission provenance is **not** request
   identity, a physical attempt fence or execution authority. Work is one
@@ -159,7 +168,14 @@ this staged contract.
   At due−1, due, due+1 observe no fire, one eligible fire, one eligible fire
   in separate trials. Only the exact waiting timer can commit
   `{scheduledAt,dueAt,firedAt}` with `firedAt >= dueAt`. Replay never
-  resets time. Preserve [M1 timing and race controls](../timer-replay-01.md).
+  resets time. Preserve [M1 timing and race controls](../timer-replay-01.md):
+  first eligible pass, original D and 10 s watchdog, plus the separate
+  real-time test on **both builds and both orders**. O immediately before
+  takeover invocation, R at flushed ACK, X at externally observed verify
+  exec. With authored delay L require `S+L/2 ≤ O ≤ R ≤ D−L/4` before or
+  `O > D` after, and `max(0,D−O) ≤ X−O < L` in both. Use conservative
+  monotonic brackets; a kept due time with delayed dispatch still fails.
+  The short `publish` identity fixture never replaces these M1 trials.
 * Append each terminal or wait consumption atomically with its evidence
   links, output, updated head, cursor, receipt, work and hold change. On
   success either install **one** immediate successor with selected bytes,

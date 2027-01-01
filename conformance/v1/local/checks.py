@@ -8,6 +8,7 @@ from bounds import check_inputs, check_snapshot, check_successors
 from codec import decode, require
 from envelopes import check_envelopes
 from identities import LOCAL, M1, check_ids
+from operations import check_operations
 from proofs import check_proofs
 from receipts import check_receipts
 from values import check_descriptor
@@ -54,6 +55,7 @@ if __name__ == "__main__":
         ("strict raw values and depth in encoded envelopes", check_envelopes, (ids,)),
         ("descriptor and staged sizes", check_descriptor, ()),
         ("operator replay and disclosure", check_receipts, (ids,)),
+        ("operator precedence, history, authority and dispatch", check_operations, (ids,)),
         ("raw stdout vs canonical logs", check_wire, (ids,)),
         ("selected request, signal, result and time", check_inputs, ()),
         ("successor failure facts", check_successors, ()),

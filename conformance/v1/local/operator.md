@@ -58,7 +58,8 @@ zero is specified. Exit 0 and empty stderr except as specified below.
   cancellation decision, not delivery. `terminalType` is the aggregate
   terminal's type below or null, never a transport diagnostic.
 * `authority={state,epoch}` with state IDLE, ACTIVE or DRAINING; epoch 0
-  only at initialized IDLE before first acquisition. On missing store
+  only as the public IDLE projection of a null private authority on an
+  initialized store before first acquisition. On missing store
   `worker-status` returns `NOT_FOUND`. `admission={state,generation}` starts
   OPEN/0. `wait` is `{timerId,dueAtUnixMs}` or `{signalWaitId,signalId}` only
   during that WAITING activation; otherwise null.
@@ -76,6 +77,52 @@ zero is specified. Exit 0 and empty stderr except as specified below.
 | FAILED | FAILED | FAILED | PROTOCOL_FAILED for protocol failure, otherwise FAILED |
 | FAILED | FAILED | COMPLETED for activity, null for wait | ACTIVITY_SUCCESSOR_FAILED, TIMER_SUCCESSOR_FAILED or SIGNAL_SUCCESSOR_FAILED matching predecessor |
 | CANCELLED | CANCELLED | CANCELLED for cancelled activity, COMPLETED for retained nonfinal success, null for wait | CANCELLED |
+
+## Events and public sequences
+
+Local run events are consecutive from 1 in retained order. Each row below
+adds **one** to that run's head, even within a shared transaction. Use the
+[private event coordinates](../observations.md#history): sequence,
+transaction (positive per-run commit ordinal), type, observedAtUnixMs,
+committing epoch, step ID and index of the activation **acted on** and
+its decision facts. Compare order as exported, never sort. For admission
+use the initial activation. No clock or physical frame advances a head.
+
+| Event | Decision committed with that event |
+| --- | --- |
+| `ADMITTED` | One immutable direct or workflow admission, request, initial cursor and work; no separate creation, schedule or wait event. |
+| `CLAIMED` | New attempt, generation, private fence and any hold; one RECOVERY locator. |
+| `STARTED` | Exact start of that claim, original time and deadline if timed, before app release. |
+| `ABANDONED` | `started:false` retains generation and restores READY; `started:true` establishes uncertainty at this sequence. |
+| `COMPLETED`, `FAILED`, `CANCELLED` | One **verified activity settlement**, including failure type, or successful output and the entire continuation decision. A cancelled aggregate after nonfinal success uses `COMPLETED`. |
+| `TIMER_FIRED` | Exact scheduled timer, fire value and continuation. |
+| `SIGNAL_ACCEPTED`, `SIGNAL_REJECTED` | One retained delivery. Acceptance includes consumption, output and continuation; rejection preserves cursor and refreshes any locator head, even if already terminal or blocked. |
+| `CANCEL_DECIDED` | Exactly one durable `CANCELLED`, `REQUESTED` or `FENCED` decision. Immediate cancellation includes any cancelled claim; no separate settlement event. |
+| `RECONCILED` | Exact original uncertainty sequence, immutable proof, logical terminal and continuation. No second activity settlement event, no rewrite of the physical attempt. |
+
+Every continuation includes its resulting projection, selected input or
+wait, retained output, successor failure, cancellation fence or terminal
+as applicable, and all row/hold changes. No extra sequence for any of
+these, or for receipt storage. [Combined fire](limits.md#six-continuation-trials)
+is three **distinct** sequences with one transaction ordinal. Observers
+may see only the pre-commit or post-commit prefix. Every other separate
+commit with run events increments its transaction ordinal once.
+
+`output.snapshot.lastSequence` is this exact head. `inspect.uncertaintySequence`
+is the unresolved `ABANDONED(started:true)` sequence U, never a later
+rejection, fence or latest head. Confirm `--at-sequence U` against that
+event **and** compare the current head when resolving. Clear the public U
+on resolution; preserve U on the event. No run event for reads, exact
+replays, unretained refusals, lost replies, stale losers, hold contention,
+logs (separate attempt-local `lastSequence`), host delivery, authority,
+pause/resume generation, recovery or drain **itself**. Count any actual
+run mutations performed during recovery, resume or drain by the table.
+Check [the sequence vectors](events.raw) after each committed prefix.
+Each line gives trial, head, U (`-` for null), then one token per commit;
+`+` joins events in one transaction and `:` annotates the decision, start
+flag or reconciliation anchor. Initial `blocked` is the receipt example;
+`fenced` adds a fresh late signal and a cancellation; `resolved` resolves
+at U=7, not head 9. `retry-unstarted` has two distinct claims, one start.
 
 ## Immutable decision vs present observation
 
@@ -111,7 +158,8 @@ don't compare the **new** head to the **old** head on receipt lookup.
 
 * `submit` and `start` admit only. New foreground `run` takes matching
   exclusive authority and serves **only** its own run, until terminal,
-  uncertainty or a wait; release the session at that point. An exact `run`
+  uncertainty, a wait or a [dispatch stop](#dispatch-stops); release the
+  session at that point. An exact `run`
   replay only observes progress. `resume` may take a fresh idle session or
   the explicitly indicated predecessor and continue that named run only,
   including an eligible timer. An ineligible timer or signal wait returns
@@ -146,7 +194,8 @@ don't compare the **new** head to the **old** head on receipt lookup.
   resume: retain G+1 with current OPEN G+2, no new pause. Reject a fresh
   stale request or a delayed prepared submission across close/reopen.
 * For signals retain accepted **and rejected** deliveries in the run stream
-  and refresh any locator head, even if the cursor is unchanged. On missing
+  and refresh any locator head, even if the cursor is unchanged. For an
+  **unused** ID on missing
   N, `UNKNOWN_RUN`, null scope/current/reason and false replay; consume no ID.
   On a signal wait accept only the exact step (`ACCEPTED`, null reason);
   another ID for the same consumed step cannot advance again. Otherwise
@@ -154,8 +203,11 @@ don't compare the **new** head to the **old** head on receipt lookup.
   terminal run or declared step already passed → `late-signal`; at a
   different signal wait → `unexpected-signal`; remaining future declared
   step → `early-signal`. No inbox.
-  Direct target: `UNSUPPORTED`. Different payload under the same delivery
-  key is `CONFLICT`, including after rejection.
+  Unused ID on direct target: `UNSUPPORTED`, no ID consumed. For **both**
+  accepted and rejected deliveries replay the same canonical value with a
+  different file and whitespace. Change just actor, signal, value or name
+  (another workflow, absent name, direct `single`): 4 `CONFLICT` in every
+  case, no absence receipt, no new decision, no lookup of the new target.
 * Trial `print`: `go` before creation → unknown, same ID during `wait` →
   early; after fire, replay early; send `other` → unexpected. Race two
   fresh `go` deliveries of `1` and `2`. Pause before dispatch. One accepted
@@ -169,6 +221,62 @@ don't compare the **new** head to the **old** head on receipt lookup.
   exact replay retains its decision. `reconcile` uses only the immutable
   host evidence at T and exact uncertainty event U; no outcome, fence or
   caller-chosen transcript on argv. See [proof requirements](interruption.md).
+
+## Dispatch stops
+
+These are proposed **operator 2** outcomes for healthy storage. Test
+`run` and `resume` from IDLE E, matching settings, exclusive foreground
+acquisition E+1. The following stops release to IDLE E+1 with private
+session cleared **before** replying. Confirm the run, receipts, holder,
+epoch, locator and zero new initializers/entries after restart.
+
+* **Unresolved hold.** A different uncertain `save` holds `pages`.
+  Admit `run --activity save --name single --json -- a` once or `resume`
+  an already admitted READY member. Do not claim, wait indefinitely, release
+  the other hold or invent uncertainty. Return the normal `run` (new,
+  `replayed:false`) or `resume` document with READY, RUNNING/RUNNABLE,
+  ACTIVITY_RUNNABLE and `attempt:null` for a never-claimed member, exit 1
+  `IN_PROGRESS`. Retain one ACTIVITY row, generation 0 and only ADMITTED
+  for this fresh direct run. If already progressed, retain the actual
+  activation, head and last attempt. Background workers skip the held
+  member, remain ACTIVE and can serve unrelated work.
+* **Unsafe deadline sum.** Use a workflow beginning with timed `write`
+  (literal 1, `timeoutMs:10`) and `S=MAX−9`. Separately `resume` the
+  READY `write` of `publish` at that instant. The run is already admitted.
+  Append CLAIMED, then on unsafe addition **no STARTED**: commit
+  `ABANDONED(started:false)`, release that claim's hold and restore the
+  same READY invocation, generation 1 consumed, ACTIVITY locator at the
+  new head. No start binding, deadline, terminal, uncertainty or automatic
+  re-claim. Return 2 `LIMIT`, empty stdout. A worker already acknowledged
+  keeps that single document, performs the same unstarted disposition,
+  releases to IDLE at its own epoch and exits 2 `LIMIT`. If interrupted
+  while still CLAIMED, require ordinary fenced unstarted recovery. A
+  combined fire/start must never commit a partial start; on unsafe sum use
+  the separate fire → READY form and this unstarted disposition.
+* Exact `run` replay after either stop: 1 `IN_PROGRESS` with `replayed:true`,
+  no acquisition or dispatch; after overflow show `{generation:1,status:"ABANDONED"}`.
+  A later explicit resume or new worker may claim when eligible (generation
+  2 after overflow), never recycle the abandoned attempt. Contrast an
+  impossible **initial** request/timer: 2 `LIMIT` before admission, no epoch.
+* **Stale cancel.** Pause after binding cancellation to the waiting head.
+  Commit timer fire or accepted signal first, including final, successor
+  failure and combined-start variants. The losing conditional cancel rereads
+  the winner and returns 4 `CONFLICT`, empty stdout, **no** receipt, ID
+  consumption, new epoch, host frame or mutation of the winning prefix.
+  Do not retry on the advanced cursor. A separately invoked fresh cancellation
+  can bind that cursor unless terminal. If cancellation wins first, no fire;
+  a fresh delivery for the declared wait is durably late. Race a duplicate
+  request separately: an already committed exact ID replays its decision.
+
+[stops.raw](stops.raw) fixes private cross-checks, one trial then a space
+and JSON. Foreground rows start at IDLE 3. `document` is the exact public
+shape or null for empty stdout, `hold` names the surviving holder or null,
+`releases` counts app releases. `resume-held` uses the `held` history.
+The next three rows describe the losing cancel at the winning head. The
+last two give the three output fields for a workflow with nonfinal `p`
+returning 1 before host interruption, then no successor (normal settlement
+and resolution after a later fence). Neither a private observation wrapper
+nor an event list belongs on stdout.
 
 ## Sensitive reads
 
@@ -220,24 +328,37 @@ path, transcript, actor, reason text or input in redacted output.
 ## Exit and error matrix
 
 Errors: exactly the uppercase code plus LF on stderr. **Empty stdout**
-except the explicit receipts here. First check argv (consent first for
-sensitive verbs), then staging pin, descriptor, support, pinned identity,
-existing store binding, inputs, scope, existing receipt, authority/state
-and verified contents. Classify malformed declarations first, including
-missing fields, bad versions and duplicate capabilities. Otherwise a
-well-formed unknown profile or unsupported capability is `UNSUPPORTED`.
-Before execution authority acquisition or replacement check the required
-absolute witness setting. Reads, exact replays, queued admission, drain
-and recovery-only need no setting. No diagnostics
+except the explicit receipts here. Apply this precedence in order:
+
+1. Exact consent (including runner confirmation), then other argv.
+2. Staging pin, descriptor, support, pinned identity, existing store binding.
+   Use [M1 declaration precedence](../interfaces.md#reads-and-refusals)
+   with the local versions and capabilities. Invalid bytes, missing fields,
+   bad versions, duplicate or reordered supported capabilities beat unsupported
+   features. A well-formed disabled profile or capability alone is `UNSUPPORTED`.
+3. Read and validate supplied input including mapper or bounded signal file
+   and whole output. Invalid bytes fail before decision comparison. Resolve
+   the **app-scoped key before target-specific lookup**, even if N is absent
+   or direct. Verify any stored decision and its bindings. Changed reuse →
+   `CONFLICT`; exact replay → verified current observation. Neither depends
+   on fresh eligibility, admission state or settings. A damaged binding
+   fails integrity, never a fabricated replay.
+4. For unbound requests only, resolve target and operation eligibility,
+   then required execution settings before authority or epoch comparison.
+   Check state, generation, head, fence and evidence in the transaction.
+   Recheck key and bindings on a competing commit. Verify contents before
+   projection. Reads, queued admission, drain and recovery-only need no setting.
+
+No diagnostics
 from parsers, paths or handlers. An output-device failure can lose the
 reply, never undo a decision.
 
 | Exit | Code and trigger |
 | --- | --- |
 | 1 | With `run`/`resume` receipt: `FAILED`, `CANCELLED`, `UNCERTAIN` or `IN_PROGRESS` according to current. With rejected signal receipt: `SIGNAL_REJECTED`. |
-| 2 | `CONSENT` bad confirmation (including runner confirmation); `USAGE` other malformed argv; `DESCRIPTOR` invalid declaration; `SETTINGS` missing or invalid execution setting; `MAPPER` failed mapper/invalid reply; `PAYLOAD` invalid signal; `LIMIT` well-formed but impossible initial request/timer, oversized signal or exhausted safe counter. |
+| 2 | `CONSENT` bad confirmation (including runner confirmation); `USAGE` other malformed argv; `DESCRIPTOR` invalid declaration; `SETTINGS` missing or invalid execution setting; `MAPPER` failed/timed-out mapper or invalid reply; `PAYLOAD` invalid signal; `LIMIT` well-formed but impossible initial request/timer, oversized signal, unsafe STARTED sum or exhausted safe counter. |
 | 3 | `NOT_FOUND` missing store/run/attempt; only unknown-run signal includes the explicit absence receipt. |
-| 4 | `CONFLICT` changed key or disallowed repeated cancellation; `STALE_EPOCH` wrong takeover/drain/stop predecessor; `STALE_GENERATION` wrong admission predecessor; `OWNER_ACTIVE` required idle or unreachable active owner; `PAUSED` fresh admission while paused; `EVIDENCE` wrong anchor, unconfirmed exit or insufficient proof. |
+| 4 | `CONFLICT` changed key, stale conditional cancel or disallowed repeated cancellation; `STALE_EPOCH` wrong takeover/drain/stop predecessor; `STALE_GENERATION` wrong admission predecessor; `OWNER_ACTIVE` required idle or unreachable active owner; `PAUSED` fresh admission while paused; `EVIDENCE` wrong anchor, unconfirmed exit or insufficient proof. |
 | 5 | `UNSUPPORTED` unknown operation/profile/capability; `WRONG_STORE` foreign, incomplete or incompatible root. |
 | 6 | `INTEGRITY` corrupt/missing required content, invalid cursor, inconsistent projection or oversized disclosure; `IO` inaccessible file, storage, sync, watchdog or cleanup failure. Cleanup after a rendered decision may retain its document. |
 
