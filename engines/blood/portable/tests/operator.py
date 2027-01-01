@@ -17,6 +17,7 @@ from contract import (IDs, MANIFEST, SAFE, SCHEDULES, Violation, canonical, inve
                       same, sha, validate_inputs)
 from oracle import current, document
 from processes import EntryAudit, SETTING, unresolved, until
+from probes import corruption_checks, identity_checks, invoke, link_source, probe_reply
 from recovery import finish_app, held, observe_blocked, remove_gate
 from schedules import waiting
 from trial import HISTORY, auth, build, contents, fresh
@@ -341,6 +342,33 @@ def drain_race(cfg, *, takeover):
         t.drain(successor)
 
 
+def private_copies(cfg):
+    # An independent SQLite reader must see physical multiplicity even
+    # if the secondary indexes still represent the original singleton.
+    with fresh(cfg, "identity-01", "stale-generation") as t:
+        link_source(t)
+        original = contents(t.root)
+        require(invoke(t, "mutate", "duplicate-receipt") == (2, b"", b""), "live-copy")
+        require(contents(t.root) == original, "probe-source")
+        clone = t.base / "completed-copy"
+        shutil.copytree(t.root, clone)
+        env = dict(t.env, WHARFIE_DATA_ROOT=str(clone))
+        key = "duplicate-receipt"
+        one, = probe_reply(t, "stored-facts", key, env=env)
+        require(invoke(t, "mutate", key, env=env) == (0, b"", b""), "duplicate-write")
+        damaged = contents(clone)
+        same(probe_reply(t, "stored-facts", key, env=env), [one, one], "duplicate-rows")
+        with closing(sqlite3.connect(f"file:{clone}/blood.sqlite3?mode=ro&immutable=1", uri=True)) as db:
+            first, second = db.execute("SELECT * FROM receipts NOT INDEXED ORDER BY rowid")
+            require(first == second, "duplicate-cells")
+            require(db.execute("PRAGMA integrity_check").fetchone() != ("ok",), "duplicate-index")
+        t.call("output", overrides=env, expected=6, error="INTEGRITY")
+        require(contents(clone) == damaged and contents(t.root) == original, "probe-read")
+    for check in (identity_checks, corruption_checks):
+        for row in check(cfg):
+            print("verified private probe", row["case"], row["trial"])
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
@@ -349,7 +377,9 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--verifier", type=Path)
     mode.add_argument("--release", action="store_true")
+    parser.add_argument("--probe", type=Path)
     args = parser.parse_args()
+    require(args.release == (args.probe is None), "probe-mode")
     require(all(p.is_absolute() for p in vars(args).values() if isinstance(p, Path)), "absolute-inputs")
     info = inventory()
     require(info["commit"] == os.getenv("CANDIDATE_SHA", info["commit"]), "candidate")
@@ -368,6 +398,7 @@ def main():
                          "admission-before-commit", "admission-committed"):
             submitter_death(cfg, boundary)
         active_admission(cfg)
+        private_copies(cfg)
     drain(cfg, False)
     drain(cfg, True)
     # Keep the timer ineligible throughout the two real-clock races.

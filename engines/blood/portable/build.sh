@@ -60,11 +60,19 @@ build() {
       extract portable/worker "$unit/probe"
       symbols+=(wf_db_bind_blob wf_guard_exec wf_roles_exec)
       ;;
-    reader|verifier)
+    reader|verifier|probe)
       extract transitions/reader-stage "$unit/stage"
       extract transitions/reader "$unit/lib"
       extract "portable/$mode" "$unit/probe"
       entry="$mode.main"
+      if [[ $mode == probe ]]; then
+        extract portable/probe-ledger "$unit/lib"
+        git show "HEAD:$src/stage/probe/rows.blood" > "$unit/probe/rows.blood"
+        # Only this offline test executable can write a physical duplicate
+        # of a row protected by two UNIQUE indexes. Keep the pin intact.
+        sed -i 's/"-DSQLITE_DQS=0"/"-DSQLITE_DQS=0", "-DSQLITE_ENABLE_DBPAGE_VTAB=1"/' "$unit/lib/package.blood"
+        grep -q 'SQLITE_ENABLE_DBPAGE_VTAB=1' "$unit/lib/package.blood"
+      fi
       ;;
     *) exit 1 ;;
   esac
@@ -96,6 +104,11 @@ build release
 build test
 build reader
 build verifier
+build probe
+for mode in test release reader verifier; do
+  test ! -e "$root/unit-$mode/lib/damage.blood"
+  if grep -q 'SQLITE_ENABLE_DBPAGE_VTAB' "$root/unit-$mode/lib/package.blood"; then exit 1; fi
+done
 test ! -e "$root/unit-release/lib/armed.blood"
 test ! -e "$root/unit-release/probe/channel.blood"
 cmp "$src/guard/lib/direct.blood" "$root/unit-release/guard/direct.blood"
