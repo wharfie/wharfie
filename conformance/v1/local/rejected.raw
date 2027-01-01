@@ -1,0 +1,15 @@
+unsafe 1e21
+unsafe 90071992547409920e-1
+unsafe -9.007199254740992E15
+negative-zero -0.00E-2
+rounded 1e-324
+rounded 4.9406564584124654e-324
+rounded 9007199254740991.1
+duplicate {"x":[{"key":1,"k\u0065y":2}]}
+surrogate ["\ud800a"]
+surrogate {"nested":{"\udc01":null}}
+number Infinity
+number NaN
+syntax 1.
+syntax 01
+syntax ﻿null

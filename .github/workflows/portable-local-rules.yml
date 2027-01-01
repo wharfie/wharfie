@@ -1,0 +1,35 @@
+name: Portable local rules
+
+on:
+  push:
+    branches: [master, dual/483-portable-rules]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  controls:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Check the actual head and platform
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(uname -sm)" = "Linux x86_64"
+          getconf GNU_LIBC_VERSION | grep '^glibc '
+          echo "linux-glibc-x64 $CANDIDATE_SHA"
+          python3 --version
+      - name: Independent fixture checks
+        working-directory: conformance/v1/local
+        env:
+          # M1 + local (63 files), using the framing in conformance/v1/README.md.
+          LOCAL_FIXTURE_SHA256: 2c20a870891a1a5e5a6a0c09e2151fd18242c610f44253234f6c06d059888fcd
+        run: python3 -EsB checks.py
