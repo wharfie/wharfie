@@ -166,6 +166,13 @@ def check_authority():
     rejects("authority-session", check, first, replacement, authority("DRAINING", 3, b"new"), idle)
     rejects("authority-session", check, first, replacement, drain, dict(drain, state="IDLE"))
 
+    def projection(admission, disposition):
+        require(admission == first["sessionDigest"] and disposition == "PROTOCOL_FAILED", "projection")
+
+    projection(sha256(b"first").hexdigest(), "PROTOCOL_FAILED")
+    rejects("projection", projection, replacement["sessionDigest"], "PROTOCOL_FAILED")
+    rejects("projection", projection, first["sessionDigest"], "FAILED")
+
 
 def check_dispatch():
     manifest = decode((M1 / "timer-replay-01.json").read_bytes())

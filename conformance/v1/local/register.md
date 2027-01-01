@@ -1,7 +1,7 @@
-# Discrepancy register · local.v1 candidate 1
+# Discrepancy register · local.v1 candidate 2
 
 Baseline: `2830ea99`, [accepted decisions](../../../docs/architecture/decisions/README.md),
-and M1 draft `6c0925d3`. **Keep** carries the named invariant; **isolate**
+and M1 draft `7fe906f8`. **Keep** carries the named invariant; **isolate**
 puts a different interface or limit behind the new profile; **extend**
 requires explicit portable-profile approval before enabling it. Existing
 versions never acquire these extensions. A `P` denotes a proposal, not
@@ -12,30 +12,61 @@ and [limits](limits.md).
 
 | Blocker | Baseline → candidate and compatibility | /accept | /reject · named assertion and mutant |
 | --- | --- | --- | --- |
-| `identity-lock-02` | 0008 target-free vs 0051 executable; extend with explicit portable scheme. Isolate 0030 Node package fields from staged identities. | Match all fixed bytes and links; re-sign changes artifact only, engine change rotates revision. | `lock-link`: use a foreign plan, dropped asset, legacy scheme, prefix alias, unverified artifact or old revision after changing engine. |
+| `identity-lock-02` | 0008 target-free vs 0051 executable; extend with explicit portable scheme. Isolate 0030 Node package fields from staged identities. | Match fixed policy, UTF-8 ordered locks and ID links; re-sign changes artifact only, engine change rotates revision. | `lock-link`: sort paths as UTF-16 keys, drop asset, change policy, use foreign plan, legacy scheme, prefix alias, unverified artifact or old revision after changing engine. |
 | `codec-02` | 0008/0010; keep strict bytes even for native callers that would round, reorder or overwrite a key. | Round-trip every accepted spelling and selector at each binding. | `strict-value`: accept any malformed raw token, hidden field, self or forward selector. |
 | `root-02` | 0033/0051; isolate legacy Cargo upgrades from new exclusive root publication. | Race Rust/Blood; reopen each initialization cut under the winning identity only. | `root-binding`: write during absence read, reuse a partial or foreign root, migrate on read or create a second DB. |
 | `admission-02` | 0011/0036; keep immutable request and private attribution despite native replay spellings. | Race same and changed submissions with response loss; retry under a higher epoch. | `decision-scope`: change input, caller, plan or admitting token on replay, or authorize a second dispatch. |
-| `operator-02` | 0028 vs native names and result-only output; isolate schema 2 and its exit matrix. | Verify each command including nonzero receipts, live projections and null attempts. | `receipt-shape`: include an invented attempt, hidden value, stale authority or collapse BLOCKED and UNCERTAIN. |
+| `operator-02` | 0028 vs native names and result-only output; isolate schema 2, exact event counts and exits. | Verify each command, including nonzero stops, head vs original uncertainty sequence, live projections and null attempts. | `receipt-shape`: count a replay, log or release, collapse a combined commit, move the uncertainty anchor, invent an attempt or collapse BLOCKED and UNCERTAIN. |
 | `disclosure-02` | 0023/0031 vs native unconfirmed output; keep exact consent, isolate local output and log kinds. | Freeze an attempt page across append; verify a complete unfinished and terminal snapshot. | `confirmed-read`: open on bad consent, change page scope, print a partial or unescaped document or reveal data on inspect. |
 | `schedule-work-02` | 0019; keep one cursor, direct work remains distinct. | Foreground and queued direct and linear successes, null and structured failure, all selectors. | `cursor-work`: advance on failure, dispatch a wait or admit an impossible first request. |
-| `signals-02` | 0019 vs receipt-only rejection; keep rejected delivery in history, no inbox. | Unknown then known; replay early, unexpected, late and concurrent winner after progress. | `delivery-once`: consume unknown ID, accept a changed duplicate, buffer rejection or advance twice. |
-| `logs-02` | 0022; keep fenced auxiliary append; a native write has no ACK. | Lose append reply; read back exact entry even after terminal, unchanged run head. | `log-commit`: acknowledge staging alone, stale append or changed duplicate, or derive an outcome from logs. |
+| `signals-02` | 0019 vs receipt-only rejection; keep rejected delivery in history, no inbox. | Unknown then known; replay early, unexpected, late and concurrent winner after progress. | `delivery-once`: return absence or unsupported instead of conflict on changed target under either retained decision, consume unknown ID, buffer rejection or advance twice. |
+| `logs-02` | 0022; keep fenced auxiliary append; a native write has no ACK. | Lose append reply; read back exact entry even after terminal, unchanged run head. | `log-commit`: settle a clean transcript after sink rejection, acknowledge staging alone, stale append or changed duplicate, or derive an outcome from logs. |
 | `wire-02` | 0010/0022 vs Rust transcript counting; isolate ordinary stdout budgets. | Fragment and coalesce on pipe and file; full stdout plus host frames fits. | `stdout-envelope`: count start, omit terminal, allow wrong attempt, gap, trailing byte, extra terminal or effect. |
-| `cancel-02` | 0013/0019; keep durable intent separate from physical delivery and continuation. | Cancel ready, claimed, waiting and started work; reverse timer, signal and terminal races. | `intent-order`: deliver before commit, settle on request alone or create work past the winning cancellation. |
-| `deadline-02` | 0010 plus P0043; extend timed workflows only, no manual deadline. | Start once; accept before expiry with later commit, or deadline terminal exactly at expiry. | `deadline-clock`: reset on replay, overflow, early deadline, cancel wins tie or kill creates outcome. |
+| `cancel-02` | 0013/0019; keep intent separate from delivery and continuation. Extend cancelled output only as proposed below. | Cancel ready, claimed, waiting and started work; reverse timer, signal and terminal races. | `intent-order`: rebase stale cancel, drop nonfinal verified success in local output, deliver before commit, settle on request alone or create further work. |
+| `deadline-02` | 0010 plus P0043; extend timed workflows only, no manual deadline. | Start once; accept before expiry with later commit, deadline terminal exactly at expiry or unstarted release on unsafe sum. | `deadline-clock`: reset on replay, release app on overflow, early deadline, cancel wins tie or kill creates outcome. |
 | `crossed-02` | 0010 vs 250 ms/5 s hosts; isolate 5 s grace, reject P0043 expiry logs under wire v1. | Pre-expiry host cancel, cleanup log across expiry, then cancelled inside grace. | `first-interrupt`: accept crossed completion/failure, expiry log, effect, duplicate terminal or grace extension. |
 | `cancel-proof-02` | 0010 permits protocol failure; keep 0013 stricter settlement even on replay. | Exact prior request, matching host frame and cancelled terminal, whole group stopped. | `cancel-evidence`: settle protocol-failed after host cancel, or omit/change request, reason or frame. |
-| `relay-02` | 0013/0019 vs native post-death requests; extend relay of prior authority only. | Kill after durable request; guard delivers once; later intent fences continuation only. | `relay-once`: write through dead owner, retroactively authorize cancellation, resend partial bytes or let guard commit. |
+| `relay-02` | 0013/0019 vs native post-death requests; extend relay of prior authority only. | R and guard handoff before abandonment; guard delivers once afterwards, later intent fences continuation only. | `relay-once`: use A96 R97 C98 as authority, infer order from equal times, write through dead owner, resend partial bytes or let guard commit. |
 | `recovered-deadline-02` | 0019/0031 exclude; extend only local recovery and disclosure per timed subset of P0043. | Deadline ≤ observed ≤ original abandonment; reconcile to FAILED, disclose verified deadline error. | `observation-window`: accept missing, contradictory or post-abandonment observation using a later operator clock. |
 | `group-02` | 0010/0051 vs P0044/P0050; isolate process bounds from thread defaults. | Confirm leader and helper exits at busy finish, interruption and owner death. | `stopped-group`: infer settlement from timeout, bad exit, missing EOF, live or unaccounted helper. |
 | `init-02` | 0010 Node top-level evaluation vs P0049; isolate trusted preparation barrier for all portable roles. | Fail before claim with zero markers; release exactly once after STARTED. | `first-side-effect`: run an import, constructor or rehearsal before start, mutate in mapper or inherit credentials. |
-| `limits-02` | 0019/0022/0031; isolate byte envelopes, preserve all independent ceilings. | Exercise every triplet including masked dimensions and raw-only padding. | `exact-envelope`: count characters, prefixes or wrong wrapper, truncate, or reject an inclusive limit. |
-| `successor-02` | 0019 vs native next-frame and 64 KiB signal checks; keep successful cursor on overflow. | Commit all six predecessor/overflow combinations, including reconciled activity; accept large unselected data. | `successor-atomic`: lose predecessor, blame next cursor, create work or classify missing bytes/I/O as overflow. |
-| `unsafe-02` | 0004/0013 vs optional retry/retirement; keep unresolved writer blocked. | Kill before and after a witnessed write; zero and one writes, both uncertain on restart. | `writer-hold`: retry, infer result from write count or let a second writer through. |
+| `limits-02` | 0019/0022/0031; isolate byte envelopes, preserve all independent ceilings. | Exercise triplets including numeric expansion in a fitting frame, masked depth and raw-only padding. | `exact-envelope`: accept 120,000 compressed numbers over the result limit, count characters or wrong wrapper, truncate, or reject an inclusive limit. |
+| `successor-02` | 0019 vs native next-frame and 64 KiB signal checks; keep successful cursor on overflow. | All six predecessor/overflow combinations, reconciled activity, unselected data and both fitting timer → READY/STARTED prefixes. | `successor-atomic`: substitute replay time or different firedAt, lose predecessor, blame next cursor, create work or classify missing bytes/I/O as overflow. |
+| `unsafe-02` | 0004/0013 vs optional retry/retirement; keep unresolved writer blocked. | Kill before and after a witnessed write; zero and one writes, both uncertain on restart. Foreground contender returns READY and releases authority. | `writer-hold`: retry, infer result from write count, leak session or let a second writer through. |
 | `reconcile-02` | 0013/0019; keep append-only resolution distinct from M1 verification. | Reconcile exact stopped evidence at original uncertainty; replay after successor advances. | `anchored-proof`: accept live, partial, foreign, altered or loose evidence, rewrite abandoned attempt or create another successor. |
 | `quiesce-02` | 0033 vs P0047; isolate pause generation from worker epoch and release. | Drain active only, pause admissions while existing work finishes, recover to idle. | `quiescent`: claim during drain, admit while paused, use stale generation or dispatch unrelated work in recovery-only. |
 | `atomic-02` | 0011/0019; keep one event/projection boundary including overflow. | Abort each compound write, then lose the reply after commit; old or full new prefix respectively. | `whole-prefix`: expose staged bytes, partial receipt, missing cursor or split successor. |
 | `recovery-02` | 0033/0036; keep exact takeover and original admission, no clock replacement. | Reverse stale-owner race; interrupt recovery itself; read back actual epoch. | `current-fence`: infer takeover by age, publish under stale head/session/generation, abandon twice or redeliver. |
 | `storage-02` | 0011/0019; keep work as locator, no inferred repair on read. | Inject contention, full disk, sync error, hot journal and corrupt references; verify prefix or refuse. | `durable-readback`: blindly retry ambiguous write, trust queue alone, bypass a missing hold or report missing payload as empty. |
-| `observe-02` | 0028/0031 vs test instrumentation; isolate factual reader and private barriers. | Check all three channels and both legal orderings, repeat public cuts on release. | `independent-facts`: accept mixed history, skipped cell, test knob in release, public fence or matching wrong peers. |
+| `observe-02` | 0028/0031 vs test instrumentation; isolate factual reader and private barriers. | All three channels, private session continuity and both measured dispatch orders on both builds. | `independent-facts`: accept session-only drift, reset dispatch with unchanged due, mixed history, skipped cell, test knob in release, public fence or matching wrong peers. |
+
+## Owner decisions still blocking implementation
+
+The contract owner and **each** engine owner must decide these recommendations
+against the combined M1 evidence. No baseline reader gains a new interpretation.
+
+* **Identity:** approve the separate `wharfie:portable-revision:v1` scheme
+  with explicit scheme binding throughout and existing wire spelling, never
+  as a new preimage under 0008's domain. Review the four lock roles and
+  their policy closure independently of either builder.
+* **Operator:** approve schema 2's app-wide key scopes, event granularity,
+  foreground stops and stale conflicts. In particular, the retained Node
+  ledger [direct](../../../src/ledger/execution/workflow-activities.js#L1529-L1536)
+  and [reconciled](../../../src/ledger/execution/workflow-activities.js#L2115-L2124)
+  branches suppress **both** continuation and the new workflow-output
+  reference on cancelled nonfinal success. The invocation can be COMPLETED
+  while the run is CANCELLED and the verified prefix stops **before** that
+  step. Never backfill a value from evidence into that prefix. For new
+  local.v1 only recommend retaining the successful value, CANCELLED with
+  the durable reason, no successor, physical ABANDONED unchanged on
+  resolution. Require explicit 0019/0031 disposition for this difference.
+* **Interruption:** approve the already-authorized guard relay (no new intent
+  authority), monotonic five-second bound and only the timed-workflow subset
+  of P0043, including the original observation window and schema 2 disclosure.
+  0019 and 0031 exclude recovered deadlines in their own scopes. Keep 0010
+  precedence and no expiry logs, 0013 settlement and 0022 sink failure.
+  Take only P0049's trusted pre-claim setup and post-STARTED app barrier.
+* **Evidence:** require reviewed M1 driver/witness and two-engine comparison
+  at one SHA, then local driver expansion and qualification. Until decisions
+  and evidence are recorded, all 27 pairs stay blocked; no parent waiver,
+  change to an accepted ADR, or product pass follows from fixture checks.

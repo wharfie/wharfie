@@ -1,6 +1,6 @@
 # Local v1 · implementation guide
 
-**Candidate 1 for [#483](https://github.com/wharfie/wharfie/issues/483).**
+**Candidate 2 for [#483](https://github.com/wharfie/wharfie/issues/483).**
 These are proposed answers for the **new portable profile** on Linux glibc
 x64. They are ready to review separately from either engine. The contract
 owner and both engine owners must review them, resolve conflicts with the
@@ -11,8 +11,9 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
 
 ## How to use the cases
 
-1. Run the [first proof](../README.md) unchanged, including the two private
-   verifier calls. Its `m1.timer.v1` schema 1 documents remain closed.
+1. Run the [first proof](../README.md) unchanged, including **three** private
+   verifier calls: matching, foreign and same IDs/different fence. Its
+   `m1.timer.v1` schema 1 documents remain closed.
    Select `local.v1` explicitly for **additional** trials. Its descriptor,
    mapper/process and operator versions are 2. Its Activity Protocol is 1.
 2. Use the [discrepancy register](register.md) as the case index. Each row
@@ -40,22 +41,38 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    inputs separately. The local digest uses [M1 framing](../README.md#qualification-unit)
    over the **union** of the M1 members and all tracked `local/**` (including
    checks), relative to `conformance/v1/`. This does not add files to M1.
-   The stack point `6c0925d3` has 12 M1 identity rows. With the M1 trial
-   matrix introduced by [#515](https://github.com/wharfie/wharfie/pull/515),
-   also require the 13th (escapes) and the BOM and underflow refusals.
-   Recheck both digests and the combined head after integration.
+   Bind [#515](https://github.com/wharfie/wharfie/pull/515) at `7fe906f8`:
+   30 members, SHA-256 `10cf703941896add1118efe13fe181c6b1f3f453217678dce000d8978cf7e3fb`.
+   Check all 13 M1 identity answers and 13 raw rejections, including exact
+   escapes, BOM, invalid UTF-8 and underflow. Recheck both digests at the
+   combined head. Neither this `caseBundleSha256` nor the local fixture
+   digest is the qualification `suiteSha256`, which must also bind the
+   actual driver, witness and peers. A changed M1 input requires renewed
+   comparison and review.
    Keep raw bytes, markers, keys and transcripts private; retain assertion
    names and minimal synthetic recipes. A changed answer requires separate
    review; a breaking change after sealing needs a new version.
+
+## M1 handoff
+
+Use the full [matrix](../trials.json) and [schedules](../schedules.json):
+per engine and seed, 20 cases (124 release + 176 instrumented cells), 21
+with promotion (126 + 181). Separately verify all 19 judge cells including
+session-only drift and **both** delayed-dispatch peers. Preserve the
+[private authority and timing observations](profile.md#storage-scheduling-and-cuts)
+as well as the three descriptor list mutations, eight malformed argv probes,
+nine mapper probes and the direct **and** through-engine legs for each
+successful wire trial. Neither the synthetic clocks nor the local byte
+checker substitute for a measured launch, restart or driver verdict.
 
 ## Review boundaries
 
 The [charter](../../../PROJECT.md) and accepted ADRs govern existing callers.
 The [first-proof brief](https://github.com/wharfie/wharfie/issues/477#issuecomment-8283957412)
 and [0052](https://github.com/wharfie/wharfie/issues/476#issuecomment-8283938530)
-are planning inputs. In particular the portable revision scheme, post-owner
-relay and timed workflow settlement/disclosure need affirmative review, not
-inference from a Rust test. No switch from Node packaging or the supported
+are planning inputs. See [specific owner decisions](register.md#owner-decisions-still-blocking-implementation),
+including nonfinal cancellation output and timed recovery/disclosure.
+No switch from Node packaging or the supported
 Cargo path; never apply this profile to retained legacy work. Services,
 distribution, deployment and the other [separate profiles](../decisions.md#separately-gated-profiles)
 keep their own gates. Refuse requests for those capabilities before mutation.

@@ -72,6 +72,34 @@ dependencies still have a lock. Include transitive inputs; reject missing,
 shadowed, unlocked or off-snapshot code. Verify closure and actual bytes
 against independently trusted build inputs, not the descriptor alone.
 
+### Fixed lock exercise
+
+Use [policy.raw](policy.raw) without the final LF as the exact interpretation
+document for **all four roles** of a second, sealed `paper` example.
+This fixture reads the `entry` followed by the listed `assets` as exact
+UTF-8 files ending in LF; `generator:null` means no generated inputs.
+No dependency resolution, discovery, links or target fields. Use the
+following independent inventory (file contents are the ASCII word plus
+one LF). Build one canonical lock per role, including empty `entries`.
+
+| Role | Path → contents |
+| --- | --- |
+| source | `main` → `source`, `text/` + U+E000 → `alpha`, `text/` + U+10000 → `bravo` |
+| dependencies | none |
+| runtime | `guard` → `runtime` |
+| loader | `bootstrap` → `loader` |
+
+After the common `text/` bytes, `ee 80 80` **precedes** `f0 90 80 80`.
+Sorting paths as JSON keys places `d800 dc00` before `e000` and must
+fail `path-order` even with matching hashes. Reject an extra or omitted
+asset, repeated/escaping path, changed byte count or policy, target field,
+or a trailing LF in a hashed lock. Substitute the four lock digests together
+for the four `inputs` fields in `descriptor.raw`, retaining `algorithm`,
+and rederive revision and plan. This is an additional identity exercise;
+never replace the original synthetic vectors or infer executable support.
+
+### Identity domains
+
 Version the portable revision preimage separately from ADR 0008's
 `wharfie:revision:v1` and Cargo's `wharfie:native-executable-revision:v1`.
 Require explicit `revisionScheme:"wharfie:portable-revision:v1"` and bind it
@@ -154,6 +182,13 @@ this staged contract.
   even after idle. Compare before and after each refusal **before** takeover.
   Only `{state,epoch}` is public. No app or public digest. Keep private
   start, fence, settlement and original byte bindings after scratch cleanup.
+  For local observations require the original `receipt.admissionSessionDigest`
+  (same hash rule over the exact admitting session, even for offline admission)
+  and the stored `cursor.disposition`. Match against admitting authority
+  and the independently folded event. The original digest survives takeover
+  and release even while the current digest is null. Mutate only that
+  retained digest after takeover, or only PROTOCOL_FAILED to FAILED on the
+  stored cursor: require `projection`. Neither is request identity.
 * [Per-run sequence from 1](operator.md#events-and-public-sequences) orders
   facts, never timestamps. Admission stores
   the request, receipt, exact plan if any, private admitting tuple, cursor

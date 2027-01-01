@@ -8,6 +8,7 @@ from bounds import check_inputs, check_snapshot, check_successors
 from codec import decode, require
 from envelopes import check_envelopes
 from identities import LOCAL, M1, check_ids
+from locks import check_locks
 from operations import check_operations
 from proofs import check_proofs
 from receipts import check_receipts
@@ -52,6 +53,7 @@ if __name__ == "__main__":
     ids = check_ids()
     print("13 M1 and 14 local ID/preimage rows verified")
     for label, check, args in [
+        ("target-free source, dependencies, runtime and loader locks", check_locks, ()),
         ("strict raw values and depth in encoded envelopes", check_envelopes, (ids,)),
         ("descriptor and staged sizes", check_descriptor, ()),
         ("operator replay and disclosure", check_receipts, (ids,)),
