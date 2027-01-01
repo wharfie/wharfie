@@ -24,7 +24,7 @@ priv fn initialize(root: str, app: stage.Stage, item: ledger.Intent, mode: str, 
     if p.fresh && mode == "after-publication" { gate(fd, "root-published", item.run_id, 0)? }
 }
 
-priv fn scope(app: stage.Stage, v: ledger.View) -> str {
+priv fn run_scope(app: stage.Stage, v: ledger.View) -> str {
     "{\"appId\":\"${app.app_id}\",\"revisionId\":\"${app.revision_id}\",\"runId\":\"${v.head.run_id}\"}"
 }
 
@@ -58,7 +58,7 @@ priv fn start(root: str, app: stage.Stage, args: Vec<str>, fd: i32) needs { Gate
     }
     ledger.commit(store, app, item, result)?
     if args[0] == "after-commit" { gate(fd, "after-commit", item.run_id, epoch)? }
-    let run = scope(app, result.view)
+    let run = run_scope(app, result.view)
     let now = current(result.view)
     std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.start\",\"schemaVersion\":1,\"scope\":$run,\"name\":\"${args[1]}\",\"workflowId\":\"${result.view.workflow}\",\"replayed\":${result.replayed},\"current\":$now}\n")?
 }
@@ -68,7 +68,7 @@ priv fn control(root: str, app: stage.Stage, mode: str, name: str) needs { ledge
     defer { ledger.close(store) }
     let view = ledger.inspect(store, app, name)?
     if mode == "inspect" {
-        let run = scope(app, view)
+        let run = run_scope(app, view)
         let now = current(view)
         std.sys.Stdio.write_out("{\"kind\":\"wharfie.portable.inspect\",\"schemaVersion\":1,\"scope\":$run,\"current\":$now,\"authority\":{\"state\":\"${view.owner.state}\",\"epoch\":${view.owner.epoch}},\"timer\":null}\n")?
     } else if mode == "audit" {
@@ -78,6 +78,9 @@ priv fn control(root: str, app: stage.Stage, mode: str, name: str) needs { ledge
     } else if mode == "acquire" {
         let token = ledger.acquire(store, app, view.owner)?
         std.sys.Stdio.write_out("acquired ${token.epoch}\n")?
+    } else if mode == "draining" {
+        ledger.draining(store, app, view.owner, view.head)?
+        std.sys.Stdio.write_out("draining ${view.owner.epoch}\n")?
     } else {
         match mode {
             "release" => ()

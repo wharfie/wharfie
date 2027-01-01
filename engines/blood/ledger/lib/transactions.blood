@@ -68,6 +68,7 @@ priv fn decide(db: Db, app: stage.Stage, item: Intent, prior: Owner) -> Decision
         return Decision { replayed: true, view: lookup(db, item.name, owner)? }
     }
     if !same_owner(owner, prior) { fail stale() }
+    if owner.state == "DRAINING" { fail Error { code: "OWNER_ACTIVE" } }
     let offline = prior.state != "ACTIVE"
     let token = if offline { install(db, prior, "OFFLINE")? } else { prior.clone() }
     let observed = std.sys.Clock.wall().ns / 1000000
@@ -132,11 +133,27 @@ pub fn acquire(store: Store, app: stage.Stage, prior: Owner) -> Owner needs { Sq
     defer { rollback(db) }
     let owner = verify_all(db, app)?
     if !same_owner(prior, owner) { fail stale() }
-    if owner.state == "ACTIVE" { fail Error { code: "OWNER_ACTIVE" } }
+    if owner.state == "ACTIVE" || owner.state == "DRAINING" { fail Error { code: "OWNER_ACTIVE" } }
     let token = install(db, prior, "WORKER")?
     if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
     commit_owner(store, app, token)?
     move token
+}
+
+/// Preserve the active session while closing admission. No in-flight work
+/// exists in this prefix; the supervisor will own the eventual release.
+pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Sql } fails { Error } {
+    let db = store.db
+    exec(db, "BEGIN IMMEDIATE")?
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    if token.state != "ACTIVE" { fail stale() }
+    ready_fence(db, app, token, head)?
+    change(db, "UPDATE authority SET state='DRAINING' WHERE slot=1 AND state='ACTIVE' AND epoch=?1 AND session=?2",
+        [n(token.epoch), t(token.session)])?
+    let wanted = Owner { state: "DRAINING", epoch: token.epoch, session: token.session.clone() }
+    if !same_owner(verify_all(db, app)?, wanted) { fail corrupt() }
+    commit_owner(store, app, wanted)?
 }
 
 /// Conditional release while work is still READY. Shares the real offline

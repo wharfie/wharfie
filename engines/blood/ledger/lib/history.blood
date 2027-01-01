@@ -55,6 +55,7 @@ priv fn event_seal(item: Intent, observed: i64, epoch: i64, session: str, body: 
 }
 
 priv fn append(db: Db, app: stage.Stage, item: Intent, token: Owner, observed: i64) -> Head needs { Sql } fails { Error } {
+    if token.state != "ACTIVE" { fail stale() }
     fence(db, app, token)?
     let r = item.request.clone()
     let run = item.run_id.clone()

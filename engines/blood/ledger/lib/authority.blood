@@ -31,7 +31,7 @@ priv fn current(db: Db) -> Owner needs { Sql } fails { Error } {
         if Sql.kind(s, 3) != 5 { fail corrupt() }
         ""
     } else {
-        if state != "ACTIVE" { fail corrupt() }
+        if state != "ACTIVE" && state != "DRAINING" { fail corrupt() }
         let raw = text(s, 3)?
         if !valid_session(raw) { fail corrupt() }
         move raw
@@ -55,7 +55,7 @@ priv fn check_authority(db: Db) -> Owner needs { Sql } fails { Error } {
         if origin == "OFFLINE" {
             if scalar(db, "SELECT count(*) FROM receipts WHERE epoch=?1", [n(epoch)])? != 1 { fail corrupt() }
         } else if origin != "WORKER" { fail corrupt() }
-        if epoch == owner.epoch && owner.state == "ACTIVE" &&
+        if epoch == owner.epoch && owner.state != "IDLE" &&
             (origin != "WORKER" || owner.session != session) { fail corrupt() }
     }
     if epoch != owner.epoch { fail corrupt() }
@@ -84,7 +84,8 @@ priv fn install(db: Db, prior: Owner, origin: str) -> Owner needs { Sql, Os } fa
 priv fn fence(db: Db, app: stage.Stage, token: Owner) needs { Sql } fails { Error } {
     require_writer(db)?
     binding(db, app)?
-    if token.state != "ACTIVE" || !same_owner(current(db)?, token) { fail stale() }
+    if token.state != "ACTIVE" && token.state != "DRAINING" { fail stale() }
+    if !same_owner(current(db)?, token) { fail stale() }
 }
 
 pub struct Head {
@@ -106,6 +107,6 @@ priv fn ready_fence(db: Db, app: stage.Stage, token: Owner, head: Head) needs { 
 
 priv fn relinquish(db: Db, app: stage.Stage, token: Owner, head: Head) needs { Sql } fails { Error } {
     ready_fence(db, app, token, head)?
-    change(db, "UPDATE authority SET state='IDLE',session=NULL WHERE slot=1 AND state='ACTIVE' AND epoch=?1 AND session=?2",
-        [n(token.epoch), t(token.session)])?
+    change(db, "UPDATE authority SET state='IDLE',session=NULL WHERE slot=1 AND state=?3 AND epoch=?1 AND session=?2",
+        [n(token.epoch), t(token.session), t(token.state)])?
 }
