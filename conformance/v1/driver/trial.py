@@ -11,8 +11,8 @@ import time
 from contract import (HERE, IDs, MANIFEST, MIB, SCHEDULES, WATCHDOG, canonical, decoded,
                       integer, measured, read, require, same, schedule, sha)
 from oracle import History, document, public
-from processes import (Command, EntryAudit, Observer, SETTING, SIGNAL_CALLS, compose, guard_signals,
-                       launch_audit, signal_target, until)
+from processes import (Command, EntryAudit, Observer, SETTING, SIGNAL_CALLS, accepted_bytes, buffers,
+                       compose, guard_signals, launch_audit, signal_target, until)
 
 HISTORY = MANIFEST["history"]
 NEGATIVE = MANIFEST["negative"]["history"]
@@ -68,6 +68,7 @@ def fresh(build, case, trial, *, name="check", path=None):
             yield t
             require(not t.observer.commands and not t.observer.live, "live-processes")
             require(not t.observer.io_stops, "io-exit-missing")
+            t.observer.scratch.complete()
             helper = (case == "guard-01" and trial != "owner-finish"
                       or (case, trial) == ("wire-01", "helper"))
             require(len(t.observer.helpers) == int(helper) and
@@ -187,6 +188,8 @@ class Trial:
                 kwargs["audit"] = compose(EntryAudit((*SIGNAL_CALLS, 129, 297), refusal), kwargs.get("audit"))
         if op in ("worker", "takeover"):
             kwargs["audit"] = compose(launch_audit(self.observer), kwargs.get("audit"))
+        if op in ("start", "worker", "takeover"):
+            kwargs["audit"] = compose(kwargs.get("audit"), self.observer.scratch)
         if argv is None:
             tokens = dict(N=self.ids.name, P=str(path if path is not None else self.path), E=str(epoch))
             argv = [tokens.get(arg, arg) for arg in MANIFEST["commands"][op]]
@@ -374,12 +377,47 @@ class Trial:
         self.stop(worker, -9)
         self.mark("kill-reap", epoch=self.epoch)
 
+    def request_drain(self, worker, *, audit=None):
+        self.observer.pump()
+        require(worker.epoch == self.epoch and self.observer.running(worker), "drain-worker")
+        command = self.command("drain", epoch=self.epoch, audit=audit)
+        # The new command cannot run past exec until we resume pumping.
+        require(self.observer.running(worker), "drain-worker")
+        return command
+
     def drain(self, worker):
-        same(self.call("drain", epoch=self.epoch), document("drain", epoch=self.epoch), "drain")
-        self.stop(worker, 0)
-        self.authority = auth(self.epoch, "IDLE")
+        idle = auth(self.epoch, "IDLE")
+        accepted = bytearray()
+
+        def reply(pid, number, args):
+            target = os.stat(f"/proc/{pid}/fd/{args[0]}")
+            if not os.path.samestat(target, os.fstat(command.proc.stdout.fileno())):
+                return
+            vectors = buffers(pid, number, args)
+            if not any(length for _, length in vectors):
+                return
+            if not accepted:
+                # Hold the first write to the actual stdout pipe, including
+                # aliases. Neither a later fragment nor process exit can
+                # turn a premature success into evidence of release.
+                expected = dict(self.history.anchor, authority=dict(idle, sessionDigest=None))
+                same(self.snapshot(), expected, "drain-release")
+
+            def written(size):
+                if size > 0:
+                    accepted.extend(accepted_bytes(pid, vectors, size, command.limit-len(accepted)))
+
+            return written
+
+        command = self.request_drain(worker, audit=EntryAudit((1, 20), reply))
+        same(self.finish(command), document("drain", epoch=self.epoch), "drain")
+        require(accepted == command.out, "drain-reply")
+        self.authority = idle
         self.stable(stable=False)
+        self.stop(worker, 0)
+        self.stable()
         require(not self.observer.live, "surviving-process")
+        self.observer.scratch.complete()
         self.mark("drain", epoch=self.epoch)
 
     def inspect(self, *, before=None, **kwargs):
