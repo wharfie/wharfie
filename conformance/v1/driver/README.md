@@ -145,9 +145,15 @@ accepted pipe write to the same start. Check the queue at held cuts and
 require EOF after shutdown. Even draining a duplicate before the final
 check cannot undo its write. Decoder, identity and verifier commands must read
 the complete supplied bytes and then EOF, even for a refusal. Inherited
-Linux syscall-entry filters cover the worker and descendants; incomplete
-stops or lost continuations fail the exercise. Resolver checks use each
-stopped caller's own working directory or directory fd.
+Linux syscall-entry filters cover the worker and descendants. A sibling's
+`exit_group` or a `SIGKILL` can end a stopped thread before the observer
+can read its seccomp entry or resume it. On `ESRCH` at a reported stop,
+leave the task outstanding under the original watchdog. Require a kernel
+exit event followed by terminal wait status (a fatal `SIGKILL` wait can
+arrive directly). Any intervening activity fails. Never resume an unread
+entry or infer a syscall result from death. Missing writer observations
+and required returns still fail. Resolver checks use each stopped
+caller's own working directory or directory fd.
 The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.
 The controlled clock cannot advance the monotonic watchdog.
@@ -166,6 +172,13 @@ Before the refusal reaches stderr, require the leader reaped and the group
 gone. Early termination, late exit, wrong exit class, unobserved signals and
 incorrect reap order have separate failure IDs. Neither command duration
 nor a late delivery of the exit notification establishes liveness.
+The first termination may find the mapper at a kernel tracing stop. An
+exit already in progress cannot establish liveness. After successful
+termination a second signal can race group disappearance; `ESRCH` then
+earns no delivery credit. The observed fatal signal still requires its
+own successful send. Effect checks compare canonical root and witness
+paths, and require a live matching endpoint for internal communication
+even during shutdown.
 
 `schedules.py` brackets both real takeover orders, the completed empty
 poll at D−1 and the first eligible pass at D or D+1. Every real-time

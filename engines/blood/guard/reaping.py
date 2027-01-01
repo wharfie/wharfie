@@ -130,6 +130,7 @@ def many(options, hold_first):
         start = make_start(t.ids, t.path)
         signals, waits = [], []
         first, held, completed = [], [], []
+        clock = {}
         event = obs.event
 
         def defer_exit(pid, status):
@@ -142,21 +143,39 @@ def many(options, hold_first):
             if pid != cmd.release.guard:
                 return
             target = ctypes.c_int(args[0]).value
+            if number == 247 and target == os.P_PID and obs.apps and args[1] == obs.apps[0].pid:
+                # Linux x86-64 waitid(P_PID, leader, siginfo, ..., WNOWAIT).
+                # Timestamp the return before the guard can sample its own
+                # shutdown clock. A successful empty poll is not an exit.
+                def peeked(rc):
+                    if rc == 0 and int.from_bytes(sample(pid, args[2]+16, 4), sys.byteorder) == args[1]:
+                        clock.setdefault("start", time.monotonic_ns())
+                return peeked
             if number == 61 and target == -1:
                 def waited(rc):
                     waits.append(rc)
+                    if rc == -10:
+                        clock["empty"] = time.monotonic_ns()
                     if rc > 0:
                         status = int.from_bytes(sample(pid, args[1], 4), sys.byteorder)
                         require((rc, 0) in signals or rc == obs.apps[0].pid, "wait-before-signal")
                         completed.append((rc, status))
                 return waited
+            if number == 62 and obs.apps and target == -obs.apps[0].pid:
+                if args[1] == 65:
+                    clock["failedKill"] = time.monotonic_ns()
+                if args[1] == 0:
+                    def absent(rc):
+                        if rc == -3:
+                            clock["gone"] = time.monotonic_ns()
+                    return absent
             if number == 62 and target > 0 and args[1] == 9:
                 child(target, pid)
                 if not first:
                     first.append(target)
                 return lambda rc: signals.append((target, rc))
 
-        cmd = launch(t, start, audit=EntryAudit((61, 62), audit), argv=["ordinary"])
+        cmd = launch(t, start, audit=EntryAudit((61, 62, 247), audit), argv=["ordinary"])
         if hold_first:
             obs.event = defer_exit
             try:
@@ -186,6 +205,11 @@ def many(options, hold_first):
         with path.open("rb") as source:
             facts = evidence(source.fileno(), raw, len(raw))
         cmd.release.confirm(app, facts)
+        require(set(clock) == {"start", "failedKill", "empty", "gone"}
+                and clock["start"] <= int(facts["exit"]) <= clock["failedKill"]
+                and clock["failedKill"] < clock["empty"] <= clock["gone"] < clock["start"]+5_000_000_000
+                and int(facts["shutdownBy"]) == int(facts["exit"])+5_000_000_000,
+                "physical-sweep-deadline")
         require(facts["killResult"] == -22 and facts["sweep"] and facts["empty"]
                 and facts["signalled"] == facts["adopted"] == facts["killed"] == 129
                 and facts["groupExited"] and facts["stdoutEnded"]
@@ -193,7 +217,8 @@ def many(options, hold_first):
                 and not any(facts[k] for k in ("eligible", "group", "ended", "cleaned")),
                 "many-sweep")
         print(f"failed group KILL (first held={hold_first}): 129 direct signals and 129 adopted KILL waits, "
-              "then ECHILD within the original budget; no observer adoption", flush=True)
+              f"then ECHILD and group gone in {(clock['gone']-clock['start'])/1e6:.3f} ms; "
+              "no observer adoption", flush=True)
 
 
 def late_tail(options):
