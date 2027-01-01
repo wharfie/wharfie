@@ -77,6 +77,15 @@ def declarations(compiler):
     }.items():
         yield "reject-" + key, partial(declaration, compiler, "m1", {key: value}, False)
     capture, wait, verify = M1["contract"]["workflows"]["check"]["steps"]
+    for label, overlay in (
+        ("app-id-type", {"appId": None}),
+        ("empty", {"workflows": {}}),
+        ("list", {"workflows": []}),
+        ("plan-null", {"workflows": {"check": None}}),
+        ("unknown", {"workflows": {"check": {"steps": [capture], "retry": {}}}}),
+        ("65", {"workflows": {f"w{i}": {"steps": [capture]} for i in range(65)}}),
+    ):
+        yield "workflow-" + label, partial(declaration, compiler, "m1", overlay, False)
     literal = {"kind": "literal", "value": {"path": "/new", "v": [False, 0.1]}}
     varied = [capture | {"input": literal}, wait | {"delayMs": 60000},
               verify | {"input": {"kind": "step-output", "step": "wait"}}]
@@ -92,6 +101,14 @@ def declarations(compiler):
         ("selector", [capture | {"input": literal | {"step": "wait"}}, wait, verify], False),
         ("signal", [capture, {"id": "wait", "kind": "signal"}, verify], False),
         ("timeout", [capture | {"timeoutMs": 2000}, wait, verify], False),
+        ("null-step", [None], False),
+        ("missing-id", [{"kind": "timer", "delayMs": 1}], False),
+        ("null-selector", [capture | {"input": None}], False),
+        ("bad-step-ref", [capture, verify | {"input": {"kind": "step-output", "step": []}}], False),
+        ("unknown-timer", [wait | {"retry": {}}], False),
+        ("unknown-input", [capture | {"input": capture["input"] | {"extra": 1}}], False),
+        ("unknown-output", [capture, verify | {"input": verify["input"] | {"extra": 1}}], False),
+        ("activity-type", [capture | {"activity": {}}], False),
         *((str(n), [wait | {"id": f"s{i}", "delayMs": 1} for i in range(n)], n <= 64)
           for n in (63, 64, 65)),
     ):
@@ -130,6 +147,8 @@ def cli(handler):
             (["infra", "wharfie", "á b", "--json"], b"\0\xff",
              '["infra","wharfie","á b","--json"]\n'.encode() + b"\0\xff", b"cli\n", 7),
             (["func"], b"", b'["func"]\n', b"cli\n", 7),
+            (["--helper"], b"", b'["--helper"]\n', b"cli\n", 7),
+            (["--raw"], b"", b'["--raw"]\n', b"cli\n", 7),
             ([], b"", b"[]\n", b"cli\n", 7),
             (["--raw", b"\xff\xc3("], b"", b"\xff\xc3(", b"", 0),
             (["--cwd"], b"", b"local:visible\n", b"", 0),
@@ -181,9 +200,12 @@ def mapping(handler):
             if content is None:
                 return
             after = metadata(path)
-            require(stat.S_ISREG(after[2]) and path.stat().st_atime_ns == 1, "mapper-metadata")
+            require(stat.S_ISREG(after[2]), "mapper-metadata")
+            job.accessed = path.stat().st_atime_ns != 1
             with path.open("rb") as source:
                 require(source.read(len(content) + 1) == content, "mapper-mutated")
+            require(path.stat().st_atime_ns != 1, "atime-unobservable")
+            require(not job.accessed, "mapper-read")
             if before[2] != after[2]:
                 # chmod can change ctime but not identity, size, mtime or ownership.
                 require(before[:2] + before[3:-1] == after[:2] + after[3:-1], "mapper-metadata")
@@ -205,7 +227,7 @@ def mapping(handler):
         mapper(handler, [directory + "/./absent/../x"], True)
     for size in (4095, 4096, 4097):
         mapper(handler, ["/𐀀" + "x" * (size - 5)], size <= 4096)
-    for argv in ([], [""], ["relative"], ["/one", "/two"], [b"/invalid-\xc3("]):
+    for argv in ([], [""], ["relative"], ["--helper"], ["/one", "/two"], [b"/invalid-\xc3("]):
         mapper(handler, argv, False)
 
 
@@ -362,14 +384,16 @@ def absent(handler):
 
 def control_bytes(request, variant):
     cancel = PROTOCOL | {"type": "cancel", "attemptId": request["attemptId"], "reason": CANCEL}
-    if variant == "foreign":
+    if variant in ("foreign", "early-foreign"):
         cancel["attemptId"] = IDS["verify-attempt"]
     elif variant == "extra":
         cancel["reason"] = CANCEL | {"extra": 0}
     elif variant == "effect":
         cancel["type"] = "effect-result"
     elif variant == "second-start":
-        cancel = start("echo", "other")
+        # A leading digit reproduces the raw suffix left by escaping only
+        # the first character of a hex token (e.g. 7 -> \u0037).
+        cancel = start("echo", "other", fencingToken="7" + secrets.token_hex(24))
     elif variant == "duplicate-start":
         cancel = request
     elif variant == "pressure":
@@ -426,9 +450,10 @@ def ready_checkpoint(job, witness):
 
 
 def cancellation(handler, variant):
-    early = variant in ("coalesced", "prior", "absent")
+    early = variant in ("coalesced", "prior", "absent", "early-foreign")
     pressure = variant == "pressure"
-    valid = early or variant in ("split", "file", "pressure", "across", "untimed", "number")
+    valid = variant in ("coalesced", "prior", "absent", "split", "file", "pressure",
+                        "across", "untimed", "number")
     activity = "absent" if variant == "absent" else "pause"
     request = start(activity, variant if variant in ("pressure", "across") else "stop")
     deadline = None
@@ -479,14 +504,22 @@ def cancellation(handler, variant):
             else:
                 payload = request_bytes + intent.read()
                 require(len(payload) <= select.PIPE_BUF, "atomic-control")
+                if variant == "split":
+                    # Even a peer that drains the rest before exit must not
+                    # act on a partial header or incomplete reason.
+                    job.write(payload[:-1], split=True)
+                    job.before_final_byte = job.pending_output()
+                    payload = payload[-1:]
                 job.write(payload, split=variant == "split", eof=variant == "truncated")
             job.control_sent = now()
             if deadline is not None and variant != "prior":
                 require(job.control_sent < deadline, "missed-cancel")
             job.finish()
-            if valid:
+            if valid or variant == "early-foreign":
                 job.control_size = len(control)
                 job.unread = job.pending_input()
+    if variant == "split":
+        require(not job.before_final_byte, "premature-cancel")
     interruption(job, logs, "cancelled" if valid else "protocol-failed",
                  "cancel-outcome" if valid else "bad-interruption")
     if valid:
@@ -512,7 +545,11 @@ def deadline(handler, delay, value="expire"):
         job.write(frame(canonical(request)))
         sent = now()
         require(not delay or sent < due, "missed-deadline")
+        if delay:
+            job.observe_entry(handler.witness, due)
         job.finish()
+    if delay:
+        require(job.entry_ms is not None and job.entry_ms < due, "late-entry")
     interruption(job, [], "deadline-exceeded", "deadline-outcome")
     require(job.first_ms >= due, "early-deadline")
     require(job.last_ms <= max(due, sent) + 750, "late-deadline")

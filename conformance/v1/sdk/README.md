@@ -41,8 +41,8 @@ and the direct `sdk/` files ending in `.md`, `.py`, `.json`, `.raw` plus
 framing. The second must match the 31-member M1 case bundle:
 `b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f`. Review
 changes before updating either pin. [CI](../../../.github/workflows/portable-sdk-kit.yml)
-checks out the exact candidate. All **143** [declaration](scenarios.py) and
-[process](probes.py) cases run before the [94 named mutants](controls.py)
+checks out the exact candidate. All **158** [declaration](scenarios.py) and
+[process](probes.py) cases run before the [98 named mutants](controls.py)
 and two additional valid padding peers. Only `self-test` stages private Python
 scripts with the judge's interpreter. Each mutant needs a passing counterpart,
 the named rejection **and** evidence of the specific fault: actual wait
@@ -81,7 +81,9 @@ never private paths, frames, journals, fences or process diagnostics.
    unsupported declarations with empty stdout and exit **64**, including
    `workloads.fresh` referring to `capture` or `check`, unknown fields,
    invalid bindings, zero delay/timeout, repeated step IDs, forward/self
-   selectors and a 65th step. Local steps extend the M1 shapes only with
+   selectors and a 65th step. Require an object with 1–64 workflows.
+   Refuse malformed plans, steps and selectors, including nulls, wrong
+   field types and unknown siblings at each level. Local steps extend the M1 shapes only with
    `{id,kind:"signal"}` and optional positive integer activity `timeoutMs`.
    Each of those additions must independently fail in `m1`.
 2. On success return one unframed strict JSON document (≤1 MiB) on stdout
@@ -120,13 +122,17 @@ a real fenced STARTED before process launch requires the engine tests.
   exit 7. With only `--cwd` write relative `message` contents, `:` and the
    label plus LF, exit 0. With `--raw` and one argument copy that argument's
    exact bytes (including invalid UTF-8) to stdout without LF, exit 0.
-   With only `--terminate` die by SIGTERM. Only leading
+   With only `--terminate` die by SIGTERM. A lone `--helper` or `--raw`
+   is ordinary caller input. Only leading
   `wharfie` belongs to a packaged operator.
 * **Mapper** receives only mode, null stdin. Apply the exact M1 absolute-path
    and framed-reply rules, including the 4,096-byte boundary. Invalid UTF-8
    or other invalid argv requires empty stdout and exit **2**. Never normalize,
    stat, read or write. Repeat with changed and deleted files. Check scratch,
    membership, bytes, file identity and metadata including stale access time.
+   The judge's own read must advance it; the `mapper-read` mutant reads
+   the first file before returning the correct mapping. Check the actual
+   initializer PID row before discarding scratch on `early-init`.
    The `stat` control must first return both correct mappings, then refuse
    the deleted path. `mapper-chmod` must change 0600 to 0400 on the first
    intact file and return its correct mapping.
@@ -175,6 +181,9 @@ in nested details or keys. Compare decoded strings including JSON escapes.
 * Start and valid cancel in one atomic pipe write: initializer, **no entry
   or logs**, `cancelled` at sequence 1, even for an absent activity or a
   prior cancellation persisted before expiry but delivered after it.
+  Require the `expiry-wins` mutant to consume that entire valid cancel.
+  A coalesced cancel for a foreign attempt instead requires `protocol-failed`
+  at sequence 1 with no entry or logs.
 * Absent activity alone: no entry, `protocol-failed` at 1. A pre-expired
   start alone: no entry, `deadline-exceeded` at 1. Future absolute instants
   at 600 and 2,200 ms require one entry, no early output and the complete
@@ -182,6 +191,9 @@ in nested details or keys. Compare decoded strings including JSON escapes.
   `relative` control must be late on the short case; immediate expiry must
   be early on the long one. `deadline-future` requires a successful echo
   strictly before expiry; `deadline-return` crosses the deadline in work.
+  Observe the complete entry row before expiry in all three waiting cases.
+  The `late-entry` peer enters only after expiry and returns an otherwise
+  on-time deadline terminal.
 * Before releasing control, snapshot the four pinned journals at `ready`
   (while output is blocked for `pressure`). Require one initializer, one
   matching entry, no other new rows, then identical files through exit.
@@ -189,7 +201,10 @@ in nested details or keys. Compare decoded strings including JSON escapes.
   deadline, with a decimal `0.1` in details, and across expiry. Before
   closing the writer, require no unread input after exit. The `unread-cancel`
   peer gives an on-time cleanup and cancellation with the full frame still
-  queued; writing a cancel alone does not prove consumption.
+  queued; writing a cancel alone does not prove consumption. Withhold the
+  last byte of `cancel-split` and check for premature stdout. The
+  `partial-cancel` peer sends cleanup and cancellation after one byte,
+  then consumes every remaining byte before exit.
 * Invalid control confers no cancellation grace. After `ready`, require
   `protocol-failed` at sequence 2, exit **0**, no cleanup and the **last
   terminal byte strictly before expiry**. Exercise duplicate decoded
@@ -199,7 +214,8 @@ in nested details or keys. Compare decoded strings including JSON escapes.
   length, effect traffic and duplicate and distinct second starts. The
   `late-control` peer sends an on-time header and delays the body. Check
   both distinct start fences in every decoded reply, including escaped
-  strings in error details (`second-leak`).
+  strings in error details (`second-leak` uses a digit-leading second
+  fence with every character escaped).
   These are wire observations; durable acceptance and settlement are separate.
 
 The judge verifies kernel consumption between individual bytes. Withhold

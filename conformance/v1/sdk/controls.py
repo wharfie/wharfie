@@ -34,6 +34,7 @@ MUTANTS = {
     "cli-exit": ("cli", "cli-exit", 0),
     "mapper-write": ("mapper", "preflight-write", 0),
     "mapper-chmod": ("mapper", "mapper-mode", 0),
+    "mapper-read": ("mapper", "mapper-read", 0),
     "mapper-utf8": ("mapper", "mapper-refusal", 0),
     "stat": ("mapper", "mapper-exit", 2),
     "double-map": ("mapper", "mapper-count", 0),
@@ -73,12 +74,15 @@ MUTANTS = {
     "pad-over": ("padding", "stdout-bytes", 0),
     "early-deadline": ("deadline-long", "early-deadline", 0),
     "relative": ("deadline-short", "late-deadline", 0),
+    "late-entry": ("deadline-short", "late-entry", 0),
     "expired-success": ("deadline-return", "deadline-outcome", 0),
     "future-expired": ("deadline-future", "future-outcome", 0),
     "untimed-success": ("cancel-untimed", "cancel-outcome", 0),
     "eof-cancel": ("echo-eof", "reply", 0),
     "eof-protocol": ("echo-eof", "entry-count", 0),
     "early-entry": ("cancel-coalesced", "entry-on-invalid", 0),
+    "early-foreign": ("cancel-early-foreign", "bad-interruption", 0),
+    "partial-cancel": ("cancel-split", "premature-cancel", 0),
     "delayed-init": ("cancel-file", "ready-init", KILLED),
     "delayed-entry": ("cancel-split", "ready-entry", KILLED),
     "delayed-pressure": ("cancel-pressure", "ready-entry", KILLED),
@@ -147,6 +151,10 @@ def verify(candidate, fault, code):
             expected = M1
         same(decode(raw), expected, "control-declaration")
     else:
+        if fault == "early-init":
+            require(job.early_init == canonical({"pid": job.pid}) + b"\n", "control-init")
+        if fault == "mapper-read":
+            require(job.mapping == (b"alpha",) and job.accessed, "control-read")
         if fault == "mapper-chmod":
             require(job.mapping == (b"alpha",) and job.mode_change == (0o600, 0o400),
                     "control-mode")
@@ -241,7 +249,12 @@ def timing(job, fault):
         require(job.started_ms < due and due + 25 <= job.first_ms <= job.last_ms <= due + 750,
                 "control-expired-return")
     elif fault == "expiry-wins":
-        require(due < job.control_sent <= job.first_ms, "control-prior")
+        require(due < job.control_sent <= job.first_ms and job.unread == 0, "control-prior")
+        print("evidence", fault, "consumed", job.control_size, "pending-bytes", job.unread)
+    elif fault == "late-entry":
+        require(job.empty_at_expiry and due + 250 <= job.first_ms <= job.last_ms <= due + 750,
+                "control-late-entry")
+        print("evidence", fault, "absent-at-expiry", "first-minus-due-ms", job.first_ms - due)
     elif fault == "unread-cancel":
         require(job.control_sent < due <= job.first_ms <= job.last_ms
                 and job.unread == job.control_size > 0, "control-unread")
@@ -315,7 +328,7 @@ def activity(job, fault, raw):
         expected[-1] = log(request, 257, "")
         if fault == "too-many-frames":
             expected.append(result(request, "", 258))
-    elif fault in ("early-deadline", "relative", "expiry-wins", "future-expired"):
+    elif fault in ("early-deadline", "late-entry", "relative", "expiry-wins", "future-expired"):
         expected = [record(request, 1, "deadline-exceeded", error={
             "code": "elapsed", "name": "Timeout", "message": "too late", "details": {},
         })]
@@ -326,6 +339,13 @@ def activity(job, fault, raw):
                     else record(request, 1, "protocol-failed", error=protocol)]
     elif fault in BAD_CONTROL:
         expected.extend([log(request, 2, "cleanup"), record(request, 3, "cancelled", error=stopped)])
+    elif fault in ("partial-cancel", "early-foreign"):
+        require(job.unread == 0, "control-consumed")
+        if fault == "partial-cancel":
+            suffix = len(raw) - 4 - int.from_bytes(raw[:4], "big")
+            require(job.before_final_byte == suffix > 0, "control-premature")
+            print("evidence", fault, "premature-bytes", suffix, "pending-bytes", job.unread)
+        expected.append(record(request, len(expected) + 1, "cancelled", error=stopped))
     elif fault in ("early-entry", "rewrite", "cancel-first", "bad-error", "path-leak", "unread-cancel"):
         if fault == "early-entry":
             expected = [log(request, 1, "ready"), log(request, 2, "cleanup")]
@@ -343,8 +363,9 @@ def activity(job, fault, raw):
         if fault == "second-leak":
             token, = job.other_fences
             protocol["details"] = {"rejected": token}
-            require(token != request["fencingToken"] and token.encode() not in raw
-                    and b"\\u00" in raw, "control-escaped-fence")
+            escaped = "".join(f"\\u{ord(char):04x}" for char in token).encode()
+            require(token.startswith("7") and token != request["fencingToken"]
+                    and token.encode() not in raw and escaped in raw, "control-escaped-fence")
         kind = "failed" if fault == "wrong-control" else "protocol-failed"
         expected.append(record(request, 2, kind, error=protocol))
     verify_bytes(raw, expected, fault)

@@ -77,7 +77,7 @@ def bootstrap():
 
 
 def cli(argv):
-    if argv[:1] == ["--raw"]:
+    if len(argv) == 2 and argv[0] == "--raw":
         sys.stdout.buffer.write(os.fsencode(argv[1]))
         return 0
     if argv == ["--terminate"]:
@@ -109,6 +109,8 @@ def mapper(argv):
         Path("trace").touch()
     if FAULT == "mapper-chmod":
         Path(argv[0]).chmod(0o400)
+    if FAULT == "mapper-read":
+        check(Path(argv[0]).read_bytes() == b"alpha")
     reply = encode({"processVersion": 1, "input": {"path": argv[0]}})
     send(reply)
     if FAULT == "double-map":
@@ -160,11 +162,12 @@ def positive(value):
 def validate(workflows, activities, local):
     check(isinstance(workflows, dict) and 1 <= len(workflows) <= 64)
     for key, plan in workflows.items():
-        check(identifier(key) and set(plan) == {"steps"})
+        check(identifier(key) and isinstance(plan, dict) and set(plan) == {"steps"})
         steps = plan["steps"]
         check(isinstance(steps, list) and 1 <= len(steps) <= 64)
         seen = set()
         for step in steps:
+            check(isinstance(step, dict))
             name, kind = step.get("id"), step.get("kind")
             check(identifier(name) and name not in seen)
             if kind == "timer":
@@ -181,8 +184,9 @@ def validate(workflows, activities, local):
                         positive(step["timeoutMs"])
                 check(set(step) == fields)
                 choice = step["input"]
+                check(isinstance(choice, dict))
                 if choice.get("kind") == "step-output":
-                    check(set(choice) == {"kind", "step"})
+                    check(set(choice) == {"kind", "step"} and identifier(choice["step"]))
                     check(FAULT == "forward" or choice["step"] in seen)
                 elif choice.get("kind") == "literal":
                     check(set(choice) == {"kind", "value"})
@@ -362,10 +366,20 @@ def control(request):
 
 
 def shutdown(request, emit, *, early=False):
+    if FAULT == "partial-cancel":
+        # A handler that reacts to one byte, then drains all remaining input.
+        first = read(1)
+        emit("log", message="cleanup", level="info", fields={})
+        emit("cancelled", error=STOPPED)
+        size = int.from_bytes(first + read(3), "big")
+        check(0 < size <= LIMIT and parse(read(size))["type"] == "cancel")
+        return
     try:
         if FAULT != "unread-cancel":
             control(request)
     except (Refusal, ValueError, InvalidOperation, RecursionError):
+        if early and FAULT == "early-foreign":
+            return emit("cancelled", error=STOPPED)
         if FAULT in ("control-refusal", "control-json-exit"):
             raise Refusal()
         if FAULT == "control-panic":
@@ -494,7 +508,9 @@ def activity():
             data = data.replace(b"WHARFIE_", b"\\u0057HARFIE_")
         if FAULT == "second-leak" and kind == "protocol-failed":
             token = fields["error"]["details"]["rejected"].encode()
-            data = data.replace(token, b"\\u00" + token[:1].hex().encode() + token[1:])
+            # Escaping just a leading digit leaves it at the end of the
+            # escape, immediately followed by the rest of the literal token.
+            data = data.replace(token, b"".join(b"\\u%04x" % byte for byte in token))
         if FAULT.startswith("pad-") and kind == "log":
             terminal = encode(dict(common, type="completed", sequence=10, result=""))
             delta = {"pad-minus": -1, "pad-exact": 0, "pad-over": 1}[FAULT]
@@ -516,7 +532,10 @@ def activity():
         if FAULT == "trailing":
             sys.stdout.buffer.write(b"!")
 
-    if pending() and FAULT not in ("early-entry", "expiry-wins"):
+    if pending() and FAULT != "early-entry":
+        if FAULT == "expiry-wins":
+            control(request)
+            return emit("deadline-exceeded", error=EXPIRED)
         return shutdown(request, emit, early=True)
     if due and time.time_ns() // 1_000_000 >= due:
         return emit("deadline-exceeded", error=EXPIRED)
@@ -524,6 +543,8 @@ def activity():
         check(FAULT != "absent-refusal")
         return emit("protocol-failed", error=PROTOCOL_ERROR)
     entry = dict(activityId=key, attemptId=request["attemptId"])
+    if FAULT == "late-entry":
+        wait_for(due + 250)
     if FAULT == "truncate" and key == "write":
         (WITNESS / "entries").write_bytes(b"")
     if FAULT not in ("delayed-entry", "delayed-pressure"):

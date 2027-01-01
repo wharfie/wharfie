@@ -41,7 +41,7 @@ func init() {
 
 func main() {
 	args := os.Args[1:]
-	if len(args) == 1 && args[0] == "--helper" {
+	if len(os.Environ()) == 0 && len(args) == 1 && args[0] == "--helper" {
 		time.Sleep(time.Hour)
 		return
 	}

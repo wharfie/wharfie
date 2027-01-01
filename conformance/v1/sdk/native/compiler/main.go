@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"reflect"
 	"regexp"
@@ -19,13 +20,21 @@ func check(ok bool) {
 
 var id = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 
-func valid(name string) bool {
-	return len(name) <= 63 && id.MatchString(name)
+func identifier(value any) string {
+	name, ok := value.(string)
+	check(ok && len(name) <= 63 && id.MatchString(name))
+	return name
+}
+
+func fields(value any) object {
+	obj, ok := value.(object)
+	check(ok && obj != nil)
+	return obj
 }
 
 func positive(value any) {
 	n, ok := value.(float64)
-	check(ok && n >= 1 && n == float64(int64(n)))
+	check(ok && n >= 1 && n <= 9007199254740991 && n == float64(int64(n)))
 }
 
 func literalDepth(value any, remaining int) {
@@ -48,9 +57,9 @@ func validate(plan object, activities []any, local bool) {
 	check(ok && len(plan) == 1 && len(steps) > 0 && len(steps) <= 64)
 	seen := map[string]bool{}
 	for _, item := range steps {
-		step := item.(object)
-		key := step["id"].(string)
-		check(valid(key) && !seen[key])
+		step := fields(item)
+		key := identifier(step["id"])
+		check(!seen[key])
 		switch step["kind"] {
 		case "signal":
 			check(local && len(step) == 2)
@@ -58,14 +67,14 @@ func validate(plan object, activities []any, local bool) {
 			check(len(step) == 3)
 			positive(step["delayMs"])
 		case "activity":
-			check(slices.Contains(activities, step["activity"]))
+			check(slices.Contains(activities, any(identifier(step["activity"]))))
 			if timeout, timed := step["timeoutMs"]; timed {
 				check(local && len(step) == 5)
 				positive(timeout)
 			} else {
 				check(len(step) == 4)
 			}
-			selector := step["input"].(object)
+			selector := fields(step["input"])
 			switch selector["kind"] {
 			case "workflow-input":
 				check(len(selector) == 1)
@@ -74,7 +83,7 @@ func validate(plan object, activities []any, local bool) {
 				check(present && len(selector) == 2)
 				literalDepth(selector["value"], 64)
 			case "step-output":
-				check(len(selector) == 2 && seen[selector["step"].(string)])
+				check(len(selector) == 2 && seen[identifier(selector["step"])])
 			default:
 				check(false)
 			}
@@ -88,7 +97,8 @@ func validate(plan object, activities []any, local bool) {
 func main() {
 	check(len(os.Environ()) == 0 && len(os.Args) == 2)
 	var changes object
-	check(json.NewDecoder(os.Stdin).Decode(&changes) == nil)
+	decoder := json.NewDecoder(os.Stdin)
+	check(decoder.Decode(&changes) == nil && changes != nil && decoder.Decode(new(any)) == io.EOF)
 	local := os.Args[1] == "local"
 	check(local || os.Args[1] == "m1")
 
@@ -137,10 +147,12 @@ func main() {
 		check(known && (key == "workflows" || key == "appId" || reflect.DeepEqual(value, original)))
 		app[key] = value
 	}
-	check(valid(app["appId"].(string)))
-	for key, workflow := range app["workflows"].(object) {
-		check(valid(key))
-		validate(workflow.(object), activities, local)
+	identifier(app["appId"])
+	workflows := fields(app["workflows"])
+	check(len(workflows) >= 1 && len(workflows) <= 64)
+	for key, workflow := range workflows {
+		identifier(key)
+		validate(fields(workflow), activities, local)
 	}
 	check(json.NewEncoder(os.Stdout).Encode(doc) == nil)
 }

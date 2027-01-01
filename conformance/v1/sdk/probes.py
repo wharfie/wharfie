@@ -121,7 +121,7 @@ def probes(handler):
     for variant in ("split", "file", "pressure", "coalesced", "absent", "prior", "across",
                     "foreign", "extra", "duplicate-start", "second-start", "duplicate",
                     "zero", "effect", "untimed", "number", "duplicate-key", "utf8",
-                    "two-values", "rounded", "truncated", "details-array"):
+                    "two-values", "rounded", "truncated", "details-array", "early-foreign"):
         yield "cancel-" + variant, partial(cancellation, handler, variant)
     yield "absent", partial(absent, handler)
     yield "deadline-future", partial(future, handler)

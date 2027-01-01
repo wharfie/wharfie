@@ -199,8 +199,12 @@ class Program:
                     require(not job.escaped, "escaped-helper")
                     require(not job.survivors, "group-exit")
                     require(not job.rewritten, "file-rewritten")
-                    if SETTING not in env:
-                        require(not os.path.lexists(cwd / "init"), "early-init")
+                    if SETTING not in env and os.path.lexists(cwd / "init"):
+                        marker = cwd / "init"
+                        info = marker.lstat()
+                        require(stat.S_ISREG(info.st_mode) and info.st_size <= 128, "invalid-init")
+                        job.early_init = marker.read_bytes()
+                        raise Violation("early-init")
                     if mode in ("mapper", "compiler"):
                         require(not any(cwd.iterdir()), "preflight-write")
                     require(self._identity() == self.identity, "stage-changed")
@@ -338,6 +342,32 @@ class Job:
         # Keep the writer open through exit: Linux reports the unread
         # bytes even after the last reader has closed its end.
         return _pending(self.proc.stdin)
+
+    def pending_output(self):
+        self._tick()
+        # Give the reader a chance to act on the incomplete frame. No
+        # stdout credit is needed for the small cleanup and terminal pair.
+        select.select([self.proc.stdout], [], [], 0.025)
+        return _pending(self.proc.stdout)
+
+    def observe_entry(self, witness, due):
+        fd = witness.files["entries"]
+        prefix = len(witness.prefix["entries"][0])
+        self.entry_ms = self.empty_at_expiry = None
+        while True:
+            self._tick()
+            before = time.time_ns() // 1_000_000
+            row = os.pread(fd, 4097, prefix)
+            if row.endswith(b"\n"):
+                self.barrier = witness.snapshot()
+                self.entry_ms = time.time_ns() // 1_000_000
+                return
+            if before >= due:
+                self.empty_at_expiry = not row
+                return
+            # Keep observing output during entry, including an early terminal.
+            if not self._read():
+                time.sleep(0.001)
 
     def _read(self):
         self._tick()
