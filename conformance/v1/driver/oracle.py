@@ -1,0 +1,273 @@
+"""Check, never repair, the three views of a named execution."""
+import re
+import stat
+import unicodedata
+
+from contract import (CALLER, MIB, STEPS, canonical, coordinates, decoded,
+                      fingerprint, frames, integer, require, same, sha)
+
+
+def current(status, index):
+    invocation = {"READY": "RUNNABLE", "WAITING": None,
+                  "STARTED": "RUNNING", "CLAIMED": "RUNNING"}.get(status, status)
+    run = {"COMPLETED": "COMPLETED", "UNCERTAIN": "BLOCKED"}.get(status, "RUNNING")
+    return dict(status=status, runStatus=run, invocationStatus=invocation, **coordinates(index))
+
+
+def document(kind, **fields):
+    return dict(schemaVersion=1, kind="wharfie.portable." + kind, **fields)
+
+
+def public(raw, secrets=()):
+    require(raw.endswith(b"\n") and raw.count(b"\n") == 1, "public-line")
+    quoted = escape = False
+    for char in raw[:-1].decode("utf8"):
+        require(unicodedata.category(char) not in ("Cf", "Cc"), "redaction")
+        if escape:
+            escape = False
+        elif char == "\\":
+            escape = True
+        elif char == '"':
+            quoted = not quoted
+        elif not quoted:
+            require(not char.isspace(), "public-compact")
+    obj = decoded(raw)
+
+    def scan(value):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                require(k not in ("fence", "fencingToken", "fenceDigest", "actor",
+                                  "transcript", "input", "caller"), "redaction")
+                scan(k)
+                scan(v)
+        elif isinstance(value, list):
+            for child in value:
+                scan(child)
+        elif isinstance(value, str):
+            require(not any(s in value for s in secrets if s), "redaction")
+    scan(obj)
+    return obj
+
+
+class History:
+    """Fold the ordered export. Only clocks, transaction grouping and private
+    fence digests are taken from factual rows; every link is independently
+    derived. A later observation can extend but never rewrite a prefix.
+    """
+
+    def __init__(self, ids, path, engine, schema):
+        self.ids = ids
+        self.path = path
+        self.store = dict(engine=engine, appId=ids.app, revisionId=ids.revision, schema=schema)
+        self.original = fingerprint(path, "A")
+        self.verified = dict(original=self.original, current=fingerprint(path, "B"), stable=False)
+        self.prefix = []
+        self.epochs = []
+        self.fences = set()
+        self.admission = None
+        self.schedule = None
+        self.eligible = None
+
+    def check(self, snapshot, authority, history, epochs):
+        ids = self.ids
+        if not history:
+            same(snapshot, dict(observationVersion=1, store=None, authority=None,
+                                runs=[], work=[], holds=[]), "absent")
+            return
+        require(len(snapshot["runs"]) == 1, "run-membership")
+        run = snapshot["runs"][0]
+        events = run["events"]
+        same([e["type"] for e in events], history, "history-order")
+        same(events[:len(self.prefix)], self.prefix, "immutable-prefix")
+        same(epochs[:len(self.epochs)], self.epochs, "epoch-prefix")
+        require(len(epochs) == len(events), "epoch-count")
+        same(snapshot["authority"], authority, "authority")
+        self.admission = integer(epochs[0], "admission-epoch")
+        receipt = dict(name=ids.name, workflowId="check", caller=CALLER,
+                       input={"path": str(self.path)})
+        timer, attempts, invocations, outputs = None, [], [], []
+        transaction, index, status, previous = 0, 0, None, None
+        seen_fences = set()
+
+        def ready(i, value):
+            invocations.append(dict(invocationId=ids.inv[i], activityId=STEPS[i],
+                                    stepId=STEPS[i], input=value, status="RUNNABLE", generation=0))
+
+        for seq, (event, kind, epoch) in enumerate(zip(events, history, epochs), 1):
+            observed = integer(event["observedAtUnixMs"], "observation-time", 0)
+            tx = integer(event["transaction"], "transaction")
+            shared = (previous, kind) in {("TIMER_FIRED", "CLAIMED"), ("CLAIMED", "STARTED")}
+            require(tx == transaction + 1 or (shared and tx == transaction), "transaction")
+            transaction, previous = tx, kind
+            acted = index
+            reported = event["body"]
+            if kind == "ADMITTED":
+                require(seq == 1 and status is None, "one-receipt")
+                body = dict(**receipt, planId=ids.plan)
+                ready(0, receipt["input"])
+                status = "READY"
+            elif kind == "CLAIMED":
+                require(status == "READY", "ready-claim")
+                generation = invocations[-1]["generation"] + 1
+                digest = reported["fenceDigest"]
+                require(re.fullmatch("[0-9a-f]{64}", digest) and digest not in seen_fences, "fence")
+                seen_fences.add(digest)
+                body = dict(invocationId=ids.inv[index], attemptId=ids.attempt(index, generation),
+                            generation=generation, fenceDigest=digest)
+                invocations[-1].update(status="RUNNING", generation=generation)
+                status = "CLAIMED"
+                attempts.append(dict(**body, epoch=epoch, status=status,
+                                     startDigest=None, settlement=None))
+            elif kind == "STARTED":
+                require(status == "CLAIMED" and epoch == attempts[-1]["epoch"], "claim-start")
+                body = {k: attempts[-1][k] for k in (
+                    "invocationId", "attemptId", "generation", "fenceDigest")}
+                status = attempts[-1]["status"] = "STARTED"
+                masked = dict(protocol="wharfie.activity", protocolVersion=1,
+                              type="start", attemptId=body["attemptId"],
+                              revisionId=ids.revision, runId=ids.run, activityId=STEPS[index],
+                              invocationId=ids.inv[index], input=invocations[-1]["input"],
+                              caller=CALLER, fenceDigest=body["fenceDigest"])
+                attempts[-1]["startDigest"] = sha(canonical(masked))
+                if index == 2:
+                    require(observed >= timer["firedAtUnixMs"], "dispatch-order")
+                    require(self.eligible is None or observed == self.eligible, "dispatch-clock")
+            elif kind == "COMPLETED":
+                require(status == "STARTED" and epoch == attempts[-1]["epoch"], "one-outcome")
+                attempts[-1]["status"] = invocations[-1]["status"] = "COMPLETED"
+                value = self.original if index == 0 else self.verified
+                reply = dict(protocol="wharfie.activity", protocolVersion=1,
+                             attemptId=attempts[-1]["attemptId"], type="completed",
+                             sequence=1, result=value)
+                attempts[-1]["settlement"] = dict(startDigest=attempts[-1]["startDigest"],
+                    framesDigest=sha(canonical([reply])), terminalDigest=sha(canonical(reply)),
+                    leaderExitCode=0, stdoutEnded=True, reporterStopped=True, groupExited=True)
+                same(reported["value"], value, "A-fingerprint" if index == 0 else "B-fingerprint")
+                outputs.append(dict(**coordinates(index), value=value))
+                body = dict(invocationId=ids.inv[index], attemptId=attempts[-1]["attemptId"],
+                            value=value, timer=None)
+                if index == 0:
+                    require(self.schedule is None or observed == self.schedule, "schedule-clock")
+                    due = integer(observed + ids.delay, "timer-overflow")
+                    timer = dict(timerId=ids.timer, scheduledAtUnixMs=observed,
+                                 dueAtUnixMs=due, firedAtUnixMs=None)
+                    same(reported["timer"], timer, "original-due")
+                    body["timer"] = timer.copy()
+                    status, index = "WAITING", 1
+                else:
+                    status = "COMPLETED"
+            elif kind == "TIMER_FIRED":
+                require(status == "WAITING" and timer["firedAtUnixMs"] is None, "one-fire")
+                require(observed >= timer["dueAtUnixMs"], "early-fire")
+                require(self.eligible is None or observed == self.eligible, "fire-clock")
+                timer["firedAtUnixMs"] = observed
+                value = dict(scheduledAt=timer["scheduledAtUnixMs"],
+                             dueAt=timer["dueAtUnixMs"], firedAt=observed)
+                body = dict(timerId=ids.timer, value=value)
+                outputs.append(dict(**coordinates(1), value=value))
+                ready(2, self.original)
+                status, index = "READY", 2
+            else:
+                require(kind == "ABANDONED" and status in ("STARTED", "CLAIMED")
+                        and epoch > attempts[-1]["epoch"], "abandon")
+                begun = status == "STARTED"
+                body = dict(invocationId=ids.inv[index], attemptId=attempts[-1]["attemptId"],
+                            started=begun)
+                attempts[-1]["status"] = "ABANDONED"
+                status = "UNCERTAIN" if begun else "READY"
+                invocations[-1]["status"] = "UNCERTAIN" if begun else "RUNNABLE"
+            same(event, dict(sequence=seq, transaction=tx, type=kind, observedAtUnixMs=observed,
+                             epoch=epoch, **coordinates(acted), body=body), "event")
+
+        work = []
+        if status not in ("COMPLETED", "UNCERTAIN"):
+            if status == "WAITING":
+                kind, target, due = "TIMER", ids.timer, timer["dueAtUnixMs"]
+            elif status == "READY":
+                kind, target, due = "ACTIVITY", ids.inv[index], None
+            else:
+                kind, target, due = "RECOVERY", attempts[-1]["attemptId"], None
+            work.append(dict(runId=ids.run, revisionId=ids.revision, head=len(events),
+                             continuationId=ids.cont[index], kind=kind, targetId=target,
+                             dueAtUnixMs=due))
+        self.current = current(status, index)
+        self.timer, self.outputs, self.attempts = timer, outputs, attempts
+        projection = dict(scope=ids.scope, planId=ids.plan, definition=ids.definition,
+                          receipt=dict(**receipt, admissionEpoch=self.admission), head=len(events),
+                          events=events, cursor=dict(continuationId=ids.cont[index], current=self.current),
+                          invocations=invocations, attempts=attempts, timer=timer, outputs=outputs)
+        same(run["timer"], timer, "original-due")
+        same(snapshot, dict(observationVersion=1, store=self.store, authority=authority,
+                            runs=[projection], work=work, holds=[]), "projection")
+        self.prefix, self.epochs = events, epochs
+
+    def inspect(self, authority):
+        timer = None
+        if self.current["status"] == "WAITING":
+            timer = dict(timerId=self.ids.timer, dueAtUnixMs=self.timer["dueAtUnixMs"])
+        return document("inspect", scope=self.ids.scope, current=self.current,
+                        authority=authority, timer=timer)
+
+    def start(self, replay):
+        return document("start", scope=self.ids.scope, current=self.current,
+                        name=self.ids.name, workflowId="check", replayed=replay)
+
+    def output(self):
+        terminal = None
+        if self.current["status"] == "COMPLETED":
+            terminal = dict(type="completed", result=self.verified)
+        return document("output", scope=self.ids.scope, authority="none", authoritative=False,
+                        disclosure="application-sensitive-unredacted", integrity={"verified": True},
+                        snapshot=dict(runKind="workflow", status=self.current["runStatus"],
+                                      lastSequence=len(self.prefix)),
+                        outputs=self.outputs, terminal=terminal)
+
+    def physical(self, observer, indices, *, held=False, killed=False):
+        """Bind each actual app start to the independent journal AND ledger."""
+        root = observer.witness
+        ids = self.ids
+
+        def journal(name, limit=65536):
+            path = root / name
+            info = path.lstat()
+            require(info.st_mode == stat.S_IFREG | 0o600 and info.st_size <= limit, "journal")
+            with path.open("rb") as src:
+                data = src.read(limit + 1)
+            require(len(data) == info.st_size, "journal-race")
+            return data
+
+        def rows(name):
+            data = journal(name)
+            require(not data or data.endswith(b"\n"), "torn-row")
+            return [decoded(line) for line in data.split(b"\n")[:-1]]
+
+        entries = rows("entries")
+        starts = [event for event in self.prefix if event["type"] == "STARTED"]
+        require(len(indices) == len(entries) == len(observer.apps) == len(starts), "entry-bijection")
+        same(rows("init"), [{"pid": app.pid} for app in observer.apps], "initializer")
+        require(journal("synced") == b"\x01" * len(indices), "entry-sync")
+        raw = journal("wire", 4 * (MIB + 4))
+        traffic = list(frames(raw))
+        require(len(traffic) == 2 * len(indices) - int(held or killed), "wire-count")
+        for n, (app, index, row) in enumerate(zip(observer.apps, indices, starts)):
+            attempt = row["body"]["attemptId"]
+            same(entries[n], dict(activityId=STEPS[index], attemptId=attempt), "entry-bijection")
+            start = traffic[n*2]
+            token = start["fencingToken"]
+            require(type(token) is str and 1 <= len(token.encode()) <= 512
+                    and sha(token.encode()) == row["body"]["fenceDigest"], "physical-fence")
+            self.fences.add(token)
+            common = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=attempt)
+            selected = self.original if index == 2 else {"path": str(self.path)}
+            same(start, dict(**common, type="start", revisionId=ids.revision, runId=ids.run,
+                             invocationId=ids.inv[index], activityId=STEPS[index],
+                             fencingToken=token, input=selected, caller=CALLER), "physical-start")
+            if held:
+                require(app.pid in observer.live and app.parent in observer.live, "live-guard")
+            else:
+                observer.stopped(app, -9 if killed else 0)
+                if not killed:
+                    result = self.original if index == 0 else self.verified
+                    same(traffic[n*2+1], dict(**common, type="completed", sequence=1,
+                                             result=result), "physical-terminal")
+        return raw

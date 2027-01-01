@@ -1,0 +1,307 @@
+"""Driver-owned staging, operator calls and stable three-view checkpoints."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+
+from contract import (HERE, IDs, MANIFEST, MIB, WATCHDOG, canonical, decoded,
+                      integer, measured, read, require, same, sha)
+from oracle import History, current, document, public
+from processes import Command, Observer, SETTING, until, wall
+
+HISTORY = MANIFEST["history"]
+NEGATIVE = MANIFEST["negative"]["history"]
+SENTINEL = "private-witness-sentinel"
+
+
+def auth(epoch, state="ACTIVE"):
+    return dict(epoch=epoch, state=state)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def create(path, data):
+    with path.open("xb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def build(args):
+    descriptor = read(MANIFEST["descriptor"])
+    descriptor["engine"] = args.engine
+    descriptor["inputs"].update(
+        source=measured(HERE / "witness.go")["sha256"],
+        dependencies=sha(canonical(dict(stdlib=args.go, cgo=False, modules=[]))),
+        runtime=measured(args.runtime_lock)["sha256"],
+        loader=measured(args.loader_lock)["sha256"])
+    if args.promotion:
+        descriptor["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = MANIFEST["promotionDelayMs"]
+    descriptor["payloads"] = dict(engine=measured(args.program), handler=measured(args.handler))
+    args.descriptor = descriptor
+    args.locks = {"engine": descriptor["payloads"]["engine"],
+                  "handler": descriptor["payloads"]["handler"], "reader": measured(args.reader)}
+    if not args.release:
+        args.locks["verifier"] = measured(args.verifier)
+    args.descriptor_hash = sha(canonical(descriptor))
+    return args
+
+
+@contextmanager
+def fresh(build, case, trial, *, name="check", path=None):
+    with tempfile.TemporaryDirectory(prefix=SENTINEL + "-") as private:
+        t = Trial(build, Path(private), case, trial, name, path)
+        try:
+            yield t
+            require(not t.observer.commands and not t.observer.live, "live-processes")
+            t.verify_stage()
+        finally:
+            t.observer.close()
+
+
+class Trial:
+    def __init__(self, build, base, case, trial, name, path):
+        self.build = build
+        self.base = base
+        self.path = path or base / MANIFEST["path"]
+        self.other = base / MANIFEST["otherPath"]
+        self.witness = base / MANIFEST["witness"]
+        self.root, self.stage = base / "root", base / "stage"
+        for folder in (self.witness, self.root, self.stage):
+            folder.mkdir(0o700)
+        for name_of_log in ("init", "entries", "wire", "synced", "helpers"):
+            (self.witness / name_of_log).touch(0o600)
+        for source, target in ((build.program, "engine"), (build.handler, "handler")):
+            shutil.copyfile(source, self.stage / target)
+            (self.stage / target).chmod(0o500)
+        self.descriptor = self.stage / "descriptor.json"
+        create(self.descriptor, canonical(build.descriptor))
+        self.descriptor.chmod(0o400)
+        self.verify_stage()
+        self.env = {"WHARFIE_PORTABLE_DESCRIPTOR": str(self.descriptor),
+                    "WHARFIE_DATA_ROOT": str(self.root)}
+        self.ids = IDs(build.descriptor, name)
+        self.history = History(self.ids, self.path, build.engine, build.schema)
+        self.observer = Observer(self.stage / "handler", self.witness)
+        self.case, self.trial = case, trial
+        self.log = []
+        self.archive = []  # exact private calls; only `log` is exported
+        self.actions = []
+        self.mapper_count = 0
+        self.begin = time.monotonic()
+        self.mark("fresh")
+
+    def verify_stage(self):
+        require(measured(self.descriptor)["sha256"] == self.build.descriptor_hash, "descriptor-lock")
+        for role, trusted in self.build.locks.items():
+            path = self.stage / role if role in ("engine", "handler") else getattr(self.build, role)
+            require(measured(path) == trusted, "stage-lock")
+
+    def mark(self, action, **facts):
+        self.actions.append(action)
+        self.note(action, **facts)
+
+    def note(self, action, **facts):
+        self.log.append(dict(action=action, ms=int((time.monotonic()-self.begin)*1000), **facts))
+
+    def write(self, label):
+        raw = MANIFEST["files"][label]["utf8"].encode()
+        if label == "A":
+            create(self.path, raw)
+            self.mark("write-A")
+        else:
+            replacement = self.path.with_name("replacement")
+            create(replacement, raw)
+            os.replace(replacement, self.path)
+            self.mark("replace-B")
+        sync_dir(self.path.parent)
+        require(self.path.read_bytes() == raw, "fixture-content")
+
+    def cut(self, boundary, epoch, attempt=None):
+        require(not self.build.release, "release-control")
+        return dict(case=self.case, boundary=boundary, runId=self.ids.run,
+                    occurrence=1, attemptId=attempt, epoch=epoch)
+
+    def hit(self, proc, *, clock=None, end=None):
+        header, data = proc.hit(end or until(), clock)
+        key = header["hit"]
+        self.note(key["boundary"], occurrence=key["occurrence"], epoch=key["epoch"],
+                  clock=header["nowUnixMs"])
+        return header, data
+
+    def command(self, op, *, epoch=None, path=None, argv=None, **kwargs):
+        if argv is None:
+            tokens = dict(N=self.ids.name, P=str(path if path is not None else self.path), E=str(epoch))
+            argv = [tokens.get(arg, arg) for arg in MANIFEST["commands"][op]]
+        env = {**self.env, SETTING: str(self.witness), "OPERATOR_SENTINEL": SENTINEL}
+        return Command(self.observer, [self.stage / "engine", *argv], env,
+                       limit=64*MIB+1 if op == "output" else 65537, **kwargs)
+
+    def read_public(self, cmd, raw, output=False):
+        secrets = [SENTINEL, "alpha\n", "bravo\n", *self.history.fences]
+        if output:
+            secrets.remove(SENTINEL)  # expected only as part of the exact application path
+        value = public(raw, secrets)
+        require(not cmd.err, "public-stderr")
+        return value
+
+    def finish(self, cmd, *, expected=0, error=None, end=None, output=False):
+        code, raw, err = cmd.finish(end or cmd.begin + WATCHDOG)
+        self.archive.append((cmd.argv, code, raw, err))
+        require(code == expected, "exit-code")
+        if expected:
+            require(raw == b"" and err == ((error+"\n").encode() if error else b""), "redaction")
+            return None
+        return self.read_public(cmd, raw, output)
+
+    def call(self, op, *, expected=0, error=None, end=None, **kwargs):
+        cmd = self.command(op, **kwargs)
+        reply = self.finish(cmd, expected=expected, error=error, end=end, output=op == "output")
+        if op == "start":
+            self.mapper_count += 1
+            require(len(self.observer.mappers) == self.mapper_count, "map-once")
+            mapper = self.observer.mappers[-1]
+            require(mapper.argv[1:] == cmd.argv[cmd.argv.index("--")+1:]
+                    and self.observer.exits.get(mapper.pid) == (2 if error == "MAPPER" else 0),
+                    "mapper")
+        return reply
+
+    def snapshot(self):
+        cmd = Command(self.observer, [self.build.reader], self.env, limit=16*MIB)
+        status, raw, err = cmd.finish(cmd.begin + WATCHDOG)
+        require(status == 0 and not err, "reader")
+        return decoded(raw)
+
+    def check(self, authority=None, history=(), epochs=(), indices=(), *, held=False,
+              killed=False, snapshot=None):
+        snap = self.snapshot() if snapshot is None else snapshot
+        self.history.check(snap, authority, history, epochs)
+        self.history.physical(self.observer, indices, held=held, killed=killed)
+        require(self.mapper_count == len(self.observer.mappers), "unexpected-mapper")
+        self.note("checkpoint", head=len(history), entries=len(indices),
+                  epoch=authority["epoch"] if authority else None)
+        return snap
+
+    def admit(self, full=False):
+        self.check()
+        if full:
+            self.call("inspect", expected=3, error="NOT_FOUND")
+            self.check()
+            self.mark("inspect-missing")
+            self.call("start", path="relative", expected=2, error="MAPPER")
+            self.check()
+            self.mark("invalid-mapper")
+        self.write("A")
+        response = self.call("start")
+        self.admitted(response)
+        self.mark("start-discard" if full else "start")
+        if full:
+            self.replay()
+            self.conflict()
+
+    def admitted(self, response):
+        snapshot = self.snapshot()
+        self.admission = integer(snapshot["authority"]["epoch"], "offline-epoch")
+        self.epoch = self.admission
+        self.authority = auth(self.epoch, "IDLE")
+        self.check(self.authority, HISTORY[:1], [self.admission], snapshot=snapshot)
+        same(response, self.history.start(False), "creation-replay")
+
+    def replay(self):
+        result = self.call("start")
+        same(result, self.history.start(True), "creation-replay")
+        self.stable()
+        self.mark("start-replay")
+
+    def conflict(self):
+        self.call("start", path=self.other, expected=4, error="CONFLICT")
+        self.stable()
+        self.mark("conflict")
+
+    def stable(self, **kwargs):
+        if self.history.current["status"] == "UNCERTAIN":
+            kwargs["killed"] = True
+        starts = [e["stepIndex"] for e in self.history.prefix if e["type"] == "STARTED"]
+        return self.check(self.authority, [e["type"] for e in self.history.prefix],
+                          self.history.epochs, starts, **kwargs)
+
+    def acquire(self, *, takeover=False, cuts=(), clock=None):
+        op = "takeover" if takeover else "worker"
+        worker = self.command(op, epoch=self.epoch, cuts=cuts, clock=clock)
+        self.observer.wait(lambda: b"\n" in worker.out or worker.out_end, worker.begin+WATCHDOG)
+        worker.receipt_ms = wall()
+        require(worker.proc.returncode is None, "acquisition-alive")
+        self.epoch += 1
+        self.authority = auth(self.epoch)
+        line = bytes(worker.out)
+        same(self.read_public(worker, line), document("worker", epoch=self.epoch), "worker-epoch")
+        worker.line = line
+        self.mark(op, epoch=self.epoch, bracket=[worker.unix_ms, worker.receipt_ms])
+        return worker
+
+    def stop(self, worker, code):
+        result = worker.finish()
+        self.archive.append((worker.argv, *result))
+        require(result == (code, worker.line, b""), "worker-exit")
+
+    def kill(self, worker):
+        worker.kill()
+        self.stop(worker, -9)
+        self.mark("kill-reap", epoch=self.epoch)
+
+    def drain(self, worker):
+        same(self.call("drain", epoch=self.epoch), document("drain", epoch=self.epoch), "drain")
+        self.stop(worker, 0)
+        self.authority = auth(self.epoch, "IDLE")
+        self.stable()
+        require(not self.observer.live, "surviving-process")
+        self.mark("drain", epoch=self.epoch)
+
+    def inspect(self, **kwargs):
+        same(self.call("inspect"), self.history.inspect(self.authority), "inspect")
+        self.stable(**kwargs)
+
+    def progress(self, target, end, *, after_fire=False):
+        allowed = {"WAITING": [("READY", 0), ("CLAIMED", 0), ("STARTED", 0)],
+                   "COMPLETED": [("WAITING", 1), ("READY", 2), ("CLAIMED", 2), ("STARTED", 2)],
+                   "UNCERTAIN": [("STARTED", 0)]}[target]
+        last = -1
+        while True:
+            result = self.call("inspect", end=end)
+            status = result["current"]["status"]
+            if status == target:
+                return result
+            require(not (after_fire and status == "WAITING"), "committed-fire")
+            rank = next((n for n, pair in enumerate(allowed) if status == pair[0]), None)
+            require(rank is not None and rank >= last, "poll-projection")
+            last = rank
+            timer = None
+            if status == "WAITING":
+                timer = self.history.inspect(self.authority)["timer"]
+                same(result["timer"], timer, "original-due")
+            same(result, document("inspect", scope=self.ids.scope, authority=self.authority,
+                                  current=current(*allowed[rank]), timer=timer), "inspect-progress")
+            time.sleep(.02)
+
+    def output(self):
+        response = self.call("output")
+        if self.history.current["status"] == "COMPLETED":
+            same(response["terminal"]["result"], self.history.verified, "B-fingerprint")
+        same(response, self.history.output(), "output")
+        self.stable()
+        self.mark("output")
+        return response
+
+    def trace(self):
+        return dict(case=self.case, trial=self.trial, revision=self.ids.revision,
+                    starts=len(self.observer.apps), entries=(self.witness / "synced").stat().st_size,
+                    transactions=[e["transaction"] for e in self.history.prefix],
+                    order=self.log)

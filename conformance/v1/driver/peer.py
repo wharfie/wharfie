@@ -1,0 +1,533 @@
+#!/usr/bin/python3 -I
+"""Synthetic command peer for testing the judge, never imported by it.
+
+One tiny specific script, not a library for either engine. Snapshot facts
+and projections are saved at each transition. The reader only copies them.
+"""
+import base64
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+FAULT = "none"
+COMBINE = False
+root = Path(os.environ["WHARFIE_DATA_ROOT"])
+descriptor = Path(os.environ["WHARFIE_PORTABLE_DESCRIPTOR"])
+handler = str(descriptor.with_name("handler"))
+spec = json.loads(descriptor.read_bytes())
+definition = spec["contract"]["workflows"]["check"]
+setting = "WHARFIE_SETTING_WITNESS"
+steps = ("capture", "wait", "verify")
+caller = {"metadata": {}}
+control = None
+clock = None
+cuts = []
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def pack(value):
+    body = encode(value)
+    return len(body).to_bytes(4) + body
+
+
+def unpack(stream, maximum=1048576):
+    header = stream.read(4)
+    n = int.from_bytes(header)
+    if len(header) != 4 or not 1 <= n <= maximum:
+        raise ValueError()
+    body = stream.read(n)
+    if len(body) != n:
+        raise ValueError()
+    return json.loads(body)
+
+
+def observe():
+    return clock if clock is not None else time.time_ns() // 1000000
+
+
+def arm():
+    global clock, cuts, control
+    if "WHARFIE_TEST_CONTROL_FD" in os.environ:
+        channel = socket.socket(fileno=int(os.environ.pop("WHARFIE_TEST_CONTROL_FD")))
+        channel.settimeout(10)
+        control = channel.makefile("rwb")
+        config = unpack(control, 65536)
+        clock, cuts = config["clockUnixMs"], config["cuts"]
+
+
+def barrier(name, run, epoch, attempt=None, raw=b""):
+    global clock
+    if not cuts or cuts[0]["boundary"] != name:
+        return
+    key = dict(case=cuts.pop(0)["case"], boundary=name, occurrence=1,
+               runId=run["scope"]["runId"], epoch=epoch, attemptId=attempt)
+    if FAULT == "wrong-cut":
+        key["occurrence"] += 1
+    control.write(pack(dict(hit=key, nowUnixMs=observe(), bytes=len(raw))) + raw)
+    control.flush()
+    clock = unpack(control, 65536)["clockUnixMs"]
+
+
+def typed(prefix, domain, **args):
+    data = b"wharfie:" + domain.encode() + b"\0" + encode(args)
+    return prefix + "_" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode()[:-1]
+
+
+def workflow(tag, domain, **args):
+    return typed("wf" + tag, "workflow-" + domain + ":v1", **args)
+
+
+revision = typed("wrv1", "portable-revision:v1", kind="portableRevision", schemaVersion=1,
+                 descriptorVersion=1, engine=spec["engine"], inputs=spec["inputs"],
+                 contract=spec["contract"])
+plan = workflow("p", "plan", kind="workflowPlan", schemaVersion=1, appId="steady-file",
+                revisionId=revision, definition=definition, workflowId="check")
+
+
+def step(index):
+    return dict(stepIndex=index, stepId=steps[index])
+
+
+def activation(run, index):
+    return dict(planId=plan, runId=run["scope"]["runId"], **step(index))
+
+
+def continuation(run, index):
+    return workflow("c", "continuation", **activation(run, index))
+
+
+def emit(kind, **fields):
+    sys.stdout.buffer.write(encode(dict(kind="wharfie.portable." + kind,
+                                        schemaVersion=1, **fields)) + b"\n")
+    sys.stdout.flush()
+
+
+def fail(code, reason):
+    print(reason, file=sys.stderr)
+    sys.exit(code)
+
+
+def load():
+    path = root / "peer"
+    if path.exists():
+        return json.loads(path.read_bytes())
+    return dict(observationVersion=1, store=None, authority=None, runs=[], work=[], holds=[])
+
+
+@contextmanager
+def writer():
+    directory = os.open(root, os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        data = load()
+        yield data
+        with (root / "next").open("wb") as output:
+            output.write(encode(data))
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(root / "next", root / "peer")
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def append(db, index, kind, body, at=None, merge=False):
+    run = db["runs"][0]
+    tx = run["events"][-1]["transaction"] if run["events"] else 0
+    run["head"] += 1
+    run["events"].append(dict(type=kind, body=body, sequence=run["head"],
+                              transaction=tx if merge else tx+1, **step(index),
+                              observedAtUnixMs=at if at is not None else observe(),
+                              epoch=db["authority"]["epoch"]))
+
+
+def cursor(db, index, status):
+    run = db["runs"][0]
+    cont = continuation(run, index)
+    invocation = None if index == 1 else run["invocations"][-1]["status"]
+    state = {"COMPLETED": "COMPLETED", "UNCERTAIN": "BLOCKED"}.get(status, "RUNNING")
+    run["cursor"] = dict(continuationId=cont, current=dict(
+        status=status, runStatus=state, invocationStatus=invocation, **step(index)))
+    db["work"] = []
+    if state == "RUNNING":
+        due = None
+        if status == "WAITING":
+            kind, target = "TIMER", run["timer"]["timerId"]
+            due = run["timer"]["dueAtUnixMs"]
+        elif status == "READY":
+            kind, target = "ACTIVITY", run["invocations"][-1]["invocationId"]
+        else:
+            kind, target = "RECOVERY", run["attempts"][-1]["attemptId"]
+        db["work"].append(dict(runId=run["scope"]["runId"], revisionId=revision,
+                               head=run["head"], continuationId=cont, kind=kind,
+                               targetId=target, dueAtUnixMs=due))
+
+
+def ready(db, i, value):
+    run = db["runs"][0]
+    inv = workflow("i", "invocation", activityId=steps[i], runId=run["scope"]["runId"],
+                   continuationId=continuation(run, i), **step(i))
+    run["invocations"].append(dict(invocationId=inv, activityId=steps[i], stepId=steps[i],
+                                   input=value, status="RUNNABLE", generation=0))
+    cursor(db, i, "READY")
+
+
+def start(args):
+    with tempfile.TemporaryDirectory() as cwd:
+        result = sp.run([handler, *args[args.index("--")+1:]], cwd=cwd, timeout=5,
+                        env={"WHARFIE_NATIVE_MODE": "mapper"}, start_new_session=True,
+                        stdin=sp.DEVNULL, stderr=sp.DEVNULL, stdout=sp.PIPE)
+    if result.returncode:
+        fail(2, "MAPPER")
+    value = json.loads(result.stdout[4:])["input"]
+    name = args[args.index("--name")+1]
+    with writer() as db:
+        replay = bool(db["runs"])
+        if replay:
+            run = db["runs"][0]
+            if run["receipt"]["input"] != value:
+                fail(4, "CONFLICT")
+        else:
+            rid = workflow("r", "run", appId="steady-file", idempotencyKey=name)
+            db["store"] = dict(appId="steady-file", revisionId=revision,
+                               engine=spec["engine"], schema="peer-1")
+            db["authority"] = dict(epoch=11, state="IDLE")
+            admission = dict(input=value, name=name, workflowId="check", caller=caller)
+            run = dict(scope=dict(appId="steady-file", revisionId=revision, runId=rid),
+                       definition=definition, planId=plan, receipt=dict(**admission, admissionEpoch=11),
+                       head=0, events=[], invocations=[], attempts=[], outputs=[], timer=None)
+            db["runs"].append(run)
+            append(db, 0, "ADMITTED", dict(**admission, planId=plan))
+            ready(db, 0, value)
+            barrier("admission-before-commit", run, 11)
+    barrier("admission-committed", run, 11)
+    emit("start", name=name, workflowId="check", scope=run["scope"],
+         replayed=False if FAULT == "forged-replay" else replay,
+         current=run["cursor"]["current"])
+
+
+def show(args):
+    if args[0] == "output" and args[3:] != ["--confirm-sensitive-output", "--json"]:
+        fail(2, "CONSENT")
+    db = load()
+    if not db["runs"]:
+        fail(3, "NOT_FOUND")
+    run = db["runs"][0]
+    current = run["cursor"]["current"]
+    if args[0] == "inspect":
+        timer = None
+        if current["status"] == "WAITING":
+            timer = {k: run["timer"][k] for k in ("timerId", "dueAtUnixMs")}
+        extra = {}
+        if FAULT == "leaked-fence" and run["attempts"]:
+            extra["fence"] = (root / "start").read_text()
+        emit("inspect", scope=run["scope"], current=current, authority=db["authority"],
+             timer=timer, **extra)
+    else:
+        terminal = None
+        if current["status"] == "COMPLETED":
+            result = run["outputs"][-1]["value"]
+            if FAULT == "same-wrong-answer":
+                result["current"] = result["original"]
+            terminal = dict(type="completed", result=result)
+        emit("output", scope=run["scope"], authority="none", authoritative=False,
+             disclosure="application-sensitive-unredacted", integrity={"verified": True},
+             snapshot=dict(runKind="workflow", status=current["runStatus"], lastSequence=run["head"]),
+             outputs=run["outputs"], terminal=terminal)
+
+
+def guard():
+    # No dispatcher or commit authority. Prepare before claim. A private
+    # pipe releases the real app; owner death never implies success.
+    stream = sys.stdin.buffer
+    with tempfile.TemporaryDirectory() as cwd:
+        sys.stdout.buffer.write(b"P")
+        sys.stdout.flush()
+        if stream.read(1) != b"R":
+            return
+        env = {"WHARFIE_NATIVE_MODE": "activity", setting: os.environ[setting]}
+        child = sp.Popen([handler], env=env, cwd=cwd, start_new_session=True, stdin=sp.PIPE,
+                         stdout=sp.PIPE, stderr=sp.DEVNULL)
+        sys.stdout.buffer.write(b"R")
+        sys.stdout.flush()
+        header = stream.read(4)
+        child.stdin.write(header)
+        child.stdin.flush()
+        if len(header) < 4:
+            child.stdin.close()
+            child.wait(timeout=5)
+            return
+        body = stream.read(int.from_bytes(header))
+        with (root / "positive.frames").open("xb") as out:
+            out.write(header + body)
+            child.stdin.write(body)
+            child.stdin.flush()
+            try:
+                terminal = child.stdout.read(1048581)
+                out.write(terminal)
+                out.flush()
+                os.fsync(out.fileno())
+                if child.wait(timeout=5) != 0 or not terminal:
+                    sys.exit(1)
+            finally:
+                child.stdin.close()
+
+
+def owner(db, epoch):
+    if db["authority"] != dict(epoch=epoch, state="ACTIVE"):
+        sys.exit(0)
+    return db["runs"][0]
+
+
+def fire(db, epoch, at):
+    run = owner(db, epoch)
+    timer = run["timer"]
+    timer["firedAtUnixMs"] = at
+    value = dict(scheduledAt=timer["scheduledAtUnixMs"], dueAt=timer["dueAtUnixMs"], firedAt=at)
+    append(db, 1, "TIMER_FIRED", dict(timerId=timer["timerId"], value=value), at)
+    run["outputs"].append(dict(**step(1), value=value))
+    ready(db, 2, run["outputs"][0]["value"])
+
+
+def perform(epoch, i, firing=None):
+    guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
+                             start_new_session=True, stderr=sp.DEVNULL)
+    pipe = guard_process.stdin
+    if guard_process.stdout.read(1) != b"P":
+        sys.exit(1)
+    barrier("prepared", load()["runs"][0], epoch)
+    if sha(Path(handler).read_bytes()) != spec["payloads"]["handler"]["sha256"]:
+        pipe.close()
+        guard_process.wait(timeout=5)
+        sys.exit(1)
+    token = secrets.token_hex(32)
+    with writer() as db:
+        run = owner(db, epoch)
+        if firing is not None:
+            fire(db, epoch, firing)
+        invocation = run["invocations"][-1]
+        generation = invocation["generation"] + 1
+        aid = typed("wla", "execution-ledger-attempt:v10", runId=run["scope"]["runId"],
+                    invocationId=invocation["invocationId"], generation=generation)
+        claim = dict(attemptId=aid, invocationId=invocation["invocationId"],
+                     fenceDigest=sha(token.encode()), generation=generation)
+        invocation.update(status="RUNNING", generation=generation)
+        run["attempts"].append(dict(**claim, epoch=epoch, status="CLAIMED",
+                                    startDigest=None, settlement=None))
+        append(db, i, "CLAIMED", claim, merge=firing is not None)
+        cursor(db, i, "CLAIMED")
+        start_body = dict(protocolVersion=1, protocol="wharfie.activity", type="start",
+                          attemptId=aid, invocationId=invocation["invocationId"], activityId=steps[i],
+                          runId=run["scope"]["runId"], input=invocation["input"], caller=caller,
+                          revisionId=revision, fencingToken=token)
+        masked = start_body.copy()
+        masked["fenceDigest"] = sha(masked.pop("fencingToken").encode())
+        digest = sha(encode(masked))
+        if firing is not None:
+            run["attempts"][-1].update(status="STARTED", startDigest=digest)
+            append(db, i, "STARTED", claim, merge=True)
+            cursor(db, i, "STARTED")
+    if firing is None:
+        barrier("claimed", run, epoch, aid)
+        with writer() as db:
+            run = owner(db, epoch)
+            run["attempts"][-1].update(status="STARTED", startDigest=digest)
+            append(db, i, "STARTED", claim)
+            cursor(db, i, "STARTED")
+    if i == 0:
+        (root / "start").write_bytes(encode(start_body))
+    if firing is not None:
+        barrier("fire-committed", run, epoch)
+    barrier("started", run, epoch, aid)
+    pipe.write(b"R")
+    pipe.flush()
+    if guard_process.stdout.read(1) != b"R":
+        sys.exit(1)
+    barrier("released", run, epoch, aid)
+    request = pack(start_body)
+    pipe.write(request[:2])
+    pipe.flush()
+    barrier("mid-header", run, epoch, aid)
+    pipe.write(request[2:])
+    pipe.close()
+    if guard_process.wait(timeout=65):
+        sys.exit(1)
+    path = root / "positive.frames"
+    with path.open("rb") as evidence:
+        if unpack(evidence) != start_body:
+            sys.exit(1)
+        reply = unpack(evidence)
+        if evidence.read(1) or reply["attemptId"] != aid or reply["type"] != "completed":
+            sys.exit(1)
+    with writer() as db:
+        run = owner(db, epoch)
+        at = observe()
+        timer = None
+        if i == 0:
+            timer = dict(timerId=workflow("t", "timer", **activation(run, 1)),
+                         scheduledAtUnixMs=at, dueAtUnixMs=at+definition["steps"][1]["delayMs"],
+                         firedAtUnixMs=None)
+            run["timer"] = timer.copy()
+        value = reply["result"]
+        append(db, i, "COMPLETED", dict(invocationId=claim["invocationId"],
+                                       attemptId=aid, value=value, timer=timer), at)
+        run["attempts"][-1]["status"] = run["invocations"][-1]["status"] = "COMPLETED"
+        run["attempts"][-1]["settlement"] = dict(startDigest=digest,
+            framesDigest=sha(encode([reply])), terminalDigest=sha(encode(reply)),
+            leaderExitCode=0, stdoutEnded=True, reporterStopped=True, groupExited=True)
+        run["outputs"].append(dict(**step(i), value=value))
+        cursor(db, 1 if timer else i, "WAITING" if timer else "COMPLETED")
+    try:
+        if timer:
+            with path.open("rb") as source:
+                raw = source.read(2097161)
+            if FAULT == "short-capture":
+                raw = raw[:-1]
+            barrier("capture-before-cleanup", run, epoch, aid, raw)
+    finally:
+        path.unlink()
+    if timer:
+        barrier("wait-committed", run, epoch, aid)
+    elif FAULT == "duplicate-entry":
+        # Add one synced row while leaving the success and all projections intact.
+        with (Path(os.environ[setting]) / "entries").open("ab", buffering=0) as dst:
+            dst.write(encode(dict(activityId="verify", attemptId=aid)) + b"\n")
+            os.fsync(dst.fileno())
+
+
+def worker(args):
+    with writer() as db:
+        auth = db["authority"]
+        if "--takeover" in args:
+            if auth["state"] not in ("ACTIVE", "DRAINING") or int(args[args.index("--takeover")+1]) != auth["epoch"]:
+                fail(4, "STALE_EPOCH")
+        elif auth["state"] != "IDLE":
+            fail(4, "OWNER_ACTIVE")
+        epoch = auth["epoch"] + 1
+        auth.update(epoch=epoch, state="ACTIVE")
+        run = db["runs"][0]
+        current = run["cursor"]["current"]
+        if current["status"] in ("STARTED", "CLAIMED"):
+            started = current["status"] == "STARTED"
+            old = run["attempts"][-1]
+            old["status"] = "ABANDONED"
+            run["invocations"][-1]["status"] = "UNCERTAIN" if started else "RUNNABLE"
+            append(db, current["stepIndex"], "ABANDONED", dict(
+                invocationId=old["invocationId"], attemptId=old["attemptId"], started=started))
+            cursor(db, current["stepIndex"], "UNCERTAIN" if started else "READY")
+        if FAULT == "reset-timer" and current["status"] == "WAITING":
+            run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
+    emit("worker", epoch=epoch)
+    while True:
+        db = load()
+        if db["authority"] == dict(epoch=epoch, state="DRAINING"):
+            with writer() as latest:
+                if latest["authority"] == db["authority"]:
+                    latest["authority"]["state"] = "IDLE"
+            return
+        run = owner(db, epoch)
+        cur = run["cursor"]["current"]
+        if cur["status"] == "READY":
+            perform(epoch, cur["stepIndex"])
+        elif cur["status"] == "WAITING":
+            now = observe()
+            if now >= run["timer"]["dueAtUnixMs"]:
+                barrier("fire-before-commit", run, epoch)
+                if COMBINE:
+                    perform(epoch, 2, now)
+                else:
+                    with writer() as data:
+                        fire(data, epoch, now)
+                    barrier("fire-committed", run, epoch)
+            else:
+                barrier("poll-empty", run, epoch)
+        time.sleep(.005)
+
+
+def verify():
+    stream = sys.stdin.buffer
+    header = unpack(stream, 65536)
+    transcript = stream.read(2097161)
+    if (len(transcript) > 2097160 or len(transcript) != header["transcriptBytes"]
+            or sha(transcript) != header["transcriptSha256"]
+            or header["exit"] != dict(leaderExitCode=0, stdoutEnded=True,
+                                      reporterStopped=True, groupExited=True)):
+        sys.exit(2)
+    from io import BytesIO
+    wire = BytesIO(transcript)
+    first, last = unpack(wire), unpack(wire)
+    if (wire.read(1) or first["type"] != "start" or last["attemptId"] != first["attemptId"]
+            or last["sequence"] != 1 or last["type"] != "completed"):
+        sys.exit(2)
+    run = load()["runs"][0]
+    target = header["target"]
+    saved = json.loads((root / "start").read_bytes())
+    if target != dict(scope=run["scope"], generation=1, attemptId=saved["attemptId"],
+                      invocationId=saved["invocationId"]):
+        sys.exit(2)
+    valid = first == saved
+    if FAULT == "attempt-id-only":
+        valid = first["attemptId"] == saved["attemptId"]
+    if FAULT in ("accept-all", "reject-all"):
+        valid = FAULT == "accept-all"
+    verdict = (dict(status="VERIFIED", terminal=dict(type="completed", result=last["result"]))
+               if valid else dict(status="REJECTED", reason="foreign-attempt"))
+    sys.stdout.buffer.write(pack(dict(verificationVersion=1,
+        verifierSha256=sha(Path(sys.argv[0]).read_bytes()), transcriptSha256=sha(transcript), **verdict)))
+
+
+def main():
+    role = Path(sys.argv[0]).name
+    if role == "reader":
+        db = load()
+        if db["runs"]:
+            events = db["runs"][0]["events"]
+            if FAULT == "swapped-history" and len(events) >= 3:
+                events[1], events[2] = events[2], events[1]
+            if FAULT == "projection-drift":
+                db["runs"][0]["head"] += 1
+        sys.stdout.buffer.write(encode(db))
+    elif role == "verifier":
+        verify()
+    elif sys.argv[1] == "guard":
+        guard()
+    elif sys.argv[1] != "wharfie":
+        os.execve(handler, [handler, *sys.argv[1:]], {"WHARFIE_NATIVE_MODE": "cli"})
+    else:
+        arm()
+        args = sys.argv[2:]
+        if args[0] == "start":
+            start(args)
+        elif args[0] == "worker":
+            worker(args)
+        elif args[0] == "drain":
+            epoch = int(args[2])
+            with writer() as db:
+                if db["authority"] != dict(epoch=epoch, state="ACTIVE"):
+                    fail(4, "STALE_EPOCH")
+                db["authority"]["state"] = "DRAINING"
+            while load()["authority"] != dict(epoch=epoch, state="IDLE"):
+                time.sleep(.002)
+            emit("drain", epoch=epoch)
+        else:
+            show(args)
+
+
+if __name__ == "__main__":
+    main()

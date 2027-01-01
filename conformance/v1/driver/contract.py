@@ -1,0 +1,233 @@
+"""Only reviewed data and standard library primitives enter this oracle."""
+import base64
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import stat
+import subprocess
+
+
+HERE = Path(__file__).resolve().parent
+SUITE = HERE.parent
+SAFE = 9007199254740991
+MIB = 1 << 20
+SUITE_SHA = "6a0805deaf1f0540e936b463c61d83d472dbe21f16ff9bd0b71c2629cd154846"
+
+
+class Violation(Exception):
+    """An assertion ID, never a copy of the offending value."""
+
+
+def require(condition, rule):
+    if not condition:
+        raise Violation(rule)
+
+
+def integer(n, rule, low=1, high=SAFE):
+    require(type(n) is int and low <= n <= high, rule)
+    return n
+
+
+def number(s):
+    v = float(s)
+    require(math.isfinite(v) and not (v == 0 and s.startswith("-")), "number")
+    require(Decimal(s) == Decimal(repr(v)), "rounded")
+    if v.is_integer():
+        return integer(int(v), "unsafe-integer", -SAFE)
+    return v
+
+
+def unique(items):
+    result = dict(items)
+    require(len(result) == len(items), "duplicate-key")
+    return result
+
+
+def decoded(raw):
+    def validate(obj, depth):
+        if type(obj) is str:
+            obj.encode("utf8")
+        elif isinstance(obj, (dict, list)):
+            require(depth < 128, "depth")
+            if isinstance(obj, dict):
+                for key in obj:
+                    key.encode("utf8")
+                obj = obj.values()
+            for child in obj:
+                validate(child, depth + 1)
+
+    try:
+        value = json.loads(raw.decode("utf8"), object_pairs_hook=unique,
+                           parse_int=number, parse_float=number, parse_constant=number)
+        validate(value, 0)
+        return value
+    except (ValueError, RecursionError, OverflowError, InvalidOperation):
+        raise Violation("bad-json") from None
+
+
+def canonical(obj):
+    def key_order(k):
+        if re.fullmatch(r"0|[1-9][0-9]{0,9}", k) and int(k) < 4294967295:
+            return (0, int(k))
+        return (1, k.encode("utf-16-be"))
+
+    def write(v):
+        if type(v) is dict:
+            return "{" + ",".join(write(k) + ":" + write(v[k])
+                                  for k in sorted(v, key=key_order)) + "}"
+        if type(v) is list:
+            return "[" + ",".join(map(write, v)) + "]"
+        if type(v) is float:
+            text = repr(v)
+            if abs(v) >= 1e-6:
+                return format(Decimal(text), "f")
+            return text.replace("e-0", "e-")
+        return json.dumps(v, ensure_ascii=False, allow_nan=False)
+
+    return write(obj).encode()
+
+
+def same(actual, expected, rule):
+    # Python equality would quietly accept false == 0 and true == 1.
+    require(canonical(actual) == canonical(expected), rule)
+
+
+def packed(obj):
+    raw = canonical(obj)
+    integer(len(raw), "control-length", high=65536)
+    return len(raw).to_bytes(4) + raw
+
+
+def frames(raw, limit=MIB):
+    pos = 0
+    while pos < len(raw):
+        size = int.from_bytes(raw[pos:pos+4])
+        integer(size, "frame-length", high=limit)
+        pos += 4
+        require(pos + size <= len(raw), "short-frame")
+        yield decoded(raw[pos:pos+size])
+        pos += size
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def measured(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 256 * MIB, "payload")
+    with path.open("rb") as src:
+        return dict(bytes=info.st_size, sha256=hashlib.file_digest(src, "sha256").hexdigest())
+
+
+def bundle(base, files):
+    digest = hashlib.sha256()
+    for name in sorted(files, key=str.encode):
+        path = base / name
+        require(stat.S_ISREG(path.lstat().st_mode), "source-member")
+        raw = path.read_bytes()
+        digest.update(name.encode() + b"\0" + str(len(raw)).encode() + b"\0" + raw)
+    return digest.hexdigest()
+
+
+def inventory():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=SUITE, timeout=10)
+
+    def tracked(path):
+        return git("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", path).decode().split("\0")[:-1]
+
+    files = REGISTRY["suiteFiles"] + tracked("vectors")
+    suite = bundle(SUITE, files)
+    require(suite == SUITE_SHA and len(files) == len(set(files)), "suite-lock")
+    driver = bundle(HERE, [n.removeprefix("driver/") for n in tracked("driver")])
+    return dict(commit=git("rev-parse", "HEAD").decode().strip(),
+                suiteSha256=suite, driverSha256=driver, suiteFiles=len(files))
+
+
+def read(name):
+    return decoded((SUITE / name).read_bytes())
+
+
+REGISTRY = read("profiles.json")
+MANIFEST = read("timer-replay-01.json")
+VERIFICATION = MANIFEST["verification"]
+PROFILE = REGISTRY["profiles"][MANIFEST["profile"]]
+VECTORS = read("vectors/ids.json")["vectors"]
+WATCHDOG = MANIFEST["watchdogMs"] / 1000
+CALLER = {"metadata": {}}
+STEPS = ["capture", "wait", "verify"]
+
+
+def identity(name, preimage):
+    row = next(v for v in VECTORS if v["name"] == name)
+    raw = hashlib.sha256(row["domain"].encode() + b"\0" + canonical(preimage)).digest()
+    return row["id"].split("_")[0] + "_" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def coordinates(index):
+    return dict(stepId=STEPS[index], stepIndex=index)
+
+
+class IDs:
+    def __init__(self, descriptor, name):
+        contract = descriptor["contract"]
+        self.app = contract["appId"]
+        self.name = name
+        self.revision = identity("revision", dict(
+            kind="portableRevision", schemaVersion=1, contract=contract,
+            descriptorVersion=descriptor["descriptorVersion"],
+            engine=descriptor["engine"], inputs=descriptor["inputs"]))
+        self.definition = contract["workflows"]["check"]
+        self.delay = self.definition["steps"][1]["delayMs"]
+        self.plan = identity("plan", dict(kind="workflowPlan", schemaVersion=1,
+                             appId=self.app, revisionId=self.revision,
+                             workflowId="check", definition=self.definition))
+        self.run = identity("run", dict(appId=self.app, idempotencyKey=name))
+        self.scope = dict(appId=self.app, runId=self.run, revisionId=self.revision)
+        self.cont = {}
+        self.inv = {}
+        for i, step in enumerate(STEPS):
+            activation = dict(runId=self.run, planId=self.plan, **coordinates(i))
+            self.cont[i] = identity(step + "-continuation", activation)
+            if i == 1:
+                self.timer = identity("timer", activation)
+            else:
+                self.inv[i] = identity(step + "-invocation", dict(activityId=step,
+                                       continuationId=self.cont[i], runId=self.run,
+                                       **coordinates(i)))
+
+    def attempt(self, index, generation=1):
+        return identity(STEPS[index] + "-attempt", dict(runId=self.run,
+                        invocationId=self.inv[index], generation=generation))
+
+
+def validate_inputs():
+    lines = (SUITE / "vectors/canonical.raw").read_bytes().split(b"\n")
+    if not lines[-1]:
+        lines.pop()
+    for raw, row in zip(lines, VECTORS, strict=True):
+        require(sha(row["domain"].encode() + b"\0" + raw) == row["sha256"], "vector-digest")
+        require(identity(row["name"], decoded(raw)) == row["id"], "vector-id")
+    ids = IDs(read("descriptor.json"), "check")
+    same([ids.revision, ids.plan, ids.run, ids.cont[0], ids.inv[0], ids.attempt(0),
+          ids.cont[1], ids.timer, ids.cont[2], ids.inv[2], ids.attempt(2)],
+         [v["id"] for v in VECTORS[:-1]], "identity-01")
+    require(canonical(read("vectors/order.raw")) == lines[-1], "codec-order")
+    for bad in (SUITE / "vectors/reject").glob("*.raw"):
+        try:
+            decoded(bad.read_bytes())
+        except Violation:
+            continue
+        raise Violation("codec-rejection")
+    for row in MANIFEST["files"].values():
+        data = row["utf8"].encode()
+        require(len(data) == row["bytes"] and sha(data) == row["sha256"], "input-bytes")
+
+
+def fingerprint(path, label):
+    data = MANIFEST["files"][label]["utf8"].encode()
+    return dict(path=str(path), bytes=len(data), sha256=sha(data))

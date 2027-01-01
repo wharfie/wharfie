@@ -1,0 +1,232 @@
+"""Concrete first-proof orders. Every cut is a real live-process boundary."""
+import os
+import signal
+import time
+
+from contract import (MANIFEST, VERIFICATION, WATCHDOG, frames, measured,
+                      packed, require, same, sha)
+from processes import Command, until, wall
+from trial import HISTORY, NEGATIVE, sync_dir
+
+OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
+
+
+def waiting(t, epoch, snapshot=None):
+    return t.check(t.authority, HISTORY[:4], [t.admission] + [epoch]*3, [0], snapshot=snapshot)
+
+
+def completion(t, epoch, snapshot=None):
+    return t.check(t.authority, HISTORY, [t.admission] + [epoch]*3 + [t.epoch]*4,
+                   [0, 2], snapshot=snapshot)
+
+
+def capture(t, worker, end):
+    header, raw = t.hit(worker, end=end)
+    try:
+        require(header["hit"]["boundary"] == VERIFICATION["boundary"], "capture-cut")
+        require(len(list(frames(raw))) == 2, "capture-count")
+        waiting(t, t.epoch)
+        # Never source a verifier submission from the independent I/O trace.
+        require(raw == t.history.physical(t.observer, [0]), "capture-bytes")
+        require(wall() < t.history.timer["dueAtUnixMs"], "capture-late")
+        t.note("validated-capture")
+        return raw
+    finally:
+        # Allow ordinary cleanup on a failed evidence check too.
+        worker.resume()
+
+
+def first_worker(t, clock, collect):
+    t.history.schedule = clock
+    cuts = []
+    if not t.build.release:
+        if collect:
+            cuts.append(t.cut(VERIFICATION["boundary"], t.epoch + 1, t.ids.attempt(0)))
+        cuts.append(t.cut("wait-committed", t.epoch + 1, t.ids.attempt(0)))
+    worker = t.acquire(cuts=cuts, clock=clock)
+    end = worker.begin + WATCHDOG
+    proof = capture(t, worker, end) if collect else None
+    if cuts:
+        t.hit(worker, clock=clock, end=end)
+    result = t.progress("WAITING", end)
+    waiting(t, t.epoch)
+    same(result, t.history.inspect(t.authority), "waiting")
+    scheduled = t.history.timer["scheduledAtUnixMs"]
+    due = t.history.timer["dueAtUnixMs"]
+    require(clock is not None or worker.unix_ms <= scheduled <= wall() < due, "wait-order")
+    t.mark("wait-committed", scheduled=scheduled, due=due)
+    t.kill(worker)
+    require(clock is not None or wall() < due, "missed-wait")
+    waiting(t, t.epoch)
+    return proof
+
+
+def success(t, *, collect=False):
+    trial = t.trial
+    t.admit(full=True)
+    controlled = trial in OFFSETS
+    proof = first_worker(t, wall() if controlled else None, collect)
+    epoch = t.epoch
+    due = t.history.timer["dueAtUnixMs"]
+    t.write("B")
+    t.inspect()
+    t.mark("inspect-wait")
+    t.call("takeover", epoch=epoch + 1, expected=4, error="STALE_EPOCH")
+    t.inspect()
+    t.call("worker", expected=4, error="OWNER_ACTIVE")
+    t.inspect()
+    t.mark("wrong-epoch", refused=epoch + 1)
+    if trial == "after":
+        remaining = (due - wall() + 2) / 1000
+        require(remaining <= t.ids.delay / 1000 + .01, "wall-jump")
+        if remaining > 0:
+            time.sleep(remaining)
+        require(wall() > due, "late-takeover")
+        t.inspect()
+    cuts = []
+    now = eligible = None
+    if controlled:
+        now = due + OFFSETS[trial]
+        eligible = max(due, now)
+        t.history.eligible = eligible
+        if now < due:
+            cuts.append(t.cut("poll-empty", epoch + 1))
+        cuts.append(t.cut("fire-committed", epoch + 1))
+    worker = t.acquire(takeover=True, cuts=cuts, clock=now)
+    if trial == "before":
+        require(worker.receipt_ms < due, "takeover-before")
+    if trial == "after":
+        require(worker.unix_ms > due, "takeover-after")
+    dispatch_from = worker.begin
+    if controlled:
+        if now < due:
+            t.hit(worker, clock=now)
+            t.inspect()
+            waiting(t, epoch)
+            dispatch_from = time.monotonic()
+            worker.resume(eligible)
+        t.hit(worker, clock=eligible, end=dispatch_from + WATCHDOG)
+        snapshot = t.snapshot()
+        n = len(snapshot["runs"][0]["events"])
+        require(5 <= n <= 7, "first-eligible-poll")
+        # Even co-committed STARTED must not release before this observation.
+        t.history.check(snapshot, t.authority, HISTORY[:n], [t.admission]+[epoch]*3+[t.epoch]*(n-4))
+        require(len(t.observer.apps) == 1, "fire-release-order")
+        worker.resume(eligible)
+    else:
+        dispatch_from += max(0, due - worker.unix_ms) / 1000
+        if trial == "before":
+            t.inspect()
+    end = dispatch_from + WATCHDOG
+    t.observer.wait(lambda: len(t.observer.apps) >= 2, end, "dispatch-watchdog")
+    release = t.observer.apps[1]
+    require(dispatch_from - .002 <= release.at <= end, "dispatch-bound")
+    result = t.progress("COMPLETED", release.at + WATCHDOG, after_fire=controlled)
+    completion(t, epoch)
+    same(result, t.history.inspect(t.authority), "completed")
+    fired, started = (t.history.prefix[i]["observedAtUnixMs"] for i in (4, 6))
+    if not controlled:
+        require(worker.unix_ms <= fired <= started <= release.unix_ms, "dispatch-wall-order")
+    t.mark("await-terminal", fired=fired, started=started,
+           releaseAfterEligibilityMs=int((release.at-dispatch_from)*1000))
+    output = t.output()
+    t.drain(worker)
+    t.path.unlink()
+    sync_dir(t.path.parent)
+    t.mark("delete")
+    t.replay()
+    t.inspect()
+    t.mark("inspect-final")
+    same(t.output(), output, "immutable-output")
+    t.conflict()
+    require(not t.path.exists(), "deleted-replay")
+    same(t.actions, MANIFEST["actions"], "manifest-order")
+    return proof
+
+
+def lose(t):
+    t.admit()
+    gate = t.witness / "hold-entry"
+    gate.touch(0o600)
+    t.mark("hold-entry")
+    worker = t.acquire()
+    epoch = t.epoch
+    t.observer.wait(lambda: (t.witness / "synced").stat().st_size > 0, until(), "held-entry")
+    t.check(t.authority, NEGATIVE[:3], [t.admission, epoch, epoch], [0], held=True)
+    t.inspect(held=True)
+    t.mark("await-entry")
+    app, = t.observer.apps
+    t.kill(worker)
+    require(app.parent in t.observer.live and app.pid in t.observer.live, "guard-survival")
+    require(os.getpgid(app.pid) == app.group == app.pid, "held-group")
+    os.killpg(app.group, signal.SIGKILL)
+    t.mark("kill-group")
+    t.observer.wait(lambda: not t.observer.live, time.monotonic()+5, "guard-watchdog")
+    t.observer.stopped(app, -signal.SIGKILL)
+    t.mark("confirm-exit")
+    t.inspect(killed=True)
+    worker = t.acquire(takeover=True)
+    result = t.progress("UNCERTAIN", until())
+    t.check(t.authority, NEGATIVE, [t.admission, epoch, epoch, epoch+1], [0], killed=True)
+    same(result, t.history.inspect(t.authority), "blocked")
+    t.mark("inspect-blocked")
+    gate.unlink()
+    t.drain(worker)
+    worker = t.acquire()
+    t.replay()
+    # Observe the entire independent watchdog, even if already BLOCKED.
+    begin = time.monotonic()
+    while time.monotonic() < begin + WATCHDOG:
+        t.inspect()
+        require(worker.proc.returncode is None, "restart-alive")
+        time.sleep(.15)
+    t.note("no-retry", elapsedMs=int((time.monotonic()-begin)*1000))
+    t.drain(worker)
+
+
+def blocked(t):
+    t.inspect()
+    t.mark("inspect-blocked")
+    t.output()
+
+
+def verdict(code, raw, err, identity, digest, original, assertion):
+    require(code == 0 and not err, "verifier-transport")
+    replies = list(frames(raw, VERIFICATION["maxControlBytes"]))
+    require(len(replies) == 1, "verifier-reply")
+    common = dict(verificationVersion=1, verifierSha256=identity, transcriptSha256=digest)
+    match = dict(**common, status="VERIFIED", terminal={"type": "completed", "result": original})
+    mismatch = dict(**common, status="REJECTED", reason="foreign-attempt")
+    # A broken transport, false digest, or generic refusal isn't a caught mutant.
+    require(replies[0] in (match, mismatch), "verifier-shape")
+    same(replies[0], match if assertion == "evidence-match" else mismatch, assertion)
+
+
+def verify(positive, lost, sibling, transcript):
+    verifier = positive.build.verifier
+    verifier_sha = measured(verifier)["sha256"]
+    digest = sha(transcript)
+    targets = [(positive, "matching-proof", "evidence-match"),
+               (lost, "foreign-proof", "evidence-foreign"),
+               (sibling, "fence-proof", "evidence-fence")]
+    require(positive.ids.scope == sibling.ids.scope and positive.path == sibling.path
+            and positive.ids.run != lost.ids.run, "proof-identity")
+    require(len({t.history.attempts[0]["fenceDigest"] for t, _, _ in targets}) == 3,
+            "proof-distinct-fences")
+    for selected, action, assertion in targets:
+        before = [t.stable() for t, _, _ in targets]
+        require(measured(verifier)["sha256"] == verifier_sha == selected.build.locks["verifier"]["sha256"],
+                "verifier-identity")
+        ids = selected.ids
+        target = dict(scope=ids.scope, invocationId=ids.inv[0], attemptId=ids.attempt(0), generation=1)
+        header = dict(verificationVersion=1, operation="verify-only", target=target,
+                      transcriptBytes=len(transcript), transcriptSha256=digest,
+                      exit=dict(leaderExitCode=0, stdoutEnded=True, reporterStopped=True, groupExited=True))
+        cmd = Command(selected.observer, [verifier], selected.env,
+                      data=packed(header)+transcript, limit=65540)
+        response = cmd.finish(cmd.begin + WATCHDOG)
+        require(sha(transcript) == digest and measured(verifier)["sha256"] == verifier_sha, "proof-changed")
+        for (t, _, _), snapshot in zip(targets, before):
+            same(t.stable(), snapshot, "verification-only")
+        verdict(*response, verifier_sha, digest, positive.history.original, assertion)
+        lost.mark(action, assertion=assertion)

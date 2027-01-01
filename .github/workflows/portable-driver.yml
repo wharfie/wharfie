@@ -35,3 +35,13 @@ jobs:
           sha256sum "$RUNNER_TEMP/handler"
       - name: Witness process controls
         run: python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
+      - name: Exercise the independent driver and command peers
+        shell: bash
+        run: |
+          python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler" | tee "$RUNNER_TEMP/portable-driver.jsonl"
+      - name: Retain redacted schedules and assertion IDs only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: portable-driver-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/portable-driver.jsonl
+          if-no-files-found: error

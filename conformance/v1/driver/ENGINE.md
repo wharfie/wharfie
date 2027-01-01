@@ -47,7 +47,9 @@ and creates fresh stages per trial. For the separate uninstrumented run use
   including lengths and EOF. Use the actual verifier executable's SHA-256
   in the reply. The only accepted negative reply has `status:"REJECTED"`
   and `reason:"foreign-attempt"` (assertion `evidence-foreign`).
-  No expected verdict is supplied. The reader and
+  The same bytes also target a separate completed run with identical IDs,
+  input and generation but a different fence (`evidence-fence`). Resolve
+  each start in its selected root. No expected verdict is supplied. The reader and
   verifier can be separate test builds, never release operator verbs.
 
 ## Instrumented program only
@@ -72,7 +74,9 @@ watchdog per exchange. Missing, extra, repeated or mismatched hits fail.
 3. The driver either kills the process or replies `{clockUnixMs}`. Install
    this clock before the next poll. Continue normal cleanup, including
    on capture error. Close the channel at command exit or after the last
-   release. An aborted exchange is not authority to publish anything.
+   release. An aborted exchange is not authority to publish anything. For
+   capture the release acknowledges validated bytes. The subsequent
+   `wait-committed` hit acknowledges completed cleanup before owner death.
 
 | Case | Boundary | Observation at pause |
 | --- | --- | --- |
@@ -87,7 +91,7 @@ watchdog per exchange. Missing, extra, repeated or mismatched hits fail.
 
 For the first offline admission only, the arm has `epoch:null` because no
 authority has yet been assigned. Return a positive acquired epoch in the
-hit; it must match the retained authority. All worker arms use the exact
+hit; only a committed admission retains that epoch (IDLE). All worker arms use the exact
 next epoch from the preceding snapshot. Identities are independently
 derived; the arm is never a source of ledger IDs.
 
@@ -97,3 +101,10 @@ owner, kills the still-held app group separately and checks guard cleanup.
 Release executables must have no control reader, test clock, capture,
 export or verification-only surface. Repeat real-time public and physical
 cuts with the release program and an external test reader.
+
+[Contract revision handoff](https://github.com/wharfie/wharfie/issues/491#issuecomment-8284990589):
+include `startDigest` and `settlement` in **every** exported attempt, null
+before the respective facts exist. Retain the start at STARTED before
+release. Preserve the committed evidence after reporter scratch cleanup.
+Pause stale observations before the writer lock. Takeover compares the full
+observed ACTIVE or DRAINING predecessor at the supplied epoch.
