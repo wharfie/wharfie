@@ -143,7 +143,7 @@ class LeaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unresolved'):
                 lease.progress(self.state, machine, self.cloud)
             machine.retire.side_effect = None
-            machine.retire.return_value = dict(placement='host-' + self.plan['name'], state='draining',
+            machine.retire.return_value = dict(placement='host-' + self.plan['name'], state='revoked',
                                                outstanding=0, last_receipt_expiry=95000)
             self.assertEqual(lease.progress(self.state, machine, self.cloud)['phase'], 'retaining')
             lease.progress(self.state, machine, self.cloud, close=True)
@@ -206,12 +206,33 @@ class LeaseTests(unittest.TestCase):
         # outstanding IDs too, even when the dispatcher reports none.
         host.mi = Mock(return_value=dict(grant=None, enabled=False, unresolved=[]))
         with patch.object(node.subprocess, 'check_output') as native:
-            native.return_value = encode(dict(jobs=[dict(submission='lost')]))
-            with self.assertRaisesRegex(ValueError, 'native sends'):
+            native.return_value = encode(dict(jobs=[dict(submission='Lost', attempt=None)]))
+            with self.assertRaisesRegex(ValueError, r'native sends.*ssh inspect --submission Lost$'):
                 host.retire()
+            host.mi.return_value = dict(grant=dict(host=self.plan['name'], state='failed'),
+                                        enabled=False, unresolved=[])
+            with self.assertRaisesRegex(ValueError, r'ssh inspect --submission Lost$'):
+                host.retire()
+            self.assertEqual(native.call_args.args[0][1:], ['ssh', 'list', '--json'])
+            host.operator.side_effect = subprocess.CalledProcessError(1, ['ssh', '-i', '/private/admin'])
+            with self.assertRaisesRegex(ValueError, r'ssh inspect --submission Lost; worker drain unconfirmed$'):
+                host.retire()
+            host.operator.side_effect = None
             native.return_value = encode(dict(jobs=[]))
             self.assertEqual(host.retire(), dict(state='draining'))
-        self.assertEqual(host.operator.call_count, 3)
+        self.assertEqual(host.operator.call_count, 5)
+
+    def test_unconfirmed_drain_does_not_print_the_operator_command(self):
+        self.state.update(registration={}, address='192.0.2.22', pin=dict(key=PUBLIC))
+        host = node.Host(self.dir, self.state)
+        host.stop_sends = Mock()
+        command = ['ssh', '-i', '/private/admin', self.state['address']]
+        for failure, reason in [(subprocess.CalledProcessError(1, command), r'failed \(exit 1\)'),
+                                (subprocess.TimeoutExpired(command, 45), 'timed out')]:
+            with self.subTest(reason=reason), patch.object(node.subprocess, 'check_output',
+                    side_effect=failure) as ssh, self.assertRaisesRegex(ValueError, f'^operator SSH {reason}$'):
+                host.retire()
+            self.assertEqual(ssh.call_args.kwargs['stderr'], subprocess.DEVNULL)
 
     def test_pre_cutoff_pairing_can_only_be_recovered_for_retirement(self):
         self.state.update(phase='installing', address='192.0.2.22')
@@ -270,10 +291,18 @@ class LeaseTests(unittest.TestCase):
         lease.write(job / 'settled', settled)
         row = dict(settled, releases=1, placement=self.state['registration']['placement'])
         host.operator = Mock(side_effect=[[], [dict(row, attempt='c' * 32)],
-                                          [row, dict(row, submission='missing')], [row]])
+                                          [row, dict(row, submission='missing')], [row], [row], [row]])
         for _ in range(3):
             with self.assertRaisesRegex(ValueError, 'native settlement'):
                 host.archive()
+        (job / 'blobs').mkdir()
+        with self.assertRaisesRegex(ValueError, r'retained native.*ssh inspect --submission Edit$'):
+            host.archive()
+        (job / 'blobs').rmdir()
+        (root / 'stage-orphan').mkdir()
+        with self.assertRaisesRegex(ValueError, 'unfinished native'):
+            host.archive()
+        (root / 'stage-orphan').rmdir()
         self.assertEqual(host.archive(), [row])
 
     def test_existing_resources_never_become_deletion_targets(self):

@@ -47,7 +47,8 @@ def entry(service, operation, evidence=None):
 def transport(root, service, state, seed, slots=2, evidence=None, listen='127.0.0.1', *, exchange=None):
     user = getpass.getuser()
     for name in ('host', 'client'):
-        subprocess.check_call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / name])
+        subprocess.check_call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / name],
+                              stdin=subprocess.DEVNULL, timeout=30)
     host_key = ' '.join((root / 'host.pub').read_text().split()[:2])
     with socket.socket() as sock:
         sock.bind((listen, 0))
@@ -75,15 +76,15 @@ PermitTTY no
 PermitUserRC no
 ForceCommand {force}
 ''')
-    subprocess.check_call(['sudo', '-n', 'mkdir', '-p', '/run/sshd'])
-    subprocess.check_call(['sudo', '-n', '/usr/sbin/sshd', '-f', config])
+    subprocess.check_call(['sudo', '-n', 'mkdir', '-p', '/run/sshd'], timeout=30)
+    subprocess.check_call(['sudo', '-n', '/usr/sbin/sshd', '-f', config], timeout=30)
     pid = until(lambda: (root / 'sshd.pid').read_text().strip()
                 if (root / 'sshd.pid').exists() else None, 10)
     try:
-        fingerprint = subprocess.check_output(['ssh-keygen', '-lf', root / 'host.pub'], text=True)
+        fingerprint = subprocess.check_output(['ssh-keygen', '-lf', root / 'host.pub'], text=True, timeout=30)
         yield fingerprint.split()[1]
     finally:
-        subprocess.check_call(['sudo', '-n', 'kill', '-TERM', str(int(pid))])
+        subprocess.check_call(['sudo', '-n', 'kill', '-TERM', str(int(pid))], timeout=30)
 
 
 @contextmanager

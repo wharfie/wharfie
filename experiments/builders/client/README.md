@@ -153,7 +153,13 @@ request to 32 MiB before LF and reply
 to 256 KiB including LF. The client requires EOF and successful SSH exit.
 Probe has 15 seconds; exchanges have up to 120 seconds each within a check
 wait budget of `max_seconds + 120` seconds. Polling starts immediately
-after admission, then waits half a second between inspections.
+after admission. Protocol 1 waits half a second between inspections.
+Registered hosts budget four seconds for a quiet inspection while queued
+or claimed. Each sample uses a fresh read transaction, closed before the
+next sleep of at most 50 ms. Diagnostics, stop or settlement end the wait.
+Database contention and transport can add time. Cancellation uses a
+separate exchange without polling. The v2 client skips the half-second
+delay after a long poll or new diagnostic. Older peers need no wire change.
 
 ## Recover or cancel
 
@@ -192,7 +198,10 @@ its backups. Each `job-…` contains the original registration, ID and hashes
 in `record`, the exact `request`, and staged `blobs/`. `attempt`, `cancelled`
 and `settled` are durable markers. Protocol 2 also binds the first known
 `deadline` to distinguish a refusal from an admitted attempt after restart.
-A validated settlement prunes local blobs, retaining recovery metadata.
+A validated settlement binds the winner in `settling`, prunes local blobs,
+then commits `settled`. `ssh list` includes interrupted pruning, including
+old `settled` records with remaining blobs. Repeat `ssh inspect` on the
+original ID to validate the same winner and finish cleanup.
 `stage-…` directories left by a crash
 can contain source; remove abandoned ones only when all clients have
 stopped. Never clear a job to reuse an ID or reset the service ledger.
@@ -213,7 +222,7 @@ on stderr and just the final object on stdout.
 | `ssh plan check` | `wharfie.builder.ssh.plan`: `digest` for `--plan`, `requestDigest`, `sourceDigest`, `host`, `registrationDigest`, `plan` (including `expires`, Unix seconds, and `manifest.files`), `localExclusions`, `computeMicros`. |
 | `ssh list` | `wharfie.builder.ssh.list`: `jobs[]` with `submission`, `placement`, `digest`, nullable `attempt`, `cancelRequested`. |
 | `ssh check` / `inspect` / `cancel` | `wharfie.builder.ssh`: `action`, `event`, `submission`, `placement`, `planDigest`, `digest` (the exact protocol request hash), nullable `attempt`. |
-| Refusal before a job is available | `wharfie.builder.error`: `event: "result"`, `exitCode: 1`, bounded `error`. |
+| Error without a job-specific result | `wharfie.builder.error`: `event: "result"`, `exitCode: 1`, bounded `error`. |
 
 `host` in the plan envelope is the full portable configuration, without
 the private identity path. For protocol 2, `host.project` and `plan.project`
@@ -239,13 +248,18 @@ image, submission, attempt, seed and actual Cargo observations.
 | --- | --- |
 | 0 | `complete`, one release, `success`, Cargo `exit_code: 0`, app `fresh: false`. |
 | 2 | `complete`, one release, `compile-error`, Cargo `exit_code: 101`, `fresh: null`, mapped errors. |
-| 3 | Unresolved, interrupted, or lost/unverified exchange after possible submission. |
+| 3 | Unresolved, interrupted, or lost/unverified exchange. Includes protocol 2 pre-transfer failure after recording. |
 | 1 | Refusal, cancellation, expiry, missing live receipt or other failure. |
 
 For inspect/cancel, 0 means a validated known row, **not a check pass**;
 3 means unresolved/unknown. Other commands exit 0 on success, 1 on refusal.
 For integration, test the check process exit code and the final result,
 not an intermediate status or an inspection's exit code.
+
+Follow `recovery` even on exit 1 from a new protocol 1 check or an older
+client. A generic error or missing `recorded` event does not prove that
+publication failed. Once the sender has stopped, compare `ssh list` with
+the original send intent and reconcile by ID before releasing a permit.
 
 ## Offline recorder
 
