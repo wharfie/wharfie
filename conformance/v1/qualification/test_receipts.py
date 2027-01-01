@@ -168,6 +168,33 @@ class Fixture:
             if action == "fresh" and log:
                 log = row["unreleased"] = []
                 epoch = 1
+            if action == "write-A" and not timer and name != "first-use-race":
+                checkpoint(0)
+            if action in ("inspect-missing", "invalid-mapper") and timer:
+                if action == "inspect-missing":
+                    checkpoint(0)
+                checkpoint(0)
+            if action == "start-discard" or (action == "start" and not name.startswith("mapper-")):
+                checkpoint(1)
+            if timer and action in ("start-replay", "conflict"):
+                checkpoint(head)
+            if exits and action in (actions[1], "check-unchanged"):
+                checkpoint(0)
+            if action in ("ordinary-argv", "not-found", "invoke") or (
+                    action == "start" and name.startswith("mapper-")):
+                checkpoint(0)
+            if action == "check-unchanged" and case in ("usage-01", "mapper-01", "wire-01"):
+                checkpoint(0)
+            if action == "inspect-ready" and name in ("before-commit", "after-commit"):
+                checkpoint(1)
+            if action == "inspect-ready" and name in ("same-race", "conflict-race", "path-4095", "path-4096"):
+                for _ in range(3):
+                    checkpoint(1)
+            if action == "one-winner":
+                for _ in range(4):
+                    checkpoint(1)
+            if case == "consent-01" and action == name:
+                checkpoint(head)
             if action in ("worker", "takeover", "ack-takeover"):
                 epoch += 1
                 start = invoke if wait and epoch == 3 else 99000
@@ -203,10 +230,15 @@ class Fixture:
                 facts = dict(exit=2 if name.endswith("129") else 0)
             elif action == "consent-refused":
                 facts = dict(resolverCalls=0, usableStage=log[-1]["action"] != action)
+                checkpoint(head)
+                checkpoint(head)
             elif action in ("completed-copy", "unreleased-copy", "replace-link"):
                 if action == "unreleased-copy":
-                    note("checkpoint", head=3, entries=1, epoch=2)
+                    checkpoint(3)
+                    checkpoint(3)
                 note("physical-delta", fields=8 if action == "unreleased-copy" else 10)
+                if action == "unreleased-copy":
+                    checkpoint(3)
                 if action != "replace-link":
                     facts = dict(healthy=True, exactDelta=True, head=8 if action == "completed-copy" else 3)
             elif case == "identity-01" and action == "wait-committed":
@@ -274,16 +306,21 @@ class Fixture:
                 facts = dict(bytes=size, exit=recipe.get("exit", 0))
                 if action == "start":
                     facts.update(mapperExit=facts["exit"], exit=2)
-            elif action == "inspect-ready" and case == "pre-start-01":
+            elif action in ("fail-prepare", "substitute-handler"):
                 hit("prepared")
+                checkpoint(1)
+            elif action == "inspect-ready" and case == "pre-start-01":
+                checkpoint(1)
                 facts = dict(exit=6)
             elif action == "after-claim":
                 hit("claimed")
+                checkpoint(2)
             elif action == "check-requeue":
                 hit("prepared", owner=3)
+                checkpoint(3)
             elif action == "wait-committed" and case == "pre-start-01":
-                hit("wait-committed", owner=3)
                 launch(5)
+                hit("wait-committed", owner=3)
             elif action in ("before-release", "before-delivery", "mid-header", "withhold-exit"):
                 hit({"before-release": "started", "before-delivery": "released"}.get(action, action))
             elif action == "confirm-exit" and name in ("before-delivery", "mid-header"):
@@ -330,9 +367,6 @@ class Fixture:
                     note("admission-root-unlocked")
                 elif name == "after-publication":
                     note("publication-membership", members=3)
-            if action in ("start-discard", "inspect-ready", "one-winner") or (
-                    action == "start" and not name.startswith("mapper-") and log is row["order"]):
-                checkpoint(1)
             if action == "worker" and epoch == 2:
                 if log is not row["order"]:
                     hit("started")
@@ -346,6 +380,8 @@ class Fixture:
                 checkpoint(6 if name == "claimed" else 4)
             if action == "after-fire":
                 checkpoint(7 if combined else 5)
+            if action in ("before-fire", "pause-before-writer"):
+                checkpoint(4)
         if case == "mapper-01":
             if name == "timeout":
                 note("mapper-deadline", limitMs=5000, exit=-9, forkToExecUs=200, firstSignal=9,
@@ -355,6 +391,8 @@ class Fixture:
                 note(name, exit=-9, elapsedMs=5000)
             else:
                 note(name, exit=0 if head else 2, elapsedMs=50)
+        if "unreleased" in row:
+            head = 8  # Top-level transactions belong to the completed source.
         tx = [1, 2, 3, 4, 5, 5, 5, 6] if combined and head == 8 else list(range(1, head+1))
         entries = 0 if name in ("before-delivery", "mid-header") else starts
         return dict(row, transactions=tx, starts=starts, entries=entries)
@@ -725,6 +763,35 @@ class Receipts(unittest.TestCase):
         second["head"] = 7
         with self.assertRaises(Rejected):
             self.read(stream(rows))
+
+    def test_private_reads_cannot_be_replaced_by_the_last_head(self):
+        for trial, head in (("changed-handler", 0), ("trailing", 0), ("flag-order", 0),
+                            ("mapper-exit", 0), ("missing-omit", 0), ("same-race", 1),
+                            ("first-use-race", 1), ("claimed", 2), ("claimed", 3),
+                            ("due", 1), ("missing-start", 3)):
+            rows = deepcopy(self.engine)
+            row = item(rows, trial=trial)
+            order = row["unreleased" if trial == "missing-start" else "order"]
+            order.remove(item(order, action="checkpoint", head=head))
+            with self.subTest(trial=trial, head=head), self.assertRaises(Rejected):
+                self.read(stream(rows))
+
+    def test_hit_cannot_move_across_the_action_it_proves(self):
+        for trial, hit, mark in (("before-commit", "admission-before-commit", "kill-submitter"),
+                                 ("after-publication", "root-published", "kill-submitter"),
+                                 ("before-release", "started", "kill-reap"),
+                                 ("claimed", "claimed", "kill-reap"),
+                                 ("stale-head", "stale-rejected", "resume-reporter"),
+                                 ("before-fire", "fire-before-commit", "kill-reap")):
+            rows = deepcopy(self.engine)
+            order = item(rows, trial=trial)["order"]
+            event = item(order, action=hit, occurrence=1)
+            order.remove(event)
+            anchor = item(order, action=mark)
+            event["ms"] = anchor["ms"]
+            order.insert(order.index(anchor)+1, event)
+            with self.subTest(trial=trial), self.assertRaisesRegex(Rejected, "observation-order"):
+                self.read(stream(rows))
 
     def test_identify_only_and_additional_measurements(self):
         f = self.f

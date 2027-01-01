@@ -352,6 +352,8 @@ class Order:
             if "occurrence" in facts:
                 fields(facts, ("occurrence", "epoch", "clock"))
                 integer(facts["occurrence"], 1, 1)
+                if facts["epoch"] is not None:
+                    integer(facts["epoch"], epoch, epoch)
                 self.clocks.append(integer(facts["clock"]))
                 self.cuts.append((name, facts["epoch"]))
             elif name == "checkpoint":
@@ -384,6 +386,20 @@ class Order:
                     self.data[name].append(facts)
         same([name for name in self.names if name in actions], actions, "action-order")
         self.brackets = [e["bracket"] for e in records if e["action"] in ("takeover", "ack-takeover")]
+        # Trial.admit checks both the fresh root and the creation before
+        # marking start. A rejected replay stops before its own post-check.
+        if actions[1:3] == ["write-A", "start"]:
+            same(self.names[:5], ["fresh", "checkpoint", "write-A", "checkpoint", "start"], "admit-order")
+            same(self.heads[:2], [0, 1], "admit-heads")
+        elif "start-discard" in actions:
+            prefix = ["fresh", "checkpoint", "checkpoint", "inspect-missing", "checkpoint",
+                      "invalid-mapper", "write-A", "checkpoint", "start-discard"]
+            heads = [0, 0, 0, 1]
+            if "worker" in actions:
+                prefix.extend(["checkpoint", "start-replay", "checkpoint", "conflict", "worker"])
+                heads.extend([1, 1])
+            same(self.names[:len(prefix)], prefix, "admit-order")
+            same(self.heads[:len(heads)], heads, "admit-heads")
 
     def one(self, name, keys):
         record, = self.data.pop(name)
@@ -395,6 +411,12 @@ class Order:
 
     def sequence(self, *names):
         same([n for n in self.names if n in names], list(names), "observation-order")
+
+    def checkpoint(self, action, offset, heads):
+        i = self.names.index(action) + offset
+        require(0 <= i < len(self.names) and self.names[i] == "checkpoint"
+                and self.records[i]["head"] in heads, "cut-checkpoint")
+        return self.records[i]["head"]
 
     def capture_prefix(self, names):
         """Match the recorded prefix and return the first worker's invocation time."""
@@ -417,8 +439,7 @@ def history(row, order, case, trial):
     actions = order.actions
     head, launches, shared = 0, [], set()
     if "check-fired-prefix" in actions:
-        paused = next(h for h in order.heads if h >= 5)
-        require(paused in (5, 6, 7), "fire-prefix")
+        paused = order.checkpoint("after-fire", 1, (5, 6, 7))
         # A co-committed claim is abandoned and reclaimed. A co-committed
         # STARTED is abandoned without launching a second handler.
         head = 10 if paused == 6 else 8
@@ -439,7 +460,26 @@ def history(row, order, case, trial):
     same([row["starts"], row["entries"], order.dispatches], [len(launches), entries, launches],
          "trial-launches")
     tx = row["transactions"]
-    require(type(tx) is list and len(tx) == head and (order.heads or [0])[-1] == head, "trial-head")
+    require(type(tx) is list and len(tx) == head, "trial-head")
+    if head:
+        require(order.heads and order.heads[-1] == head, "trial-head")
+        for action in ("inspect-completed", "check-fired-prefix", "await-terminal"):
+            if action in actions:
+                order.checkpoint(action, -1, (head,))
+    else:
+        # A stable empty observation is evidence too. Pure vector probes
+        # and refusals on a different store never read the trial's own root.
+        require(not any(order.heads), "trial-head")
+        if case in ("usage-01", "mapper-01", "wire-01"):
+            op = "start" if case == "wire-01" else "invoke"
+            order.sequence("checkpoint", op, "checkpoint", "check-unchanged")
+        elif case == "cli-01" or (case, trial) == ("root-01", "missing"):
+            order.sequence("checkpoint", actions[-1])
+        elif case == "consent-01":
+            checks = ["checkpoint", "checkpoint", "consent-refused"] * actions.count("consent-refused")
+            order.sequence(*checks, "checkpoint", trial)
+        elif not row["probes"].get("declarations"):
+            require(not order.heads, "extra-checkpoint")
     # Checkpoints count logical STARTED events. A killed launch can leave
     # such an event without a corresponding physical entry in the journal.
     first, second = (5 if head == 6 else 3), (9 if head == 10 else 7)
@@ -737,23 +777,38 @@ def recovery(order, case, trial, *, peer=False):
             watchdog(order, peer)
         if trial in ("owner-finish", "owner-exit-unconfirmed"):
             order.expect("guard-evidence", dict(transcript=True, separateExitFacts=True))
+            order.sequence("kill-reap", "remove-gate", "guard-evidence", "confirm-finish")
         if trial.endswith("-unconfirmed"):
+            order.sequence("helper-ack", "@withhold-exit", "withhold-exit", "remove-gate")
             return [("withhold-exit", 2)]
     if case == "lost-start-01":
         if trial == "after-entry":
             integer(order.one("watch-no-retry", "elapsedMs")["elapsedMs"], 10000)
         elif trial == "before-release":
+            order.sequence("worker", "@started", trial, "kill-reap")
             return [("started", 2)]
         else:
+            cut = "mid-header" if trial == "mid-header" else "released"
+            order.sequence("worker", "dispatch", trial, "kill-reap")
+            order.sequence("worker", "@"+cut, trial, "kill-reap", "kill-group", "delivery", "confirm-exit")
             order.expect("delivery", dict(bytes=2 if trial == "mid-header" else 0,
                                           ownerReaped=True, groupReaped=True))
-            return [("mid-header" if trial == "mid-header" else "released", 2)]
+            return [(cut, 2)]
     if case == "pre-start-01":
         if trial == "claimed":
+            order.sequence("worker", "@claimed", "after-claim", "kill-reap", "takeover", "@prepared",
+                           "check-requeue", "dispatch", "@wait-committed", "wait-committed")
+            order.checkpoint("after-claim", -1, (2,))
+            order.checkpoint("@prepared", 1, (3,))
             return [("claimed", 2), ("prepared", 3), ("wait-committed", 3)]
+        order.sequence("worker", "@prepared", "fail-prepare" if trial == "prepare" else "substitute-handler")
+        order.checkpoint("@prepared", 1, (1,))
+        order.checkpoint("inspect-ready", -1, (1,))
         order.expect("inspect-ready", dict(exit=6))
         return [("prepared", 2)]
     if case == "stale-owner-01" and trial.startswith("stale-"):
+        order.sequence("remove-gate", "@reporter-ready", "pause-reporter", "@stale-rejected",
+                       "submit-stale", "resume-reporter", "@wait-committed", "wait-committed")
         order.expect("submit-stale", dict(inject=trial, expectedHead=2 if trial == "stale-head" else 3,
                                           expectedEpoch=1 if trial == "stale-epoch" else 2))
         require(len(set(order.clocks)) == 1, "reporter-clock")
@@ -768,6 +823,15 @@ def recovery(order, case, trial, *, peer=False):
             clocks.append(start+2001)
         cuts.append(("fire-committed" if after else "fire-before-commit", 2))
         clocks.append(start+2000)
+        mark = "after-fire" if after else ("pause-before-writer" if trial == "takeover-first" else "before-fire")
+        pause = ["@takeover-observed", "pause-takeover"] if trial == "fire-first" else []
+        order.sequence("worker", "@wait-committed", "wait-committed", *pause, "set-due", "@"+cuts[-1][0], mark)
+        if not after:
+            order.checkpoint(mark, 1, (4,))
+        successor = "ack-takeover" if trial == "fire-first" else "takeover"
+        verify = ["dispatch"] if len(order.dispatches) == 2 else []
+        order.sequence("worker", "dispatch", "@wait-committed", mark, successor, *verify,
+                       "check-fired-prefix" if after else "await-terminal")
         if trial == "takeover-first":
             cuts.append(("takeover-acquired", 3))
             clocks.append(start+2001)
@@ -775,8 +839,9 @@ def recovery(order, case, trial, *, peer=False):
             event = order.one("takeover-dispatch", "head execAfterInvokeUs")
             integer(event["head"], 7, 7)
             integer(event["execAfterInvokeUs"], 0, 1_999_999)
-            order.sequence("ack-winner", "@takeover-acquired", "pause-winner", "check-wait",
-                           "release-winner", "takeover-dispatch")
+            order.sequence("dispatch", "ack-winner", "@takeover-acquired", "pause-winner", "check-wait",
+                           "release-winner", "dispatch", "takeover-dispatch")
+            require(order.after_ack[-1] <= event["execAfterInvokeUs"], "takeover-dispatch")
         if case == "stale-owner-01":
             order.expect("stale-exit", dict(exit=4))
         same(order.clocks, clocks, "fire-clock")
@@ -793,13 +858,15 @@ def observations(report, row, case, trial, order, exits, peer_race):
         order.expect("canonical", *(dict(bytes=c["inputBytes"], exit=c["exit"]) for c in calls))
         sequence = []
         for i in range(len(exits)):
-            sequence.extend(["inspect", trial, "check-unchanged"])
+            sequence.extend(["checkpoint", order.actions[1], "inspect", trial, "checkpoint", "check-unchanged"])
             if i < len(calls):
                 sequence.append("canonical")
         order.sequence(*sequence)
     elif case == "codec-01":
         order.expect(trial, dict(exit=2 if trial == "document-129" else 0))
     elif case == "identity-01" and trial in report.probes[case]["links"]:
+        order.sequence("worker", "@wait-committed", "wait-committed", "set-due", "check-copy",
+                       "physical-delta", "replace-link", "export")
         order.expect("export", dict(exit=6))
         order.expect("output", {}, dict(exit=6))
         order.expect("physical-delta", dict(fields=10))
@@ -814,9 +881,15 @@ def observations(report, row, case, trial, order, exits, peer_race):
         wire(order, trial, report.probes[case], row)
     elif case == "admission-01":
         if trial.endswith("-commit"):
+            cut = "admission-committed" if trial == "after-commit" else "admission-before-commit"
+            order.sequence("@"+cut, "start-to-cut", "admission-root-unlocked", "kill-submitter")
+            order.checkpoint("inspect-ready", -1, (1,))
             order.expect("admission-root-unlocked", {})
-            return [("admission-committed" if trial == "after-commit" else "admission-before-commit", 1)]
-        race = order.one("race-P-Q" if trial == "conflict-race" else "race-P-P", "winner mapped")
+            return [(cut, 1)]
+        label = "race-P-Q" if trial == "conflict-race" else "race-P-P"
+        order.sequence(label, "checkpoint", "checkpoint", "checkpoint", "inspect-ready")
+        same(order.heads, [1, 1, 1], "race-heads")
+        race = order.one(label, "winner mapped")
         integer(race["winner"], 0, 1)
         integer(race["mapped"], 2, 2)
         if peer_race:
@@ -824,14 +897,17 @@ def observations(report, row, case, trial, order, exits, peer_race):
     elif case == "root-01":
         if trial.endswith("-publication"):
             if trial == "after-publication":
+                order.sequence("@root-published", "start-to-cut", "publication-membership", "kill-submitter")
                 integer(order.one("publication-membership", "members")["members"], 1)
                 return [("root-published", None)]
+            order.sequence("@root-before-publication", "start-to-cut", "kill-submitter")
             return [("root-before-publication", None)]
         if trial == "first-use-race":
             other = report.contender["engine"]
             order.expect("first-waiter", dict(holder="driver", waiter=report.engine))
             order.expect("queued-both", dict(holder=report.engine, waiter=other))
-            order.sequence("first-waiter", "queued-both", "one-winner")
+            order.sequence("write-A", "first-waiter", "queued-both", *["checkpoint"]*4, "one-winner")
+            same(order.heads, [1]*4, "race-heads")
             won = order.one("one-winner", "contender payload members")
             require(won["contender"] == other and
                     lock(won["payload"])["sha256"] == report.contender["artifactSha256"], "contender")
@@ -892,8 +968,10 @@ def trace(report, row, key, stage, *, result="pass", renamed=None):
         second = Order(row["unreleased"], actions[split:])
         second.expect("physical-delta", dict(fields=8))
         second.expect("unreleased-copy", dict(head=3, healthy=True, exactDelta=True))
-        second.sequence("@started", "kill-reap", "physical-delta", "unreleased-copy")
-        require(second.heads[-1] == 3 and not second.dispatches, "unreleased-start")
+        second.sequence("checkpoint", "checkpoint", "worker", "@started", "kill-reap",
+                        "checkpoint", "checkpoint", "physical-delta", "checkpoint", "unreleased-copy")
+        same([second.heads, second.entries], [[0, 1, 3, 3, 3], [0, 0, 1, 1, 1]], "unreleased-start")
+        require(not second.dispatches, "unreleased-start")
         second.finish([("started", 2)])
         actions = actions[:split]
     if case == "descriptor-01" and trial in ("stale-pin", "changed-handler"):

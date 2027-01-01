@@ -167,6 +167,20 @@ both clocks, allowing for independent microsecond truncation. A first
 signal of SIGKILL refers to the same attempt and return as escalation.
 `elapsedMs` measures leader exit from the later release endpoint.
 
+## Checkpoints and cuts
+
+Check the private reads at the actions they support. An empty store still
+requires a head-0 checkpoint on both sides of an unchanged-state probe.
+Admission races record creation and both sides of inspect. The first-use
+race also records a fourth READY read after the contender's refusals.
+Pure codec and identity vectors do not open a store.
+
+Match a hit to its worker epoch and position relative to pause, kill,
+requeue and release. For a committed fire use the checkpoint immediately
+after `after-fire` to distinguish fire alone, fire with a claim, and fire
+with STARTED. Check the separate unreleased copy's head-3 reads around
+the physical mutation even when the completed copy passed.
+
 ## Synthetic checks
 
 From the checkout root, with Python 3.10+:
