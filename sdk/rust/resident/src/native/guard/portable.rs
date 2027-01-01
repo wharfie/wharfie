@@ -200,10 +200,10 @@ struct Report {
     alone: bool,
 }
 
-// After rejection the writer may still be finishing a write. Never parse
+// After shutdown begins a writer may still be finishing a write. Never parse
 // any more frames or let a late terminal turn the rejection into success.
 // The pipe is nonblocking; bound even the private copy of discarded output.
-fn drain_rejected_output(
+fn drain_output(
     child: &Child,
     output: &mut File,
     delivery: Option<Delivery<'_>>,
@@ -214,6 +214,7 @@ fn drain_rejected_output(
         Some((d.transcript, evidence::MAX_FILE.saturating_sub(n)))
     });
     let mut buffer = [0; 16384];
+    let mut exited = false;
     while Instant::now() < until {
         match output.read(&mut buffer) {
             Ok(0) => {
@@ -231,8 +232,13 @@ fn drain_rejected_output(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if !running(Pid::from_child(child)) {
+                if exited {
                     break;
+                }
+                if !running(Pid::from_child(child)) {
+                    // A final write may race the empty read.
+                    exited = true;
+                    continue;
                 }
                 thread::sleep(TICK);
             }
@@ -254,11 +260,18 @@ fn exchange(
     // Returning from transfer closes *both* forms of the input writer,
     // including the one held by Watch after delivery.
     let response = transfer(child, input, output, delivery.as_mut(), end, &mut rejected);
-    let deadline = rejected.unwrap_or_else(Instant::now) + GRACE;
+    let detected = Instant::now();
+    let deadline = rejected.unwrap_or(detected).min(end) + GRACE;
     if rejected.is_some() {
         // Reserve part of this same grace period for SIGKILL and reap.
         let until = end.min(deadline - Duration::from_secs(1));
-        drain_rejected_output(child, output, delivery, until);
+        drain_output(child, output, delivery, until);
+    } else if delivery.is_some() && response.is_err() && detected >= end {
+        // The exercise expired: no response can now settle. Terminate the
+        // whole group, allowing handlers to close their pipes before the
+        // hard kill. Both phases spend the original cleanup budget.
+        let _ = kill_process_group(Pid::from_child(child), Signal::TERM);
+        drain_output(child, output, delivery, end + Duration::from_millis(250));
     }
     let (status, alone) = reap_group(child, deadline)?;
     ensure!(response.is_err() || Instant::now() < end, "late exchange");
@@ -300,7 +313,10 @@ fn transfer(
     let mut buffer = [0; 16384];
     loop {
         let incomplete = input.is_some() || response.end != response.bytes.len();
-        ensure!(!incomplete || progress.elapsed() < GRACE, "stalled transfer");
+        ensure!(
+            !incomplete || progress.elapsed() < GRACE,
+            "stalled transfer"
+        );
         ensure!(
             Instant::now() < end && response.terminal.is_none_or(|at| at.elapsed() < GRACE),
             "supervision timeout"

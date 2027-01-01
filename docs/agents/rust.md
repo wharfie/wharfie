@@ -62,7 +62,10 @@ returns `6 IO`. Both leave the acquired epoch ACTIVE and work READY. Follow
 owner stays ACTIVE or DRAINING. Inspect first; after confirming owner
 death use an explicit takeover with that epoch. A lost claim requeues
 with a new generation. A lost start blocks, even if the independent
-guard finishes. On malformed traffic the guard closes input immediately.
+guard finishes. At 60 seconds from activity release the guard rejects
+any further outcome and sends SIGTERM to the group. Allow up to 250 ms
+for shutdown before SIGKILL, within the five-second cleanup bound.
+On malformed traffic the guard closes input immediately.
 It drains output for evidence only, allowing natural exit and reserving
 time for forced group cleanup and reap in the same five-second interval.
 EOF does not restart the interval. The guard sends a digest of the delivered
