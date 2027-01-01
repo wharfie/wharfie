@@ -599,15 +599,17 @@ def abrupt_death(build, after):
 
 
 def setup_boundary(build, late):
-    """Cross the actual 60 s watchdog with a stale ack read in either process."""
+    """Cross the actual 60 s watchdog with one or both stale ack reads."""
     with trial(build, "private", "setup-" + late) as t:
         obs = t.observer
         path = "/setup"
+        late_exec = late == "late-exec"
         if late != "expired":
             obs.expect_stdout("mapper", fixture_bytes("setup", path))
         leader = clock = ack = stamp = None
         empty, eof, signals = set(), {}, {}
         published, consumed, removed = [], [], []
+        record, replies = None, []
         wide_fd = False
 
         def check(pid, number, args):
@@ -640,17 +642,29 @@ def setup_boundary(build, late):
                 if source == stamp:
                     def received(size):
                         if size == 8:
+                            if late_exec:
+                                require(pid in obs.commands and sample(pid, args[1], size) == record,
+                                        "late-stamp-read")
                             consumed.append(time.monotonic())
                     return received
             if number == 1 and pid == clock and args[0] == 1:
                 def sent(size):
-                    require(size == 8, "setup-stamp")
+                    nonlocal record
+                    require(size == args[2] == 8, "setup-stamp")
+                    if late_exec:
+                        require(read_source(pid, args[0]) == stamp, "late-stamp-pipe")
+                        record = sample(pid, args[1], size)
                     published.append(time.monotonic())
                 return sent
             if number == 1 and pid == leader and args[0] == 1 and not consumed:
-                # Keep the successful mapper live until the late observer
-                # has run, so retirement cannot hide a stale setup failure.
-                return False
+                # In the late-exec case, let the valid reply finish after
+                # publication while the submitter is still stopped. For a
+                # timely exec, keep the mapper live through reconciliation.
+                if not (late_exec and published):
+                    return False
+            if late_exec and number in (1, 20) and pid in obs.commands and c_int(args[0]).value in (1, 2):
+                require(removed == [pid] and not scratch.exists(), "late-reply-before-cleanup")
+                replies.append(time.monotonic())
             if number == 62 and pid in obs.commands and leader:
                 target, sig = signal_target(pid, number, args)
                 if target in (leader, -leader) and sig:
@@ -663,7 +677,7 @@ def setup_boundary(build, late):
                 reaped_children(obs, pid, leader)
                 removed.append(pid)
 
-        audit = compose(no_lookup(t, [path]), EntryAudit((0, 1, 62, 263, 322), check))
+        audit = compose(no_lookup(t, [path]), EntryAudit((0, 1, 20, 62, 263, 322), check))
         cmd = t.command("start", argv=PREFIX + [path], overrides=CONTROLS, audit=audit)
         parent = cmd.proc.pid
         obs.wait(lambda: leader and clock and empty == {parent, clock}, cmd.begin + 3, "setup-cuts")
@@ -672,7 +686,8 @@ def setup_boundary(build, late):
         fork = obs.fork_times[leader]
         # All three tasks are stopped. Leave the real clock and production
         # limits intact. The setup origin lies between cmd.begin and fork.
-        time.sleep(max(0, fork + 58.75 - time.monotonic()))
+        release_at = fork + (60.25 if late_exec else 58.75)
+        time.sleep(max(0, release_at - time.monotonic()))
         if late == "expired":
             obs.unpark(clock)
             obs.unpark(parent)
@@ -683,6 +698,42 @@ def setup_boundary(build, late):
                     "setup-bound")
             evidence = dict(case=late, firstSignalMs=int((min(signals.values())-fork)*1000),
                             killMs=int((signals[signal.SIGKILL]-fork)*1000), handlerExecs=0, refusal="IO")
+        elif late_exec:
+            # Neither reader can have sampled EOF before the setup bound.
+            # Establish successful exec while both still hold stale EAGAIN.
+            require(time.monotonic() >= release_at, "early-exec-release")
+            obs.unpark(leader)
+            obs.wait(lambda: obs.mappers and leader in obs.parked, fork + 61, "late-exec")
+            app, = obs.mappers
+            require(obs.execs == [parent, leader] and app.pid == leader and app.argv[1:] == [path]
+                    and release_at <= app.at and obs.parked == {parent, clock, leader}
+                    and not (eof or published or consumed), "late-exec-order")
+            obs.unpark(clock)
+            obs.wait(lambda: published and clock in obs.exits, fork + 62, "late-publication")
+            written, = published
+            stamped = int.from_bytes(record, "big") / 1e9
+            require(obs.exits[clock] == 0 and obs.parked == {parent, leader} and set(eof) == {clock}
+                    and app.at <= eof[clock] <= stamped <= written, "late-only-stamp")
+            # A complete valid frame and zero exit would succeed if any
+            # nonzero timestamp could satisfy preparation.
+            obs.unpark(leader)
+            obs.wait(lambda: leader in obs.exits, fork + 62, "late-mapper-exit")
+            require(obs.exits[leader] == 0 and obs.parked == {parent} and not consumed, "late-ready")
+            resumed = time.monotonic()
+            obs.unpark(parent)
+            require(cmd.finish(fork + 63) == (6, b"", b"IO\n"), "late-exec-refusal")
+            obs.check_stdout(app, 0)
+            seen, = consumed
+            require(replies and written <= resumed <= seen <= replies[0] and not signals
+                    and not any(t.root.iterdir()), "late-exec-effects")
+
+            def ms(at):
+                return round((at - fork) * 1000, 3)
+
+            evidence = dict(case=late, forkToExecMs=ms(app.at), firstEofMs=ms(eof[clock]),
+                            stampMs=ms(stamped), stampWriteMs=ms(written), resumeMs=ms(resumed),
+                            stampReadMs=ms(seen), refusalMs=ms(replies[0]), handlerExit=obs.exits[leader],
+                            refusal="IO", accepted=False, rootEmpty=True, reapedBeforeRemoval=True)
         else:
             first, second = (clock, parent) if late == "submitter" else (parent, clock)
             obs.unpark(first)
@@ -729,8 +780,9 @@ def setup_check(build, late):
 def preparation():
     # Isolate each tracer and its waitpid(-1) in its own Linux process.
     build = config(FIXTURE)
-    with ProcessPoolExecutor(3, mp_context=get_context("fork")) as pool:
-        results = list(pool.map(setup_check, [build] * 3, ("submitter", "sibling", "expired")))
+    orders = ("submitter", "sibling", "expired", "late-exec")
+    with ProcessPoolExecutor(len(orders), mp_context=get_context("fork")) as pool:
+        results = list(pool.map(setup_check, [build] * len(orders), orders))
     for result in results:
         print("setup watchdog", result)
     require(all("failure" not in result for result in results), "setup-watchdog")
