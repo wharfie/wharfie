@@ -270,7 +270,7 @@ const privateModule =
 function rustSyntax(text) {
   const strings = new Map();
   const tokens =
-    /\/\/[^\n]*|\/\*|r(#{0,255})"([\s\S]*?)"\1|"((?:\\[\s\S]|[^"\\])*)"|'(?:\\.|[^'\\\n])'/gu;
+    /\/\/[^\n]*|\/\*|r(#{0,255})"([\s\S]*?)"\1|"((?:\\[\s\S]|[^"\\])*)"|'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\\n])'/gu;
   const blocks = /\/\*|\*\//gu;
   const parts = [];
   let end = 0;
@@ -412,6 +412,8 @@ function checkPortableImports(file, text, files, report) {
         if (token.startsWith('#') || (brackets && token === '[')) brackets++;
         else if (brackets && token === ']') brackets--;
         else if (brackets || token.startsWith('include')) {
+          // include_str!["..."] consumes its opener but not its closer.
+          if (brackets && token.includes('[')) brackets++;
           const name = rust.strings.get(m.index + token.length - 1);
           if (name !== undefined) check(name, m.index, true);
         }

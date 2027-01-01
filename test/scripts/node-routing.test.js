@@ -246,6 +246,9 @@ describe('Node orchestration review', () => {
     const paths = ['src/ledger/execution-ledger.js', suite];
     for (const alias of [
       'const { only: run } = test;',
+      'const { fit: run } = globalThis;',
+      "const { test: { ['only']: run } } = global;",
+      "import * as j from '@jest/globals'; const { fdescribe: run } = j;",
       'const run = fit;',
       "import { fit as run } from '@jest/globals';",
       "import { test as t } from '@jest/globals'; const run = t.only;",
@@ -254,6 +257,15 @@ describe('Node orchestration review', () => {
       const head = `${alias} run('other', () => check()); ${source}`;
       expect(() => route(paths, maintenance, head)).toThrow(/focused/);
     }
+  });
+
+  it('distinguishes a destructured focused suite from a local helper', () => {
+    const paths = ['src/ledger/execution-ledger.js', suite];
+    const group = `fdescribe.each([1])('other %i', n => { test('other', () => check(n)); });`;
+    const head = `const { fdescribe } = globalThis; ${group} ${source}`;
+    expect(() => route(paths, maintenance, head)).toThrow(/focused/);
+    const helper = `function local({ fdescribe }) { ${group} } ${source}`;
+    expect(route(paths, maintenance, helper)).toBe('maintenance');
   });
 
   it('ignores reflow commas without dropping sparse array elements', () => {

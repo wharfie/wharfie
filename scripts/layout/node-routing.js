@@ -65,13 +65,25 @@ const registration = /^(?:test|it|describe)$/u;
 const focused = /^(?:fit|fdescribe)$/u;
 
 /**
- * @param {ts.PropertyAccessExpression | ts.ElementAccessExpression} node
+ * @param {ts.PropertyAccessExpression | ts.ElementAccessExpression} node - Member access.
  * @returns {string} Literal member name, if known.
  */
 function member(node) {
   if (ts.isPropertyAccessExpression(node)) return node.name.text;
   const key = node.argumentExpression;
   return ts.isStringLiteralLike(key) ? key.text : '';
+}
+
+/**
+ * @param {string} base - Resolved Jest name or namespace.
+ * @param {string} key - Literal property accessed or destructured.
+ * @returns {string} Origin of the selected member.
+ */
+function selection(base, key) {
+  if (base === '*') return key;
+  if (focused.test(base)) return base;
+  if (!registration.test(base)) return '';
+  return key === 'only' ? 'fit' : base;
 }
 
 /**
@@ -127,12 +139,23 @@ function jestRegistration(source) {
     if (
       ts.isPropertyAccessExpression(node) ||
       ts.isElementAccessExpression(node)
-    ) {
-      const base = origin(node.expression, seen);
-      if (base === '*') return member(node);
-      if (focused.test(base)) return base;
-      if (!registration.test(base)) return '';
-      return member(node) === 'only' ? 'fit' : base;
+    )
+      return selection(origin(node.expression, seen), member(node));
+    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+      const declaration = node.parent.parent;
+      const from = ts.isBindingElement(declaration)
+        ? declaration
+        : ts.isVariableDeclaration(declaration) && declaration.initializer;
+      if (!from || node.dotDotDotToken) return '';
+      const key = node.propertyName ?? node.name;
+      if (
+        ts.isComputedPropertyName(key) &&
+        ts.isStringLiteralLike(key.expression)
+      )
+        return selection(origin(from, seen), key.expression.text);
+      if (ts.isIdentifier(key) || ts.isStringLiteralLike(key))
+        return selection(origin(from, seen), key.text);
+      return '';
     }
     if (!ts.isIdentifier(node)) return '';
     const binding = checker.getSymbolAtLocation(node)?.declarations?.[0];
@@ -140,6 +163,7 @@ function jestRegistration(source) {
       return /^(?:global|globalThis)$/u.test(node.text) ? '*' : node.text;
     if (ts.isVariableDeclaration(binding) && binding.initializer)
       return origin(binding.initializer, seen);
+    if (ts.isBindingElement(binding)) return origin(binding, seen);
     if (ts.isImportSpecifier(binding) || ts.isNamespaceImport(binding)) {
       const clause = ts.isImportSpecifier(binding)
         ? binding.parent.parent
@@ -201,21 +225,11 @@ function jestRegistration(source) {
         ? node.expression
         : node;
     if (
-      ((target !== node ||
+      (target !== node ||
         ts.isPropertyAccessExpression(node) ||
-        ts.isElementAccessExpression(node)) &&
-        focused.test(origin(target))) ||
-      (ts.isVariableDeclaration(node) &&
-        node.initializer &&
-        ts.isObjectBindingPattern(node.name) &&
-        registration.test(origin(node.initializer)) &&
-        node.name.elements.some((item) => {
-          const key = item.propertyName ?? item.name;
-          return (
-            (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) &&
-            key.text === 'only'
-          );
-        }))
+        ts.isElementAccessExpression(node) ||
+        ts.isBindingElement(node)) &&
+      focused.test(origin(target))
     )
       throw new Error('Remove focused tests before citing a regression.');
     ts.forEachChild(node, check);

@@ -161,6 +161,32 @@ describe('direct product edges', () => {
     ]);
   });
 
+  it('keeps paths visible after escaped Rust characters', () => {
+    for (const escape of ['\\x7f', '\\u{1f}'])
+      expect(
+        graph({
+          'conformance/v1/probe.rs': `fn q(c: char) -> bool { matches!(c, '${escape}'|'"') }
+            #[path = "../../sdk/rust/src/json.rs"] mod json;`,
+        }),
+      ).toEqual([
+        'conformance/v1/probe.rs:2 dependency ../../sdk/rust/src/json.rs',
+      ]);
+  });
+
+  it('balances bracketed includes inside conditional Rust attributes', () => {
+    expect(
+      graph({
+        'conformance/v1/probe.rs': `#[cfg_attr(unix, doc = include_str!["local.rs"],
+          path = "../../sdk/rust/src/json.rs")]
+        #[cfg_attr(windows, path = "local.rs")]
+        mod codec;`,
+        'conformance/v1/local.rs': '',
+      }),
+    ).toEqual([
+      'conformance/v1/probe.rs:2 dependency ../../sdk/rust/src/json.rs',
+    ]);
+  });
+
   it('allows standard libraries and independent guest and witness modules', () => {
     expect(
       graph({
