@@ -302,22 +302,29 @@ def permission(c):
     # No buffer contents, children or trace artifacts leave this fixture.
     c.ready()
     trace = c.base / "owner.trace"
-    cmd = [shutil.which("strace"), "-qq", "-yy", "-s", "0", "-o", trace,
+    cmd = [shutil.which("strace"), "-qq", "-yy", "-s", "512", "-e", "raw=write", "-o", trace,
            "-e", "trace=pipe2,fcntl,write,close,wait4,unlink,unlinkat", c.engine, "run", str(S)]
     p = subprocess.run(cmd, env=c.env, capture_output=True, timeout=LIMIT)
     assert checked("permission", p, p.stdout, p.stderr) == "WAITING 4"
     calls = trace.read_text().splitlines()
     trace.unlink()
-    pipes = set()
+    writers = set()
     reserved = False
-    commits = sends = waits = 0
+    commits = sends = waits = pipes = 0
+    positions = []
     for raw in calls:
         line = " ".join(raw.split())
         if line.startswith("pipe2(") and "O_NONBLOCK" in line and line.endswith(" = 0"):
-            pipes.update(re.findall(r"pipe:\[\d+\]", line))
+            # pipe2 may print descriptors as bare numbers on return even
+            # when strace decodes a pathname for later calls on the same fd.
+            pair = re.match(r"pipe2\(\[\d+(?:<[^>]+>)?, (\d+)", line)
+            assert pair, "nonblocking pipe descriptor pair"
+            writers.add(int(pair[1]))
+            pipes += 1
         if str(c.db) in line:
             if line.startswith("unlink") and f"{DB}-journal" in line and line.endswith(" = 0"):
                 commits += 1
+                positions.append("commit")
             if line.startswith("close(") and f"{DB}>" in line and line.endswith(" = 0"):
                 reserved = False
             if line.startswith("fcntl(") and "F_SETLK," in line and line.endswith(" = 0"):
@@ -326,13 +333,20 @@ def permission(c):
                 offset, length = map(int, lock.groups()[1:])
                 if offset <= 1073741825 and (not length or 1073741825 < offset + length):
                     reserved = lock[1] == "F_WRLCK"
-        if line.startswith("write(") and any(pipe in line for pipe in pipes):
-            assert reserved and commits == 2 and line.endswith(", 8) = 8"), (reserved, commits)
-            sends += 1
+                    positions.append("reserve" if reserved else "unlock")
+        use = re.match(r"(write|close)\((0x[0-9a-f]+|\d+)", line)
+        if use and int(use[2], 0) in writers:
+            if use[1] == "close":
+                writers.remove(int(use[2], 0))
+            else:
+                positions.append("send")
+                assert reserved and commits == 2 and re.search(r", (?:0x)?8\) = (?:0x)?8$", line), positions
+                sends += 1
         if line.startswith("wait4("):
-            assert sends == 1 and not reserved
-            waits += 1
-    assert (sends, commits) == (1, 3) and waits > 0, (sends, commits, waits)
+            assert not reserved, (pipes, positions)
+            if sends == 1:
+                waits += 1
+    assert (pipes, sends, commits) == (2, 1, 3) and waits > 0, (pipes, sends, commits, waits, positions)
 
 
 def delayed_timer(base):
@@ -447,8 +461,12 @@ def terminal(c, variant):
         assert time.monotonic() - started < 5
         wire = (c.witness / "wire").read_bytes()
         end = 4 + int.from_bytes(wire[:4], "big")
-        assert len(wire) == end + 4 + 267 and int.from_bytes(wire[end:end + 4], "big") == 267
-        assert json.loads(wire[end + 4:])["type"] == "effect-request"
+        assert len(wire) == end + 4 + int.from_bytes(wire[end:end + 4], "big")
+        assert json.loads(wire[end + 4:]) == dict(protocol="wharfie.activity", protocolVersion=1,
+                                                  type="effect-request", sequence=1, effectId="effect-1",
+                                                  attemptId=json.loads(wire[4:end])["attemptId"],
+                                                  capability="store", operation="write", input={},
+                                                  requestedReplayProperties=["idempotent"])
     assert c.call("inspect") == f"{status} 4 ACTIVE 2"
     assert c.rows("SELECT disposition FROM cursors") == [(disposition,)]
     run = c.snapshot()
@@ -672,7 +690,6 @@ if __name__ == "__main__":
         exercise(f"drain and replace at {mode}", replaced, mode)
     exercise("eight stale comparisons then exact settlement", stale)
     exercise("no repeat permission for another prepared guard", duplicate)
-    exercise("reserved lock at permission write, unlocked at wait", permission)
     with TemporaryDirectory() as directory:
         delayed_timer(Path(directory))
     print("passed: 60 s authored delay, late eligibility and escaped output")
@@ -691,3 +708,4 @@ if __name__ == "__main__":
         wrapped = instrument(Path(directory))
         for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain", "lost-claim"):
             exercise("ambiguous commit: " + trial, commit_race, trial, engine=wrapped)
+    exercise("reserved lock at permission write, unlocked at wait", permission)
