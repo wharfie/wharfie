@@ -1,5 +1,8 @@
 import io
 import json
+import logging
+import os
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -228,11 +231,32 @@ class Refusals(Case):
         after = dict(RELEASED, authority=authority(owner, 8, 13, "released"))
         check(self.peer, command, mode="committed", current=after, receipt=dict(TAKEN, request=command))
 
+    def test_released_takeover_restart_requires_intact_bytes_and_stopped_worker(self):
+        self.reset(worker="stopped")
+        check(self.peer, TAKE, mode="committed", current=RELEASED, receipt=TAKEN)
+        self.assertEqual(self.events, ["taken", "released"])
+        with patch.dict(self.peer.installed, a1=b"drift"):
+            with self.assertRaisesRegex(Refusal, "^changed-bytes$"):
+                self.peer.start_resident()
+            self.assertEqual(self.events, ["taken", "released"])
+            self.history(TAKE, RELEASED, TAKEN)
+        self.inspect(RELEASED)
+        for worker in ("live", "unknown"):
+            with self.subTest(worker=worker), patch.object(self.peer, "worker", worker):
+                self.blocked_event(self.peer.start_resident, "not-released", dict(RELEASED, worker=worker))
+        self.peer.start_resident()
+        self.inspect(dict(LIVE, authority=authority("resident-9", 9, 14)))
+        self.assertEqual(self.events, ["taken", "released"])
+
     def test_finish_requires_the_busy_drain_and_its_exact_live_owner(self):
         self.pause_busy()
         stale = dict(BUSY, authority=authority("other", 7, 11))
         for wrong in (dict(PAUSE_BUSY, requestId="other"), dict(PAUSE_BUSY, inspection=stale)):
             self.blocked_event(lambda: self.peer.finish_work(wrong), "wrong-drain", PAUSED)
+        changed = dict(PAUSED["authority"], authorityRef="another-session")
+        with patch.dict(self.peer.state["authority"], changed):
+            self.blocked_event(lambda: self.peer.finish_work(PAUSE_BUSY), "not-draining",
+                               dict(PAUSED, authority=changed))
         with patch.dict(self.peer.installed, a1=b"drift"):
             with self.assertRaisesRegex(Refusal, "^changed-bytes$"):
                 self.peer.finish_work(PAUSE_BUSY)
@@ -397,6 +421,8 @@ class Refusals(Case):
                     self.blocked_event(self.peer.start_resident, "transition-pending", pending)
                     with patch.dict(self.peer.installed, {pending["selected"]["artifactId"]: b"drift"}):
                         self.refuse(self.read(selected=pending["selected"]), "changed-bytes")
+                        pause, _, pause_receipt = STEPS[index - 1]
+                        self.history(pause, pending, pause_receipt)
                         self.refuse(self.read(lookup=command), "interrupted-switch")
                         self.refuse(command, "interrupted-switch")
                     self.inspect(pending)
@@ -455,6 +481,40 @@ class Mutants(Case):
         self.assertFalse(output.tell(), "peer diagnostics escaped")
         self.inspect(LIVE)
 
+    def test_bound_logger_descriptors_and_exit_are_silent_and_restored(self):
+        child = subprocess.run([sys.executable, "-BES", __file__, "--diagnostic-probe"],
+                               capture_output=True, timeout=10)
+        self.assertEqual(len(child.stdout) + len(child.stderr), 0, "peer diagnostics escaped")
+        self.assertEqual(child.returncode, 0)
+
+    def diagnostic_probe(self):
+        self.reset()
+        read = self.read(selected=A)
+        out, err = sys.stdout, sys.stderr
+        channels = {fd: (os.fstat(fd), os.get_inheritable(fd)) for fd in (1, 2)}
+        logger = logging.Logger("guest")
+        logger.addHandler(logging.StreamHandler(err))
+
+        def flood():
+            os.write(1, PRIVATE.encode() * 65536)
+            out.write(PRIVATE)  # Buffered tail must not escape when stdout is restored.
+
+        for emit, reason in ((lambda: logger.error(PRIVATE), "noisy-peer"),
+                             (lambda: os.write(1, PRIVATE.encode()), "noisy-peer"),
+                             (lambda: os.write(2, PRIVATE.encode()), "noisy-peer"),
+                             (flood, "noisy-peer"), (lambda: sys.exit(PRIVATE), "peer-error")):
+            def send(data):
+                emit()
+                return self.peer(data)
+
+            self.violation(send, read, reason, current=LIVE)
+            self.assertIs(sys.stdout, out)
+            self.assertIs(sys.stderr, err)
+            for fd, (original, inheritable) in channels.items():
+                self.assertTrue(os.path.samestat(original, os.fstat(fd)))
+                self.assertEqual(os.get_inheritable(fd), inheritable)
+        self.inspect(LIVE)
+
     def test_redaction_malformed_ambiguous_and_unbound_replies(self):
         self.reset(worker="stopped")
         expect = dict(mode="committed", current=RELEASED, receipt=TAKEN)
@@ -487,4 +547,7 @@ class Mutants(Case):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--diagnostic-probe"]:
+        Mutants().diagnostic_probe()
+    else:
+        unittest.main()

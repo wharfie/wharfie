@@ -2,24 +2,56 @@
 
 import hashlib
 import json
-from contextlib import redirect_stderr, redirect_stdout
+import os
+import select
+import sys
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 
 
 class Violation(AssertionError):
     pass
 
 
-class Diagnostics:
-    """Detect output from the in-process peer without retaining its contents."""
+def flush_captured(stream, fd):
+    try:
+        stream.flush()
+    except BlockingIOError:
+        # A full pipe already proves noise. Discard any buffered tail before restore.
+        with open(os.devnull, "wb") as discard:
+            os.dup2(discard.fileno(), fd, inheritable=False)
+            stream.flush()
 
-    noisy = False
 
-    def write(self, text):
-        self.noisy |= bool(text)
-        return len(text)
-
-    def flush(self):
-        pass
+def send_once(send, data):
+    """Process-wide capture for this single-threaded disposable fixture only."""
+    failure = None
+    with ExitStack() as pipe:
+        reader, writer = os.pipe()
+        pipe.callback(os.close, reader)
+        pipe.callback(os.close, writer)
+        os.set_blocking(writer, False)  # Bounded; no reader runs during send.
+        with ExitStack() as restore:
+            # Cover both Python redirects and handlers already bound to fd 1 or 2.
+            for fd, stream, redirect in ((1, sys.__stdout__, redirect_stdout),
+                                         (2, sys.__stderr__, redirect_stderr)):
+                stream.flush()
+                saved = os.dup(fd)
+                restore.callback(os.close, saved)
+                restore.callback(os.dup2, saved, fd, inheritable=os.get_inheritable(fd))
+                os.dup2(writer, fd, inheritable=False)
+                restore.callback(flush_captured, stream, fd)
+                restore.enter_context(redirect(stream))
+            try:
+                raw = send(data)
+            except OSError:
+                failure = "lost-reply"
+            except (Exception, SystemExit):
+                failure = "peer-error"
+        if select.select([reader], [], [], 0)[0]:
+            raise Violation("noisy-peer")
+    if failure:
+        raise Violation(failure)
+    return raw
 
 
 def encode(value):
@@ -43,19 +75,7 @@ def check(send, request, *, mode="observed", current=None, receipt=None, error=N
         data = encode(request)
         if len(data) > 4096:
             raise Violation("oversize-request")
-    sink = Diagnostics()
-    failure = None
-    with redirect_stdout(sink), redirect_stderr(sink):
-        try:
-            raw = send(data)
-        except OSError:
-            failure = "lost-reply"
-        except Exception:
-            failure = "peer-error"
-    if sink.noisy:
-        raise Violation("noisy-peer")
-    if failure:
-        raise Violation(failure)
+    raw = send_once(send, data)
     if raw is None or raw == b"":
         raise Violation("lost-reply")
     if type(raw) is not bytes or len(raw) > 4096:

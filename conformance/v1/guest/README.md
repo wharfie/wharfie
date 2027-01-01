@@ -2,7 +2,7 @@
 
 [#509](https://github.com/wharfie/wharfie/issues/509) tests what an external
 controller can conclude from **one** guest exchange. Run from the repository
-root with Python 3.10+ and its standard library:
+root with Python 3.10+ and its standard library on POSIX:
 
 ```sh
 python3 -BES conformance/v1/guest/test_guest.py -v Positive Refusals Mutants
@@ -87,6 +87,12 @@ write or reverse direction from silence. See the lost-reply cuts in
 [#420](https://github.com/wharfie/wharfie/issues/420).
 
 ## Limits
+
+Only the single-threaded, disposable fixture redirects process-wide stdout
+and stderr. During one send a bounded, nonblocking pipe catches writes to
+descriptors 1 and 2, including loggers bound before the call. Output takes
+precedence (`noisy-peer`); a silent `SystemExit` yields `peer-error`.
+A child process checks external silence and restoration of both channels.
 
 The existing [recovery command](../../../docs/guides/remote-recovery.md)
 can finish a temporary takeover on explicit repeat and supports
