@@ -248,6 +248,7 @@ class Observer:
         self.writers = set()
         self.writing = {}
         self.writes = []
+        self.first_write = {}
         self.output_file = None
         self.watch_input = False
         self.input_fd = None
@@ -454,6 +455,8 @@ class Observer:
             require(pid in self.writers, "unexpected-writer")
             op, info = syscall_stop(pid, False)
             if op == 1 and info[3] == 1 and info[4] == 1:
+                require(pid not in self.writing, "writer-stop-incomplete")
+                self.first_write.setdefault(pid, time.monotonic())
                 self.writing[pid] = info[5], info[6]
             elif op == 2 and pid in self.writing:
                 address, requested = self.writing.pop(pid)

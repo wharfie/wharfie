@@ -4,7 +4,7 @@ import signal
 import time
 
 from boundaries import replace
-from contract import SCHEDULES, TRIALS, canonical, require, same
+from contract import SCHEDULES, TRIALS, WATCHDOG, canonical, require, same
 from processes import until, wall
 from schedules import blocked, waiting
 from trial import HISTORY, NEGATIVE, auth, contents, fresh
@@ -255,7 +255,10 @@ def stale_binding(t):
     t.mark("pause-reporter")
     worker.resume(now, inject=t.trial)
     t.hit(worker, clock=now)
-    t.mark("submit-stale", expectedHead=2 if t.trial == "stale-head" else 3)
+    require(worker.proc.returncode is None and not worker.err and worker.out == worker.line,
+            "stale-reporter-alive")
+    t.mark("submit-stale", expectedHead=2 if t.trial == "stale-head" else 3,
+           expectedEpoch=1 if t.trial == "stale-epoch" else 2, inject=t.trial)
     same(t.stable(), before, "stale-commit")
     t.inspect(before=before)
     require(contents(t.witness) == journals, "stale-journal")
@@ -368,16 +371,38 @@ def fire_cut(t, *, after, live):
         t.mark("resume-takeover")
         worker = t.receipt(contender, "ack-takeover")
     else:
-        worker = t.acquire(takeover=True, clock=due+1)
+        cuts = [t.cut("takeover-acquired", new)] if live else []
+        worker = t.acquire(takeover=True, cuts=cuts, clock=due+1)
     if live:
-        t.observe()
         if not after:
             t.mark("ack-winner")
+            t.hit(worker, clock=due+1, end=worker.begin+WATCHDOG)
+            t.mark("pause-winner")
+            # Only the authority changes. E must see the original head
+            # when it loses, not an already consumed timer.
+            unchanged = t.inspect(before=waiting(t, epoch))
+            same(unchanged, dict(snap, authority=unchanged["authority"]), "takeover-wait")
+            journals = contents(t.witness)
+        else:
+            t.observe()
         require(old.proc.returncode is None, "stale-owner-alive")
         old.resume(due)
         t.mark("resume-old" if after else "resume-loser")
         t.stop(old, 4, "STALE_EPOCH")
         t.mark("stale-exit", exit=4)
+        if not after:
+            same(t.inspect(), unchanged, "loser-mutation")
+            require(contents(t.witness) == journals and worker.proc.returncode is None and
+                    not worker.err and worker.out == worker.line, "loser-journal")
+            t.mark("check-wait", head=4, epoch=new, entries=1)
+            t.history.eligible = due+1
+            worker.resume(due+1)
+            t.mark("release-winner")
+            t.observer.wait(lambda: len(t.observer.apps) >= 2, worker.begin+WATCHDOG,
+                            "dispatch-watchdog")
+            launched = t.observer.apps[1]
+            require(worker.ack <= launched.at < worker.begin + t.ids.delay/1000, "original-dispatch")
+            t.note("takeover-dispatch", execAfterInvokeUs=int((launched.at-worker.begin)*1e6))
     if count in (6, 7):
         prefix = prefix + ["ABANDONED"]
         epochs.append(new)

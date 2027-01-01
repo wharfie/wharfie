@@ -173,6 +173,18 @@ def good_wire(t):
     same(t.actions, WIRE["actions"], "wire-order")
 
 
+def shutdown(t, app):
+    # The writer is stopped before its first stdout byte can be seen.
+    # Bound even the reporter's exit by that conservative starting point.
+    obs = t.observer
+    first = obs.first_write[app.pid]
+    last = max(obs.exit_times[p.pid] for p in [app, *obs.helpers])
+    bound = WIRE["malformed"]["shutdown"]["wholeGroupMs"] / 1000
+    reaped = max(last, obs.exit_times[app.parent])
+    require(first <= last and reaped <= first+bound, "wire-shutdown")
+    t.note("whole-group-exit", elapsedUs=int((reaped-first)*1e6)+1)
+
+
 def hostile(t):
     name = t.trial
     expected = wire_bytes(name, t.path, t.ids.attempt(0))
@@ -185,6 +197,7 @@ def hostile(t):
         t.observer.check_stdout(m)
         code = WIRE["mapperFaults"]["trials"][name]["exit"]
         t.observer.stopped(m, code)
+        shutdown(t, m)
         require(not m.scratch.exists() and m.argv[1:] == [str(t.path)], "invalid-mapper")
         t.mapper_count = 1
         t.mark("start", exit=2, mapperExit=code, bytes=len(expected))
@@ -195,7 +208,7 @@ def hostile(t):
         return
     t.admit()
     t.observer.expect_stdout("activity", expected)
-    t.observer.watch_input = name == "effect-request"
+    t.observer.watch_input = name in ("effect-request", "effect-request-failed")
 
     failed = name in ("failed", "protocol-failed")
     t.history.live_failure = not failed
@@ -209,6 +222,8 @@ def hostile(t):
     recipe = WIRE["failures" if failed else "malformed"]
     code = recipe["exit"] if failed else recipe["trials"][name]["exit"]
     t.observer.stopped(app, code)
+    if not failed:
+        shutdown(t, app)
     if name == "helper":
         helper, = t.observer.helpers
         require(helper.parent == app.pid and t.observer.exits.get(helper.pid) == -9 and
@@ -218,12 +233,15 @@ def hostile(t):
     t.check(t.authority, HISTORY[:3]+["FAILED"] if failed else NEGATIVE,
             [t.admission]+[t.epoch]*3, [0])
     if t.observer.watch_input:
+        require(recipe["trials"][name]["writes"] == 1 and len(expected) <= 4096 and
+                t.observer.writes == [(len(expected), len(expected))], "effect-writes")
         traffic = (t.witness / "wire").read_bytes()
         t.observer.check_no_reply(app, traffic[:4+int.from_bytes(traffic[:4])])
         require(t.path.read_bytes() == MANIFEST["files"]["A"]["utf8"].encode()
                 and not t.other.exists() and not t.observer.helpers and not t.observer.cli,
                 "effect-side-effect")
-        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0)
+        t.note("ordinary-component", hostReplyBytes=0, externalRequests=0,
+               writes=1, acceptedBytes=len(expected), exit=code)
     same(result, t.history.inspect(t.authority), "bad-wire-outcome")
     t.mark("inspect-failed" if failed else "inspect-blocked", bytes=len(expected), exit=code)
     t.output()

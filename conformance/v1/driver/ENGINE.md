@@ -87,6 +87,12 @@ produce a complete engine result.
   Unrepresentable extra rows may instead name the exact trial plus LF.
   `decode` tests the framed body decoder
   alone, one length-prefixed body on stdin, empty streams, exit 0 or 2.
+  `canonical` takes one length-prefixed raw document, no trial argument,
+  through the real decoder and encoder. Return exactly the
+  [framed canonical bytes](../README.md#codec-01) on stdout, exit 0,
+  or empty stdout and exit 2 on rejection. Use uint32be lengths, 1..1 MiB
+  bodies, EOF and empty stderr. The two order files share one answer;
+  the extra literal and complete trailing descriptor are separate inputs.
   `identity-rows TRIAL` takes one length-framed synthetic descriptor and
   returns one framed array of 13 `{canonicalHex,sha256,id}` records in
   vector order (`check`, generation 1, both codec vectors). Both hex
@@ -100,6 +106,12 @@ produce a complete engine result.
   from the offline copy's stored projection. Use it read-only, even on
   the corrupted copy. No expected ID is supplied. Both commands exit 0,
   empty stderr. No signing or stage paths enter the IDs.
+  `stored-facts TRIAL` reads actual stored rows on each healthy and
+  damaged copy, without validation or repair; return one framed array,
+  exit 0, empty stderr. Follow the
+  [per-field recipes](https://github.com/wharfie/wharfie/issues/491#issuecomment-8287478972).
+  Missing fields are absent, duplicate physical members stay duplicated.
+  Preserve the exact start privately; never publish that array.
 
 ## Instrumented program only
 
@@ -157,7 +169,8 @@ The following are the only extensions to that closed exchange:
 | `root-01` | `root-before-publication`, `root-published` | Admission run, null attempt and epoch. Immediately before publishing a binding / immediately after publication before admission. |
 | `timer-consumed-01`, `stale-owner-01` | `fire-before-commit`, `fire-committed` | Null attempt, acting worker epoch. Before the fenced decision, outside any lock that would exclude takeover / after commit before any release. |
 | `stale-owner-01` | `takeover-observed` | Null attempt, **predecessor** epoch. Pause the contender after observation but before the writer lock, then recheck the predecessor under lock. |
-| `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation`, `stale-fence` or `stale-head`. Change only that field in a one-shot commit submission (`stale-head`: expected 2 at actual head 3). Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
+| `stale-owner-01` | `takeover-acquired` | Null attempt, successor epoch 3 at D+1. After flushing its acquisition line but before the first pass, pause through E's stale exit at D and unchanged WAITING 4 reinspection. No additional hit fields. |
+| `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation`, `stale-fence`, `stale-head`, `stale-epoch` or `stale-session`. Change only that field in a one-shot commit submission: head 3→2, epoch 2→1, or distinct same-length opaque session bytes at epoch 2. Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
 | `pre-start-01` | `prepared`, `claimed` | Before claim with trusted guard ready (null attempt) / after claim before STARTED (capture attempt). Acting worker epoch. |
 | `lost-start-01` | `started`, `released`, `mid-header` | Capture attempt, acting epoch. After fenced commit before release / after release before delivery / after two header bytes. Serialize the delivery cut with the supervisor. |
 | `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held. Withhold the guard's exit confirmation even if the real group exits. Keep supervision running. |
@@ -180,6 +193,14 @@ the complete arm to remain unread and the reverse stream empty
 through worker death. Repeat real-time public and physical cuts with the
 release program and an external test reader. Run `delayed-reporter` on
 both builds with the witness entry gate and ordinary public commands only.
+
+At `released` and `mid-header` the witness stays alive without reading
+even on EOF. Keep the guard alive across owner death. The driver measures
+zero or two bytes before and after that death, explicitly kills the group
+and checks the final channel contents. On both ordinary-mode effect
+trials the writer emits both frames in one write, closes and exits 0.
+Reject immediately, send nothing, and finish shutdown within the original
+five seconds, preserving all bytes, EOF and the specified exit.
 
 [Contract revision handoff](https://github.com/wharfie/wharfie/issues/491#issuecomment-8284990589):
 include `startDigest` and `settlement` in **every** exported attempt, null

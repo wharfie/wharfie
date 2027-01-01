@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 SUITE = HERE.parent
 SAFE = 9007199254740991
 MIB = 1 << 20
-CASE_BUNDLE_SHA = "b3bf19d1b29030fe5a8d7eb0708be8427db2b414c9effa71e947ed6a12fc617f"
+CASE_BUNDLE_SHA = "fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf"
 
 
 class Violation(Exception):
@@ -142,7 +142,7 @@ def inventory():
 
     files = REGISTRY["suiteFiles"] + tracked(SUITE, "vectors")
     cases = bundle(SUITE, files)
-    require(cases == CASE_BUNDLE_SHA and len(files) == len(set(files)) == 31, "case-bundle-lock")
+    require(cases == CASE_BUNDLE_SHA and len(files) == len(set(files)) == 32, "case-bundle-lock")
     driver = bundle(HERE, tracked(HERE, "."))
     # The gate measures suiteSha256 over its complete oracle, including the
     # commands, witness and peers. The case bundle alone cannot certify it.
@@ -297,9 +297,15 @@ def validate_inputs():
     same([ids.revision, ids.plan, ids.run, ids.cont[0], ids.inv[0], ids.attempt(0),
           ids.cont[1], ids.timer, ids.cont[2], ids.inv[2], ids.attempt(2)],
          [v["id"] for v in VECTORS[:11]], "identity-01")
-    require(canonical(read("vectors/order.raw")) == lines[11], "codec-order")
-    require(canonical(read("vectors/escapes.raw")) == lines[12], "codec-escapes")
-    for bad in (SUITE / "vectors/reject").glob("*.raw"):
+    codec = SCHEDULES["probes"]["codec-01"]
+    for name, line in codec["canonical"]["lines"].items():
+        require(canonical(read(f"vectors/{name}.raw")) == lines[line-1], "codec-" + name)
+    extra = codec["order-equivalent"]["extraLiteral"]
+    require(canonical(decoded(extra["inputUtf8"].encode())) == extra["canonicalUtf8"].encode(),
+            "codec-number")
+    negatives = list((SUITE / "vectors/reject").glob("*.raw"))
+    require(len(negatives) == 14 and len(lines) == 13, "codec-count")
+    for bad in negatives:
         try:
             decoded(bad.read_bytes())
         except Violation:

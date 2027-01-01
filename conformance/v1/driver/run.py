@@ -147,7 +147,8 @@ def run_engine(config):
     if config.release:
         program = config.program.read_bytes()
         for marker in (b"WHARFIE_TEST_CONTROL_FD", b"capture-before-cleanup", b"verify-only",
-                       b"takeover-observed", b"reporter-ready", b"stale-rejected"):
+                       b"takeover-observed", b"takeover-acquired", b"reporter-ready", b"stale-rejected",
+                       b"stale-epoch", b"stale-session"):
             require(marker not in program, "release-control")
     paired(config, cells.accept)
     if not config.release:

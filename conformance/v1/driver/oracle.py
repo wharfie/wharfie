@@ -35,11 +35,19 @@ def wire_bytes(trial, path, attempt):
     if "hex" in fault:
         return bytes.fromhex(fault["hex"])
     prefix = b""
-    if trial == "effect-request":
+    if trial in ("effect-request", "effect-request-failed"):
         prefix = packed(dict(fault["prependBody"], attemptId=attempt))
         require(prefix[:4] == b"\x00\x00\x01\x0b", "effect-request-length")
-    return (prefix + b"".join(packed({**base, **change}) for change in fault["frames"])
-            + bytes.fromhex(fault.get("suffixHex", "")))
+        if trial == "effect-request-failed":
+            require(fault["base"] == "failed", "effect-request-base")
+            same(wire["failures"]["error"], PROBE_ERROR, "effect-error")
+            del base["result"]
+            base.update(type="failed", error=PROBE_ERROR)
+    suffix = b"".join(packed({**base, **change}) for change in fault["frames"])
+    if trial == "effect-request-failed":
+        require(suffix[:4] == b"\x00\x00\x00\xd6" and len(prefix+suffix) == 489,
+                "effect-failed-length")
+    return prefix + suffix + bytes.fromhex(fault.get("suffixHex", ""))
 
 
 def current(status, index):
