@@ -1,5 +1,8 @@
 # Command mounts
 
+[Route by behavior](node-review.md): check both mounts for new Node
+transitions even when the change appears limited to argument parsing.
+
 Source commands start at `src/cli/entry.js`; the embedded operator starts
 at `src/cli/packaged/index.js` or `with-mcp.js`. Keep command order explicit
 and construct fresh instances. Dispatch private runtime commands before

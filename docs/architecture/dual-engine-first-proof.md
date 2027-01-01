@@ -248,10 +248,11 @@ In test builds use a dedicated channel for a named boundary, case, run,
 attempt, epoch and occurrence. Pause until released, killed or timed out.
 The driver checks the target, injects once, confirms exit or abort, then
 reopens normally. Bound every barrier with a monotonic watchdog independent
-of the eligibility clock. Release builds reject test controls. Use handler
-acknowledgments, process death and public state to repeat observable cuts
-there. Task 08 requires the admission, timer, lost-start and takeover cuts for
-the first fixture; the full table gates local v1.
+of the eligibility clock. Release builds ignore test controls; require the
+[release control probe](../../conformance/v1/observations.md#release-control-probe).
+Use handler acknowledgments, process death and public state to repeat
+observable cuts there. Task 08 requires the admission, timer, lost-start
+and takeover cuts for the first fixture; the full table gates local v1.
 
 | Cut | Required state after recovery |
 | --- | --- |

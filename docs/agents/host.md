@@ -1,5 +1,8 @@
 # Host access
 
+[Route by behavior](node-review.md): verify shared host access cannot
+silently change Node ownership, admission or recovery.
+
 `src/host/` adapts OS, SEA and optional module APIs to callers in storage,
 execution and packaging. Read embedded assets through `embedded/`. Keep
 bounded JSON input and terminal-safe output distinct. Depend only on contracts.

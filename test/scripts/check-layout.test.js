@@ -31,6 +31,181 @@ const alias = `
 `;
 
 describe('direct product edges', () => {
+  it('keeps the portable oracle and the product independent', () => {
+    expect(
+      graph({
+        'conformance/v1/case.js': "import '../../src/contracts/id.js';",
+        'src/contracts/id.js': "import '../../conformance/v1/case.js';",
+      }),
+    ).toEqual([
+      expect.stringContaining('case.js:1 dependency'),
+      expect.stringContaining('id.js:1 dependency'),
+    ]);
+  });
+
+  it('confines oracle code and integrity tests to conformance and tooling', () => {
+    const verifier = 'test/scripts/portable-contract.test.js';
+    const tree = {
+      [verifier]: `import 'node:crypto'; import 'ajv/dist/2020.js';
+        import '../../conformance/v1/case.js';`,
+      'conformance/v1/case.js': "export * from './helper.js';",
+      'conformance/v1/helper.js': '',
+      'test/helpers/shim.js': "export * from '../../engines/blood/codec.js';",
+      'engines/blood/codec.js': '',
+    };
+    expect(graph(tree)).toEqual([]);
+    for (const file of [verifier, 'conformance/v1/case.js']) {
+      for (const code of [
+        "import '../../test/helpers/shim.js';",
+        "export * from '../../engines/blood/codec.js';",
+        "import('@wharfie/wharfie/app');",
+        "require('@wharfie/aws');",
+        "new URL('../../engines/', import.meta.url);",
+        'import(implementation);',
+      ])
+        expect(graph({ ...tree, [file]: code })).toEqual([
+          expect.stringMatching(/dependency|unclassified-load/),
+        ]);
+    }
+  });
+
+  it('flags direct SDK, engine and helper imports in portable sources', () => {
+    for (const [file, text] of [
+      ['probe.py', 'from sdk.python import codec'],
+      ['probe.py', 'if __name__ == "__main__": from sdk.rust import codec'],
+      ['probe.py', 'from sdk.python \\\n  import codec'],
+      ['probe.py', 'import json, engines.blood as oracle'],
+      ['probe.py', 'try: import json, \\\n  engines . blood as oracle'],
+      ['probe.py', 'importlib.import_module("wharfie")'],
+      ['probe.py', 'from scripts.helper import encode'],
+      [
+        'probe.go',
+        'import (\n "os"\n w "github.com/wharfie/wharfie/sdk/go"\n)',
+      ],
+      [
+        'probe.go',
+        'import (\n "os" // exit (process)\n w "github.com/wharfie/wharfie/sdk/go"\n)',
+      ],
+      [
+        'go.mod',
+        'require (\n example.org/x v1.0.0 // (indirect)\n github.com/wharfie/wharfie/sdk/go v0.0.0\n)',
+      ],
+      ['go.mod', 'replace codec => ../../engines/rust'],
+      ['probe.rs', 'use wharfie_app::codec;'],
+      ['probe.rs', 'fn check() { wharfie_resident::replay(); }'],
+      ['probe.rs', 'include!("../../test/helpers/codec.rs");'],
+      ['probe.rs', '#[path = r"../../sdk/rust/src/json.rs"] mod json;'],
+      ['probe.rs', '#[path = r#"../../sdk/rust/src/finite.rs"#] mod finite;'],
+      ['probe.rs', 'include!(r##"../../sdk/rust/src/json.rs"##);'],
+      ['probe.rs', 'include_bytes!(r"../../sdk/rust/src/json.rs");'],
+      ['probe.rs', 'include! { "../../sdk/rust/src/json.rs" }'],
+      ['probe.rs', 'include_str!["../../sdk/rust/src/json.rs"];'],
+      ['Cargo.toml', 'codec = { path = "../../sdk/rust" }'],
+      ['Cargo.toml', 'resident = { package = "wharfie-resident" }'],
+      ['probe.blood', 'import engines.blood.codec'],
+      ['package.blood', 'c_sources: ["../../engines/blood/shim.c"]'],
+      ['probe.c', '#include "../../scripts/codec.h"'],
+      ['probe.h', '#include <wharfie/resident.h>'],
+    ])
+      expect(graph({ [`conformance/v1/${file}`]: text })).toEqual([
+        expect.stringContaining('dependency'),
+      ]);
+    for (const statement of [
+      'from util.shim import probe',
+      'if ready: from util . shim import probe',
+      'from util import shim',
+      'from util import (\n  other,\n  shim as local,\n)',
+      'from util import (  # shared (test) helpers\n  shim,\n)',
+    ])
+      expect(
+        graph({
+          'conformance/v1/check.py': statement,
+          'util/shim.py': 'from engines import probe',
+        }),
+      ).toEqual([expect.stringContaining('dependency')]);
+  });
+
+  it('checks conditional Rust module paths without choosing a target', () => {
+    expect(
+      graph({
+        'conformance/v1/probe.rs': `#[cfg_attr(target_os = "linux",
+          path = "../../sdk/rust/src/json.rs")]
+          #[cfg_attr(unix, cfg_attr(test, path = r#"../../sdk/rust/src/finite.rs"#))]
+          #[cfg_attr(windows, path = "local.rs")]
+          mod codec;`,
+        'conformance/v1/local.rs': '',
+      }),
+    ).toEqual([
+      'conformance/v1/probe.rs:2 dependency ../../sdk/rust/src/json.rs',
+      'conformance/v1/probe.rs:3 dependency ../../sdk/rust/src/finite.rs',
+    ]);
+  });
+
+  it('keeps Rust comments and string data out of attribute syntax', () => {
+    expect(
+      graph({
+        'conformance/v1/probe.rs': `#[cfg_attr(unix, doc = "See [codec]",
+          path = /* local on other targets */ "../../sdk/rust/src/json.rs")]
+          #[cfg_attr(test, // [json]
+          path = r#"../../sdk/rust/src/finite.rs"#)]
+          #[cfg_attr(windows, /* nested /* ] */ path = "wrong.rs" */ path = "local.rs")]
+          #[doc = r##"Example: #[path = "wrong.rs"] mod other;"##]
+          mod codec;
+          // include!("wrong.rs");
+          include!(/* [doc] */ "local.rs");`,
+        'conformance/v1/local.rs': '',
+      }),
+    ).toEqual([
+      'conformance/v1/probe.rs:2 dependency ../../sdk/rust/src/json.rs',
+      'conformance/v1/probe.rs:4 dependency ../../sdk/rust/src/finite.rs',
+    ]);
+  });
+
+  it('keeps paths visible after escaped Rust characters', () => {
+    for (const escape of ['\\x7f', '\\u{1f}'])
+      expect(
+        graph({
+          'conformance/v1/probe.rs': `fn q(c: char) -> bool { matches!(c, '${escape}'|'"') }
+            #[path = "../../sdk/rust/src/json.rs"] mod json;`,
+        }),
+      ).toEqual([
+        'conformance/v1/probe.rs:2 dependency ../../sdk/rust/src/json.rs',
+      ]);
+  });
+
+  it('balances bracketed includes inside conditional Rust attributes', () => {
+    expect(
+      graph({
+        'conformance/v1/probe.rs': `#[cfg_attr(unix, doc = include_str!["local.rs"],
+          path = "../../sdk/rust/src/json.rs")]
+        #[cfg_attr(windows, path = "local.rs")]
+        mod codec;`,
+        'conformance/v1/local.rs': '',
+      }),
+    ).toEqual([
+      'conformance/v1/probe.rs:2 dependency ../../sdk/rust/src/json.rs',
+    ]);
+  });
+
+  it('allows standard libraries and independent guest and witness modules', () => {
+    expect(
+      graph({
+        'conformance/v1/guest/client.py': 'import json, hashlib',
+        'conformance/v1/guest/example.py':
+          '"""Example: import sdk"""\n# import engines\nif ready: import json',
+        'conformance/v1/guest/test_guest.py':
+          'from unittest.mock import Mock\nfrom client import encode',
+        'conformance/v1/driver/witness.go':
+          'import (\n "os/exec" /* "sdk" */\n "encoding/json"\n)',
+        'conformance/v1/check.rs': 'use std::io; use serde_json::Value;',
+        'conformance/v1/reader.rs': '#[path = r#"check.rs"#] mod check;',
+        'conformance/v1/probe.blood': 'import std.ffi',
+        'conformance/v1/probe.c': '#include <stdio.h>\n#include "local.h"',
+        'conformance/v1/local.h': '',
+      }),
+    ).toEqual([]);
+  });
+
   it('keeps the two nested domains separate and the execution exception file-specific', () => {
     const tree = {
       'src/app.js': "import './execution/app-runs.js';",
@@ -439,6 +614,61 @@ describe('direct product edges', () => {
 });
 
 describe('checkout references', () => {
+  it('checks workflow paths for staged engines and fixture inputs', () => {
+    const files = new Map([
+      ['package.json', '{}'],
+      [
+        '.github/workflows/example.yml',
+        `run: blood build engines/blood/main.blood
+         run: go run conformance/v1/probe.go conformance/v1/ok.raw
+         run: verify conformance/v1/missing.schema.json`,
+      ],
+      ['conformance/v1/ok.raw', ''],
+    ]);
+    /** @type {import('../../scripts/layout/dependencies.js').Report} */
+    const collect = () => {};
+    const report = jest.fn(collect);
+    selectors(files, report);
+    expect(report.mock.calls.filter((c) => c[2] === 'command-path')).toEqual([
+      [
+        '.github/workflows/example.yml',
+        1,
+        'command-path',
+        'engines/blood/main.blood',
+      ],
+      [
+        '.github/workflows/example.yml',
+        2,
+        'command-path',
+        'conformance/v1/probe.go',
+      ],
+      [
+        '.github/workflows/example.yml',
+        3,
+        'command-path',
+        'conformance/v1/missing.schema.json',
+      ],
+    ]);
+  });
+
+  it('checks literal JSON inputs in portable callers', () => {
+    const report = jest.fn();
+    const missing = 'conformance/v1/missing.json';
+    const files = new Map([
+      ['conformance/v1/ok.json', '{}'],
+      ['scripts/cases.py', `load("${missing}")`],
+      [
+        'scripts/cases.js',
+        `load("conformance/v1/ok.json"); load("${missing}")`,
+      ],
+    ]);
+    references(files, report);
+    expect(report.mock.calls).toEqual([
+      ['scripts/cases.py', 1, 'caller-path', missing],
+      ['scripts/cases.js', 1, 'caller-path', missing],
+    ]);
+  });
+
   it('checks duplicate slugs, fragments, case, explicit anchors and fenced examples', () => {
     const pages = new Map([
       [
@@ -632,7 +862,7 @@ describe('checkout references', () => {
 
   it('checks the working contents of real tracked files, including strict implementation roots', () => {
     const dir = mkdtempSync(path.join(process.cwd(), 'tmp-layout-'));
-    /** @param {string} name @param {string} text */
+    /** @param {string} name @param {string|Uint8Array} text */
     function write(name, text) {
       const file = path.join(dir, name);
       mkdirSync(path.dirname(file), { recursive: true });
@@ -646,6 +876,14 @@ describe('checkout references', () => {
       write('src/single-node-deployment.js', 'export {};');
       write('src/host/use.js', "import '../contracts/id.js';");
       write('src/contracts/id.js', 'export {};');
+      write('conformance/v1/probe.go', 'const f = "scripts/missing.py"');
+      write('engines/blood/main.blood', '"src/core/old.js"');
+      write('engines/blood/target/tool', 'output');
+      write('engines/blood/compiler', Buffer.from('7f454c460201', 'hex'));
+      write('sdk/go/handler', Buffer.from('cffaedfe', 'hex'));
+      write('experiments/blood-runtime/trace-driver', '#!/bin/sh\nexit 0');
+      write('conformance/v1/input.raw', 'src/core/old.js');
+      write('conformance/v1/big.raw', 'x'.repeat(65537));
       write(
         'tsconfig.json',
         JSON.stringify({
@@ -662,6 +900,18 @@ describe('checkout references', () => {
         }),
       );
       execFileSync('git', ['add', '--all'], { cwd: dir });
+      expect(
+        checkLayout(dir).errors.filter((message) =>
+          /fixture-size|portable-output|stale-path|caller-path/u.test(message),
+        ),
+      ).toEqual([
+        expect.stringContaining('big.raw:1 [conformance] fixture-size'),
+        expect.stringContaining('compiler:1 [engines] portable-output'),
+        expect.stringContaining('handler:1 [sdk] portable-output'),
+        expect.stringContaining('tool:1 [engines] portable-output'),
+        expect.stringContaining('probe.go:1 [conformance] caller-path'),
+        expect.stringContaining('main.blood:1 [engines] stale-path'),
+      ]);
       const relevant = () =>
         checkLayout(dir).errors.filter((message) =>
           /implementation-root|untracked-or-wrong-case|strict-root|dependency:|ignored-output/u.test(
@@ -700,6 +950,16 @@ describe('checkout references', () => {
         expect.stringContaining(
           'use.js:2 [host] untracked-or-wrong-case: ./other.js',
         ),
+      ]);
+      for (const ext of ['jsx', 'tsx'])
+        write(
+          `conformance/v1/helper.${ext}`,
+          "export * from '../../src/contracts/id.js';",
+        );
+      execFileSync('git', ['add', 'conformance'], { cwd: dir });
+      expect(relevant().filter((m) => m.includes('dependency:'))).toEqual([
+        expect.stringContaining('helper.jsx:1 [conformance] dependency'),
+        expect.stringContaining('helper.tsx:1 [conformance] dependency'),
       ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });

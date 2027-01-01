@@ -1,0 +1,54 @@
+{
+  "kind": "wharfie.portable.descriptor",
+  "descriptorVersion": 1,
+  "revisionScheme": "wharfie:portable-revision:v1",
+  "engine": "rust",
+  "inputs": {
+    "algorithm": "sha256",
+    "dependencies": "f8121b52a038a4ebb36784f023ba2cb4f863ebe60e1b87e998a903775ecfbaf6",
+    "loader": "2fab32e1c9b2563de012ad885944a89a91e95ae99f72e420136a5b3c57361f09",
+    "runtime": "fae9d8f386d67956867dedef7c89476199a4a25ee9ffe13560a6bfae7ae6c407",
+    "source": "b8bb034f9b63bd0254fbc7c157cae746c75853f4643d6cea844dc48ddb57f522"
+  },
+  "contract": {
+    "appId": "steady-file",
+    "profile": "m1.timer.v1",
+    "capabilities": ["linear", "timer", "unsafe-activity"],
+    "operatorVersion": 1,
+    "processVersion": 1,
+    "protocolVersion": 1,
+    "roles": { "cli": "handler", "mapper": "handler", "activity": "handler" },
+    "interpreterPrefix": [],
+    "settings": ["WHARFIE_SETTING_WITNESS"],
+    "activities": ["capture", "verify"],
+    "workflows": {
+      "check": {
+        "steps": [
+          {
+            "id": "capture",
+            "kind": "activity",
+            "activity": "capture",
+            "input": { "kind": "workflow-input" }
+          },
+          { "id": "wait", "kind": "timer", "delayMs": 2000 },
+          {
+            "id": "verify",
+            "kind": "activity",
+            "activity": "verify",
+            "input": { "kind": "step-output", "step": "capture" }
+          }
+        ]
+      }
+    }
+  },
+  "payloads": {
+    "engine": {
+      "bytes": 7,
+      "sha256": "a16e8c2cd3405c77a8c367c72f2adcf7dc6989937926386189826cac9980f671"
+    },
+    "handler": {
+      "bytes": 8,
+      "sha256": "7f8043ca52bcf480f1d8705eeeacf2c75b75a48ebafd76d76ae7b47f8c159941"
+    }
+  }
+}
