@@ -323,7 +323,8 @@ print(encode([dict(row) for row in service.db.execute("SELECT * FROM jobs ORDER 
             job = job_path(root, key)
             # Earlier clients could publish settled and crash with source
             # still present. Their empty list is insufficient for deletion.
-            require(not withdrawal_requested(job / 'blobs'), 'inspect retained native blobs before retiring')
+            require(not withdrawal_requested(job / 'blobs'),
+                    f'inspect retained native blobs before retiring: wharfie-builder ssh inspect --submission {key}')
             settled = decode(regular(job / 'settled', 4096))
             require(archived[key]['digest'] == record['digest']
                     and settled == {k: archived[key][k] for k in

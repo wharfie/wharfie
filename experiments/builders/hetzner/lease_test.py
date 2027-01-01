@@ -275,7 +275,7 @@ class LeaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'native settlement'):
                 host.archive()
         (job / 'blobs').mkdir()
-        with self.assertRaisesRegex(ValueError, 'retained native'):
+        with self.assertRaisesRegex(ValueError, r'retained native.*ssh inspect --submission Edit$'):
             host.archive()
         (job / 'blobs').rmdir()
         (root / 'stage-orphan').mkdir()
