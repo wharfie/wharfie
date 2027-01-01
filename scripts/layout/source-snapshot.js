@@ -22,7 +22,10 @@ const snapshot = await createAwsRetainedStorageHostPreflightSeaSourceSnapshot({
   sourceCommit,
 });
 try {
-  const paths = readdirSync(snapshot.root, { recursive: true });
+  const paths = readdirSync(snapshot.root, {
+    encoding: 'utf8',
+    recursive: true,
+  });
   const suite = 'conformance/v1/';
   const registry = path.join(snapshot.root, suite, 'profiles.json');
   const { suiteFiles } = JSON.parse(readFileSync(registry, 'utf8'));

@@ -73,6 +73,12 @@
       "domain": "wharfie:codec-vector:v1",
       "sha256": "c33c49f81fcce622c420625a30bc881de4573df172336164721101ecf5b3b792",
       "id": "wcv_wzxJ-B_M5iLEIGJaMLyIHeRXPfFyM2FkchEB7PWzt5I"
+    },
+    {
+      "name": "escapes",
+      "domain": "wharfie:codec-vector:v1",
+      "sha256": "dd18330c36f144291a0138405046066a2fa72854fc90e10b1dc6410a6d25f2b3",
+      "id": "wcv_3RgzDDbxRCkaAThAUEYGai-nKFT8kOELHcZBCm0l8rM"
     }
   ]
 }

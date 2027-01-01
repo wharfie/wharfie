@@ -1,0 +1,219 @@
+{
+  "builds": ["instrumented", "release"],
+  "seeds": [1],
+  "cases": {
+    "descriptor-01": {
+      "both": [
+        "valid",
+        "stale-pin",
+        "changed-handler",
+        "matched-malformed",
+        "descriptor-version",
+        "operator-version",
+        "process-version",
+        "protocol-version",
+        "workloads",
+        "profile",
+        "replace-capability",
+        "extra-capability",
+        "invalid-profile",
+        "duplicate-capability",
+        "profile-and-workloads",
+        "capability-and-duplicate-step",
+        "mapper-role",
+        "prefix",
+        "missing-digest",
+        "duplicate-step",
+        "zero-delay",
+        "self-selector",
+        "forward-selector",
+        "unknown-activity",
+        "steps-63",
+        "steps-64",
+        "steps-65"
+      ]
+    },
+    "identity-01": {
+      "instrumented": [
+        "fixed-vectors",
+        "engine",
+        "source",
+        "loader",
+        "dependencies",
+        "runtime",
+        "delay",
+        "signing",
+        "swapped-domain",
+        "sibling-step",
+        "stale-generation"
+      ]
+    },
+    "codec-01": {
+      "both": [
+        "order",
+        "escapes",
+        "bom",
+        "duplicate",
+        "exponent",
+        "high-surrogate",
+        "low-surrogate",
+        "negative-zero",
+        "non-bmp-duplicate",
+        "overflow",
+        "rounded",
+        "trailing",
+        "underflow",
+        "unsafe",
+        "utf8",
+        "authored-63",
+        "authored-64",
+        "authored-65"
+      ],
+      "instrumented": ["document-127", "document-128", "document-129"]
+    },
+    "root-01": {
+      "both": [
+        "missing",
+        "first-use-race",
+        "other-engine",
+        "legacy-node",
+        "legacy-cargo",
+        "other-app",
+        "other-revision",
+        "other-schema",
+        "ambiguous",
+        "partial-marker"
+      ],
+      "instrumented": ["before-publication", "after-publication"]
+    },
+    "cli-01": { "both": ["passthrough"] },
+    "settings-01": {
+      "both": [
+        "worker-missing",
+        "worker-relative",
+        "takeover-missing",
+        "takeover-relative"
+      ]
+    },
+    "wire-01": {
+      "both": [
+        "split",
+        "regular-file",
+        "backpressure",
+        "failed",
+        "protocol-failed",
+        "zero-length",
+        "oversize",
+        "short-header",
+        "short-body",
+        "bad-value",
+        "extra-key",
+        "wrong-version",
+        "wrong-attempt",
+        "effect",
+        "sequence-gap",
+        "two-terminals",
+        "trailing-byte",
+        "bad-exit",
+        "helper",
+        "mapper-malformed",
+        "mapper-trailing",
+        "mapper-exit"
+      ]
+    },
+    "consent-01": {
+      "both": [
+        "missing-omit",
+        "missing-double",
+        "missing-value",
+        "missing-abbreviate",
+        "missing-after-separator",
+        "present-omit",
+        "present-double",
+        "present-value",
+        "present-abbreviate",
+        "present-after-separator",
+        "confirmed-missing",
+        "confirmed-cleanup",
+        "redaction"
+      ],
+      "instrumented": [
+        "missing-output",
+        "changed-output",
+        "missing-protocol",
+        "changed-protocol",
+        "missing-exit",
+        "changed-exit"
+      ]
+    },
+    "admission-01": {
+      "both": ["same-race", "conflict-race"],
+      "instrumented": ["before-commit", "after-commit"]
+    },
+    "drain-01": { "both": ["interrupted"] },
+    "timer-replay-01": {
+      "both": ["before", "after"],
+      "instrumented": ["due-minus-one", "due", "due-plus-one"]
+    },
+    "timer-consumed-01": {
+      "instrumented": ["before-fire", "after-fire"]
+    },
+    "stale-owner-01": {
+      "instrumented": [
+        "takeover-first",
+        "fire-first",
+        "delayed-reporter",
+        "stale-attempt",
+        "stale-generation",
+        "stale-fence"
+      ]
+    },
+    "pre-start-01": {
+      "instrumented": ["prepare", "substitution", "claimed"]
+    },
+    "lost-start-01": {
+      "both": ["after-entry"],
+      "instrumented": ["before-release", "before-delivery", "mid-header"]
+    },
+    "evidence-pair-01": {
+      "instrumented": ["matching-proof", "foreign-proof", "fence-proof"]
+    },
+    "guard-01": {
+      "both": ["owner-finish", "owner-stuck", "live-watchdog"],
+      "instrumented": ["owner-exit-unconfirmed", "live-exit-unconfirmed"]
+    },
+    "observation-01": {
+      "instrumented": [
+        "orphan-attempt",
+        "duplicate-receipt",
+        "extra-work",
+        "missing-start",
+        "changed-start",
+        "changed-settlement"
+      ]
+    },
+    "timer-replay-60": {
+      "both": ["before", "after"],
+      "instrumented": ["due-minus-one", "due", "due-plus-one"]
+    }
+  },
+  "controls": {
+    "valid-orderings": [
+      "before-separate",
+      "before-combined",
+      "after-separate",
+      "after-combined",
+      "verifier"
+    ],
+    "duplicate-entry": ["entry-bijection"],
+    "reset-timer": ["original-due"],
+    "forged-replay": ["creation-replay"],
+    "same-wrong-answer": ["fingerprint-b"],
+    "accept-all": ["evidence-foreign"],
+    "reject-all": ["evidence-match"],
+    "attempt-id-only": ["evidence-fence"],
+    "leaked-fence": ["redaction"],
+    "swapped-history": ["history-order"],
+    "projection-drift": ["projection"]
+  }
+}

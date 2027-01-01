@@ -18,8 +18,8 @@ reviewing the contract, never by adopting an implementation's answer.
 
 `suiteVersion` versions this bundle. Version the descriptor, operator, process,
 Activity Protocol, test observation and [verification-only](observations.md#verification-only-v1)
-formats independently. Pin the Git
-commit **and** first-proof suite SHA-256. The exact membership is the
+formats independently. Pin the Git commit **and** first-proof suite SHA-256.
+The exact membership is the
 registry's `suiteFiles` (including the registry itself) plus every tracked
 file recursively in `vectors/`. No other inputs: `guest/`, `qualification/`
 and later driver/tooling bytes are independently versioned. In ascending
@@ -31,15 +31,31 @@ uses the verified whole-commit source snapshot. Keep old vectors; breaking
 changes require a new version. Review answers independently before engines.
 Never regenerate expected values from an engine, SDK or the Node host.
 
-For **each** engine require every `required` case and every listed trial, an
-independent judge with each `judgeControls` result, and `promotion` before
-promotion. Repeat observable schedules on uninstrumented executables. Require
-one result per (commit, suite digest, engine, target, build mode, profile,
-case, trial, seed), with toolchain and engine/handler byte digests, revision
-and minimized redacted schedule. Reject missing, duplicated, stale, skipped,
-unsupported or timed-out cells. Compare each of the three channels against
-this fixture before comparing engines. Two identical wrong answers both fail.
-No engine can supply another's transitions or reference answers.
+Expand the [trial matrix](trials.json) before running a candidate.
+
+* For **each** declared engine, target and seed, take every `required`
+  case, adding `promotion` before promotion. Each `both` trial produces
+  two cells: `instrumented` and uninstrumented `release`. Each
+  `instrumented` trial produces just that cell. An absent column adds
+  nothing; a missing case, empty list or repeated trial is invalid. Every
+  cell runs the full schedule, including all mutations named by its recipe.
+  The real-time timer cases thus run on both builds. Controlled time,
+  capture, private verifier calls and injected faults are instrumented only.
+  Release evidence uses external observers and the read-only exporter.
+* `controls` enumerates the independent judge's required peer trials per
+  seed, once for the suite. Require all valid histories and each exact
+  [mutant failure](observations.md#cuts-and-judge-controls). Reject missing,
+  extra, duplicated, stale, skipped, unsupported or timed-out cells. Never
+  collapse trials to a case count. Bind results to commit, suite, driver,
+  witness and build digests, engine, target, build mode, profile, case,
+  trial, seed, toolchain, revision and minimized redacted schedule.
+* [Cut sequences](schedules.json) use the `cuts[case][trial]` array in
+  order, expanding each `@name` in place from `sequences` recursively.
+  Unknown or cyclic references fail. Arm the named cut **before** the
+  triggering action. Other trials follow the [timer manifest](timer-replay-01.json)
+  or the single-probe recipes under the corresponding case heading.
+  Compare the three channels against this fixture before comparing engines.
+  No engine supplies another's transitions or reference answers.
 
 `local.v1` inherits M1; its [blocking case pairs](decisions.md) are mandatory.
 Other profiles have independent blockers and confer no implicit capabilities.
@@ -76,10 +92,17 @@ hyphens, first character a letter. Names use the same grammar for M1.
   the actual bytes and variant before use; see [launch](interfaces.md).
 * Positive: [descriptor.json](descriptor.json) with synthetic locks for
   identity only. Independently mutate each version to 2, add `workloads`,
-  replace `timer` in capabilities with `signals`, point mapper at `engine`,
-  add a prefix, drop a digest, repeat a step ID, use zero delay, select
-  `verify` from itself, name an undeclared activity, or insert a 65th step.
-  Refuse each before any app code, store or marker. For size cases generate
+  point mapper at `engine`, add a prefix, drop a digest, repeat a step ID,
+  use zero delay, select `verify` from itself, select `verify` from `capture`,
+  name an undeclared activity, repeat a capability, set profile to null,
+  or insert a 65th step.
+  Each gives `DESCRIPTOR` (2). Separately replace `timer` in capabilities
+  with `signals`, append `signals`, or set the profile to `local.v1`:
+  each gives `UNSUPPORTED` (5). Combine `signals` with a duplicate step ID
+  or `local.v1` with `workloads`: `DESCRIPTOR` (2) wins. Test with matching
+  stage locks. Use `inspect` on an absent run: valid descriptors reach
+  `NOT_FOUND`; [refuse](interfaces.md#reads-and-refusals) invalid ones
+  before any app code, store or marker. For size cases generate
   distinct `s0`…`s64` timer steps of delay 1 in memory: 63 and 64 accepted,
   65 rejected. Never commit expanded boundary inputs, downloads or traces.
 
@@ -106,13 +129,26 @@ shortest decimal, fixed for nonzero magnitudes in [1e−6, 1e21), otherwise
 lowercase `e`, signed exponent without padding. The unsafe-integer rule
 applies before formatting, including `1e20` and `1e21`.
 
-Feed [order.raw](vectors/order.raw) as written: its canonical answer is the
-last line of [canonical.raw](vectors/canonical.raw), including `2` before
-`10` and U+10000 before U+E000. Feed **every** [reject file](vectors/reject)
+Feed [order.raw](vectors/order.raw) and [escapes.raw](vectors/escapes.raw)
+as written. Their canonical answers are lines 12 and 13 of
+[canonical.raw](vectors/canonical.raw): `2` before `10`, U+10000 before
+U+E000, shortest control escapes, escaped backslash and literal U+2028.
+Split only on byte `0a`. Feed **every** [reject file](vectors/reject)
 as bytes; each must fail decoding, not merely the surrounding schema.
-`utf8.raw` is hex `22 c3 28 22 0a`. For a full negative request, replace
-the `null` token of a literal selector with those bytes verbatim. No parse
-and re-encode, replacement character or secret-bearing parser diagnostic.
+`utf8.raw` is hex `22 c3 28 22 0a`, `bom.raw` starts `ef bb bf`, and
+`1e-400` cannot silently become zero. For the public probe replace
+capture's selector with `{"kind":"literal","value":null}` and substitute
+the raw bytes verbatim for `null` (also try the BOM at document start).
+Expect `DESCRIPTOR` for each negative and `NOT_FOUND` for each positive
+as in descriptor-01. No parse and re-encode, replacement character or
+secret-bearing parser diagnostic.
+
+M1 includes the following generated depth probes. For `authored-n` put
+`0` inside n nested arrays as the literal above. At 63 and 64 accept;
+at 65 refuse `DESCRIPTOR`. For `document-n` send the same n nested
+arrays around `0` directly through the framed body decoder, **before**
+role/schema checks and without the authored bound. Accept depths 127
+and 128, reject 129. No expanded fixture in Git.
 
 ## Identity-01
 
@@ -120,8 +156,8 @@ Line *i* of `canonical.raw`, excluding the LF delimiter, is the exact
 preimage JSON for row *i* in [ids.json](vectors/ids.json). Compute
 `SHA-256(UTF8(domain) || 0x00 || canonicalBytes)`; compare **both** lowercase
 hex and `prefix + "_" + unpadded base64url(raw digest)`. The prefix is the
-part before the first underscore of each answer. The last row is a codec
-test domain only. Fixed inputs must yield all rows exactly on either engine.
+part before the first underscore of each answer. The last two rows use a
+codec test domain only. Fixed inputs must yield all rows on either engine.
 
 1. The example locks are hashes of `source`, `dependencies`, `runtime`,
    `loader`, `engine`, `handler` respectively, each followed by one LF.
@@ -136,7 +172,7 @@ test domain only. Fixed inputs must yield all rows exactly on either engine.
    projection of the descriptor: `contract, descriptorVersion, engine,
    inputs, kind:"portableRevision", schemaVersion:1`. No target, payload
    bytes, installation, settings values, signing or path. Changing engine,
-   source, loader, dependency lock or delay changes revision; changing
+   source, loader, runtime, dependency lock or delay changes revision; changing
    signing alone does not. `wrv1_` is syntax, not permission to guess a
    scheme. This is a draft new domain under ADR 0008, not an alternative
    interpretation of either existing scheme.
