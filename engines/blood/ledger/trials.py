@@ -164,7 +164,8 @@ class Fixture:
         argv, env = self.command(root, mode, **kw)
         target = self.base / "calls"
         command = [shutil.which("strace"), "-f", "-qq", "-yy", "-s", "512",
-                   "-e", "trace=%file,flock,fsync,fdatasync,fcntl,pread64,close", "-o", target, *argv]
+                   "-e", "trace=%file,flock,fsync,fdatasync,fcntl,pread64,close,fchmod,write,writev,pwrite64,pwritev,ftruncate",
+                   "-o", target, *argv]
         proc = subprocess.run(command, env=env, capture_output=True, timeout=TIMEOUT)
         out = result(mode, proc.returncode, proc.stdout, proc.stderr, error)
         lines = target.read_text().splitlines()
@@ -177,7 +178,16 @@ class Fixture:
             assert_prefix(root, calls, recovery=True)
         elif error in ("INTEGRITY", "DESCRIPTOR", "UNSUPPORTED"):
             assert not calls, mode
-        elif error or mode == "inspect":
+        elif mode == "inspect" and not error:
+            # Even a cold query-only handle must be able to recover on a
+            # later snapshot. Check the sole O_RDWR open *after* proof and
+            # forbid actual writes, journal creation and exclusive locks.
+            assert_prefix(root, calls, recovery=False, verified=True)
+            assert sum("O_RDWR" in s for s in calls) == 1
+            for token in ("O_CREAT", "O_WRONLY", "O_TMPFILE", " linkat(", " unlink", " rename",
+                          "F_WRLCK", "write(", "writev(", "pwrite64(", "pwritev(", "truncate(", "chmod("):
+                assert not any(token in s for s in calls), (mode, token)
+        elif error:
             for token in ("O_CREAT", "O_WRONLY", "O_RDWR", "O_TMPFILE", " linkat(", " unlink", " rename"):
                 assert not any(token in s for s in calls), (mode, token)
         return out, calls
@@ -203,22 +213,24 @@ class Fixture:
         self.receipt(out, replayed, name=name, workflow=workflow)
 
 
-def assert_prefix(root, calls, *, recovery):
+def assert_prefix(root, calls, *, recovery, verified=False):
     # Require the raw read and close before any SQLite handle or lock. A
     # read-only SQLite open might touch the journal too, so count all opens.
     db = f"<{root / DB}>"
     opens = [i for i, s in enumerate(calls) if " open" in s and db in s]
-    assert len(opens) == (2 if recovery else 1), "unexpected main-file opens"
+    assert len(opens) == (2 if recovery or verified else 1), "unexpected main-file opens"
     first = opens[0]
     assert "openat2(" in calls[first] and "O_RDONLY" in calls[first]
-    last = opens[-1] if recovery else len(calls)
+    last = opens[-1] if recovery or verified else len(calls)
     prefix = calls[:last]
+    assert not any("O_RDWR" in s or "O_WRONLY" in s or "O_CREAT" in s for s in prefix)
     assert not any("F_SETLK" in s or (" open" in s and "-journal" in s) for s in prefix)
     reads = [s for s in prefix if "pread64(" in s and db in s]
     assert len(reads) == 2 and reads[0].endswith("8192, 0) = 8192") and reads[1].endswith("1, 86015) = 1")
     assert any("close(" in s and db in s and s.endswith(" = 0") for s in prefix[first + 1:])
-    if recovery:
+    if recovery or verified:
         assert "O_RDWR" in calls[last]
+    if recovery:
         assert any("F_SETLK" in s and "F_WRLCK" in s and db in s for s in calls[last:])
         assert any(f'unlink("{root}/{DB}-journal") = 0' in s for s in calls[last:])
 
@@ -275,7 +287,7 @@ def basic(f):
     out, calls = f.trace(root, "start", path=f.p)
     f.receipt(out, False)
     # Check physical ordering on the pinned VFS and the publication path.
-    marks = ("O_TMPFILE", "fsync(", " linkat(", f"<{root}>)", f"{DB}-journal>)",
+    marks = ("O_TMPFILE", "fchmod(", "fsync(", " linkat(", f"<{root}>)", f"{DB}-journal>)",
              f"{DB}>)", f'unlink("{root}/{DB}-journal")')
     pos = 0
     for i, mark in enumerate(marks):
@@ -284,7 +296,9 @@ def basic(f):
             pos += 1
             if i and not line.endswith(" = 0"):
                 continue
-            if mark in line and (i not in (3, 4, 5) or "sync(" in line) and " = -1" not in line:
+            if mark in line and (i not in (4, 5, 6) or "sync(" in line) and " = -1" not in line:
+                if i == 1:
+                    assert ", 0600)" in line
                 break
         else:
             raise AssertionError(("publication or commit order", i))
@@ -296,7 +310,8 @@ def basic(f):
     f.start(root, f.p, True)
     f.call(root, "start", path=f.q, error="CONFLICT")
     assert before == contents(root)
-    print("strace: anonymous image, sync/link/directory sync, journal sync/DB sync/unlink, no dispatch")
+    print("strace: anonymous 0600 before sync/link/directory sync, journal sync/DB sync/unlink, no dispatch")
+    print("Cold inspect: read-only prefix before query-only handle, no data writes or writer lock")
     print("Cold read, immutable request, exact replay and changed-input conflict passed")
 
 

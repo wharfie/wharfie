@@ -73,8 +73,13 @@ priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
 priv fn identify(fd: i32, app: stage.Stage) needs { Os, Sql } fails { Error } {
     let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
     let last: Vec<u8> = [0]
-    if Os.pread(fd, mut actual, 0) != actual.len().to_i64() ||
-        Os.pread(fd, mut last, IMAGE_BYTES.to_i64() - 1) != 1 { fail wrong() }
+    let count = Os.pread(fd, mut actual, 0)
+    if count < 0 { fail io() }
+    // A partial marker cannot prove ownership. Once both identity pages
+    // match, a missing byte of the immutable base extent is corruption.
+    if count != actual.len().to_i64() { fail wrong() }
+    let tail = Os.pread(fd, mut last, IMAGE_BYTES.to_i64() - 1)
+    if tail < 0 { fail io() }
     let expected = empty_image(app)?
     for i in 0..actual.len() {
         // Only the change counter, page count, freelist, version-valid-for
@@ -83,11 +88,11 @@ priv fn identify(fd: i32, app: stage.Stage) needs { Os, Sql } fails { Error } {
         if (i >= 24 && i < 40) || (i >= 92 && i < 100) { continue }
         if actual[i] != expected[i] { fail wrong() }
     }
+    if tail != 1 { fail corrupt() }
 }
 
-priv fn configure(db: Db, app: stage.Stage, writable: bool, flags: i32) needs { Sql } fails { Error } {
-    let ro: i32 = if flags == READ { 1 } else { 0 }
-    if Sql.readonly(db, c"main") != ro { fail io() }
+priv fn configure(db: Db, app: stage.Stage, writable: bool) needs { Sql } fails { Error } {
+    if Sql.readonly(db, c"main") != 0 { fail io() }
     exec(db, "PRAGMA trusted_schema=OFF")?
     if !writable { exec(db, "PRAGMA query_only=ON")? }
     exec(db, "PRAGMA synchronous=FULL")?

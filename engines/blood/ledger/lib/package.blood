@@ -10,7 +10,7 @@ Package {
             "sqlite3_get_autocommit", "sqlite3_txn_state", "sqlite3_db_cacheflush",
             "wf_dir_open", "wf_dir_stat", "wf_dir_next", "wf_dir_link",
             "wf_dir_write", "wf_dir_random", "getuid", "fdopendir",
-            "closedir", "flock", "close", "fsync", "pread"
+            "closedir", "flock", "close", "fsync", "fchmod", "pread"
         ]
         linux: Link {
             c_sources: ["sqlite3.c", "sqlite.c", "linux.c"]

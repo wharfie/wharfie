@@ -36,15 +36,22 @@ pub extern service Sql {
 
 priv const WAIT_MS: i32 = 1500
 priv const MAX_SAFE: i64 = 9007199254740991
-priv const READ: i32 = 1
 priv const WRITE: i32 = 2
+
+priv fn sql_error(rc: i32) -> Error {
+    // The low byte is the primary result even with extended codes enabled.
+    match rc % 256 {
+        11 | 26 => corrupt()
+        _ => io()
+    }
+}
 
 priv fn database(path: str, flags: i32) -> Db needs { Sql } fails { Error } {
     let rc: i32 = 0
-    let db = Sql.open("$path\u{0}", flags, mut rc) ?? fail io()
+    let db = Sql.open("$path\u{0}", flags, mut rc) ?? fail sql_error(rc)
     if rc != 0 || Sql.timeout(db, WAIT_MS) != 0 {
         let _ = Sql.close(db)
-        fail io()
+        fail sql_error(rc)
     }
     db
 }
@@ -56,7 +63,7 @@ priv fn n(value: i64) -> Param { .Int(value) }
 
 priv fn query(db: Db, sql: str, args: Vec<Param>) -> Stmt needs { Sql } fails { Error } {
     let rc: i32 = 0
-    let s = Sql.prepare(db, sql, mut rc) ?? fail io()
+    let s = Sql.prepare(db, sql, mut rc) ?? fail sql_error(rc)
     for i in 0..args.len() {
         let index = i.to_i32() + 1
         rc = match args[i] {
@@ -65,18 +72,18 @@ priv fn query(db: Db, sql: str, args: Vec<Param>) -> Stmt needs { Sql } fails { 
         }
         if rc != 0 {
             let _ = Sql.finish(s)
-            fail io()
+            fail sql_error(rc)
         }
     }
     s
 }
 
 priv fn row(s: Stmt) -> bool needs { Sql } fails { Error } {
-    match Sql.step(s) {
+    let rc = Sql.step(s)
+    match rc {
         100 => true
         101 => false
-        11 | 26 => fail corrupt()
-        _ => fail io()
+        _ => fail sql_error(rc)
     }
 }
 

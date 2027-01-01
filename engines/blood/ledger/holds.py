@@ -3,7 +3,6 @@
 from contextlib import closing, contextmanager
 import os
 from pathlib import Path
-import re
 import select
 import shutil
 import sqlite3
@@ -295,13 +294,6 @@ def main(base):
     smoke = private(base / "forward")
     argv, env = wrapped.command(smoke, "start", path=wrapped.p)
     proc = subprocess.run(argv, env=env, capture_output=True, timeout=TIMEOUT)
-    if proc.returncode < 0 and shutil.which("gdb"):
-        direct, _ = wrapped.command(private(base / "diagnostic"), "start", path=wrapped.p)
-        debug = subprocess.run(["/usr/bin/gdb", "-nx", "-batch", "-ex", "set print frame-arguments none",
-                                "-ex", "run", "-ex", "bt 8", "--args", *direct],
-                               env=dict(env, WHARFIE_DATA_ROOT=str(base / "diagnostic")),
-                               capture_output=True, timeout=30)
-        print("Test link stack symbols:", re.findall(rb"^#\d+\s+(?:0x\w+ in )?(\w+) \(", debug.stdout, re.M))
     assert (proc.returncode, len(proc.stderr)) == (0, 0), "wrapped link failed before any fault"
     wrapped.receipt(proc.stdout, False)
     check(wrapped, smoke, wrapped.p)
