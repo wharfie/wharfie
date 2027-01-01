@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# From repository root; one isolated package, no runtime source generation.
+set -euo pipefail
+export LC_ALL=C
+root=${1:?pass a fresh absolute path}
+tools="$PWD/experiments/blood-runtime/toolchain"
+source "$tools/lock.sh"
+bash "$tools/install.sh" "$root"
+unit="$root/ledger"
+for package in codec stage guard; do
+  mkdir -p "$unit/$package"
+  git archive "HEAD:engines/blood/$package/lib" | tar -x -C "$unit/$package"
+done
+git archive HEAD:engines/blood/ledger lib | tar -x -C "$unit"
+git archive HEAD:engines/blood/transitions workspace.blood lib probe | tar -x -C "$unit"
+cd "$root"
+curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+  --max-time 120 "$sqlite_url" -o sqlite.zip
+bash "$tools/unpack.sh" sqlite
+mv storage/sqlite3.{c,h} ledger/lib/
+openssl dgst -sha3-256 -r ledger/lib/sqlite3.c | grep -F "$sqlite_c_sha3 "
+grep -F "$sqlite_source_id" ledger/lib/sqlite3.h
+sha256sum ledger/lib/sqlite3.{c,h} >amalgamation
+cd "$unit/probe"
+bash "$tools/build.sh" "$root" controls.main "$root/engine" --trace
+cd "$root"
+sha256sum --check amalgamation
+sha256sum engine
+readelf -d engine | grep NEEDED
+if grep -E -- '-lsqlite3|libsqlite3\.(a|so)' engine.trace/link.{args,map}; then exit 1; fi
+for symbol in sqlite3_open_v2 sqlite3_step sqlite3_serialize wf_db_bind_blob wf_guard_exec; do
+  grep -E "[[:space:]]$symbol\$" engine.trace/link.map
+done

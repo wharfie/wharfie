@@ -78,11 +78,11 @@ priv fn write_head(db: Db, app: stage.Stage, s: Track, acted: stage.Activation) 
     }
 }
 
-priv fn record(db: Db, app: stage.Stage, mut s: Track, fact: Fact) needs { Sql } fails { Error } {
+priv fn record(db: Db, app: stage.Stage, mut s: Track, fact: Fact) needs { Os, Sql } fails { Error } {
     fence(db, app, fact.owner)?
     let acted = s.active.clone()
     let ordinal = s.ordinal
-    let body = apply(mut s, fact)?
+    let body = apply(mut s, fact, fresh_id()?)?
     change(db, "INSERT INTO events VALUES(?1,?2,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         [t(s.workflow.run.id), n(s.seq), t(fact.kind), n(fact.now), n(fact.owner.epoch),
          t(fact.owner.session), t(acted.step_id), n(ordinal.to_i64()), t(body), t(s.seal)])?

@@ -20,6 +20,9 @@ priv fn read_fact(db: Db, q: Stmt, s: Track) -> Fact needs { Sql } fails { Error
     if scalar(db, "SELECT count(*) FROM acquisitions WHERE epoch=?1 AND session=?2 AND origin='WORKER'",
         [n(owner.epoch), t(owner.session)])? != 1 { fail corrupt() }
     let fact = Fact { kind: text(q, 2)?, now: integer(q, 3)?, owner: move owner }
+    if fact.kind == "ABANDONED" && fact.owner.epoch != s.epoch &&
+        scalar(db, "SELECT count(*) FROM acquisitions WHERE epoch=?1 AND predecessor IN ('ACTIVE','DRAINING')",
+            [n(fact.owner.epoch)])? != 1 { fail corrupt() }
     if fact.kind == "CLAIMED" {
         let claim = query(db, "SELECT fence FROM attempts WHERE run=?1 ORDER BY rowid LIMIT 1 OFFSET ?2",
             [t(run), n(s.attempts.len().to_i64())])?
@@ -46,8 +49,10 @@ priv fn fold(db: Db, app: stage.Stage, item: Intent) -> Track needs { Sql } fail
         if integer(q, 0)? != s.seq + 1 || integer(q, 1)? != s.seq + 1 ||
             text(q, 6)? != s.active.step_id || integer(q, 7)? != s.ordinal.to_i64() { fail corrupt() }
         let fact = read_fact(db, q, s)?
-        let body = apply(mut s, fact)?
-        if text(q, 8)? != body || text(q, 9)? != s.seal { fail corrupt() }
+        let seal = text(q, 9)?
+        if seal.len() != 129 || seal.byte(64) != ':' || !valid_id(seal[0..64]) { fail corrupt() }
+        let body = apply(mut s, fact, seal[0..64])?
+        if text(q, 8)? != body || seal != s.seal { fail corrupt() }
     }
     move s
 }

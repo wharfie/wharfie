@@ -225,7 +225,7 @@ priv struct Fact {
 
 // Event coordinates refer to the acted-on activation. The chain seals the
 // exact private evidence too, including otherwise insignificant whitespace.
-priv fn apply(mut s: Track, fact: Fact) -> str fails { Error } {
+priv fn apply(mut s: Track, fact: Fact, id: str) -> str fails { Error } {
     let epoch = fact.owner.epoch
     if epoch < s.epoch || fact.now < 0 || fact.now > MAX_SAFE || s.seq >= MAX_SAFE { fail corrupt() }
     let step = s.active.step_id.clone()
@@ -249,7 +249,8 @@ priv fn apply(mut s: Track, fact: Fact) -> str fails { Error } {
     }
     s.seq += 1
     s.epoch = epoch
-    let link = "${s.seal}\u{0}${s.seq}\u{0}${fact.kind}\u{0}${fact.now}\u{0}$epoch\u{0}${fact.owner.session}"
-    s.seal = codec.sha256_hex("$link\u{0}$step\u{0}$ordinal\u{0}$body\u{0}$extra")
+    let link = "${s.seal}\u{0}$id\u{0}${s.seq}\u{0}${fact.kind}\u{0}${fact.now}\u{0}$epoch\u{0}${fact.owner.session}"
+    let digest = codec.sha256_hex("$link\u{0}$step\u{0}$ordinal\u{0}$body\u{0}$extra")
+    s.seal = "$id:$digest"
     move body
 }
