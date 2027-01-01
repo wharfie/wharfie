@@ -1,0 +1,89 @@
+namespace codec
+
+pub const MAX_BYTES: u64 = 1048576
+pub const DOCUMENT_DEPTH: u64 = 128
+pub const AUTHORED_DEPTH: u64 = 64
+
+// No source excerpts, parser offsets or underlying failures cross the API.
+pub struct Invalid {}
+
+/// Owned data. Object keys are decoded strings; array order is significant.
+pub enum Value {
+    Null
+    Boolean(bool)
+    Number(f64)
+    String(str)
+    Array(Vec<Value>)
+    Object(Vec<Member>)
+}
+
+pub struct Member {
+    pub key: str
+    pub value: Value
+}
+
+/// Apply the independent authored limit to a selected subtree of a document.
+pub fn check_authored(value: Value) fails { Invalid } {
+    check_depth(value, AUTHORED_DEPTH)?
+}
+
+priv fn check_depth(value: Value, left: u64) fails { Invalid } {
+    match value {
+        .Array(items) => {
+            if left == 0 { fail Invalid {} }
+            for i in 0..items.len() { check_depth(items[i], left - 1)? }
+        }
+        .Object(fields) => {
+            if left == 0 { fail Invalid {} }
+            for i in 0..fields.len() { check_depth(fields[i].value, left - 1)? }
+        }
+        _ => ()
+    }
+}
+
+// 2^32 - 1 is the first non-index; use it as a sentinel. Ten decimal
+// digits always fit u64. No integer parsing of arbitrary-length keys.
+priv fn array_index(key: str) -> u64 {
+    let other: u64 = 4294967295
+    if key.len() == 0 || key.len() > 10 { return other }
+    if key.len() > 1 && key.byte(0) == '0' { return other }
+    let n: u64 = 0
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !digit(c) { return other }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < other { n } else { other }
+}
+
+// Valid UTF-8 compares in scalar order. In UTF-16 the supplementary range
+// sorts as D800..DBFF followed by DC00..DFFF, before E000..FFFF. Move just
+// the latter's two lead bytes above F4. Continuations and prefixes retain
+// their original ordering, including inside a supplementary character.
+priv fn utf16_rank(b: u8) -> u8 {
+    if b == 0xee || b == 0xef { b + 8 } else { b }
+}
+
+priv fn compare_keys(a: str, b: str) -> Ordering {
+    let x = array_index(a)
+    let y = array_index(b)
+    if x != y { return std.Ord.cmp(x, y) }
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) {
+            return std.Ord.cmp(utf16_rank(a.byte(i)), utf16_rank(b.byte(i)))
+        }
+    }
+    std.Ord.cmp(a.len(), b.len())
+}
+
+// Sort indices, never the values. Adjacent equality catches every collision
+// after unescaping, both at decode time and for caller-built objects.
+priv fn order(fields: Vec<Member>) -> Vec<u64> fails { Invalid } {
+    let slots: Vec<u64> = []
+    for i in 0..fields.len() { slots.push(i) }
+    slots.sort_by { a, b => compare_keys(fields[a].key, fields[b].key) }
+    for i in 1..slots.len() {
+        if fields[slots[i - 1]].key == fields[slots[i]].key { fail Invalid {} }
+    }
+    slots
+}
