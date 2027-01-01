@@ -296,13 +296,24 @@ require(sha(encode(service.config)) == "{sha(encode(config))}" and getattr(servi
             self.state['registration'] = saved
         # Even if one side is unreachable, close admissions on the other.
         # Neither failure allows the caller to progress to deletion.
+        controller_error = None
         try:
             self.stop_sends()
+        except ValueError as error:
+            controller_error = error
+            raise
         finally:
-            result = self.operator(self.ledger_script() + '''
+            try:
+                result = self.operator(self.ledger_script() + '''
 service.ledger.retire()
 print(encode(drained(root)).decode())
 ''')
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                # A still-claimed job also fails drained(). Keep its original
+                # recovery ID in the message printed by down and watch.
+                if controller_error is not None:
+                    raise ValueError(f'{controller_error}; worker drain unconfirmed: {error}') from error
+                raise
         return result
 
     def archive(self):

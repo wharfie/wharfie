@@ -214,9 +214,13 @@ class LeaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r'ssh inspect --submission Lost$'):
                 host.retire()
             self.assertEqual(native.call_args.args[0][1:], ['ssh', 'list', '--json'])
+            host.operator.side_effect = subprocess.CalledProcessError(1, ['drained'])
+            with self.assertRaisesRegex(ValueError, r'ssh inspect --submission Lost; worker drain unconfirmed'):
+                host.retire()
+            host.operator.side_effect = None
             native.return_value = encode(dict(jobs=[]))
             self.assertEqual(host.retire(), dict(state='draining'))
-        self.assertEqual(host.operator.call_count, 4)
+        self.assertEqual(host.operator.call_count, 5)
 
     def test_pre_cutoff_pairing_can_only_be_recovered_for_retirement(self):
         self.state.update(phase='installing', address='192.0.2.22')
