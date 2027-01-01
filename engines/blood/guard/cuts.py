@@ -216,7 +216,7 @@ def completion(options, name):
         fd = files.match(app, raw, retained=None if live else "guard-evidence")
         facts = evidence(fd, raw, len(raw)-len(reply))
         cmd.release.confirm(app, facts)
-        require(facts["group"] == facts["eligible"] == (not withheld) and facts["ended"]
+        require(facts["group"] == facts["eligible"] == (not withheld) and facts["ended"] and facts["groupExited"]
                 and facts["empty"] and facts["status"] == obs.exits[app.parent] == 0
                 and facts["cleaned"] and not app.scratch.exists()
                 and os.fstat(fd).st_nlink == int(not live), "guard-facts")
@@ -251,7 +251,9 @@ def watchdog(options, live):
                 "watchdog-facts")
         for member in [app, child]:
             times = obs.signals[member.pid]
-            require(cmd.release.accepted/1e9+60 <= times[15] < times[9]
+            require(facts["termResult"] == facts["killResult"] == 0 and
+                    cmd.release.accepted/1e9+60 <= int(facts["term"])/1e9 <= times[15]
+                    < int(facts["kill"])/1e9 <= times[9]
                     <= obs.exit_times[member.pid] <= cmd.release.since/1e9+65, "original-watchdog")
         print(name, result, "no terminal, independent group reap", flush=True)
 
@@ -259,9 +261,11 @@ def watchdog(options, live):
 def controls(root):
     plain = config(root)
     observed = config(root, "probe")
-    for label in [b"mid-header", b"withhold-exit"]:
-        require(label in observed.program.read_bytes() and label not in plain.program.read_bytes(),
-                "observation-build")
+    # The optimizer may inline short literal comparisons. Prove the positive
+    # cases by exercising their actual boundaries with the observation build.
+    require(plain.locks["engine"] != observed.locks["engine"], "observation-build")
+    for label in [b"mid-header", b"withhold-exit", b"WHARFIE_TEST_CONTROL_FD"]:
+        require(label not in plain.program.read_bytes(), "unexpected-control")
     refusal(plain)
     for cut, action in [("abort", "caller"), ("prepared", "guard"), ("prepared", "replace"),
                         ("claimed", "owner"), ("started", "owner"), ("started", "replace"),

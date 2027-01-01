@@ -57,7 +57,7 @@ priv fn activity(options: Launch, scratch: i32, input: i32, output: i32, end: i6
 
 priv fn record(p: Pump, r: Reaps, token: Token, start: [u8], end: i64, cleaned: bool) -> u8 needs { Os } {
     let group = r.timely && confirms(token)
-    let eof = p.eof_at > 0 && p.eof_at < end
+    let eof = r.timely && p.eof_at > 0 && p.eof_at < end
     let eligible = group && cleaned && eof && r.status == 0 && r.adopted == 0 &&
         p.sent == start.len() && p.rejected == 0 && !p.forced && !p.truncated &&
         p.exit_at > 0 && p.exit_at < token.since + EXERCISE &&
@@ -69,7 +69,10 @@ priv fn record(p: Pump, r: Reaps, token: Token, start: [u8], end: i64, cleaned: 
     // This one inode is the original evidence source, even after owner
     // death. Attach the receipt to it without appending to the wire bytes.
     let facts = "{\"pid\":${r.pid},\"status\":${r.status},\"sent\":${p.sent},\"received\":${p.received}"
-    facts.push(",\"released\":${token.since},\"exit\":${p.exit_at},\"eof\":${p.eof_at},\"rejected\":${p.rejected}")
+    // Exact monotonic nanoseconds can exceed the portable safe integer range.
+    facts.push(",\"released\":\"${token.since}\",\"exit\":\"${p.exit_at}\",\"eof\":\"${p.eof_at}\",\"rejected\":\"${p.rejected}\"")
+    facts.push(",\"term\":\"${p.term_at}\",\"termResult\":${p.term_rc},\"kill\":\"${p.kill_at}\",\"killResult\":${p.kill_rc}")
+    facts.push(",\"groupExited\":${r.timely},\"stdoutEnded\":$eof")
     facts.push(",\"adopted\":${r.adopted},\"killed\":${r.killed},\"signalled\":${r.signalled},\"sweep\":${r.extra}")
     facts.push(",\"empty\":${r.complete},\"group\":$group,\"ended\":$eof,\"forced\":${p.forced},\"cleaned\":$cleaned")
     facts.push(",\"truncated\":${p.truncated},\"eligible\":$eligible,\"sha256\":\"$digest\"}")

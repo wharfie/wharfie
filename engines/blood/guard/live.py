@@ -102,7 +102,7 @@ class Release(EntryAudit):
 
     def confirm(self, app, facts):
         require(self.accepted and self.guard == app.parent and self.entered <= self.obs.releases[app.pid]*1e9
-                and facts["released"] == self.since, "release-origin")
+                and int(facts["released"]) == self.since, "release-origin")
 
 
 def launch(t, start, *, audit=None, offer=False, argv=()):

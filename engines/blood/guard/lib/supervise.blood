@@ -15,6 +15,10 @@ priv struct Pump {
     exit_at: i64 = 0
     eof_at: i64 = 0
     rejected: i64 = 0
+    term_at: i64 = 0
+    term_rc: i32 = 0
+    kill_at: i64 = 0
+    kill_rc: i32 = 0
     forced: bool = false
     truncated: bool = false
 }
@@ -23,10 +27,14 @@ priv fn reject(mut p: Pump, now: i64) {
     if p.rejected == 0 { p.rejected = now }
 }
 
-priv fn expired(p: Pump, now: i64, end: i64) -> bool {
-    now < 0 || now >= end || (p.read_end > 0 && now >= p.read_end) ||
-        (p.write_end > 0 && now >= p.write_end) ||
-        (p.terminal_end > 0 && p.exit_at == 0 && now >= p.terminal_end)
+// A delayed observation cannot restart the shutdown window.
+priv fn expire(mut p: Pump, now: i64, end: i64) {
+    let cap = end
+    if p.read_end > 0 && p.read_end < cap { cap = p.read_end }
+    if p.write_end > 0 && p.write_end < cap { cap = p.write_end }
+    if p.terminal_end > 0 && p.exit_at == 0 && p.terminal_end < cap { cap = p.terminal_end }
+    if now < 0 { reject(mut p, now) }
+    if now >= cap { reject(mut p, cap) }
 }
 
 priv fn parse(mut p: Pump, now: i64) fails { stage.Error } {
@@ -57,7 +65,7 @@ priv fn receive(fd: i32, mut p: Pump, end: i64) -> bool needs { Os } {
     let buf = data.slice_mut(0, want)
     let n = Os.read(fd, mut buf)
     let now = Os.now()
-    if expired(p, now, end) { reject(mut p, now) }
+    expire(mut p, now, end)
     if n == -11 || n == -4 { return false }
     if n == 0 {
         p.eof_at = now
@@ -85,10 +93,8 @@ priv fn deliver(fd: i32, start: [u8], limit: u64, token: Token, mut p: Pump) -> 
     if p.write_end == 0 || p.rejected != 0 { return false }
     let now = Os.now()
     let end = token.since + EXERCISE
-    if expired(p, now, end) {
-        reject(mut p, now)
-        return false
-    }
+    expire(mut p, now, end)
+    if p.rejected != 0 { return false }
     if p.sent < limit {
         let n = Os.write(fd, start[p.sent..limit])
         let observed = Os.now()
@@ -98,7 +104,7 @@ priv fn deliver(fd: i32, start: [u8], limit: u64, token: Token, mut p: Pump) -> 
             return false
         }
         p.sent += n.to_u64()
-        if expired(p, observed, end) { reject(mut p, observed) }
+        expire(mut p, observed, end)
         p.write_end = observed + STALL
     }
     if p.sent == limit && p.rejected == 0 {
@@ -115,7 +121,6 @@ priv fn monitor(pid: i32, reader: i32, writer: i32, start: [u8], token: Token, m
     let end = token.since + EXERCISE
     let limit = delivery_size(token, start.len())
     let open = true
-    let term = false
     let shutdown: i64 = 0
     loop {
         let sent = deliver(writer, start, limit, token, mut p)
@@ -126,7 +131,8 @@ priv fn monitor(pid: i32, reader: i32, writer: i32, start: [u8], token: Token, m
         let read = receive(reader, mut p, end)
         let seen = Os.peek(pid, PEEK)
         let now = Os.now()
-        if expired(p, now, end) || (seen < 0 && seen != -4) { reject(mut p, now) }
+        expire(mut p, now, end)
+        if seen < 0 && seen != -4 { reject(mut p, now) }
         if seen == pid {
             p.exit_at = now
             if p.sent != start.len() { reject(mut p, now) }
@@ -142,15 +148,16 @@ priv fn monitor(pid: i32, reader: i32, writer: i32, start: [u8], token: Token, m
                 if seen != pid { p.forced = true }
                 // Only signal a group while its leader PID remains ours.
                 if seen == pid || seen == 0 {
-                    let rc = Os.signal(-pid, 9)
-                    if rc != 0 && rc != -3 { reject(mut p, now) }
+                    p.kill_at = Os.now()
+                    p.kill_rc = Os.signal(-pid, 9)
+                    if p.kill_rc != 0 && p.kill_rc != -3 { reject(mut p, now) }
                 }
                 return shutdown + CLEANUP
             }
-            if !term && now >= shutdown + 200 * MS && seen == 0 {
-                term = true
+            if p.term_at == 0 && now >= shutdown + 200 * MS && seen == 0 {
                 p.forced = true
-                let _ = Os.signal(-pid, 15)
+                p.term_at = Os.now()
+                p.term_rc = Os.signal(-pid, 15)
             }
         }
         if !sent && !read { pause() }
