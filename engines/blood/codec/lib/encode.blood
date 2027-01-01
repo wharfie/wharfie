@@ -1,0 +1,79 @@
+namespace codec
+
+// The wire limit is on input. A compact exponent can grow up to fourfold
+// ("1e15" -> sixteen digits); canonical strings never grow vs JSON input.
+// Also bound work on caller-constructed values, independent of framing.
+pub const MAX_CANONICAL: u64 = 4 * MAX_BYTES
+
+/// Emit compact UTF-8 without a delimiter. Validate constructed values too.
+pub fn canonical(value: Value) -> Vec<u8> fails { Invalid } {
+    let out = std.bytes.Bytes.new()
+    emit(mut out, value, DOCUMENT_DEPTH)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn quote(mut out: std.bytes.Bytes, text: str) fails { Invalid } {
+    let hex = "0123456789abcdef"
+    out.push_byte('"')
+    for i in 0..text.len() {
+        if out.len() >= MAX_CANONICAL { fail Invalid {} }
+        let b = text.byte(i)
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            8 => out.push_str("\\b")
+            9 => out.push_str("\\t")
+            10 => out.push_str("\\n")
+            12 => out.push_str("\\f")
+            13 => out.push_str("\\r")
+            _ => {
+                if b < 32 {
+                    out.push_str("\\u00")
+                    out.push_byte(hex.byte(b.to_u64() / 16))
+                    out.push_byte(hex.byte(b.to_u64() % 16))
+                } else {
+                    out.push_byte(b)
+                }
+            }
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn emit(mut out: std.bytes.Bytes, value: Value, left: u64) fails { Invalid } {
+    if out.len() >= MAX_CANONICAL { fail Invalid {} }
+    match value {
+        .Null => out.push_str("null")
+        .Boolean(b) => out.push_str(if b { "true" } else { "false" })
+        .Number(n) => write_number(mut out, n)?
+        .String(s) => quote(mut out, s)?
+        .Array(items) => {
+            if left == 0 { fail Invalid {} }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                emit(mut out, items[i], left - 1)?
+            }
+            out.push_byte(']')
+        }
+        .Object(fields) => {
+            if left == 0 { fail Invalid {} }
+            let room = MAX_CANONICAL - out.len()
+            for i in 0..fields.len() {
+                // Each member needs at least two quotes, colon and a value.
+                if room < 4 || fields[i].key.len() > room - 4 { fail Invalid {} }
+                room -= fields[i].key.len() + 4
+            }
+            let slots = order(fields)?
+            out.push_byte('{')
+            for i in 0..slots.len() {
+                if i > 0 { out.push_byte(',') }
+                quote(mut out, fields[slots[i]].key)?
+                out.push_byte(':')
+                emit(mut out, fields[slots[i]].value, left - 1)?
+            }
+            out.push_byte('}')
+        }
+    }
+    if out.len() > MAX_CANONICAL { fail Invalid {} }
+}
