@@ -235,8 +235,9 @@ codec, stage, guard, instrumented guard and Go fixtures, and records source
 trees and binary hashes. The 32-file case digest must be
 `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
 The link map must contain the pinned SQLite implementation and guard.
-The workflow builds the private [consumer](probe), [armed variant](armed)
-and [offline reader](offline), then runs:
+The workflow builds the private [consumer](probe), [armed variant](armed),
+[offline reader](offline) and unmodified [admission probe](../ledger/probe),
+then runs:
 
 ```sh
 python3 -I -B -u engines/blood/transitions/trials.py "$RUNNER_TEMP/blood/engine" conformance/v1
@@ -256,6 +257,12 @@ The armed probe checks the original frames and receipt at zero and two
 bytes before settling the incomplete reports as started abandonments.
 Other controls vary each reported digest, terminal, exit and transcript,
 move the start clock behind a late fire, and overflow the original due time.
+
+The two profiles use the same app and revision for the cross-read controls.
+Each publishes and admits into its own root, then spills a second admission
+and dies before commit. On clean and hot roots, `strace` must show only
+read-only identity checks by the other profile, with `WRONG_STORE` and
+unchanged files. The matching reader then recovers the original bytes.
 
 An owner-only `strace` follows the actual nonblocking pipe descriptors,
 SQLite's reserved byte and journal deletions. Require one successful

@@ -16,8 +16,8 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ledger"))
-from trials import (CONTRACT, DB, ENGINE, PIN, await_denial, check_bundle, contents, digest,
-                    directory_lock, encode, go, ids, lock, private)
+from trials import (CONTRACT, DB, ENGINE, PIN, Fixture, await_denial, check_bundle, contents, digest,
+                    directory_lock, encode, go, ids, kill, lock, paused, private, result)
 from holds import fault, instrument
 
 S = 1700000000000
@@ -47,7 +47,7 @@ def sync_parent(path):
 
 
 class Case:
-    def __init__(self, base, variant="handler", engine=ENGINE, path=None, delay=2000):
+    def __init__(self, base, variant="handler", engine=ENGINE, path=None, delay=2000, extra_runtime=()):
         self.base = base
         self.root = private(base / "root")
         self.witness = private(base / "witness")
@@ -62,7 +62,8 @@ class Case:
         spec["engine"] = "blood"
         spec["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = delay
         source = HERE.parent / "guard/fixtures/control.go" if variant in ("logs", "request") else CONTRACT / "driver/witness.go"
-        runtime = [HERE.parent / "ledger/lib", HERE.parent / "guard/lib", HERE / "lib", HERE / "probe"]
+        runtime = [HERE.parent / "ledger/lib", HERE.parent / "guard/lib", HERE / "lib", HERE / "probe",
+                   *extra_runtime]
         if engine.name == "observer":
             runtime.extend([HERE.parent / "guard/observe", HERE / "observe", HERE / "armed"])
         elif engine.name == "instrumented":
@@ -508,6 +509,69 @@ def layout(c):
     for table in admitted | empty:
         assert c.rows(f"SELECT count(*) FROM {table}") == [(int(table in admitted),)]
     assert list(c.root.iterdir()) == [c.db]
+
+
+def wrong_profile(c, standalone, version):
+    # Trace the foreign reader. Only the raw, read-only identity check may
+    # open the main file. Even opening the journal would be too late.
+    before = contents(c.root)
+    if version == 2:
+        argv, env = c.command(c.root, "inspect", arg=S)
+        prefix, tail, found = 2 * 8192, 29 * 8192 - 1, 0
+    else:
+        argv, env = standalone.command(c.root, "inspect")
+        prefix, tail, found = 2 * 4096, 21 * 4096 - 1, 1
+    trace = c.base / "profile.trace"
+    cmd = [shutil.which("strace"), "-qq", "-yy", "-s", "512", "-o", trace,
+           "-e", "trace=openat,openat2,pread64,fcntl", *argv]
+    p = subprocess.run(cmd, env=env, capture_output=True, timeout=LIMIT)
+    if version == 2:
+        checked("inspect", p, p.stdout, p.stderr, "WRONG_STORE")
+    else:
+        result("inspect", p.returncode, p.stdout, p.stderr, "WRONG_STORE")
+    calls = [" ".join(s.split()) for s in trace.read_text().splitlines() if str(c.root) in s]
+    trace.unlink()
+    [opened] = [s for s in calls if s.startswith("open") and f"<{c.db}>" in s]
+    assert "O_RDONLY" in opened and "openat2(" in opened
+    assert not any("F_SETLK" in s or "-journal" in s or "O_RDWR" in s for s in calls)
+    first, last = [s for s in calls if s.startswith("pread64(") and f"<{c.db}>" in s]
+    assert first.endswith(f"{prefix}, 0) = {prefix}") and last.endswith(f"1, {tail}) = {found}")
+    assert before == contents(c.root)
+
+
+def cross_profile(base, version):
+    # Pin the union of sources for this pair. Each executable has its own
+    # measured payload, with identical application and revision identities.
+    c = Case(base, extra_runtime=(HERE.parent / "ledger/probe", HERE.parent / "ledger/workspace.blood"))
+    standalone = Fixture(private(base / "standalone"), engine=ENGINE.with_name("admission"))
+    standalone.d = dict(c.spec, payloads=standalone.d["payloads"])
+    standalone.pin(encode(standalone.d).encode())
+    assert ids(standalone.d) == ids(c.spec) and standalone.d["payloads"] != c.spec["payloads"]
+    if version == 2:
+        standalone.start(c.root, str(c.path))
+        writer = paused(standalone, c.root, "before-commit", "before-commit", name="peer", epoch=2)
+        pages, size = 21, 4096
+    else:
+        assert c.admit() == "false READY"
+        writer = c.stopped("spill", S)
+        pages, size = 29, 8192
+    original = c.db.read_bytes()
+    assert len(original) == pages * size and c.rows("PRAGMA page_size") == [(size,)]
+    assert c.rows("PRAGMA user_version") == [(version,)]
+    assert c.rows("SELECT * FROM binding") == [("blood", *ids(c.spec)[:2], f"blood.m1.{version}", "READY")]
+    wrong_profile(c, standalone, version)
+    with writer as p:
+        kill(p)
+    journal = c.root / (DB + "-journal")
+    assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7") and c.db.read_bytes() != original
+    wrong_profile(c, standalone, version)
+    # The rightful reader must still recover the exact original admission.
+    if version == 2:
+        standalone.receipt(standalone.call(c.root, "inspect"))
+    else:
+        assert c.call("inspect") == "READY 1 IDLE 1"
+    assert not journal.exists() and c.db.read_bytes() == original
+    assert c.rows("SELECT name FROM receipts") == [("check",)]
 
 
 def handoff(c):
@@ -1132,6 +1196,10 @@ if __name__ == "__main__":
                 outcome = "lost reply" if lost else "hidden rollback"
                 exercise(f"{mode} after reacquisition: {outcome}", drain_race, mode, lost, engine=wrapped)
     exercise("m1.3 initial layout and admission counts", layout)
+    for version in (2, 3):
+        with TemporaryDirectory() as directory:
+            cross_profile(Path(directory), version)
+        print(f"passed: reject clean and hot blood.m1.{version} before recovery by blood.m1.{5-version}")
     exercise("timer replay savepoint and refused overlapping calls", handoff)
     exercise("two starts on one connection with separate one-use permissions", retained)
     for mode in ("claimed", "started", "reported", "eligible", "reader"):

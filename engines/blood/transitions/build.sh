@@ -53,3 +53,14 @@ git archive HEAD:engines/blood/transitions/armed | tar -x -C "$root/armed/probe"
 cd "$root/armed/probe"
 bash "$tools/build.sh" "$root" controls.main "$root/observer"
 sha256sum "$root/observer"
+
+# Separate dispatch-disabled probe for cross-profile recovery controls.
+# Start from the original #526 workspace, with no execution overlay.
+cd "$source_root"
+mkdir "$root/standalone"
+git archive HEAD:engines/blood/ledger workspace.blood lib probe sentinel | tar -x -C "$root/standalone"
+cp -R "$unit"/{codec,stage} "$root/standalone/"
+cp "$unit"/lib/sqlite3.{c,h} "$root/standalone/lib/"
+cd "$root/standalone/probe"
+bash "$tools/build.sh" "$root" admission.main "$root/admission"
+sha256sum "$root/admission"

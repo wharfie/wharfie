@@ -46,7 +46,7 @@ jobs:
       - name: Verify pinned source and linker
         run: |
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
-          git ls-tree HEAD engines/blood/{codec,stage,ledger,guard,transitions}/lib experiments/blood-runtime/toolchain
+          git ls-tree HEAD engines/blood/{codec,stage,ledger,guard,transitions}/lib engines/blood/ledger/probe experiments/blood-runtime/toolchain
           echo "source=$HEAD_SHA runner=$ImageVersion"
           test "$(git rev-parse HEAD:experiments/blood-runtime/toolchain)" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$(git rev-parse HEAD:engines/blood/codec/lib)" = cec2615884e20bc58e9066a48e589bec00a8219d
@@ -59,7 +59,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends lld-18 strace
           fi
-      - name: Link private Blood consumer and pinned SQLite
+      - name: Link execution and standalone admission probes with pinned SQLite
         run: bash engines/blood/transitions/build.sh "$RUNNER_TEMP/blood"
       - name: Stage the locked witness and separate failure controls
         run: |
