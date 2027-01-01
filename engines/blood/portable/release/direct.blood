@@ -11,6 +11,6 @@ priv fn timer_decision(mut c: Control, work: ledger.Work, epoch: i64, now: i64, 
 priv fn before_settle(mut c: Control, store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report) fails { stage.Error } {}
 priv fn capture_wait(mut c: Control, ticket: ledger.Ticket, mut h: guard.Handle) fails { stage.Error } {}
 
-priv fn dispatch(mut c: Control, store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, mut h: guard.Handle) -> bool needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error } {
+priv fn dispatch(mut c: Control, store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, mut h: guard.Handle) -> bool needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error, stage.Error } {
     ledger.launch(store, app, ticket, mut h)?
 }
