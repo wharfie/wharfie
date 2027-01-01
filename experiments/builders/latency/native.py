@@ -74,7 +74,7 @@ def exportable(trial):
                 if trace.get('diagnosticDigest') is not None:
                     digest(trace['diagnosticDigest'])
             for name, _, _ in trace['spans']:
-                require(name in ('capture', 'stage', 'submit', 'inspect', 'ssh_spawn', 'auth_greeting',
+                require(name in ('approval', 'capture', 'stage', 'submit', 'inspect', 'ssh_spawn', 'auth_greeting',
                                  'verify_greeting', 'packet', 'transfer', 'ack', 'reply', 'ssh_exit',
                                  'validate', 'remember', 'diagnostic', 'poll_delay', 'delivery'),
                         'unknown client timing label')
@@ -229,7 +229,19 @@ def client_times(edit, plan, native, spans):
             return union(s for label in labels for s in spans[label])
         return None
 
-    result = dict(checkUs=native['elapsedUs'], captureStageUs=duration('capture', 'stage'),
+    # An implicit approval can have the preview's digest when both commands
+    # start in the same Unix second. Require the actual saved-plan read.
+    approvals, captures, stages = (spans.get(k, []) for k in ('approval', 'capture', 'stage'))
+    require(len(approvals) <= 1 and len(stages) <= 1, 'repeated approval or staging')
+    if approvals and captures:
+        require(approvals[0][1] <= captures[0][0], 'late approval read')
+    staged = bool(stages) and len(captures) >= 2
+    if staged:
+        require(captures[0][1] <= stages[0][0] <= captures[1][0]
+                and captures[1][1] <= stages[0][1] <= spans['submit'][0][0],
+                'missing recapture during staging')
+    result = dict(checkUs=native['elapsedUs'], approvalUs=duration('approval'),
+                  captureStageUs=duration('capture', 'stage') if staged else None,
                   submitUs=duration('submit'), inspectUs=duration('inspect'),
                   sshSpawnUs=duration('ssh_spawn'), greetingValidationUs=duration('verify_greeting'),
                   packetUs=duration('packet'), transferUs=duration('transfer'),
@@ -295,9 +307,13 @@ def sample(edit, mode, header):
     # The dispatcher waits for a permit, runs plan, then launches check.
     # Each native invocation has its own elapsed-time origin.
     prefix = queue or 0
+    measured_plan = None
     if plan is not None:
         captures = intervals(plan, 'plan', edit)
-        require(not plan['truncated'] and captures.get('capture'), 'missing plan capture')
+        reads = captures.get('capture', [])
+        if not plan['truncated'] and len(reads) == 2:
+            require(reads[0][1] <= reads[1][0], 'overlapping plan captures')
+            measured_plan = plan
         prefix += plan['elapsedUs']
         require(elapsed is None or prefix < elapsed, 'missing time after plan')
     if native is not None:
@@ -315,7 +331,7 @@ def sample(edit, mode, header):
             metrics['pollDelayUs'] = union(spans.get('poll_delay', []))
             metrics['sshUs'] = union(calls)
             metrics['authGreetingUs'] = union(spans['auth_greeting'])
-            metrics.update(client_times(edit, plan, native, spans))
+            metrics.update(client_times(edit, measured_plan, native, spans))
             if broken:
                 emitted, flushed = spans['diagnostic'][0]
                 following = spans['inspect'][1:] + spans['delivery']
@@ -328,7 +344,10 @@ def sample(edit, mode, header):
                 feedback_budget = observed - calls[0][0]
         metrics['inspections'] = integer(native['inspections'], True)
         metrics['transferBytes'] = integer(native['sentBytes'], True) + integer(native['receivedBytes'], True)
-        if plan and all(t.get('cpuUs') is not None for t in (native, plan)):
+        if plan and all(t.get(k) is not None for t in (native, plan)
+                        for k in ('cpuUs', 'childCpuUs', 'maxRssBytes')):
+            require(all(integer(t['childCpuUs']) <= integer(t['cpuUs'], True) for t in (native, plan)),
+                    'child CPU exceeds native total')
             metrics['nativeCpuUs'] = integer(native['cpuUs'], True) + integer(plan['cpuUs'], True)
             if 'cpuUs' in metrics:
                 require(metrics['cpuUs'] >= metrics['nativeCpuUs'], 'laptop CPU excludes native work')
@@ -413,7 +432,7 @@ def summarize(cells):
     fields = ('diagnosticUs', 'completionUs', 'queueUs', 'workerQueueUs', 'orchestrationUs',
               'cargoUs', 'dependenciesUs', 'createUs', 'cleanupUs', 'admissionUs', 'sshUs',
               'authGreetingUs', 'pollDelayUs', 'inspections', 'transferBytes', 'cpuUs',
-              'nativeCpuUs', 'maxRssBytes', 'planUs', 'checkUs', 'outsideNativeUs', 'captureStageUs',
+              'nativeCpuUs', 'maxRssBytes', 'planUs', 'checkUs', 'outsideNativeUs', 'approvalUs', 'captureStageUs',
               'submitUs', 'inspectUs', 'sshSpawnUs', 'greetingValidationUs', 'packetUs', 'transferUs',
               'ackUs', 'inspectionReplyUs', 'sshExitUs', 'validationUs', 'reconciliationUs', 'deliveryUs',
               'sentBytes', 'receivedBytes', 'nativeDiagnosticUs', 'serviceUs', 'outsideServiceUs',

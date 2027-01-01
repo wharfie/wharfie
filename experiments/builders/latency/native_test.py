@@ -45,7 +45,7 @@ def trial(mode):
             elapsed = 10_000_000 if i >= 2 else 20_000_000
             code = 2 if broken else 0
             check_us = elapsed - 10_000
-            spans = [['capture', 0, 1], ['capture', 2, 3], ['stage', 1, 4],
+            spans = [['approval', 0, 0], ['capture', 0, 1], ['capture', 2, 3], ['stage', 1, 4],
                      ['submit', 4, 24], ['ssh_spawn', 4, 5], ['auth_greeting', 5, 7],
                      ['verify_greeting', 7, 8], ['packet', 8, 10], ['transfer', 10, 13],
                      ['ack', 13, 16], ['ssh_exit', 16, 22], ['validate', 22, 24],
@@ -67,7 +67,7 @@ def trial(mode):
             client = dict(**trace, **ids, **attrs, operation='check', exitCode=code, elapsedUs=check_us,
                           receiptDigest=n.sha(n.encode_sorted(receipt)), loopback=False,
                           diagnosticDigest=DIAGNOSTIC if broken else None, spans=spans,
-                          sentBytes=123, receivedBytes=234, inspections=2 if broken else 1)
+                          sentBytes=123, receivedBytes=234, childCpuUs=2, inspections=2 if broken else 1)
             worker = dict(kind='wharfie.builder.worker-timing', schemaVersion=1, **ids,
                           boot='00000000-0000-0000-0000-000000000001')
             admit = dict(**worker, operation='admit', pointsUs=dict(admit=0, validated=1, reserved=2, admitted=4))
@@ -85,7 +85,7 @@ def trial(mode):
                                         cpuUs=10, maxRssBytes=100, check=receipt, certified=True, stale=False,
                                         outcome='compile-error' if broken else 'success', state='complete',
                                         releases=1, exitCode=code, native=client,
-                                        plan=dict(**trace, operation='plan', sourceDigest=source, elapsedUs=2000,
+                                        plan=dict(**trace, operation='plan', sourceDigest=source, elapsedUs=2000, childCpuUs=0,
                                                   spans=[['capture', 1, 10], ['capture', 20, 30]],
                                                   requestDigest=ids['requestDigest']),
                                         admit=admit, execute=execution))
@@ -175,6 +175,20 @@ class RegisteredTrials(unittest.TestCase):
             self.report()
         trace['spans'].append(replies[0])
         with self.assertRaisesRegex(ValueError, 'exchange timing'):
+            self.report()
+
+    def test_coincident_digest_or_partial_capture_is_not_a_measured_approval(self):
+        row = self.cold['edits'][4]
+        for op, label in [('native', 'approval'), ('native', 'capture'), ('plan', 'capture')]:
+            trace = row[op]
+            spans = list(trace['spans'])
+            spans.remove(next(span for span in spans if span[0] == label))
+            with self.subTest(op=op, label=label), patch.dict(trace, spans=spans):
+                self.assertEqual(self.report()['qualification'], 'pending')
+        del row['native']['childCpuUs']
+        self.assertEqual(self.report()['qualification'], 'pending')
+        row['native']['childCpuUs'] = row['native']['cpuUs'] + 1
+        with self.assertRaisesRegex(ValueError, 'child CPU'):
             self.report()
 
     def test_worker_diagnostic_must_fit_before_the_observing_inspection_returns(self):

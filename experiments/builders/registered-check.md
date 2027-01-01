@@ -80,7 +80,9 @@ data including LF, not SSH framing. `auth_greeting` includes authentication
 and forced-command startup through reading the greeting; `verify_greeting`
 checks it. `transfer` ends at pipe close, so remote transport can overlap
 `ack`. `submit` and `inspect` enclose their components; `stage` includes
-recapture. Use interval unions, never sum nested spans.
+recapture. `approval` measures reading the saved `--plan` approval; a
+direct check omits it even if it computed the same digest in the same
+second. Use interval unions, never sum nested spans.
 
 On Linux create a builder-owned `0700` directory `timing` under the original
 service root to opt in separately. Collect `ATTEMPT-{admit,execute}.json`

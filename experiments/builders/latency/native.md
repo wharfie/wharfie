@@ -138,8 +138,10 @@ python3 -B "$n" report "$PRIVATE/cold.bound" "$PRIVATE/seeded.bound"
 ## Read the report
 
 `wharfie.builder.native-report` separates initial and warm nearest-rank
-p50/p90. Diagnostics use only broken edits. Native `captureStageUs` is the
-union of capture and staging, including recapture. `submitUs` and `inspectUs`
+p50/p90. Diagnostics use only broken edits. Require both plan captures,
+the check's explicit `--plan` read (`approvalUs`), initial capture and
+recapture inside staging, and native resource counters including child CPU.
+Native `captureStageUs` is the union of capture and staging. `submitUs` and `inspectUs`
 contain SSH startup, authentication through greeting, packet, transfer,
 acknowledgement or reply, exit and validation. The reply can overlap most
 of the worker's execution. Each complete exchange must include its own

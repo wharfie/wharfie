@@ -75,6 +75,7 @@ fn recorded_pre_transfer_failure_is_unresolved_and_never_reauthorizes_send() {
         assert_eq!(trace["requestDigest"], events[0]["digest"]);
         assert_eq!(trace["exitCode"], 3);
         assert_eq!(trace["sentBytes"], 0);
+        assert!(!trace["spans"].as_array().unwrap().iter().any(|s| s[0] == "approval"));
         assert!(!trace.to_string().contains("unsafe"));
         assert!(events[1].get("spans").is_none());
     }
@@ -104,6 +105,20 @@ fn plan_timing_is_private_opt_in_and_bound_to_the_approval() {
     assert!(plan["localExclusions"].to_string().contains("private-name"));
     assert!(!trace.to_string().contains("private-name"));
     assert!(plan.get("spans").is_none());
+
+    // A direct check in the same second can compute the very same digest.
+    // Only --plan actually reads and verifies the persisted approval.
+    let home = f.temp.path().join("unsafe%home");
+    fs::create_dir(&home).unwrap();
+    fs::rename(&f.state, home.join(".wharfie-builder")).unwrap();
+    let out = f.command(&["ssh", "check", "--host", "review", "--submission", "bound",
+                          "--plan", digest, "--json"])
+        .env("HOME", &home).env("WHARFIE_BUILDER_TIMING", "1").output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let path = home.join(".wharfie-builder/ssh-v1/job-bound/timing-check.json");
+    let trace: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(trace["planDigest"], digest);
+    assert_eq!(trace["spans"][0][0], "approval");
 }
 
 #[test]

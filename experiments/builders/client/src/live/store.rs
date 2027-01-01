@@ -422,10 +422,13 @@ pub fn prepare(
 ) -> Result<(Job, bool)> {
     identifier(id)?;
     let expires = if let Some(hash) = approved {
+        let start = std::time::Instant::now();
         ensure!(valid_digest(hash), "invalid approval digest");
         let saved = read(&state.join(format!("plan-{hash}"))).context("missing SSH approval")?;
         ensure!(digest(&saved) == hash, "damaged approval");
-        canonical::<Approval>(&saved)?.expires
+        let expires = canonical::<Approval>(&saved)?.expires;
+        timing::span("approval", start);
+        expires
     } else {
         now()? + 600
     };
