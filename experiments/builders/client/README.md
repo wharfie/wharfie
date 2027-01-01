@@ -154,10 +154,11 @@ to 256 KiB including LF. The client requires EOF and successful SSH exit.
 Probe has 15 seconds; exchanges have up to 120 seconds each within a check
 wait budget of `max_seconds + 120` seconds. Polling starts immediately
 after admission. Protocol 1 waits half a second between inspections.
-Registered hosts can hold an inspection up to four seconds while queued
-or claimed with no diagnostic. They sample every 50 ms outside any open
-transaction, returning on diagnostics, stop or settlement. Cancellation
-uses a separate immediate exchange. The v2 client skips the half-second
+Registered hosts budget four seconds for a quiet inspection while queued
+or claimed. Each sample uses a fresh read transaction, closed before the
+next sleep of at most 50 ms. Diagnostics, stop or settlement end the wait.
+Database contention and transport can add time. Cancellation uses a
+separate exchange without polling. The v2 client skips the half-second
 delay after a long poll or new diagnostic. Older peers need no wire change.
 
 ## Recover or cancel

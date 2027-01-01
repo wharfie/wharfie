@@ -795,6 +795,30 @@ class RegisteredCheck(unittest.TestCase):
         self.assertEqual(greeting, self.service.status())
         return result
 
+    def test_only_registered_inspection_spends_the_quiet_wait_budget(self):
+        queued = self.service.admit(self.packet())
+        legacy = self.config.copy()
+        del legacy['project']
+        old = self.start('legacy', legacy)
+        other = old.ledger.reserve(decode(self.packet())['receipt'], self.expires)
+
+        def advance(delay):
+            self.assertFalse(self.service.db.in_transaction)
+            self.assertGreater(delay, 0)
+            self.assertLessEqual(delay, .05)
+            clock.return_value += delay
+            self.assertLessEqual(clock.return_value, 4)
+
+        with patch('supervisor.time.monotonic', return_value=0.0) as clock, \
+                patch('supervisor.time.sleep', side_effect=advance) as sleep:
+            self.assertEqual(self.control(queued, 'inspect'), dict(queued, diagnostics=[]))
+            self.assertEqual(clock.return_value, 4)
+            sleep.reset_mock()
+            self.assertEqual(self.control(queued, 'cancel')['state'], 'cancelled')
+            self.service = old
+            self.assertEqual(self.control(other, 'inspect'), dict(other, diagnostics=[]))
+            sleep.assert_not_called()
+
     def test_strict_service_identity_and_no_downgrade(self):
         invalid = [dict(project=p) for p in (None, {}, dict(self.project, extra=1),
                    dict(self.project, package='other'), dict(self.project, bin='count-words'),
