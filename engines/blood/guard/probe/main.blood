@@ -35,6 +35,10 @@ priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio } fai
         let r = report.owner
         std.sys.Stdio.write_out("${r.status} ${r.adopted} ${r.killed} ${r.signalled} ${r.complete} ${r.timely} ${r.secondary} ${r.fallback} ${r.extra}\n")?
         if report.verified is .None { return 10 }
+        if trial == "logs" {
+            let proof = report.verified ?? return 10
+            std.sys.Stdio.write_out("${report.bytes.len()} ${codec.sha256_hex(report.bytes)} ${proof.frames_digest}\n")?
+        }
         if trial == "capture" {
             let copy = guard.capture(mut h)?
             if !(try guard.capture(mut h)).is_err() { return 15 }

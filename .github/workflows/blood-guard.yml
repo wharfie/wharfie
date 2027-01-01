@@ -86,6 +86,14 @@ jobs:
           python3 -I -B engines/blood/guard/live.py "$RUNNER_TEMP/blood"
       - name: Observe abort, immutable launch, owner death and capture
         run: python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood"
+      - name: Check held-open refusal, stalled pipes and full-size logs
+        run: |
+          for variant in request terminal logs; do
+            go build -trimpath -buildvcs=false -ldflags "-X main.variant=$variant" \
+              -o "$RUNNER_TEMP/blood/$variant" engines/blood/guard/fixtures/control.go
+            sha256sum "$RUNNER_TEMP/blood/$variant"
+          done
+          python3 -I -B engines/blood/guard/limits.py "$RUNNER_TEMP/blood"
       - name: Observe original 60 + 5 second bounds with live and dead owners
         run: |
           python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood" live
