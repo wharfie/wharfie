@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
+source "$here/lock.sh"
 root=${1:?pass a new absolute installation directory}
 export LC_ALL=C
 /usr/bin/time -f 'install: %e s, peak %M KiB' bash "$here/install.sh" "$root"
@@ -42,5 +43,5 @@ gcc=$(dpkg-query -S "$crt" | cut -d: -f1)
   cat verified
   dpkg-query -W -f='${binary:Package}=${Version}\n' libc6 libc6-dev libgcc-s1 "$gcc"
   sha256sum "$crt" /lib/x86_64-linux-gnu/libc.so.6 /lib64/ld-linux-x86-64.so.2
-  sha256sum smoke/*.blood probe
+  sha256sum blood.tar.gz smoke/*.blood probe
 } | tee digests

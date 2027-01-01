@@ -10,7 +10,7 @@ cd "${1:?pass a verified installation directory}"
 # image, PATH tools, system SQLite or checkout. The only addition is the ELF.
 mkdir -p image/lib64 image/lib/x86_64-linux-gnu data
 cp -L /lib64/ld-linux-x86-64.so.2 image/lib64/
-cp -L /lib/x86_64-linux-gnu/{libc,libm}.so.6 image/lib/x86_64-linux-gnu/
+cp -L /lib/x86_64-linux-gnu/libc.so.6 image/lib/x86_64-linux-gnu/
 cp host image/probe
 find image -type f -exec sha256sum {} +
 image=$(tar -C image -cf - . | docker import -)

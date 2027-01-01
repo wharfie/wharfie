@@ -50,10 +50,10 @@ def line(proc, deadline):
 
 def reap(proc, code):
     assert proc.wait(timeout=2) == code, (proc.args, proc.returncode)
-    assert proc.communicate() == (b"", b""), proc.args
+    assert proc.communicate(timeout=1) == (b"", b""), proc.args
 
 
-def race(folder, cut):
+def race(folder, cut, index):
     db = folder / "probe.db"
     journal = folder / "probe.db-journal"
     original = db.read_bytes()
@@ -74,7 +74,7 @@ def race(folder, cut):
         for proc in children.values():
             proc.stdin.write(b"G")
         replies = {actor: line(p, start + 4) for actor, p in children.items()}
-        print("both ready 1:7 ->", replies, flush=True)
+        print(f"{cut} {index}: both ready 1:7 -> {replies}", flush=True)
         winners = [actor for actor, msg in replies.items() if msg == f"{cut} {actor}"]
         assert len(winners) == 1, replies
         winner, = winners
@@ -113,7 +113,7 @@ def trial(folder, cut, index):
     assert not list(folder.iterdir())
     command(folder, "init", SETTINGS)
     command(folder, "read", prefix())
-    winner = race(folder, cut)
+    winner = race(folder, cut, index)
     expected = prefix(winner if cut == "after" else None)
     # A fresh writable connection is required to recover a hot journal.
     command(folder, "recover", expected)

@@ -56,6 +56,7 @@ priv fn reject_stale(db: Db) needs { Sql } fails { Failure } {
 priv fn report(db: Db) needs { Sql, std.sys.Stdio } fails { Failure, std.sys.IoError } {
     assert text(db, c"PRAGMA integrity_check")? == "ok"
     let s = prepare(db, c"SELECT 1,slot,epoch,owner FROM authority UNION ALL SELECT 2,epoch,epoch,owner FROM history UNION ALL SELECT 3,slot,epoch,owner FROM cursor ORDER BY 1,2")?
+    defer { assert Sql.finish(s) == OK }
     let rc = Sql.step(s)
     while rc == ROW {
         for i in 0..4 { assert Sql.kind(s, i.to_i32()) == 1 }
@@ -63,7 +64,7 @@ priv fn report(db: Db) needs { Sql, std.sys.Stdio } fails { Failure, std.sys.IoE
         std.sys.Stdio.write_out(line)?
         rc = Sql.step(s)
     }
-    assert rc == DONE && Sql.finish(s) == OK
+    assert rc == DONE
 }
 
 // A one-byte rendezvous, never a timing guess. At a cut the test driver
@@ -78,7 +79,12 @@ priv fn gate(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 priv fn race(db: Db, actor: i64, before: bool) needs { Sql, std.sys.Stdio, std.sys.Clock } fails { Failure, std.sys.IoError } {
     let (epoch, owner) = observe(db)?
     let begin = prepare(db, c"BEGIN IMMEDIATE")?
-    gate("ready $actor $epoch $owner")?
+    try { gate("ready $actor $epoch $owner")? } catch {
+        e => {
+            assert Sql.finish(begin) == OK
+            fail e
+        }
+    }
     let start = std.sys.Clock.now()
     let rc = complete(begin)
     let elapsed = std.sys.Clock.now() - start

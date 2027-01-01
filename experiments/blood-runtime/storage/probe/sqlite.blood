@@ -88,11 +88,12 @@ priv fn scalar(db: Db, sql: std.ffi.CStr) -> i64 needs { Sql } fails { Failure }
 
 priv fn text(db: Db, sql: std.ffi.CStr) -> str needs { Sql } fails { Failure } {
     let s = prepare(db, sql)?
+    defer { assert Sql.finish(s) == OK }
     assert Sql.step(s) == ROW
     assert Sql.kind(s, 0) == 3
     let p = Sql.text(s, 0) ?? fail Failure { op: "null text", code: Sql.error(db) }
     let value = p.to_str() ?? fail Failure { op: "invalid text", code: -1 }
-    assert complete(s) == DONE
+    assert Sql.step(s) == DONE
     value
 }
 

@@ -8,8 +8,8 @@ trace=$exe.trace
 link=$trace/link.args
 grep -vE '\.o"?$' "$link"
 test -s "$trace/link.map"
-for flag in --gc-sections --build-id=none relro now -lm -ldl -lpthread; do
-  grep -Fxq -- "$flag" "$link"
+for flag in --gc-sections --build-id=none relro now nopack-relative-relocs --as-needed -lm -ldl -lpthread; do
+  grep -Fxq -- "$flag" "$link" || { echo "Missing LLD flag $flag" >&2; exit 1; }
 done
 objects=0
 for args in "$trace"/argv.*; do
@@ -18,8 +18,12 @@ for args in "$trace"/argv.*; do
       tr '\n' ' ' <"$args"
       echo
     fi
-    [[ $(grep '^-march=' "$args") == "-march=$cpu" ]]
-    grep -Fxq -- '--target=x86_64-unknown-linux-gnu' "$args"
+    if [[ $(grep '^-march=' "$args") != "-march=$cpu" ]] ||
+      ! grep -Fxq -- '--target=x86_64-unknown-linux-gnu' "$args"; then
+      echo 'Unexpected Clang CPU or target' >&2
+      cat "$args" >&2
+      exit 1
+    fi
     objects=$((objects + 1))
   fi
 done

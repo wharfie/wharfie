@@ -45,6 +45,16 @@ priv fn bindings() needs { Sql, std.sys.Clock, std.sys.Stdio } fails { Failure, 
     assert out[0] == 65 && out[1] == 0 && out[63] == 255
     for i in 2..63 { assert out[i] == 65 }
 
+    assert scalar(db, c"SELECT sqlite_compileoption_used('OMIT_LOAD_EXTENSION')")? == 1
+    assert scalar(db, c"SELECT sqlite_compileoption_used('THREADSAFE=1')")? == 1
+    // An otherwise exact predecessor cannot authorize a wrapping epoch.
+    seed(db)?
+    exec(db, c"UPDATE authority SET epoch=9223372036854775807")?
+    exec(db, c"BEGIN IMMEDIATE")?
+    assert !advance(db, std.i64.MAX, 7, 11)?
+    assert scalar(db, c"SELECT epoch FROM authority")? == std.i64.MAX
+    assert scalar(db, c"SELECT count(*) FROM history")? == 1
+
     let version = Sql.version().to_str() ?? fail Failure { op: "version", code: -1 }
     let source = Sql.source().to_str() ?? fail Failure { op: "source", code: -1 }
     let wall = std.sys.Clock.wall().ns
