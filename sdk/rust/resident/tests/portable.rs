@@ -462,6 +462,7 @@ fn only_the_mapper_owns_the_opaque_suffix() -> Result<()> {
 }
 
 fn require_consent(t: &Trial, root: &Path) -> Result<()> {
+    let before = t.read(root)?;
     for flags in [
         vec![],
         vec![CONFIRM, CONFIRM],
@@ -470,7 +471,9 @@ fn require_consent(t: &Trial, root: &Path) -> Result<()> {
         vec!["--", CONFIRM],
     ] {
         let mut cmd = t.engine(root, &["output", "--name", "run"]);
-        refused(cmd.args(flags).arg("--json").env_clear(), 2, "CONSENT")?;
+        refused(cmd.args(flags).arg("--json"), 2, "CONSENT")?;
+        refused(cmd.env_clear(), 2, "CONSENT")?;
+        ensure!(t.read(root)? == before);
     }
     Ok(())
 }
