@@ -119,6 +119,10 @@ def _record(raw):
 
 def _timing(root, candidate, platform):
     timing = _record(read_input(root / "timing.json", 64 << 10))
+    return _check_timing(timing, candidate, platform)
+
+
+def _check_timing(timing, candidate, platform):
     fields(timing, ("schemaVersion", "candidateSha", "platform", "go", "sha256", "coldNs", "warmNs"))
     require(matches(candidate, "[0-9a-f]{40}") and timing["candidateSha"] == candidate
             and timing["platform"] == platform == "linux-glibc-x64"
@@ -194,6 +198,24 @@ def _tools(tools, timing):
     _digests([tools["rust"][k] for k in (*go, *rust)])
     _rust(tools["rust"])
     _blood(tools["blood"])
+
+
+def check_records(index, candidate, timing, tools):
+    """Check the successful builder's sealed records again in the aggregation job."""
+    _check_timing(_record(encode(timing)), candidate, index["platform"])
+    hashes = timing["sha256"]
+    expected = {FIXTURE, *(f"handlers/{p['stagedVariant']}" for p in index["partitions"])}
+    expected.update(f"{engine}/{file}" for engine in ENGINES for file in (*PROGRAMS, *RECORDS))
+    fields(hashes, expected)
+    _digests(hashes.values())
+    fields(tools, ENGINES)
+    for engine in ENGINES:
+        raw = encode(tools[engine])
+        _record(raw)
+        require(sha(raw) == hashes[f"{engine}/toolchain.json"], "toolchain-digest")
+    _tools(tools, timing)
+    for name, sources in SOURCES.items():
+        require(hashes[name] == sha(_manifest(sources)), "build-source-lock")
 
 
 def verify(root: Path, candidate: str, mode: str) -> tuple[

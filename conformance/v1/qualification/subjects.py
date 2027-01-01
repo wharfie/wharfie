@@ -164,6 +164,53 @@ def _separate(index, builds, tools, pins, docs, peers):
         *auxiliary, *toolchains)
 
 
+def _identify(index, images, toolchains, pins, go):
+    docs = _templates(index["partitions"], pins, go)
+    peers = _peers(index["controls"], docs)
+    _separate(index, images, toolchains, pins, docs, peers)
+    stages = []
+    engine = {key: {} for key in BUILDS}
+    for part in index["partitions"]:
+        name = part["file"]
+        records = []
+        for key, build in images.items():
+            subject, rev = build.identify(docs[name], build.engine)
+            engine[key][name] = subject
+            records.append(dict(engine=build.engine, buildKind=build.kind, revisionId=rev,
+                                artifactSha256=build.payloads["engine"]["sha256"],
+                                toolchainSha256=toolchains[key]))
+        stages.append(dict(file=name, stagedVariant=part["stagedVariant"],
+                           delayMs=part["delayMs"], builds=records))
+    digests = {k: v["sha256"] for k, v in pins["variants"].items()}
+    return Subjects(digests, stages, engine, peers, pins)
+
+
+def restore(index, timing, pins, payloads):
+    """Recompute primary revisions and peer identities from sealed build measurements."""
+    hashes = timing["sha256"]
+    fields(pins, ("witness", "variants", "changedHandler"))
+    fields(pins["variants"], {p["stagedVariant"] for p in index["partitions"]})
+    require(pins["witness"] == _payload(SUITE / "driver/witness.go"), "source-witness")
+    for name, record in pins["variants"].items():
+        require(lock(record)["sha256"] == hashes["handlers/" + name], "source-handler")
+    require(lock(pins["changedHandler"])["bytes"] == pins["variants"]["ordinary"]["bytes"] + 1,
+            "source-substitution")
+    fields(payloads, {f"{engine}-{kind}" for engine, kind in BUILDS})
+    images, tools = {}, {}
+    for engine, kind in BUILDS:
+        roles = payloads[f"{engine}-{kind}"]
+        expected = {"engine": kind, "reader": "reader"}
+        if kind == "test":
+            expected.update(verifier="verifier", probe="probe")
+        fields(roles, expected)
+        for role, filename in expected.items():
+            require(lock(roles[role])["sha256"] == hashes[f"{engine}/{filename}"], "source-payload")
+        images[engine, kind] = _Build(engine, kind, roles, hashes[f"{engine}/runtime.lock"],
+                                      hashes[f"{engine}/loader.lock"])
+        tools[engine, kind] = hashes[f"{engine}/toolchain.json"]
+    return _identify(index, images, tools, pins, timing["go"])
+
+
 def measure(index, builds, toolchains, handlers, go):
     """Return trusted batch and report inputs. Keep the checkout and builds immutable."""
     try:
@@ -176,25 +223,8 @@ def measure(index, builds, toolchains, handlers, go):
         require(matches(go, r"go1\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
                 and all(matches(t, "[0-9a-f]{64}") for t in toolchains.values()), "subject-tools")
         pins = _pins(handlers)
-        docs = _templates(parts, pins, go)
         promotion = reviewed["mode"] == "promotion"
         images = {key: _build(*key, builds[key], handlers["ordinary"], go, promotion) for key in BUILDS}
-        peers = _peers(reviewed["controls"], docs)
-        _separate(reviewed, images, toolchains, pins, docs, peers)
-        stages = []
-        engine = {key: {} for key in BUILDS}
-        for part in parts:
-            name = part["file"]
-            records = []
-            for key, build in images.items():
-                subject, rev = build.identify(docs[name], build.engine)
-                engine[key][name] = subject
-                records.append(dict(engine=build.engine, buildKind=build.kind, revisionId=rev,
-                                    artifactSha256=build.payloads["engine"]["sha256"],
-                                    toolchainSha256=toolchains[key]))
-            stages.append(dict(file=name, stagedVariant=part["stagedVariant"],
-                               delayMs=part["delayMs"], builds=records))
-        digests = {k: v["sha256"] for k, v in pins["variants"].items()}
-        return Subjects(digests, stages, engine, peers, pins)
+        return _identify(reviewed, images, toolchains, pins, go)
     except (OSError, KeyError, AttributeError, TypeError, ValueError, OverflowError, RecursionError):
         raise Rejected("subject-input") from None

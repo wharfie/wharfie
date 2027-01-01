@@ -405,12 +405,19 @@ jobs:
                   raise SystemExit("Unexpected evidence archive digest")
               raw.seek(0)
               with zipfile.ZipFile(raw) as bundle:
+                  expected = {"manifest.json": 2 << 20, "controls.jsonl": 8 << 20}
+                  for engine in ("rust", "blood"):
+                      for kind in ("test", "release"):
+                          expected[f"{engine}-{kind}.jsonl"] = 8 << 20
                   for item in bundle.infolist():
                       if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item.orig_filename)
+                              or not 0 < item.file_size <= expected.pop(item.filename, 0)
                               or stat.S_ISLNK(item.external_attr >> 16)):
                           raise SystemExit("Expected flat evidence files")
                       with bundle.open(item) as src, (target / item.filename).open("xb") as dst:
                           shutil.copyfileobj(src, dst)
+                  if expected:
+                      raise SystemExit("Missing evidence files")
           PY
       - name: Verify the manifest and compare the complete PR inventory
         run: python3 -I -B -S conformance/v1/qualification/paired.py aggregate pr "$RUNNER_TEMP/download" "$MANIFEST_SHA256"

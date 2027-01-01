@@ -24,8 +24,12 @@ installation throughout, with `GOTOOLCHAIN=local`, `CGO_ENABLED=0`,
 [foreign roots](foreign/README.md) require `.nvmrc`, the npm version from
 `package.json#packageManager`, `npm ci` and the native LMDB adapter.
 
-From the verified repository root with `CANDIDATE_SHA` set and both output
-paths absent, the job runs:
+For a standalone reproduction in a clean Linux checkout, use an empty
+absolute `RUNNER_TEMP` outside the repository and export `CANDIDATE_SHA`
+from `git rev-parse HEAD`. Set `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`
+to fresh positive decimal identifiers for the two commands. A local pair
+only demonstrates reproducibility; GitHub supplies those identifiers in CI.
+With both output paths absent, the job runs:
 
 ```sh
 python3 -I -B -S conformance/v1/qualification/test_build_verify.py -v
@@ -42,6 +46,21 @@ The [PR inventory](README.md#prepare-the-m1-inventory) requires 26 partitions,
 independent judge's 22 controls once per attempt. The separate `promotion`
 mode adds the 60000 ms trials. Dispatch still runs `pr`. This workflow grants
 no release or publication authority.
+
+Before collecting results, `paired.py` verifies the tracked bytes and exact
+reviewed inventory digest. It binds the cold builds and handlers to that
+inventory. `suiteSha256` covers the 32 locked case files plus all tracked
+`driver/` and `qualification/` members, sorted by UTF-8 path and hashed as
+`path NUL decimal-size NUL content` relative to `conformance/v1/`. The
+separate `driverSha256` uses only the driver's own relative names. Any
+change of the measured sources or builds between invocations fails the run.
+
+Each engine/build combination gets a new workspace, a fresh offline
+admission and [four disposable stores](foreign/README.md). The opposite
+engine uses the same build kind. Check the stores again after the driver
+exits. For the first-use race each build must win as first waiter once and
+lose as second waiter once. Preserve the underlying trial and observation
+deadlines within the 40-minute limit for each driver invocation.
 
 ## Check the handoff
 
@@ -61,6 +80,23 @@ passing the producer's separate manifest digest to the [receipt checks](RECEIPTS
 ```sh
 python3 -I -B -S conformance/v1/qualification/paired.py aggregate pr "$RUNNER_TEMP/download" "$MANIFEST_SHA256"
 ```
+
+For standalone use, pass `m1-evidence` as the directory and the digest
+printed by `produce`. Use `promotion` in **both** commands to exercise the
+long schedule. The verifier accepts exactly `manifest.json` (up to 2 MiB)
+and five reports (up to 8 MiB each): `controls.jsonl`, `rust-test.jsonl`,
+`rust-release.jsonl`, `blood-test.jsonl` and `blood-release.jsonl`.
+The manifest records cold and warm build nanoseconds, toolchain records,
+per-process elapsed nanoseconds, destination namespaces, store inventory
+digests and report sizes and hashes. It contains no absolute store paths.
+Use `coldNs.total`, `warmNs.total` and `reports.*.elapsedNs` for cost
+comparisons; runner setup, queueing and upload time are separate.
+
+After checking the full pair, the verifier mutates disposable results and
+requires the comparator to reject missing cases, missing engines, duplicate
+results, old attempts, different commits, unsupported, skipped and timed-out
+results. The judge must independently catch each writer's identical wrong
+answer. Removing either catch while keeping the pass summary must also fail.
 
 Missing outputs, a missing artifact, changed bytes or an incomplete
 comparison block `build`. The handoff trusts the reviewed checkout,
