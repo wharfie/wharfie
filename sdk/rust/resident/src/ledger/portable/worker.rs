@@ -208,6 +208,8 @@ impl Worker {
     }
 
     fn claim(&self, db: &mut Ledger, name: &str, launch: &dyn crate::Launch) -> Result<Work> {
+        use rusqlite::TransactionBehavior::Exclusive;
+
         let d = &self.stage.descriptor;
         let epoch = self.epoch();
         #[cfg(all(feature = "portable-test", debug_assertions))]
@@ -219,7 +221,10 @@ impl Worker {
             now()?,
             &[],
         )?;
-        let tx = db.0.transaction_with_behavior(Immediate)?;
+        // In rollback mode get past any competing readers *before* the
+        // final live-guard checks. Otherwise COMMIT can spend the whole
+        // busy timeout waiting with an already obsolete acknowledgement.
+        let tx = db.0.transaction_with_behavior(Exclusive)?;
         if self.require(&tx)?.row.mode == "DRAINING" {
             return Ok(Work::Draining);
         }
@@ -248,7 +253,7 @@ impl Worker {
             now()?,
             &[],
         )?;
-        let tx = db.0.transaction_with_behavior(Immediate)?;
+        let tx = db.0.transaction_with_behavior(Exclusive)?;
         let actual = self.require(&tx)?;
         require_current(&tx, &h.run, &d.id.revision_id)?;
         let mut claim = checked(&tx, d, name)?;
@@ -287,8 +292,9 @@ impl Worker {
 
         // STARTED is durable, but an explicit takeover may already have
         // abandoned it. Hold a fresh rollback-journal *reader* through the
-        // guard's launch ACK. A replacement can commit before this read or
-        // after release, never between the authority check and release.
+        // one-shot release grant and guard's launch ACK. A replacement
+        // can commit before this read or after the grant, never between
+        // the authority check and the irreversible write.
         // The guard is still waiting for permission to deliver any input.
         let tx = db.0.transaction()?;
         let current = self.require(&tx)?;

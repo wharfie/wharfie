@@ -48,26 +48,38 @@ An existing bound store needs no sibling. Never stage inside a foreign root.
 Only the worker needs `WHARFIE_SETTING_WITNESS`. Never use an installed
 application root or run a handler to check whether it is executable.
 
-The mapper has five monotonic seconds from successful exec. Poll its
-stdout and Linux process descriptor against one deadline, including EOF
-and leader exit. On timeout, stop and reap the group before `2 MAPPER`.
+The mapper has five monotonic seconds from successful exec. A one-shot
+clock process waits for the child's POSIX record lock on a private
+close-on-exec memfd. Only a successful spawn can use the timestamp.
+Neither child setup nor a late return to the operator resets the clock.
+Poll stdout and the Linux process descriptor against that one deadline,
+including EOF and leader exit. On timeout stop and reap the group before
+`2 MAPPER`. Failure of the clock, pidfd or poll returns `6 IO`. A late
+reap still removes scratch after accounting for the group. An incomplete
+reap leaves it in place. Neither permits admission.
 
 `scheduler::coordinate` prepares a trusted guard before claim. The owner
 and guard share one 60-second monotonic preparation deadline, including
 stage verification, path exchange and the two readiness challenges.
-The owner checks the private settings directory and confirms a live
-guard and channel after each ACK, just before committing the claim and
-STARTED. A failed final challenge rolls back the tentative start and
+The two short write transactions wait for competing readers before
+checking the private settings directory and confirming a live guard and
+channel after each ACK, just before committing the claim and STARTED.
+A failed final challenge rolls back the tentative start and
 abandons just the claim. A changed stage returns `6 INTEGRITY` even
 before path exchange. Descriptor exhaustion, device I/O and loss of the
 guard return `6 IO`. Both failures leave the acquired epoch ACTIVE
-and work READY. Follow
-`ledger/portable/worker.rs` for epoch/session fencing, then
-`native/guard/portable.rs` for the single release after STARTED. After the
+and work READY.
+
+Follow `ledger/portable/worker.rs` for epoch/session fencing, then
+`native/guard/portable.rs` for the single release after STARTED. After
 commit and any pause, the worker rechecks the session, head and complete
-start under a fresh SQLite rollback-journal read transaction. It keeps
-that read lock through the guard's launch acknowledgement, then drops it
-before delivering input. Takeover winning before release prevents even
+start under a fresh SQLite rollback-journal read transaction. The guard
+receives the framed start and confirms its last stage check. The worker
+then releases it by writing eight big-endian `CLOCK_MONOTONIC` nanosecond
+bytes to the private guard socket in one operation. A partial write grants
+nothing. The exercise clock includes time from this grant through fork
+and exec. The worker retains the read lock through the launch ACK, then
+drops it before input delivery. Takeover winning before release prevents even
 initialization. Takeover after release cannot disable supervision. A dead
 owner stays ACTIVE or DRAINING. Inspect first; after confirming owner
 death use an explicit takeover with that epoch. A lost claim requeues
@@ -75,9 +87,10 @@ with a new generation. A lost start blocks, even if the independent
 guard finishes. At 60 seconds from activity release the guard rejects
 any further outcome and sends SIGTERM to the group. Allow up to 250 ms
 for shutdown before SIGKILL, within the five-second cleanup bound.
-On malformed traffic the guard closes input immediately.
-It drains output for evidence only, allowing natural exit and reserving
-time for forced group cleanup and reap in the same five-second interval.
+On malformed traffic the guard closes input immediately. Even premature
+stdout is retained from the first chunk in the same bounded transcript.
+The guard drains output for evidence only, allowing natural exit and
+reserving time for forced group cleanup and reap in the same five seconds.
 EOF does not restart the interval. The guard sends a digest of the delivered
 start, ordered response bytes and exit facts over its private socket. A late
 wait cannot accept queued success. After guard loss the owner's bounded
@@ -91,6 +104,9 @@ admission retains the original store, epoch and session; the current
 session clears on IDLE. Fresh admission under ACTIVE uses that epoch and
 session; DRAINING refuses new admissions. Worker release records the exact
 epoch and session digest in `worker_releases` in the IDLE transaction.
+Use fresh roots for private SQLite `user_version` 102 (`rust-portable-1`).
+Revision 101 lacks `drain_requests`. A known rollback fails; readback of
+an ambiguous drain also checks the exact request nonce and predecessor.
 A paused drainer can therefore confirm its own release even after later
 acquisitions. Direct takeover of DRAINING returns `4 STALE_EPOCH` to that
 drainer. Offline admission never writes a worker release.

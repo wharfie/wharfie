@@ -643,6 +643,74 @@ fn a_substitution_in_guard_resolution_is_distinct_from_a_lost_guard() -> Result<
     Ok(())
 }
 
+fn exhaust_descriptors(pid: u32) -> Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the test owns this waiting child; no output buffer.
+    let rc = unsafe {
+        libc::prlimit(
+            pid.try_into()?,
+            libc::RLIMIT_NOFILE,
+            &limit,
+            std::ptr::null_mut(),
+        )
+    };
+    ensure!(rc == 0, "prlimit: {}", io::Error::last_os_error());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn mapper_setup_and_supervisor_failures_are_io_and_late_success_cannot_admit() -> Result<()> {
+    for (boundary, class) in [
+        ("mapper-before-command", "IO"),
+        ("mapper-before-command", "INTEGRITY"),
+        ("mapper-spawned", "IO"),
+        // With pidfd already open, RLIMIT_NOFILE=0 makes poll reject
+        // even one descriptor with EINVAL.
+        ("mapper-pidfd", "IO"),
+        ("mapper-spawned", "MAPPER"),
+    ] {
+        let t = Trial::new()?;
+        let root = t.root("mapper")?;
+        let cut = key(&Value::Null, "mapper-01", boundary, 0);
+        let (mut socket, peer) = arm(None, std::slice::from_ref(&cut))?;
+        let mut command = t.submit(&root, "run");
+        inherit(&mut command, &peer);
+        let owner = Owner(command.spawn()?);
+        drop(peer);
+        ensure!(receive(&mut socket)?["hit"] == cut);
+        let mapper = (boundary != "mapper-before-command")
+            .then(|| child_of(owner.0.id()))
+            .transpose()?;
+        if class == "IO" {
+            exhaust_descriptors(owner.0.id())?;
+        } else if class == "INTEGRITY" {
+            fs::write(t.stage.path().join("handler"), b"changed")?;
+        } else {
+            // A complete positive wire reply, clean EOF and exit are all
+            // already queued. The clock has to survive a stopped operator.
+            stop(owner.0.id())?;
+            thread::sleep(Duration::from_millis(5100));
+            let pid = mapper.context("missing mapper")?;
+            let state = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+            ensure!(state.contains(") Z ") && state.split_whitespace().next_back() == Some("0"));
+            signal(owner.0.id(), rustix::process::Signal::CONT)?;
+        }
+        send(&mut socket, &json!({"clockUnixMs":null}))?;
+        let code = if class == "MAPPER" { 2 } else { 6 };
+        exited(owner, code, &format!("{class}\n"))?;
+        if let Some(pid) = mapper {
+            gone(pid)?;
+        }
+        ensure!(fs::read_dir(&root)?.next().is_none());
+        ensure!(fs::read(t.stage.path().join("witness/init"))?.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the hosted native witness"]
 fn descriptor_exhaustion_during_resolution_or_recheck_is_host_io() -> Result<()> {
@@ -660,25 +728,69 @@ fn descriptor_exhaustion_during_resolution_or_recheck_is_host_io() -> Result<()>
         let owner = t.worker(&root, None, Some(&peer))?;
         ensure!(receive(&mut socket)?["hit"] == key);
         let guard = child_of(owner.0.id())?;
-        let limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: the test owns this waiting child; no output buffer.
-        let rc = unsafe {
-            libc::prlimit(
-                guard.try_into()?,
-                libc::RLIMIT_NOFILE,
-                &limit,
-                std::ptr::null_mut(),
-            )
-        };
-        ensure!(rc == 0, "prlimit: {}", io::Error::last_os_error());
+        exhaust_descriptors(guard)?;
         send(&mut socket, &json!({"clockUnixMs":null}))?;
         exited(owner, 6, "IO\n")?;
         gone(guard)?;
         let state = t.read(&root)?;
         ensure!(state["runs"] == before["runs"] && state["work"] == before["work"]);
+        ensure!(fs::read(t.stage.path().join("witness/init"))?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn a_reader_cannot_hold_a_ready_ack_past_guard_death_at_commit() -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+
+    for boundary in ["prepared", "claimed"] {
+        let t = Trial::new()?;
+        let root = t.root(boundary)?;
+        t.start(&root)?;
+        let (owner, mut socket) = paused(&t, &root, "pre-start-01", boundary)?;
+        let guard = child_of(owner.0.id())?;
+        let ledger = root.join("portable-rust/ledger");
+        let file = File::open(&ledger)?;
+        let db = Connection::open_with_flags(&ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch("BEGIN")?;
+        let epoch: i64 = db.query_row("SELECT epoch FROM authority", [], |r| r.get(0))?;
+        ensure!(epoch == 2);
+        send(&mut socket, &json!({"clockUnixMs":null}))?;
+        let start = Instant::now();
+        loop {
+            // Inspect the real SQLite PENDING byte while our read prevents
+            // the worker from taking an exclusive lock. Never take it here.
+            let mut lock = libc::flock {
+                l_type: libc::F_RDLCK as _,
+                l_whence: libc::SEEK_SET as _,
+                l_start: 0x4000_0000,
+                l_len: 1,
+                l_pid: 0,
+            };
+            // SAFETY: fcntl writes the conflicting lock to this buffer.
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
+            ensure!(rc == 0, "fcntl: {}", io::Error::last_os_error());
+            if lock.l_pid as u32 == owner.0.id() {
+                break;
+            }
+            ensure!(start.elapsed() < Duration::from_secs(2), "no writer wait");
+            thread::sleep(Duration::from_millis(2));
+        }
+        signal(guard, rustix::process::Signal::KILL)?;
+        while !fs::read_to_string(format!("/proc/{guard}/stat"))?.contains(") Z ") {
+            ensure!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(2));
+        }
+        db.execute_batch("ROLLBACK")?;
+        exited(owner, 6, "IO\n")?;
+        gone(guard)?;
+        let state = t.read(&root)?;
+        let run = &state["runs"][0];
+        ensure!(state["authority"]["state"] == "ACTIVE");
+        ensure!(run["cursor"]["current"]["status"] == "READY");
+        ensure!(run["head"] == if boundary == "claimed" { 3 } else { 1 });
+        ensure!(run["attempts"][0]["startDigest"].is_null());
         ensure!(fs::read(t.stage.path().join("witness/init"))?.is_empty());
     }
     Ok(())

@@ -31,7 +31,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
@@ -57,6 +57,125 @@ fn adopt() -> Result<()> {
 fn nonblocking(fd: &impl AsFd) -> Result<()> {
     fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
     Ok(())
+}
+
+// Use a process lock, not an open-file-description lock. Only the child's
+// reference matters: exec releases it even if the launcher is descheduled
+// inside spawn and still holds all its descriptors.
+fn exec_lock(fd: i32, op: i32) -> bool {
+    let lock = libc::flock {
+        l_type: libc::F_WRLCK as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: both operations take a pointer to this initialized flock.
+    unsafe { libc::fcntl(fd, op, &lock) == 0 }
+}
+
+// This one-shot clock is independent of the operator (including SIGSTOP).
+// Arm before spawning; sleep in the kernel across exec. It cannot run app
+// code, signal a PID, interpret a response or acquire a store lock.
+fn exec_clock(fd: i32, peer: i32, owner: i32) -> ! {
+    let mut byte = 1u8;
+    let mut stamp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: after fork only async-signal-safe calls, stack scalars and
+    // inherited descriptors. Exit without running any Rust destructors.
+    unsafe {
+        libc::close(owner);
+        if libc::write(peer, (&raw const byte).cast(), 1) != 1
+            || libc::read(peer, (&raw mut byte).cast(), 1) != 1
+            || !exec_lock(fd, libc::F_SETLKW)
+            || libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) != 0
+        {
+            libc::_exit(1);
+        }
+        let nanos = (stamp.tv_sec as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(stamp.tv_nsec as u64);
+        let sent = libc::write(peer, (&raw const nanos).cast(), 8);
+        libc::_exit(i32::from(sent != 8));
+    }
+}
+
+fn mapper_launch(mut command: Command) -> Result<(Child, Result<Duration>)> {
+    use rustix::fs::{MemfdFlags, memfd_create};
+
+    let lock = memfd_create("mapper-exec", MemfdFlags::CLOEXEC)?;
+    let fd = lock.as_raw_fd();
+    let (mut channel, peer) = UnixStream::pair()?;
+    channel.set_read_timeout(Some(GRACE))?;
+    let owner = channel.as_raw_fd();
+    // SAFETY: the clock child goes straight to exec_clock and _exit.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if pid == 0 {
+        exec_clock(fd, peer.as_raw_fd(), owner);
+    }
+    drop(peer);
+    // SAFETY: both descriptors remain open through spawn. The final
+    // pre-exec action uses only fcntl and write. No extra handler fds.
+    unsafe {
+        command.pre_exec(move || {
+            let armed = exec_lock(fd, libc::F_SETLK);
+            if !armed || libc::write(owner, [1u8].as_ptr().cast(), 1) != 1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = acknowledge(&channel).and_then(|()| command.spawn().map_err(Into::into));
+    let returned = monotonic();
+    drop(command);
+    // Even on a failed spawn, wake and reap the clock. Only a successful
+    // spawn can turn its observation into a mapper deadline.
+    let _ = channel.shutdown(std::net::Shutdown::Write);
+    let clock = wait_clock(pid);
+    let child = child?;
+    let observed = clock.and_then(|()| {
+        #[cfg(all(feature = "portable-test", debug_assertions))]
+        crate::portable::control::process("mapper-spawned", 0)?;
+        let mut bytes = [0; 8];
+        channel.read_exact(&mut bytes)?;
+        let stamp = Duration::from_nanos(u64::from_ne_bytes(bytes));
+        // Either observer can lose the CPU. Both observations require
+        // exec, so the later one never gets to extend the budget.
+        Ok(stamp.min(returned?))
+    });
+    Ok((child, observed))
+}
+
+fn wait_clock(pid: i32) -> Result<()> {
+    let until = Instant::now() + GRACE;
+    let mut forced = false;
+    let mut status = 0;
+    loop {
+        // SAFETY: only the launcher waits for this specific clock process.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == pid {
+            ensure!(!forced && status == 0, Refusal::Io);
+            return Ok(());
+        }
+        if waited < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if !forced && Instant::now() >= until {
+            forced = true;
+            kill_process(Pid::from_raw(pid).context(Refusal::Io)?, Signal::KILL)?;
+        }
+        ensure!(Instant::now() < until + GRACE, Refusal::Io);
+        thread::sleep(TICK);
+    }
 }
 
 struct Pipes {
@@ -96,33 +215,50 @@ impl Pipes {
         })
     }
 
-    fn run(self, delivery: Option<Delivery<'_>>) -> Result<(Vec<u8>, Value)> {
+    fn run(self, launch: Option<(Duration, Delivery<'_>)>) -> Result<(Vec<u8>, Value)> {
         let Self {
             input,
             mut output,
             mut command,
             scratch,
         } = self;
-        // Activity release starts the exercise even if the guard then
-        // loses the CPU. A mapper instead gets five seconds from successful
-        // exec: fork and child setup are not time running the mapper.
-        let release = Instant::now();
-        let mut child = command.spawn()?;
-        let started = if delivery.is_some() {
-            release
+        let (mut child, started, delivery) = if let Some((release, delivery)) = launch {
+            let now = monotonic()?;
+            ensure!(release <= now && now < release + PATIENCE, "expired grant");
+            let child = command.spawn()?;
+            drop(command);
+            (child, Ok(release), Some(delivery))
         } else {
-            Instant::now()
+            let (child, started) = mapper_launch(command)?;
+            (child, started, None)
         };
-        drop(command);
-        let report = match exchange(&mut child, input, &mut output, delivery, started) {
+        let result = match started {
+            Ok(at) => exchange(&mut child, input, &mut output, delivery, at),
+            Err(error) => reap_group(&mut child, Instant::now() + GRACE).map(|group| Report {
+                response: Err(error.context(Refusal::Io)),
+                status: group.status,
+                alone: group.alone,
+            }),
+        };
+        Self::complete(scratch, result)
+    }
+
+    fn complete(scratch: tempfile::TempDir, result: Result<Report>) -> Result<(Vec<u8>, Value)> {
+        let report = match result {
             Ok(report) => report,
             Err(error) => {
                 // Scratch may still be live. Never remove it under a helper.
                 let _ = scratch.keep();
-                return Err(error);
+                return Err(error.context(Refusal::Io));
             }
         };
-        scratch.close()?;
+        // Even with no descriptors available an empty scratch can be
+        // removed by name. A nonempty one needs the no-follow traversal.
+        if fs::remove_dir(scratch.path()).is_ok() {
+            let _ = scratch.keep();
+        } else {
+            scratch.close()?;
+        }
         let (bytes, eof) = report.response?;
         ensure!(
             report.alone && report.status.success() && eof,
@@ -247,7 +383,7 @@ fn exchange(
     input: Option<File>,
     output: &mut File,
     mut delivery: Option<Delivery<'_>>,
-    started: Instant,
+    started: Duration,
 ) -> Result<Report> {
     let limit = if delivery.is_some() { PATIENCE } else { GRACE };
     let end = started + limit;
@@ -256,24 +392,47 @@ fn exchange(
     // including the one held by Watch after delivery.
     let response = transfer(child, input, output, delivery.as_mut(), end, &mut rejected);
     let detected = Instant::now();
-    let deadline = rejected.unwrap_or(detected).min(end) + GRACE;
+    // Keep the cross-process deadline in CLOCK_MONOTONIC throughout.
+    // Even a clock failure must reach reap, without a timely outcome.
+    let now = monotonic().unwrap_or(Duration::MAX);
+    let latest = detected + (end + GRACE).saturating_sub(now);
+    let deadline = (rejected.unwrap_or(detected) + GRACE).min(latest);
     if rejected.is_some() {
         // Reserve part of this same grace period for SIGKILL and reap.
-        let until = end.min(deadline - Duration::from_secs(1));
+        let until = (detected + end.saturating_sub(now)).min(deadline - Duration::from_secs(1));
         drain_output(child, output, delivery, until);
-    } else if delivery.is_some() && response.is_err() && detected >= end {
+    } else if delivery.is_some() && response.is_err() && now >= end {
         // The exercise expired: no response can now settle. Terminate the
         // whole group, allowing handlers to close their pipes before the
         // hard kill. Both phases spend the original cleanup budget.
         let _ = kill_process_group(Pid::from_child(child), Signal::TERM);
-        drain_output(child, output, delivery, end + Duration::from_millis(250));
+        let left = (end + Duration::from_millis(250)).saturating_sub(now);
+        drain_output(child, output, delivery, detected + left);
     }
-    let (status, alone) = reap_group(child, deadline)?;
-    ensure!(response.is_err() || Instant::now() < end, "late exchange");
+    account(child, response, end, deadline)
+}
+
+fn account(
+    child: &mut Child,
+    response: Result<(Vec<u8>, bool)>,
+    end: Duration,
+    deadline: Instant,
+) -> Result<Report> {
+    let group = reap_group(child, deadline)?;
+    // Return accounted failures in the report: the scratch directory can
+    // now be removed, even though late evidence can never settle.
+    let response = if !group.timely {
+        Err(Refusal::Io.into())
+    } else {
+        response.and_then(|value| {
+            ensure!(monotonic()? < end, "late exchange");
+            Ok(value)
+        })
+    };
     Ok(Report {
         response,
-        status,
-        alone,
+        status: group.status,
+        alone: group.alone,
     })
 }
 
@@ -284,7 +443,7 @@ fn transfer(
     input: Option<File>,
     output: &mut File,
     mut delivery: Option<&mut Delivery<'_>>,
-    end: Instant,
+    end: Duration,
     rejected: &mut Option<Instant>,
 ) -> Result<(Vec<u8>, bool)> {
     let attempt = delivery.as_ref().map(|d| d.attempt);
@@ -305,6 +464,11 @@ fn transfer(
         .is_none()
         .then(|| pidfd_open(Pid::from_child(child), PidfdFlags::empty()))
         .transpose()?;
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    if mapper.is_some() {
+        crate::portable::control::process("mapper-pidfd", 0)?;
+    }
+    let mut mapper_exited = false;
     let mut buffer = [0; 16384];
     loop {
         let incomplete = input.is_some() || response.end != response.bytes.len();
@@ -313,11 +477,46 @@ fn transfer(
             "stalled transfer"
         );
         ensure!(
-            Instant::now() < end && response.terminal.is_none_or(|at| at.elapsed() < GRACE),
+            monotonic()? < end && response.terminal.is_none_or(|at| at.elapsed() < GRACE),
             "supervision timeout"
         );
         if let Some(watch) = &mut watch {
             ensure!(watch.look().is_none(), "watchdog expired");
+        }
+        // Check for already queued output before writing more input. A
+        // final successful write must not legitimize a premature response.
+        let read = match output.read(&mut buffer) {
+            Ok(0) => {
+                if response.terminal.is_none() {
+                    *rejected = Some(Instant::now());
+                    bail!("premature stdout end");
+                }
+                eof = true;
+                0
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
+            Err(e) => return Err(e.into()),
+        };
+        if read != 0 {
+            let observed = Instant::now();
+            // Retain the physical prefix before deciding what the bytes
+            // mean. Even the first premature chunk precedes the shutdown
+            // drain and must count against the same evidence bound.
+            if let Some(d) = &mut delivery {
+                let left = evidence::MAX_FILE.saturating_sub(sent + response.bytes.len());
+                d.transcript.write_all(&buffer[..read.min(left)])?;
+            }
+            if input.is_some() {
+                *rejected = Some(observed);
+                bail!("unexpected bytes");
+            }
+            progress = observed;
+            if let Err(error) = response.append(&buffer[..read], attempt) {
+                *rejected = Some(response.terminal.unwrap_or(progress));
+                return Err(error);
+            }
+            continue;
         }
         if let (Some(d), Some(mut writer)) = (&mut delivery, input.take()) {
             let rest = &d.frame[sent..];
@@ -347,38 +546,15 @@ fn transfer(
                 input = Some(writer);
             }
         }
-        let read = match output.read(&mut buffer) {
-            Ok(0) => {
-                if response.terminal.is_none() {
-                    *rejected = Some(Instant::now());
-                    bail!("premature stdout end");
-                }
-                eof = true;
-                0
-            }
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
-            Err(e) => return Err(e.into()),
+        let exited = if mapper.is_some() {
+            mapper_exited
+        } else {
+            !running(Pid::from_child(child))
         };
-        if read != 0 {
-            if input.is_some() {
-                *rejected = Some(Instant::now());
-                bail!("unexpected bytes");
-            }
-            if let Some(d) = &mut delivery {
-                d.transcript.write_all(&buffer[..read])?;
-            }
-            progress = Instant::now();
-            if let Err(error) = response.append(&buffer[..read], attempt) {
-                *rejected = Some(response.terminal.unwrap_or(progress));
-                return Err(error);
-            }
-            continue;
-        }
-        if !running(Pid::from_child(child)) {
+        if exited {
             if eof {
                 let timely = response.terminal.is_some_and(|at| at.elapsed() < GRACE);
-                ensure!(Instant::now() < end && timely, "late exit");
+                ensure!(monotonic()? < end && timely, "late exit");
                 break;
             }
             // Drain once more after observing exit: the writer can close
@@ -396,10 +572,17 @@ fn transfer(
                 PollFd::new(&*output, PollFlags::IN),
             ];
             let count = if eof { 1 } else { 2 };
-            let left = end.saturating_duration_since(Instant::now());
+            let left = end.saturating_sub(monotonic()?);
             let timeout = Timespec::try_from(left).unwrap();
             match poll(&mut fds[..count], Some(&timeout)) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Ok(_) => {
+                    for fd in &fds[..count] {
+                        let invalid = PollFlags::ERR | PollFlags::NVAL;
+                        ensure!(!fd.revents().intersects(invalid), Refusal::Io);
+                    }
+                    mapper_exited = fds[0].revents().contains(PollFlags::IN);
+                }
+                Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
             }
         } else {
@@ -414,6 +597,8 @@ fn transfer(
 }
 
 pub(crate) fn mapper(stage: &Stage, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Value> {
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    crate::portable::control::process("mapper-before-command", 0)?;
     let mut cmd = stage.command("mapper")?;
     cmd.args(args);
     let (raw, _) = Pipes::new(cmd, false)?.run(None).map_err(mapper_error)?;
@@ -613,13 +798,19 @@ pub(crate) fn guard() -> Result<()> {
     let mut frame = Vec::new();
     codec::write(&mut frame, &body)?;
     let observed = Sha256::new().chain_update(&frame);
-    stage.recheck()?;
-    let result = pipes.run(Some(Delivery {
+    // Merely receiving a start cannot release code. The last stage
+    // check precedes a distinct, single-use grant from the fenced owner.
+    ready(&mut channel, stage.recheck())?;
+    let mut grant = [0; 8];
+    channel.read_exact(&mut grant)?;
+    let release = Duration::from_nanos(u64::from_be_bytes(grant));
+    let delivery = Delivery {
         channel: &mut channel,
         frame,
         transcript: &mut transcript,
         attempt,
-    }));
+    };
+    let result = pipes.run(Some((release, delivery)));
     transcript.sync_all()?;
     let (response, exit) = result?;
     // The exchange returned only after writing the entire start, seeing
@@ -661,12 +852,17 @@ impl Handoff {
             .upgrade()
             .context("missing prepared guard")?;
         let mut channel = &gate.channel;
-        let deadline = Instant::now() + PATIENCE + GRACE;
         // A failed or ambiguous send still goes through supervision and
         // fenced abandonment. Never retry the release.
-        let sent = codec::write(&mut channel, &codec::canonical(start))
-            .and_then(|()| acknowledge(channel))
-            .map(|()| deadline);
+        let sent = (|| -> Result<Instant> {
+            codec::write(&mut channel, &codec::canonical(start))?;
+            acknowledge(channel)?;
+            let deadline = Instant::now() + PATIENCE + GRACE;
+            let grant = u64::try_from(monotonic()?.as_nanos())?.to_be_bytes();
+            ensure!(channel.write(&grant)? == grant.len(), "partial release");
+            acknowledge(channel)?;
+            Ok(deadline)
+        })();
         *gate.launched.lock().unwrap() = Some(sent);
         Ok(())
     }
@@ -986,6 +1182,103 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn early_output_retains_the_first_chunk_and_the_blocked_tail_in_order() -> Result<()> {
+        let (mut controller, mut channel) = UnixStream::pair()?;
+        controller.write_all(&[1, 1])?;
+        let (reader, input) = io::pipe()?;
+        let (out, writer) = io::pipe()?;
+        nonblocking(&input)?;
+        nonblocking(&out)?;
+        // Read just two bytes, then block on more than a pipeful of
+        // output before picking up the rest of the delivered prefix.
+        let received = tempfile::NamedTempFile::new()?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-ec")
+            .arg(
+                r#"dd bs=2 count=1 iflag=fullblock of="$1" status=none
+                   printf 'first:'; head -c 131072 /dev/zero; printf ':last'
+                   cat >> "$1""#,
+            )
+            .arg("early-sender")
+            .arg(received.path())
+            .stdin(reader)
+            .stdout(writer)
+            .process_group(0);
+        let mut child = command.spawn()?;
+        drop(command);
+        let mut transcript = tempfile::NamedTempFile::new()?;
+        let report = exchange(
+            &mut child,
+            Some(File::from(OwnedFd::from(input))),
+            &mut File::from(OwnedFd::from(out)),
+            Some(Delivery {
+                channel: &mut channel,
+                frame: vec![1; MAX_BYTES],
+                transcript: transcript.as_file_mut(),
+                attempt: "a",
+            }),
+            monotonic()?,
+        )?;
+        ensure!(report.response.unwrap_err().to_string() == "unexpected bytes");
+        ensure!(report.status.success() && report.alone);
+        let mut expected = fs::read(received.path())?;
+        ensure!(!expected.is_empty() && expected.len() < MAX_BYTES);
+        expected.extend_from_slice(b"first:");
+        expected.extend_from_slice(&[0; 131072]);
+        expected.extend_from_slice(b":last");
+        ensure!(fs::read(transcript.path())? == expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_preloaded_terminal_never_releases_input_or_overflows_evidence() -> Result<()> {
+        use std::io::Seek;
+
+        let mut reply = Vec::new();
+        let body = json!({"protocol":"wharfie.activity","protocolVersion":1,
+            "attemptId":"a","type":"completed","sequence":1,"result":null});
+        codec::write(&mut reply, &codec::canonical(&body))?;
+        for oversized in [false, true] {
+            // Already readable before even a short input could be written.
+            let mut output = tempfile::tempfile()?;
+            output.write_all(&reply)?;
+            if oversized {
+                output.set_len(evidence::MAX_FILE as u64 + 1)?;
+            }
+            output.rewind()?;
+            let mut transcript = tempfile::NamedTempFile::new()?;
+            let (mut reader, input) = io::pipe()?;
+            let (mut controller, mut channel) = UnixStream::pair()?;
+            controller.write_all(&[1, 1])?;
+            let mut child = Command::new("/bin/true").process_group(0).spawn()?;
+            let report = exchange(
+                &mut child,
+                Some(File::from(OwnedFd::from(input))),
+                &mut output,
+                Some(Delivery {
+                    channel: &mut channel,
+                    frame: vec![1, 2],
+                    transcript: transcript.as_file_mut(),
+                    attempt: "a",
+                }),
+                monotonic()?,
+            )?;
+            ensure!(report.response.unwrap_err().to_string() == "unexpected bytes");
+            ensure!(report.alone && report.status.success() && reader.read(&mut [0])? == 0);
+            let bytes = fs::read(transcript.path())?;
+            let cap = if oversized {
+                evidence::MAX_FILE
+            } else {
+                reply.len()
+            };
+            ensure!(bytes.len() == cap && bytes.starts_with(&reply));
+            ensure!(bytes[reply.len()..].iter().all(|&b| b == 0));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_silent_mapper_gets_its_full_deadline_after_slow_child_setup() -> Result<()> {
         let (out, writer) = io::pipe()?;
         nonblocking(&out)?;
@@ -1007,12 +1300,191 @@ pub(crate) mod tests {
             command,
             scratch: tempfile::tempdir()?,
         };
+        let path = pipes.scratch.path().to_owned();
         let start = Instant::now();
         let error = pipes.run(None).unwrap_err();
         let elapsed = start.elapsed();
         ensure!(error.to_string() == "supervision timeout");
+        ensure!(!path.try_exists()?);
         ensure!(elapsed >= GRACE + Duration::from_millis(500));
         ensure!(elapsed < GRACE + Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn mapper_exec_while_the_launcher_is_stopped_cannot_restart_the_clock() -> Result<()> {
+        const PROBE: &str = "WHARFIE_TEST_STOP_LAUNCHER";
+        if let Some(marker) = env::var_os(PROBE) {
+            let (out, writer) = io::pipe()?;
+            nonblocking(&out)?;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-ec")
+                .arg(r#"printf '\000\000\000\002{}'; printf done > "$1""#)
+                .arg("quick-mapper")
+                .arg(marker)
+                .stdout(writer)
+                .process_group(0);
+            // SAFETY: stop just the isolated launcher before it could
+            // possibly return from spawn. No Rust code runs in the child
+            // apart from checking the result of the signal-safe kill.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::kill(libc::getppid(), libc::SIGSTOP) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let pipes = Pipes {
+                input: None,
+                output: File::from(OwnedFd::from(out)),
+                command: cmd,
+                scratch: tempfile::tempdir()?,
+            };
+            let path = pipes.scratch.path().to_owned();
+            let error = pipes.run(None).unwrap_err();
+            ensure!(error.to_string() == "supervision timeout");
+            ensure!(!path.try_exists()?);
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("mapper-exited");
+        let mut launcher = Command::new(env::current_exe()?)
+            .arg("mapper_exec_while_the_launcher_is_stopped")
+            .env(PROBE, &marker)
+            .spawn()?;
+        let pid = Pid::from_child(&launcher);
+        let status = format!("/proc/{pid}/stat");
+        let start = Instant::now();
+        while fs::read(&marker).ok().as_deref() != Some(b"done")
+            || !fs::read_to_string(&status)?.contains(") T ")
+        {
+            if start.elapsed() >= GRACE {
+                let _ = launcher.kill();
+                let _ = launcher.wait();
+                bail!("missing stopped launcher or mapper output");
+            }
+            thread::sleep(TICK);
+        }
+        thread::sleep(GRACE + Duration::from_millis(100));
+        kill_process(pid, Signal::CONT)?;
+        ensure!(launcher.wait()?.success());
+        Ok(())
+    }
+
+    #[test]
+    fn late_mapper_reaps_cannot_admit_or_strand_scratch() -> Result<()> {
+        use rustix::process::{test_kill_process, test_kill_process_group};
+
+        for live in [false, true] {
+            let scratch = tempfile::tempdir()?;
+            let path = scratch.path().to_owned();
+            let (output, writer) = io::pipe()?;
+            nonblocking(&output)?;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-ec")
+                .arg(if live {
+                    "exec sleep 30"
+                } else {
+                    r#"printf '\000\000\000\002{}'"#
+                })
+                .current_dir(&path)
+                .stdout(writer)
+                .process_group(0);
+            let (mut child, started) = mapper_launch(cmd)?;
+            let pid = Pid::from_child(&child);
+            let mut output = File::from(OwnedFd::from(output));
+            let mut end = started? + GRACE;
+            if live {
+                end = monotonic()? - GRACE;
+            }
+            let reply = transfer(&child, None, &mut output, None, end, &mut None);
+            ensure!(reply.is_ok() != live);
+            if !live {
+                thread::sleep(end.saturating_sub(monotonic()?));
+            }
+            let deadline = Instant::now() + (end + GRACE).saturating_sub(monotonic()?);
+            let report = account(&mut child, reply, end, deadline)?;
+            ensure!(report.alone && report.status.success() != live);
+            ensure!(test_kill_process(pid) == Err(rustix::io::Errno::SRCH));
+            ensure!(test_kill_process_group(pid) == Err(rustix::io::Errno::SRCH));
+            ensure!(path.try_exists()?);
+            let error = Pipes::complete(scratch, Ok(report)).unwrap_err();
+            if live {
+                ensure!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Io)));
+            } else {
+                ensure!(error.to_string() == "late exchange");
+            }
+            ensure!(!path.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_signals_both_held_processes_before_forcing_group_exit() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (reader, input) = io::pipe()?;
+        let (out, writer) = io::pipe()?;
+        let (mut observed, notices) = io::pipe()?;
+        nonblocking(&input)?;
+        nonblocking(&out)?;
+        let spawn = |group| -> io::Result<Child> {
+            Command::new("/bin/bash")
+                .arg("-c")
+                .arg(
+                    r#"trap 'printf T >&2; printf T' TERM
+                       printf R >&2
+                       while :; do read -r -t 0.05 || :; done"#,
+                )
+                .process_group(group)
+                .stdin(reader.try_clone()?)
+                .stdout(writer.try_clone()?)
+                .stderr(notices.try_clone()?)
+                .spawn()
+        };
+        let start = Instant::now();
+        let released = monotonic()?;
+        // Scheduling between grant and launch spends the exercise budget.
+        thread::sleep(Duration::from_millis(500));
+        let mut leader = spawn(0)?;
+        let mut helper = spawn(leader.id().try_into()?)?;
+        drop(writer);
+        drop(notices);
+        let mut ready = [0; 2];
+        observed.read_exact(&mut ready)?;
+        ensure!(&ready == b"RR");
+        let mut transcript = tempfile::NamedTempFile::new()?;
+        let (mut controller, mut channel) = UnixStream::pair()?;
+        controller.write_all(&[1, 1])?;
+        // Keep the trap readers waiting even after host input closes.
+        let _hold = input.try_clone()?;
+        let signal = thread::spawn(move || -> io::Result<_> {
+            let mut bytes = [0; 2];
+            observed.read_exact(&mut bytes)?;
+            Ok((bytes, start.elapsed()))
+        });
+        let report = exchange(
+            &mut leader,
+            Some(File::from(OwnedFd::from(input))),
+            &mut File::from(OwnedFd::from(out)),
+            Some(Delivery {
+                channel: &mut channel,
+                frame: vec![1, 2],
+                transcript: transcript.as_file_mut(),
+                attempt: "a",
+            }),
+            released,
+        )?;
+        let reaped = start.elapsed();
+        let (notices, signalled) = signal.join().unwrap()?;
+        ensure!(&notices == b"TT" && signalled >= PATIENCE && signalled < reaped);
+        ensure!(signalled < PATIENCE + Duration::from_millis(500));
+        ensure!(reaped >= PATIENCE + Duration::from_millis(250) && reaped < PATIENCE + GRACE);
+        ensure!(report.response.is_err() && !report.alone);
+        ensure!(report.status.signal() == Some(libc::SIGKILL));
+        ensure!(helper.wait().unwrap_err().raw_os_error() == Some(libc::ECHILD));
+        ensure!(fs::read(transcript.path())? == b"\x01\x02TT");
         Ok(())
     }
 
@@ -1065,6 +1537,7 @@ pub(crate) mod tests {
             .process_group(0);
         let mut transcript = tempfile::tempfile()?;
         let started = Instant::now();
+        let released = monotonic()?;
         let mut child = cmd.spawn()?;
         drop(cmd);
         let report = exchange(
@@ -1077,7 +1550,7 @@ pub(crate) mod tests {
                 transcript: &mut transcript,
                 attempt: start["attemptId"].as_str().unwrap(),
             }),
-            started,
+            released,
         )?;
         ensure!(report.response.is_err() && report.alone);
         if held {
@@ -1151,7 +1624,7 @@ pub(crate) mod tests {
                     transcript: &mut tempfile::tempfile()?,
                     attempt: "a",
                 }),
-                start,
+                monotonic()?,
             )?;
             drop(channel);
             let elapsed = ack.join().unwrap();
@@ -1205,7 +1678,7 @@ pub(crate) mod tests {
                     transcript: &mut transcript,
                     attempt: "a",
                 }),
-                start,
+                monotonic()?,
             )?;
             ensure!(report.alone && !report.status.success() && report.response.is_err());
             ensure!(start.elapsed() < GRACE);
