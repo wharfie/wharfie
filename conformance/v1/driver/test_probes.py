@@ -4,14 +4,27 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
+from boundaries import replace
 from contract import Violation
 from probes import corruption_checks, identity_checks
 from run import peer
 
 
 class Probes(unittest.TestCase):
+    def test_stage_substitution_and_restoration_preserve_role_modes(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name, mode in (("descriptor.json", 0o400), ("handler", 0o500)):
+                member = Path(root) / name
+                member.write_bytes(b"original")
+                member.chmod(mode)
+                for body in (b"changed", b"original"):
+                    replace(member, body)
+                    self.assertEqual(member.stat().st_mode & 0o7777, mode)
+                    self.assertEqual(member.read_bytes(), body)
+
     def test_depth_and_identity_commands(self):
         depths = [("document-127", 0), ("document-128", 0), ("document-129", 2)]
         changes = ["engine", "source", "loader", "dependencies", "runtime", "delay"]
