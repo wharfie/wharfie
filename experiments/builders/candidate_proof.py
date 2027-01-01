@@ -1,5 +1,6 @@
 """Exercise the actual candidate downloads across a private, disposable CI bridge."""
 
+import argparse
 from contextlib import closing
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 import time
 
 import registered_proof
+from latency import collect
 from controller_proof import bridge, controller
 from dispatch import decode, require
 from ssh_proof import running, transport, until
@@ -33,7 +35,6 @@ def checks(home, image, network, db, registered):
 
     def run(*args, app=False, status=0):
         result = subprocess.run(command(*args, app=app), stdout=subprocess.PIPE, text=True, timeout=960)
-        print(result.stdout, flush=True)
         require(result.returncode == status, f'{args}: unexpected exit {result.returncode}')
         return result.stdout
 
@@ -105,7 +106,7 @@ def checks(home, image, network, db, registered):
     print(f'Native-only client checked {project}, fixed E0599 and replayed by ID.')
 
 
-def prove(root, dist, registered):
+def prove(root, dist, registered, pairs=0, driver=None):
     kit = root / 'wharfie-builder-host'
     tools = kit / 'experiments/builders'
     home = root / 'author'
@@ -172,12 +173,20 @@ def prove(root, dist, registered):
                 process.terminate()
                 process.wait(timeout=10)
     if registered:
+        collect.compare(root, tools, dist / 'wharfie-builder-x86_64-unknown-linux-gnu',
+                        metadata, qualified, pairs, driver)
         registered_proof.prove(root / 'faults', tools, dist / 'wharfie-builder-x86_64-unknown-linux-gnu',
                                qualified['image'], metadata)
 
 
 if __name__ == '__main__':
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.getuid() != 0, 'hosted Linux only')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('dist', type=Path)
+    parser.add_argument('--pairs', type=int, default=0, choices=range(0, 101))
+    parser.add_argument('--dispatcher-driver', type=Path)
+    args = parser.parse_args()
     for registered in (False, True):
         with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
-            prove(Path(tmp), Path(sys.argv[1]).resolve(), registered)
+            prove(Path(tmp), args.dist.resolve(), registered, args.pairs,
+                  args.dispatcher_driver.resolve(strict=True) if args.dispatcher_driver else None)

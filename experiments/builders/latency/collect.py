@@ -1,0 +1,202 @@
+"""Hosted fixture driver only. An author uses the installed binary or Marginal."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import os
+from pathlib import Path
+import selectors
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+from dispatch import check_diagnostics, check_receipt, decode, encode, job_path
+from latency import native
+from registered_proof import daemon
+from ssh_proof import transport, until
+from worker import require, sha
+
+
+HERE = Path(__file__).resolve().parent
+MODULE = 'dispatcher/src/plan.rs'
+
+
+def clock():
+    return time.monotonic_ns() // 1000
+
+
+def stream(command, cwd, env, start):
+    """Observe actual stdout delivery. Do not retain any compiler output on disk."""
+    end = time.monotonic() + 1050
+    events, feedback, pending, size = [], None, b'', 0
+    p = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        with selectors.DefaultSelector() as ready:
+            ready.register(p.stdout, selectors.EVENT_READ)
+            while True:
+                require(ready.select(max(0, end - time.monotonic())), 'native stream stalled')
+                data = os.read(p.stdout.fileno(), 65536)
+                if not data:
+                    break
+                size += len(data)
+                require(size <= 1024 * 1024, 'oversized native stream')
+                *lines, pending = (pending + data).split(b'\n')
+                for line in lines:
+                    event = decode(line)
+                    if event['event'] == 'diagnostic' and feedback is None:
+                        feedback = clock() - start
+                    events.append(event)
+            require(not pending, 'truncated native output')
+        status = p.wait(timeout=max(0, end - time.monotonic()))
+        return status, events, feedback, clock() - start
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait(timeout=10)
+        p.stdout.close()
+
+
+def edit(client, env, cwd, tree, index, host, barrier, registration):
+    broken = index % 2 == 0
+    source = (HERE.parent / 'fixtures/marginal' / MODULE).read_text()
+    if broken:
+        source = source.replace('words.len()', 'words.lun()')
+    source += f'\n// worktree {tree}, pair {index // 2}\n'
+    (cwd / MODULE).write_text(source)
+    key = 'trial-' + uuid.uuid4().hex
+    barrier.wait(timeout=10)
+    start = clock()
+    plan = decode(subprocess.check_output([client, 'ssh', 'plan', 'check', '--host', host, '--json'],
+                                          cwd=cwd, env=env, timeout=30))
+    require(plan['registrationDigest'] == registration
+            and plan['plan']['manifest']['files'][MODULE]['sha256'] == sha(source.encode()),
+            'input or registration changed')
+    command = [client, 'ssh', 'check', '--host', host, '--plan', plan['digest'], '--submission', key, '--json']
+    rc, events, diagnostic, elapsed = stream(command, cwd, env, start)
+    last = events[-1]
+    require(rc == last['exitCode'] == (2 if broken else 0) and last['certified'] is True
+            and last['event'] == 'result' and events[0]['event'] == 'recorded' and not events[0]['retry']
+            and all(e['submission'] == key and e['digest'] == plan['requestDigest']
+                    and e['planDigest'] == plan['digest'] for e in events)
+            and all(e['event'] in ('diagnostic', 'status') and e['attempt'] == last['attempt']
+                    for e in events[1:-1]), 'invalid native result')
+    # CLI presentation sorts keys; only the original ordered request bytes
+    # reproduce the source digest used in diagnostics and the receipt.
+    state = Path(env['HOME']) / '.wharfie-builder/ssh-v1'
+    raw = (job_path(state, key) / 'request').read_bytes()
+    request = decode(raw)
+    require(sha(raw) == plan['requestDigest'] and request == plan['plan'], 'wrong recorded edit')
+    check_receipt(request, last)
+    check_diagnostics(request, last)
+    mapped = [e for e in events if e['event'] == 'diagnostic']
+    require([e['diagnostic'] for e in mapped] == last['diagnostics']
+            and len(mapped) == int(broken) and all(e['location'] == 'current'
+                and e['diagnostic']['path'] == MODULE and e['diagnostic']['line'] == 3
+                and e['diagnostic']['code'] == 'E0599' for e in mapped), 'wrong diagnostic')
+    fields = ('submission', 'attempt', 'planDigest', 'exitCode', 'state', 'outcome', 'releases', 'certified', 'check')
+    return dict({k: last[k] for k in fields}, tree=tree, edit=index, startUs=start,
+                completionUs=elapsed, diagnosticUs=diagnostic, queueUs=0, stale=False,
+                requestDigest=plan['requestDigest'], sourceDigest=plan['sourceDigest'],
+                registrationDigest=registration)
+
+
+def run(root, tools, binary, metadata, qualification, machine, pairs, *, immediate=False, driver=None):
+    """An independent service, SSH identity and empty spool per immutable policy."""
+    require(os.environ.get('GITHUB_ACTIONS') == 'true' and 0 <= pairs <= 100, 'hosted fixture only')
+    root.mkdir(mode=0o700)
+    mode = 'seeded' if 'seed' in qualification else 'cold'
+    host = 'control' if immediate else mode
+    service, home = root / 'service', root / 'home'
+    home.mkdir(mode=0o700)
+    client = root / 'wharfie-builder'
+    shutil.copyfile(binary, client)
+    client.chmod(0o755)
+    env = dict(PATH='', HOME=str(home), WHARFIE_BUILDER_TIMING='1')
+    state = home / '.wharfie-builder/ssh-v1'
+    trees = [root / f'tree-{tree}' for tree in range(2)]
+    for tree in trees:
+        shutil.copytree(HERE.parent / 'fixtures/marginal', tree)
+    python = [sys.executable, '-E', '-s', '-B']
+    command = [*python, tools / 'supervisor.py', service]
+    exchange = [*python, HERE / 'immediate.py', tools, service] if immediate else [*command, 'exchange']
+    register = [*python, tools / 'host/register.py']
+    with transport(root, service, root, None, exchange=list(map(str, exchange))) as pin:
+        endpoint = native.read(root / 'host-forge.ssh.json')
+        seed = qualification.get('seed')
+        subprocess.check_output([*register, 'init', host, '--root', service, '--host', endpoint['host'],
+                                 '--port', str(endpoint['port']), '--user', endpoint['user'],
+                                 '--host-key', root / 'host.pub', '--fingerprint', pin,
+                                 '--image', qualification['image'], '--slots', '2', '--marginal', metadata,
+                                 *(['--seed', seed] if seed else [])])
+        subprocess.check_output([*register, 'export', host, '--root', service, '--output', root / 'profile'])
+        subprocess.check_output([client, 'host', 'import', host, '--profile', root / 'profile',
+                                 '--identity', root / 'client'], env=env)
+        reg = decode(subprocess.check_output([client, 'host', 'describe', host, '--json'], env=env))
+        timing = service / 'timing'
+        timing.mkdir(mode=0o700)
+        with closing(sqlite3.connect(service / 'jobs.sqlite')) as db, daemon(command, db, root):
+            subprocess.check_output([client, 'host', 'probe', host], env=env)
+            trial = dict(kind=native.TRIAL, schemaVersion=1, mode=mode, environment='hosted-loopback',
+                         driver='marginal' if driver else 'native', machine=machine, worker=machine,
+                         client=sha(client.read_bytes()), registrationDigest=reg['registrationDigest'],
+                         placement='host-' + host, slots=2, seed=seed, image=qualification['image'],
+                         project=qualification['project'], qualification=qualification, edits=[], complete=True)
+            try:
+                if driver:
+                    # Private Actions owns the real dispatcher and fixture plugin.
+                    # Its trusted driver gets no service directory or admin command.
+                    output = root / 'edits.json'
+                    subprocess.run([driver, client, home, host, *trees, str(pairs), output],
+                                   cwd=root, check=True, timeout=3000, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                    trial['edits'] = native.read(output)
+                else:
+                    with ThreadPoolExecutor(2) as pool:
+                        for index in range(2 * (pairs + 1)):
+                            barrier = threading.Barrier(2)
+                            jobs = [pool.submit(edit, client, env, tree, i, index, host, barrier,
+                                                reg['registrationDigest']) for i, tree in enumerate(trees)]
+                            trial['edits'].extend(j.result() for j in jobs)
+                require(len(trial['edits']) == 4 * (pairs + 1), 'incomplete paired edits')
+                for row in trial['edits']:
+                    until(lambda: (timing / (row['attempt'] + '-execute.json')).is_file(), 10)
+                native.bind(trial, state, timing)
+                for row in trial['edits']:
+                    plan, check = row['plan'], row['native']
+                    if not driver:
+                        row['cpuUs'] = plan['cpuUs'] + check['cpuUs']
+                        row['maxRssBytes'] = max(plan['maxRssBytes'], check['maxRssBytes'])
+                    job = job_path(state, row['submission'])
+                    require((job / 'settled').is_file() and not (job / 'blobs').exists(), 'unpruned edit')
+                cells = native.validate(trial)
+                require(all(c['cargoUs'] > 0 and c['inspections'] > 0 for c in cells.values())
+                        and not db.execute('SELECT 1 FROM jobs WHERE releases!=1').fetchone()
+                        and not db.execute('SELECT 1 FROM payloads WHERE packet IS NOT NULL').fetchone()
+                        and not list(service.glob('source-*')), 'incomplete measurement or cleanup')
+                print('hosted-loopback', host, encode(native.summarize(cells)).decode(), flush=True)
+                return trial
+            finally:
+                subprocess.check_output([*command, 'revoke'])
+                until(lambda: not db.execute('SELECT 1 FROM jobs WHERE releases=0').fetchone(), 90)
+
+
+def compare(root, tools, binary, metadata, seeded, pairs, driver=None):
+    machine = sha(uuid.uuid4().bytes)
+    args = tools, binary, metadata
+    # Control and measured workers both have the same qualified image and
+    # seed. No fault hooks, paused containers or held ACKs in these trials.
+    control = run(root / 'control', *args, seeded, machine, 0, immediate=True)
+    measured = run(root / 'seeded', *args, seeded, machine, pairs, driver=driver)
+    if not driver:
+        require(native.sources(control) == {k: v for k, v in native.sources(measured).items() if k[1] < 2},
+                'control edits differ')
+    if pairs:
+        cold = decode(subprocess.check_output([sys.executable, '-E', '-s', '-B', tools / 'host/prepare.py',
+                                               'qualify', '--image', seeded['image'], '--marginal', metadata]))
+        trial = run(root / 'cold-trial', *args, cold, machine, pairs, driver=driver)
+        print(encode(native.report([trial, measured])).decode(), flush=True)
