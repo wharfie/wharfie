@@ -1,0 +1,31 @@
+name: Portable SDK kit
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [dual/485-sdk-kit, master]
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-kit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          echo "Candidate: $CANDIDATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise process peers on Linux glibc x64
+        shell: bash
+        run: |
+          python3 -ISB conformance/v1/sdk/kit.py self-test | tee "$RUNNER_TEMP/sdk-results"
+          cat "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
