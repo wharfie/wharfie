@@ -1,0 +1,221 @@
+namespace guard
+
+// Ordinary, untimed Activity Protocol v1. All arity checks are on objects
+// without duplicate keys (decode or canonical has already checked them).
+priv fn invalid() -> stage.Error { stage.Error { code: "INTEGRITY" } }
+
+priv fn field(v: codec.Value, key: str) -> codec.Value fails { stage.Error } {
+    if v is .Object(fields) {
+        for i in 0..fields.len() {
+            if fields[i].key == key { return fields[i].value.clone() }
+        }
+    }
+    fail invalid()
+}
+
+priv fn text(v: codec.Value, key: str) -> str fails { stage.Error } {
+    let value = field(v, key)?
+    if value is .String(s) { return s.clone() }
+    fail invalid()
+}
+
+priv fn number(v: codec.Value, key: str, expected: u64) fails { stage.Error } {
+    let value = field(v, key)?
+    if value is .Number(n) {
+        if n == expected.to_f64() { return }
+    }
+    fail invalid()
+}
+
+priv fn object(v: codec.Value) -> u64 fails { stage.Error } {
+    if v is .Object(fields) { return fields.len() }
+    fail invalid()
+}
+
+priv fn member(key: str, value: codec.Value) -> codec.Member {
+    codec.Member { key: key.clone(), value: value.clone() }
+}
+
+priv fn encoded(v: codec.Value) -> Vec<u8> fails { stage.Error } {
+    codec.canonical(v) ?? fail invalid()
+}
+
+priv fn identifier(id: str, prefix: str) fails { stage.Error } {
+    if id.len() != prefix.len() + 43 { fail invalid() }
+    for i in 0..prefix.len() {
+        if id.byte(i) != prefix.byte(i) { fail invalid() }
+    }
+    for i in prefix.len()..id.len() {
+        let b = id.byte(i)
+        if !(b >= 'A' && b <= 'Z') && !(b >= 'a' && b <= 'z') &&
+            !(b >= '0' && b <= '9') && b != '_' && b != '-' { fail invalid() }
+    }
+}
+
+priv fn protocol(v: codec.Value) fails { stage.Error } {
+    if text(v, "protocol")? != "wharfie.activity" { fail invalid() }
+    number(v, "protocolVersion", 1)?
+}
+
+priv fn start_shape(v: codec.Value) fails { stage.Error } {
+    protocol(v)?
+    if object(v)? != 11 || text(v, "type")? != "start" || !stage.valid_id(text(v, "activityId")?) {
+        fail invalid()
+    }
+    identifier(text(v, "attemptId")?, "wla_")?
+    identifier(text(v, "invocationId")?, "wfi_")?
+    identifier(text(v, "runId")?, "wfr_")?
+    identifier(text(v, "revisionId")?, "wrv1_")?
+    let token = text(v, "fencingToken")?
+    let caller = field(v, "caller")?
+    if token.len() == 0 || token.len() > 512 || object(caller)? != 1 ||
+        object(field(caller, "metadata")?)? != 0 { fail invalid() }
+    let request: Vec<codec.Member> = [
+        member("caller", caller), member("input", field(v, "input")?)
+    ]
+    if encoded(.Object(move request))?.len() > 983040 { fail invalid() }
+}
+
+/// Complete canonical body supplied by the owner, including its private fence.
+pub fn start_body(start: codec.Value) -> Vec<u8> fails { stage.Error } {
+    let body = encoded(start)?
+    if body.len() > codec.MAX_BYTES { fail invalid() }
+    start_shape(start)?
+    body
+}
+
+/// Observation 1 substitutes only the fence, hashing its unquoted UTF-8.
+pub fn start_digest(start: codec.Value) -> str fails { stage.Error } {
+    let _ = start_body(start)?
+    let digest = codec.sha256_hex(text(start, "fencingToken")?)
+    if start is .Object(fields) {
+        let copy = fields.clone()
+        for i in 0..copy.len() {
+            if copy[i].key == "fencingToken" {
+                copy[i] = member("fenceDigest", .String(move digest))
+                return codec.sha256_hex(encoded(.Object(move copy))?)
+            }
+        }
+    }
+    fail invalid()
+}
+
+priv fn error_body(v: codec.Value) fails { stage.Error } {
+    let name = text(v, "name")?
+    if object(v)? != 4 || !stage.valid_id(text(v, "code")?) || name.len() == 0 ||
+        name.len() > 512 { fail invalid() }
+    let _ = text(v, "message")?
+    let _ = object(field(v, "details")?)?
+}
+
+priv struct Sequence {
+    attempt: str
+    count: u64 = 0
+    raw: u64 = 0
+    logs: u64 = 0
+    terminal: bool = false
+}
+
+priv fn allowed(q: Sequence, size: u64) -> bool {
+    !q.terminal && q.count < 257 && size > 0 && size <= codec.MAX_BYTES &&
+        size <= 9437184 - q.raw
+}
+
+// Called on each complete physical body, both live and on readback. Valid
+// wire failures have their own terminals. No effects, cancel or deadlines.
+priv fn accept(mut q: Sequence, v: codec.Value, raw: u64, size: u64) fails { stage.Error } {
+    if !allowed(q, raw) || text(v, "attemptId")? != q.attempt { fail invalid() }
+    protocol(v)?
+    number(v, "sequence", q.count + 1)?
+    match text(v, "type")? {
+        "log" => {
+            if object(v)? != 8 || q.count >= 256 || size > 8388608 - q.logs { fail invalid() }
+            match text(v, "level")? {
+                "trace" | "debug" | "info" | "warn" | "error" => ()
+                _ => fail invalid()
+            }
+            let _ = text(v, "message")?
+            let _ = object(field(v, "fields")?)?
+            q.logs += size
+        }
+        "completed" => {
+            if object(v)? != 6 { fail invalid() }
+            let _ = field(v, "result")?
+            q.terminal = true
+        }
+        "failed" | "protocol-failed" => {
+            if object(v)? != 6 { fail invalid() }
+            error_body(field(v, "error")?)?
+            q.terminal = true
+        }
+        _ => fail invalid()
+    }
+    q.count += 1
+    q.raw += raw
+}
+
+// Prefixes are physical bytes, charged to neither body budget.
+pub const MAX_TRANSCRIPT: u64 = 1048580 + 9437184 + 4 * 257
+
+pub struct Exit {
+    pub leader_status: i32
+    pub stdout_ended: bool
+    pub reporter_stopped: bool
+    pub group_exited: bool
+}
+
+pub struct Verified {
+    pub start_digest: str
+    pub frames_digest: str
+    pub terminal_digest: str
+    pub terminal: codec.Value
+}
+
+priv fn length(data: [u8], pos: u64) -> u64 fails { stage.Error } {
+    if pos > data.len() || data.len() - pos < 4 { fail invalid() }
+    let n = std.bytes.load_u32_be(data, pos).to_u64()
+    if n == 0 || n > codec.MAX_BYTES || n > data.len() - pos - 4 { fail invalid() }
+    n
+}
+
+/// Same verifier for collection, committed readback and the private proof
+/// controls. Compare with an independently resolved start only after checking
+/// the complete transcript on its own terms, including its own attempt ID.
+pub fn verify(expected: codec.Value, data: [u8], observed: Exit) -> Verified fails { stage.Error } {
+    if data.len() > MAX_TRANSCRIPT || observed.leader_status != 0 || !observed.stdout_ended ||
+        !observed.reporter_stopped || !observed.group_exited { fail invalid() }
+    let end = 4 + length(data, 0)?
+    let start = codec.decode(data[4..end]) ?? fail invalid()
+    let original = start_body(start)?
+    if original.len() != end - 4 ||
+        std.bytes.common_prefix_len(original, data[4..end]) != original.len() { fail invalid() }
+    let q = Sequence { attempt: text(start, "attemptId")? }
+    let hash = std.crypto.Sha256.new()
+    hash.update("[")
+    let pos = end
+    while pos < data.len() {
+        let n = length(data, pos)?
+        if !allowed(q, n) { fail invalid() }
+        pos += 4
+        let frame = codec.decode(data[pos..pos+n]) ?? fail invalid()
+        let bytes = encoded(frame)?
+        accept(mut q, frame, n, bytes.len())?
+        if q.count > 1 { hash.update(",") }
+        hash.update(bytes)
+        pos += n
+        if q.terminal {
+            if pos != data.len() { fail invalid() }
+            hash.update("]")
+            let anchor = start_body(expected)?
+            if anchor.len() != original.len() ||
+                std.bytes.common_prefix_len(anchor, original) != original.len() {
+                fail stage.Error { code: "foreign-attempt" }
+            }
+            return Verified {
+                start_digest: start_digest(start)?, frames_digest: std.enc.hex_str(hash.finish()),
+                terminal_digest: codec.sha256_hex(bytes), terminal: move frame
+            }
+        }
+    }
+    fail invalid()
+}

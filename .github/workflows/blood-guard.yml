@@ -1,0 +1,72 @@
+name: Blood guard
+
+on:
+  push:
+    branches: [master, dual/496-blood-guard]
+    paths:
+      - '.github/workflows/blood-guard.yml'
+      - 'engines/blood/guard/**'
+      - 'engines/blood/stage/lib/**'
+      - 'engines/blood/codec/lib/**'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'conformance/v1/**'
+  pull_request:
+    paths:
+      - '.github/workflows/blood-guard.yml'
+      - 'engines/blood/guard/**'
+      - 'engines/blood/stage/lib/**'
+      - 'engines/blood/codec/lib/**'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'conformance/v1/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-guard-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - name: Check head and reviewed source trees
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          tools=$(git rev-parse HEAD:experiments/blood-runtime/toolchain)
+          codec=$(git rev-parse HEAD:engines/blood/codec/lib)
+          stage=$(git rev-parse HEAD:engines/blood/stage/lib)
+          guard=$(git rev-parse HEAD:engines/blood/guard/lib)
+          handler=$(git rev-parse HEAD:conformance/v1/driver/witness.go)
+          echo "source=$HEAD_SHA tools=$tools codec=$codec stage=$stage guard=$guard handler=$handler runner=$ImageVersion"
+          test "$tools" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
+          test "$codec" = cec2615884e20bc58e9066a48e589bec00a8219d
+          test "$stage" = 64fc7ae2b1beba304cd0a6ca31bc26bfff0ce555
+          test "$handler" = d40a61c5762f1a5b84d301d36921c40f91b62ce0
+          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld || ! -x /usr/bin/strace ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld-18 strace
+          fi
+      - name: Build isolated consumer on verified Blood
+        shell: bash
+        run: |
+          tools="$PWD/experiments/blood-runtime/toolchain"
+          root="$RUNNER_TEMP/blood"
+          bash "$tools/install.sh" "$root"
+          mkdir -p "$root/guard"/{codec,stage}
+          git archive HEAD:engines/blood/codec/lib | tar -x -C "$root/guard/codec"
+          git archive HEAD:engines/blood/stage/lib | tar -x -C "$root/guard/stage"
+          git archive HEAD:engines/blood/guard workspace.blood lib probe | tar -x -C "$root/guard"
+          cd "$root/guard/probe"
+          bash "$tools/build.sh" "$root" probe.main "$root/probe"
+          sha256sum "$root/probe"
+      - name: Verify original frames and exit bindings
+        run: python3 -I -B engines/blood/guard/verify.py "$RUNNER_TEMP/blood/probe"

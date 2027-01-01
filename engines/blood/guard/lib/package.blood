@@ -1,0 +1,4 @@
+Package {
+    name: "guard"
+    deps: [Dep { name: "codec" }, Dep { name: "stage", allow_ffi: true }]
+}
