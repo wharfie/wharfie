@@ -1,11 +1,11 @@
 namespace supervision
 
-priv fn activity(input: i32, output: i32, deadline: i64) -> u8 needs { Os } {
+priv fn activity(input: i32, output: i32, deadline: i64, stop: i64) -> u8 needs { Os } {
     if Os.setpgid(0, 0) != 0 || Os.chdir(c"scratch") != 0 { return 101 }
     if Os.dup2(input, 0) != 0 || Os.dup2(output, 1) != 1 { return 102 }
     // Bound regular stdout too. Two maximum frames and one trailing byte.
     if Os.limit(1, 2097161) != 0 || Os.close_range(3, std.u32.MAX, 0) != 0 { return 103 }
-    if Os.ms(0) >= deadline { return 105 }
+    if Os.ms(0) >= deadline || Os.ms(1) >= stop { return 105 }
     let _ = Os.exec(c"/usr/bin/python3", c"-ISB", c"../activity.py", c"WHARFIE_NATIVE_MODE=activity")
     104
 }
@@ -13,13 +13,19 @@ priv fn activity(input: i32, output: i32, deadline: i64) -> u8 needs { Os } {
 priv struct Attempt {
     writer: i32
     deadline: i64
+    origin: i64
     stop: i64
+    exit_mono: i64 = 0
+    term_mono: i64 = 0
     ack: bool = false
     lost: bool = false
+    bad_request: bool = false
     interrupt: Interruption = .None
     interrupted: i64 = 0
+    interrupt_mono: i64 = 0
     delivery: Delivery = .None
     deferred: i32 = 0
+    last_deferred: i64 = 0
     term: i64 = 0
     killed: i64 = 0
     leader_status: i32 = -1
@@ -29,30 +35,38 @@ priv struct Attempt {
     failed: bool = false
 }
 
-priv fn observe_owner(control: i32, mut a: Attempt) needs { Os } {
+// Only one notification is legal after release. Drain a queued S/A and
+// subsequent EOF together; allow bounded retries for interrupted reads.
+priv fn drain_control(control: i32, mut a: Attempt) needs { Os } {
     if a.lost { return }
     let byte = std.bytes.Bytes.zeroed(1)
-    let buf = byte.slice_mut(0, 1)
-    let n = Os.read(control, mut buf)
-    if n == -11 || n == -4 { return }
-    if n == 1 && !a.ack && a.writer >= 0 && (byte.to_str() ?? "") == "S" {
-        a.ack = true
-        if !save(c"ack", "1") { a.failed = true }
-        return
+    let budget: i32 = 4
+    while budget > 0 {
+        budget -= 1
+        let buf = byte.slice_mut(0, 1)
+        let n = Os.read(control, mut buf)
+        if n == -11 { return }
+        if n == 0 {
+            a.lost = true
+            if !a.ack && a.writer >= 0 {
+                let _ = Os.close(a.writer)
+                a.writer = -1
+            }
+            if !save(c"lost", "${Os.ms(0)}") { a.failed = true }
+            return
+        }
+        if n == 1 && !a.ack && a.writer >= 0 && (byte.to_str() ?? "") == "S" {
+            a.ack = true
+            if !save(c"ack", "1") { a.failed = true }
+        } else if n == 1 && !a.ack && a.writer >= 0 && (byte.to_str() ?? "") == "A" {
+            let _ = Os.close(a.writer)
+            a.writer = -1
+        } else if n != -4 {
+            a.failed = true
+            return
+        }
     }
-    if n == 1 && !a.ack && a.writer >= 0 && (byte.to_str() ?? "") == "A" {
-        let _ = Os.close(a.writer)
-        a.writer = -1
-        return
-    }
-    if n != 0 { a.failed = true }
-    a.lost = true
-    if !a.ack && a.writer >= 0 {
-        // No complete-delivery latch: even a whole frame might be in flight.
-        let _ = Os.close(a.writer)
-        a.writer = -1
-    }
-    if !save(c"lost", "${Os.ms(0)}") { a.failed = true }
+    a.failed = true
 }
 
 priv fn cap_stop(mut a: Attempt, limit: i64) {
@@ -60,13 +74,14 @@ priv fn cap_stop(mut a: Attempt, limit: i64) {
 }
 
 priv fn authorized(mut a: Attempt) -> bool needs { Os } {
-    // Test cut: make the request visible during this very check, after expiry.
+    // Test cut: publish or alter the request during this very check.
     if exists(c"hold-accept") && exists(c"first-response") && !exists(c"resume-check") {
         if !save(c"checking", "${Os.ms(0)}") { a.failed = true }
         while Os.ms(1) < a.stop && !exists(c"resume-check") { pause() }
     }
     if !exists(c"authorized") { return false }
     if matching_request() { return true }
+    a.bad_request = true
     a.failed = true
     false
 }
@@ -76,7 +91,8 @@ priv fn interrupt(mut a: Attempt, can_cancel: bool) needs { Os } {
     let requested = can_cancel && a.ack && authorized(mut a)
     // Sample acceptance only after verifying durable intent. Expiry wins ties.
     let now = Os.ms(0)
-    let grace = Os.ms(1) + 5000
+    let mono = Os.ms(1)
+    let grace = mono + 5000
     if now >= a.deadline {
         a.interrupt = .Expired
         // A delayed observation must not grant a fresh grace period.
@@ -88,6 +104,7 @@ priv fn interrupt(mut a: Attempt, can_cancel: bool) needs { Os } {
         return
     }
     a.interrupted = now
+    a.interrupt_mono = mono
     cap_stop(mut a, grace)
     if !save(c"interruption", "$now") { a.failed = true }
 }
@@ -97,15 +114,25 @@ priv fn interrupt(mut a: Attempt, can_cancel: bool) needs { Os } {
 priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { Os } {
     let exiting = false
     while !a.failed && !wire.invalid {
-        observe_owner(control, mut a)
+        drain_control(control, mut a)
         if !wire.terminal {
             interrupt(mut a, true)
             relay(mut a)
         }
         if Os.ms(1) > a.stop { break }
         receive(output, mut wire, mut a, false)
+        // Fault cut: deschedule after the clock/control checks but before
+        // observing exit. The activity can finish while the guard is paused.
+        if (exists(c"hold-wait") || (wire.terminal && exists(c"hold-zero"))) && !exists(c"observe-exit") {
+            if !save(c"before-wait", "${Os.ms(1)} ${a.stop}") || !await_file(c"observe-exit") {
+                a.failed = true
+                break
+            }
+        }
         let seen = Os.waitid(pid, 16777221) // WNOWAIT | WNOHANG | WEXITED
         if seen == pid {
+            a.exit_mono = Os.ms(1)
+            if a.exit_mono >= a.stop { a.failed = true }
             exiting = true
             break
         }
@@ -113,6 +140,7 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
         pause()
     }
     if !exiting {
+        a.term_mono = Os.ms(1)
         a.term = Os.ms(0)
         let _ = Os.signal(-pid, 15)
         let end = Os.ms(1) + 100
@@ -121,7 +149,6 @@ priv fn run_group(pid: i32, control: i32, output: i32, mut a: Attempt, mut wire:
     a.killed = Os.ms(0)
     let rc = Os.signal(-pid, 9)
     if rc < 0 && rc != -3 { a.failed = true }
-    if a.writer >= 0 { let _ = Os.close(a.writer) }
 }
 
 priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { Os } {
@@ -151,13 +178,15 @@ priv fn collect(pid: i32, output: i32, mut a: Attempt, mut wire: Wire) needs { O
 }
 
 priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } {
-    let valid = a.ack && a.empty && !a.failed && a.term == 0 && a.leader_status == 0 &&
+    let valid = a.ack && a.empty && !a.failed && a.exit_mono > 0 && a.term == 0 && a.leader_status == 0 &&
         wire.terminal && wire.ended && !wire.invalid
     let info = "pid=$pid deadline=${a.deadline} ack=${a.ack} lost=${a.lost} interruption=${a.interrupt} at=${a.interrupted}"
-    info.push(" delivery=${a.delivery} deferred=${a.deferred} terminalAt=${wire.terminal_at}")
+    info.push(" originMono=${a.origin} stopMono=${a.stop} exitMono=${a.exit_mono} termMono=${a.term_mono}")
+    info.push(" interruptMono=${a.interrupt_mono} lastDeferredMono=${a.last_deferred}")
+    info.push(" badRequest=${a.bad_request} delivery=${a.delivery} deferred=${a.deferred} terminalAt=${wire.terminal_at}")
     info.push(" term=${a.term} kill=${a.killed} status=${a.leader_status} reaped=${a.reaped} empty=${a.empty}")
     info.push(" helperStatus=${a.helper_status} bytes=${wire.data.len()} reads=${wire.reads}")
-    info.push(" terminal=${wire.terminal} invalid=${wire.invalid} valid=$valid")
+    info.push(" logged=${wire.logged} terminal=${wire.terminal} ended=${wire.ended} invalid=${wire.invalid} valid=$valid")
     if !save(c"stdout.bin", wire.data) || !save(c"evidence", info) || !sync_root(false) { return 44 }
     if a.empty && Os.rmdir(c"scratch") != 0 { return 45 }
     // These observations go to the owner only. A broken proof pipe after
@@ -167,7 +196,7 @@ priv fn record(pid: i32, proof: i32, a: Attempt, wire: Wire) -> u8 needs { Os } 
     0
 }
 
-priv fn supervise(control: i32, input: i32, writer: i32, proof: i32, deadline: i64) -> u8 needs { Os } {
+priv fn supervise(control: i32, input: i32, writer: i32, proof: i32, deadline: i64, origin: i64) -> u8 needs { Os } {
     let reader: i32 = -1
     let output: i32 = -1
     if exists(c"file") {
@@ -178,15 +207,15 @@ priv fn supervise(control: i32, input: i32, writer: i32, proof: i32, deadline: i
         if Os.pipe(mut reader, mut output, 0) != 0 || Os.fcntl(reader, 4, 2048) != 0 { return 41 }
     }
     let watchdog: i64 = if exists(c"watchdog") { 30000 } else if exists(c"cap") { 2000 } else { 15000 }
-    let a = Attempt { writer, deadline, stop: Os.ms(1) + watchdog }
+    let a = Attempt { writer, deadline, origin, stop: origin + watchdog }
     let wire = Wire { data: std.bytes.Bytes.new() }
-    if Os.ms(0) >= deadline {
+    if Os.ms(0) >= deadline || Os.ms(1) >= a.stop {
         if Os.rmdir(c"scratch") != 0 { return 43 }
         return 0
     }
     let pid = Os.fork()
     if pid < 0 { return 42 }
-    if pid == 0 { return activity(input, output, deadline) }
+    if pid == 0 { return activity(input, output, deadline, a.stop) }
     let _ = Os.close(input)
     let _ = Os.close(output)
     if Os.setpgid(pid, pid) != 0 && Os.getpgid(pid) != pid {
@@ -196,5 +225,9 @@ priv fn supervise(control: i32, input: i32, writer: i32, proof: i32, deadline: i
     run_group(pid, control, reader, mut a, mut wire)
     collect(pid, reader, mut a, mut wire)
     let _ = Os.close(reader)
+    // An entire regular-file reply and exit can race the last control read.
+    // Never infer a missing S from the child's transcript or exit code.
+    drain_control(control, mut a)
+    if a.writer >= 0 { let _ = Os.close(a.writer) }
     record(pid, proof, a, wire)
 }

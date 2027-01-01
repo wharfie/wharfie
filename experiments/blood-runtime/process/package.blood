@@ -4,7 +4,7 @@ Package {
     toolchain: "0.0.30"
     ffi: Ffi {
         symbols: [
-            "probe_*", "access", "chdir", "clearenv", "close", "close_range", "dup2",
+            "probe_*", "access", "chdir", "close", "close_range", "dup2",
             "flock", "fork", "fsync", "getpgid", "getpid", "mkdir", "rename", "rmdir",
             "setpgid", "setsid", "umask", "usleep"
         ]

@@ -65,11 +65,16 @@ priv fn relay(mut a: Attempt) needs { Os } {
         a.failed = true
         return
     }
-    if Os.ms(1) >= a.stop { return }
-    let n = Os.write(a.writer, frame)
+    // Inject EINTR before, never after, the syscall. Real nonblocking
+    // backpressure exercises the same no-progress path with EAGAIN.
+    let interrupted = a.deferred == 0 && exists(c"inject-eintr")
+    let now = Os.ms(1)
+    if now >= a.stop { return }
+    let n: i64 = if interrupted { -4 } else { Os.write(a.writer, frame) }
     if n == -11 || n == -4 {
         if a.deferred == 0 && !save(c"deferred", "$n") { a.failed = true }
         a.deferred += 1
+        a.last_deferred = now
     } else if n == frame.len().to_i64() {
         a.delivery = .Sent
         if !save(c"relayed", frame) { a.failed = true }
@@ -101,6 +106,8 @@ priv fn accept(mut wire: Wire, interrupt: Interruption) -> bool {
         log.push_str(r#"{"protocol":"wharfie.activity","protocolVersion":1,"type":"log","attemptId":"attempt-1","sequence":1,"level":"info","message":""#)
         log.resize(log.len() + 65536, 120)
         log.push_str(r#"✓","fields":{}}"#)
+        // ADR 0010: only an earlier cancellation allows cleanup logs
+        // across expiry. Otherwise the next frame must be deadline-exceeded.
         wire.logged = interrupt != .Expired && body == (log.to_str() ?? "")
         return wire.logged
     }
@@ -150,7 +157,7 @@ priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) needs
     } else if have > 4 && have == wire.size + 4 {
         // Re-check at observation, including buffered output after exit.
         interrupt(mut a, false)
-        if Os.ms(1) > a.stop || !accept(mut wire, a.interrupt) {
+        if Os.ms(1) >= a.stop || !accept(mut wire, a.interrupt) {
             wire.invalid = true
         } else if wire.terminal {
             if a.interrupt == .Cancel && a.delivery != .Sent {

@@ -30,7 +30,7 @@ extern service Os {
     fn getpid() -> i32 = "getpid"
     fn setpgid(pid: i32, group: i32) -> i32 = "setpgid"
     fn getpgid(pid: i32) -> i32 = "getpgid"
-    fn clearenv() -> i32 = "clearenv"
+    fn exec_empty(path: std.ffi.CStr) -> i32 = "probe_exec_empty"
     fn exec(path: std.ffi.CStr, flag: std.ffi.CStr, script: std.ffi.CStr, setting: std.ffi.CStr) -> i32 = "probe_exec"
 }
 
@@ -40,6 +40,29 @@ priv fn pause() needs { Os } {
 
 priv fn exists(path: std.ffi.CStr) -> bool needs { Os } {
     Os.access(path, 0) == 0
+}
+
+// Linux lists this thread's direct children as space-separated PIDs.
+// Only use a complete first field; the caller checks it against waitid.
+priv fn first_child() -> i32 needs { Os } {
+    let fd = Os.open(c"/proc/thread-self/children", 0, 0)
+    if fd < 0 { return -1 }
+    let data = std.bytes.Bytes.zeroed(8)
+    let buf = data.slice_mut(0, 8)
+    let n = Os.read(fd, mut buf)
+    let _ = Os.close(fd)
+    if n <= 0 { return -1 }
+    let bytes = data.view_range(0, n.to_u64())
+    let pid: i32 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let ch = bytes[i].to_i32()
+        if ch == 32 { return pid }
+        if ch < 48 || ch > 57 { return -1 }
+        pid = pid * 10 + ch - 48
+        i += 1
+    }
+    -1
 }
 
 priv fn await_file(path: std.ffi.CStr) -> bool needs { Os } {

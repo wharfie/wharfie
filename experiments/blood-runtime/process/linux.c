@@ -64,6 +64,12 @@ int probe_limit(int resource, uint64_t max) {
     return setrlimit(resource, &limit);
 }
 
+int probe_exec_empty(const char *path) {
+    char *const args[] = { (char *)path, NULL };
+    char *const env[] = { NULL };
+    return execve(path, args, env);
+}
+
 int probe_exec(const char *path, const char *flag, const char *script, const char *setting) {
     char *const args[] = { (char *)path, (char *)flag, (char *)script, NULL };
     char *const env[] = { (char *)setting, NULL };

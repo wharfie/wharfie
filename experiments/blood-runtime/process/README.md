@@ -30,25 +30,36 @@ cd "$root"
 
 Check the job conclusion and the trace together. The first record identifies
 the checkout and executable. Each passing case records PIDs, counts and the
-owner's decision when present. Times are Unix milliseconds; `status` is raw
-`waitpid` status (9 means SIGKILL, 4352 means exit 17). `kill` is the time
-of the final **group signal**, even for a normally exited leader. The job
+owner's decision when present. `*Mono` times are monotonic milliseconds from
+the runner's clock; other timestamps are Unix milliseconds. `status` and
+`guardStatus` are raw `waitpid` statuses (9 means SIGKILL, 4352 means exit
+17). `notice` is the owner's control write result (`-32` means `EPIPE`).
+`kill` is the time of the final **group signal**, even for an exited leader. The job
 retains `trace.jsonl` for seven days. Input, output, cancellation frames and
 physical journals stay in disposable test roots.
 
 ## Who controls what
 
-- [Owner](main.blood): keep only the decision stream, replace stdin and
-  stderr with `/dev/null`, clear the environment and fork a trusted guard.
-  After readiness, fsync the start frame, rename it to `started`, fsync
-  the directory, then
-  release the guard through a private pipe with the original absolute
-  deadline. Test gates separate readiness, persistence and release. This file
-  models the start barrier; the real fenced transaction belongs to the ledger.
+- [Owner](main.blood): keep the decision stream, replace stdin and stderr
+  with `/dev/null` and close other inherited descriptors. Before forking,
+  re-exec `/proc/self/exe` with an empty environment if the initial image
+  contains any environment bytes. The driver supplies a synthetic operator
+  canary and checks empty `/proc/<pid>/environ` for **both** owner and guard.
+  The activity separately checks its single explicit setting after exec.
+- After readiness, fsync the start frame, rename it to `started`, fsync the
+  directory, then release the guard with the original absolute deadline.
+  This file models the start barrier; the fenced transaction belongs to the ledger.
 - The owner alone writes start to a 4 KiB nonblocking pipe, advancing on short
-  writes. A separate control byte says the **whole** write finished. If that
-  byte is missing at owner loss, the guard closes its copy of stdin. Otherwise
-  it keeps stdin open for at most one cancel. Neither path resends start.
+  writes. `S` confirms the whole write, `A` abandons it. The guard drains
+  pending control bytes and EOF again before recording evidence. `A` or owner
+  loss without `S` closes stdin; a full reply cannot replace `S`. With `S`,
+  keep stdin open for at most one cancel. Never resend start.
+- Every live owner path after fork waits for the guard, including failed
+  release and `EPIPE`. After 40 seconds force a stop and allow two seconds
+  to reap. The single-attempt owner is itself a subreaper: if the guard dies,
+  allow two seconds to kill and reap adopted children. Check direct parentage
+  with `waitid(WNOWAIT)` before signaling. Adoption blocks settlement and
+  cannot replace guard evidence.
 - [Guard](guard.blood): detach from the owner, give up its decision stream
   before readiness, become a Linux subreaper and create 0700 scratch. Only
   after release, launch the external fixture in a new process group with an
@@ -61,25 +72,33 @@ physical journals stay in disposable test roots.
   `EINTR` on a nonblocking write within `PIPE_BUF` leaves delivery pending.
   Owner loss, pressure and repeated requests never restart five-second
   grace or extend the independent watchdog.
-- The guard observes leader exit with `waitid(WNOWAIT)`. On a forced stop
-  send TERM, allow 100 ms, then KILL the group. On normal exit KILL remaining
+- The watchdog starts at guard receipt (`originMono`). Sample `exitMono`
+  immediately after `waitid(WNOWAIT)` observes the leader. Exit at or after
+  `stopMono` cannot qualify, even with a valid terminal and status zero.
+  On a forced stop send TERM, allow 100 ms, then KILL the group. On normal exit KILL remaining
   helpers too. Keep the leader unreaped through the last signal. Allow two
   seconds to reap to `ECHILD`, check group absence and drain output. Save
   evidence before sending observations to the owner. Remove empty scratch
   only after confirming exit. `V` means valid fixture evidence; `X` means
-  confirmed exit. Only a live owner with both and a clean guard exit can
-  report `ELIGIBLE`. This is a precondition for settlement, **not** a commit.
+  confirmed exit. Only a live owner with a successful `S`, both observations
+  and a clean guard exit can report `ELIGIBLE`. This is a precondition for
+  settlement, **not** a commit.
 - [Wire](wire.blood) accepts just two known JSON bodies per reply (one log
   and a matching terminal), with 4-byte big-endian lengths, a 1 MiB per-frame
   limit and at most 4 KiB per read. A regular file has independent reader and
   writer offsets; an early zero-byte read is provisional. The fixture writes
   sequentially to either kind of stdout. This tests transport, not a general
   JSON parser, the full Activity Protocol validator or evidence reconciliation.
+  [Accepted ADR 0010](../../../docs/architecture/decisions/0010-versioned-activity-attempt-protocol.md)
+  permits cleanup logs across expiry only if cancellation won earlier.
+  Otherwise only `deadline-exceeded` is allowed after expiry.
+  [ADR 0043](../../../docs/architecture/decisions/0043-workflow-activity-deadlines.md)
+  is proposed; it does not change this probe's protocol.
 - [Linux bindings](linux.blood) call libc or [single-call ABI adapters](linux.c)
   for pointers, `errno`, variadic calls and native structs. The Python
   [activity](activity.py) supplies observable behavior; the [driver](witness.py)
-  injects cuts, checks actual bytes and reaps orphan **guards**. The guard
-  must account for the leader and every helper itself.
+  injects cuts, checks actual bytes and reaps orphan **guards**. Any leader
+  or helper left for the driver to reap fails the case.
 
 ## Read the cases
 
@@ -87,12 +106,18 @@ physical journals stay in disposable test roots.
 | --- | --- |
 | `unstarted`, `started` | SIGKILL before start or between sync and release. Zero module initializations or entries. Only the second retains a durable start. |
 | `fail-file-sync`, `fail-dir-sync`, `expired-release`, `expired-write` | Inject `EBADF` at either start sync or delay release past expiry: no initialization. Delay only the first write: zero bytes. |
+| `expired-launch`, `guard-first` | Expire between receipt and fork, or finish a file reply before `S`. Observe real `EPIPE` on `A` or `S`, reap, retain no `V` and report `BLOCKED`. |
+| `guard-before`, `guard-death` | Kill the guard before release or with a live leader and helper. Verify blocked settlement, adoption counts, retained scratch and no surviving descendants. |
 | `pipe`, `file` | Exact large start under backpressure; fragmented UTF-8 log and terminal; stdin open; one initialization and entry. |
+| `queued-s`, `queued-eof` | Pause before `waitid`. Finish a regular-file reply without waiting for the guard to read `S`. Recover `S` alone or followed by owner EOF; only a live owner may decide. |
 | `released`, `partial`, `unacknowledged` | Kill just after release, during a blocked write or after a whole write before notification. Observe zero bytes, a strict prefix or exactly one full frame followed by EOF. No resend or decision. |
 | `finish`, `between`, `cancel` | Kill after entry or after the guard observed the log. Retain completion or cancellation across expiry without a live decision stream. |
 | `full-cancel`, `after-cancel` | Hold 4,096 queued bytes at acknowledgement. Require `EAGAIN`, owner death and one cancel after drain. Separately kill after delivery, repeat the request and require the original grace. |
-| `publication`, `stale` | Kill the publisher before authorization and recover the exact request. Reject replay against changed bytes. |
+| `no-drain`, `eintr` | Keep the page full through cancellation grace with no relay. Separately inject one no-byte `EINTR` before the syscall and verify one real delivery. |
+| `publication`, `stale`, `altered` | Kill the publisher and recover the exact request. Check rejection by the publisher and separately by the guard after changing the authorized attempt ID. |
 | `crossed`, `deadline`, `late` | Reject success after cancellation or expiry as invalid. A cancel pending on the first post-expiry check loses. Accept a matching deadline terminal. |
+| `late-log`, `cleanup-log` | Send the same log after expiry. Reject it unless cancellation already owns grace. |
+| `late-zero`, `late-grace` | Pause after a terminal but before `waitid`. Allow exit zero only after watchdog or cancellation grace expires; require `X` alone. |
 | `leftover`, `unknown`, `unknown-group` | Reap a helper after normal exit. Losing `X` blocks settlement. An inconclusive group check also preserves scratch, even when the driver independently confirms cleanup. |
 | `oversize`, `truncated`, `trailing`, `nonzero` | Reject an impossible size without waiting for its body, a short body, an extra byte or a nonzero exit. |
 | `stuck`, `ignore`, `cap`, `terminal-hang` | Bound cleanup after owner loss, cancellation or a terminal without exit. A shorter watchdog still wins. |
@@ -101,6 +126,6 @@ physical journals stay in disposable test roots.
 The driver checks `/proc`, process-group absence and no adopted children
 left to reap, including zombies. The envelope is trusted same-user work in
 one process group, a responsive kernel and local filesystem. It excludes
-detached descendants, hostile code, guard death, power loss and distributed
-recovery. The watchdog case exercises Blood, not the experimental Rust/Node
-bridge.
+detached descendants, hostile code, loss of both supervisors, power loss and
+distributed recovery. The watchdog case exercises Blood, not the experimental
+Rust/Node bridge.

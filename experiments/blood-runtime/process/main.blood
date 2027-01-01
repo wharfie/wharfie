@@ -27,9 +27,13 @@ priv fn guard(control: i32, input: i32, writer: i32, proof: i32) -> u8 needs { O
             return 0
         }
         if n == 8 {
+            let origin = Os.ms(1)
             let deadline = std.bytes.load_u64_be(release, 0).to_i64()
             if deadline <= 0 || !exists(c"started") { return 34 }
-            return supervise(control, input, writer, proof, deadline)
+            if exists(c"hold-launch") {
+                if !save(c"receipt", "${Os.ms(0)} $origin") || !await_file(c"launch") { return 35 }
+            }
+            return supervise(control, input, writer, proof, deadline, origin)
         }
         if n != -11 && n != -4 { return 36 }
         pause()
@@ -67,34 +71,99 @@ priv fn send_start(fd: i32, frame: [u8], deadline: i64) -> bool needs { Os } {
     pos == frame.len()
 }
 
-priv fn settle(pid: i32, reader: i32) -> u8 needs { Os } {
-    let until = Os.ms(1) + 40000
-    let status: i32 = -1
+@derive(Copy, Eq, Show)
+priv enum Start { Held, Abandoned, Written }
+
+// All paths after fork return to the same descriptor cleanup and wait.
+priv fn dispatch(release: i32, writer: i32) -> Start needs { Os } {
+    if !await_file(c"ready") || !await_file(c"admit") { return .Held }
+    let duration: i64 = if exists(c"watchdog") { 45000 } else if exists(c"short") { 2500 } else { 10000 }
+    let deadline = Os.ms(0) + duration
+    let start = start_frame(deadline)
+    if !write_synced(c"pending", start, 193, exists(c"fail-file-sync")) ||
+        Os.rename(c"pending", c"started") != 0 || !sync_root(exists(c"fail-dir-sync")) { return .Held }
+    if !save(c"synced", "$deadline") || !await_file(c"release") { return .Held }
+    let decision = std.bytes.Bytes.new()
+    decision.push_u64_be(deadline.to_u64())
+    if Os.ms(0) >= deadline || Os.write(release, decision) != 8 { return .Held }
+    if exists(c"hold-start") && (!save(c"released", "1") || !await_file(c"resume")) { return .Abandoned }
+    if !send_start(writer, start, deadline) { return .Abandoned }
+    return .Written
+}
+
+priv fn wait_guard(pid: i32, mut status: i32, budget: i64) -> i32 needs { Os } {
+    let until = Os.ms(1) + budget
     while Os.ms(1) < until {
         let done = Os.wait(pid, mut status, 1)
-        if done == pid {
-            let proof = std.bytes.Bytes.zeroed(3)
-            let buf = proof.slice_mut(0, 3)
-            let n = Os.read(reader, mut buf)
-            let bytes = if n > 0 { n.to_u64() } else { 0 }
-            if !save(c"observed", proof.view_range(0, bytes)) { return 19 }
-            let eligible = status == 0 && bytes == 2 && (proof.to_str_range(0, 2) ?? "") == "VX"
-            let decision = if eligible { "ELIGIBLE" } else { "BLOCKED" }
-            if Os.write(1, decision) != decision.len().to_i64() { return 20 }
-            if status != 0 { return 21 }
-            return 0
-        }
-        if done < 0 && done != -4 { return 22 }
+        if done == pid || (done < 0 && done != -4) { return done }
         pause()
     }
-    23
+    0
+}
+
+// This single-attempt owner has no other children. If its guard died,
+// descendants become direct children in turn. Confirm parentage with
+// WNOWAIT and pin each PID until reap; never signal a saved group number.
+priv fn reap_adopted() -> i32 needs { Os } {
+    let until = Os.ms(1) + 2000
+    let count: i32 = 0
+    while Os.ms(1) < until {
+        let status: i32 = -1
+        let child = Os.wait(-1, mut status, 1)
+        if child == -10 { return count }
+        if child > 0 {
+            count += 1
+        } else if child == 0 {
+            let pid = first_child()
+            if pid > 1 && Os.waitid(pid, 16777221) == 0 { let _ = Os.signal(pid, 9) }
+            pause()
+        } else if child != -4 {
+            return -1
+        }
+    }
+    -1
+}
+
+priv fn settle(pid: i32, reader: i32, start: Start, notice: i64) -> u8 needs { Os } {
+    let status: i32 = -1
+    let done = wait_guard(pid, mut status, 40000)
+    if done == 0 {
+        let _ = Os.signal(pid, 9)
+        let _ = wait_guard(pid, mut status, 2000)
+    }
+    let adopted = reap_adopted()
+    let proof = std.bytes.Bytes.zeroed(3)
+    let buf = proof.slice_mut(0, 3)
+    let n = Os.read(reader, mut buf)
+    let _ = Os.close(reader)
+    let bytes = if n > 0 { n.to_u64() } else { 0 }
+    let stored = save(c"observed", proof.view_range(0, bytes)) &&
+        save(c"owner-evidence", "start=$start notice=$notice guardStatus=$status adopted=$adopted")
+    let eligible = stored && start == .Written && notice == 1 && done == pid && status == 0 &&
+        adopted == 0 && bytes == 2 && (proof.to_str_range(0, 2) ?? "") == "VX"
+    let decision = if eligible { "ELIGIBLE" } else { "BLOCKED" }
+    if Os.write(1, decision) != decision.len().to_i64() { return 20 }
+    0
 }
 
 priv fn owner() -> u8 needs { Os } {
     let _ = Os.umask(63)
-    if Os.close_range(3, std.u32.MAX, 0) != 0 || Os.clearenv() != 0 || Os.ignore(13) != 0 { return 10 }
+    if Os.close_range(3, std.u32.MAX, 0) != 0 || Os.ignore(13) != 0 { return 10 }
     let sink = Os.open(c"/dev/null", 2, 0)
     if sink < 3 || Os.dup2(sink, 0) != 0 || Os.dup2(sink, 2) != 2 || Os.close(sink) != 0 { return 10 }
+    // clearenv alone leaves the original bytes in the image copied by fork.
+    // Only an image with an empty initial environment may create the guard.
+    let env = Os.open(c"/proc/self/environ", 0, 0)
+    if env < 0 { return 10 }
+    let byte = std.bytes.Bytes.zeroed(1)
+    let buf = byte.slice_mut(0, 1)
+    let n = Os.read(env, mut buf)
+    if Os.close(env) != 0 || n < 0 { return 10 }
+    if n != 0 {
+        let _ = Os.exec_empty(c"/proc/self/exe")
+        return 10
+    }
+    if Os.subreaper(1) != 0 { return 10 }
     let control: i32 = -1
     let release: i32 = -1
     let input: i32 = -1
@@ -115,38 +184,23 @@ priv fn owner() -> u8 needs { Os } {
     let _ = Os.close(proof)
     let _ = Os.close(control)
     let _ = Os.close(input)
-    if !await_file(c"ready") || !await_file(c"admit") { return 14 }
-    let duration: i64 = if exists(c"watchdog") { 45000 } else if exists(c"short") { 2500 } else { 10000 }
-    let deadline = Os.ms(0) + duration
-    let start = start_frame(deadline)
-    if !write_synced(c"pending", start, 193, exists(c"fail-file-sync")) ||
-        Os.rename(c"pending", c"started") != 0 || !sync_root(exists(c"fail-dir-sync")) {
-        let _ = Os.close(release)
-        let _ = Os.close(writer)
-        return settle(pid, reader)
-    }
-    if !save(c"synced", "$deadline") || !await_file(c"release") { return 16 }
-    let decision = std.bytes.Bytes.new()
-    decision.push_u64_be(deadline.to_u64())
-    if Os.ms(0) >= deadline {
-        let _ = Os.close(release)
-        let _ = Os.close(writer)
-        return settle(pid, reader)
-    }
-    if Os.write(release, decision) != 8 { return 17 }
-    if exists(c"hold-start") {
-        if !save(c"released", "1") || !await_file(c"resume") { return 18 }
-    }
-    let complete = send_start(writer, start, deadline)
+    let start = dispatch(release, writer)
     let _ = Os.close(writer)
-    if complete && exists(c"hold-ack") && !save(c"hold-point", "1") { return 18 }
-    if complete && (!exists(c"hold-ack") || await_file(c"resume")) {
-        if Os.write(release, "S") != 1 { return 18 }
-    } else {
-        // Abandon delivery without making a live owner look dead (pipe EOF).
-        if Os.write(release, "A") != 1 { return 18 }
+    if start == .Written && exists(c"hold-ack") && (!save(c"hold-point", "1") || !await_file(c"resume")) {
+        start = .Abandoned
     }
-    settle(pid, reader)
+    let notice: i64 = 0
+    if start != .Held {
+        let message = if start == .Written { "S" } else { "A" }
+        notice = Os.write(release, message)
+        if exists(c"hold-wait") { let _ = save(c"notified", "$notice") }
+    }
+    // A live owner keeps the channel open after S or A. Even EPIPE here
+    // must consume the guard's status and proof, and can never qualify V.
+    if notice != 1 { let _ = Os.close(release) }
+    let result = settle(pid, reader, start, notice)
+    if notice == 1 { let _ = Os.close(release) }
+    result
 }
 
 pub fn main() -> u8 needs { std.sys.Env } {

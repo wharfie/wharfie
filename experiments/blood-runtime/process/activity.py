@@ -59,11 +59,18 @@ def still_open():
     assert not select.select([0], [], [], .02)[0]
 
 
+def queued_bytes():
+    queued, = struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))
+    assert queued == fcntl.fcntl(0, fcntl.F_GETPIPE_SZ) == 4096
+    return str(queued).encode()
+
+
 root = Path("..")
 case = (root / "case").read_text()
 assert sys.flags.isolated and sys.flags.no_site
 assert Path.cwd().name == "scratch" and stat.S_IMODE(Path.cwd().stat().st_mode) == 0o700
 assert os.umask(0o077) == 0o077
+assert "OPERATOR_CANARY" not in os.environ
 assert Path("/proc/self/environ").read_bytes() == b"WHARFIE_NATIVE_MODE=activity\0"
 assert {p.name for p in Path("/proc/self/fd").iterdir() if p.exists()} == {"0", "1", "2"}
 assert os.readlink("/proc/self/fd/2") == "/dev/null"
@@ -85,13 +92,15 @@ assert len(prefix) == 16 and 131072 < length <= 1048576
 mark("prefix")
 if case == "partial":
     barrier("read-rest")
-if case == "full-cancel":
+if case in ("full-cancel", "no-drain"):
     # Leave the last whole page queued. S acknowledges write, not consumption.
     stream = prefix + read(length - 12 - 4096)
     barrier("ack")
-    queued, = struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))
-    assert queued == fcntl.fcntl(0, fcntl.F_GETPIPE_SZ) == 4096
-    mark("full", str(queued).encode())
+    mark("full", queued_bytes())
+    if case == "no-drain":
+        mark("received", stream)
+        barrier("check-full")
+        mark("still-full", queued_bytes())
     barrier("drain")
     stream += read(4096)
 else:
@@ -113,7 +122,7 @@ if case not in ("unacknowledged", "full-cancel"):
     still_open()
 mark("entry", str(due).encode())
 
-if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap"):
+if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap", "guard-death"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if not os.fork():
         mark("helper", f"{os.getpid()} {os.getpgrp()}".encode())
@@ -125,7 +134,9 @@ if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore
         time.sleep(60)
         sys.exit(1)
 
-barrier("proceed")
+# A regular-file handler can finish before the guard reads any notification.
+if case not in ("queued-s", "queued-eof", "guard-first"):
+    barrier("proceed")
 if case == "oversize":
     os.write(1, (1048577).to_bytes(4, "big"))
     time.sleep(60)
@@ -134,10 +145,15 @@ if case == "truncated":
     os.write(1, b"\0\0\0\x08{")
     sys.exit(0)
 
+if case in ("late-log", "cleanup-log"):
+    barrier("reply")
+    now = time.time_ns() // 1_000_000
+    assert now >= due
+    mark("log-at", str(now).encode())
 send("log", 1, level="info", message="x" * 65536 + "✓", fields={})
-if case in ("finish", "between"):
+if case in ("finish", "between", "late-log", "altered"):
     barrier("finish")
-if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication"):
+if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication", "eintr", "cleanup-log", "late-grace"):
     header = read(4)
     size = int.from_bytes(header, "big")
     assert 0 < size <= 4096
@@ -149,14 +165,17 @@ if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication"):
         "reason": {"code": "stop", "name": "Cancel", "message": "stop", "details": {}},
     }
     mark("delivered-at", str(time.time_ns() // 1_000_000).encode())
-if case in ("cancel", "full-cancel", "after-cancel", "publication"):
-    # A cancellation accepted before expiry still owns grace across it.
-    while case == "cancel" and time.time_ns() // 1_000_000 <= due:
-        time.sleep(.005)
-    if case == "after-cancel":
-        barrier("finish")
-    still_open()
-    send("cancelled", 2, error=json.loads(cancel)["reason"])
+    if case != "crossed":
+        # A cancellation accepted before expiry still owns grace across it.
+        while case == "cancel" and time.time_ns() // 1_000_000 <= due:
+            time.sleep(.005)
+        if case == "after-cancel":
+            barrier("finish")
+        still_open()
+        send("cancelled", 2, error=json.loads(cancel)["reason"])
+    else:
+        still_open()
+        send("completed", 2, result=2)
 elif case == "deadline":
     barrier("reply")
     still_open()
@@ -170,9 +189,13 @@ else:
     if case != "unacknowledged":
         still_open()
     send("completed", 2, result=2)
-if case in ("unknown-group", "full-cancel"):
+if case in ("unknown-group", "full-cancel", "eintr"):
     barrier("terminal")
     still_open()
+if case in ("late-zero", "late-grace"):
+    barrier("exit-zero")
+    mark("exiting", str(time.monotonic_ns() // 1_000_000).encode())
+    sys.exit(0)
 if case == "after-cancel":
     # Remain alive to measure the original grace, checking for duplicates.
     assert not select.select([0], [], [], 60)[0]
