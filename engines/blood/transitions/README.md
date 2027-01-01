@@ -1,0 +1,234 @@
+# Blood execution · M1 timer and recovery
+
+[#533](https://github.com/wharfie/wharfie/issues/533) extends Blood's
+[dispatch-disabled admission](../ledger/README.md) for the locked
+[capture → wait → verify case](../../../conformance/v1/timer-replay-01.md).
+It supplies durable decisions and projections to
+[#496](https://github.com/wharfie/wharfie/issues/496). The consumer owns
+operator parsing, consent, clock samples, the worker loop, control transport
+and integration with the external judge. The probes here are private
+one-operation Linux x64 processes. There is no public command or daemon.
+
+## Build boundary
+
+Use [build.sh](build.sh) as the staging recipe. In a fresh Blood 0.0.30
+workspace include `codec/lib`, `stage/lib` and `guard/lib`. Copy
+`ledger/lib` into a single package, then overlay this directory's [lib](lib)
+onto it, replacing **both** `profile.blood` and `package.blood`. The
+package name stays `ledger`. Add the pinned SQLite amalgamation and header.
+Allow FFI on each dependency edge to `stage`, `guard` and `ledger`.
+The execution build omits the standalone worker's `acquire`, `draining`
+and `release` operations. There is no runtime choice of layout.
+
+| Consumer | Additional staged files |
+| --- | --- |
+| Ordinary worker and operator | None. Use `guard/lib/direct.blood`. |
+| Instrumented worker | Replace `guard/lib/direct.blood` with `guard/observe/direct.blood` and add [observe](observe) to `ledger`. |
+| External private reader and verifier | Add [reader-stage](reader-stage) to `stage` and [reader](reader) to `ledger`. Use `stage.offline()` to check the pin, descriptor and payloads from a separate process. |
+
+The only production code in this directory is the [Blood library](lib).
+SQL, transition selection, reconstruction, evidence and decisions are in
+Blood. The C adapters supply SQLite and Linux ABI access. The [pinned
+toolchain](../../../experiments/blood-runtime/toolchain/lock.sh) is a build
+input. Go fixtures, Python controls, the private executables, judge, fault
+wrappers and toolchain are absent from the runtime dependency graph.
+
+## Worker handoff
+
+Follow the [guard contract](../guard/README.md#worker-integration), including
+`guard.bootstrap()` first, one thread, one slot and exclusive child ownership.
+Provide `stage.Files`, `guard.Os`, `ledger.Os` and `ledger.Sql`. Check
+`guard.settings()` before acquisition. Use the same verified `stage.load()`
+and one `ledger.open(root, app, true)` connection. Defer `ledger.close`.
+`now` is a checked Unix millisecond sample. Guard deadlines use their own
+monotonic clock. Treat `Owner`, `Work`, `Ticket`, `View`, `Decision` and
+`guard.Report` as private.
+
+1. Observe the predecessor outside the writer. Pass it to
+   `acquire_worker(store, app, prior, replace_epoch, now)`. Ordinary
+   acquisition requires IDLE. Only an explicit matching epoch can replace
+   ACTIVE or DRAINING. The writer compares state, epoch and session, then
+   recovers the latest verified prefix in the acquisition transaction.
+   Acknowledge the returned epoch before dispatch. Even on lost-result
+   readback, honor a returned DRAINING state.
+2. `poll_work(store, app, token)` returns `EMPTY`, `DRAINING`, `TIMER` or
+   `ACTIVITY` in `work.kind`. The indexed selection includes the exact
+   `head`, `target_id` and `due` (−1 outside a timer). Wait outside SQLite.
+   On the first eligible sample call `fire(store, app, token, work, now)`.
+   The original due time, head, continuation and timer must still match.
+   Fire commits the timer value and the selected successor together.
+   Poll again immediately for that activity.
+3. `spool(store, app, token)` provisions the private directory under a
+   short writer, then returns its path. With that writer gone, call
+   `guard.prepare(app, spool, settings)` and arrange cleanup on every
+   return. After any prepared pause, `claim(store, app, token, work, h, now)`
+   rechecks the prepared guard **before** obtaining a writer. The returned
+   ticket names the new generation, attempt and random fence.
+   `start_attempt(store, app, claim, now)` commits the exact start, including
+   input and fence, and returns the STARTED ticket. Neither call releases
+   the guard.
+4. **Keep that connection open** through `launch(store, app, ticket, mut h)`.
+   Supply the original unbound handle once. STARTED also installs a
+   connection-local in-memory permission keyed by the event seal.
+   `launch` spends it in autocommit before `guard.bind`, so even a copied
+   ticket and a fresh guard cannot repeat the launch. A reopened connection
+   has no permission. The short `BEGIN IMMEDIATE` rechecks the full owner,
+   revision, head, continuation, invocation, generation, attempt, fence,
+   seal and start through the nonblocking `guard.release` write, then rolls
+   back before supervision. For the three delivery cuts only, use
+   `launch_armed(..., mut h, boundary)`; it binds and arms before that same
+   writer. Call `guard.await_cut` outside the writer.
+5. Never retry a failed or ambiguous release. Call `guard.collect(mut h)`
+   outside SQLite. Use `settle(store, app, ticket, report, now)` for a collected
+   report, or `abandon(store, app, ticket, now)` after a failed bind or
+   send while still current. An unverified report produces a started
+   abandonment. A verified report must also pass `guard.verify` against
+   the durable start. The whole transcript, exit facts, event, output,
+   cursor and work change commit together. On `STALE_EPOCH` clean up the
+   guard and stop using the old token. Run any authorized `guard.capture`
+   after commit, before `guard.cleanup`. Require successful cleanup before
+   acknowledging removal.
+6. A drainer calls `request_drain(store, app, prior, epoch)` with the
+   observed ACTIVE owner and waits for IDLE separately. A drain keeps the
+   session and allows the in-flight slot to finish. It blocks new claims
+   and timer fires. If a drain races selection, `spool`, `claim` or `fire`
+   can refuse with `STALE_EPOCH`. Clean up any preparation and call
+   `poll_work` with the original token to distinguish DRAINING from loss
+   of authority. On `DRAINING` call `finish_drain(store, app, token)`;
+   outstanding recovery work prevents release. The execution verifier
+   requires both the drain ID and release ID on every released worker epoch.
+
+Replacement appends one ABANDONED event for the interrupted slot. A claim
+without STARTED returns to READY with the same invocation and retained
+generation. The next claim increments generation. A STARTED attempt without
+committed settlement becomes BLOCKED/UNCERTAIN permanently, even with no
+physical delivery or a later successful guard exit. Other committed heads
+survive takeover unchanged. The recovery path never reads loose frames.
+
+## Reads and evidence
+
+For creation and replay use [the original admission calls](../ledger/README.md#calling-the-library)
+then `start_json(app, name, decision)` after `commit`. Open logical readers
+with `writable=false`. `inspect_json(store, app, name)` and, after operator
+consent, `output_json(store, app, name)` return complete compact
+[operator documents](../../../conformance/v1/interfaces.md#operator)
+without the final LF. Output escapes control and format characters and
+checks the 64 MiB bound before returning. Only application values appear
+in the sensitive fields.
+
+Every read and decision checks the catalog, SQLite integrity, authority
+history and the entire store. [The fold](lib/sequence.blood) re-derives
+activations, IDs and selected inputs from the authenticated plan and
+verified earlier results. [Physical checks](lib/check.blood) compare every
+row, including the original timer after consumption and the stored
+disposition. Orphans, extra or missing rows and reordered events fail
+closed. [Evidence verification](lib/evidence.blood) replays the actual
+framed BLOB, checks EOF, reporter, group and leader exit, and rehashes
+start, component sequence and terminal. `failed` and `protocol-failed`
+retain different dispositions and the original error. A terminal with
+incomplete evidence cannot resolve the run.
+
+Each event has its own commit (`txn=seq`). The first seal binds the
+admission nonce. Later seals chain the prior seal, a new random operation
+ID, authoritative session, event coordinates, body and applicable start
+or raw transcript digest. On ambiguous COMMIT use a fresh checked snapshot
+and require that exact seal at that sequence, even if a later owner has
+advanced the head. A competing identical write after rollback has a
+different seal. Authority changes use the [#526 readback rules](../ledger/README.md#commit-outcomes).
+Never resend. The storage model assumes cooperating processes on a private
+local filesystem; hashes cannot authenticate a malicious storage owner.
+
+Private only: `snapshot_json(store, app)` serializes the checked stored
+rows in one transaction, with exact current and admission session digests,
+under the [Observation 1](../../../conformance/v1/observations.md#committed)
+16 MiB limit. Use `absent_json()` only after `preflight` finds an empty
+root. A published empty database has its own binding and null authority.
+For verification-only, check the target app and revision, resolve
+`anchor(store, app, run_id, invocation_id, attempt_id, generation)` and
+pass that exact value, submitted bytes and independently observed exit
+facts to `guard.verify`. Only the verifier can return `foreign-attempt`.
+An absent anchor or malformed input fails the probe.
+
+## Private adapter: `blood.m1.3`
+
+Use fresh owned 0700 roots. `blood.sqlite3` and its optional DELETE
+rollback journal are single-link 0600 regular files. A journal can be
+empty immediately before mutation or hot after death. Reuse the
+[publication and recovery rules](../ledger/README.md#storage-and-transaction-boundaries).
+Only alongside an authenticated database may there be an owned 0700
+`guard/` directory. Preserve `guard/<random>/frames` and its
+`user.wharfie.guard` xattr when copying physical evidence. Spool contents
+are transient. Normal cleanup leaves the empty `guard/` directory.
+
+Application ID 1464222257, user version **3**, 29 × 8192-byte initial image,
+catalog on page 1 and `binding` on page 2: `blood`, app ID, selected
+revision, `blood.m1.3`, `READY`. No migration. All ten [base tables and
+the eligible index](../ledger/lib/schema.blood) retain #526's columns,
+including `acquisitions.predecessor`, `drain_id`, `release_id` and
+`receipts.admission_id`. At the first offline READY/IDLE 1 each base table
+has one row. The [four additional tables](lib/profile.blood) are empty.
+The temporary permission never enters a database copy or export.
+
+| Head, normal success | Invocations | Attempts | Settlements | Timers | Outputs | Work |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 READY | 1 | 0 | 0 | 0 | 0 | ACTIVITY |
+| 2 CLAIMED / 3 STARTED | 1 | 1 | 0 | 0 | 0 | RECOVERY |
+| 4 WAITING | 1 | 1 | 1 | 1 | 1 | TIMER |
+| 5 READY | 2 | 1 | 1 | 1 | 2 | ACTIVITY |
+| 6 CLAIMED / 7 STARTED | 2 | 2 | 1 | 1 | 2 | RECOVERY |
+| 8 COMPLETED | 2 | 2 | 2 | 1 | 3 | empty |
+
+Use `rowid` creation order. `attempts.start` is nullable canonical JSON
+TEXT. `settlements.transcript` includes the framed start and all framed
+component records, including original prefixes and whitespace.
+`settlements.exit` is canonical JSON TEXT with `leaderExitCode`,
+`stdoutEnded`, `reporterStopped` and `groupExited`. Missing start or exit
+probes set the field to SQL NULL. Missing protocol keeps only the framed
+start. An orphan attempt is physically representable; duplicate receipt
+keys are constrained. The case has one retained timer per run, one
+in-flight slot per store and no holds. See the [adapter recipes](https://github.com/wharfie/wharfie/issues/491#issuecomment-8287478972).
+
+## Hosted controls
+
+[Blood transitions](../../../.github/workflows/blood-transitions.yml) checks
+out the exact candidate SHA on Ubuntu 24.04 x64, pins the compiler recipe,
+codec, stage, guard, instrumented guard and Go fixtures, and records source
+trees and binary hashes. The 32-file case digest must be
+`fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
+The link map must contain the pinned SQLite implementation and guard.
+The workflow builds the private [consumer](probe), [armed variant](armed)
+and [offline reader](offline), then runs:
+
+```sh
+python3 -I -B -u engines/blood/transitions/trials.py "$RUNNER_TEMP/blood/engine" conformance/v1
+```
+
+[The controls](trials.py) pin the intended descriptor before staging,
+sync the synthetic input and its replacement, and check real handler bytes
+against SQLite after cleanup. They exercise owner death, a delayed reporter,
+interposed drains and takeovers, isolated damaged copies and a separate
+link with [#526 fault wrappers](../ledger/probe/faults.c).
+An owner-only `strace` follows the actual nonblocking pipe descriptors,
+SQLite's reserved byte and journal deletions. Require one successful
+eight-byte send after the two commits with the reservation still held,
+then a wait without it. `raw=write` excludes buffer contents. Keep traces
+and database copies private.
+
+Clock samples exercise eligibility at the original due time for 2 s and
+60 s plans. The full driver measures real dispatch latency and watchdog
+deadlines. The offline consumer takes raw synthetic witness bytes with
+fixed clean exit facts to exercise the anchor and verifier. #496 owns the
+framed exchange, observed exit facts and physical capture. Paired-engine
+proof, full schedules and release qualification remain separate. The
+[standalone admission gate](../../../.github/workflows/blood-ledger.yml)
+continues to exercise its own `blood.m1.2` profile.
+
+At `281e73a6` both the [push](https://github.com/wharfie/wharfie/actions/runs/53200478543/job/164746233849)
+and [PR head](https://github.com/wharfie/wharfie/actions/runs/53200483270/job/164746249866)
+passed all 30 execution controls. Closing the original connection prevented
+launch with an otherwise valid ticket and waiting guard. A competing drain
+blocked preparation from advancing to claim and prevented a due timer
+from firing. An already claimed slot finished at the same epoch. Deleting
+the drain receipt from that released epoch failed verification on a copy.
+The [admission run](https://github.com/wharfie/wharfie/actions/runs/53200483312/job/164746250665)
+also passed its original suite and all 73 review controls.

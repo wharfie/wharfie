@@ -8,6 +8,12 @@ Use **fresh roots** for `blood.m1.2` (`PRAGMA user_version=2`). An earlier
 private layout lacks the transaction receipts below. It is refused read-only
 with `WRONG_STORE`; this proof performs no migration.
 
+This guide describes the standalone [admission profile](lib/profile.blood).
+The [Blood execution library](../transitions/README.md) stages the same
+admission, authority and storage code with a different profile, manifest
+and verifier. It requires a fresh `blood.m1.3` root. The two builds reject
+each other's stores before recovery.
+
 ## Calling the library
 
 Include [codec](../codec/lib), [stage](../stage/lib) and [ledger](lib) in the
@@ -52,11 +58,11 @@ if the altered revision matches the database. `publish` also checks the
 synced anonymous image against the supplied stage. An invalid handoff to
 `commit` rolls back the pending decision before returning.
 
-The private probe takes mapped JSON directly. [#496](https://github.com/wharfie/wharfie/issues/496)
-owns the mapper process, public operator, worker supervision, attempt and timer
-transitions, completed-store links and qualification. Extend the fold and
-fences before accepting any prefix beyond READY. The sentinel, probe, gates
-and external driver are test inputs only.
+The private probe takes mapped JSON directly. For execution, follow the
+[worker handoff](../transitions/README.md#worker-handoff) for claim,
+launch, recovery and settlement. [#496](https://github.com/wharfie/wharfie/issues/496)
+owns integration of the public operator, mapper, worker and external driver.
+The sentinel, probe, gates and external driver are test inputs only.
 
 ## Storage and transaction boundaries
 
