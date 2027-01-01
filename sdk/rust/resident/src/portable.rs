@@ -66,6 +66,14 @@ impl fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 
+pub(crate) fn diagnostic(error: &anyhow::Error) -> (u8, &'static str) {
+    error
+        .downcast_ref::<Refusal>()
+        .copied()
+        .unwrap_or(Refusal::Io)
+        .status()
+}
+
 struct Application {
     stage: Arc<Stage>,
     workflow: String,
@@ -150,11 +158,7 @@ pub fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let reason = error
-                .downcast_ref::<Refusal>()
-                .copied()
-                .unwrap_or(Refusal::Io);
-            let (status, class) = reason.status();
+            let (status, class) = diagnostic(&error);
             eprintln!("{class}");
             ExitCode::from(status)
         }

@@ -1316,8 +1316,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn the_last_header_byte_must_fit_the_remaining_raw_budget() -> Result<()> {
+    fn response_with_512_body_bytes_left() -> Result<Response> {
         let mut response = Response::default();
         let mut send = |bytes: &[u8]| response.append(bytes, Some("a"), Instant::now());
         for sequence in 1..=9 {
@@ -1328,12 +1327,37 @@ pub(crate) mod tests {
             send(&(body.len() as u32).to_be_bytes())?;
             send(&body)?;
         }
+        Ok(response)
+    }
+
+    #[test]
+    fn the_last_header_byte_must_fit_the_remaining_raw_budget() -> Result<()> {
+        let mut response = response_with_512_body_bytes_left()?;
+        let mut send = |bytes: &[u8]| response.append(bytes, Some("a"), Instant::now());
         // A partial prefix is inconclusive. Once the length is known, even
         // a sender that withholds the entire body must start shutdown.
         let prefix = 513_u32.to_be_bytes();
         send(&prefix[..3])?;
         let error = send(&prefix[3..]).unwrap_err();
         assert_eq!(error.to_string(), "excess traffic");
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_terminal_can_use_every_remaining_body_byte() -> Result<()> {
+        let mut response = response_with_512_body_bytes_left()?;
+        let mut body = codec::canonical(&json!({"protocol":"wharfie.activity",
+            "protocolVersion":1,"attemptId":"a","type":"completed","sequence":10,"result":0}));
+        body.resize(512, b' ');
+        let prefix = 512_u32.to_be_bytes();
+        for chunk in [&prefix[..3], &prefix[3..], &body[..511]] {
+            response.append(chunk, Some("a"), Instant::now())?;
+            assert!(response.terminal.is_none());
+        }
+        let last = Instant::now();
+        response.append(&body[511..], Some("a"), last)?;
+        assert_eq!(response.terminal, Some(last));
+        assert_eq!(response.end, 9 * MAX_BYTES + 10 * 4);
         Ok(())
     }
 

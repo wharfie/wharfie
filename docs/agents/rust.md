@@ -96,7 +96,9 @@ Reject a log immediately if the remaining space cannot fit even the
 shortest completed frame for this attempt and the next sequence.
 As soon as a complete length prefix announces more than the remaining
 9 MiB body allowance, begin shutdown even if the body never arrives.
-Unused frame prefixes contribute no body capacity.
+Prefixes are excluded. With 512 body bytes left, `Response::append` must
+accept a 512-byte terminal across split header and body reads and reject
+513 at the fourth header byte.
 On malformed traffic the guard closes input immediately. Even premature
 stdout is retained from the first chunk in the same bounded transcript.
 The guard drains output for evidence only, allowing natural exit and
@@ -122,12 +124,25 @@ acquisitions. Direct takeover of DRAINING returns `4 STALE_EPOCH` to that
 drainer. Offline admission never writes a worker release.
 
 Revision 102 lacks the private nonce sealed into each new `Admit` event.
+In 103, draw a fresh nonce independently of the authorizing session for
+each admission, even for the same request in the same millisecond. A draw
+equal to the session aborts with `6 IO`. Reject a stored nonce equal to
+the session as `6 INTEGRITY` even if the seal matches.
+
 For an ambiguous `start`, verify the seal of event 1 and replay the current
-cursor in one snapshot, even after drain or takeover. Competing transactions
-for the same request in the same millisecond have different nonces. Worker
-readback still requires the same epoch and session. A move from RUNNING to
-DRAINING preserves both so the worker can finish supervision and release to
-IDLE.
+cursor in one snapshot, even after drain, release or takeover. If a new
+owner has claimed the run, the creator gets `replayed:false` with
+`current.status` set to `CLAIMED`. The private receipt keeps the original
+epoch and session digest. Worker readback still requires the same epoch
+and session. A move from RUNNING to DRAINING preserves both so the worker
+can finish supervision and release to IDLE.
+
+Trace `portable/operator.rs` through `ledger/portable.rs` to the diagnostic
+in `portable.rs`. Unavailable storage, including `SQLITE_IOERR` during
+projection or pending-row readback, returns `6 IO`. After a matching
+admission seal, a missing run, missing projection or malformed history
+returns `6 INTEGRITY`. An ordinary read of an absent run returns
+`3 NOT_FOUND`. Never resubmit an ambiguous transaction during readback.
 
 `ledger/portable/root.rs` checks the whole binding and takes a locked
 read-only SQLite snapshot. Recheck a deleted and republished journal;
