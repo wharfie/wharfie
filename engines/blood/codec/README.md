@@ -35,6 +35,10 @@ let result = codec.identity(domain, prefix, value)?
   caller-built values for duplicate keys, bad numbers and document depth.
   A short input such as `1e15` grows to 16 bytes. The encoder allows up to
   `4 * MAX_BYTES`; apply the appropriate frame or aggregate budget separately.
+  For a larger aggregate such as `framesDigest`, stream `[` followed by
+  each canonical body separated by `,` and then `]` into the digest. Five
+  1 MiB logs already exceed the encoder's single-value limit but fit the
+  [protocol's aggregate budgets](../../../conformance/v1/interfaces.md#process).
 - `identity(domain: str, prefix: str, value: Value) -> Identity` canonicalizes
   the projection. Supply a nonempty domain and a nonempty bare prefix (no
   `_`), neither containing NUL. `sha256` is lowercase hex of the digest over
