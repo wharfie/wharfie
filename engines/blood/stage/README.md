@@ -18,7 +18,10 @@ Every failure is `stage.Error { code: str }`, with just the uppercase class.
 1. After operator syntax and consent checks, `stage.load() -> Stage` reads
    the two [private staging controls](../../../conformance/v1/interfaces.md#private-staging).
    It checks the independent lowercase SHA-256 against the **same raw bytes**
-   passed to the decoder, including whitespace. The trusted builder/driver
+   passed to the decoder, including whitespace. For a descriptor larger than
+   1 MiB, hash through EOF in bounded chunks first: a matching pin gives
+   `DESCRIPTOR`, a stale pin `INTEGRITY`. The 256 MiB limit applies to each
+   executable, never to pin verification. The trusted builder/driver
    must already authenticate the selected build, source locks, target and
    pin before staging. The descriptor cannot grant that trust.
 2. [Declaration validation](lib/declaration.blood) checks every required
@@ -33,12 +36,20 @@ Every failure is `stage.Error { code: str }`, with just the uppercase class.
    Siblings `engine` and `handler` are 0500. All three must be owned,
    single-link regular files. Check the actual running inode via
    `/proc/self/exe`, lengths, exact SHA-256s, EOF, metadata and directory
-   identity. File measurements stream in ≤1 MiB blocks. The
+   identity. Bind the directory by owner, device, inode and mode. Its size,
+   link count and ctime may change for unrelated entries. Bind **each**
+   selected file by its own identity, size, mode, link count and ctime.
+   File measurements stream in ≤1 MiB blocks. The
    [C adapter](lib/bridge.c) exposes `getenv`, `geteuid`, `openat2`,
    `openat`, `open`, `fstat`, `read` and `close`. Blood chooses the names,
    checks returns and owns all handles. No store or app access.
 4. [#492](https://github.com/wharfie/wharfie/issues/492) checks the existing
    store **read-only** against `s.app_id` and `s.revision_id` before mapping.
+   These fields are compatibility labels. When accepting a `Stage` from
+   another caller, use `stage.validate(s)?` before reading them; it checks
+   both against the private snapshot. `request`, `declaration` and `recheck`
+   do this themselves, refusing drift as `INTEGRITY`. Plan and binding
+   always use the same private declaration.
    Then `stage.request(s, workflow, name, input) -> Request` takes a decoded
    mapped `codec.Value`, checks the single absolute UTF-8 `path` without
    opening or normalizing it, and requires representable initial activity
@@ -63,7 +74,9 @@ Every failure is `stage.Error { code: str }`, with just the uppercase class.
 domain. The projection deliberately excludes both target payloads. Never
 infer the scheme from a prefix.
 
-- `stage.workflow(s.declaration, workflow, name)` gives `plan`, `run`,
+- `stage.declaration(s)?` exports a detached copy. Edits cannot replace the
+  authenticated snapshot. `stage.workflow(stage.declaration(s)?, workflow, name)`
+  gives `plan`, `run`,
   `definition` and `count`. Run binds app and name only. For any in-range
   ordinal `stage.activate(w, index)` gives `step_id`, `continuation` and
   `target`: the timer for positive `delay_ms`, otherwise the invocation
@@ -74,7 +87,8 @@ infer the scheme from a prefix.
   `Vec<codec.Value>`. [#496](https://github.com/wharfie/wharfie/issues/496)
   owns proof of scope, prefix integrity, eligibility, successor bounds and
   the mutation transaction. Revalidate before each use. `stage.recheck(s)`
-  checks the original stage identities and returns the freshly verified
+  remeasures the descriptor and both executables against the original
+  bindings, checks the three names again and returns the freshly verified
   owned handler bytes for sealing by the supervisor. Never reopen the path
   to execute it. No process launch, guard, or barrier policy in this library.
 - For a separate offline reader only, `stage.inspect() -> Declaration`
@@ -104,17 +118,31 @@ git archive HEAD:engines/blood/codec/lib | tar -x -C "$root/stage/codec"
 git archive HEAD:engines/blood/stage workspace.blood lib probe fixture | tar -x -C "$root/stage"
 (cd "$root/stage/fixture" && bash "$tools/build.sh" "$root" fixture.main "$root/fixture")
 (cd "$root/stage/probe" && bash "$tools/build.sh" "$root" probe.main "$root/probe")
+chmod 0500 "$root/probe" "$root/fixture"
 python3 -I engines/blood/stage/checks.py "$root/probe" conformance/v1
 ```
 
 The [external checks](checks.py) pin the exact raw inputs and compare all
 13 byte/digest/ID triples for the anchor, six changed chains and signing
 control. Each wrong link is checked in isolation on synthetic and real
-parents. No expected answer enters Blood. The test constructs separate
-source, dependency, runtime and loader lock documents for the actual proof
-build and measures both compiled files. It checks exact refusal streams,
-all descriptor trials, raw and embedded codec cases, request bytes, live
-post-load substitutions and both 256 MiB file boundaries. Private syscall
+parents. No expected answer enters Blood. The test compares the logical
+inputs to the archived build workspace. Dependencies bind the workspace,
+package manifests and pinned upstream Blood source commit. Tool installation,
+host, target flags and executable hashes stay outside that lock.
+
+The driver compares each launch inode byte-for-byte with the separately
+built probe before execution via its open fd. Deliberate engine substitutions
+are inspected by the trusted external reader. Only temporary owner changes
+use `sudo chown`; the probe runs as the ordinary runner. A separate negative
+build must reject direct snapshot replacement. Runtime controls try changing
+both labels, each independently and together, and editing an exported copy.
+
+The request probe hashes the definition separately and emits the exact
+selected value and binding. It admits compact `1e15` literals of 56,000
+and 145,000 items even when a duplicate selection would push the report
+past 4 MiB. Other controls check exact refusal streams, all descriptor
+trials, raw and embedded codec cases, live in-place changes, identical-byte
+replacements, unrelated sibling changes and both 256 MiB file boundaries. Private syscall
 traces check absence of app launch, store access and file writes on the
 descriptor trials. Temporary files and traces are discarded. Successful
 validation ends at the library boundary; the `NOT_FOUND` lookup, actual

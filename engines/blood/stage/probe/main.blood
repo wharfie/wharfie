@@ -1,11 +1,14 @@
 namespace probe
 
 // Private consumer for #524. Never part of an operator or a release.
-priv fn report(r: stage.Request) -> codec.Value {
+priv fn report(r: stage.Request) -> codec.Value fails { stage.Error } {
+    // A literal can occur both in the definition and as the selected value.
+    // Measure the former on its own; never impose a combined codec budget.
+    let definition = codec.canonical(r.definition) ?? fail stage.Error { code: "INTEGRITY" }
     let fields: Vec<codec.Member> = [
         codec.Member { key: "runId", value: .String(r.run_id.clone()) },
         codec.Member { key: "planId", value: .String(r.plan_id.clone()) },
-        codec.Member { key: "definition", value: r.definition.clone() },
+        codec.Member { key: "definitionSha256", value: .String(codec.sha256_hex(definition)) },
         codec.Member { key: "binding", value: r.binding.clone() },
         codec.Member { key: "stepId", value: .String(r.step_id.clone()) },
         codec.Member { key: "activityId", value: .String(r.activity_id.clone()) },
@@ -14,6 +17,53 @@ priv fn report(r: stage.Request) -> codec.Value {
         codec.Member { key: "selected", value: r.selected.clone() }
     ]
     codec.Value.Object(move fields)
+}
+
+priv fn write_request(s: stage.Stage, workflow: str, name: str, input: codec.Value) needs { std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    let r = stage.request(s, workflow, name, input)?
+    let out = codec.canonical(report(r)?) ?? fail stage.Error { code: "INTEGRITY" }
+    std.sys.Stdio.write_out(out)?
+}
+
+// A second, well-formed declaration is data only. Try transplanting its
+// labels, or editing the copy exported to an ordinary library consumer.
+priv fn transplant(s: stage.Stage, field: str, operation: str) needs { stage.Files, std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+    let other = stage.declare(bytes)?
+    let app = s.clone()
+    match field {
+        "app" => { app.app_id = other.app_id.clone() }
+        "revision" => { app.revision_id = other.revision.id.clone() }
+        "both" => {
+            app.app_id = other.app_id.clone()
+            app.revision_id = other.revision.id.clone()
+        }
+        "copy" => {
+            let copy = stage.declaration(app)?
+            copy.app_id = other.app_id.clone()
+            copy.revision = other.revision.clone()
+            if copy.app_id == s.app_id || copy.revision.id == s.revision_id {
+                fail stage.Error { code: "USAGE" }
+            }
+        }
+        _ => fail stage.Error { code: "USAGE" }
+    }
+    match operation {
+        "validate" => stage.validate(app)?
+        "export" => {
+            let d = stage.declaration(app)?
+            std.sys.Stdio.write_out("${d.app_id} ${d.revision.id}\n")?
+        }
+        "request" => {
+            let input = codec.decode("{\"path\":\"/x\"}") ?? fail stage.Error { code: "USAGE" }
+            write_request(app, "check", "check", input)?
+        }
+        "recheck" => {
+            let handler = stage.recheck(app)?
+            std.sys.Stdio.write_out(codec.sha256_hex(handler))?
+        }
+        _ => fail stage.Error { code: "USAGE" }
+    }
 }
 
 priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.Error, std.sys.IoError } {
@@ -25,12 +75,14 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
     let s = stage.load()?
     if args.len() == 1 && args[0] == "load" {
         std.sys.Stdio.write_out("${s.revision_id}\n")?
+    } else if args.len() == 3 && args[0] == "transplant" {
+        transplant(s, args[1], args[2])?
     } else if args.len() == 2 && args[0] == "stage-rows" {
-        let result = rows(s.declaration, args[1])?
+        let result = rows(stage.declaration(s)?, args[1])?
         let bytes = codec.canonical(result) ?? fail stage.Error { code: "INTEGRITY" }
         framed(bytes)?
     } else if args.len() == 3 && args[0] == "attempt" {
-        let w = stage.workflow(s.declaration, "check", "check")?
+        let w = stage.workflow(stage.declaration(s)?, "check", "check")?
         let index = std.num.parse_u64(args[1]) ?? fail stage.Error { code: "USAGE" }
         let generation = std.num.parse_u64(args[2]) ?? fail stage.Error { code: "USAGE" }
         let a = stage.activate(w, index)?
@@ -38,7 +90,7 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
         let bytes = codec.canonical(value) ?? fail stage.Error { code: "INTEGRITY" }
         std.sys.Stdio.write_out(bytes)?
     } else if args.len() == 2 && args[0] == "select" {
-        let w = stage.workflow(s.declaration, "check", "check")?
+        let w = stage.workflow(stage.declaration(s)?, "check", "check")?
         let index = std.num.parse_u64(args[1]) ?? fail stage.Error { code: "USAGE" }
         let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
         let prefix = codec.decode(bytes) ?? fail stage.Error { code: "USAGE" }
@@ -56,9 +108,7 @@ priv fn run(args: Vec<str>) needs { stage.Files, std.sys.Stdio } fails { stage.E
     } else if args.len() == 3 && args[0] == "request" {
         let bytes = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
         let input = codec.decode(bytes) ?? fail stage.Error { code: "MAPPER" }
-        let r = stage.request(s, args[1], args[2], input)?
-        let out = codec.canonical(report(r)) ?? fail stage.Error { code: "INTEGRITY" }
-        std.sys.Stdio.write_out(out)?
+        write_request(s, args[1], args[2], input)?
     } else { fail stage.Error { code: "USAGE" } }
 }
 

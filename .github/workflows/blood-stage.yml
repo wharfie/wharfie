@@ -63,6 +63,23 @@ jobs:
           bash "$tools/build.sh" "$root" fixture.main "$root/fixture"
           cd "$root/stage/probe"
           bash "$tools/build.sh" "$root" probe.main "$root/probe"
+          chmod 0500 "$root/probe" "$root/fixture"
           sha256sum "$root/probe" "$root/fixture"
       - name: Check exact file bindings, refusals and portable identities
         run: python3 -I engines/blood/stage/checks.py "$RUNNER_TEMP/blood/probe" conformance/v1
+      - name: Confirm a consumer cannot replace the trusted declaration
+        shell: bash
+        run: |
+          tools="$PWD/experiments/blood-runtime/toolchain"
+          root="$RUNNER_TEMP/blood"
+          cp -R "$root/stage" "$root/boundary"
+          cd "$root/boundary/probe"
+          sed -i '/^    let app = s.clone()$/a\    app.snapshot = other.clone()' main.blood
+          grep -Fx '    app.snapshot = other.clone()' main.blood
+          if bash "$tools/build.sh" "$root" probe.main "$root/unexpected" >diagnostic 2>&1; then
+            echo "Unexpectedly replaced the stage snapshot"
+            exit 1
+          fi
+          cat diagnostic
+          grep -Fq snapshot diagnostic
+          grep -Eiq 'private|inaccessible|visibility|not (public|accessible|visible)' diagnostic

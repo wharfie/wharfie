@@ -41,6 +41,13 @@ priv fn unchanged(a: Stamp, b: Stamp) fails { Error } {
         a.size != b.size || a.seconds != b.seconds || a.nanos != b.nanos { fail integrity() }
 }
 
+// stamp() also checks ownership. Directory size, links and ctime can change
+// for an unrelated entry; authenticate the three selected names separately.
+priv fn same_directory(expected: Stamp, current: Stamp) fails { Error } {
+    if expected.dev != current.dev || expected.ino != current.ino ||
+        expected.mode != current.mode { fail integrity() }
+}
+
 priv fn directory(path: str) -> i32 needs { Files } fails { Error } {
     let fd = Files.directory(path)
     if fd < 0 { fail integrity() }
@@ -97,7 +104,6 @@ priv fn pinned(fd: i32, info: Stamp, pin: str) -> Declaration needs { Files } fa
     if info.size > codec.MAX_BYTES {
         // A mismatched pin wins even over an oversized descriptor. Never
         // allocate a descriptor of this size or send it to the decoder.
-        if info.size > MAX_FILE { fail integrity() }
         check_digest(fd, info, pin)?
         fail invalid()
     }
@@ -136,12 +142,6 @@ priv fn verify_handler(dir: i32, lock: Lock) -> Stamp needs { Files } fails { Er
     info
 }
 
-priv fn check_path(path: str, info: Stamp) needs { Files } fails { Error } {
-    let dir = directory(path)?
-    defer { let _ = Files.close(dir) }
-    unchanged(info, stamp(dir)?)?
-}
-
 priv fn check_leaf(dir: i32, name: std.ffi.CStr, info: Stamp) needs { Files } fails { Error } {
     let fd = leaf(dir, name)?
     defer { let _ = Files.close(fd) }
@@ -170,14 +170,37 @@ priv fn stage_path() -> str needs { Files } fails { Error } {
 }
 
 pub struct Stage {
+    // Compatibility labels for the ledger. Neither supplies the identity
+    // used for a request. Only verify() installs the trusted snapshot.
     pub app_id: str
     pub revision_id: str
-    pub declaration: Declaration
+    priv snapshot: Declaration
+    priv pin: str
     priv path: str
     priv dir: Stamp
     priv descriptor: Stamp
     priv program: Stamp
     priv handler: Stamp
+}
+
+/// Check the labels before using a Stage passed across a consumer boundary.
+pub fn validate(s: Stage) fails { Error } {
+    if s.app_id != s.snapshot.app_id || s.revision_id != s.snapshot.revision.id { fail integrity() }
+}
+
+/// Only a detached copy can leave this package.
+pub fn declaration(s: Stage) -> Declaration fails { Error } {
+    validate(s)?
+    s.snapshot.clone()
+}
+
+priv fn check_names(dir: i32, s: Stage) needs { Files } fails { Error } {
+    check_leaf(dir, c"handler", s.handler)?
+    check_leaf(dir, c"engine", s.program)?
+    check_leaf(dir, c"descriptor.json", s.descriptor)?
+    let current = directory(s.path)?
+    defer { let _ = Files.close(current) }
+    same_directory(s.dir, stamp(current)?)?
 }
 
 priv fn verify(executing: bool) -> Stage needs { Files } fails { Error } {
@@ -196,14 +219,12 @@ priv fn verify(executing: bool) -> Stage needs { Files } fails { Error } {
     if d.engine != "blood" { fail integrity() }
     let program = verify_engine(dir, d.program, executing)?
     let handler = verify_handler(dir, d.handler)?
-    check_leaf(dir, c"handler", handler)?
-    check_leaf(dir, c"engine", program)?
-    check_leaf(dir, c"descriptor.json", descriptor)?
-    check_path(path, root)?
-    Stage {
-        app_id: d.app_id.clone(), revision_id: d.revision.id.clone(), declaration: move d,
-        path: move path, dir: root, descriptor, program, handler
+    let s = Stage {
+        app_id: d.app_id.clone(), revision_id: d.revision.id.clone(), snapshot: move d,
+        pin: move pin, path: move path, dir: root, descriptor, program, handler
     }
+    check_names(dir, s)?
+    s
 }
 
 /// Admission and operator path. All handles are scoped to this call.
@@ -215,23 +236,31 @@ pub fn load() -> Stage needs { Files } fails { Error } {
 /// and cannot construct a Stage for request() or recheck().
 pub fn inspect() -> Declaration needs { Files } fails { Error } {
     let s = verify(false)?
-    s.declaration.clone()
+    declaration(s)?
+}
+
+priv fn remeasure(dir: i32, name: std.ffi.CStr, info: Stamp, digest: str) needs { Files } fails { Error } {
+    let fd = leaf(dir, name)?
+    defer { let _ = Files.close(fd) }
+    unchanged(info, stamp(fd)?)?
+    check_digest(fd, info, digest)?
 }
 
 /// Pre-claim handoff: check against the original binding, never a fresh
 /// environment. The caller can seal these owned bytes; no launch by path.
 pub fn recheck(s: Stage) -> Vec<u8> needs { Files } fails { Error } {
+    validate(s)?
     let dir = directory(s.path)?
     defer { let _ = Files.close(dir) }
-    unchanged(s.dir, stamp(dir)?)?
-    check_leaf(dir, c"descriptor.json", s.descriptor)?
-    check_leaf(dir, c"engine", s.program)?
+    same_directory(s.dir, stamp(dir)?)?
+    remeasure(dir, c"descriptor.json", s.descriptor, s.pin)?
+    remeasure(dir, c"engine", s.program, s.snapshot.program.digest)?
     let fd = leaf(dir, c"handler")?
     defer { let _ = Files.close(fd) }
     unchanged(s.handler, file_stamp(fd, true)?)?
     let bytes = read_exact(fd, s.handler.size)?
-    if codec.sha256_hex(bytes) != s.declaration.handler.digest { fail integrity() }
+    if codec.sha256_hex(bytes) != s.snapshot.handler.digest { fail integrity() }
     eof(fd, s.handler)?
-    check_path(s.path, s.dir)?
+    check_names(dir, s)?
     bytes
 }

@@ -177,7 +177,8 @@ pub fn select_input(w: Workflow, index: u64, input: codec.Value, outputs: Vec<co
 /// Only a verified Stage can supply an admission. The immutable comparison
 /// is separate from both the app/name run key and the selected activity input.
 pub fn request(s: Stage, workflow_id: str, name: str, input: codec.Value) -> Request fails { Error } {
-    let w = workflow(s.declaration, workflow_id, name)?
+    validate(s)?
+    let w = workflow(s.snapshot, workflow_id, name)?
     if !mapped(input) { fail Error { code: "MAPPER" } }
     let first = activate(w, 0)?
     let selected = select_input(w, 0, input, [])?
@@ -185,7 +186,7 @@ pub fn request(s: Stage, workflow_id: str, name: str, input: codec.Value) -> Req
     let bytes = codec.canonical(.Object(move envelope)) ?? fail invalid()
     if bytes.len() > 983040 { fail invalid() }
     let binding: Vec<codec.Member> = [
-        member("revisionId", .String(s.revision_id.clone())),
+        member("revisionId", .String(s.snapshot.revision.id.clone())),
         member("planId", .String(w.plan.id.clone())),
         member("workflowId", .String(workflow_id.clone())),
         member("input", input),
