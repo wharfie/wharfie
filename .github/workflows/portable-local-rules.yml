@@ -31,5 +31,5 @@ jobs:
         working-directory: conformance/v1/local
         env:
           # M1 + local (63 files), using the framing in conformance/v1/README.md.
-          LOCAL_FIXTURE_SHA256: 1a978f02f548172c74633ecaf8758387b259abb4aa15d597f4effcc8d6c24965
+          LOCAL_FIXTURE_SHA256: 074ee17959ff75db00ff8c99cbb7b971a92db711608587682ff9997981eae742
         run: python3 -EsB checks.py

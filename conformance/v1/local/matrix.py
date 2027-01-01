@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
-from codec import canonical, rejects, require
+from codec import canonical, exact, rejects, require
 from identities import M1, answer, revision, sample_descriptor
 
 
@@ -35,7 +35,7 @@ class Binding:
 
 def check_matrix(engines, profile, matrix, manifest, schedules):
     gate = matrix["qualification"]
-    require(engines == ["rust", "blood"] and matrix["seeds"] == [1]
+    require(engines == ["rust", "blood"] and exact(matrix["seeds"], [1])
             and matrix["builds"] == ["instrumented", "release"]
             and manifest["profile"] == "m1.timer.v1" and profile["target"] == "linux-glibc-x64",
             "m1-scope")
@@ -163,7 +163,7 @@ def partition_examples(engines, assigned, manifest, schedules):
     root = probes["root-01"]["other-revision"]
     require((manifest["delayMs"], manifest["promotionDelayMs"], root["delayMs"]) == (2000, 60000, 60000)
             and root["actions"] == ["@ready", "pin-delay", "inspect", "start-Q", "check-unchanged"]
-            and root["mapperLaunchesAfterPin"] == 0, "primary-delay")
+            and exact(root["mapperLaunchesAfterPin"], 0), "primary-delay")
     samples = [
         ("ordinary", 2000, "root-01", "other-revision", root["actions"]),
         ("ordinary", 2000, "timer-replay-01", "before", manifest["actions"]),

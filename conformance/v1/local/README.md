@@ -47,10 +47,14 @@ accepts no ADR and changes no legacy command, default, reader or wire version.
    all nine fields of R and its copies, the sole writer and direct U4 vs
    FENCED at 5. Delay only K and swap tied [observations](interruption.md#capture-and-later-decisions)
    under retained resolutions. Reject an already resolved prefix even
-   with fresh hashes, or `true` replacing numeric `1` in a replacement
-   trial. Check [first log excess](limits.md#ordinary-wire-and-logs)
-   before malformed tails and the [run, invocation and release count
-   on overflow](limits.md#six-continuation-trials).
+   with fresh hashes. Compare nested values by type, including in private
+   records carrying raw frames or session bytes. Reject JSON `true` for
+   `1` and `false` for `0` (and the reverse) in mapper, exit, count,
+   projection and evidence checks. Check [first log excess](limits.md#ordinary-wire-and-logs)
+   before malformed tails, [equivalent cursor boundaries](operator.md#sensitive-reads)
+   across append and [independently timed starts](limits.md#six-continuation-trials).
+   Verify the failed run, predecessor invocation, zero releases and empty
+   hold set on successor overflow, including after reconciliation.
    [Peer observations](peers.py) and [partition examples](matrix.py) are
    synthetic. A fixture pass is not an engine verdict.
    The [independent driver](https://github.com/wharfie/wharfie/issues/494)

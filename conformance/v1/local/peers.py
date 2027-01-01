@@ -3,7 +3,8 @@
 from copy import deepcopy
 from hashlib import sha256
 
-from codec import canonical, decode, rejects, require
+from codec import canonical, decode, exact, rejects, require
+from identities import sample_links
 from matrix import expand
 from wire import frame, only, stdout
 
@@ -27,8 +28,8 @@ def check_admission(manifest, schedules, ids):
                     workflowId="check", current=current, replayed=False)
     created = dict(exit=0, stderr="", stdout=canonical(creation) + b"\n")
     conflict = dict(exit=4, stderr="CONFLICT\n", stdout=b"")
-    require(canonical(race["created"]) == canonical(dict(exit=0, stderr="", replayed=False, current=current))
-            and race["conflict"] == dict(conflict, stdout=""), "admission-replies")
+    require(exact(race["created"], dict(exit=0, stderr="", replayed=False, current=current))
+            and exact(race["conflict"], dict(conflict, stdout="")), "admission-replies")
 
     def ready(path):
         caller = dict(metadata={})
@@ -58,20 +59,20 @@ def check_admission(manifest, schedules, ids):
         for label, (args, mapper, reply) in calls.items():
             mapped = only(mapper["stdout"])
             require(args == ["wharfie", "start", "check", "--name", "check", "--json", "--", paths[label]]
-                    and mapper["argv"] == args[-1:] and mapper["exit"] == 0 and mapper["eof"] is True
-                    and canonical(mapped) == canonical(dict(processVersion=1, input=dict(path=args[-1]))),
+                    and mapper["argv"] == args[-1:] and exact(mapper["exit"], 0) and mapper["eof"] is True
+                    and exact(mapped, dict(processVersion=1, input=dict(path=args[-1]))),
                     "admission-winner")
-            if reply["exit"] == 0:
+            if exact(reply["exit"], 0):
                 raw = reply["stdout"]
-                require(reply.keys() == created.keys() and reply["stderr"] == "" and raw.endswith(b"\n")
-                        and raw.count(b"\n") == 1 and canonical(decode(raw)) == canonical(creation),
+                require(reply.keys() == created.keys() and reply["stderr"] == "" and type(raw) is bytes
+                        and raw.endswith(b"\n") and raw.count(b"\n") == 1 and exact(decode(raw), creation),
                         "admission-winner")
                 winners.append(mapped["input"])
             else:
-                require(reply == conflict, "admission-winner")
-        require(len(winners) == 1 and all(record["input"] == winners[0] for record in inputs(facts)),
+                require(exact(reply, conflict), "admission-winner")
+        require(len(winners) == 1 and all(exact(record["input"], winners[0]) for record in inputs(facts)),
                 "admission-winner")
-        require(canonical(facts) == canonical(ready(winners[0]["path"])), "projection")
+        require(exact(facts, ready(winners[0]["path"])), "projection")
 
     controls = race["controls"]
     for peer, winner, loser in (("admission-p", "P", "Q"), ("admission-q", "Q", "P")):
@@ -87,14 +88,20 @@ def check_admission(manifest, schedules, ids):
         verify(calls, facts)
         verify(dict(reversed(calls.items())), facts)
         rejects("projection", verify, calls, dict(facts, work=[]))
+        rejects("projection", verify, calls, dict(facts, launches=False))
+        rejects("projection", verify, calls, dict(facts, events=[dict(facts["events"][0], epoch=True)]))
         args, mapper, reply = calls[winner]
         rejects("admission-winner", verify, {**calls, winner: (args, mapper, conflict)}, facts)
         rejects("admission-winner", verify, {**calls, loser: (*calls[loser][:2], created)}, facts)
         rejects("admission-winner", verify, {**calls, winner: (args, calls[loser][1], reply)}, facts)
-        for patch in (dict(stdout=calls[loser][1]["stdout"]), dict(eof=False), dict(exit=1)):
+        version = frame(canonical(dict(processVersion=True, input=dict(path=args[-1]))))
+        for patch in (dict(stdout=calls[loser][1]["stdout"]), dict(stdout=version), dict(eof=False),
+                      dict(eof=1), dict(exit=1), dict(exit=False)):
             rejects("admission-winner", verify, {**calls, winner: (args, dict(mapper, **patch), reply)}, facts)
-        replay = dict(created, stdout=canonical(dict(creation, replayed=True)) + b"\n")
-        rejects("admission-winner", verify, {**calls, winner: (args, mapper, replay)}, facts)
+        rejects("admission-winner", verify, {**calls, winner: (args, mapper, dict(reply, exit=False))}, facts)
+        for patch in (dict(replayed=True), dict(replayed=0), dict(current=dict(current, stepIndex=False))):
+            wrong = dict(created, stdout=canonical(dict(creation, **patch)) + b"\n")
+            rejects("admission-winner", verify, {**calls, winner: (args, mapper, wrong)}, facts)
         for i in range(3):
             bad = deepcopy(facts)
             inputs(bad)[i]["input"] = dict(path=paths[loser])
@@ -106,7 +113,7 @@ def check_admission(manifest, schedules, ids):
             bad = deepcopy(facts)
             for record in inputs(bad):
                 record["input"] = dict(path=paths[mixed["retained"]])
-            require(bad == ready(paths["Q"]), "consistent-loser")
+            require(exact(bad, ready(paths["Q"])), "consistent-loser")
             rejects(mixed["assertion"], verify, calls, bad)
 
 
@@ -130,12 +137,14 @@ def check_channel(ids, epoch, steps, trial=None):
     def verify(packets):
         require(len(packets) == 1 + 2 * len(steps), "control-order")
         for raw, expected in zip(packets, messages, strict=True):
-            require(1 <= len(raw) - 4 <= 65536 and int.from_bytes(raw[:4], "big") == len(raw) - 4
-                    and raw[4:] == canonical(expected), "control-frame")
+            require(type(raw) is bytes and 1 <= len(raw) - 4 <= 65536
+                    and int.from_bytes(raw[:4], "big") == len(raw) - 4 and raw[4:] == canonical(expected),
+                    "control-frame")
 
     packets = [frame(canonical(message)) for message in messages]
     verify(packets)
     rejects("control-order", verify, packets + packets[1:3])
+    rejects("control-frame", verify, [packets[0], frame(canonical(dict(messages[1], bytes=False))), *packets[2:]])
     for field in ("passes", "sessionDigest", "fence", "inject"):
         extra = frame(canonical(dict(messages[1], **{field: 0})))
         rejects("control-frame", verify, [packets[0], extra, *packets[2:]])
@@ -171,21 +180,26 @@ def check_reporters(manifest, schedules, ids):
                 privatePause=False, replacementAck=3, held=True)
 
     def delayed_finish(at_takeover, before_gate, wire, reporter, after):
-        require(at_takeover == gate and before_gate == dict(blocked, state="ACTIVE") and wire == physical
-                and stdout(wire, attempt) == terminal, "delayed-evidence")
-        require(reporter == stale and after == dict(blocked, state="IDLE"), "stale-publication")
+        require(exact(at_takeover, gate) and exact(before_gate, dict(blocked, state="ACTIVE"))
+                and exact(wire, physical) and exact(stdout(wire, attempt), terminal), "delayed-evidence")
+        require(exact(reporter, stale) and exact(after, dict(blocked, state="IDLE")), "stale-publication")
 
     active, idle = dict(blocked, state="ACTIVE"), dict(blocked, state="IDLE")
     delayed_finish(gate, active, physical, stale, idle)
     for patch in (dict(held=False), dict(ownerAlive=False), dict(handlerAlive=False), dict(privatePause=True),
-                  dict(realTime=False), dict(syncedEntry=None), dict(replacementAck=2)):
+                  dict(realTime=False), dict(syncedEntry=None), dict(replacementAck=2),
+                  dict(ownerAlive=1), dict(privatePause=0)):
         rejects("delayed-evidence", delayed_finish, dict(gate, **patch), active, physical, stale, idle)
     rejects("delayed-evidence", delayed_finish, gate, dict(active, head=3), physical, stale, idle)
+    rejects("delayed-evidence", delayed_finish, gate, dict(active, started=1), physical, stale, idle)
     rejects("delayed-evidence", delayed_finish, gate, active, b"", stale, idle)
     for patch in (dict(exit=0), dict(acknowledgements=2), dict(launches=2), dict(entries=2),
+                  dict(leaderExitCode=False), dict(acknowledgements=True), dict(launches=True), dict(entries=True),
+                  dict(stdoutEnded=1), dict(reporterStopped=1), dict(groupExited=1),
                   dict(leaderExitCode=1), dict(stdoutEnded=False), dict(reporterStopped=False), dict(groupExited=False)):
         rejects("stale-publication", delayed_finish, gate, active, physical, dict(stale, **patch), idle)
-    for patch in (dict(head=5), dict(settlement="verified"), dict(outputs=[result]), dict(work=["TIMER"])):
+    for patch in (dict(head=5), dict(started=1), dict(settlement="verified"),
+                  dict(outputs=[result]), dict(work=["TIMER"])):
         rejects("stale-publication", delayed_finish, gate, active, physical, stale, dict(idle, **patch))
 
     # Contrast a current reporter paused before the writer. The rejection
@@ -195,13 +209,13 @@ def check_reporters(manifest, schedules, ids):
     shared = owner["stale-binding"]
     boundaries = ["reporter-ready", "stale-rejected", "wait-committed"]
     require(shared["cuts"] == boundaries and shared["clockUnixMs"] == "S" and shared["epoch"] == 2
-            and shared["attemptId"] == "capture.attemptId" and shared["occurrence"] == 1
-            and shared["bytes"] == 0 and shared["inject"] == "trial", "reporter-cuts")
+            and shared["attemptId"] == "capture.attemptId" and exact(shared["occurrence"], 1)
+            and exact(shared["bytes"], 0) and shared["inject"] == "trial", "reporter-cuts")
     require(probe["at"] == "submit-stale" and (probe["field"], probe["from"], probe["to"])
             == ("expectedHead", 3, 2), "stale-cut")
-    require(owner["stale-epoch"] == {"at": "submit-stale", "field": "expectedEpoch", "from": 2, "to": 1}
-            and owner["stale-session"] == dict(at="submit-stale", field="presentedSession",
-                                               to="distinct-same-length-opaque-bytes", epoch=2, disclose=False),
+    require(exact(owner["stale-epoch"], {"at": "submit-stale", "field": "expectedEpoch", "from": 2, "to": 1})
+            and exact(owner["stale-session"], dict(at="submit-stale", field="presentedSession",
+                                                   to="distinct-same-length-opaque-bytes", epoch=2, disclose=False)),
             "authority-cut")
     # Only the private comparison takes the actual opaque bytes. Neither
     # the digest in the export nor the control message grants authority.
@@ -227,56 +241,79 @@ def check_reporters(manifest, schedules, ids):
                    drained=True, afterDrain=dict(state="IDLE", epoch=2, sessionDigest=None))
 
     refusal = dict(rejected=True, head=3, status="STARTED", unchanged=["authority", "snapshot", "journals"])
-    require(probe["expect"] == dict(refusal, authenticCommits=1)
-            and shared["resumed"] == dict(head=4, status="WAITING", authenticCommits=1), "reporter-expect")
+    require(exact(probe["expect"], dict(refusal, authenticCommits=1))
+            and exact(shared["resumed"], dict(head=4, status="WAITING", authenticCommits=1)), "reporter-expect")
     finish = dict(terminal=physical, exit=0, eof=True, groupExited=True, beforeWriter=True, submissions=1)
 
-    def verify(changed, submission, proof=finish, observed=shared["refused"], readback=held_state,
-               authentic=binding, final=waiting):
-        require(proof == finish and stdout(proof["terminal"], attempt) == terminal, "reporter-evidence")
-        require(submission.keys() == binding.keys()
-                and {key for key in binding if submission[key] != binding[key]} == {changed}
-                and type(submission["presentedSession"]) is bytes
-                and len(submission["presentedSession"]) == len(session), "stale-comparison")
-        require(canonical(observed) == canonical(dict(refusal, work="RECOVERY"))
-                and readback == held_state, "stale-refusal")
-        require(authentic == binding and final == waiting, "authentic-commit")
+    # The trial name selects an exact synthetic substitution. Comparing a
+    # set of changed keys would accept a different head or a second drift
+    # hidden by Python's bool/int equality. Keep opaque bytes unencoded.
+    foreign = sample_links(manifest, "release", "ordinary")["verify-attempt"]
+    changes = {
+        "stale-attempt": ("attemptId", ids["verify-attempt"], foreign),
+        "stale-generation": ("generation", 2, 3),
+        "stale-fence": ("fence", "other", "another"),
+        "stale-head": ("expectedHead", 2, 4),
+        "stale-epoch": ("expectedEpoch", 1, True),
+        "stale-session": ("presentedSession", b"other", b"third"),
+    }
 
-    changes = {"stale-attempt": ("attemptId", ids["verify-attempt"]), "stale-generation": ("generation", 2),
-               "stale-fence": ("fence", "other"),
-               "stale-head": (probe["field"], probe["to"]),
-               "stale-epoch": ("expectedEpoch", 1), "stale-session": ("presentedSession", b"other")}
-    for name, (field, wrong) in changes.items():
+    def verify(trial, submission, proof=finish, observed=shared["refused"], readback=held_state,
+               authentic=binding, final=waiting):
+        require(exact(proof, finish) and exact(stdout(proof["terminal"], attempt), terminal), "reporter-evidence")
+        field, replacement, _ = changes[trial]
+        require(not exact(replacement, binding[field]) and exact(submission, {**binding, field: replacement})
+                and len(submission["presentedSession"]) == len(session), "stale-comparison")
+        require(exact(observed, dict(refusal, work="RECOVERY")) and exact(readback, held_state), "stale-refusal")
+        require(exact(authentic, binding) and exact(final, waiting), "authentic-commit")
+
+    submissions = {
+        "stale-attempt": dict(binding, attemptId=ids["verify-attempt"]),
+        "stale-generation": dict(binding, generation=binding["generation"] + 1),
+        "stale-fence": dict(binding, fence="other"),
+        "stale-head": {**binding, probe["field"]: probe["to"]},
+        "stale-epoch": dict(binding, expectedEpoch=owner["stale-epoch"]["to"]),
+        "stale-session": dict(binding, presentedSession=b"other"),
+    }
+    for name, (field, _, wrong) in changes.items():
         require(expand(schedules, cuts[name]) == held + [
             "remove-gate", "pause-reporter", "submit-stale", "inspect-started", "resume-reporter",
             "wait-committed", "drain"], "binding-order")
         check_channel(ids, 2, [(cut, 90, 90) for cut in shared["cuts"]], name)
-        bad = {**binding, field: wrong}
-        verify(field, bad)
+        bad = submissions[name]
+        verify(name, bad)
 
         def reject(reason, **change):
-            rejects(reason, lambda: verify(field, bad, **change))
+            rejects(reason, lambda: verify(name, bad, **change))
 
         extra = dict(expectedHead=2) if field == "expectedEpoch" else dict(expectedEpoch=1)
-        for invalid in (binding, dict(bad, **extra), dict(bad, presentedSession=b"x"),
-                        dict(bad, presentedSession=authority["sessionDigest"])):
-            rejects("stale-comparison", verify, field, invalid)
-        for patch in (dict(terminal=b""), dict(exit=1), dict(eof=False), dict(groupExited=False),
-                      dict(beforeWriter=False), dict(submissions=2)):
+        for invalid in (binding, {**bad, field: wrong}, dict(bad, **extra), dict(bad, generation=True),
+                        dict(bad, presentedSession=bytearray(bad["presentedSession"])),
+                        dict(bad, presentedSession=b"x"), dict(bad, presentedSession=authority["sessionDigest"])):
+            rejects("stale-comparison", verify, name, invalid)
+        for patch in (dict(terminal=b""), dict(terminal=bytearray(physical)), dict(exit=False), dict(submissions=True),
+                      dict(eof=1), dict(groupExited=1), dict(beforeWriter=1), dict(exit=1),
+                      dict(eof=False), dict(groupExited=False), dict(beforeWriter=False), dict(submissions=2)):
             reject("reporter-evidence", proof=dict(finish, **patch))
         for patch in (dict(head=2), dict(history=history[:2]), dict(work=[]), dict(work=[dict(work, head=2)]),
-                      dict(serving=False), dict(generation=2), dict(clock=91),
+                      dict(serving=False), dict(generation=2), dict(clock=91), dict(generation=True),
+                      dict(serving=1), dict(journals=dict(journals, initializers=True)), dict(releases=True),
                       dict(entries=[]), dict(authority=dict(authority, epoch=3)),
                       dict(authority=dict(authority, sessionDigest=sha256(b"other").hexdigest())),
                       dict(journals=dict(journals, initializers=2)), dict(releases=2),
                       dict(settlement="verified"), dict(timer=timer)):
             reject("stale-refusal", readback=dict(held_state, **patch))
         reject("stale-refusal", observed=dict(shared["refused"], rejected=False))
+        reject("stale-refusal", observed=dict(shared["refused"], rejected=1))
         reject("authentic-commit", authentic=bad)
+        reject("authentic-commit", authentic=dict(binding, generation=True))
         for patch in (dict(head=5), dict(drained=False), dict(clock=91), dict(work=[timer, timer]),
+                      dict(drained=1), dict(releases=True),
+                      dict(outputs=[dict(waiting["outputs"][0], stepIndex=False)]),
                       dict(afterDrain=authority), dict(work=[dict(timer, dueAtUnixMs=timer["dueAtUnixMs"] + 1)]),
                       dict(entries=[attempt] * 2)):
             reject("authentic-commit", final=dict(waiting, **patch))
+    print("PASS: six exact typed reporter substitutions, including head 2, epoch 1 and private session bytes")
 
 
 def check_takeover(manifest, schedules, ids):
@@ -294,9 +331,9 @@ def check_takeover(manifest, schedules, ids):
     def hit(name, epoch, time):
         return dict(key=stale_key(name, epoch, "runId", "capture.attemptId"), nowUnixMs=time, bytes=0)
 
-    require(race["wait-committed"] == hit("wait-committed", 2, "S")
-            and race["pause-before-writer"] == hit("fire-before-commit", 2, "D")
-            and race["pause-winner"] == dict(hit("takeover-acquired", 3, "D+1"), passes=0)
+    require(exact(race["wait-committed"], hit("wait-committed", 2, "S"))
+            and exact(race["pause-before-writer"], hit("fire-before-commit", 2, "D"))
+            and exact(race["pause-winner"], dict(hit("takeover-acquired", 3, "D+1"), passes=0))
             and race["set-due"] == race["resume-loser"] == dict(clockUnixMs="D")
             and race["takeover"] == dict(expectedEpoch=2, clockUnixMs="D+1")
             and race["release-winner"] == dict(clockUnixMs="D+1"), "takeover-cuts")
@@ -327,32 +364,36 @@ def check_takeover(manifest, schedules, ids):
                    workerEpochs=[2, 3], drained=3)
 
     def verify(position, before, refusal, after, outcome, elapsed):
-        require(position == dict(ack=dict(epoch=3, flushed=True), passes=0, loserLive=True, lockHeld=False)
-                and before == acquired, "winner-pause")
-        require(refusal == dict(exit=4, stderr="STALE_EPOCH\n", receipts=[2], fencedWrite=True, reaped=True,
-                                winnerStillPaused=True)
-                and after == before, "unchanged-wait")
-        require(outcome == success and outcome["firstPass"] == "fire"
+        require(exact(position, dict(ack=dict(epoch=3, flushed=True), passes=0, loserLive=True, lockHeld=False))
+                and exact(before, acquired), "winner-pause")
+        require(exact(refusal, dict(exit=4, stderr="STALE_EPOCH\n", receipts=[2], fencedWrite=True, reaped=True,
+                                    winnerStillPaused=True))
+                and exact(after, before), "unchanged-wait")
+        require(exact(outcome, success) and outcome["firstPass"] == "fire"
                 and outcome["history"] == original["history"] + ["TIMER_FIRED", "CLAIMED", "STARTED", "COMPLETED"]
                 and outcome["entries"] == ["capture", "verify"]
-                and 0 <= elapsed <= manifest["watchdogMs"], "first-pass")
+                and type(elapsed) is int and 0 <= elapsed <= manifest["watchdogMs"], "first-pass")
 
     verify(pause, acquired, loser, acquired, success, 100)
-    for patch in (dict(ack=dict(epoch=3, flushed=False)), dict(passes=1), dict(loserLive=False), dict(lockHeld=True)):
+    for patch in (dict(ack=dict(epoch=3, flushed=False)), dict(passes=1), dict(loserLive=False), dict(lockHeld=True),
+                  dict(ack=dict(epoch=3, flushed=1)), dict(passes=False), dict(loserLive=1), dict(lockHeld=0)):
         rejects("winner-pause", verify, dict(pause, **patch), acquired, loser, acquired, success, 100)
     for patch in (dict(exit=0), dict(receipts=[2, 3]), dict(fencedWrite=False), dict(reaped=False),
-                  dict(winnerStillPaused=False)):
+                  dict(winnerStillPaused=False), dict(reaped=1), dict(fencedWrite=1), dict(winnerStillPaused=1)):
         rejects("unchanged-wait", verify, pause, acquired, dict(loser, **patch), acquired, success, 100)
     for patch in (dict(head=5), dict(authority=first), dict(authority=dict(replacement, sessionDigest="0" * 64)),
                   dict(timer=dict(timer, firedAtUnixMs=due)), dict(work=[]), dict(work=[dict(work, dueAtUnixMs=due + 1)]),
-                  dict(claims=2), dict(releases=2), dict(journals={}), dict(admission=None)):
+                  dict(claims=2), dict(releases=2), dict(journals={}), dict(admission=None),
+                  dict(claims=True), dict(releases=True), dict(admission=(True, original["admission"][1])),
+                  dict(journals=dict(original["journals"], initializers=True))):
         bad = dict(acquired, **patch)
         rejects("winner-pause", verify, pause, bad, loser, bad, success, 100)
         rejects("unchanged-wait", verify, pause, acquired, loser, bad, success, 100)
-    for patch in (dict(firstPass="defer"), dict(fires=2), dict(fire=due), dict(verifyStart=due + 2),
+    for patch in (dict(firstPass="defer"), dict(fires=2), dict(fires=True), dict(fire=due), dict(verifyStart=due + 2),
                   dict(workerEpochs=[2, 2]), dict(outputs=["A(P)", "T"])):
         rejects("first-pass", verify, pause, acquired, loser, acquired, dict(success, **patch), 100)
     rejects("first-pass", verify, pause, acquired, loser, acquired, success, manifest["watchdogMs"] + 1)
+    rejects("first-pass", verify, pause, acquired, loser, acquired, success, False)
 
 
 def check_release(manifest, ids):
@@ -386,19 +427,21 @@ def check_release(manifest, ids):
                     state="WAITING", head=4, workerExit="SIGKILL", reaped=True)
 
     def verify(queued, retained, observed, facts):
-        require(1 <= len(queued) - 4 <= 65536 and int.from_bytes(queued[:4], "big") == len(queued) - 4
+        require(type(queued) is bytes and 1 <= len(queued) - 4 <= 65536
+                and int.from_bytes(queued[:4], "big") == len(queued) - 4
                 and queued[4:] == canonical(expected), "arm-key")
-        require(retained == queued and canonical(observed) == canonical(clean)
-                and canonical(facts) == canonical(external), "release-isolation")
+        require(exact(retained, queued) and exact(observed, clean) and exact(facts, external), "release-isolation")
 
     verify(sent, sent, probe["expect"], external)
-    for patch in (dict(epoch=1), dict(occurrence=2), dict(runId="runId"), dict(attemptId=ids["verify-attempt"])):
+    for patch in (dict(epoch=1), dict(occurrence=2), dict(occurrence=True), dict(runId="runId"),
+                  dict(attemptId=ids["verify-attempt"])):
         wrong = frame(canonical(dict(arm, cuts=[dict(cut, **patch)])))
         rejects("arm-key", verify, wrong, wrong, clean, external)
     rejects("arm-key", verify, sent[4:], sent[4:], clean, external)
     rejects("release-isolation", verify, sent, sent[1:], clean, external)
+    rejects("release-isolation", verify, sent, bytearray(sent), clean, external)
     for patch in (dict(reads=1), dict(responseBytes=1), dict(activated=True), dict(stalls=1),
-                  dict(privateCaptures=1), dict(cleanupBefore="takeover")):
+                  dict(privateCaptures=1), dict(cleanupBefore="takeover"), dict(reads=False), dict(activated=0)):
         rejects("release-isolation", verify, sent, sent, dict(clean, **patch), external)
     for patch in (dict(peeks=1), dict(waits=1), dict(appFd=True), dict(appEnv=True), dict(peerOpen=False),
                   dict(driverRelease=True), dict(head=3), dict(workerExit=2), dict(reaped=False)):

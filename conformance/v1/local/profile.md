@@ -234,6 +234,14 @@ checks [below](#storage-scheduling-and-cuts).
   with authentic session) or presented session (different valid opaque
   bytes of equal length at epoch 2). Compare private session bytes, never
   a digest. Keep every other binding and the evidence exact.
+  In the [synthetic reporter](peers.py) fix the six substitutions to
+  the staged verify attempt, generation 2, the fixture's alternate fence,
+  head 2, epoch 1 and the fixture's alternate session bytes respectively.
+  Compare the entire submitted tuple for that trial, including types.
+  Reject head 4, a different same-length substitute, boolean epoch `true`
+  and the correct epoch substitution combined with `generation:true`.
+  These choices exercise the inherited probes without pinning runtime
+  fence or session values.
   `stale-rejected` follows the actual fenced-write refusal. Compare the
   full snapshot and journals: still serving, ACTIVE 2 with unchanged
   session, STARTED **3**, one RECOVERY row, no settlement, timer, extra
@@ -320,10 +328,15 @@ checks [below](#storage-scheduling-and-cuts).
   has its digest, the current authority has none, and the subsequent worker
   at 2 has a different one. At live creation match the active pair. Preserve
   it on every reopen, refusal, replay, drain and takeover. Compare stored
-  `cursor.disposition` and generation with the independent fold. Mutate
+  `cursor.disposition` and both invocation and attempt generations with
+  the independent fold. Mutate
   only capture generation 1 → 2 at `wait-committed`, PROTOCOL_FAILED → FAILED
   at `inspect-failed`, or the receipt digest to the replacement's at
   `await-terminal`, one at a time. Require `projection` in each M1 probe.
+  At each cut the synthetic capture prefix has one claim. Change **both**
+  generations to 2, or substitute `true` for either or both generation
+  values or for admission epoch 1. Agreement of the copies cannot override
+  the original admission and claim.
   Judge `authority-session` independently before generic snapshot equality.
 * On both builds preserve `drain-01/interrupted`: refuse takeover 1 at
   IDLE 1/head 1, then takeover 1 and drain 1 at held ACTIVE 2/head 3.

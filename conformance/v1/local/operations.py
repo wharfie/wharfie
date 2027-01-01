@@ -3,7 +3,7 @@
 from hashlib import sha256
 
 from bounds import instant, reject_locators, signal
-from codec import SAFE, canonical, decode, rejects, require
+from codec import SAFE, canonical, decode, exact, rejects, require
 from identities import LOCAL, M1, answer, chain
 from receipts import match
 from values import descriptor
@@ -24,8 +24,7 @@ CANCEL_RACES = {
 
 def verify_winner(name, rows):
     old, suffix = CANCEL_RACES[name]
-    require(rows == [(1, 1, "ADMITTED"), *suffix]
-            and all(type(seq) is int and type(tx) is int for seq, tx, _ in rows), "winner")
+    require(exact(rows, [(1, 1, "ADMITTED"), *suffix]), "winner")
     # The losing call paused just before the entire final transaction.
     require(type(old) is int and old == max(seq for seq, tx, _ in rows if tx < rows[-1][1]), "winner")
 
@@ -157,10 +156,12 @@ def check_bound(bound, old, activation, winner, ids, pair):
     }
     observed = bound["activation"]
     for key, value in observed.items():
-        wrong = next(v for v in changes[key] if v != value)
+        wrong = next(v for v in changes[key] if not exact(v, value))
         missing = {k: v for k, v in observed.items() if k != key}
         for bad in (missing, dict(observed, **{key: wrong})):
             rejects("bound-activation", verify, dict(bound, activation=bad))
+        if type(value) is int and value in (0, 1):
+            rejects("bound-activation", verify, dict(bound, activation={**observed, key: bool(value)}))
 
 
 def check_races(ids, traces, stops):
@@ -278,8 +279,8 @@ def check_races(ids, traces, stops):
                 refuse(hold=bad)
         else:
             refuse(hold=dict(runId=ids["run"], group="pages", attemptId=ids["write-attempt"]))
-        for bad in (None, 0, 1, 2):
-            if bad != generation:
+        for bad in (None, 0, 1, 2, False, True):
+            if not exact(bad, generation):
                 refuse(generation=bad)
         # Keep the bound head correct. Change just the final head, then
         # just the locator head, including every partial combined prefix.
@@ -318,6 +319,7 @@ def check_keys():
         for target in ("missing", "single", "other"):
             rejects("CONFLICT", lookup, "id", target)
         rejects("CONFLICT", lookup, "id", "print", b"2")
+        rejects("CONFLICT", lookup, "id", "print", b"true")
         rejects("CONFLICT", lookup, "id", "print", b"1", "other")
         rejects("CONFLICT", lookup, "id", "print", b"1", "local", "other")
         rejects("duplicate", lookup, "id", "missing", b'{"x":1,"x":1}')
@@ -375,6 +377,24 @@ def check_signal_order():
                 rejects("delivery-once", verify, index, run, disposition, sent, bad)
 
 
+def check_holder(ids, actual, expected):
+    # A contender and the holder can be different runs. Never infer the
+    # holder's run from the work locator, or the group from an attempt ID.
+    match(actual, expected)
+    holder = expected["hold"]
+    direct = holder["runId"] == ids["direct-run"]
+    changes = dict(runId=ids["run" if direct else "direct-run"], group="other",
+                   attemptId=ids["direct-attempt-2" if direct else "direct-attempt-1"])
+    for key in ("hold", "work"):
+        rejects("receipt-shape", match, {k: v for k, v in actual.items() if k != key}, expected)
+    for bad in (None, holder["attemptId"]):
+        rejects("receipt-shape", match, dict(actual, hold=bad), expected)
+    for key, value in changes.items():
+        missing = {k: v for k, v in holder.items() if k != key}
+        for bad in (missing, {**holder, key: value}):
+            rejects("receipt-shape", match, dict(actual, hold=bad), expected)
+
+
 def check_cancel_routes(ids, traces, stops, scope, blocked):
     # Death leaves the exact epoch-2 tuple ACTIVE but unroutable. The
     # cancellation itself can never acquire epoch 3 or consume the key.
@@ -384,13 +404,17 @@ def check_cancel_routes(ids, traces, stops, scope, blocked):
             "replacement-intent")
     recovery = dict(kind="RECOVERY", runId=ids["run"], revisionId=ids["revision"], head=6,
                     continuationId=ids["write-continuation"], targetId=ids["write-attempt"], dueAtUnixMs=None)
-    retained = dict(attemptEpoch=2, generation=1, deliveries=0, epochDelta=0, hold=ids["write-attempt"])
+    holder = dict(runId=ids["run"], group="pages", attemptId=ids["write-attempt"])
+    retained = dict(attemptEpoch=2, generation=1, deliveries=0, epochDelta=0, hold=holder)
     refused = dict(retained, exit=4, stderr="OWNER_ACTIVE\n", stdout="", head=6, authorityMarks="X",
                    liveRouteEpoch=None, committingEpoch=None, requestStored=False, work=[recovery])
     actual = stops.pop("dead-active")
-    match(actual, refused)
+    check_holder(ids, actual, refused)
+    reject_locators("receipt-shape", lambda work: match(dict(actual, work=work), refused), recovery,
+                    ids["direct-attempt-1"], ids["go-continuation"])
     for patch in (dict(requestStored=True), dict(liveRouteEpoch=2), dict(committingEpoch=3),
-                  dict(epochDelta=1), dict(deliveries=1), dict(head=7), dict(work=[]), dict(hold=None)):
+                  dict(epochDelta=1), dict(deliveries=1), dict(head=7), dict(generation=True),
+                  dict(work=[dict(recovery, head=7)]), dict(work=[dict(recovery, targetId=ids["write-invocation"])])):
         rejects("receipt-shape", match, dict(actual, **patch), refused)
 
     # Only a separate, explicit takeover precedes these fresh commands.
@@ -403,11 +427,12 @@ def check_cancel_routes(ids, traces, stops, scope, blocked):
         expected = dict(retained, exit=0, stderr="", document=request, head=7, authorityMarks=marks,
                         liveRouteEpoch=3, committingEpoch=3, requestStored=True, work=[row])
         actual = stops.pop(name)
-        match(actual, expected)
+        check_holder(ids, actual, expected)
         reject_locators("receipt-shape", lambda work: match(dict(actual, work=work), expected), row,
                         ids["write-invocation"], ids["go-continuation"])
         for patch in (dict(liveRouteEpoch=None), dict(liveRouteEpoch=2), dict(committingEpoch=2),
-                      dict(attemptEpoch=3), dict(deliveries=1), dict(head=6), dict(hold=None),
+                      dict(attemptEpoch=3), dict(deliveries=1), dict(head=6), dict(generation=True),
+                      dict(exit=False), dict(requestStored=1), dict(document=dict(request, replayed=0)),
                       dict(authorityMarks="X"), dict(authorityMarks="XV"), dict(requestStored=False),
                       dict(document=dict(request, outcome="FENCED")), dict(document=dict(request, current=blocked))):
             rejects("receipt-shape", match, dict(actual, **patch), expected)
@@ -415,12 +440,14 @@ def check_cancel_routes(ids, traces, stops, scope, blocked):
     # Direct A then R is a run-only decision on an already blocked run.
     direct = dict(request, scope=dict(scope, runId=ids["direct-run"]), outcome="FENCED",
                   current=dict(blocked, stepId="save", stepIndex=0))
+    direct_hold = dict(runId=ids["direct-run"], group="pages", attemptId=ids["direct-attempt-1"])
     expected = dict(retained, exit=0, stderr="", document=direct, head=5, uncertaintySequence=4,
-                    liveRouteEpoch=3, committingEpoch=3, hold=ids["direct-attempt-1"], work=[],
-                    attemptRequest=None)
+                    liveRouteEpoch=3, committingEpoch=3, hold=direct_hold, work=[], attemptRequest=None)
     actual = stops.pop("direct-fenced")
-    match(actual, expected)
-    for patch in (dict(uncertaintySequence=5), dict(head=4), dict(attemptRequest="stop"), dict(hold=None),
+    check_holder(ids, actual, expected)
+    stale = dict(recovery, runId=ids["direct-run"], continuationId=None, targetId=ids["direct-attempt-1"], head=3)
+    for patch in (dict(uncertaintySequence=5), dict(head=4), dict(attemptRequest="stop"),
+                  dict(work=None), dict(work=[stale]), dict(work=[dict(stale, head=5)]),
                   dict(deliveries=1), dict(document=dict(direct, outcome="REQUESTED"))):
         rejects("receipt-shape", match, dict(actual, **patch), expected)
 
@@ -440,19 +467,16 @@ def check_cancel_keys(ids, traces, stops):
         unchanged = dict(head=9, uncertaintySequence=anchor, deliveries=0, epochDelta=0, work=[], hold=holder)
 
         def check_blocked(actual, expected):
-            match(actual, expected)
+            check_holder(ids, actual, expected)
             # A retained uncertainty has no work, even though its original
             # writer must still exclude a different member of pages.
             stale = dict(runId=ids["run"], revisionId=ids["revision"], head=anchor - 1, kind="RECOVERY",
                          continuationId=ids["write-continuation"], targetId=ids["write-attempt"], dueAtUnixMs=None)
-            for key in ("work", "hold", "uncertaintySequence"):
-                rejects("receipt-shape", match, {k: v for k, v in actual.items() if k != key}, expected)
+            missing = {k: v for k, v in actual.items() if k != "uncertaintySequence"}
+            rejects("receipt-shape", match, missing, expected)
             for bad in (None, [stale], [dict(stale, head=9)],
                         [dict(stale, head=9, kind="ACTIVITY", targetId=ids["write-invocation"])]):
                 rejects("receipt-shape", match, dict(actual, work=bad), expected)
-            for bad in (None, dict(holder, runId=ids["direct-run"]), dict(holder, group="other"),
-                        dict(holder, attemptId=ids["direct-attempt-1"])):
-                rejects("receipt-shape", match, dict(actual, hold=bad), expected)
             rejects("receipt-shape", match, dict(actual, uncertaintySequence=seq), expected)
 
         def lookup(key, target="print", actor="local"):
@@ -510,6 +534,7 @@ def check_stops(ids, traces, stops):
     reject_locators("receipt-shape", lambda work: match(dict(actual, work=work), restored), row,
                     ids["direct-attempt-1"], ids["write-continuation"])
     for patch in (dict(generation=0), dict(attemptId=ids["direct-attempt-2"]), dict(started=True),
+                  dict(hold=dict(runId=ids["direct-run"], group="pages", attemptId=ids["direct-attempt-1"])),
                   dict(hold=ids["direct-attempt-1"]), dict(releases=1)):
         rejects("receipt-shape", match, dict(actual, **patch), restored)
 
@@ -533,7 +558,8 @@ def check_stops(ids, traces, stops):
         links = variant if name == "overflow" else ids
         if document["attempt"] is None:
             require(events == ["ADMITTED"], "unclaimed")
-            generation, holder = 0, ids["write-attempt"]
+            generation = 0
+            holder = dict(runId=ids["run"], group="pages", attemptId=ids["write-attempt"])
             continuation, target = None, ids["direct-invocation"]
         else:
             rejects("sum", instant, SAFE - 9, 10)
@@ -555,15 +581,21 @@ def check_stops(ids, traces, stops):
             binding["revisionId"] = variant["revision"]
             locator.update(revisionId=variant["revision"], continuationId=variant["write-continuation"],
                            targetId=variant["write-invocation"])
-        match(actual, expected)
+        if holder is None:
+            match(actual, expected)
+        else:
+            check_holder(ids, actual, expected)
         reject_locators("receipt-shape", lambda work: match(dict(actual, work=work), expected), row,
                         ids["write-invocation"] if not generation else links["write-attempt"], ids["go-continuation"])
-        for patch in (dict(authority=dict(idle, state="ACTIVE")),
+        for patch in (dict(authority=dict(idle, state="ACTIVE")), dict(generation=bool(generation)),
+                      dict(releases=False), dict(exit=True),
                       dict(hold="new"), dict(generation=2), dict(releases=1), dict(head=len(events) + 1),
                       dict(document=None), dict(exit=0), dict(stderr="LIMIT\n"),
                       dict(document=None, exit=2, stderr="LIMIT\n")):
             rejects("receipt-shape", match, dict(actual, **patch), expected)
         if generation:
+            leaked = dict(runId=ids["run"], group="pages", attemptId=links["write-attempt"])
+            rejects("receipt-shape", match, dict(actual, hold=leaked), expected)
             other = ids if name == "overflow" else variant
             for patch in (dict(head=len(events) - 2), dict(revisionId=other["revision"]),
                           dict(continuationId=other["write-continuation"]), dict(targetId=other["write-invocation"])):
@@ -582,7 +614,7 @@ def check_stops(ids, traces, stops):
         events = ["ADMITTED", "CLAIMED", "STARTED", *suffix]
 
         def check_prefix(history, output):
-            require(history == [(i, i, event) for i, event in enumerate(events, 1)], "intent-order")
+            require(exact(history, [(i, i, event) for i, event in enumerate(events, 1)]), "intent-order")
             match(output, expected)
 
         prefix = [dict(stepIndex=0, stepId="p", value=1)]
@@ -612,9 +644,10 @@ def check_observations(manifest, schedules):
     idle = authority("IDLE", 3, None)
 
     def check(refusal, takeover, drain, released):
-        require(refusal == first and takeover["epoch"] == first["epoch"] + 1
+        require(exact(refusal, first) and takeover["state"] == "ACTIVE"
+                and exact(takeover["epoch"], first["epoch"] + 1)
                 and takeover["sessionDigest"] not in (None, admitting["sessionDigest"], first["sessionDigest"])
-                and drain == dict(takeover, state="DRAINING") and released == idle, "authority-session")
+                and exact(drain, dict(takeover, state="DRAINING")) and exact(released, idle), "authority-session")
 
     drain = dict(replacement, state="DRAINING")
     check(first, replacement, drain, idle)
@@ -627,7 +660,8 @@ def check_observations(manifest, schedules):
         return dict(admissionEpoch=owner["epoch"], admissionSessionDigest=owner["sessionDigest"])
 
     def provenance(original, current, stored):
-        require(original["sessionDigest"] and stored == receipt(original), "projection")
+        require(original["sessionDigest"] and type(original["epoch"]) is int and type(current["epoch"]) is int
+                and exact(stored, receipt(original)), "projection")
         if current["state"] != "IDLE":
             require((current["epoch"] == original["epoch"]) ==
                     (current["sessionDigest"] == stored["admissionSessionDigest"]), "projection")
@@ -640,18 +674,28 @@ def check_observations(manifest, schedules):
                     dict(receipt(owner), admissionSessionDigest=replacement["sessionDigest"]))
     rejects("projection", provenance, admitting, offline, receipt(offline))
     rejects("projection", provenance, admitting, first, receipt(first))
+    rejects("projection", provenance, admitting, dict(offline, epoch=True), receipt(admitting))
+    rejects("projection", provenance, admitting, offline, dict(receipt(admitting), admissionEpoch=True))
 
     # One judge cell, three separate snapshots. Keep the attempt, verified
     # terminal and initial receipt independent of the field being mutated.
     projection = manifest["projection"]
     drift = projection["controls"]["projection-drift"]
+
+    # All three cuts include the first capture claim. Count its generation
+    # from that prefix, before verify can add a claim of its own. This
+    # fixture compares only the capture slice of each stored projection.
+    prefix = manifest["history"][:3]
+    require(prefix == ["ADMITTED", "CLAIMED", "STARTED"], "capture-prefix")
+    capture_generation = prefix.count("CLAIMED")
+
     def compare(stored, owner, status, terminal=None):
         provenance(admitting, owner, stored["receipt"])
-        require(stored["invocations"][0]["generation"] == stored["attempts"][0]["generation"],
-                "projection")
         disposition = projection["disposition"][status]
-        require(stored["cursor"]["disposition"] == (disposition[terminal] if terminal else disposition),
-                "projection")
+        expected = dict(receipt=receipt(admitting), invocations=[dict(generation=capture_generation)],
+                        attempts=[dict(generation=capture_generation)],
+                        cursor=dict(disposition=disposition[terminal] if terminal else disposition))
+        require(exact(stored, expected), "projection")
 
     snapshots = {
         "timer-replay-01/before/wait-committed": (first, "WAITING", None, "TIMER_WAITING"),
@@ -664,13 +708,19 @@ def check_observations(manifest, schedules):
         stored = dict(receipt=receipt(admitting), invocations=[dict(generation=1)],
                       attempts=[dict(generation=1)], cursor=dict(disposition=disposition))
         compare(stored, owner, status, terminal)
+        for inv, attempt in ((True, 1), (1, True), (True, True), (2, 2), (0, 0)):
+            wrong = dict(stored, invocations=[dict(generation=inv)], attempts=[dict(generation=attempt)])
+            rejects("projection", compare, wrong, owner, status, terminal)
+        wrong = dict(stored, receipt=dict(stored["receipt"], admissionEpoch=True))
+        rejects("projection", compare, wrong, owner, status, terminal)
         record, key = probe["field"].split(".")
         target = stored["invocations"][0] if record == "invocations[0]" else stored[record]
         bindings = {"original-admission": admitting["sessionDigest"], "authority.sessionDigest": owner["sessionDigest"]}
-        require(target[key] == bindings.get(probe["from"], probe["from"]), "drift-source")
+        require(exact(target[key], bindings.get(probe["from"], probe["from"])), "drift-source")
         target[key] = bindings.get(probe["to"], probe["to"])
         rejects("projection", compare, stored, owner, status, terminal)
     require(not snapshots, "drift-inventory")
+    print("PASS: typed admitting epoch and capture generation on both records at all three projection cuts")
 
     probe = schedules["probes"]["drain-01"]["interrupted"]
     order = schedules["cuts"]["drain-01"]["interrupted"]
@@ -683,8 +733,8 @@ def check_observations(manifest, schedules):
     for name, owner, head in (("takeover-idle", offline, 1), ("takeover-older", first, 3),
                               ("drain-older", first, 3)):
         command = name.split("-")[0]
-        require(probe["refusals"][name] == dict(command=command, epoch=1, state=owner["state"],
-                                                currentEpoch=owner["epoch"], head=head), "drain-cut")
+        require(exact(probe["refusals"][name], dict(command=command, epoch=1, state=owner["state"],
+                                                    currentEpoch=owner["epoch"], head=head)), "drain-cut")
         argv = ["1" if arg == "E" else arg for arg in manifest["commands"][command]]
         require(argv == (["wharfie", "drain", "--epoch", "1", "--json"] if command == "drain" else
                          ["wharfie", "worker", "--slots", "1", "--takeover", "1", "--json"]), "drain-argv")
@@ -724,4 +774,5 @@ def check_operations(ids):
     check_cancel_keys(ids, traces, stops)
     check_stops(ids, traces, stops)
     require(not stops, "stop-inventory")
+    print("PASS: full pages holders on held run/resume, dead ACTIVE, V, XH and direct fence; exact work at each cut")
     print(f"{len(traces)} run histories; {len(CANCEL_RACES)} stale cancels; X refusal, V/XH requests and direct fence")

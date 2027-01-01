@@ -3,7 +3,7 @@
 from hashlib import sha256
 
 from bounds import render, signal
-from codec import authored, canonical, decode, rejects, require
+from codec import authored, canonical, decode, exact, rejects, require
 from identities import LOCAL, sample_descriptor
 from values import descriptor, local_spellings, m1_spellings, pinned, triplet
 from wire import frame, mapper, only, request_body, result_value, stdout
@@ -18,7 +18,7 @@ def trailing_document(doc, suffix, read_contract):
     # first, then pin both top-level values together without a separator.
     prefix = canonical(doc)
     original = sha256(prefix).hexdigest()
-    require(pinned(prefix, original, read_contract) == doc["contract"], "valid-prefix")
+    require(exact(pinned(prefix, original, read_contract), doc["contract"]), "valid-prefix")
     both = prefix + suffix
     rejects("INTEGRITY", pinned, both, original, read_contract)
     rejects("syntax", pinned, both, sha256(both).hexdigest(), read_contract)
@@ -30,8 +30,8 @@ def check_codec(probe, accepted, errors):
     require(private["build"] == "instrumented" and private["command"] == "canonical"
             and private["length"] == "uint32be" and private["maxBodyBytes"] == 1048576
             and private["answers"] == "vectors/canonical.raw" and private["reject"] == "vectors/reject/"
-            and private["accept"] == dict(exit=0, stdout="framed-canonical-utf8", stderr="")
-            and private["refuse"] == dict(exit=2, stdout="", stderr=""), "canonical-probe")
+            and exact(private["accept"], dict(exit=0, stdout="framed-canonical-utf8", stderr=""))
+            and exact(private["refuse"], dict(exit=2, stdout="", stderr="")), "canonical-probe")
     positive, trailing = probe["order-equivalent"], probe["trailing"]
     require(positive["raw"] == "vectors/order-equivalent.raw"
             and positive["expectEach"] == dict(exit=3, stdout="", stderr="NOT_FOUND\n")
@@ -50,12 +50,13 @@ def check_codec(probe, accepted, errors):
     # echoing a spelling or framing its LF is wrong even on successful decode.
     def reply(answer, status, out, err):
         expected = (2, b"", b"") if answer is None else (0, frame(answer), b"")
-        require((status, out, err) == expected, "canonical-reply")
+        require(exact((status, out, err), expected), "canonical-reply")
 
     for raw, answer in accepted:
         encoded = canonical(only(frame(raw)))
         reply(answer, 0, frame(encoded), b"")
-        for wrong in (b"", frame(raw), frame(encoded + b"\n"), frame(encoded) * 2):
+        rejects("canonical-reply", reply, answer, False, frame(encoded), b"")
+        for wrong in (b"", bytearray(frame(encoded)), frame(raw), frame(encoded + b"\n"), frame(encoded) * 2):
             rejects("canonical-reply", reply, answer, 0, wrong, b"")
     for reason, raw in [*errors, ("syntax", both)]:
         rejects(reason, only, frame(raw))
@@ -125,7 +126,7 @@ def check_envelopes(ids, codec):
     def disclosure(raw):
         output = decode(raw)
         value = authored(output["outputs"][1]["value"])
-        require(decode(render(output))["outputs"][1]["value"] == value, "inert")
+        require(exact(decode(render(output))["outputs"][1]["value"], value), "inert")
         return value
 
     documents = dict(line.split(b" ", 1) for line in (LOCAL / "receipts.raw").read_bytes().splitlines())

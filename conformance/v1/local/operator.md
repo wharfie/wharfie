@@ -436,10 +436,23 @@ consumptions. Check the runtime's actual [fire boundary](limits.md#six-continuat
 
 [stops.raw](stops.raw) fixes private cross-checks, one trial then a space
 and JSON. Foreground rows start at IDLE 3. `document` is the exact public
-shape or null for empty stdout. The seven races and four blocked replay
-and conflict cuts use the full `hold` shape above. Elsewhere `hold` gives
-the surviving holder's attempt ID or null. `releases` counts app releases.
-`resume-held` uses the `held` history.
+shape or null for empty stdout. Every `hold` is the whole
+`{runId,group,attemptId}` or explicit null. `releases` counts app releases.
+`resume-held` uses the `held` history. Check these cuts independently:
+
+| Stop | Holder of `pages` | Complete work |
+| --- | --- | --- |
+| `held`, `resume-held` | `print`'s uncertain `write` attempt | `single` ACTIVITY at 1, direct invocation |
+| `dead-active` | `print`'s STARTED `write` attempt | `print` RECOVERY at 6, original attempt |
+| `replacement-intent`, `replacement-after-death` | Same original holder through R | `print` RECOVERY at 7, original attempt |
+| `direct-fenced` | `single`'s uncertain generation-1 attempt | `[]` at 5 |
+
+Reject a bare attempt ID. Remove or replace just the run, group or attempt
+on each holder. Keep it intact and remove or replace each locator coordinate
+in turn. Check `dead-active` before H, including the original continuation,
+head 6 and null due. At `direct-fenced` omit the empty work observation or
+restore RECOVERY at 3 or 5; each fails.
+
 `retry-unstarted` checks the private READY cut at 3 before direct
 generation 2. Compare the [full locator](profile.md#storage-scheduling-and-cuts)
 on every stop. Only in `overflow`, expand `@timed` in scope and work and
@@ -520,12 +533,23 @@ path, transcript, actor, reason text or input in redacted output.
 * `nextCursor` null at end; else unpadded base64url of canonical
   `{schemaVersion:2,scope,snapshot,nextIndex,previousSequence}` ≤4096 ASCII
   bytes. `nextIndex` counts items already returned from this prefix;
-  `previousSequence` is the last sequence returned. Both are positive
-  and less than the frozen count. Verify exact encoding and boundary, never treat as
-  authentication. Three logs, L=2 → `[1,2]`; append fourth, continue → `[3]`
-  only; fresh L=4 → `[1,2,3,4]`. Reject foreign scope, altered coordinates,
-  bad encoding or corruption **even beyond** page end. Recheck a stable
-  prefix; no digest, partition ID, content or fence in a cursor.
+  `previousSequence` must equal the actual sequence at `nextIndex−1`
+  (zero-based). Both are positive integers below the frozen count. Match
+  the requested attempt's exact scope and recompute count, cumulative bytes
+  and last sequence for the specified prefix of the verified chain. Reject
+  noncanonical encoding, unknown fields, foreign scope, inconsistent prefix
+  or boundary, out-of-range coordinates and corruption **even beyond** page
+  end with 6 `INTEGRITY` and empty stdout.
+* As in [0023](../../../docs/architecture/decisions/0023-sensitive-activity-log-disclosure.md#pages-freeze-one-verified-prefix),
+  the cursor grants no authority. Reads leave no issuance record. Accept
+  every canonical in-scope boundary that passes the checks above. No page
+  size, digest, partition ID, content or fence in a cursor.
+  With three logs, L=2 → `[1,2]` and coordinates `(2,2)`. Change just one
+  coordinate to 1: reject `(1,2)` and `(2,1)`. Change **both** to 1 and
+  re-encode: the bytes equal the valid cursor from L=1 → `[1]`. After
+  appending a fourth log, continue with L=2: `(1,1)` returns `[2,3]`,
+  `(2,2)` returns `[3]`. Both keep the three-entry snapshot and end with
+  null `nextCursor`. A fresh L=4 returns `[1,2,3,4]`.
 
 ## Exit and error matrix
 

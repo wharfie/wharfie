@@ -1,6 +1,8 @@
 """Check a fixed response-loss history, including the immutable/current split."""
 
-from codec import canonical, decode, rejects, require
+from base64 import urlsafe_b64encode
+
+from codec import canonical, decode, exact, rejects, require
 from identities import LOCAL
 from values import triplet
 
@@ -50,7 +52,7 @@ def check_consent(manifest, probe, trials):
     def confirmed(trial, args, response):
         require(args == command, "consent-argv")
         status, error = (3, "NOT_FOUND") if trial == "confirmed-missing" else (6, "INTEGRITY")
-        require(response == dict(exit=status, stdout="", stderr=error + "\n"), "confirmed-refusal")
+        require(exact(response, dict(exit=status, stdout="", stderr=error + "\n")), "confirmed-refusal")
 
     missing = dict(exit=3, stdout="", stderr="NOT_FOUND\n")
     damaged = dict(exit=6, stdout="", stderr="INTEGRITY\n")
@@ -62,6 +64,73 @@ def check_consent(manifest, probe, trials):
             rejects("consent-argv", confirmed, trial, argv, damaged)
         for wrong in (missing, dict(damaged, stdout="{"), dict(exit=2, stdout="", stderr="CONSENT\n")):
             rejects("confirmed-refusal", confirmed, trial, command, wrong)
+
+
+def check_log_cursors(ids):
+    # Four synthetic canonical bodies. Compare the complete readback with
+    # the independent fixture at each cut; #494 must verify the real chain.
+    scope = dict(appId="paper", revisionId=ids["revision"], runId=ids["run"], activityId="save",
+                 invocationId=ids["write-invocation"], attemptId=ids["write-attempt"], generation=1, epoch=2)
+    retained = tuple(canonical(dict(protocol="wharfie.activity", protocolVersion=1, type="log",
+                                    attemptId=scope["attemptId"], sequence=i, level="info", message=f"log-{i}",
+                                    fields=dict(n=i))) for i in range(1, 5))
+    before = retained[:3]
+
+    def token(fields):
+        return urlsafe_b64encode(canonical(fields)).rstrip(b"=").decode("ascii")
+
+    def page(head, bodies, limit, cursor=None):
+        require(type(head) is int and 0 <= head <= len(retained) and exact(bodies, retained[:head]), "log-chain")
+        require(type(limit) is int and 1 <= limit <= 100, "page-size")
+        sequences = [decode(body)["sequence"] for body in bodies]
+
+        def snapshot(n):
+            return dict(count=n, bytes=sum(map(len, bodies[:n])), lastSequence=sequences[n - 1] if n else 0)
+
+        def boundary(n, i):
+            return token(dict(schemaVersion=2, scope=scope, snapshot=snapshot(n),
+                              nextIndex=i, previousSequence=sequences[i - 1]))
+
+        end, start = head, 0
+        if cursor is not None:
+            # Enumerate this tiny fixture's valid canonical tokens directly
+            # from verified prefixes. There is no record of issued cursors.
+            valid = {boundary(n, i): (n, i) for n in range(2, head + 1) for i in range(1, n)}
+            require(type(cursor) is str and len(cursor) <= 4096 and cursor in valid, "log-cursor")
+            end, start = valid[cursor]
+        stop = min(end, start + limit)
+        return snapshot(end), sequences[start:stop], boundary(end, stop) if stop < end else None
+
+    require(exact(page(0, (), 1), (dict(count=0, bytes=0, lastSequence=0), [], None)), "log-page")
+    rejects("page-size", page, 3, before, True)
+    frozen = dict(count=3, bytes=sum(map(len, before)), lastSequence=3)
+    two = dict(schemaVersion=2, scope=scope, snapshot=frozen, nextIndex=2, previousSequence=2)
+    one = dict(two, nextIndex=1, previousSequence=1)
+    first = page(3, before, 2)
+    shorter = page(3, before, 1)
+    require(exact(first, (frozen, [1, 2], token(two))) and exact(shorter, (frozen, [1], token(one))), "log-page")
+    # Both coordinates changed together give the *same bytes* as limit 1.
+    require(token(one) == shorter[2] != first[2]
+            and exact(page(4, retained, 2, token(one)), (frozen, [2, 3], None))
+            and exact(page(4, retained, 1, shorter[2]), (frozen, [2], first[2]))
+            and exact(page(4, retained, 2, first[2]), (frozen, [3], None)), "log-page")
+    fresh = dict(count=4, bytes=sum(map(len, retained)), lastSequence=4)
+    require(exact(page(4, retained, 4), (fresh, [1, 2, 3, 4], None)), "log-page")
+    rejects("log-cursor", page, 3, before, 2, token(dict(two, snapshot=fresh)))
+    for invalid in (dict(two, nextIndex=1), dict(two, previousSequence=1),
+                    dict(two, nextIndex=0, previousSequence=0), dict(two, nextIndex=3, previousSequence=3),
+                    dict(one, nextIndex=True), dict(one, previousSequence=True),
+                    dict(two, scope=dict(scope, generation=True)), dict(two, scope=dict(scope, epoch=3)),
+                    dict(two, scope=dict(scope, attemptId=ids["direct-attempt-1"])),
+                    dict(two, snapshot=dict(frozen, count=4)), dict(two, snapshot=dict(frozen, lastSequence=4)),
+                    dict(two, snapshot=dict(frozen, bytes=frozen["bytes"] + 1)), dict(two, limit=2)):
+        rejects("log-cursor", page, 4, retained, 2, token(invalid))
+    for invalid in (first[2] + "=", first[2][1:], "a" * 4097):
+        rejects("log-cursor", page, 4, retained, 2, invalid)
+    damaged = before + (retained[3].replace(b"log-4", b"log-X"),)
+    rejects("log-chain", page, 4, damaged, 2, first[2])
+    require(exact(page(4, retained, 2, first[2]), (frozen, [3], None)), "log-page")
+    print("PASS: frozen log pages after append, equal limit-1 cursor bytes, invalid boundaries and corrupt tail")
 
 
 def check_receipts(ids):
@@ -102,6 +171,9 @@ def check_receipts(ids):
         if name == b"output":
             rejects("receipt-shape", match, dict(actual, outputs=actual["outputs"][:1]), target)
             rejects("receipt-shape", match, dict(actual, authoritative=True), target)
+            wait, go = actual["outputs"]
+            for items in ([dict(wait, stepIndex=False), go], [wait, dict(go, value=True)]):
+                rejects("receipt-shape", match, dict(actual, outputs=items), target)
     require(not expected, "receipt-inventory")
 
     def page_size(token):
@@ -111,3 +183,4 @@ def check_receipts(ids):
     triplet(100, "page-size", lambda n: page_size(str(n)))
     for token in ("0", "01", "+1"):
         rejects("page-size", page_size, token)
+    check_log_cursors(ids)

@@ -3,7 +3,7 @@
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
-from codec import SAFE, canonical, decode, rejects, require
+from codec import SAFE, canonical, decode, exact, rejects, require
 from identities import LOCAL
 from operations import histories
 from wire import bodies, frame, stdout
@@ -219,15 +219,11 @@ def check_resolution(o, data, start):
     resolution = data.resolution
     require("A" in o.order and data.history and resolution is not None, "anchored-proof")
     uncertainty, expected = retained_prefix(o)
-    require(data.history == expected and all(type(seq) is int and type(tx) is int
-                                             for seq, tx, _ in data.history), "anchored-proof")
-    require(resolution.uncertainty == uncertainty and resolution.previous_head == len(expected)
-            and resolution.abandoned_at == o.wall["A"]
-            and resolution.attempt == start["attemptId"] and resolution.fence == start["fencingToken"]
-            and resolution.host_digest == data.capture.host_digest
-            and resolution.output_digest == data.capture.output_digest
-            and resolution.capture_digest == data.capture.capture_digest
-            and resolution.journal_digest == data.journal_digest and resolution.epoch == 4, "anchored-proof")
+    require(exact(data.history, expected), "anchored-proof")
+    binding = Resolution(uncertainty, len(expected), start["attemptId"], start["fencingToken"], o.wall["A"],
+                         data.capture.host_digest, data.capture.output_digest, data.capture.capture_digest,
+                         data.journal_digest, epoch=4)
+    require(exact(resolution, binding), "anchored-proof")
 
 
 def evidence(o, proof, start, cancel):
@@ -252,7 +248,7 @@ def evidence(o, proof, start, cancel):
         replacement = o.before("V", "R") or o.before("H", "R")
         require(not o.before("X", "R") or replacement, "intent")
         request = fixed_request(o.deadline is None, o.wall["R"], 3 if replacement else 2)
-    require(proof.committed_request == request and proof.attempt_request == request, "intent")
+    require(exact(proof.committed_request, request) and exact(proof.attempt_request, request), "intent")
     if "C" in o.order:
         require(request is not None and o.before("R", "C"), "intent")
         require(loss is None or o.before("R", loss), "intent")
@@ -262,31 +258,31 @@ def evidence(o, proof, start, cancel):
     # Check every handoff, even when the terminal wins without delivery.
     # C fixes the sole writer: G cannot restart a partial owner write.
     if "G" in o.order:
-        require(request is not None and o.before("R", "G") and o.before("G", "T") and data.guard_request == request
-                and (not loss or o.before("G", loss))
+        require(request is not None and o.before("R", "G") and o.before("G", "T")
+                and exact(data.guard_request, request) and (not loss or o.before("G", loss))
                 and ("C" not in o.order or o.before("G", "C")), "relay")
     else:
         require(data.guard_request is None and not (loss and o.before(loss, "W")), "relay")
     writer = "guard" if "G" in o.order else "owner"
     require(data.cancel_writers == ((writer,) if "C" in o.order else ()), "relay")
-    require(proof.abandoned_request == (request if o.before("R", "A") else None), "abandoned-request")
+    require(exact(proof.abandoned_request, request if o.before("R", "A") else None), "abandoned-request")
     logs = []
     terminal = stdout(data.output, start["attemptId"], logs_out=logs)
     require(len(logs) == int("L" in o.order) and terminal["type"] == o.terminal, "frame-order")
-    require(sha256(data.host).digest() == data.host_digest
-            and sha256(data.output).digest() == data.output_digest, "frame-bytes")
+    require(exact(data.host_digest, sha256(data.host).digest())
+            and exact(data.output_digest, sha256(data.output).digest()), "frame-bytes")
     require(type(data.exit_code) is int and data.exit_code == 0 and data.stdout_ended is True
             and data.reporter_stopped is True and data.group_exited is True
             and data.live_helper_at_exit is False, "stopped-group")
     require(not (loss and o.before(loss, "L")) and data.sink in ("committed", "readback")
-            and data.retained_logs == tuple(canonical(log) for log in logs), "log-commit")
+            and exact(data.retained_logs, tuple(canonical(log) for log in logs)), "log-commit")
     require("C" not in o.order or o.terminal != "protocol-failed", "insufficient")
     if loss:
         check_resolution(o, proof, start)
     else:
-        require(not proof.history and proof.resolution is None, "anchored-proof")
-    require(data.capture_digest == capture_digest(o, data.host_digest, data.output_digest)
-            and proof.journal_digest == journal_digest(o, data, proof.history), "capture-link")
+        require(exact(proof.history, ()) and proof.resolution is None, "anchored-proof")
+    require(exact(data.capture_digest, capture_digest(o, data.host_digest, data.output_digest))
+            and exact(proof.journal_digest, journal_digest(o, data, proof.history)), "capture-link")
     if "A" in o.order and o.terminal == "deadline-exceeded":
         require(o.before("T", "A") and o.wall["T"] <= o.wall["A"], "observation")
     return terminal
@@ -338,7 +334,7 @@ def check_cancel_bytes(ids, traces):
             expected = dict(type="cancelled", error=decode(request)["reason"])
             require(canonical(observed) == canonical(expected), "confirmed-read")
 
-        require(terminal["error"] == cancel["reason"], "fixed-cancel-frame")
+        require(exact(terminal["error"], cancel["reason"]), "fixed-cancel-frame")
         public = dict(type="cancelled", error=dict(name="Cancelled", code="cancelled",
                                                   message="Cancelled by operator.", details={}))
         disclosure(public)
@@ -347,7 +343,7 @@ def check_cancel_bytes(ids, traces):
         changed = success.replace(b"operator.", b"stranger.")
         other = retained(o, changed)
         alternate = evidence(o, other, start, cancel)
-        require(alternate["error"] == dict(cancel["reason"], message="Cancelled by stranger."),
+        require(exact(alternate["error"], dict(cancel["reason"], message="Cancelled by stranger.")),
                 "component-error")
         disclosure(public)
         rejects("confirmed-read", disclosure, dict(public, error=alternate["error"]))
@@ -370,6 +366,7 @@ def check_cancel_bytes(ids, traces):
             ("cancel-link", dict(host=host.replace(b"operator.", b"stranger."))),
             ("start-link", dict(host=host.replace(b"generation-1", b"generation-2"))),
             ("start-link", dict(host=host.replace(b'"input":1', b'"input":2'))),
+            ("start-link", dict(host=frame(canonical(dict(start, input=True))) + packets[b"cancel"])),
             ("short-body", dict(host=host[:-1])),
             ("delivery", dict(written=len(host) - 1)),
             ("delivery", dict(written=None)),
@@ -440,10 +437,10 @@ def check_tied_orders(ids, traces, tied, accepted):
     early, first = tied["recovered-equal"]
     late, second = tied["tie-uncertain"]
     require(early.order == "SBTAK" and late.order == "SBATK"
-            and early.wall == late.wall and early.ticks == late.ticks
+            and exact(early.wall, late.wall) and exact(early.ticks, late.ticks)
             and early.wall["T"] == early.wall["A"] == 101 and early.ticks["T"] == early.ticks["A"] == 11
-            and first.capture == second.capture
-            and first.history == second.history and first.journal_digest != second.journal_digest,
+            and exact(first.capture, second.capture)
+            and exact(first.history, second.history) and first.journal_digest != second.journal_digest,
             "tie-control")
     evidence(delayed(early), first, start, cancel)
     rejects("observation", evidence, delayed(late), second, start, cancel)
@@ -456,7 +453,7 @@ def check_tied_orders(ids, traces, tied, accepted):
     # A later R or A is absent from the physical capture. Even a fresh
     # ledger binding cannot repair a swap *within* that capture at a tie.
     normal = accepted["before-expiry"][1].capture
-    require(normal == accepted["recovered-success"][1].capture == accepted["intent-first"][1].capture,
+    require(all(exact(normal, accepted[name][1].capture) for name in ("recovered-success", "intent-first")),
             "capture-scope")
     order, proof, _ = accepted["tie-cleanup"]
     require(order.order == "SBRCWLTK" and order.wall["W"] == order.wall["L"]
@@ -482,13 +479,14 @@ def check_replacements(ids, traces, accepted):
                 and (o.wall["V"] == 96 if "V" in routes[name] else (o.wall["X"], o.wall["H"]) == (95, 96)),
                 "replacement-order")
         observed = stdout(data.capture.output, ids["write-attempt"])
-        require(data.history == retained_prefix(o)[1]
+        require(exact(data.history, retained_prefix(o)[1])
                 and data.history[6] == (7, 7, "CANCEL_DECIDED:REQUESTED")
-                and data.committed_request == data.attempt_request == data.abandoned_request == request
+                and all(exact(copy, request) for copy in
+                        (data.committed_request, data.attempt_request, data.abandoned_request))
                 and data.resolution is not None and data.resolution.uncertainty == 9
                 and data.resolution.previous_head == 10 and data.resolution.epoch == 4
-                and not data.capture.cancel_writers and data.capture.guard_request is None
-                and data.capture.host == frame(canonical(start))
+                and exact(data.capture.cancel_writers, ()) and data.capture.guard_request is None
+                and exact(data.capture.host, frame(canonical(start)))
                 and canonical(observed) == canonical(terminal) == canonical(completion), "replacement-intent")
 
     require(routes.keys() <= accepted.keys(), "replacement-inventory")
@@ -526,10 +524,10 @@ def check_replacements(ids, traces, accepted):
 
     o, data, _ = accepted["dead-active"]
     require(o.order == "SBXHTAK" and (o.wall["X"], o.wall["H"]) == (95, 96)
-            and data.history == tuple(traces["blocked"])
+            and exact(data.history, tuple(traces["blocked"]))
             and data.committed_request is data.attempt_request is data.abandoned_request is None
             and data.resolution.uncertainty == 7
-            and data.capture == accepted["replacement-after-death"][1].capture, "dead-active")
+            and exact(data.capture, accepted["replacement-after-death"][1].capture), "dead-active")
 
 
 def rebound_history(o, data, history):
@@ -571,16 +569,16 @@ def check_direct_fence(ids, traces, accepted):
     start, cancel = bindings(ids, False)
     first, blocked, _ = accepted["direct-before-fence"]
     later, fenced, _ = accepted["direct-fenced"]
-    require(first.order == "SBTAK" and later.order == "SBTARK" and blocked.history == tuple(traces["direct-blocked"])
-            and blocked.capture == fenced.capture and blocked.journal_digest != fenced.journal_digest,
-            "capture-scope")
+    require(first.order == "SBTAK" and later.order == "SBTARK"
+            and exact(blocked.history, tuple(traces["direct-blocked"])) and exact(blocked.capture, fenced.capture)
+            and blocked.journal_digest != fenced.journal_digest, "capture-scope")
     for name, order in (("direct-fenced", "SBTARK"), ("direct-fenced-before-terminal", "SBARTK")):
         o, data, terminal = accepted[name]
-        require(o.order == order and data.history == blocked.history + ((5, 5, "CANCEL_DECIDED:FENCED"),)
-                and data.history == tuple(traces["direct-resolved"][:-1])
+        require(o.order == order and exact(data.history, blocked.history + ((5, 5, "CANCEL_DECIDED:FENCED"),))
+                and exact(data.history, tuple(traces["direct-resolved"][:-1]))
                 and data.resolution.uncertainty == 4 and data.resolution.previous_head == 5
                 and data.committed_request is data.attempt_request is data.abandoned_request is None
-                and data.capture == blocked.capture and terminal["type"] == "completed", "direct-fence")
+                and exact(data.capture, blocked.capture) and terminal["type"] == "completed", "direct-fence")
         # Neither a new head nor a fresh digest can conceal a dropped or
         # relabelled fence. The decision is not an attempt request.
         for history in (blocked.history, blocked.history + ((5, 5, "SIGNAL_REJECTED"),),
@@ -616,8 +614,8 @@ def check_request_trials(ids, traces, accepted):
         request = None if epoch is None else fixed_request(direct, at, epoch)
 
         def verify(order, proof):
-            require(order.deadline == (None if direct else 100) and order.samples("R") == [["R", at, at - 90]]
-                    and proof.committed_request == request, "intent")
+            require(order.deadline == (None if direct else 100) and exact(order.samples("R"), [["R", at, at - 90]])
+                    and exact(proof.committed_request, request), "intent")
 
         for name in names.split():
             require(name in observed, "request-inventory")
@@ -655,7 +653,7 @@ def check_request_links(ids, o, data, start, cancel):
                        attemptId=ids["direct-attempt-2"], fencingToken="fixture-epoch-2-generation-2",
                        reason=dict(link["reason"], message="Cancelled by stranger."))
         require(changes.keys() == link.keys() and all(link[k] != v for k, v in changes.items()), "link-fields")
-        variants = [None]
+        variants = [None, bytearray(original)]
         for key, value in changes.items():
             variants.append(canonical(dict(link, **{key: value})))
             variants.append(canonical({k: v for k, v in link.items() if k != key}))
@@ -716,10 +714,11 @@ def check_proofs(ids, probe):
         require(captured.capture_digest == capture_digest(o.without("RXVHAK"), captured.host_digest,
                                                           captured.output_digest)
                 and data.journal_digest == journal_digest(o.without("K"), captured, data.history), "capture-scope")
-        require(evidence(delayed(o), data, start, cancel) == terminal, "delayed-resolution")
+        require(exact(evidence(delayed(o), data, start, cancel), terminal), "delayed-resolution")
         rejects("clock", evidence, replace(o, ticks=dict(o.ticks, K=o.ticks["T"] - 1)), data, start, cancel)
-        for patch in (dict(group_exited=False), dict(exit_code=1), dict(stdout_ended=False),
-                       dict(reporter_stopped=False), dict(live_helper_at_exit=True)):
+        for patch in (dict(group_exited=False), dict(exit_code=1), dict(exit_code=False), dict(stdout_ended=1),
+                      dict(group_exited=1), dict(reporter_stopped=1), dict(live_helper_at_exit=0),
+                      dict(stdout_ended=False), dict(reporter_stopped=False), dict(live_helper_at_exit=True)):
             rejects("stopped-group", evidence, o, alter_capture(data, **patch), start, cancel)
         rejects("journal", evidence, replace(o, order=""), data, start, cancel)
         rejects("start-deadline", evidence, replace(o, deadline=101), data, start, cancel)

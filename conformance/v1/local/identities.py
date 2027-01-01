@@ -5,7 +5,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 
-from codec import canonical, decode, rejects, require
+from codec import canonical, decode, exact, rejects, require
 
 LOCAL = Path(__file__).resolve().parent
 M1 = LOCAL.parent
@@ -110,13 +110,16 @@ def check_m1_ids(probe):
     require((vectors / "canonical.raw").read_bytes() == b"".join(
         raw + b"\n" for _, raw in rows), "m1-preimages")
     equivalent = decode((vectors / "order-equivalent.raw").read_bytes())
-    require(answer("codec", "codec", equivalent) == rows[11], "equivalent-row-12")
+    require(exact(answer("codec", "codec", equivalent), rows[11]), "equivalent-row-12")
 
+    require(exact(probe["changedRows"], [1, 2, 4, 5, 6, 7, 8, 9, 10, 11])
+            and exact(probe["sameRows"], [3, 12, 13]), "identity-scope")
     for key, change in probe["changes"].items():
         other = deepcopy(descriptor)
         if key == "engine":
             other[key] = change[key]
         elif key == "delay":
+            require(exact(change, dict(stepIndex=1, delayMs=60000)), "identity-scope")
             steps = other["contract"]["workflows"]["check"]["steps"]
             steps[change["stepIndex"]]["delayMs"] = change["delayMs"]
         else:
@@ -130,9 +133,9 @@ def check_m1_ids(probe):
     for phase in ("beforeUtf8", "afterUtf8"):
         data = probe["signing"][phase].encode()
         payload = dict(bytes=len(data), sha256=sha256(data).hexdigest())
-        require((descriptor["payloads"]["engine"] == payload) == (phase == "beforeUtf8"), "artifact")
+        require(exact(descriptor["payloads"]["engine"], payload) == (phase == "beforeUtf8"), "artifact")
         signed["payloads"]["engine"] = payload
-        require(projections(signed) == rows, "signing")
+        require(exact(projections(signed), rows), "signing")
 
     # A syntactically valid foreign ID must still fail the retained link.
     links = {"timer.timerId": 8, "cursor.continuationId": 9, "attempts[0].attemptId": 6}
@@ -164,7 +167,7 @@ def compare(descriptor, answers):
         f"{r['name']} {r['domain']} {r['sha256']} {r['id']} ".encode() + raw + b"\n"
         for r, raw in rows
     )
-    require(len(rows) == 14 and expected == answers, "lock-link")
+    require(len(rows) == 14 and exact(answers, expected), "lock-link")
     return {r["name"]: r["id"] for r, _ in rows}
 
 
@@ -176,13 +179,14 @@ def check_ids():
         blob = (role + "\n").encode()
         digest = sha256(blob).hexdigest()
         if role in ("engine", "handler"):
-            require(descriptor["payloads"][role] == dict(bytes=len(blob), sha256=digest),
+            require(exact(descriptor["payloads"][role], dict(bytes=len(blob), sha256=digest)),
                     "staged-file")
         else:
             require(descriptor["inputs"][role] == digest, "source-lock")
     answers = (LOCAL / "vectors.raw").read_bytes()
     ids = compare(descriptor, answers)
     for old, new in ((b"wrv1_", b"wrv2_"), (b":workflow-plan:", b":workflow-run:"),
+                     (b'"generation":1', b'"generation":true'), (b'"stepIndex":0', b'"stepIndex":false'),
                      (b'"generation":2', b'"generation":1'), (b'"stepIndex":1', b'"stepIndex":2')):
         rejects("lock-link", compare, descriptor, answers.replace(old, new, 1))
     for scheme in ("wharfie:revision:v1", "wharfie:native-executable-revision:v1", ""):

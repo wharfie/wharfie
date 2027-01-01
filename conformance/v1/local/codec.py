@@ -2,6 +2,7 @@
 
 import json
 import math
+from dataclasses import is_dataclass
 from decimal import Decimal, InvalidOperation
 
 SAFE = 9007199254740991
@@ -14,6 +15,23 @@ class Refusal(ValueError):
 def require(condition, reason):
     if not condition:
         raise Refusal(reason)
+
+
+def exact(actual, expected):
+    """Compare decoded values and private records containing tuples or raw bytes."""
+    # decode normalizes equivalent decimals. Python equality alone also
+    # equates true with 1 and false with 0, even inside a list of records.
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            type(k) is str and exact(actual[k], v) for k, v in expected.items())
+    if isinstance(expected, (list, tuple)):
+        return len(actual) == len(expected) and all(
+            exact(a, b) for a, b in zip(actual, expected, strict=True))
+    if is_dataclass(expected):
+        return exact(vars(actual), vars(expected))
+    return actual == expected
 
 
 def rejects(reason, call, *args):

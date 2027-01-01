@@ -172,8 +172,9 @@ event when it creates the timer, never from subsequent replay time.
   with a correspondingly shifted row. No terminal. Failure: one atomic event decision
   with exact earlier prefix **plus** successful `p` output; cursor stays at
   `p`, run FAILED. No invocation, timer, wait, row, release or physical
-  entry for `next`. Remove old work; preserve accepted receipt, holds as
-  dictated by settlement, and these exact facts:
+  entry for `next`. Remove old work. Preserve the accepted receipt.
+  Settlement of `save` releases its `pages` hold in that same commit,
+  including settlement by reconciliation. Verify these exact facts:
 
 | p | Retained fact | Disposition | Error code |
 | --- | --- | --- | --- |
@@ -192,11 +193,17 @@ events in the **same transaction**. Check the committed cut before release:
 | H+2 `CLAIMED` | CLAIMED / RUNNING / RUNNING | ACTIVITY_RUNNING | 1, CLAIMED with fence and declared hold, **no start** | RECOVERY → attempt at H+2 |
 | H+3 `STARTED` after claim | STARTED / RUNNING / RUNNING | ACTIVITY_RUNNING | 1, same attempt, fence and hold, exact start | RECOVERY → attempt at H+3 |
 
-Require `dueAt ≤ firedAt ≤ startedAt` when started. Zero app releases at
-the cut; only committed STARTED permits one afterwards. No intervening event
-or visible partial transaction. Mutate the ordinal, head, target, locator
-kind, generation, hold, start binding or release count separately. Overflow
-materializing the successor at fire permits **only** H+1, no claim.
+Require `dueAt ≤ firedAt ≤ startedAt` when started. The private observation
+of the committed STARTED event fixes `startedAt` exactly. Check both the
+exported event time and the activation against it. Use two separate
+synthetic schedules with claim at fire: STARTED at fire and STARTED one
+ms later. Keep each observation fixed and swap just the activation time,
+just the exported time, then both. Each must fail even though both times
+satisfy the inequality. Zero app releases at the cut; only committed
+STARTED permits one afterwards. No intervening event or visible partial
+transaction. Mutate the ordinal, head, target, locator kind, generation,
+hold, start binding or release count separately. Overflow materializing
+the successor at fire permits **only** H+1, no claim.
 
 **Judge controls:** exercise all three synthetic [fired prefixes](../timer-replay-01.md#timer-consumed-01-and-stale-owner-01)
 at H=4. For **history 6** abandon unstarted at 7, restore the same
@@ -217,10 +224,14 @@ or 7, or require engines to choose the same grouping.
 [successors.raw](successors.raw) gives the fixed rows in order: source,
 settlement path, retained status, attempt or delivery status (`-` for
 timer), disposition, code, `runStatus`, `invocationStatus` (`-` means
-explicit JSON null) and app releases of `next`. Apply each to both
-causes. Require FAILED on the run, COMPLETED on an activity invocation
-even after reconciliation, null invocation on timer and signal, and
-integer zero releases. Omit each field separately. Change just the run,
+explicit JSON null), app releases of `next` and the **whole hold set**.
+Apply each to both causes. Require FAILED on the run, COMPLETED on an
+activity invocation even after reconciliation, null invocation on timer
+and signal, integer zero releases and explicit `holds:[]` in these isolated
+trials. Omit each field separately. Reject null holds or a surviving
+`{runId,group:"pages",attemptId}` for the settled `save` (`p` for direct
+and reconciled activity, `first` for timer and signal), even with empty
+work and zero releases. Change just the run,
 blame the invocation, drop it or invent one for a wait, or report a
 release despite no successor. Boolean `false` is not a count. The hosted
 controls use a `first` step with output `0`, empty metadata, `p` as above
