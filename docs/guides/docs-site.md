@@ -2,7 +2,10 @@
 
 Deploy [the landing page](../site/index.html) through private S3, CloudFront OAC, and a
 CloudFront Function. This manual AWS CLI runbook uses repository templates and local helpers; there is no CI deployment workflow.
-`https://docs.wharfie.dev/` is live on the custom domain. Its DNS name resolves to `d1sdjfclzv637e.cloudfront.net`, the CloudFront endpoint listed below (first checked 2026-11-20). Since 2026-11-24 it serves the v0.0.17 page, `ContentSha256` `7df7fc8cf8a8a1f5bb4c69d799fef8f6cc523bb7fd97e6d52580fdd6286d2051`; see [publication record](#publication-record).
+`https://docs.wharfie.dev/` uses `d1sdjfclzv637e.cloudfront.net` as its
+CloudFront endpoint. See the [publication record](#publication-record) for
+previously verified deployments. Check the live stack's `ContentSha256`
+before updating; a change to `docs/site/index.html` does not deploy the site.
 
 The fixed destination is AWS account `411430101559`, region `us-east-1`, stack
 `wharfie-docs`, bucket `wharfie-docs-411430101559-us-east-1`, and certificate stack
@@ -12,6 +15,7 @@ CloudFront serves HTTPS and the function enforces this route contract:
 | Request                                                                | Response                                                               |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | `/`, `/index.html`                                                     | `200`, exact reviewed HTML bytes.                                      |
+| `/service-worker.js`                                                   | `200`, fixed JavaScript that retires the v0.0.14 offline worker.       |
 | `/install`, `/install/`, `/install.html`                               | `302` to the current [installation guide](installation.md).            |
 | `/quickstart`, `/quickstart/`, `/quickstart.html`                      | `302` to the [recipient guide](recipient-preview.md).                  |
 | `/project-structure`, `/project-structure/`, `/project-structure.html` | `302` to [application structure](application-structure.md).            |
@@ -20,7 +24,23 @@ CloudFront serves HTTPS and the function enforces this route contract:
 | Methods other than GET/HEAD                                            | `405`, `Allow: GET, HEAD`.                                             |
 
 Application HTTPS responses use `Cache-Control: no-store` and security headers. Redirects discard queries; unknown paths cannot reach arbitrary objects or the old origin.
-CloudFront can reject malformed paths with `400` before the function runs. The verifier checks 36 application routes and one explicit provider rejection (`/%2e%2e/install`), for 37 total checks; provider errors are outside the application header/body contract.
+CloudFront can reject malformed paths with `400` before the function runs. The verifier checks 38 application requests and one explicit provider rejection (`/%2e%2e/install`), for 39 total checks; provider errors are outside the application header/body contract.
+
+### When a returning visitor sees v0.0.14
+
+The [old Workbox app](https://github.com/wharfie/wharfie/blob/56f61cf9e094d5359652d27530a586c59e441901/docs/scripts/generate-service-worker.js)
+cached `index.html` for navigations. A hard reload can bypass that worker
+once. A `404` at its update URL [leaves it active](https://web.dev/articles/service-worker-lifecycle#updating_the_service_worker)
+even when fresh clients get the current page. In Chromium, check **Application
+→ Service Workers** on `docs.wharfie.dev`. To fix just that profile, unregister
+the worker for this origin, close its tabs and reopen the site.
+
+Serve the replacement at exactly `/service-worker.js` so returning browsers
+can update. It skips waiting and unregisters itself without handling requests,
+clearing storage or forcing a reload. Keep the route for infrequent visitors.
+After the update activates, a normal reload should get the network page.
+Check this with a previously controlled browser as well as a fresh one.
+The HTTPS verifier checks the replacement bytes, not browser registrations.
 
 ## Prepare a reviewed bundle
 
@@ -61,7 +81,9 @@ NODE
 docs_bucket=wharfie-docs-411430101559-us-east-1
 ```
 
-The bundle contains `manifest.json`, `index.html`, rendered `hosting.template.json`, `certificate.template.json`, and `parameters.json`. The manifest records Git provenance,
+The bundle contains `manifest.json`, `index.html`, rendered `hosting.template.json`, `certificate.template.json`, and `parameters.json`. The packager embeds
+`docs/assets/beanie.svg` in the HTML. Upload and hash the **bundled** page,
+not the source file. The manifest records Git provenance,
 file sizes/hashes, and `releases/<contentSha256>/index.html`. Retain accepted bundles.
 **Generated `parameters.json` is staging-only:** its empty hostname/certificate values
 would detach the production alias if reused in an update.
@@ -116,7 +138,7 @@ node scripts/verify-docs-site.js --url "https://$docs_distribution" \
 ```
 
 On [`412 PreconditionFailed`](https://docs.aws.amazon.com/cli/latest/reference/s3api/put-object.html), verify the existing object; never overwrite it. Different bytes or metadata stop publication.
-Initial staging can return `403` before its policy/object exist; require stack completion, readback, and **37 passing live verifier checks**.
+Initial staging can return `403` before its policy/object exist; require stack completion, readback, and **39 passing live verifier checks**.
 Validate function changes in the actual AWS runtime and repeat the live gate: Node tests alone do not establish CloudFront compatibility. Initial staging caught a default-parameter syntax error that passed Node checks.
 Inspect mobile/desktop rendering, keyboard navigation, and outgoing links.
 
@@ -191,18 +213,44 @@ node scripts/verify-docs-site.js --url https://docs.wharfie.dev \
   --bundle-dir "$docs_bundle" --output "$docs_evidence/public.json"
 ```
 
-Require all 37 checks, including the manifest's root SHA. Repeat after DNS convergence with a new report path.
+Require all 39 checks, including the manifest's root SHA. Repeat after DNS convergence with a new report path.
 Check public mobile/desktop rendering, keyboard navigation, links, and the feedback form without submitting an issue.
 
 ## Update content or roll it back
 
 Prepare a new clean bundle/evidence directory and repeat immutable upload/readback before switching content.
-When updating the preview version, pin the landing page's installation,
-recipient, and known-issue links to the full commit SHA of the **reviewed
-guides for that published version**. The guides can land after the release
-tag. Check their version and linked headings at that commit. Keep the general
-docs index on `master` and the downloads on the matching release tag.
-Retain current `describe-stacks` output including `ContentSha256` and the accepted bundle for rollback. For **content-only** changes:
+When updating the preview version, pin **all walkthrough and reference
+links** to the full commit SHA of the reviewed guides for that published
+version. Check their version and linked headings at that commit. Keep the
+general docs index on `master` and the downloads on the matching release tag.
+The release source link uses the commit recorded in `preview-release.json`.
+
+For v0.0.20 the [reviewed guides](https://github.com/wharfie/wharfie/tree/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides)
+landed after [the release commit](https://github.com/wharfie/wharfie/commit/84bd9bc39e03fbf713055a4a59081c3283abb229).
+Check the page against [that version's evidence](recipient-preview.md#release-evidence):
+the Linux service and Cargo replay checks were hosted; the live two-provider
+soak belongs to v0.0.17.
+
+Retain current `describe-stacks` output including `ContentSha256` and the accepted bundle for rollback.
+
+**Router or policy changes.** A content-only update cannot change the
+retirement worker or the browser policy that enables search and navigation.
+Use `--template-body "file://$docs_bundle/hosting.template.json"`
+instead of `--use-previous-template`, retaining the same three parameter
+arguments. Review the changes to `DocsRoutes`, `DocsResponseHeaders` and
+the distribution reference. Stop on unexpected changes or replacements.
+For just the retirement worker, use its own reviewed template and keep the
+live `ContentSha256` as well as the current certificate and domain.
+
+The page uses fragment links for the four local topics; the legacy paths
+above still redirect. Search, copy and mobile navigation use one inline
+script. After editing it, update the `script-src` SHA-256 in the hosting
+template to match the exact script text, including whitespace. Verify
+the bundled page under the response policy, including Back, search, copy
+and the mobile menu. If reverting a UI script, restore its matching policy
+and keep the worker retirement route.
+
+For **content-only** changes with the same router and policy:
 
 ```bash
 docs_account_guard
@@ -231,6 +279,54 @@ use recursive sync, broad deletion, or old-origin cleanup.
 
 ## Publication record
 
+**2026-12-30, reviewed v0.0.20 articles.** Clean commit `41687dee` clarified
+the starter files, build targets, Linux service setup and separate Node and
+Rust recovery procedures. The content-only update ran 22:27:45–22:28:30 UTC.
+S3 readback and both public endpoints matched `ContentSha256`
+`86d3db43cfa364829cd5b7dd576993382d34996eca92f6260761c6c4a44472f4`.
+Each endpoint passed 39/39 checks. Live Chromium checks passed at 375, 768
+and 1440 px, including navigation, search, copy and two normal reloads.
+The active template matched the previous deployment. The `ab8940f4` object
+was verified and retained for content-only rollback.
+
+### Earlier deployments
+
+**2026-12-30, v0.0.14 docs layout with v0.0.20 content.** Clean commit
+`ab8940f4` restored the sidebar, search and mobile navigation. The stack
+update ran 21:34:29–21:35:08 UTC and deployed the retirement worker and
+the policy for the embedded logo and UI script. S3 readback and both public
+endpoints matched `ContentSha256`
+`55617a0b2d9dabba6c80b5b3c0f772b786ad6b46db30aa3b11005847d96e456e`.
+Each endpoint passed 39/39 checks. Live Chromium checks passed at 375, 768
+and 1440 px, including repeated reloads, navigation, search and copy.
+In a separate local test with the historical Workbox worker, two normal
+reloads used the network after the replacement activated. The `33575e6c`
+object was verified for rollback. Keep the retirement route when reverting.
+
+**2026-12-30, v0.0.20 in the v0.0.17 landing-page layout.** Clean commit `33575e6c`
+restored the layout and styles from `2ed63e5b` with current copy and links.
+The content-only update ran 19:49:12–19:49:56 UTC. The S3 readback and both
+public endpoints matched `ContentSha256`
+`30f3a6df0d6a2b32b955fdf957b443531755f8728a7ba79b4a955ebdeab0661d`.
+Each endpoint passed 37/37 checks. Keyboard navigation passed in Chromium
+at 360, 768 and 1280 px. The previous object from `ed1bd457` was verified
+and retained for rollback.
+
+**2026-12-30, initial v0.0.20 page.** Published the landing page from clean commit
+`ed1bd457` with `ContentSha256`
+`907f30d0c3cf902862d1ea3267ef99016fa815d3f4ec017c5ff98c19070aca67`.
+The immutable upload matched the bundle on readback, including content type
+and cache policy. The content-only update ran 19:12:32–19:13:11 UTC. Both
+`https://docs.wharfie.dev/` and `https://d1sdjfclzv637e.cloudfront.net/`
+passed 37/37 live checks, including the HTML hash. In Chromium, all 20 links
+had visible keyboard focus and the skip link worked at 360 and 1280 px.
+
+**Rollback target for the initial v0.0.20 update.** The live stack before the switch used
+`f4a7ec8a5636a66a13c48f6c96baf3a9f958bb00d7a7995da8d891cf53f17421`,
+the v0.0.17 page with pinned guide links from `2ed63e5b`. Its S3 object
+matched a clean rebuild. The previous stack state and both bundles were
+saved privately. Rollback was not exercised.
+
 **2026-11-24, v0.0.17 page.** A clean detached checkout of `fd4d9cef`
 (`git.dirty: false`) produced `ContentSha256`
 `7df7fc8cf8a8a1f5bb4c69d799fef8f6cc523bb7fd97e6d52580fdd6286d2051`. It was
@@ -240,7 +336,7 @@ ran 23:49:55–23:51:03Z. The live verifier then passed 37/37 against
 `https://d1sdjfclzv637e.cloudfront.net/` and 37/37 against
 `https://docs.wharfie.dev/`.
 
-**Rollback target.** The previous `ContentSha256`,
+**Rollback target for the November 24 update.** The previous `ContentSha256`,
 `0c17e89550a07f3ebb05fdff691eb6ba7da8d75abdfaf1168a6e83ccb67cd808`, remains in
 the bucket and was confirmed present; the stack's state before the switch is
 saved privately. Rollback is a content-only change set back to that hash, as

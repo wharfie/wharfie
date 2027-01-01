@@ -3,249 +3,258 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
     <meta
       name="description"
-      content="Build a TypeScript CLI, share a portable executable, and run it persistently on a trusted Linux server. Try the Wharfie v0.0.17 preview."
+      content="Wharfie v0.0.20 documentation. Build a TypeScript, JavaScript or Rust CLI, share its executable and run durable workflows on one trusted host."
     />
-    <meta name="color-scheme" content="light" />
-    <title>Wharfie — from a CLI to a persistent service</title>
+    <title>Wharfie Documentation</title>
     <style>
+      /* The original docs palette and layout (56f61cf9). */
       :root {
-        color-scheme: light;
-        --ink: #172f3c;
-        --muted: #435c67;
-        --paper: #f6f5ef;
-        --blue: #154e70;
-        --line: #cbd4d6;
-        --accent: #b45029;
+        --background: #070708;
+        --blue: #7ba9d6;
+        --yellow: #ffe67b;
+        --orange: #ffa233;
+        font: 100%/1.63 monospace;
+        background: var(--background);
+        color: #e0e0e0;
+        overflow-y: scroll;
       }
       * {
         box-sizing: border-box;
       }
       body {
         margin: 0;
-        background: var(--paper);
-        color: var(--ink);
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-        line-height: 1.6;
+        overflow-wrap: anywhere;
       }
       a {
-        color: var(--blue);
-        text-underline-offset: 0.2em;
+        color: #66aaff;
+        text-decoration: none;
       }
       a:hover {
-        text-decoration-thickness: 2px;
+        text-decoration: underline;
       }
-      a:focus-visible {
-        outline: 3px solid var(--accent);
-        outline-offset: 5px;
-        border-radius: 2px;
+      :focus-visible {
+        outline: 2px solid var(--orange);
+        outline-offset: 3px;
       }
-      .wrap {
-        width: min(1080px, calc(100% - 48px));
-        margin-inline: auto;
+      button {
+        font: inherit;
+        font-size: 1.2rem;
+        cursor: pointer;
+        color: white;
+        background: none;
+        border: none;
+        padding: 5px;
+      }
+      button:hover {
+        opacity: 0.8;
       }
       .skip {
         position: absolute;
-        left: 16px;
         top: -100px;
-        padding: 10px 16px;
-        z-index: 1;
-        background: white;
+        background: var(--background);
+        padding: 1rem;
       }
       .skip:focus {
-        top: 16px;
+        top: 0;
+        z-index: 3;
       }
       header {
-        border-bottom: 1px solid var(--line);
-      }
-      .header-inner {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 24px;
-        padding-block: 23px;
+        min-height: 60px;
+        padding: 0 20px;
+        border-bottom: 2px solid var(--blue);
+        gap: 1rem;
+        color: white;
       }
-      .brand {
-        color: var(--ink);
-        text-decoration: none;
-        font-size: 1.5rem;
-        font-weight: 760;
-        letter-spacing: -0.055em;
+      header a {
+        flex: 1;
+        font-size: 1.2rem;
+        color: var(--orange);
       }
-      .brand span {
-        display: inline-grid;
-        place-items: center;
-        width: 32px;
-        height: 32px;
-        margin-right: 10px;
-        border-radius: 8px 8px 3px 3px;
-        background: var(--ink);
-        color: var(--paper);
-        font-size: 1.1rem;
-        letter-spacing: -0.1em;
+      .layout {
+        position: relative;
+        min-height: calc(100vh - 60px);
+        display: flex;
       }
       nav {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 12px 25px;
-        font-size: 0.9rem;
+        flex: 0 0 250px;
+        background: var(--background);
+        border-right: 1px solid var(--blue);
+        padding: 1rem;
       }
       nav a {
-        color: var(--muted);
+        display: block;
+        font-size: 1.1rem;
+        font-weight: bold;
+        padding: 0.5rem 0;
+        color: var(--yellow);
       }
-      .hero {
-        padding-block: 76px 65px;
+      #menu {
+        display: none;
       }
-      .eyebrow {
-        color: var(--blue);
-        font-size: 0.82rem;
-        font-weight: 750;
-        letter-spacing: 0.1em;
-        text-transform: uppercase;
+      main {
+        flex: 1;
+        min-width: 0;
+        padding: 1rem;
       }
-      .eyebrow a {
-        text-decoration: none;
-        border-bottom: 1px solid var(--line);
-        padding-bottom: 3px;
+      main:focus {
+        outline: none;
+      }
+      article {
+        max-width: 890px;
+        margin: auto;
+        padding: 3em 0 2em;
+      }
+      article:not([hidden]) {
+        display: flex;
+        flex-direction: column;
+      }
+      h1,
+      h2,
+      h3 {
+        font-family: Menlo, Monaco, 'Lucida Console', monospace;
+        line-height: 1.1;
+        margin: 1.5em 0 0.75em;
+        color: #f0f0f0;
       }
       h1 {
-        max-width: 950px;
-        font-size: clamp(2.7rem, 6.4vw, 4.9rem);
-        font-weight: 740;
-        line-height: 1.09;
-        letter-spacing: -0.065em;
-        margin: 26px 0;
+        font-size: 2.5em;
+        border-bottom: 2px solid #555;
+        padding-bottom: 0.3em;
       }
-      h1 span {
-        color: var(--blue);
+      #home h1 {
+        text-align: center;
       }
-      .intro {
-        max-width: 640px;
-        margin: 0 0 30px;
-        font-size: 1.2rem;
-        color: var(--muted);
-      }
-      .actions {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 18px 25px;
-      }
-      .button {
-        display: inline-block;
-        padding: 13px 20px;
-        border: 1px solid var(--blue);
-        border-radius: 5px;
-        background: var(--blue);
-        color: white;
-        text-decoration: none;
-        font-weight: 650;
-      }
-      .button:hover {
-        background: var(--ink);
-      }
-      .note {
-        color: var(--muted);
-        font-size: 0.9rem;
-        margin: 18px 0 0;
-      }
-      .journey {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 28px;
-        border-block: 1px solid var(--line);
-        padding-block: 32px 35px;
-      }
-      .step {
-        color: var(--accent);
-        font-size: 0.78rem;
-        font-weight: 750;
-        letter-spacing: 0.08em;
+      h1 img {
+        max-width: 100%;
+        margin-bottom: 1.63rem;
       }
       h2 {
-        font-size: 1.4rem;
-        line-height: 1.3;
-        letter-spacing: -0.025em;
-        margin: 10px 0;
+        font-size: 2em;
+        border-bottom: 1px solid #555;
+        padding-bottom: 0.2em;
       }
-      .journey p {
-        color: var(--muted);
-        margin: 0;
+      h3 {
+        font-size: 1.75em;
       }
-      .details {
-        display: grid;
-        grid-template-columns: 1.15fr 1fr;
-        gap: 70px;
-        padding-block: 52px 60px;
+      ul {
+        padding-left: 2em;
       }
-      .details h2 {
-        margin-top: 0;
+      li {
+        margin: 0.5em 0;
       }
-      .details p,
-      .details li {
-        color: var(--muted);
+      code,
+      pre {
+        color: #f8f8f2;
+        background: #2d2d2d;
       }
-      .details ul {
-        padding-left: 21px;
-        margin: 18px 0 0;
+      pre {
+        position: relative;
+        font: 0.9em/1.6 monospace;
+        padding: 0.75em 3.5em 0.75em 0.75em;
+        border-radius: 10px;
       }
-      .details li + li {
-        margin-top: 10px;
+      pre code {
+        display: block;
+        overflow-x: auto;
       }
-      .feedback {
-        align-self: start;
-        border-left: 3px solid var(--accent);
-        padding-left: 25px;
-      }
-      .feedback p {
-        margin: 12px 0 18px;
+      pre button {
+        position: absolute;
+        top: 0;
+        right: 0;
+        background: #555;
+        font-size: 0.9em;
+        border-radius: 8px;
       }
       footer {
-        border-top: 1px solid var(--line);
-        color: var(--muted);
-        font-size: 0.85rem;
-        padding-block: 22px 30px;
+        padding: 20px 0;
+        text-align: center;
+        border-top: 1px solid var(--blue);
+        font-size: 0.8rem;
       }
-      footer p {
-        margin: 0;
+      footer a {
+        display: inline-block;
+        width: 40%;
       }
-      code {
-        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        overflow-wrap: anywhere;
+      footer time {
+        display: block;
       }
-      @media (max-width: 700px) {
-        .wrap {
-          width: calc(100% - 36px);
+      dialog {
+        margin: 20vh auto 0;
+        width: min(90%, 500px);
+        max-height: 75vh;
+        border: 1px solid var(--blue);
+        padding: 2rem;
+        background: var(--background);
+        color: white;
+      }
+      dialog::backdrop {
+        background: rgb(0 0 0 / 70%);
+      }
+      dialog button {
+        position: absolute;
+        right: 0.5rem;
+        top: 0.5rem;
+      }
+      dialog h2 {
+        margin-top: 0;
+        border: 0;
+        font-size: 1.5rem;
+      }
+      input {
+        width: 100%;
+        font: inherit;
+        padding: 0.5rem;
+      }
+      #results a {
+        display: block;
+        color: var(--blue);
+        padding-top: 1rem;
+        font-weight: bold;
+      }
+      @media (max-width: 1169px) {
+        .layout {
+          display: block;
         }
-        .hero {
-          padding-block: 45px 40px;
+        .interactive #menu {
+          display: block;
         }
-        .journey,
-        .details {
-          grid-template-columns: 1fr;
-          gap: 26px;
+        .interactive nav {
+          display: none;
+          position: absolute;
+          inset: 0 auto auto 0;
+          width: min(250px, 90%);
+          min-height: calc(100vh - 60px);
+          z-index: 2;
         }
-        .journey {
-          padding-block: 27px;
+        .interactive nav.open {
+          display: block;
         }
-        .details {
-          padding-block: 35px 40px;
-        }
-        .intro {
-          font-size: 1.1rem;
-        }
-        .header-inner {
-          gap: 15px;
-        }
-        nav {
-          gap: 10px 16px;
+        .layout:has(nav.open)::before {
+          content: '';
+          position: absolute;
+          inset: 0;
+          background: rgb(0 0 0 / 70%);
+          z-index: 1;
         }
       }
-      @media (max-width: 390px) {
-        .header-inner {
-          align-items: flex-start;
-          flex-direction: column;
+      @media (max-width: 560px) {
+        header {
+          padding: 0 12px;
+          gap: 0.5rem;
+        }
+        header a {
+          font-size: 1rem;
+        }
+        article {
+          padding-top: 1em;
+        }
+        h1 {
+          margin-top: 1em;
         }
       }
     </style>
@@ -253,148 +262,418 @@
   <body>
     <a class="skip" href="#main">Skip to content</a>
     <header>
-      <div class="wrap header-inner">
-        <a class="brand" href="./" aria-label="Wharfie home"
-          ><span aria-hidden="true">w</span>Wharfie</a
-        >
-        <nav aria-label="Main navigation">
-          <a
-            href="https://github.com/wharfie/wharfie/blob/master/docs/README.md"
-            >Documentation</a
-          >
-          <a href="https://github.com/wharfie/wharfie">GitHub</a>
-        </nav>
-      </div>
+      <span aria-hidden="true">&gt;</span>
+      <a href="#home">Wharfie Documentation (v0.0.20)</a>
+      <button id="search" aria-label="Open Search" hidden>🔎</button>
+      <button
+        id="menu"
+        aria-label="Toggle Sidebar"
+        aria-controls="topics"
+        aria-expanded="false"
+      >
+        ☰
+      </button>
     </header>
-    <main id="main" class="wrap">
-      <section class="hero" aria-labelledby="headline">
-        <div class="eyebrow">
-          <a href="https://github.com/wharfie/wharfie/releases/tag/v0.0.17"
-            >v0.0.17 · Experimental preview</a
-          >
-        </div>
-        <h1 id="headline">
-          Write a CLI.<br />Share an executable.<br /><span
-            >Keep it running.</span
-          >
-        </h1>
-        <p class="intro">
-          Wharfie packages your TypeScript or JavaScript application into a
-          portable executable. Run it locally, share it with someone else, then
-          let a trusted Linux server keep the work moving.
-        </p>
-        <div class="actions">
-          <a
-            class="button"
-            href="https://github.com/wharfie/wharfie/blob/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides/recipient-preview.md"
-            >Build, share, and run the preview</a
-          >
-          <a href="https://github.com/wharfie/wharfie/releases/tag/v0.0.17"
-            >Downloads &amp; checksums</a
-          >
-        </div>
-        <p class="note">
-          The builder uses Node. Your packaged application’s recipient does not
-          need it.
-        </p>
-      </section>
-      <section class="journey" aria-label="The preview journey">
-        <div>
-          <div class="step">01 / BUILD</div>
-          <h2>Start with an ordinary CLI</h2>
+    <div class="layout">
+      <nav id="topics" aria-label="Documentation">
+        <a href="#home"><i>Home</i></a>
+        <a href="#install">Installation &amp; Setup</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#project-structure">Project Structure</a>
+      </nav>
+      <main id="main" tabindex="-1">
+        <article id="home">
+          <h1>
+            <img src="../assets/beanie.svg" alt="" width="200" /><br />
+            Wharfie
+          </h1>
           <p>
-            Use the included file-checking app, then package an executable for
-            your recipient’s platform.
+            Wharfie packages your TypeScript, JavaScript or Rust CLI and its
+            workflow engine in one executable. Run it locally or give it to
+            someone else. They don’t need Node or your source tree.
           </p>
-        </div>
-        <div>
-          <div class="step">02 / SHARE</div>
-          <h2>Hand over the application</h2>
           <p>
-            Transfer the executable, its artifact record, and checksums. Run it
-            on a matching machine without your source tree.
+            Ordinary arguments run your CLI. Use
+            <code>&lt;app&gt; wharfie …</code> to start a workflow, check its
+            progress or read a saved result. To keep work running after you
+            disconnect, install the executable as a service.
           </p>
-        </div>
-        <div>
-          <div class="step">03 / KEEP RUNNING</div>
-          <h2>Close the submitting shell</h2>
           <p>
-            A resident service carries the work through a durable timer.
-            Reconnect to inspect the same run, then practice cleanup.
+            For example, the
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/recipient-preview.md"
+              >file-checking app</a
+            >
+            reads a file twice, one minute apart. Start a check on a Linux
+            service, keep the run ID and close your shell. When you reconnect,
+            use that ID to find out whether the two readings matched.
           </p>
-        </div>
-      </section>
-      <section class="details" aria-label="Preview scope and feedback">
-        <div>
-          <h2>A preview with a defined scope</h2>
-          <p>
-            Try sample data on a disposable existing Linux server, AWS, or
-            Hetzner. The guide starts with Linux x64 glibc and a systemd user
-            service.
-          </p>
+          <p>With Wharfie you can:</p>
           <ul>
             <li>
-              Use trusted hosts. Breaking changes are expected; this is not a
-              production-ready release.
-            </li>
-            <li>
-              Crashes and reboots can require explicit
               <a
-                href="https://github.com/wharfie/wharfie/blob/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides/recipient-preview.md#run-on-the-recipient-and-keep-work-alive"
-                >coordinator recovery</a
-              >. Keep application data; cloud deployments also need their
-              controller journal and SSH authority.
-            </li>
-            <li>
-              Cloud destruction removes root-disk data. This preview does not
-              recover automatically from a lost disk.
-            </li>
-            <li>
-              Download, recipient, and 48-hour soak checks on AWS and Hetzner
-              have passed for v0.0.17. Unfamiliar-tester acceptance is still
-              pending, and there is a
-              <a
-                href="https://github.com/wharfie/wharfie/blob/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides/recipient-preview.md#known-issue-operator-commands-while-the-service-writes"
-                >known issue</a
+                href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/existing-cli.md#promote-one-operation"
+                >Add a workflow to an existing CLI</a
               >
-              with operator commands that run while the service writes.
+              with activities, timers and signals.
+            </li>
+            <li>
+              Run on a schedule or start work from an authenticated webhook.
+            </li>
+            <li>
+              Install a Linux user service or a
+              <a
+                href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/rust-operations.md#run-at-login-on-macos"
+                >Rust login worker on macOS</a
+              >.
+            </li>
+            <li>
+              Inspect a run and recover work that needs attention after a crash.
             </li>
           </ul>
-        </div>
-        <aside class="feedback" aria-labelledby="feedback-title">
-          <h2 id="feedback-title">Tell us where you got to</h2>
+          <h2>⚡ Quickstart</h2>
           <p>
-            Getting stuck is useful feedback too. The handoff ends with a short
-            worksheet: your platform, timings, last successful step, and
-            anything that needed explaining.
+            Try the <a href="#quickstart">JavaScript starter</a> or
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/rust-applications.md"
+              >build a Rust word counter</a
+            >. Neither needs a cloud account.
+          </p>
+          <h2>Preview status</h2>
+          <p>
+            <a href="https://github.com/wharfie/wharfie/releases/tag/v0.0.20"
+              >v0.0.20</a
+            >
+            is experimental. Use sample data on one trusted host. Start with a
+            new deployment or an empty data root, the directory where Wharfie
+            keeps its runs. A crash can require manual recovery. Follow the
+            steps for your runtime:
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/src/cli/README.md#recover-a-local-coordinator"
+              >Node</a
+            >
+            or
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/rust-operations.md#recover-a-stopped-coordinator"
+              >Rust</a
+            >.
           </p>
           <p>
+            This release passed
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/recipient-preview.md#release-evidence"
+              >hosted checks</a
+            >
+            for downloads, Linux service operation and Rust replay. There was no
+            live AWS or Hetzner test, operational soak or in-place upgrade from
+            v0.0.19. You can build with the Rust SDK from the tag, but the
+            release didn’t include the 48-hour service test required for a Rust
+            preview.
+          </p>
+          <p>
+            <a
+              href="https://github.com/wharfie/wharfie/blob/master/docs/README.md"
+              >All guides</a
+            >
+            ·
+            <a
+              href="https://github.com/wharfie/wharfie/commit/84bd9bc39e03fbf713055a4a59081c3283abb229"
+              >Release source</a
+            >
+            ·
             <a
               href="https://github.com/wharfie/wharfie/issues/new?template=preview-feedback.yml"
               >Share preview feedback</a
             >
           </p>
-          <a
-            href="https://github.com/wharfie/wharfie/blob/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides/installation.md"
-            >Builder requirements and supported targets</a
-          >
-        </aside>
-      </section>
-    </main>
+        </article>
+        <article id="install">
+          <h1>Installation &amp; Setup</h1>
+          <p>
+            Choose a builder before starting a workflow. The Node runtime stores
+            work in LMDB and the Rust runtime uses SQLite. Give them separate
+            data roots. A run can’t move between them.
+          </p>
+          <h2>JavaScript and TypeScript</h2>
+          <p>
+            Use Node 24.13.1 on macOS or glibc Linux (x64 or arm64). In your npm
+            project, install the exact preview version rather than npm’s
+            <code>latest</code>.
+          </p>
+          <pre><code>npm install --save-dev --save-exact @wharfie/wharfie@0.0.20
+./node_modules/.bin/wharfie --help</code></pre>
+          <p>
+            The builder bundles Node with your CLI. Match the executable to the
+            recipient’s platform and architecture. To
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/native-applications.md"
+              >package an existing binary</a
+            >, build on the target platform: macOS arm64 or glibc Linux x64 or
+            arm64.
+          </p>
+          <h2>Rust without Node</h2>
+          <p>
+            Use Rust 1.100.1, the version Wharfie tests, and a C toolchain.
+            Build on the platform you’re targeting: macOS on Apple silicon or
+            glibc Linux on x64 or arm64. Pin
+            <code>wharfie-app</code> and <code>wharfie-resident</code> to the
+            <code>v0.0.20</code> Git tag in <code>Cargo.toml</code>. Follow the
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/rust-applications.md"
+              >Cargo walkthrough</a
+            >
+            to build and replay a word count.
+          </p>
+          <h2>Linux service</h2>
+          <p>
+            Log in as the non-root account that will run the service. It needs a
+            systemd user manager. To keep it running after logout, have an
+            administrator enable lingering for that account with
+            <code>loginctl enable-linger &lt;account&gt;</code>. Without
+            lingering, a Node-hosted app refuses to install its service. A
+            Cargo-built app warns that the service will stop after the last
+            logout.
+          </p>
+          <p>
+            For the Node example,
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/recipient-preview.md"
+              >build and transfer the steady-file executable</a
+            >
+            before you
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/recipient-preview.md#run-on-the-recipient-and-keep-work-alive"
+              >install it on the recipient</a
+            >. For the
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/rust-operations.md#install-a-linux-service"
+              >Rust service guide</a
+            >, set <code>app</code> to the path of your Cargo-built executable.
+          </p>
+          <p>
+            Package a JS/TS app with <code>--self-deployable</code> to
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/recipient-preview.md#optional-provision-an-aws-or-hetzner-host"
+              >provision an AWS or Hetzner host</a
+            >. For AWS, install <code>wharfie-aws-0.0.20.tgz</code> from the
+            <a href="https://github.com/wharfie/wharfie/releases/tag/v0.0.20"
+              >GitHub downloads</a
+            >
+            <strong>before</strong> you package the app. You can’t add it to a
+            finished executable. Keep the deployment journal and SSH identity to
+            manage the host later. Destroying it deletes its root-disk data.
+          </p>
+          <p>
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/installation.md"
+              >Builder requirements and supported targets</a
+            >
+            ·
+            <a href="#quickstart">Quickstart</a>
+          </p>
+        </article>
+        <article id="quickstart">
+          <h1>Quickstart</h1>
+          <p>
+            Use Git, Node 24.13.1 and npm on macOS or glibc Linux (x64 or
+            arm64). Start in an empty directory. The starter pins the v0.0.20
+            npm package.
+          </p>
+          <pre><code>git clone --depth 1 --branch v0.0.20 https://github.com/wharfie/wharfie.git
+cp -R wharfie/examples/hello-world ./hello-world
+cd hello-world
+npm install
+npm run hello -- Ada</code></pre>
+          <p>Once you see <code>Hello, Ada!</code>, build the executable:</p>
+          <pre><code>npm run package</code></pre>
+          <p>
+            Copy the path printed after <code>Next:</code>, append a space and
+            <code>Ada</code>, and run it. The executable prints the same
+            greeting.
+          </p>
+          <h2>Interrupt and resume</h2>
+          <p>
+            The CLI you just built prints a greeting and exits. To try a
+            workflow, run the separate demo from the same directory:
+          </p>
+          <pre><code>npm run demo -- Ada</code></pre>
+          <p>
+            The demo saves the greeting, then kills its own process during a
+            timer. It inspects and replaces the stopped coordinator before
+            resuming the same run. Look for
+            <code>prepare — retained; not run again</code> in the output.
+          </p>
+          <p>
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/quickstart.md"
+              >Full walkthrough</a
+            >
+            ·
+            <a href="#project-structure">Project Structure</a>
+          </p>
+        </article>
+        <article id="project-structure">
+          <h1>Project Structure</h1>
+          <p>
+            The JavaScript starter keeps its code in <code>app/</code>. Your CLI
+            lives in <code>hello.js</code>. A small manifest named
+            <code>wharfie.app.js</code> tells the builder where to find it. The
+            third file, <code>local.js</code>, only starts the CLI for
+            <code>npm run hello</code>.
+          </p>
+          <h2>hello.js</h2>
+          <pre><code>export function hello(name = 'world') {
+  return `Hello, ${name}!`;
+}
+
+export function main(argv = process.argv) {
+  process.stdout.write(`${hello(argv[2])}\n`);
+}</code></pre>
+          <h2>wharfie.app.js</h2>
+          <pre><code>import { defineApp } from '@wharfie/wharfie/app';
+
+export default defineApp({
+  id: 'hello-world',
+  main: './hello.js',
+});</code></pre>
+          <p>
+            To use these <code>.js</code> files in your own npm project, set
+            <code>"type": "module"</code> in <code>package.json</code>.
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/existing-cli.md"
+              >Bring an existing CLI</a
+            >
+            or use the
+            <a
+              href="https://github.com/wharfie/wharfie/blob/ac81b52efe907cb2129f6d7e0816983e8fc8177c/docs/guides/application-structure.md"
+              >application structure guide</a
+            >
+            to add activities, workflows and schedules.
+          </p>
+        </article>
+      </main>
+    </div>
     <footer>
-      <div class="wrap">
-        <p>
-          Wharfie v0.0.17 · Source
-          <a
-            href="https://github.com/wharfie/wharfie/commit/ea93520d91d9020d8a192fd1fa0fa5779d6e02ad"
-            ><code>ea93520</code></a
-          >
-          ·
-          <a href="https://github.com/wharfie/wharfie/blob/master/LICENSE"
-            >Apache-2.0</a
-          >
-        </p>
-      </div>
+      <a href="#home"
+        ><img src="../assets/beanie.svg" width="50" alt="Home"
+      /></a>
+      <a href="https://github.com/wharfie/wharfie" aria-label="GitHub">
+        <svg width="50" height="50" viewBox="0 0 24 24" aria-hidden="true">
+          <path
+            fill="white"
+            d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"
+          />
+        </svg>
+      </a>
+      <time datetime="2026-12-30">December 30, 2026</time>
     </footer>
+    <dialog aria-labelledby="search-title">
+      <button aria-label="Close Search">✕</button>
+      <h2 id="search-title">Search</h2>
+      <input
+        type="search"
+        placeholder="Type to search..."
+        aria-label="Search documentation"
+        autofocus
+      />
+      <div id="results" aria-live="polite"></div>
+    </dialog>
+    <script>
+      const main = document.querySelector('main');
+      const articles = [...main.querySelectorAll('article')];
+      const topics = document.querySelector('nav');
+      const menu = document.querySelector('#menu');
+      const search = document.querySelector('#search');
+      const dialog = document.querySelector('dialog');
+      const input = dialog.querySelector('input');
+      const results = dialog.querySelector('#results');
+      const links = [...topics.querySelectorAll('a')];
+
+      function sidebar(open) {
+        topics.classList.toggle('open', open);
+        main.inert = open;
+        menu.setAttribute('aria-expanded', String(open));
+        menu.textContent = open ? '✕' : '☰';
+      }
+      function showPage() {
+        const page =
+          articles.find((a) => '#' + a.id === location.hash) || articles[0];
+        for (const article of articles) article.hidden = article !== page;
+        for (const link of links) {
+          if (link.hash === '#' + page.id)
+            link.setAttribute('aria-current', 'page');
+          else link.removeAttribute('aria-current');
+        }
+        document.title =
+          page === articles[0]
+            ? 'Wharfie Documentation'
+            : page.querySelector('h1').textContent + ' · Wharfie';
+        sidebar(false);
+      }
+      window.addEventListener('hashchange', () => {
+        if (location.hash === '#main') return;
+        showPage();
+        main.focus({ preventScroll: true });
+        window.scrollTo(0, 0);
+      });
+      document.querySelector('.skip').onclick = (event) => {
+        event.preventDefault();
+        main.focus();
+      };
+      menu.onclick = () => sidebar(!topics.classList.contains('open'));
+      window.matchMedia('(max-width: 1169px)').onchange = () => sidebar(false);
+      document.querySelector('.layout').onclick = () => sidebar(false);
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && topics.classList.contains('open')) {
+          sidebar(false);
+          menu.focus();
+        }
+      });
+      search.onclick = () => {
+        sidebar(false);
+        input.value = '';
+        results.replaceChildren();
+        dialog.showModal();
+      };
+      dialog.onclick = (event) => {
+        if (event.target === dialog || event.target.closest('button, a'))
+          dialog.close();
+      };
+      input.oninput = () => {
+        const query = input.value.trim().toLowerCase();
+        results.replaceChildren();
+        if (!query) return;
+        for (const article of articles) {
+          const link = links.find((a) => a.hash === '#' + article.id);
+          const text = link.textContent + ' ' + article.textContent;
+          if (text.replace(/\s+/g, ' ').toLowerCase().includes(query))
+            results.append(link.cloneNode(true));
+        }
+        if (!results.childElementCount)
+          results.textContent = 'No results found.';
+      };
+      input.onkeydown = (event) => {
+        if (event.key === 'Enter') results.querySelector('a')?.click();
+      };
+      if (navigator.clipboard) {
+        for (const code of document.querySelectorAll('pre code')) {
+          const button = document.createElement('button');
+          button.textContent = 'Copy';
+          button.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(code.textContent);
+              button.textContent = 'Done';
+            } catch {
+              window.getSelection().selectAllChildren(code);
+            }
+            setTimeout(() => (button.textContent = 'Copy'), 1500);
+          };
+          code.after(button);
+        }
+      }
+      document.body.classList.add('interactive');
+      search.hidden = false;
+      showPage();
+    </script>
   </body>
 </html>

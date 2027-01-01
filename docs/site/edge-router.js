@@ -59,6 +59,19 @@ function handler(event) {
   }
 
   const uri = request.uri;
+  // The v0.0.14 Workbox app precached index.html. A 404 leaves that worker
+  // active. Replace it at its original URL, without intercepting any fetches.
+  if (uri === '/service-worker.js') {
+    return respond(
+      request,
+      200,
+      'OK',
+      "self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));\n" +
+        "self.addEventListener('activate', e => e.waitUntil(self.registration.unregister()));\n",
+      { 'content-type': { value: 'text/javascript; charset=utf-8' } },
+    );
+  }
+
   if (uri === '/' || uri === '/index.html') {
     if (contentSha256.length !== 64 || !/^[a-f0-9]{64}$/.test(contentSha256)) {
       return respond(

@@ -9,8 +9,12 @@ const MAX_BODY = 256 * 1024;
 const QUERY = '?wharfie-docs-check=wharfie-private-query-probe';
 const GUIDES = 'https://github.com/wharfie/wharfie/blob/master/docs/guides/';
 const CLOUDFRONT = /^d[a-z0-9]+\.cloudfront\.net$/u;
+// Check the exact executable response, independently of the deployed router.
+const RETIRE_WORKER =
+  "self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));\n" +
+  "self.addEventListener('activate', e => e.waitUntil(self.registration.unregister()));\n";
 
-/** @typedef {{method: string, path: string, status: number, guide?: string, providerRejection?: boolean}} Check */
+/** @typedef {{method: string, path: string, status: number, guide?: string, providerRejection?: boolean, worker?: boolean}} Check */
 /** @typedef {{statusCode: number, headers: import('node:http').IncomingHttpHeaders, body: Buffer}} Response */
 /** @typedef {{url: string, bundleDir: string, connectHost?: string}} Options */
 
@@ -125,6 +129,13 @@ function routes() {
     for (const method of ['GET', 'HEAD'])
       checks.push({ method, path: uri + QUERY, status: 410 });
   }
+  for (const method of ['GET', 'HEAD'])
+    checks.push({
+      method,
+      path: '/service-worker.js',
+      status: 200,
+      worker: true,
+    });
   for (const uri of [
     '/unknown',
     '/quickstart/child',
@@ -167,8 +178,9 @@ function failureCode(check, response, expectedHash, expectedSize) {
       return 'reflected-query';
     return;
   }
-  const contentType =
-    check.status === 200
+  const contentType = check.worker
+    ? 'text/javascript; charset=utf-8'
+    : check.status === 200
       ? 'text/html; charset=utf-8'
       : 'text/plain; charset=utf-8';
   if (headers['content-type']?.toLowerCase() !== contentType)
@@ -186,11 +198,30 @@ function failureCode(check, response, expectedHash, expectedSize) {
       !csp.includes("frame-ancestors 'none'")
     )
       return 'missing-content-security-policy';
+    if (check.worker) {
+      if (headers.location !== undefined) return 'unexpected-redirect';
+      if (check.method === 'GET' && !body.equals(Buffer.from(RETIRE_WORKER)))
+        return 'unexpected-retirement-worker';
+      return;
+    }
     if (
       check.method === 'GET' &&
       createHash('sha256').update(body).digest('hex') !== expectedHash
     )
       return 'landing-hash-mismatch';
+    // A content-only switch can serve the right HTML under the old, scriptless
+    // policy. Check the interaction script against the actual response policy.
+    const script = body.toString('utf8').match(/<script>([\s\S]*?)<\/script>/u);
+    if (script) {
+      const hash = createHash('sha256').update(script[1]).digest('base64');
+      const directives = csp.split(';').map((part) => part.trim());
+      if (
+        !directives.includes(`script-src 'sha256-${hash}'`) ||
+        !directives.includes('img-src data:') ||
+        !directives.includes("worker-src 'none'")
+      )
+        return 'unexpected-docs-policy';
+    }
     if (
       check.method === 'HEAD' &&
       headers['content-length'] !== String(expectedSize)
@@ -306,7 +337,10 @@ export async function verifyDocsSite(options, request = https.request) {
           success: !failure,
           ...(check.providerRejection ? { kind: 'provider-rejection' } : {}),
           ...(failure ? { failure } : {}),
-          ...(response && check.method === 'GET' && check.status === 200
+          ...(response &&
+          check.method === 'GET' &&
+          check.status === 200 &&
+          !check.worker
             ? {
                 sha256: createHash('sha256')
                   .update(response.body)

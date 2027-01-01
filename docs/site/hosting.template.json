@@ -124,10 +124,10 @@
           "Name": {
             "Fn::Sub": "wharfie-docs-${AWS::AccountId}-${AWS::Region}"
           },
-          "Comment": "No scripts, framing, forms, or external assets in the documentation landing page.",
+          "Comment": "Only the pinned docs UI script and embedded images; no new workers or external assets.",
           "SecurityHeadersConfig": {
             "ContentSecurityPolicy": {
-              "ContentSecurityPolicy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+              "ContentSecurityPolicy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-CILuZVxKwbZVD/9Kxg+C1nMlZ0fO2jFZfpZ2ZEJvxGc='; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
               "Override": true
             },
             "ContentTypeOptions": { "Override": true },

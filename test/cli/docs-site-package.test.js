@@ -91,6 +91,27 @@ afterEach(() => {
 });
 
 describe('local documentation deployment bundle', () => {
+  it('ships the real docs with an embedded logo and one CSP-pinned script', () => {
+    const outputDir = path.join(directory, 'site');
+    prepareDocsSite({ outputDir });
+    const html = readFileSync(path.join(outputDir, 'index.html'), 'utf8');
+    const template = JSON.parse(
+      readFileSync(path.join(outputDir, 'hosting.template.json'), 'utf8'),
+    );
+    const policy =
+      template.Resources.DocsResponseHeaders.Properties
+        .ResponseHeadersPolicyConfig.SecurityHeadersConfig.ContentSecurityPolicy
+        .ContentSecurityPolicy;
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gu)];
+    expect(scripts).toHaveLength(1);
+    const hash = createHash('sha256').update(scripts[0][1]).digest('base64');
+    expect(policy).toContain(`script-src 'sha256-${hash}';`);
+    expect(policy).toContain("worker-src 'none'");
+    expect(policy).toContain('img-src data:');
+    expect(html).toContain('src="data:image/svg+xml;base64,');
+    expect(html).not.toContain('../assets/');
+  });
+
   it('binds exact HTML bytes, all file hashes, staging parameters, and clean Git provenance', () => {
     const outputDir = path.join(directory, 'bundle');
     const manifest = prepareDocsSite({ outputDir, repoRoot });
