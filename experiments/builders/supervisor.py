@@ -22,6 +22,7 @@ from worker import Ledger, qualify, reconcile, regular, require, run, sha
 
 
 LAUNCH_LABEL = 'sh.wharfie.builder.launch'
+INSPECT_WAIT = 4.0
 
 
 class Supervisor:
@@ -126,7 +127,8 @@ class Supervisor:
     def inspect(self, key, digest, cancel=False):
         job_path(self.root, key)
         require(re.fullmatch('[0-9a-f]{64}', digest), 'invalid digest')
-        with self.ledger.write():
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE' if cancel else 'BEGIN')
             row = reconcile(self.ledger, key, digest)
             if cancel and row['state'] == 'unknown':
                 # A concurrent SSH upload may still be in flight. Fence it even
@@ -154,6 +156,17 @@ class Supervisor:
                           and receipt['kind'] == 'wharfie.builder.executable.v1'):
                         row['artifact'] = receipt
             return row
+
+    def wait_inspect(self, key, digest):
+        """One bounded v2 exchange. Every read snapshot ends before sleep."""
+        end = time.monotonic() + INSPECT_WAIT
+        while True:
+            row = self.inspect(key, digest)
+            left = end - time.monotonic()
+            if (left <= 0 or row['state'] not in ('queued', 'claimed')
+                    or row['diagnostics']):
+                return row
+            time.sleep(min(.05, left))
 
     def engine(self):
         return subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
@@ -338,7 +351,10 @@ class Supervisor:
             if self.project is not None:
                 require(op != 'download' and set(command) - {'attempt'} == {'op', 'submission', 'digest'}
                         and command.get('attempt') is None, 'invalid check control')
-            result = self.inspect(command['submission'], command['digest'], op == 'cancel')
+            if op == 'inspect' and self.project is not None:
+                result = self.wait_inspect(command['submission'], command['digest'])
+            else:
+                result = self.inspect(command['submission'], command['digest'], op == 'cancel')
             if op == 'download':
                 require('artifact' in result and result['attempt'] == command['attempt'],
                         'artifact unavailable')

@@ -155,7 +155,8 @@ impl Wait {
             if !checking || row["state"] == "unknown" {
                 return Ok(row);
             }
-            if let Some(items) = diagnostics.filter(|items| items.len() > seen.len()) {
+            let fresh = diagnostics.filter(|items| items.len() > seen.len());
+            if let Some(items) = fresh {
                 let location = if env::current_dir().is_ok_and(|root| store::current(job, &root)) {
                     "current"
                 } else {
@@ -189,7 +190,10 @@ impl Wait {
                 row["diagnostics"] = json!([]);
                 return Ok(row);
             }
-            if op == "inspect" {
+            // With an older peer, retain a floor between fast empty polls.
+            // Do not add half a second after a long poll or new diagnostic.
+            if op == "inspect" && (job.plan.project.is_none()
+                || (fresh.is_none() && start.elapsed() < Duration::from_millis(500))) {
                 let pause = Instant::now();
                 for _ in 0..10 {
                     transport::active(deadline)?;

@@ -249,6 +249,38 @@ class Installed(unittest.TestCase):
         self.assertIsNone(changed['seed'])
         self.assertNotIn('seed', self.export())
 
+    def test_registered_inspection_releases_snapshot_and_wakes_on_new_evidence(self):
+        for name, data in MI_FILES.items():
+            (self.home / name).write_bytes(data)
+        self.init('--marginal', self.home)
+        service, writer = Supervisor(self.root), Supervisor(self.root)
+        with closing(service.db), closing(writer.db):
+            digest = 'a' * 64
+            key = 'Edit'
+            receipt = dict(submission=key, digest=digest, placement=service.placement)
+            row = writer.ledger.reserve(receipt, int(time.time()) + 600)
+            attempt = row['attempt']
+            self.assertTrue(writer.ledger.claim(key, attempt))
+            with patch('supervisor.INSPECT_WAIT', 0):
+                self.assertEqual(service.wait_inspect(key, digest)['state'], 'claimed')
+
+            def change(_):
+                self.assertFalse(service.db.in_transaction)
+                writer.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, b'{}'))
+
+            with patch('supervisor.time.sleep', side_effect=change) as sleep:
+                self.assertEqual(service.wait_inspect(key, digest)['diagnostics'], [{}])
+                sleep.assert_called_once()
+                writer.db.execute('DELETE FROM diagnostics')
+                sleep.side_effect = lambda _: writer.inspect(key, digest, cancel=True)
+                held = service.wait_inspect(key, digest)
+                self.assertEqual((held['state'], held['releases']), ('stopping', 0))
+                self.assertEqual(sleep.call_count, 2)
+                writer.ledger.settle(key, attempt, 'worker-error', stopped=True)
+                self.assertEqual(service.wait_inspect(key, digest)['state'], 'cancelled')
+                self.assertEqual(service.wait_inspect('missing', digest)['state'], 'unknown')
+                self.assertEqual(sleep.call_count, 2)
+
     def test_registered_drain_keeps_receipt_horizon_after_payload_pruning(self):
         directory = self.home / 'metadata'
         directory.mkdir()
