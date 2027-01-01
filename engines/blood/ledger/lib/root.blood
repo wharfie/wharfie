@@ -175,15 +175,48 @@ priv fn reserve() -> u64 needs { Os } fails { Error } {
     key
 }
 
+priv struct Scope {
+    priv dev: u64
+    priv ino: u64
+    priv files: Members
+    priv prefix: Vec<u8>
+    priv journal: bool
+}
+
+priv fn physical_scope(path: str, app: stage.Stage) -> Scope needs { Os, Sql } fails { Error } {
+    let dir = lock(path)?
+    defer { let _ = Os.close(dir) }
+    let (files, prefix) = scan(dir, app)?
+    same_root(dir, path)?
+    let (dev, ino) = identity(dir)?
+    let journal = has_journal(dir)?
+    if journal && !files.present { fail wrong() }
+    Scope { dev, ino, files, prefix: move prefix, journal }
+}
+
+priv fn checked_scope(key: u64, path: str, app: stage.Stage) -> Scope needs { Os, Sql } fails { Error } {
+    let scope = physical_scope(path, app)?
+    if scope.journal {
+        // The root flock and raw descriptor have both been released.
+        // Borrow only the read-only Unix VFS file. No SQL, BEGIN, pager
+        // read or recovery is permitted on this handle.
+        let db = database("$path/blood.sqlite3", 1 + 0x01000000)?
+        defer { let _ = Sql.close(db) }
+        if Sql.readonly(db, c"main") != 1 { fail io() }
+        let proof = Store { key, db, path: path.clone(), dev: scope.dev, ino: scope.ino,
+            files: scope.files.clone(), prefix: scope.prefix.clone() }
+        enter(proof, false, true)?
+    }
+    move scope
+}
+
 /// Before letting a mapper run. Even a hot journal is left untouched here.
 pub fn preflight(path: str, app: stage.Stage) -> bool needs { Os, Sql } fails { Error } {
     validate_stage(app)?
     let key = reserve()?
     defer { let _ = Os.drop(key) }
-    let dir = lock(path)?
-    defer { let _ = Os.close(dir) }
-    let (files, _) = scan(dir, app)?
-    files.present
+    let scope = checked_scope(key, path, app)?
+    scope.files.present
 }
 
 pub struct Publication {
@@ -315,18 +348,14 @@ priv fn prepare_journal(store: Store) needs { Os, Sql } fails { Error } {
     if Os.link(AT_CWD, "/proc/self/fd/$fd\u{0}", dir, c"blood.sqlite3-journal", 1024) != 0 { fail io() }
 }
 
-// No PRAGMA, transaction, pager lock or contention wait under the root lock.
+// Repeat the read-only proof after mapping. An intervening transaction can
+// still leave a journal after this point: configure and each entry recheck.
 priv fn connect(key: u64, path: str, app: stage.Stage) -> Store needs { Os, Sql } fails { Error } {
-    let dir = lock(path)?
-    defer { let _ = Os.close(dir) }
-    let (files, prefix) = scan(dir, app)?
-    if !files.present { fail missing() }
-    same_root(dir, path)?
-    let (dev, ino) = identity(dir)?
-    // Only after the read-only scan has proved ownership. Keep the pager
-    // recovery-capable, with query_only enforced for every reader.
+    let scope = checked_scope(key, path, app)?
+    if !scope.files.present { fail missing() }
     let db = database("$path/blood.sqlite3", WRITE + 0x01000000)? // SQLITE_OPEN_NOFOLLOW
-    Store { key, db, path: path.clone(), dev, ino, files, prefix: move prefix }
+    Store { key, db, path: path.clone(), dev: scope.dev, ino: scope.ino,
+        files: scope.files.clone(), prefix: scope.prefix.clone() }
 }
 
 /// No CREATE flag on any filesystem SQLite connection. A writer can leave

@@ -23,15 +23,21 @@ priv fn before_deadline(deadline: i64) needs { Os } fails { Error } {
     if now < 0 || now >= deadline { fail io() }
 }
 
-priv fn enter_locked(store: Store, file: MainFile, write: bool, deadline: i64) -> bool needs { Os, Sql } fails { Error } {
+priv fn enter_locked(store: Store, file: MainFile, write: bool, proof_only: bool, deadline: i64) -> bool needs { Os, Sql } fails { Error } {
     // The actual Unix VFS SHARED lock has succeeded, including after any
     // contention. Neither a new SQL writer nor a recovery can now change
     // the file until this connection upgrades or releases that lock.
     before_deadline(deadline)?
     same_store(store)?
-    identify_locked(store, file)?
-    if !check_journal(store, file, deadline)? { return false }
+    let prefix = identify_locked(store, file)?
+    if !check_journal(store, file, prefix, deadline)? { return false }
     before_deadline(deadline)?
+    if proof_only {
+        // No transaction, SQL or pager recovery on the read-only handle.
+        same_store(store)?
+        if Sql.unlock(file) != 0 { fail io() }
+        return true
+    }
     let db = store.db
     if write {
         if !entry_step(db, "BEGIN IMMEDIATE", 101)? { return false }
@@ -57,7 +63,7 @@ priv fn abandon_entry(db: Db, file: MainFile) needs { Sql } fails { Error } {
     if Sql.autocommit(db) != 1 || Sql.state(db, c"main") != 0 || Sql.unlock(file) != 0 { fail io() }
 }
 
-priv fn enter(store: Store, write: bool) needs { Os, Sql } fails { Error } {
+priv fn enter(store: Store, write: bool, proof_only: bool) needs { Os, Sql } fails { Error } {
     owned(store)?
     let db = store.db
     if Sql.autocommit(db) != 1 || Sql.state(db, c"main") != 0 { fail io() }
@@ -76,15 +82,18 @@ priv fn enter(store: Store, write: bool) needs { Os, Sql } fails { Error } {
         let rc = Sql.shared(file)
         if rc == 0 {
             let acquired = try {
-                enter_locked(store, file, write, deadline)?
+                enter_locked(store, file, write, proof_only, deadline)?
             } catch {
                 e => {
-                    abandon_entry(db, file)?
+                    if proof_only { let _ = Sql.unlock(file) }
+                    else { abandon_entry(db, file)? }
                     fail e
                 }
             }
             if acquired { return }
-            abandon_entry(db, file)?
+            if proof_only {
+                if Sql.unlock(file) != 0 { fail io() }
+            } else { abandon_entry(db, file)? }
         } else if rc % 256 != 5 { fail sql_error(rc) }
         // A denied SHARED or RESERVED lock restarts the whole proof. No
         // directory flock or SQLite transaction survives into this wait.
@@ -97,10 +106,10 @@ priv fn enter(store: Store, write: bool) needs { Os, Sql } fails { Error } {
 }
 
 priv fn begin_write(store: Store) needs { Os, Sql } fails { Error } {
-    enter(store, true)?
+    enter(store, true, false)?
 }
 
 priv fn begin_read(store: Store, app: stage.Stage) needs { Os, Sql } fails { Error } {
     validate_stage(app)?
-    enter(store, false)?
+    enter(store, false, false)?
 }
