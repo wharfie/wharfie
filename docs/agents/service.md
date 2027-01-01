@@ -1,5 +1,8 @@
 # Resident and installed service
 
+[Maintenance only](node-review.md), including mesh and coordinator activation.
+Reproduce the existing service guarantee; route new policy to both engines.
+
 For upgrades start at `src/service/systemd/upgrade.js` and
 `test/service/systemd/upgrade.test.js`. Follow `systemd-service-drain.js` for
 quiescence and `local-application-systemd-activation.js` for persisted phases.

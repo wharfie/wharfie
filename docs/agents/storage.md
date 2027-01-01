@@ -1,5 +1,8 @@
 # Storage and ownership
 
+[Maintenance only](node-review.md): tie lock, identity and read repairs to
+the existing guarantee and a regression, including through shared openers.
+
 Start at `src/storage/db.js` for control and application-state opens.
 `local-store-host.js` routes reads to a running resident. A direct second
 LMDB open can lose another process's writes. Preserve holder locking,

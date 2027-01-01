@@ -1,5 +1,8 @@
 # Bundling, revision and packaging
 
+[Route by behavior](node-review.md): inspect generated loaders and shared
+manifest code. Keep portable inputs outside the Node orchestration path.
+
 Under `src/packaging/`, `bundle/` builds a function from frozen inputs.
 Keep it below execution: use only contracts, host and storage. `revision/`
 seals sources, `inputs/` prepares portable inputs, `application/` orchestrates

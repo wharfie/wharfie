@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Process 1: mapper reply or ordinary Activity Protocol v1 body",
+  "type": "object",
+  "oneOf": [
+    {
+      "required": ["processVersion", "input"],
+      "additionalProperties": false,
+      "properties": {
+        "processVersion": { "const": 1 },
+        "input": true
+      }
+    },
+    {
+      "required": ["protocol", "protocolVersion", "type", "attemptId"],
+      "properties": {
+        "protocol": { "const": "wharfie.activity" },
+        "protocolVersion": { "const": 1 },
+        "attemptId": { "type": "string", "pattern": "^wla_[\\w-]{43}$" }
+      },
+      "unevaluatedProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "revisionId",
+            "activityId",
+            "runId",
+            "invocationId",
+            "fencingToken",
+            "input",
+            "caller"
+          ],
+          "properties": {
+            "type": { "const": "start" },
+            "revisionId": { "type": "string", "pattern": "^wrv1_[\\w-]{43}$" },
+            "activityId": { "$ref": "#/$defs/id" },
+            "runId": { "type": "string", "pattern": "^wfr_[\\w-]{43}$" },
+            "invocationId": { "type": "string", "pattern": "^wfi_[\\w-]{43}$" },
+            "fencingToken": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "input": true,
+            "caller": { "const": { "metadata": {} } },
+            "deadlineUnixMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "required": ["reason"],
+          "properties": {
+            "type": { "const": "cancel" },
+            "reason": { "$ref": "#/$defs/error" }
+          }
+        },
+        {
+          "required": ["sequence", "level", "message", "fields"],
+          "properties": {
+            "type": { "const": "log" },
+            "sequence": { "$ref": "#/$defs/sequence" },
+            "level": { "enum": ["trace", "debug", "info", "warn", "error"] },
+            "message": { "type": "string" },
+            "fields": { "type": "object" }
+          }
+        },
+        {
+          "required": ["sequence", "result"],
+          "properties": {
+            "type": { "const": "completed" },
+            "sequence": { "$ref": "#/$defs/sequence" },
+            "result": true
+          }
+        },
+        {
+          "required": ["sequence", "error"],
+          "properties": {
+            "type": {
+              "enum": [
+                "failed",
+                "cancelled",
+                "deadline-exceeded",
+                "protocol-failed"
+              ]
+            },
+            "sequence": { "$ref": "#/$defs/sequence" },
+            "error": { "$ref": "#/$defs/error" }
+          }
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "sequence": { "type": "integer", "minimum": 1, "maximum": 257 },
+    "id": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "name", "message", "details"],
+      "properties": {
+        "code": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "message": { "type": "string" },
+        "details": { "type": "object" }
+      }
+    }
+  }
+}

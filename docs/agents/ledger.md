@@ -1,5 +1,8 @@
 # Ledger
 
+[Maintenance only](node-review.md): cite the existing transition or replay
+guarantee and add its smallest regression. New decisions go to both engines.
+
 For a signal, start at `src/ledger/execution/signal-rules.js`. The live
 transition in `waits.js` and the history fold must agree. Rejecting an early,
 late or unexpected delivery records it without advancing the cursor. Retry

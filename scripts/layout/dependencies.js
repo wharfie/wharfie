@@ -1,3 +1,4 @@
+import { isBuiltin } from 'node:module';
 import path from 'node:path/posix';
 import ts from 'typescript';
 
@@ -243,6 +244,208 @@ const self = new Map([
 ]);
 
 /**
+ * @param {string} file - Tracked path.
+ * @returns {boolean} Independent oracle.
+ */
+function oracle(file) {
+  return (
+    file.startsWith('conformance/') ||
+    file === 'test/scripts/portable-contract.test.js'
+  );
+}
+
+const oracleTools = new Set(['ajv', 'ajv/dist/2020.js', '@jest/globals']);
+
+// Direct source dependencies, not mentions of a protocol or engine in data.
+// Do not run an interpreter, compiler or package resolver on the checkout.
+const privateModule =
+  /^(?:src|sdk|engines?|scripts|packages|tests?|bin|experiments|quarantine|examples|wharfie(?:[-_][\w-]+)?)(?:[.:/]|$)/iu;
+
+/**
+ * Keep literal offsets but hide their contents and nested comments. A doc
+ * string can contain brackets, quotes or even an entire example attribute.
+ * @param {string} text - Rust source.
+ * @returns {{code:string, strings:Map<number,string>}} Masked source and paths.
+ */
+function rustSyntax(text) {
+  const strings = new Map();
+  const tokens =
+    /\/\/[^\n]*|\/\*|r(#{0,255})"([\s\S]*?)"\1|"((?:\\[\s\S]|[^"\\])*)"|'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\\n])'/gu;
+  const blocks = /\/\*|\*\//gu;
+  const parts = [];
+  let end = 0;
+  for (let m; (m = tokens.exec(text)); ) {
+    parts.push(text.slice(end, m.index));
+    if (m[0] === '/*') {
+      blocks.lastIndex = tokens.lastIndex;
+      let depth = 1;
+      while (depth) {
+        const marker = blocks.exec(text);
+        if (!marker) break;
+        depth += marker[0] === '/*' ? 1 : -1;
+      }
+      tokens.lastIndex = depth ? text.length : blocks.lastIndex;
+    }
+    end = tokens.lastIndex;
+    const value = m[2] ?? m[3];
+    if (value !== undefined) {
+      strings.set(m.index, value);
+      parts.push('"');
+    }
+    parts.push(' '.repeat(end - m.index - Number(value !== undefined)));
+  }
+  parts.push(text.slice(end));
+  return { code: parts.join(''), strings };
+}
+
+/**
+ * Check conventional literal imports and native source inclusions. Standard
+ * libraries and independent case modules need no production checkout.
+ * @param {string} file - Oracle path.
+ * @param {string} text - Tracked contents.
+ * @param {Map<string,string>} files - Git inventory.
+ * @param {Report} report - Failure sink.
+ */
+function checkPortableImports(file, text, files, report) {
+  const dir = path.dirname(file);
+  /**
+   * @param {string} name - Literal module name or path.
+   * @param {number} at - Source offset.
+   * @param {boolean} [include] - Quoted local source inclusion.
+   * @param {string[]} [members] - Possible Python namespace submodules.
+   */
+  function check(name, at, include = false, members = []) {
+    if (name.startsWith('.') || include) {
+      const local = path.join(dir, name);
+      if (
+        !path.isAbsolute(name) &&
+        local.startsWith('conformance/') &&
+        (!include || files.has(local) || file.endsWith('.toml'))
+      )
+        return;
+    } else {
+      const module = name.replaceAll('.', '/');
+      const externalHelper =
+        file.endsWith('.py') &&
+        !module.startsWith('conformance/') &&
+        [module, ...members.map((part) => `${module}/${part}`)].some(
+          (p) => files.has(`${p}.py`) || files.has(`${p}/__init__.py`),
+        );
+      if (
+        !path.isAbsolute(name) &&
+        !privateModule.test(name) &&
+        !/^github\.com\/wharfie\/(?!wharfie\/conformance\/)/iu.test(name) &&
+        !externalHelper
+      )
+        return;
+    }
+    report(file, text.slice(0, at).split('\n').length, 'dependency', name);
+  }
+  if (file.endsWith('.py')) {
+    // Keep offsets into the original source. A comment can contain ')' in
+    // a parenthesized import, and a backslash can join two physical lines.
+    const code = text.replace(
+      /("""|'''|"|')(?:\\[\s\S]|(?!\1)[^\\])*\1|#[^\r\n]*|\\\r?\n/gu,
+      (s) =>
+        s.startsWith('\\') ? ' '.repeat(s.length) : s.replace(/[^\r\n]/g, ' '),
+    );
+    for (const m of code.matchAll(/\b(?:__import__|import_module)\s*\(/gu)) {
+      const arg = text.slice(m.index + m[0].length);
+      const name = /^\s*['"]([\w.]+)['"]/u.exec(arg)?.[1];
+      if (name) check(name, m.index);
+    }
+    for (const m of code.matchAll(
+      /(?:^|[;:])[ \t\f]*(?:from\b[ \t\f]*([\w. \t\f]+?)[ \t\f]+import\b[ \t\f]*(\([^)]*\)|[^;\n]+)|import[ \t\f]+([^;\n]+))/gmu,
+    )) {
+      const members = (m[2] ?? '')
+        .replace(/[()]/gu, '')
+        .split(',')
+        .map((part) => part.trim().split(/\s/u)[0])
+        .filter(Boolean);
+      for (const part of (m[1] ?? m[3]).split(',')) {
+        const name = part
+          .trim()
+          .replace(/\s*\.\s*/gu, '.')
+          .split(/\s/u)[0];
+        const dots = /^\.+/u.exec(name)?.[0].length ?? 0;
+        const base = dots ? '../'.repeat(dots - 1) + './' : '';
+        check(base + name.slice(dots), m.index, false, members);
+      }
+    }
+  } else if (file.endsWith('.go') || file.endsWith('/go.mod')) {
+    // A comment can contain a closing parenthesis or a quoted module name.
+    // Mask it without moving diagnostics or changing literal strings.
+    const code = text.replace(
+      /"(?:\\.|[^"\\\n])*"|`[^`]*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//gu,
+      (s) => (s.startsWith('/') ? s.replace(/[^\n]/g, ' ') : s),
+    );
+    if (file.endsWith('.go')) {
+      for (const m of code.matchAll(/\bimport\b\s*(\([^)]*\)|[^\n]+)/gu)) {
+        for (const spec of m[0].matchAll(/["`]([^"`]+)["`]/gu))
+          check(spec[1], m.index + spec.index);
+      }
+    } else {
+      for (const m of code.matchAll(/\brequire\s+(\([^)]*\)|[^\n]+)/gu)) {
+        for (const spec of m[1].matchAll(/^[ \t(]*["`]?([^\s()"`]+)/gmu))
+          check(spec[1], m.index + m[0].indexOf(m[1]) + spec.index);
+      }
+      for (const m of code.matchAll(/=>\s+["`]?([^\s"`]+)/gu))
+        check(m[1], m.index);
+    }
+  } else if (/\.(?:c|h|cc|cpp|hpp)$/u.test(file)) {
+    for (const m of text.matchAll(/^\s*#\s*include\s*([<"])([^>"]+)/gmu))
+      check(m[2], m.index, m[1] === '"');
+  } else if (/\.(?:rs|blood)$/u.test(file)) {
+    const rust = file.endsWith('.rs') ? rustSyntax(text) : undefined;
+    const code = rust?.code ?? text;
+    for (const m of code.matchAll(
+      /\b(?:use|import|extern\s+crate)\s+(?:::)?["']?([\w./-]+)|\b(wharfie(?:[_-][\w-]+)?|engines|sdk)\s*::/gu,
+    ))
+      check(m[1] ?? m[2], m.index);
+    if (rust) {
+      // Inspect all cfg_attr alternatives, including nested token trees.
+      let brackets = 0;
+      for (const m of code.matchAll(
+        /#\s*!?\s*\[|[[\]]|\bpath\s*=\s*"|\binclude(?:_str|_bytes)?\s*!\s*[({[]\s*"/gu,
+      )) {
+        const token = m[0];
+        if (token.startsWith('#') || (brackets && token === '[')) brackets++;
+        else if (brackets && token === ']') brackets--;
+        else if (brackets || token.startsWith('include')) {
+          // include_str!["..."] consumes its opener but not its closer.
+          if (brackets && token.includes('[')) brackets++;
+          const name = rust.strings.get(m.index + token.length - 1);
+          if (name !== undefined) check(name, m.index, true);
+        }
+      }
+    } else {
+      for (const m of text.matchAll(
+        /\binclude(?:_str|_bytes)?\s*!\s*[({[]\s*(?:r(#{0,255})"([^"]+)"\1|["']([^"']+)["'])/gu,
+      ))
+        check(m[2] ?? m[3], m.index, true);
+      for (const attr of text.matchAll(/#\s*!?\s*\[[^\]]*\]/gu)) {
+        for (const m of attr[0].matchAll(
+          /\bpath\s*=\s*(?:r(#{0,255})"([^"]+)"\1|"([^"]+)")/gu,
+        ))
+          check(m[2] ?? m[3], attr.index + m.index, true);
+      }
+    }
+  }
+  if (file.endsWith('/Cargo.toml') || file.endsWith('/package.blood')) {
+    for (const m of text.matchAll(/\bpath\s*[:=]\s*["']([^"']+)["']/gu))
+      check(m[1], m.index, true);
+    for (const m of text.matchAll(
+      /(?:^\s*|\bpackage\s*=\s*["'])(wharfie[-_][\w-]+)/gmu,
+    ))
+      check(m[1], m.index);
+    for (const m of text.matchAll(/\bc_sources\s*:\s*\[[^\]]*\]/gu)) {
+      for (const spec of m[0].matchAll(/"([^"]+)"/gu))
+        check(spec[1], m.index + spec.index, true);
+    }
+  }
+}
+
+/**
  * @param {Map<string,string>} files - Tracked files.
  * @param {Report} report - Failure sink.
  * @param {Report} [note] - Known cycle sink.
@@ -253,7 +456,10 @@ export function checkDependencies(files, report, note = () => {}) {
   /** @type {Edge[]} */
   const edges = [];
   for (const [from, text] of files) {
-    if (!/\.[cm]?[jt]s$/u.test(from) && from !== 'bin/wharfie') continue;
+    if (!/\.(?:[cm][jt]s|[jt]sx?)$/u.test(from) && from !== 'bin/wharfie') {
+      if (oracle(from)) checkPortableImports(from, text, files, report);
+      continue;
+    }
     const product = from.startsWith('src/');
     const storageClient = product || from.startsWith('quarantine/');
     const owner = domain(from);
@@ -318,9 +524,11 @@ export function checkDependencies(files, report, note = () => {}) {
       }
       const entry = self.get(name);
       if (!entry && !/^(?:[./#]|file:)/u.test(name)) {
+        if (oracle(from) && !isBuiltin(name) && !oracleTools.has(name))
+          report(from, line, 'dependency', `${kind} → ${name}`);
         if (
           product &&
-          /^(?:@wharfie\/wharfie\/|[a-z]+:|(?:src|test|quarantine|experiments)\/)/iu.test(
+          /^(?:@wharfie\/wharfie\/|[a-z]+:|(?:src|test|quarantine|experiments|engines|conformance)\/)/iu.test(
             name,
           ) &&
           !name.startsWith('node:')
@@ -354,6 +562,8 @@ export function checkDependencies(files, report, note = () => {}) {
             .map((ext) => to + ext)
             .find((file) => files.has(file)) ?? to;
       }
+      if (oracle(from) && !to.startsWith('conformance/'))
+        return report(from, line, 'dependency', `${kind} → ${to}`);
       if (
         !product &&
         kind.endsWith('url') &&
@@ -377,7 +587,7 @@ export function checkDependencies(files, report, note = () => {}) {
       if (!product) {
         if (
           /^(?:bin\/|packages\/aws\/|wharfie\.app\.js$)/u.test(from) &&
-          /^(?:test|quarantine|experiments)\//u.test(to)
+          /^(?:test|quarantine|experiments|engines|conformance)\//u.test(to)
         )
           report(from, line, 'dependency', `${kind} → ${to}`);
         return;
@@ -1020,7 +1230,7 @@ function inspect(source, files, resolve, report) {
     const at = line(node.getStart());
     const names = values(arg);
     if (!names.length) {
-      if (!product) return;
+      if (!product && !oracle(file)) return;
       const expression = node
         .getText()
         .replace(/\s+/gu, '')
@@ -1058,7 +1268,7 @@ function inspect(source, files, resolve, report) {
           proof('host/aws-provider-seal', 'loadAwsProviderBindings(', at);
       }
       if (bases && /^\.\.?\//u.test(target)) {
-        if (!bases.length && product)
+        if (!bases.length && (product || oracle(file)))
           report(file, at, 'unclassified-base', callee.getText());
         for (const base of bases) {
           if (!/^(?:file:)?\//u.test(base))
@@ -1163,7 +1373,12 @@ function inspect(source, files, resolve, report) {
       )
         report(file, at, 'unclassified-url', node.getText());
       for (const url of targets) {
-        if (!url.startsWith('file:') || url.endsWith('/')) continue;
+        if (!url.startsWith('file:')) continue;
+        if (
+          url.endsWith('/') &&
+          (!oracle(file) || url.startsWith('file:///conformance/'))
+        )
+          continue;
         const scope = deferred(node);
         if (
           aliasBuilder &&

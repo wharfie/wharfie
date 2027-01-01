@@ -1,5 +1,8 @@
 # Single-node deployment
 
+[Route by behavior](node-review.md): existing provider controllers remain
+active. Check that guest commands cannot add new Node recovery decisions.
+
 For status start with `deriveDisposition` in
 `src/deployment/single-node-deployment-status.js`. Creation and validation
 must agree on status, reason and next action. Follow provider observations
