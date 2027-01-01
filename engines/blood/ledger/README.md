@@ -121,7 +121,10 @@ The sentinel, probe, gates and external driver are test inputs only.
   pager recovery if a writer dies before a later snapshot. `observe`,
   `inspect` and `ready` require `Os` and `Sql`. Set and verify
   `PRAGMA query_only=ON` for logical readers.
-  Preflight never opens a SQLite connection to the file, even with a hot journal.
+  If the raw scan sees a journal, release the directory lock and borrow
+  a read-only SQLite VFS handle for the committed identity check below.
+  Close it before mapping or opening the recovery-capable connection.
+  No file-backed SQL runs on that handle.
   Check binding and DDL through SQLite, DELETE journaling, the pinned FULL
   sync default and the 1500 ms busy timeout.
 - [Entry](lib/entry.blood) covers the first configuration read, every new
@@ -271,10 +274,11 @@ observer uses `immutable=1` only on quiescent, journal-free stores.
 
 An interrupted `PRAGMA user_version=2` can leave **physical v2 but committed
 v1**. Reading only the main file would let recovery overwrite it and remove
-the journal before a SQL check could refuse the old version. The initial
-read-only preflight still checks just the physical binding and directory.
-Every recovery-capable entry also checks what SQLite could restore, after
-obtaining SHARED and before preparing the transaction.
+the journal before a SQL check could refuse the old version. Check the
+physical binding first. If a journal is present, preflight checks what
+SQLite could restore under SHARED, before the mapper runs. Repeat the
+check before opening for recovery. Every transaction repeats it on its
+own handle, since a writer may have died between any two checks.
 
 For this single-database, FULL synchronous, DELETE-mode format:
 
@@ -287,13 +291,26 @@ For this single-database, FULL synchronous, DELETE-mode format:
   and presence of the entire original image, including any earlier growth,
   page and sector sizes, record counts and SQLite checksums. Walk each
   sector-aligned header with its own checksum seed, using fixed-size page
-  buffers. Stop at the unsynced suffix. No database or journal bytes are
-  changed during this check.
+  buffers. Compare the original length with the valid page count on the
+  logged first page, or the freshly read main header if page one is absent.
+  A second record immediately past a segment's declared end with a valid
+  checksum for that segment makes the count ambiguous, even for zero.
+  Stop when a later aligned sector has no synced header. Old bytes can
+  survive there when a writer reuses a journal left by a previous death.
+  No database or journal bytes are changed during this check.
 - Require every logged page 1 and 2 to match the same identity as the
   physical pages, with the same mutable header exceptions. A page absent
   from the journal retains its physical identity. An incompatible image
   gives `WRONG_STORE` with the hot directory intact. Only SQLite performs
   rollback. The locked SQL snapshot still checks the full history.
+
+The [fault tests](holds.py) stop a growth commit and check shortened
+rollback lengths with and without a logged page one. They also check
+understated counts, incompatible committed bindings before invalid and
+valid submissions, and two deaths reusing the same journal inode. SQLite
+recovers a disposable witness copy independently. A contender paused
+between RESERVED retries must allow a second process to take EXCLUSIVE
+with a zero busy timeout.
 
 ## Hosted evidence
 

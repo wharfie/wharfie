@@ -220,7 +220,7 @@ def hot_identity(f, mode, change, wait):
 def journal_pages(root, prior):
     raw = (root / (DB + "-journal")).read_bytes()
     at, segments = 0, []
-    while at + 28 <= len(raw) and raw[at]:
+    while raw[at:at + 8] == bytes.fromhex("d9d505f920a163d7"):
         magic, count, seed, original, sector, page = struct.unpack_from(">8s5I", raw, at)
         assert magic == bytes.fromhex("d9d505f920a163d7")
         assert original * page == len(prior) and page == 4096 and sector in (512, 4096)
@@ -235,6 +235,121 @@ def journal_pages(root, prior):
         segments.append(pages)
         at = (at + sector - 1) // sector * sector
     return segments
+
+
+def interrupted(instrumented, root, kind, mode="inspect"):
+    with fault(instrumented, root, kind, mode) as (p, expect):
+        expect(b"K")
+        kill(p)
+
+
+def journal_metadata(f, instrumented, damage):
+    root = private(f.base / f"metadata-{damage}")
+    grown = damage.startswith("shrink")
+    f.start(root, "/" + "x" * 4095 if grown else f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    with paused(f, root, "preopened", "before-preopened-ACTIVE", epoch=2) as reader:
+        if not grown:
+            mutate(root, "PRAGMA user_version=1")
+        prior = (root / DB).read_bytes()
+        assert prior[24:28] == prior[92:96] and int.from_bytes(prior[28:32], "big") * 4096 == len(prior)
+        kind = {"shrink": "rewrite-spill", "shrink-no-one": "spill-only",
+                "zero": "rewrite", "under": "rewrite-more"}[damage]
+        interrupted(instrumented, root, kind)
+        segments = journal_pages(root, prior)
+        journal = root / (DB + "-journal")
+        raw = bytearray(journal.read_bytes())
+        if grown:
+            assert len(prior) > 21 * 4096 and all(max(pages) <= 21 for pages in segments)
+            assert any(1 in pages for pages in segments) == (damage == "shrink")
+            at = 0
+            for pages in segments:
+                assert int.from_bytes(raw[at + 16:at + 20], "big") * 4096 == len(prior)
+                raw[at + 16:at + 20] = (21).to_bytes(4, "big")
+                sector = int.from_bytes(raw[at + 20:at + 24], "big")
+                at += sector + len(pages) * 4104
+                at = (at + sector - 1) // sector * sector
+        else:
+            assert len(segments) == 1 and segments[0][-1] == 1
+            assert (len(segments[0]) == 1) == (damage == "zero")
+            raw[8:12] = (len(segments[0]) - 1).to_bytes(4, "big")
+            assert prior[63] == 1 and (root / DB).read_bytes()[63] == 2
+        journal.write_bytes(raw)
+        image = contents(root)
+        # Only the size or count changed. Show the consequence on a copy.
+        copy = shutil.copytree(root, f.base / (root.name + "-witness"))
+        with closing(sqlite3.connect(copy / DB)) as db:
+            try:
+                db.execute("PRAGMA user_version").fetchone()
+            except sqlite3.DatabaseError:
+                assert grown
+        restored = (copy / DB).read_bytes()
+        assert set(contents(copy)) == {DB}
+        if grown:
+            assert len(restored) == 21 * 4096
+        else:
+            assert restored[63] == 2
+        print(f"{damage}: logged segments={segments}; SQLite copy prior={len(prior) // 4096} pages, "
+              f"after={len(restored) // 4096} pages, version={prior[63]}->{restored[63]}")
+        go(reader)
+        out, err = reader.communicate(timeout=TIMEOUT)
+        print(f"{damage}: warm reader exit={reader.returncode}, hot directory preserved={contents(root) == image}")
+        result("preopened", reader.returncode, out, err, "WRONG_STORE")
+        assert contents(root) == image
+        for mode, kw in (("inspect", {}), ("start", dict(raw="{")), ("start", dict(path=f.q))):
+            f.trace(root, mode, error="WRONG_STORE", **kw)
+            assert contents(root) == image
+
+
+def before_mapping(f, instrumented, mode):
+    root = private(f.base / ("before-mapping-" + mode))
+    f.start(root, f.p)
+    mutate(root, "UPDATE binding SET schema_id='blood.m1.1'")
+    prior = (root / DB).read_bytes()
+    interrupted(instrumented, root, "rewrite-spill")
+    assert 2 in journal_pages(root, prior)[1]
+    image = contents(root)
+    cmd = "inspect" if mode == "inspect" else "start"
+    kw = {"inspect": {}, "malformed": dict(raw="{"), "valid": dict(path=f.p)}[mode]
+    _, calls = f.trace(root, cmd, error="WRONG_STORE", **kw)
+    assert any("pread64(" in s and DB + "-journal" in s for s in calls)
+    assert contents(root) == image
+    print(f"{mode}: incompatible committed binding refused read-only before mapping or writable open")
+
+
+def reuse_journal(f, instrumented, mode):
+    root = private(f.base / ("reuse-" + mode))
+    f.start(root, "/" + "x" * 3499)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    prior = (root / DB).read_bytes()
+    original = rows(root)
+    journal = root / (DB + "-journal")
+    with paused(f, root, "commit-write", "enter-commit", name="next", epoch=2) as p:
+        kill(p)  # before COMMIT, populated but unsynced
+    stale = journal.read_bytes()
+    inode = journal.stat().st_ino
+    assert len(stale) > 8192 and stale[:8] == bytes(8) and (root / DB).read_bytes() == prior
+    interrupted(instrumented, root, "rewrite" if mode == "inspect" else "reuse", mode)
+    hot = journal.read_bytes()
+    assert journal.stat().st_ino == inode and len(hot) == len(stale)
+    [pages] = journal_pages(root, prior)
+    sector = int.from_bytes(hot[20:24], "big")
+    end = sector + len(pages) * 4104
+    aligned = (end + sector - 1) // sector * sector
+    assert aligned + sector < len(hot) and hot[aligned:] == stale[aligned:]
+    print(f"Consecutive deaths ({mode}): same journal inode, old={len(stale)}, synced end={end}, "
+          f"next sector={aligned}, stale nonzero={hot[aligned] != 0}")
+    if mode == "inspect":
+        assert hot[aligned] != 0
+    copy = shutil.copytree(root, f.base / (root.name + "-witness"))
+    with closing(sqlite3.connect(copy / DB)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+    assert (copy / DB).read_bytes() == prior and rows(copy) == original
+    f.receipt(f.call(root, "inspect"), state="ACTIVE", epoch=2)
+    assert (root / DB).read_bytes() == prior and rows(root) == original
+    f.start(root, f.p, name="next")
+    f.start(root, f.p, True, name="next")
+    print("SQLite witness and ledger restored exact prior image and ACTIVE 2; new admission and replay passed")
 
 
 def committed_identity(f, instrumented, change, spill):
@@ -341,13 +456,13 @@ def grown_recovery(f):
 
 
 @contextmanager
-def blocker(root, exclusive=False, dirty=False):
+def blocker(root, exclusive=False, dirty=False, prove_release=False):
     # The driver can open/close as many observer fds as it needs without
     # dropping the blocking process's POSIX locks. Keep its connection open
     # through the explicit rollback, with no other opens of the main inode.
     script = """
 import sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
+db = sqlite3.connect(sys.argv[1], timeout=0)
 db.execute('BEGIN ' + sys.argv[2])
 if sys.argv[3] == 'dirty':
     db.execute("UPDATE binding SET schema_id='blood.m1.1'")
@@ -355,12 +470,15 @@ if sys.argv[3] == 'dirty':
 print('locked', flush=True)
 assert sys.stdin.buffer.read(1) == b'G'
 db.rollback()
+if sys.argv[4] == 'prove':
+    db.execute('BEGIN EXCLUSIVE')
+    db.rollback()
 print('rolled back', flush=True)
 assert sys.stdin.buffer.read(1) == b'G'
 db.close()
 """
     p = subprocess.Popen([sys.executable, "-I", "-c", script, root / DB, "EXCLUSIVE" if exclusive else "IMMEDIATE",
-                          "dirty" if dirty else "clean"],
+                          "dirty" if dirty else "clean", "prove" if prove_release else "skip"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert select.select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == b"locked\n"
@@ -398,6 +516,7 @@ def live_journal(f):
         journal = image[DB + "-journal"][-1]
         assert journal[0] == 0 and len(journal) > 8192 and image[DB][-1] == prior
         f.receipt(f.call(root, "inspect"))
+        f.call(root, "start", raw="{", error="MAPPER")
         assert contents(root) == image
         rollback_blocker(root, owner)
     assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
@@ -410,7 +529,7 @@ def reserved_wait(f, change):
     assert f.call(root, "acquire") == b"acquired 2\n"
     rd, wr = os.pipe()
     with os.fdopen(rd, "rb") as trace, os.fdopen(wr, "wb") as sink, \
-            blocker(root) as owner, fault(f, root, "retry", "release", trace_fd=wr) as (p, expect):
+            blocker(root, prove_release=True) as owner, fault(f, root, "retry", "release", trace_fd=wr) as (p, expect):
         sink.close()
         assert await_denial(trace.fileno(), root, reserved=True)
         expect(b"R")
@@ -436,7 +555,7 @@ def reserved_wait(f, change):
             finish(p, "release", "WRONG_STORE")
             assert contents(root) == image
     print(f"Denied RESERVED then {change}: blocker PID retained lock through snapshot, "
-          f"explicit rollback before retry, physical prefix read={change != 'marker'}, SQL BEGIN={change == 'none'}")
+          f"rollback then EXCLUSIVE during wait, physical prefix read={change != 'marker'}, SQL BEGIN={change == 'none'}")
 
 
 def expired_wait(f, exclusive):
@@ -1035,6 +1154,10 @@ def main(base):
     cases += [(publication, normal, op) for op in nested]
     cases += [(handoff, normal, kind) for kind in ("stale-replay", "prior-receipt", "changed-input",
                                                  "changed-view", "changed-replay")]
+    assert len(cases) == 131
+    cases += [(journal_metadata, normal, wrapped, damage) for damage in ("shrink", "shrink-no-one", "zero", "under")]
+    cases += [(before_mapping, normal, wrapped, mode) for mode in ("malformed", "valid", "inspect")]
+    cases += [(reuse_journal, normal, wrapped, mode) for mode in ("inspect", "release")]
     failed = []
     for trial, fixture, *args in cases:
         label = f"{trial.__name__} {[a for a in args if not isinstance(a, Fixture)]}"

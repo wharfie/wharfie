@@ -11,6 +11,7 @@ from live import (EntryAudit, canonical, compose, config, evidence, frame, guard
                   journal, launch, make_start, ordinary, require, sample, sha, trial)
 from processes import LaunchAudit, SETTING, guard_signals, until
 from private_facts import attached_exit
+from contract import Violation
 
 
 def barrier(t):
@@ -258,7 +259,13 @@ def completion(options, name):
         fd = files.match(app, raw, retained=None if live else "guard-evidence")
         facts = evidence(fd, raw, len(raw)-len(reply))
         cmd.release.confirm(app, facts)
-        require(attached_exit(fd, app, raw), "guard-completion-receipt")
+        require(attached_exit(fd, app, raw, withheld=withheld), "guard-completion-receipt")
+        try:
+            attached_exit(fd, app, raw, withheld=not withheld)
+        except Violation as error:
+            require(str(error) == "guard-exit-evidence", "guard-confirmation-reason")
+        else:
+            raise Violation("guard-confirmation-mismatch")
         require(facts["group"] == facts["eligible"] == (not withheld) and facts["ended"] and facts["groupExited"]
                 and facts["stdoutEnded"] and facts["empty"] and facts["status"] == obs.exits[app.parent] == 0
                 and facts["cleaned"] and not app.scratch.exists()
