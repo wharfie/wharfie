@@ -21,6 +21,9 @@ only `qualification: REASON` on stderr. Incorrect argument count exits 2.
    exact commit, independently verified suite, inventory and common external
    handler, target platform and a fresh run ID including the attempt. Pin
    each engine build's revision, final bytes and toolchain separately.
+   For #500, `suiteSha256` must bind the reviewed rules and the exact bytes
+   of the driver, witness and every faulty peer. Compute and verify this
+   digest independently of `handlerSha256` and `inventorySha256`.
 3. Collect **results** from the independent driver. Preserve every receipt,
    including repeats and failures, in any order. Each verdict must come from
    checking that trial against the independent oracle. Agreement between

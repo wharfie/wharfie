@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -123,6 +124,19 @@ class ComparatorControls(unittest.TestCase):
                 self.check("wrong-" + name, rows=[LEFT[0] | {name: bad}] + ROWS[1:])
         self.check("wrong-artifactSha256", rows=[LEFT[0] | {"buildKind": "release"}] + ROWS[1:])
 
+    def test_release_pins_cannot_substitute_for_test_pins(self):
+        builds = BUILDS[:2] + [
+            BUILDS[2] | {"revisionId": "wrv1_" + "I" * 43, "toolchainSha256": "a" * 64},
+            BUILDS[3] | {"revisionId": "wrv1_" + "M" * 43, "toolchainSha256": "b" * 64},
+        ]
+        candidate = CANDIDATE | {"builds": builds}
+        rows = receipts(builds[0], builds[2]) + receipts(builds[1], builds[3])
+        self.check(candidate=candidate, rows=rows)
+        for name in ("revisionId", "toolchainSha256", "artifactSha256"):
+            with self.subTest(field=name):
+                changed = rows[0] | {name: builds[2][name]}
+                self.check("wrong-" + name, candidate=candidate, rows=[changed] + rows[1:])
+
     def test_wrong_profile_seed_schedule_or_mutant(self):
         for change in ({"profile": "third"}, {"seed": None}, {"seed": 1},
                        {"schedule": None}, {"schedule": ["x", "z"]}, {"mutantId": "third"}):
@@ -130,6 +144,7 @@ class ComparatorControls(unittest.TestCase):
                 self.check("wrong-scope", rows=[LEFT[0] | change] + ROWS[1:])
 
     def test_unanimous_stale_receipts_and_reduced_inventory(self):
+        self.check("wrong-inventorySha256", candidate=CANDIDATE | {"inventorySha256": "f" * 64})
         self.check("wrong-candidateSha", rows=[row | {"candidateSha": "b" * 40} for row in ROWS])
         self.check("wrong-handlerSha256", rows=[row | {"handlerSha256": "b" * 64} for row in ROWS])
         self.check("wrong-inventorySha256", inventory=INVENTORY | {"cases": INVENTORY["cases"][:-1]},
@@ -145,12 +160,22 @@ class ComparatorControls(unittest.TestCase):
         for change, reason in [
             ({"failedAssertion": "demo.b"}, "wrong-assertion"),
             ({"failedAssertion": None}, "wrong-assertion"),
+            ({"status": "passed"}, "mutant-passed"),
             ({"failedAssertion": None, "status": "passed"}, "mutant-passed"),
             ({"status": "exit-1"}, "invalid-status"),
         ]:
             with self.subTest(change=change):
                 self.check(reason, rows=[LEFT[0], LEFT[1] | change] + ROWS[2:])
         self.check("wrong-assertion", rows=[LEFT[0] | {"failedAssertion": "demo.a"}] + ROWS[1:])
+
+    def test_null_assertion_cannot_turn_a_mutant_into_a_positive(self):
+        cases = INVENTORY["cases"]
+        first = cases[0] | {"mutants": cases[0]["mutants"] | {"bad-a": None}}
+        inventory = INVENTORY | {"cases": [first] + cases[1:]}
+        pin = {"inventorySha256": hashlib.sha256(encode(inventory)).hexdigest()}
+        passed = {"status": "passed", "failedAssertion": None}
+        rows = [row | pin | (passed if row["mutantId"] == "bad-a" else {}) for row in ROWS]
+        self.check("invalid-mutants", inventory=inventory, candidate=CANDIDATE | pin, rows=rows)
 
     def test_both_peers_agree_on_wrong_answer(self):
         bad = {"status": "assertion-failed", "failedAssertion": "demo.a"}
@@ -174,10 +199,23 @@ class ComparatorControls(unittest.TestCase):
                 builds = [BUILDS[0] | {field: BUILDS[1][field]}] + BUILDS[1:]
                 self.check(reason, candidate=CANDIDATE | {"builds": builds})
 
+    def test_closed_inventory_case_and_build_shapes(self):
+        cases = INVENTORY["cases"]
+        inventory = INVENTORY | {"cases": [cases[0] | {"PRIVATE": True}] + cases[1:]}
+        pin = {"inventorySha256": hashlib.sha256(encode(inventory)).hexdigest()}
+        self.check("invalid-fields", inventory=inventory, candidate=CANDIDATE | pin,
+                   rows=[row | pin for row in ROWS])
+        builds = [BUILDS[0] | {"PRIVATE": True}] + BUILDS[1:]
+        self.check("invalid-fields", candidate=CANDIDATE | {"builds": builds})
+        extra = BUILDS[0] | {"buildKind": "debug", "artifactSha256": "c" * 64}
+        self.check("extra-build", candidate=CANDIDATE | {"builds": BUILDS + [extra]})
+
     def test_invalid_pins_even_when_reports_match(self):
         for change, reason in [
             ({"candidateSha": "a" * 39}, "invalid-candidate"),
+            ({"suiteSha256": "F" * 64}, "invalid-digest"),
             ({"handlerSha256": "F" * 64}, "invalid-digest"),
+            ({"platform": "linux glibc x64"}, "invalid-scope"),
             ({"runId": ""}, "invalid-scope"),
         ]:
             with self.subTest(reason=reason):
@@ -185,6 +223,9 @@ class ComparatorControls(unittest.TestCase):
                            rows=[row | change for row in ROWS])
         for change, reason in [
             ({"revisionId": "wrv1_" + "B" * 43}, "invalid-revision"),
+            ({"artifactSha256": "g" * 64}, "invalid-digest"),
+            ({"toolchainSha256": "a" * 63}, "invalid-digest"),
+            ({"artifactSha256": BUILDS[2]["artifactSha256"]}, "shared-artifact"),
             ({"artifactSha256": SCOPE["handlerSha256"]}, "handler-as-engine"),
         ]:
             with self.subTest(reason=reason):
@@ -201,8 +242,11 @@ class ComparatorControls(unittest.TestCase):
             (row | {"kind": "PRIVATE"}, "wrong-kind"),
             (row | {"PRIVATE": "PRIVATE"}, "invalid-fields"),
             ({k: v for k, v in row.items() if k != "mutantId"}, "invalid-fields"),
+            (row | {"buildKind": "debug"}, "invalid-build-kind"),
+            (row | {"mutantId": []}, "invalid-mutant"),
             (row | {"seed": False}, "invalid-seed"),
             (row | {"schedule": []}, "invalid-schedule"),
+            (row | {"schedule": "xy"}, "invalid-schedule"),
             (row | {"schedule": [["x"]]}, "invalid-schedule"),
             (row | {"caseId": "\ud800"}, "invalid-case"),
             (line.replace(b'"status":', b'"statu\\u0073":"PRIVATE","status":'), "duplicate-field"),
@@ -224,10 +268,22 @@ class ComparatorControls(unittest.TestCase):
         self.check("result-too-large", rows=[line + b" \n"] + ROWS[1:])
         self.check("input-too-large", candidate=b" " * 16385)
         self.check("input-too-large", inventory=b" " * (1024 * 1024 + 1))
+        deep = b"[" * 500_000 + b'"PRIVATE"' + b"]" * 500_000
+        self.check("invalid-json", inventory=deep.ljust(1024 * 1024 - 1))
         case = PAIR | {"mutants": {str(i): "a" for i in range(2048)}}
         self.check("inventory-too-large", inventory=INVENTORY | {"cases": [case]})
 
     def test_unreadable_input_never_prints_paths(self):
+        self.invoke("input-error")
+
+    def test_fifo_and_final_symlink_refused_before_read(self):
+        self.check()
+        results = self.paths[2]
+        regular = results.rename(results.with_name("valid-results"))
+        os.mkfifo(results)
+        self.invoke("not-regular-file")
+        results.unlink()
+        results.symlink_to(regular)
         self.invoke("input-error")
 
 
