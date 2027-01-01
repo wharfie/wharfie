@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "probe_*", "access", "chdir", "clearenv", "close", "close_range", "dup2",
-            "fork", "fsync", "getpgid", "getpid", "mkdir", "rename", "rmdir",
+            "flock", "fork", "fsync", "getpgid", "getpid", "mkdir", "rename", "rmdir",
             "setpgid", "setsid", "umask", "usleep"
         ]
         linux: Link { c_sources: ["linux.c"] }

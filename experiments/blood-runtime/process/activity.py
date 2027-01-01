@@ -8,12 +8,15 @@ os.write(fd, f"{os.getpid()}\n".encode())
 os.fsync(fd)
 os.close(fd)
 
+import fcntl
 import json
 from pathlib import Path
 import select
 import signal
 import stat
+import struct
 import sys
+import termios
 import time
 
 
@@ -70,7 +73,7 @@ assert os.getpgrp() == os.getpid() and os.getsid(0) == os.getppid()
 assert (root / "synced").exists()
 mark("isolated")
 
-if case == "released":
+if case in ("released", "expired-write"):
     barrier("proceed")
     assert not read(1)
     mark("received", b"")
@@ -82,7 +85,17 @@ assert len(prefix) == 16 and 131072 < length <= 1048576
 mark("prefix")
 if case == "partial":
     barrier("read-rest")
-stream = prefix + read(length - 12)
+if case == "full-cancel":
+    # Leave the last whole page queued. S acknowledges write, not consumption.
+    stream = prefix + read(length - 12 - 4096)
+    barrier("ack")
+    queued, = struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))
+    assert queued == fcntl.fcntl(0, fcntl.F_GETPIPE_SZ) == 4096
+    mark("full", str(queued).encode())
+    barrier("drain")
+    stream += read(4096)
+else:
+    stream = prefix + read(length - 12)
 if case in ("partial", "unacknowledged"):
     # The guard must close the writer, never repair or re-send an ambiguous frame.
     stream += read(1048577 - len(stream))
@@ -96,11 +109,11 @@ assert start["input"] == "a" * 131072 and start["type"] == "start"
 assert start["attemptId"] == "attempt-1"
 due = start["deadlineUnixMs"]
 assert due == int((root / "synced").read_text())
-if case != "unacknowledged":
+if case not in ("unacknowledged", "full-cancel"):
     still_open()
 mark("entry", str(due).encode())
 
-if case in ("stuck", "watchdog", "leftover", "unknown", "ignore"):
+if case in ("stuck", "watchdog", "leftover", "unknown", "unknown-group", "ignore", "cap"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if not os.fork():
         mark("helper", f"{os.getpid()} {os.getpgrp()}".encode())
@@ -108,7 +121,7 @@ if case in ("stuck", "watchdog", "leftover", "unknown", "ignore"):
         mark("escaped")
         os._exit(1)
     barrier("helper")
-    if case not in ("leftover", "unknown"):
+    if case not in ("leftover", "unknown", "unknown-group"):
         time.sleep(60)
         sys.exit(1)
 
@@ -122,9 +135,9 @@ if case == "truncated":
     sys.exit(0)
 
 send("log", 1, level="info", message="x" * 65536 + "✓", fields={})
-if case == "finish":
+if case in ("finish", "between"):
     barrier("finish")
-if case in ("cancel", "crossed"):
+if case in ("cancel", "crossed", "full-cancel", "after-cancel", "publication"):
     header = read(4)
     size = int.from_bytes(header, "big")
     assert 0 < size <= 4096
@@ -135,10 +148,13 @@ if case in ("cancel", "crossed"):
         "attemptId": "attempt-1",
         "reason": {"code": "stop", "name": "Cancel", "message": "stop", "details": {}},
     }
-if case == "cancel":
+    mark("delivered-at", str(time.time_ns() // 1_000_000).encode())
+if case in ("cancel", "full-cancel", "after-cancel", "publication"):
     # A cancellation accepted before expiry still owns grace across it.
-    while time.time_ns() // 1_000_000 <= due:
+    while case == "cancel" and time.time_ns() // 1_000_000 <= due:
         time.sleep(.005)
+    if case == "after-cancel":
+        barrier("finish")
     still_open()
     send("cancelled", 2, error=json.loads(cancel)["reason"])
 elif case == "deadline":
@@ -148,12 +164,21 @@ elif case == "deadline":
     send("deadline-exceeded", 2, error=dict(code="expired", name="Deadline",
                                           message="expired", details={}))
 else:
+    if case == "late":
+        barrier("reply")
+        assert time.time_ns() // 1_000_000 >= due
     if case != "unacknowledged":
         still_open()
     send("completed", 2, result=2)
+if case in ("unknown-group", "full-cancel"):
+    barrier("terminal")
+    still_open()
+if case == "after-cancel":
+    # Remain alive to measure the original grace, checking for duplicates.
+    assert not select.select([0], [], [], 60)[0]
 if case == "trailing":
     os.write(1, b"!")
-if case in ("crossed", "trailing"):
+if case in ("crossed", "late", "trailing", "terminal-hang"):
     time.sleep(60)
 if case == "nonzero":
     sys.exit(17)

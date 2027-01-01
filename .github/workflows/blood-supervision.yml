@@ -2,9 +2,17 @@ name: Blood supervision
 
 on:
   push:
-    branches: ['dual/488-blood-supervisor', 'master']
+    branches: ['master']
+    paths:
+      - '.github/workflows/blood-supervision.yml'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'experiments/blood-runtime/process/**'
   pull_request:
     branches: ['master']
+    paths:
+      - '.github/workflows/blood-supervision.yml'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'experiments/blood-runtime/process/**'
 
 permissions:
   contents: read

@@ -10,27 +10,73 @@ priv fn cancel_frame() -> std.bytes.Bytes {
     frame
 }
 
-// Separate invocation, including after the owner dies. Only expose the
-// request to the guard once its file and directory have been synced.
-priv fn request_cancel() -> u8 needs { Os } {
-    if !exists(c"synced") { return 2 }
-    if exists(c"authorized") { return 0 }
-    if !save(c"request", cancel_frame()) || !sync_root() { return 3 }
-    if !save(c"authorized", "1") { return 4 }
-    0
-}
-
-priv fn relay(fd: i32) -> bool needs { Os } {
+priv fn matching_request() -> bool needs { Os } {
     let expected = cancel_frame()
     let file = Os.open(c"request", 0, 0)
     if file < 0 { return false }
     let data = std.bytes.Bytes.zeroed(4096)
     let buf = data.slice_mut(0, 4096)
     let n = Os.read(file, mut buf)
+    let extra = std.bytes.Bytes.zeroed(1)
+    let tail = extra.slice_mut(0, 1)
+    let eof = Os.read(file, mut tail) == 0
     let _ = Os.close(file)
-    if n != expected.len().to_i64() || std.bytes.common_prefix_len(data, expected) != expected.len() { return false }
-    // One nonblocking write below PIPE_BUF. Never re-attempt an ambiguous send.
-    Os.write(fd, expected) == n && save(c"relayed", expected)
+    eof && n == expected.len().to_i64() && std.bytes.common_prefix_len(data, expected) == expected.len()
+}
+
+// A killed publisher leaves either disposable staging bytes or an immutable
+// request. Recheck the actual frame even when the visibility latch exists.
+priv fn publish_request(root: i32) -> u8 needs { Os } {
+    if !exists(c"request") {
+        if exists(c"authorized") { return 3 }
+        // O_WRONLY | O_CREAT | O_TRUNC. The directory lock serializes staging.
+        if !write_synced(c"request.tmp", cancel_frame(), 577, false) ||
+            Os.rename(c"request.tmp", c"request") != 0 { return 3 }
+    }
+    if !matching_request() || Os.fsync(root) != 0 { return 3 }
+    if exists(c"authorized") { return 0 }
+    if exists(c"hold-publication") {
+        if !save(c"published", "1") || !await_file(c"resume-publication") { return 4 }
+    }
+    if !save(c"authorized", "1") || Os.fsync(root) != 0 { return 4 }
+    0
+}
+
+// Success means intent persisted, never that the handler received a byte.
+priv fn request_cancel() -> u8 needs { Os } {
+    if !exists(c"synced") { return 2 }
+    let root = Os.open(c".", 65536, 0)
+    if root < 0 { return 3 }
+    let result: u8 = if Os.flock(root, 6) == 0 { publish_request(root) } else { 3 }
+    let _ = Os.close(root)
+    result
+}
+
+@derive(Copy, Eq, Show)
+priv enum Delivery { None, Pending, Sent, Failed }
+
+// One writer, O_NONBLOCK. Only a no-byte errno on a PIPE_BUF-sized frame
+// permits a later write. A positive short count can never return to Pending.
+priv fn relay(mut a: Attempt) needs { Os } {
+    if a.delivery != .Pending || a.failed { return }
+    let frame = cancel_frame()
+    if frame.len() > 4096 {
+        a.delivery = .Failed
+        a.failed = true
+        return
+    }
+    if Os.ms(1) >= a.stop { return }
+    let n = Os.write(a.writer, frame)
+    if n == -11 || n == -4 {
+        if a.deferred == 0 && !save(c"deferred", "$n") { a.failed = true }
+        a.deferred += 1
+    } else if n == frame.len().to_i64() {
+        a.delivery = .Sent
+        if !save(c"relayed", frame) { a.failed = true }
+    } else {
+        a.delivery = .Failed
+        a.failed = true
+    }
 }
 
 priv struct Wire {
@@ -40,6 +86,7 @@ priv struct Wire {
     reads: u64 = 0
     logged: bool = false
     terminal: bool = false
+    terminal_at: i64 = 0
     invalid: bool = false
     ended: bool = false
 }
@@ -103,7 +150,20 @@ priv fn receive(fd: i32, mut wire: Wire, mut a: Attempt, final_read: bool) needs
     } else if have > 4 && have == wire.size + 4 {
         // Re-check at observation, including buffered output after exit.
         interrupt(mut a, false)
-        if Os.ms(1) > a.stop || !accept(mut wire, a.interrupt) { wire.invalid = true }
+        if Os.ms(1) > a.stop || !accept(mut wire, a.interrupt) {
+            wire.invalid = true
+        } else if wire.terminal {
+            if a.interrupt == .Cancel && a.delivery != .Sent {
+                wire.invalid = true
+                wire.terminal = false
+            } else {
+                wire.terminal_at = Os.ms(0)
+                cap_stop(mut a, Os.ms(1) + 5000)
+                if !save(c"terminal", "${wire.terminal_at}") { a.failed = true }
+            }
+        } else if !save(c"first-response", "${Os.ms(0)}") {
+            a.failed = true
+        }
         wire.offset = wire.data.len()
         wire.size = 0
     }

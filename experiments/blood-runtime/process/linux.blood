@@ -5,6 +5,7 @@ extern service Os {
     fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access"
     fn rename(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "rename"
     fn fsync(fd: i32) -> i32 = "fsync"
+    fn flock(fd: i32, operation: i32) -> i32 = "flock"
     fn close(fd: i32) -> i32 = "close"
     fn close_range(first: u32, last: u32, flags: i32) -> i32 = "close_range"
     fn pipe(mut reader: i32, mut writer: i32, flags: i32) -> i32 = "probe_pipe"
@@ -51,7 +52,11 @@ priv fn await_file(path: std.ffi.CStr) -> bool needs { Os } {
 }
 
 priv fn save(path: std.ffi.CStr, data: [u8]) -> bool needs { Os } {
-    let fd = Os.open(path, 193, 384) // O_WRONLY | O_CREAT | O_EXCL, 0600
+    write_synced(path, data, 193, false) // O_WRONLY | O_CREAT | O_EXCL, 0600
+}
+
+priv fn write_synced(path: std.ffi.CStr, data: [u8], flags: i32, fail_sync: bool) -> bool needs { Os } {
+    let fd = Os.open(path, flags, 384)
     if fd < 0 { return false }
     let offset: u64 = 0
     while offset < data.len() {
@@ -59,13 +64,14 @@ priv fn save(path: std.ffi.CStr, data: [u8]) -> bool needs { Os } {
         if n <= 0 { break }
         offset += n.to_u64()
     }
-    let synced = offset == data.len() && Os.fsync(fd) == 0
+    // Test control: inject EBADF specifically at the fsync boundary.
+    let synced = offset == data.len() && Os.fsync(if fail_sync { -1 } else { fd }) == 0
     Os.close(fd) == 0 && synced
 }
 
-priv fn sync_root() -> bool needs { Os } {
+priv fn sync_root(fail_sync: bool) -> bool needs { Os } {
     let fd = Os.open(c".", 65536, 0) // O_DIRECTORY
     if fd < 0 { return false }
-    let ok = Os.fsync(fd) == 0
+    let ok = Os.fsync(if fail_sync { -1 } else { fd }) == 0
     Os.close(fd) == 0 && ok
 }

@@ -13,9 +13,8 @@ priv fn start_frame(deadline: i64) -> std.bytes.Bytes {
 }
 
 priv fn guard(control: i32, input: i32, writer: i32, proof: i32) -> u8 needs { Os } {
-    let sink = Os.open(c"/dev/null", 2, 0)
     // Only the owner can emit a settlement decision on the original stdout.
-    if sink < 0 || Os.dup2(sink, 1) != 1 || Os.dup2(sink, 0) != 0 || Os.setsid() < 0 { return 30 }
+    if Os.dup2(2, 1) != 1 || Os.setsid() < 0 { return 30 }
     if Os.subreaper(1) != 0 || Os.mkdir(c"scratch", 448) != 0 { return 31 }
     if !save(c"ready", "${Os.getpid()}") { return 32 }
     let release = std.bytes.Bytes.zeroed(8)
@@ -30,7 +29,7 @@ priv fn guard(control: i32, input: i32, writer: i32, proof: i32) -> u8 needs { O
         if n == 8 {
             let deadline = std.bytes.load_u64_be(release, 0).to_i64()
             if deadline <= 0 || !exists(c"started") { return 34 }
-            return supervise(control, input, writer, sink, proof, deadline)
+            return supervise(control, input, writer, proof, deadline)
         }
         if n != -11 && n != -4 { return 36 }
         pause()
@@ -41,16 +40,20 @@ priv fn guard(control: i32, input: i32, writer: i32, proof: i32) -> u8 needs { O
 // Only this owner writes start. Offset advances on positive write counts only.
 // The guard already holds a second writer, but never has a start-send path.
 priv fn send_start(fd: i32, frame: [u8], deadline: i64) -> bool needs { Os } {
-    if Os.write(fd, frame[..1]) != 1 { return false }
+    if Os.ms(0) >= deadline || Os.write(fd, frame[..1]) != 1 { return false }
     let pos: u64 = 1
     let short = false
     let full = false
+    // Leave a whole page for the last atomic write. The reader can then
+    // withhold exactly that page at acknowledgement despite short writes.
+    let last = frame.len() - 4096
     let stop = Os.ms(1) + 5000
     while pos < frame.len() && Os.ms(1) < stop && Os.ms(0) < deadline {
-        let n = Os.write(fd, frame[pos..])
+        let end = if pos < last { last } else { frame.len() }
+        let n = Os.write(fd, frame[pos..end])
         if n > 0 {
             pos += n.to_u64()
-            if pos < frame.len() { short = true }
+            if pos < end { short = true }
         } else if n == -11 {
             if !full {
                 if !save(c"pressure", "$pos $short") { return false }
@@ -90,6 +93,8 @@ priv fn settle(pid: i32, reader: i32) -> u8 needs { Os } {
 priv fn owner() -> u8 needs { Os } {
     let _ = Os.umask(63)
     if Os.close_range(3, std.u32.MAX, 0) != 0 || Os.clearenv() != 0 || Os.ignore(13) != 0 { return 10 }
+    let sink = Os.open(c"/dev/null", 2, 0)
+    if sink < 3 || Os.dup2(sink, 0) != 0 || Os.dup2(sink, 2) != 2 || Os.close(sink) != 0 { return 10 }
     let control: i32 = -1
     let release: i32 = -1
     let input: i32 = -1
@@ -114,10 +119,20 @@ priv fn owner() -> u8 needs { Os } {
     let duration: i64 = if exists(c"watchdog") { 45000 } else if exists(c"short") { 2500 } else { 10000 }
     let deadline = Os.ms(0) + duration
     let start = start_frame(deadline)
-    if !save(c"pending", start) || Os.rename(c"pending", c"started") != 0 || !sync_root() { return 15 }
+    if !write_synced(c"pending", start, 193, exists(c"fail-file-sync")) ||
+        Os.rename(c"pending", c"started") != 0 || !sync_root(exists(c"fail-dir-sync")) {
+        let _ = Os.close(release)
+        let _ = Os.close(writer)
+        return settle(pid, reader)
+    }
     if !save(c"synced", "$deadline") || !await_file(c"release") { return 16 }
     let decision = std.bytes.Bytes.new()
     decision.push_u64_be(deadline.to_u64())
+    if Os.ms(0) >= deadline {
+        let _ = Os.close(release)
+        let _ = Os.close(writer)
+        return settle(pid, reader)
+    }
     if Os.write(release, decision) != 8 { return 17 }
     if exists(c"hold-start") {
         if !save(c"released", "1") || !await_file(c"resume") { return 18 }
@@ -128,7 +143,8 @@ priv fn owner() -> u8 needs { Os } {
     if complete && (!exists(c"hold-ack") || await_file(c"resume")) {
         if Os.write(release, "S") != 1 { return 18 }
     } else {
-        let _ = Os.close(release)
+        // Abandon delivery without making a live owner look dead (pipe EOF).
+        if Os.write(release, "A") != 1 { return 18 }
     }
     settle(pid, reader)
 }
