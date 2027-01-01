@@ -20,8 +20,8 @@ Allow FFI on each dependency edge to `stage`, `guard` and `ledger`.
 The execution build omits the standalone worker's `acquire`, `draining`
 and `release` operations. There is no runtime choice of layout.
 
-The [#526 merge](https://github.com/wharfie/wharfie/commit/8326c5615f7d9721fc8f0e97f3b7f04ca7244909)
-includes `entry.blood` from `64024ee3`. The current stage is `66e0001f`.
+The [#526 ledger](https://github.com/wharfie/wharfie/commit/825b1767303e55f9748ef9ee1291440f5e10979c)
+includes `entry.blood` and `journal.blood`. The current stage is `66e0001f`.
 Both manifests allow the SQLite VFS and process-slot symbols. Use the
 execution manifest for all three consumers below. The guard library
 is `6e27a453`. Use a fresh disposable database for this draft.

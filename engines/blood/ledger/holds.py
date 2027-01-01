@@ -6,12 +6,15 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from trials import (DB, ENGINE, HERE, TIMEOUT, Fixture, await_denial, check, contents, digest, directory_lock,
@@ -39,7 +42,8 @@ def instrument(base):
                 path = base / f"link-{i}.o"
                 path.write_bytes(archive.extractfile(objects[arg]).read())
                 args[i] = str(path)
-    wraps = ("wf_dir_open", "wf_dir_link", "wf_dir_stat", "pread", "wf_db_prepare", "sqlite3_step",
+    wraps = ("main", "wf_db_shared", "wf_db_read", "wf_dir_wait",
+             "wf_dir_open", "wf_dir_link", "wf_dir_stat", "pread", "wf_db_prepare", "sqlite3_step",
              "clock_gettime", "sqlite3_bind_int64")
     subprocess.run([llvm / "ld.lld", *args, obj, *("--wrap=" + fn for fn in wraps), "-o", control], check=True)
     assert control.read_bytes() != ENGINE.read_bytes()
@@ -48,11 +52,16 @@ def instrument(base):
 
 
 @contextmanager
-def fault(f, root, kind, mode, *, umask=-1, **kw):
+def fault(f, root, kind, mode, *, umask=-1, trace_fd=None, **kw):
     argv, env = f.command(root, mode, **kw)
     rd, wr = os.pipe()
     try:
-        p = subprocess.Popen(argv, env=dict(env, WF_TEST_FAULT=kind, WF_TEST_PIPE=str(wr)), pass_fds=(wr,), umask=umask,
+        keep = (wr,)
+        if trace_fd is not None:
+            argv = [shutil.which("strace"), "--kill-on-exit", "-qq", "-yy", "-e", "trace=fcntl",
+                    "-o", f"/dev/fd/{trace_fd}", *argv]
+            keep = (wr, trace_fd)
+        p = subprocess.Popen(argv, env=dict(env, WF_TEST_FAULT=kind, WF_TEST_PIPE=str(wr)), pass_fds=keep, umask=umask,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     finally:
         os.close(wr)
@@ -208,35 +217,251 @@ def hot_identity(f, mode, change, wait):
     print("Removal of only the injected change permitted exact recovery of ACTIVE 2 and the prior DB")
 
 
+def journal_pages(root, prior):
+    raw = (root / (DB + "-journal")).read_bytes()
+    at, segments = 0, []
+    while at + 28 <= len(raw) and raw[at]:
+        magic, count, seed, original, sector, page = struct.unpack_from(">8s5I", raw, at)
+        assert magic == bytes.fromhex("d9d505f920a163d7")
+        assert original * page == len(prior) and page == 4096 and sector in (512, 4096)
+        at += sector
+        pages = []
+        for _ in range(count):
+            number, data, checksum = struct.unpack_from(">I4096sI", raw, at)
+            assert data == prior[(number - 1) * page:number * page]
+            assert (seed + sum(data[page - 200:0:-200])) % (1 << 32) == checksum
+            pages.append(number)
+            at += page + 8
+        segments.append(pages)
+        at = (at + sector - 1) // sector * sector
+    return segments
+
+
+def committed_identity(f, instrumented, change, spill):
+    root = private(f.base / f"rollback-{change}-{spill}")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    clean = (root / DB).read_bytes()
+    with paused(f, root, "preopened", "before-preopened-ACTIVE", epoch=2) as reader, \
+            paused(f, root, "release", "before-release-ACTIVE", epoch=2) as writer:
+        if change == "version":
+            mutate(root, "PRAGMA user_version=1")
+        elif change == "binding":
+            mutate(root, "UPDATE binding SET schema_id='blood.m1.1'")
+        prior = (root / DB).read_bytes()
+        assert (prior == clean) == (change == "none")
+        kind = "rewrite-spill" if spill else "rewrite"
+        with fault(instrumented, root, kind, "inspect") as (rewriter, expect):
+            expect(b"K")
+            if change == "none":
+                kill(rewriter)
+            else:
+                rd, wr = os.pipe()
+                with os.fdopen(rd, "rb") as trace, os.fdopen(wr, "wb") as sink, \
+                        contender(f, root, "opening", wr) as opener:
+                    sink.close()
+                    assert await_denial(trace.fileno(), root)
+                    directory_lock(root, held=False)
+                    image = contents(root)
+                    kill(rewriter)
+                    finish(opener, "opening", "WRONG_STORE")
+                    assert contents(root) == image
+                    print("Denied SHARED before writer death: opener refused incompatible rollback unchanged")
+        dirty = contents(root)
+        main = dirty[DB][-1]
+        # The physical header and binding now pass, including user_version.
+        for start, end in ((0, 24), (40, 92), (100, 8192)):
+            assert main[start:end] == clean[start:end]
+        segments = journal_pages(root, prior)
+        page = 2 if change == "binding" else 1
+        assert page in segments[-1] and (not spill or (len(segments) >= 2 and page not in segments[0]))
+        # SQLite itself must restore exactly the old image on a disposable
+        # witness copy. Never open the evidence directory with the observer.
+        copy = shutil.copytree(root, f.base / (root.name + "-witness"))
+        with closing(sqlite3.connect(copy / DB)) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (1 if change == "version" else 2,)
+            schema = "blood.m1.1" if change == "binding" else "blood.m1.2"
+            assert db.execute("SELECT schema_id FROM binding").fetchone() == (schema,)
+        assert set(contents(copy)) == {DB} and (copy / DB).read_bytes() == prior
+        print(f"Interrupted {change}: physical v2, {len(segments)} synced header(s), "
+              f"SQLite witness restored committed page {page} and exact prior DB")
+        if change == "none":
+            # A compatible identity cannot excuse an ambiguous journal.
+            for field in ("checksum", "count", "size", "extension"):
+                damaged = shutil.copytree(root, f.base / ("journal-" + field))
+                journal = damaged / (DB + "-journal")
+                data = bytearray(journal.read_bytes())
+                if field == "extension":
+                    # Keep all headers consistent with one another.
+                    at = 0
+                    for pages in segments:
+                        assert data[at + 19] == 21
+                        data[at + 19] = 22
+                        sector = int.from_bytes(data[at + 20:at + 24], "big")
+                        at += sector + len(pages) * 4104
+                        at = (at + sector - 1) // sector * sector
+                else:
+                    index = {"checksum": -1, "count": 8, "size": 19}[field]
+                    data[index] ^= 1
+                journal.write_bytes(data)
+                image = contents(damaged)
+                f.call(damaged, "inspect", error="WRONG_STORE")
+                assert contents(damaged) == image
+            go(reader)
+            f.receipt(finish(reader, "preopened"), state="ACTIVE", epoch=2)
+            assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
+            go(writer)
+            assert finish(writer, "release") == b"released 2\n"
+            print("Matching rollback identities: warm recovery then release passed")
+            return
+        for mode, p in (("preopened", reader), ("release", writer)):
+            go(p)
+            out, err = p.communicate(timeout=TIMEOUT)
+            preserved = contents(root) == dirty
+            print(f"{mode}: exit={p.returncode}, hot bytes and names preserved={preserved}")
+            result(mode, p.returncode, out, err, "WRONG_STORE")
+            assert preserved
+        for mode, kw in (("inspect", {}), ("start", dict(path=f.p))):
+            f.call(root, mode, error="WRONG_STORE", **kw)
+            assert contents(root) == dirty
+        print("Committed mismatch: warm read and write, fresh inspect and start refused unchanged")
+
+
+def grown_recovery(f):
+    root = private(f.base / "grown-recovery")
+    f.start(root, "/" + "x" * 4095)
+    original = (root / DB).read_bytes()
+    assert len(original) > 21 * 4096
+    with paused(f, root, "before-commit", "before-commit", name="next", epoch=2) as writer:
+        kill(writer)
+    assert journal_pages(root, original)
+    f.receipt(f.call(root, "inspect"))
+    assert set(contents(root)) == {DB} and (root / DB).read_bytes() == original
+    print(f"Recovered prior grown image of {len(original) // 4096} pages byte for byte")
+
+
+@contextmanager
+def blocker(root, exclusive=False, dirty=False):
+    # The driver can open/close as many observer fds as it needs without
+    # dropping the blocking process's POSIX locks. Keep its connection open
+    # through the explicit rollback, with no other opens of the main inode.
+    script = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('BEGIN ' + sys.argv[2])
+if sys.argv[3] == 'dirty':
+    db.execute("UPDATE binding SET schema_id='blood.m1.1'")
+    db.execute("PRAGMA user_version=1")
+print('locked', flush=True)
+assert sys.stdin.buffer.read(1) == b'G'
+db.rollback()
+print('rolled back', flush=True)
+assert sys.stdin.buffer.read(1) == b'G'
+db.close()
+"""
+    p = subprocess.Popen([sys.executable, "-I", "-c", script, root / DB, "EXCLUSIVE" if exclusive else "IMMEDIATE",
+                          "dirty" if dirty else "clean"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert select.select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == b"locked\n"
+        yield p
+        go(p)
+        assert p.communicate(timeout=TIMEOUT) == (b"", b"") and p.returncode == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.communicate(timeout=TIMEOUT)
+
+
+def reserved_by(root):
+    with (root / DB).open("rb") as db:
+        layout = "hhqqi4x"  # struct flock, Linux x64
+        request = struct.pack(layout, fcntl.F_WRLCK, os.SEEK_SET, 0x40000001, 1, 0)
+        how, _, _, _, pid = struct.unpack(layout, fcntl.fcntl(db, fcntl.F_GETLK, request))
+        return None if how == fcntl.F_UNLCK else pid
+
+
+def rollback_blocker(root, owner):
+    assert reserved_by(root) == owner.pid
+    go(owner)
+    assert select.select([owner.stdout], [], [], TIMEOUT)[0] and owner.stdout.readline() == b"rolled back\n"
+    assert reserved_by(root) is None
+
+
+def live_journal(f):
+    root = private(f.base / "live-journal")
+    f.start(root, f.p)
+    prior = (root / DB).read_bytes()
+    with blocker(root, dirty=True) as owner:
+        assert reserved_by(root) == owner.pid
+        image = contents(root)
+        journal = image[DB + "-journal"][-1]
+        assert journal[0] == 0 and len(journal) > 8192 and image[DB][-1] == prior
+        f.receipt(f.call(root, "inspect"))
+        assert contents(root) == image
+        rollback_blocker(root, owner)
+    assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
+    print("Unsynced journal with live RESERVED writer: read committed view while writer still held the lock")
+
+
 def reserved_wait(f, change):
-    # This time the other writer allows SHARED. Entry must unwind a failed
-    # upgrade and check the physical prefix again on the next attempt.
     root = private(f.base / f"reserved-{change}")
     f.start(root, f.p)
     assert f.call(root, "acquire") == b"acquired 2\n"
     rd, wr = os.pipe()
     with os.fdopen(rd, "rb") as trace, os.fdopen(wr, "wb") as sink, \
-            contender(f, root, "release", wr) as p, closing(sqlite3.connect(root / DB)) as db:
+            blocker(root) as owner, fault(f, root, "retry", "release", trace_fd=wr) as (p, expect):
         sink.close()
-        db.execute("BEGIN IMMEDIATE")
-        go(p)
         assert await_denial(trace.fileno(), root, reserved=True)
+        expect(b"R")
         directory_lock(root, held=False)
-        if change == "version":
+        assert reserved_by(root) == owner.pid
+        if change in ("version", "padding"):
             with (root / DB).open("r+b") as raw:
-                raw.seek(63)
+                raw.seek(63 if change == "version" else 4096 + 32)
                 raw.write(b"\1")
         if change == "marker":
             (root / "marker.partial").touch()
         image = contents(root)
-        db.rollback()
+        rollback_blocker(root, owner)
+        if change == "padding":
+            assert rows(root)["authority"][0][1] == "ACTIVE"  # SQL checks still pass
+        go(p)
+        expect(b"S" if change == "marker" else b"SP")
         if change == "none":
+            expect(b"B")
             assert finish(p, "release") == b"released 2\n"
             assert rows(root)["authority"] == [(1, "IDLE", 2, None)]
         else:
             finish(p, "release", "WRONG_STORE")
             assert contents(root) == image
-    print(f"Denied RESERVED then {change}: revalidated before release, no root flock")
+    print(f"Denied RESERVED then {change}: blocker PID retained lock through snapshot, "
+          f"explicit rollback before retry, physical prefix read={change != 'marker'}, SQL BEGIN={change == 'none'}")
+
+
+def expired_wait(f, exclusive):
+    root = private(f.base / f"deadline-{exclusive}")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    image = contents(root)
+    mode = "inspect" if exclusive else "release"
+    with blocker(root, exclusive) as owner, fault(f, root, "deadline", mode) as (p, expect):
+        expect(b"S" if exclusive else b"R")
+        pid, status = os.waitpid(p.pid, os.WUNTRACED)
+        assert pid == p.pid and os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP
+        directory_lock(root, held=False)
+        stopped = time.monotonic()
+        rollback_blocker(root, owner)
+        time.sleep(1.6)
+        assert time.monotonic() - stopped >= 1.5
+        p.send_signal(signal.SIGCONT)
+        out, err = p.communicate(timeout=TIMEOUT)
+        print(f"Denied {'SHARED' if exclusive else 'RESERVED'} then SIGSTOP past deadline: "
+              f"exit={p.returncode}, unchanged={contents(root) == image}")
+        result(mode, p.returncode, out, err, "IO")
+        assert contents(root) == image
+        # fault() also rejects any post-wait VFS SHARED attempt, even a
+        # successful grant that was immediately given up.
 
 
 def overlap(f, op):
@@ -245,19 +470,34 @@ def overlap(f, op):
     original = (root / DB).read_bytes()
     with paused(f, root, "overlap", "after-" + op, name=op, epoch=1) as p:
         directory_lock(root, held=False)
-        with (root / DB).open("r+b") as db:
-            try:
-                fcntl.lockf(db, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0x40000001)
-            except BlockingIOError:
-                reserved = True
-            else:
-                reserved = False
+        reserved = reserved_by(root) == p.pid
         print(f"Nested {op} during admission: original writer still holds RESERVED={reserved}")
         go(p)
         finish(p, op)
         assert reserved
+    if op in ("stale", "thread", "pending", "idle-stale", "idle-thread"):
+        assert len(rows(root)["receipts"]) == 2
+        f.receipt(unchanged(f, root, "start", name=op, path="/nested"), True, name=op)
+        print(f"{op}: denied handle calls left original writer able to commit and replay exactly once")
+        return
     assert (root / DB).read_bytes() == original
     check(f, root, f.p)
+
+
+def publication(f, op):
+    root = private(f.base / f"publication-{op}")
+    with paused(f, root, "publication", "publication-" + op, name=op) as p:
+        directory_lock(root, held=True)
+        assert contents(root) == {}
+        anonymous = [fd.stat() for fd in Path(f"/proc/{p.pid}/fd").iterdir()
+                     if str(root) + "/" in os.readlink(fd) and fd.stat().st_nlink == 0]
+        assert len(anonymous) == 1 and anonymous[0].st_size == 21 * 4096
+        go(p)
+        assert finish(p, op) == b""
+    directory_lock(root, held=False)
+    assert (root / DB).stat().st_ino == anonymous[0].st_ino
+    empty_store(f, root)
+    print(f"Publication {op}: original flock and anonymous inode held; only owner published and unlocked")
 
 
 def handoff(f, kind):
@@ -784,14 +1024,20 @@ def main(base):
     cases += [(hot_identity, normal, mode, change, True) for mode in ("opening", *entries)
               for change in ("marker", "version")]
     cases += [(hot_identity, normal, mode, "none", True) for mode in ("opening", "preopened", "before-writer")]
-    cases += [(reserved_wait, normal, change) for change in ("none", "marker", "version")]
+    cases += [(reserved_wait, wrapped, change) for change in ("none", "marker", "version", "padding")]
+    cases += [(expired_wait, wrapped, exclusive) for exclusive in (False, True)]
+    cases += [(live_journal, normal), (grown_recovery, normal)]
+    cases += [(committed_identity, normal, wrapped, change, spill) for change, spill in
+              (("version", False), ("version", True), ("binding", True), ("none", True))]
     cases += [(warm_index, normal, mode) for mode in ("ready", "release")]
-    cases += [(overlap, normal, op) for op in ("preflight", "initialize", "open")]
+    nested = ("preflight", "initialize", "open", "stale", "thread")
+    cases += [(overlap, normal, op) for op in (*nested, "pending", "idle-stale", "idle-thread")]
+    cases += [(publication, normal, op) for op in nested]
     cases += [(handoff, normal, kind) for kind in ("stale-replay", "prior-receipt", "changed-input",
                                                  "changed-view", "changed-replay")]
     failed = []
     for trial, fixture, *args in cases:
-        label = f"{trial.__name__} {args}"
+        label = f"{trial.__name__} {[a for a in args if not isinstance(a, Fixture)]}"
         print("Control:", label)
         try:
             trial(fixture, *args)
