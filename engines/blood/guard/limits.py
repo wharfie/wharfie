@@ -3,12 +3,38 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cuts import finished
 from live import (MIB, NoRequests, canonical, compose, config, evidence, frame, launch,
                   make_start, require, sha, trial, variant, wire_bytes)
-from processes import SETTING, guard_signals
+from processes import EntryAudit, SETTING, guard_signals, thread_group
+
+
+class OneWrite(EntryAudit):
+    """Observe the single output syscall, not every syscall up to forced death."""
+
+    def __init__(self, obs, expected):
+        self.obs = obs
+        self.expected = expected
+        self.at = None
+        super().__init__((1, 20), self.record)
+
+    def record(self, pid, number, args):
+        if args[0] != 1 or not self.obs.apps or thread_group(pid) != self.obs.apps[0].pid:
+            return
+        # The driver's launch audit already armed the corresponding syscall
+        # exit. Its all-thread channel records only the kernel-accepted bytes.
+        require(number == 1 and args[2] == len(self.expected) and self.at is None
+                and pid in self.obs.io_stops, "single-write")
+        self.at = time.monotonic()
+
+    def confirm(self, app, code):
+        self.obs.stopped(app, code)
+        require(self.at is not None and app.pid not in self.obs.writers, "missing-write")
+        self.obs.ordinary_output(app, self.expected)
+        return self.at
 
 
 def held_open(options, name):
@@ -24,21 +50,19 @@ def held_open(options, name):
         else:
             reply = frame(canonical(dict(protocol="wharfie.activity", protocolVersion=1,
                                          type="completed", result=None, attemptId=attempt, sequence=1)))
-        obs.expect_stdout("activity", reply)
+        output = OneWrite(obs, reply)
         effects = NoRequests(obs, t.root) if request else None
-        cmd = launch(t, start, audit=compose(files, effects, guard_signals(obs)))
+        cmd = launch(t, start, audit=compose(files, effects, output, guard_signals(obs)))
         finished(cmd, 10)
         app, = obs.apps
-        obs.check_stdout(app, -9)
+        first = output.confirm(app, -9)
         obs.check_no_reply(app, host)
-        require(obs.writes == [(len(reply), len(reply))] and not obs.helpers
-                and t.path.read_bytes() == b"alpha\n" and not t.other.exists(), "single-write")
+        require(not obs.helpers and t.path.read_bytes() == b"alpha\n" and not t.other.exists(), "effects")
         if effects:
             effects.finish()
         raw = host+reply
         facts = evidence(files.match(app, raw), raw, len(host))
         cmd.release.confirm(app, facts)
-        first = obs.first_write[app.pid]
         term, kill = (obs.signals[app.pid][sig] for sig in (15, 9))
         require(first+(0 if request else 5) <= int(facts["rejected"])/1e9 <= term < kill
                 <= obs.exit_times[app.pid] <= obs.exit_times[app.parent] <= first+(5 if request else 10)
@@ -54,24 +78,25 @@ def stalled(options, reading):
     with trial(options, name) as (t, files):
         obs = t.observer
         start = make_start(t.ids, t.path)
+        output = None
         if reading:
             (t.witness / "pause-0").touch()
-            obs.expect_stdout("activity", b"\0")
+            output = OneWrite(obs, b"\0")
         else:
             (t.witness / "observe-header").touch()
             obs.watch_input = True
             start["input"]["payload"] = "x"*850000
-        cmd = launch(t, start, audit=files)
+        cmd = launch(t, start, audit=compose(files, output))
         finished(cmd, 10)
         app, = obs.apps
         host = frame(canonical(start))
         if reading:
-            obs.check_stdout(app, -15)
+            first = output.confirm(app, -15)
             obs.check_no_reply(app, host)
+            require((t.witness / "fragments").read_bytes() == b"\x01", "stalled-fragment")
             raw = host + b"\0"
             sent = len(host)
             fd = files.match(app, raw)
-            first = obs.first_write[app.pid]
         else:
             obs.stopped(app, -15)
             obs.ordinary_output(app, b"")

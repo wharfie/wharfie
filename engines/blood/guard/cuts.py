@@ -195,6 +195,29 @@ def hold(t, start, *, helper=True, audit=None, argv=()):
     return cmd, app
 
 
+def after_entry(options):
+    with trial(options, "after-entry") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        cmd, app = hold(t, start, helper=False, audit=files)
+        raw = frame(canonical(start))
+        killed(cmd)
+        require({app.parent, app.pid} <= obs.live, "guard-survival")
+        obs.check_no_reply(app, raw, held=True)
+        os.killpg(app.group, signal.SIGKILL)
+        obs.wait(lambda: not obs.live, time.monotonic()+5, "after-entry-reap")
+        obs.stopped(app, -9)
+        obs.ordinary_output(app, b"")
+        obs.check_no_reply(app, raw)
+        journal(t, start, app, b"")
+        facts = evidence(files.match(app, raw, retained="guard-evidence"), raw, len(raw))
+        cmd.release.confirm(app, facts)
+        require(facts["status"] == 9 and facts["ended"] and facts["group"] and facts["cleaned"]
+                and not facts["eligible"] and not app.scratch.exists(), "after-entry-evidence")
+        print(f"{options.program.name} after-entry: one synced entry, owner then group killed, "
+              "only start retained, no resend", flush=True)
+
+
 def completion(options, name):
     with trial(options, name) as (t, files):
         obs = t.observer
@@ -274,6 +297,9 @@ def watchdog(options, live):
                     cmd.release.accepted/1e9+60 <= int(facts["term"])/1e9 <= times[15]
                     < int(facts["kill"])/1e9 <= times[9]
                     <= obs.exit_times[member.pid] <= cmd.release.since/1e9+65, "original-watchdog")
+        result.update(writeBracketUs=(cmd.release.accepted-cmd.release.entered)//1000+1,
+                      termAfterWriteUs=(int(facts["term"])-cmd.release.accepted)//1000,
+                      reapedFromWriteUs=(int(facts["groupAt"])-cmd.release.entered)//1000+1)
         print(name, result, "no terminal, independent group reap", flush=True)
 
 
@@ -293,6 +319,8 @@ def controls(root):
         before(observed, cut, action)
     interrupted(observed, "released", 0)
     interrupted(observed, "mid-header", 2)
+    for options in (plain, observed):
+        after_entry(options)
     capture(observed)
     capture(observed, mismatch=True)
     completion(plain, "owner-finish")
