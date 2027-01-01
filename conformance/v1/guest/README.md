@@ -50,24 +50,34 @@ mutation, including its ID, before sending.
 | `update` or `rollback`: `inspection, target` | Require that exact drain, settled work, stopped worker, released authority and verified pair. Select, activate under a new epoch and reopen only this pause. | `updated` or `rolled-back` |
 
 New writes compare the **entire** inspection against current guest facts at
-the transition. An update enables one rollback to the retained release. A
+the transition. Only the exact live owner of a busy managed drain can finish
+and release it. A stopped worker can still hold active authority, even with
+no work left (`authority-held`). Closed admission blocks takeover
+(`admission-closed`), separately from a released predecessor (`not-active`).
+An update enables one rollback to the retained release. A
 rollback consumes that option; replay cannot switch back or undo data. See
 [#187](https://github.com/wharfie/wharfie/issues/187) and
 [#132](https://github.com/wharfie/wharfie/issues/132).
 
 ## Evidence and refusal
 
-Success is `{v, replyTo, mode, current, receipt}`. `replyTo` is the lowercase
-SHA-256 hex of the exact request bytes, for correlation only. `current` is a
-fresh inspection. A mutation returns `mode: committed`; an exact duplicate
+Success is `{v, replyTo, mode, current, selectedBytes, receipt}`. `replyTo` is
+the lowercase SHA-256 hex of the exact request bytes, for correlation only.
+`current` reports the guest's current **selection** and owner. `selectedBytes`
+is `verified` on `observed` and `committed` only. `readback` and `replay`
+report `unchecked`: exact history and pending refusals survive byte drift.
+Fresh inspection and new writes still require verified selected bytes.
+A mutation returns `mode: committed`; an exact duplicate
 returns `replay` without writing. Both and `readback` return the same immutable
 `{request, outcome, epoch, selection}` at decision time. `observed` returns
 `receipt: null`. A request ID belongs to the installation across operations
 and revisions; changed intent conflicts. Historical success grants no authority.
 
 Refusal is **only** `{v, replyTo, error}` with a fixed reason from the cases
-(`replyTo: null` for oversized input). No private fences, inputs, credentials,
-paths, parser messages or raw diagnostics. A missing, oversized, ambiguous,
+(`replyTo: null` for oversized input). The judge discards peer stdout/stderr
+and rejects noise (`noisy-peer`) and unexpected exceptions (`peer-error`)
+without quoting them. No private fences, inputs, credentials, paths, parser
+messages or raw diagnostics. A missing, oversized, ambiguous,
 malformed or mismatched reply cannot settle anything. Stop. Preserve the
 request and use a separate read-only lookup. `unresolved` proves neither
 absence nor permission to resend. `interrupted-takeover` (acquired but not
@@ -77,6 +87,13 @@ write or reverse direction from silence. See the lost-reply cuts in
 [#420](https://github.com/wharfie/wharfie/issues/420).
 
 ## Limits
+
+The existing [recovery command](../../../docs/guides/remote-recovery.md)
+can finish a temporary takeover on explicit repeat and supports
+[guarded recovery during a pending drain](../../../docs/guides/remote-recovery.md#recover-a-source-killed-during-a-pending-drain).
+This proposal refuses even the exact resend at `taken` and leaves a crashed
+drain closed. Both repairs need a separate proof under
+[#498](https://github.com/wharfie/wharfie/issues/498).
 
 The [core operators](https://github.com/wharfie/wharfie/issues/484) and
 same-engine lifecycle are dependencies. This profile defines no local CLI,

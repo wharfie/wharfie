@@ -1,11 +1,12 @@
 import io
 import json
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from client import Violation, check, encode
-from peer import Guest
+from peer import Guest, Refusal
 
 
 # Synthetic public references, not portable ID vectors or real engine answers.
@@ -57,6 +58,12 @@ STEPS = [
     (PAUSE_B, CLOSED_B, decision(PAUSE_B, "paused", 8, 2)),
     (ROLLBACK, BACK, decision(ROLLBACK, "rolled-back", 9, 3)),
 ]
+TRACE = ["paused", "staged", "selected", "updated", "paused", "staged", "selected", "rolled-back"]
+STEP_END = (0, 1, 4, 5, 8)
+BUSY = dict(LIVE, unfinished=True)
+PAUSE_BUSY = dict(PAUSE_A, inspection=BUSY)
+PAUSED = dict(BUSY, admission=2, closedBy="pause-a")
+BUSY_RECEIPT = decision(PAUSE_BUSY, "paused", 7, 1)
 
 
 class Case(unittest.TestCase):
@@ -69,20 +76,42 @@ class Case(unittest.TestCase):
         self.reads += 1
         return dict(v=1, op="inspect", requestId=f"read-{self.reads}", scope=SCOPE, **selector)
 
+    def unchanged(self, request, **expected):
+        before = self.events.copy()
+        raw = check(self.peer, request, **expected)
+        self.assertEqual(self.events, before)
+        return raw
+
     def inspect(self, expected):
-        check(self.peer, self.read(selected=expected["selected"]), current=expected)
+        self.unchanged(self.read(selected=expected["selected"]), current=expected)
+
+    def history(self, command, current, receipt):
+        self.unchanged(self.read(lookup=command), mode="readback", current=current, receipt=receipt)
+        self.unchanged(command, mode="replay", current=current, receipt=receipt)
 
     def through(self, count):
         self.reset()
         self.inspect(LIVE)
-        for command, after, receipt in STEPS[:count]:
+        for step, (command, after, receipt) in enumerate(STEPS[:count], 1):
             check(self.peer, command, mode="committed", receipt=receipt, current=after)
+            self.assertEqual(self.events, TRACE[:STEP_END[step]])
             self.inspect(after)
 
+    def pause_busy(self):
+        self.reset(unfinished=True)
+        self.inspect(BUSY)
+        check(self.peer, PAUSE_BUSY, mode="committed", current=PAUSED, receipt=BUSY_RECEIPT)
+        self.assertEqual(self.events, ["paused"])
+
     def refuse(self, request, reason):
-        before = list(self.events)
-        check(self.peer, request, error=reason)
+        return self.unchanged(request, error=reason)
+
+    def blocked_event(self, event, reason, current):
+        before = self.events.copy()
+        with self.assertRaisesRegex(Refusal, "^" + reason + "$"):
+            event()
         self.assertEqual(self.events, before)
+        self.inspect(current)
 
     def violation(self, send, command, reason, **expect):
         once = Mock(side_effect=send)
@@ -99,9 +128,11 @@ class Positive(Case):
         other = Guest(scope, [(release, b"other")], self.events.append, worker="stopped")
         seen = dict(DEAD, scope=scope, selected=release)
         check(other, dict(self.read(selected=release), scope=scope), current=seen)
+        self.assertEqual(self.events, [])
         command = dict(TAKE, inspection=seen)
         check(other, command, mode="committed", current=dict(RELEASED, scope=scope, selected=release),
               receipt=dict(TAKEN, request=command))
+        self.assertEqual(self.events, ["taken", "released"])
         self.refuse(self.read(lookup=command), "wrong-scope")
         self.refuse(self.read(lookup=TAKE), "unresolved")
         self.inspect(DEAD)
@@ -117,35 +148,35 @@ class Positive(Case):
                          inspection=RELEASED), "not-active")
         self.peer.start_resident()
         fresh = dict(LIVE, authority=authority("resident-9", 9, 14))
-        check(self.peer, TAKE, mode="replay", current=fresh, receipt=TAKEN)
+        self.history(TAKE, fresh, TAKEN)
         self.inspect(fresh)
         self.assertEqual(self.events, ["taken", "released"])
 
     def test_drain_update_rollback_and_historical_readback(self):
         self.through(4)
         for command, _, receipt in STEPS:
-            check(self.peer, self.read(lookup=command), mode="readback", current=BACK, receipt=receipt)
-            check(self.peer, command, mode="replay", current=BACK, receipt=receipt)
+            self.history(command, BACK, receipt)
         self.inspect(BACK)
-        self.assertEqual(self.events, ["paused", "staged", "selected", "updated",
-                                       "paused", "staged", "selected", "rolled-back"])
+        self.assertEqual(self.events, TRACE)
 
     def test_busy_pause_is_not_quiescence(self):
-        self.reset(unfinished=True)
-        busy = dict(LIVE, unfinished=True)
-        self.inspect(busy)
-        pause = dict(PAUSE_A, inspection=busy)
-        paused = dict(busy, admission=2, closedBy="pause-a")
-        receipt = decision(pause, "paused", 7, 1)
-        check(self.peer, pause, mode="committed", current=paused, receipt=receipt)
-        self.refuse(dict(UPDATE, inspection=paused), "unfinished")
-        self.inspect(paused)
-        self.peer.finish_work()
-        check(self.peer, self.read(lookup=pause), mode="readback", current=CLOSED_A, receipt=receipt)
+        self.pause_busy()
+        self.refuse(dict(UPDATE, inspection=PAUSED), "unfinished")
+        self.inspect(PAUSED)
+        self.peer.finish_work(PAUSE_BUSY)
+        self.assertEqual(self.events, ["paused", "finished"])
+        self.history(PAUSE_BUSY, CLOSED_A, BUSY_RECEIPT)
         check(self.peer, UPDATE, mode="committed", current=LIVE_B, receipt=STEPS[1][2])
 
 
 class Refusals(Case):
+    def test_foreign_outer_lookup_cannot_read_a_local_receipt(self):
+        self.through(2)
+        for key in SCOPE:
+            foreign = {**SCOPE, key: "blood" if key == "engine" else "other"}
+            self.refuse(dict(self.read(lookup=UPDATE), scope=foreign), "wrong-scope")
+        self.history(UPDATE, LIVE_B, STEPS[1][2])
+
     def test_wrong_scope_selection_and_bytes(self):
         self.reset(worker="stopped")
         for key in SCOPE:
@@ -177,7 +208,84 @@ class Refusals(Case):
             seen = dict(DEAD, worker=worker)
             self.inspect(seen)
             self.refuse(dict(TAKE, inspection=seen), "live-or-unknown-owner")
+            self.inspect(seen)
         self.assertEqual(self.events, [])
+
+    def test_predecessor_successor_and_request_id_boundaries(self):
+        self.reset(worker="stopped")
+        auth = DEAD["authority"]
+        for invalid in ("", "x" * 33, 7, True, None):
+            for key in ("coordinatorId", "authorityRef"):
+                seen = dict(DEAD, authority={**auth, key: invalid})
+                self.refuse(dict(TAKE, inspection=seen), "stale-inspection")
+            self.refuse(dict(TAKE, requestId=invalid), "invalid-request")
+            self.refuse(dict(TAKE, coordinatorId=invalid), "invalid-request")
+        for invalid in (auth["coordinatorId"], "recovery-", "recovery-A", "recovery-" + "a" * 24):
+            self.refuse(dict(TAKE, coordinatorId=invalid), "invalid-request")
+        self.inspect(DEAD)
+        owner = "recovery-" + "a" * 23
+        command = dict(TAKE, requestId="x" * 32, coordinatorId=owner)
+        after = dict(RELEASED, authority=authority(owner, 8, 13, "released"))
+        check(self.peer, command, mode="committed", current=after, receipt=dict(TAKEN, request=command))
+
+    def test_finish_requires_the_busy_drain_and_its_exact_live_owner(self):
+        self.pause_busy()
+        stale = dict(BUSY, authority=authority("other", 7, 11))
+        for wrong in (dict(PAUSE_BUSY, requestId="other"), dict(PAUSE_BUSY, inspection=stale)):
+            self.blocked_event(lambda: self.peer.finish_work(wrong), "wrong-drain", PAUSED)
+        with patch.dict(self.peer.installed, a1=b"drift"):
+            with self.assertRaisesRegex(Refusal, "^changed-bytes$"):
+                self.peer.finish_work(PAUSE_BUSY)
+            self.assertEqual(self.events, ["paused"])
+        self.inspect(PAUSED)
+        self.peer.finish_work(PAUSE_BUSY)
+        self.blocked_event(lambda: self.peer.finish_work(PAUSE_BUSY), "not-draining", CLOSED_A)
+
+    def test_late_completion_cannot_release_a_pending_or_new_successor(self):
+        stopped = dict(BUSY, worker="stopped")
+        command = dict(TAKE, inspection=stopped)
+        self.reset(worker="stopped", unfinished=True)
+        self.inspect(stopped)
+        self.peer.cut = "taken"
+        self.violation(self.peer, command, "lost-reply")
+        self.assertEqual(self.events, ["taken"])
+        pending = dict(stopped, authority=authority("recovery-1", 8, 12),
+                       pending=dict(requestId="replace", phase="taken"))
+        self.blocked_event(lambda: self.peer.finish_work(PAUSE_BUSY), "transition-pending", pending)
+        self.blocked_event(self.peer.start_resident, "transition-pending", pending)
+        self.refuse(command, "interrupted-takeover")
+        self.inspect(pending)
+
+        self.reset(worker="stopped", unfinished=True)
+        check(self.peer, command, mode="committed", current=dict(RELEASED, unfinished=True),
+              receipt=dict(TAKEN, request=command))
+        self.peer.start_resident()
+        fresh = dict(BUSY, authority=authority("resident-9", 9, 14))
+        self.blocked_event(lambda: self.peer.finish_work(PAUSE_BUSY), "wrong-drain", fresh)
+        pause = dict(PAUSE_BUSY, inspection=fresh)
+        paused = dict(fresh, admission=2, closedBy="pause-a")
+        check(self.peer, pause, mode="committed", current=paused, receipt=decision(pause, "paused", 9, 1))
+        self.blocked_event(lambda: self.peer.finish_work(PAUSE_BUSY), "wrong-drain", paused)
+
+    def test_stopped_drain_before_and_after_completion_still_holds_authority(self):
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                self.pause_busy()
+                if finished:
+                    self.peer.cut = "finished"
+                    with self.assertRaises(ConnectionError):
+                        self.peer.finish_work(PAUSE_BUSY)
+                    self.assertEqual(self.events, ["paused", "finished"])
+                else:
+                    self.peer.worker = "stopped"
+                    self.assertEqual(self.events, ["paused"])
+                stopped = dict(PAUSED, worker="stopped", unfinished=not finished)
+                self.inspect(stopped)
+                self.blocked_event(lambda: self.peer.finish_work(PAUSE_BUSY), "not-draining", stopped)
+                self.blocked_event(self.peer.start_resident, "not-released", stopped)
+                self.refuse(dict(TAKE, inspection=stopped), "admission-closed")
+                self.refuse(dict(UPDATE, inspection=stopped), "authority-held" if finished else "unfinished")
+                self.inspect(stopped)
 
     def test_switch_requires_exact_managed_drain_and_verified_slot(self):
         self.through(0)
@@ -198,10 +306,21 @@ class Refusals(Case):
         self.refuse(dict(ROLLBACK, op="update"), "wrong-drain")
         self.peer.worker = "live"
         self.refuse(dict(ROLLBACK, inspection=dict(CLOSED_B, worker="live")), "live-or-unknown-owner")
+        self.inspect(dict(CLOSED_B, worker="live"))
         self.peer.worker = "stopped"
         self.peer.installed["a1"] = b"changed"
         self.refuse(ROLLBACK, "changed-bytes")
         self.inspect(CLOSED_B)
+
+    def test_update_drain_pins_artifact_even_within_one_revision(self):
+        self.through(2)
+        pause = dict(PAUSE_B, direction="update")
+        check(self.peer, pause, mode="committed", current=CLOSED_B, receipt=decision(pause, "paused", 8, 2))
+        command = mutation("update", "back", CLOSED_B, target=A)
+        self.refuse(dict(command, target=OTHER_A), "wrong-drain")
+        self.inspect(CLOSED_B)
+        check(self.peer, command, mode="committed", current=dict(BACK, rollbackEnabled=True),
+              receipt=decision(command, "updated", 9, 3))
 
     def test_changed_request_and_stale_owner_cannot_reverse_a_switch(self):
         self.through(4)
@@ -214,42 +333,57 @@ class Refusals(Case):
         self.inspect(BACK)
 
     def test_silence_before_write_and_after_takeover_including_failed_readback(self):
-        for cut, reason in (("before", "unresolved"), ("taken", "interrupted-takeover"),
-                            ("committed", None)):
+        for cut, events in (("before", []), ("taken", ["taken"]), ("committed", ["taken", "released"])):
             with self.subTest(cut=cut):
                 self.reset(worker="stopped")
                 self.inspect(DEAD)
                 self.peer.cut = cut
                 send = (lambda _: None) if cut == "before" else self.peer
                 self.violation(send, TAKE, "lost-reply")
+                self.assertEqual(self.events, events)
                 self.violation(Mock(side_effect=ConnectionError(PRIVATE)),
                                self.read(lookup=TAKE), "lost-reply")
-                if reason:
-                    self.refuse(self.read(lookup=TAKE), reason)
+                self.assertEqual(self.events, events)
+                if cut == "before":
+                    self.refuse(self.read(lookup=TAKE), "unresolved")
+                    self.blocked_event(self.peer.start_resident, "not-released", DEAD)
+                elif cut == "taken":
                     partial = dict(DEAD, authority=authority("recovery-1", 8, 12),
                                    pending=dict(requestId="replace", phase="taken"))
-                    self.inspect(DEAD if cut == "before" else partial)
-                    if cut == "taken":
-                        self.refuse(dict(TAKE, requestId="new", inspection=partial), "transition-pending")
-                    self.assertEqual(self.events, [] if cut == "before" else ["taken"])
+                    self.refuse(self.read(lookup=TAKE), "interrupted-takeover")
+                    self.refuse(TAKE, "interrupted-takeover")
+                    self.refuse(dict(TAKE, requestId="new", inspection=partial), "transition-pending")
+                    self.blocked_event(self.peer.start_resident, "transition-pending", partial)
+                    with patch.dict(self.peer.installed, a1=b"drift"):
+                        self.refuse(self.read(selected=A), "changed-bytes")
+                        self.refuse(self.read(lookup=TAKE), "interrupted-takeover")
+                        self.refuse(TAKE, "interrupted-takeover")
+                    self.inspect(partial)
                 else:
-                    check(self.peer, self.read(lookup=TAKE), mode="readback",
-                          current=RELEASED, receipt=TAKEN)
-                    check(self.peer, TAKE, mode="replay", current=RELEASED, receipt=TAKEN)
-                    self.assertEqual(self.events, ["taken", "released"])
+                    with patch.dict(self.peer.installed, a1=b"drift"):
+                        self.history(TAKE, RELEASED, TAKEN)
+                        self.refuse(self.read(selected=A), "changed-bytes")
+                        self.refuse(dict(TAKE, requestId="new", inspection=RELEASED), "changed-bytes")
+                    self.history(TAKE, RELEASED, TAKEN)
+                    self.inspect(RELEASED)
 
     def test_interrupted_switch_blocks_both_directions_and_lost_commit_is_readable(self):
         for index in (1, 3):
             command, after, receipt = STEPS[index]
             before = command["inspection"]
-            for cut in ("staged", "selected", "committed"):
+            for offset, cut in enumerate(("staged", "selected", "committed"), 1):
                 with self.subTest(op=command["op"], cut=cut):
                     self.through(index)
                     self.peer.cut = cut
                     self.violation(self.peer, command, "lost-reply")
+                    self.assertEqual(self.events, TRACE[:STEP_END[index] + offset])
                     if cut == "committed":
-                        check(self.peer, self.read(lookup=command), mode="readback",
-                              current=after, receipt=receipt)
+                        with patch.dict(self.peer.installed, {after["selected"]["artifactId"]: b"drift"}):
+                            self.history(command, after, receipt)
+                            self.refuse(self.read(selected=after["selected"]), "changed-bytes")
+                            self.refuse(mutation("drain", "fresh", after, direction="update",
+                                                 target=before["selected"]), "changed-bytes")
+                        self.history(command, after, receipt)
                         self.inspect(after)
                         continue
                     pending = dict(before, pending=dict(requestId=command["requestId"], phase=cut))
@@ -258,18 +392,22 @@ class Refusals(Case):
                                        rollbackEnabled=False, selection=after["selection"])
                     self.refuse(self.read(lookup=command), "interrupted-switch")
                     self.refuse(command, "interrupted-switch")
-                    for op in ("update", "rollback"):
-                        self.refuse(mutation(op, "another", pending, target=B), "transition-pending")
+                    for op, target in (("update", B), ("rollback", A)):
+                        self.refuse(mutation(op, "another-" + op, pending, target=target), "transition-pending")
+                    self.blocked_event(self.peer.start_resident, "transition-pending", pending)
+                    with patch.dict(self.peer.installed, {pending["selected"]["artifactId"]: b"drift"}):
+                        self.refuse(self.read(selected=pending["selected"]), "changed-bytes")
+                        self.refuse(self.read(lookup=command), "interrupted-switch")
+                        self.refuse(command, "interrupted-switch")
                     self.inspect(pending)
 
     def test_lost_drain_receipt_keeps_admission_closed(self):
         self.through(0)
         self.peer.cut = "committed"
         self.violation(self.peer, PAUSE_A, "lost-reply")
-        check(self.peer, self.read(lookup=PAUSE_A), mode="readback",
-              current=CLOSED_A, receipt=STEPS[0][2])
-        self.inspect(CLOSED_A)
         self.assertEqual(self.events, ["paused"])
+        self.history(PAUSE_A, CLOSED_A, STEPS[0][2])
+        self.blocked_event(self.peer.start_resident, "not-released", CLOSED_A)
 
     def test_strict_bounded_requests_and_non_echoing_refusals(self):
         self.reset(worker="stopped")
@@ -282,7 +420,7 @@ class Refusals(Case):
         self.refuse(raw.ljust(4097), "oversize-request")
         read = encode(self.read(selected=A))
         for size in (4095, 4096):
-            check(self.peer, read.ljust(size), current=DEAD)
+            self.unchanged(read.ljust(size), current=DEAD)
         self.inspect(DEAD)
         self.assertEqual(self.events, [])
 
@@ -291,18 +429,37 @@ class Mutants(Case):
     def test_live_owner_cannot_get_a_success_or_a_blanket_refusal(self):
         self.reset()
         command = dict(TAKE, inspection=LIVE)
-        refusal = json.loads(self.peer(encode(command)))
-        success = dict(v=1, replyTo=refusal["replyTo"], mode="committed",
+        refusal = json.loads(self.refuse(command, "live-or-unknown-owner"))
+        self.inspect(LIVE)
+        success = dict(v=1, replyTo=refusal["replyTo"], mode="committed", selectedBytes="verified",
                        current=RELEASED, receipt=dict(TAKEN, request=command))
         self.violation(lambda _: encode(success), command, "missing-refusal", error="live-or-unknown-owner")
         self.violation(lambda _: encode(dict(refusal, error="invalid-request")), command,
                        "wrong-error", error="live-or-unknown-owner")
+        self.violation(lambda _: encode(dict(refusal, stderr=PRIVATE)), command,
+                       "unexpected-fields", error="live-or-unknown-owner")
+
+    def test_unexpected_errors_and_noisy_peers_are_redacted(self):
+        self.reset()
+        read = self.read(selected=A)
+
+        def noisy(data, channel):
+            print(PRIVATE, file=getattr(sys, channel))
+            return self.peer(data)
+
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.violation(Mock(side_effect=ValueError(PRIVATE)), read, "peer-error")
+            for channel in ("stdout", "stderr"):
+                self.violation(lambda data: noisy(data, channel), read, "noisy-peer", current=LIVE)
+        self.assertFalse(output.tell(), "peer diagnostics escaped")
+        self.inspect(LIVE)
 
     def test_redaction_malformed_ambiguous_and_unbound_replies(self):
         self.reset(worker="stopped")
-        raw = self.peer(encode(TAKE))
-        good = json.loads(raw)
         expect = dict(mode="committed", current=RELEASED, receipt=TAKEN)
+        raw = check(self.peer, TAKE, **expect)
+        good = json.loads(raw)
         for size in (4095, 4096):
             check(lambda _: raw.ljust(size), TAKE, **expect)
         mutants = [
@@ -313,6 +470,7 @@ class Mutants(Case):
             (encode(dict(good, error="refused")), "ambiguous-reply"),
             (encode(dict(good, replyTo="other")), "unbound-reply"),
             (encode(dict(good, mode="replay")), "wrong-mode"),
+            (encode(dict(good, selectedBytes="unchecked")), "wrong-selectedBytes"),
             (encode(dict(good, receipt=dict(TAKEN, request=dict(TAKE, requestId="foreign")))), "wrong-receipt"),
             (encode(dict(good, receipt=dict(TAKEN, epoch=9))), "wrong-receipt"),
             (encode(dict(good, current=DEAD)), "wrong-current"),
@@ -324,7 +482,7 @@ class Mutants(Case):
             for data, reason in mutants:
                 with self.subTest(reason=reason):
                     self.violation(lambda _: data, TAKE, reason, **expect)
-        self.assertEqual(output.getvalue(), "")
+        self.assertFalse(output.tell(), "peer diagnostics escaped")
         self.assertEqual(self.events, ["taken", "released"])
 
 

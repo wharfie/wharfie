@@ -2,10 +2,24 @@
 
 import hashlib
 import json
+from contextlib import redirect_stderr, redirect_stdout
 
 
 class Violation(AssertionError):
     pass
+
+
+class Diagnostics:
+    """Detect output from the in-process peer without retaining its contents."""
+
+    noisy = False
+
+    def write(self, text):
+        self.noisy |= bool(text)
+        return len(text)
+
+    def flush(self):
+        pass
 
 
 def encode(value):
@@ -29,10 +43,19 @@ def check(send, request, *, mode="observed", current=None, receipt=None, error=N
         data = encode(request)
         if len(data) > 4096:
             raise Violation("oversize-request")
-    try:
-        raw = send(data)
-    except OSError:
-        raise Violation("lost-reply") from None
+    sink = Diagnostics()
+    failure = None
+    with redirect_stdout(sink), redirect_stderr(sink):
+        try:
+            raw = send(data)
+        except OSError:
+            failure = "lost-reply"
+        except Exception:
+            failure = "peer-error"
+    if sink.noisy:
+        raise Violation("noisy-peer")
+    if failure:
+        raise Violation(failure)
     if raw is None or raw == b"":
         raise Violation("lost-reply")
     if type(raw) is not bytes or len(raw) > 4096:
@@ -51,10 +74,12 @@ def check(send, request, *, mode="observed", current=None, receipt=None, error=N
         raise Violation("ambiguous-reply")
     if error and "error" not in reply:
         raise Violation("missing-refusal")
+    evidence = "unchecked" if mode in ("readback", "replay") else "verified"
     expected = ({"error": error} if error else
-                {"mode": mode, "receipt": receipt, "current": current})
+                {"mode": mode, "receipt": receipt, "current": current, "selectedBytes": evidence})
     if set(reply) != {"v", "replyTo"} | expected.keys():
         raise Violation("unexpected-fields")
     for key, value in expected.items():
         if encode(reply[key]) != encode(value):
             raise Violation("wrong-" + key)
+    return raw

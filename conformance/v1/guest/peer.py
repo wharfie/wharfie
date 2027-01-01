@@ -61,7 +61,8 @@ class Guest:
             except (ValueError, RecursionError):
                 raise Refusal("invalid-request") from None
             mode, receipt = self._handle(request)
-            reply.update(mode=mode, receipt=receipt, current=dict(self.state, worker=self.worker))
+            reply.update(mode=mode, receipt=receipt, current=dict(self.state, worker=self.worker),
+                         selectedBytes="verified" if mode in ("observed", "committed") else "unchecked")
         except Refusal as exc:
             reply["error"] = exc.args[0]
         data = json.dumps(reply, separators=(",", ":")).encode()
@@ -98,9 +99,8 @@ class Guest:
         seen = request["inspection"]
         require(type(seen) is dict and type(seen.get("authority")) is dict)
         require(seen.get("scope") == state["scope"], "wrong-scope")
-        self._verify(state["selected"])
 
-        # A retained decision is history, even after another release or owner wins.
+        # History belongs to this installation even if selected bytes have drifted.
         if key in self.receipts:
             receipt = self.receipts[key]
             require(same(request, receipt["request"]), "request-conflict")
@@ -110,6 +110,7 @@ class Guest:
             raise Refusal("interrupted-takeover" if op == "takeover" else "interrupted-switch")
         require(not reading, "unresolved")
         require(not self.pending, "transition-pending")
+        self._verify(state["selected"])
         require(seen.get("selected") == state["selected"], "wrong-selection")
         require(seen["authority"].get("epoch") == state["authority"]["epoch"], "stale-epoch")
         require(same(seen, dict(state, worker=self.worker)), "stale-inspection")
@@ -141,7 +142,8 @@ class Guest:
             require(all(r["request"].get("coordinatorId") != successor
                         for r in self.receipts.values()), "reused-session")
             require(self.worker == "stopped", "live-or-unknown-owner")
-            require(authority["status"] == "active" and state["closedBy"] is None, "not-active")
+            require(authority["status"] == "active", "not-active")
+            require(state["closedBy"] is None, "admission-closed")
             self._acquire(successor)
             self._interruptible(request, "taken")
             self._release()
@@ -171,13 +173,14 @@ class Guest:
                 and drain["epoch"] == authority["epoch"]
                 and source["authority"]["authorityRef"] == authority["authorityRef"], "wrong-drain")
         require(not state["unfinished"], "unfinished")
-        require(self.worker == "stopped" and authority["status"] == "released", "live-or-unknown-owner")
+        require(self.worker == "stopped", "live-or-unknown-owner")
+        require(authority["status"] == "released", "authority-held")
         self._interruptible(request, "staged")
         state.update(selected=target, retained=state["selected"],
                      selection=state["selection"] + 1, rollbackEnabled=False)
         self._interruptible(request, "selected")
         state.update(admission=state["admission"] + 1, closedBy=None, rollbackEnabled=op == "update")
-        self.start_resident()
+        self._activate()
         return "updated" if op == "update" else "rolled-back"
 
     def _acquire(self, owner):
@@ -191,13 +194,31 @@ class Guest:
         auth.update(status="released", version=auth["version"] + 1)
         self.worker = "stopped"
 
+    def _activate(self):
+        self._acquire(f'resident-{self.state["authority"]["epoch"] + 1}')
+        self.worker = "live"
+
     # Guest-local fixture events, never controller operations.
-    def finish_work(self):
+    def finish_work(self, pause):
+        require(not self.pending, "transition-pending")
+        drain = self.receipts.get(self.state["closedBy"])
+        require(drain and drain["outcome"] == "paused" and same(pause, drain["request"]), "wrong-drain")
+        source = drain["request"]["inspection"]
+        # Only the close may have changed since this busy owner accepted the drain.
+        expected = dict(source, closedBy=pause["requestId"], admission=source["admission"] + 1)
+        require(self.worker == "live" and self.state["unfinished"]
+                and same(expected, dict(self.state, worker=self.worker)), "not-draining")
+        self._verify(self.state["selected"])
         self.state["unfinished"] = False
+        self.witness("finished")
+        if self.cut == "finished":
+            self.worker = "stopped"
+            raise ConnectionError
         self._release()
 
     def start_resident(self):
-        auth = self.state["authority"]
-        require(auth["status"] == "released" and self.state["closedBy"] is None, "not-released")
-        self._acquire(f'resident-{auth["epoch"] + 1}')
-        self.worker = "live"
+        require(not self.pending, "transition-pending")
+        require(self.worker == "stopped" and self.state["authority"]["status"] == "released"
+                and self.state["closedBy"] is None, "not-released")
+        self._verify(self.state["selected"])
+        self._activate()
