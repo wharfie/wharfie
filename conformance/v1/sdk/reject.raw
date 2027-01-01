@@ -1,0 +1,9 @@
+NaN
+Infinity
+-Infinity
+-0.000e+2
+-9007199254740992
+1e-324
+1e21
+{"nested":[{"a":1,"\u0061":2}]}
+{"unclosed":

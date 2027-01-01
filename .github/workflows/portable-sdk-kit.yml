@@ -1,0 +1,65 @@
+name: Portable SDK kit
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [dual/485-sdk-kit, master]
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-kit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          echo "Candidate: $CANDIDATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          python3 -ISB conformance/v1/sdk/kit.py digest | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Exercise process peers on Linux glibc x64
+        shell: bash
+        run: |
+          python3 -ISB conformance/v1/sdk/kit.py self-test \
+            --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" | tee "$RUNNER_TEMP/sdk-results"
+          grep -Fx 'ok 191 cases; 107 mutants' "$RUNNER_TEMP/sdk-results"
+          test "$(grep -c '^reject ' "$RUNNER_TEMP/sdk-results")" = 107
+          test "$(grep -c '^accept pad-' "$RUNNER_TEMP/sdk-results")" = 2
+          sed 's/^/    /' "$RUNNER_TEMP/sdk-results" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the public two-file command, locks and glibc interpreters
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+          GOPROXY: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          go version | tee -a "$GITHUB_STEP_SUMMARY"
+          src=conformance/v1/sdk/native
+          for role in compiler handler; do
+            mkdir "$RUNNER_TEMP/src-$role"
+            cp "$src/json.go" "$src/$role/"*.go "$RUNNER_TEMP/src-$role/"
+          done
+          go build -trimpath -o "$RUNNER_TEMP/compiler" \
+            -ldflags='-linkmode=external -extldflags=-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2' \
+            "$RUNNER_TEMP"/src-compiler/*.go
+          go build -trimpath -o "$RUNNER_TEMP/handler" \
+            -ldflags='-linkmode=external -extldflags=-Wl,--dynamic-linker=/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2' \
+            "$RUNNER_TEMP"/src-handler/*.go
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/static-compiler" "$RUNNER_TEMP"/src-compiler/*.go
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/static-handler" "$RUNNER_TEMP"/src-handler/*.go
+          python3 -ISB conformance/v1/sdk/external.py "$RUNNER_TEMP/compiler" \
+            "$RUNNER_TEMP/handler" "$RUNNER_TEMP/sdk-results" \
+            "$RUNNER_TEMP/static-compiler" "$RUNNER_TEMP/static-handler" | tee "$RUNNER_TEMP/external-results"
+          test "$(grep -Fxc 'ok 191 cases; 0 mutants' "$RUNNER_TEMP/external-results")" = 2
+          test "$(grep -c '^accept-static ' "$RUNNER_TEMP/external-results")" = 2
+          test "$(grep -c '^accept-loader ' "$RUNNER_TEMP/external-results")" = 2
+          test "$(grep -c '^reject-external ' "$RUNNER_TEMP/external-results")" = 9
+          sed 's/^/    /' "$RUNNER_TEMP/external-results" >> "$GITHUB_STEP_SUMMARY"
