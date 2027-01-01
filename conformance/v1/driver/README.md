@@ -145,9 +145,15 @@ accepted pipe write to the same start. Check the queue at held cuts and
 require EOF after shutdown. Even draining a duplicate before the final
 check cannot undo its write. Decoder, identity and verifier commands must read
 the complete supplied bytes and then EOF, even for a refusal. Inherited
-Linux syscall-entry filters cover the worker and descendants; incomplete
-stops or lost continuations fail the exercise. Resolver checks use each
-stopped caller's own working directory or directory fd.
+Linux syscall-entry filters cover the worker and descendants. A sibling's
+`exit_group` or a `SIGKILL` can end a stopped thread before the observer
+can read its seccomp entry or resume it. On `ESRCH` at a reported stop,
+leave the task outstanding under the original watchdog. Require a kernel
+exit event followed by terminal wait status (a fatal `SIGKILL` wait can
+arrive directly). Any intervening activity fails. Never resume an unread
+entry or infer a syscall result from death. Missing writer observations
+and required returns still fail. Resolver checks use each stopped
+caller's own working directory or directory fd.
 The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.
 The controlled clock cannot advance the monotonic watchdog.
