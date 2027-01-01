@@ -6,7 +6,7 @@ priv fn hit(selected: str, name: str) needs { std.sys.Stdio } fails { std.sys.Io
     if selected == name { std.sys.Stdio.write_out("+")? }
 }
 
-priv fn run(test: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio } fails { std.sys.IoError } {
     let app = stage.load() ?? return 6
     let settings = guard.settings() ?? return 2
     let root = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? return 6
@@ -16,30 +16,30 @@ priv fn run(test: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio } fail
     std.sys.Stdio.write_out("ready\n")?
     let h = guard.prepare(app, spool, settings) ?? return 7
     defer { let _ = guard.cleanup(mut h) }
-    hit(test, "prepared")?
-    if test == "abort" { return 12 }
+    hit(trial, "prepared")?
+    if trial == "abort" { return 12 }
     try {
         guard.check(h)?
-        hit(test, "claimed")?
-        hit(test, "started")?
+        hit(trial, "claimed")?
+        hit(trial, "started")?
         guard.bind(mut h, start)?
-        hit(test, "bound")?
-        let armed = test == "released" || test == "mid-header" || test == "withhold-exit"
-        if armed { guard.arm(mut h, test)? }
+        hit(trial, "bound")?
+        let armed = trial == "released" || trial == "mid-header" || trial == "withhold-exit"
+        if armed { guard.arm(mut h, trial)? }
         if !guard.release(mut h) || guard.release(mut h) { return 13 }
         if armed {
             if !guard.await_cut(h) { return 14 }
-            hit(test, test)?
+            hit(trial, trial)?
         }
         let report = guard.collect(mut h)
         let r = report.owner
         std.sys.Stdio.write_out("${r.status} ${r.adopted} ${r.killed} ${r.signalled} ${r.complete} ${r.timely} ${r.secondary} ${r.fallback} ${r.extra}\n")?
         if report.verified is .None { return 10 }
-        if test == "capture" {
+        if trial == "capture" {
             let copy = guard.capture(mut h)?
             if !(try guard.capture(mut h)).is_err() { return 15 }
             std.sys.Stdio.write_out("${copy.len()} ${codec.sha256_hex(copy)}\n")?
-            hit(test, "capture")?
+            hit(trial, "capture")?
         }
         0u8
     } catch {

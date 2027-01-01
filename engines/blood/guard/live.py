@@ -13,10 +13,9 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from verify import frame, make_start
-from contract import (MIB, SCHEDULES, canonical, decoded, fingerprint, measured,
-                      require, sha)
+from contract import MIB, SCHEDULES, canonical, decoded, fingerprint, require, sha
 from oracle import wire_bytes
-from processes import (NoRequests, compose, guard_signals, until)
+from processes import EntryAudit, NoRequests, compose, sample
 from schedules import Transcripts
 from trial import Trial, build
 from wire import pressure, variant
@@ -67,8 +66,48 @@ def guard_image(t, pid):
         os.close(fd)
 
 
+class Release(EntryAudit):
+    """Observe the actual one-shot pipe, independently of application fork."""
+
+    def __init__(self, t, instrumented):
+        self.obs = t.observer
+        self.size = 9 if instrumented else 8
+        self.guard = self.pipe = self.entered = self.accepted = None
+        super().__init__((1,), self.write)
+
+    def write(self, pid, number, args):
+        obs = self.obs
+        owner = obs.commands.get(obs.caller(pid))
+        if not owner:
+            return
+        fd, addr, n = args[:3]
+        if obs.parents.get(pid) == owner.proc.pid and fd == 9 and n == 1 and sample(pid, addr, 1) == b"R":
+            require(self.guard is None and owner.ack is not None and not obs.apps, "single-ready")
+            self.guard = pid
+            self.pipe = os.readlink(f"/proc/{pid}/fd/8")
+            require(self.pipe.startswith("pipe:"), "release-pipe")
+        if pid != owner.proc.pid or not self.pipe or os.readlink(f"/proc/{pid}/fd/{fd}") != self.pipe:
+            return
+        self.entered = time.monotonic_ns()
+        require(n == self.size and self.accepted is None and not obs.apps and pid not in obs.io_stops,
+                "single-release")
+        self.since = int.from_bytes(sample(pid, addr, 8))
+        require(owner.ack*1e9 <= self.since <= self.entered, "release-time")
+
+        def accepted(count):
+            require(count == self.size, "release-count")
+            self.accepted = time.monotonic_ns()
+
+        obs.io_stops[pid] = accepted
+
+    def confirm(self, app, facts):
+        require(self.accepted and self.guard == app.parent and self.entered <= self.obs.releases[app.pid]*1e9
+                and facts["released"] == self.since, "release-origin")
+
+
 def launch(t, start, *, audit=None, offer=False, argv=()):
     obs = t.observer
+    release = Release(t, bool(argv))
 
     def fork(owner):
         guard_image(t, obs.guards[owner.proc.pid])
@@ -81,7 +120,8 @@ def launch(t, start, *, audit=None, offer=False, argv=()):
     obs.check_start = fork
     obs.dispatch = dispatch
     keys = [t.key("capture-before-cleanup", 2, start["attemptId"])] if offer else []
-    cmd = t.command("worker", argv=list(argv), data=canonical(start), audit=audit, offer=keys)
+    cmd = t.command("worker", argv=list(argv), data=canonical(start), audit=compose(audit, release), offer=keys)
+    cmd.release = release
     cmd.on_receipt = lambda c: require(c.out.startswith(b"ready\n"), "probe-start")
     return cmd
 
@@ -161,6 +201,7 @@ def wire(options, name):
         raw = journal(t, start, app, expected)
         fd = files.match(app, raw)
         facts = evidence(fd, raw, len(raw)-len(expected))
+        cmd.release.confirm(app, facts)
         require(os.fstat(fd).st_nlink == 0 and facts["pid"] == app.pid and
                 facts["status"] == exit_code << 8 and facts["group"] and facts["ended"]
                 and facts["cleaned"] and facts["eligible"] == (not malformed), "exit-bindings")
