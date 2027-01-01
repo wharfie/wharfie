@@ -62,6 +62,7 @@ class Report(unittest.TestCase):
         self.assertEqual(self.lines(sample(180, 200, 220, 1000))[:-1], [
             'transitions 20 from 2026-12-28T01:25:00Z to 2026-12-28T03:03:20Z',
             'overlapping 4 of 20 (20%)',
+            'not overlapping: 16 already finished, 0 pending only after the successor',
             'median remaining_s 210.0 (overlapping only)',
             'sum remaining_s 1600 (elapsed, never cost)',
             'largest gap_s between new_created and new_start 5',
@@ -77,7 +78,19 @@ class Report(unittest.TestCase):
             with self.subTest(left=left):
                 lines = self.lines(sample(*left))
                 self.assertTrue(lines[1].startswith(f'overlapping {overlapping} of 20 '), lines[1])
-                self.assertTrue(lines[5].startswith(f'decision {decision} '), lines[5])
+                self.assertTrue(lines[6].startswith(f'decision {decision} '), lines[6])
+
+    def test_counts_an_old_run_that_became_pending_late_as_not_overlapping(self):
+        # `old_start` of the first row is 6,005 seconds into the synthetic day.
+        for new_start, overlapping, late, decision in ((6005, 4, 0, 'go'), (6004, 3, 1, 'hold')):
+            rows = sample(*(900,) * 4)
+            rows[0]['new_start'] = at(new_start)
+            with self.subTest(new_start=new_start):
+                lines = self.lines(rows)
+                self.assertEqual(lines[1:3], [
+                    f'overlapping {overlapping} of 20 ({5 * overlapping}%)',
+                    f'not overlapping: 16 already finished, {late} pending only after the successor'])
+                self.assertTrue(lines[6].startswith(f'decision {decision} '), lines[6])
 
     def test_requires_proof_before_cancellation_even_for_go(self):
         for rows in (sample(), sample(*(900,) * 20)):
@@ -93,7 +106,7 @@ class Report(unittest.TestCase):
                 {'new_rwx': 'https://cloud.rwx.com/wharfie/runs/' + 'a' * 32}, {'old_end': ''},
                 {'old_end': '2026-02-30T00:00:00Z'}, {'old_created': '2026-12-28 01:00:00Z'},
                 {'new_created': '2026-12-28T03:03:20+00:00'}, {'new_start': '2026-12-28T3:03:25Z'},
-                {'old_end': at(0)}, {'new_start': at(0)}, {'old_created': first['new_created']}):
+                {'old_end': at(0)}, {'old_created': first['new_created']}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, '^row 1: '):
                 superseded.check([{**first, **change}, *sample()[1:]])
 

@@ -57,8 +57,7 @@ def check(rows):
             if not valid(field, value):
                 raise ValueError(f'row {number}: invalid {field} {value!r}')
         # Validated UTC strings of one fixed width sort in time order.
-        if (row['old_created'] >= row['new_created'] or row['old_start'] > row['old_end']
-                or row['old_start'] > row['new_start']):
+        if row['old_created'] >= row['new_created'] or row['old_start'] > row['old_end']:
             raise ValueError(f'row {number}: impossible order of events')
         if number > 1 and row['new_created'] > rows[number - 2]['new_created']:
             raise ValueError(f'row {number}: expected the newest first by new_created')
@@ -79,10 +78,14 @@ def report(rows):
     check(rows)
     left = [overlap.seconds(row['new_start'], row['old_end']) for row in rows
             if row['old_start'] <= row['new_start'] < row['old_end']]
+    # Statuses can arrive out of order. Count such a row as not overlapping, but show it.
+    late = sum(row['old_start'] > row['new_start'] for row in rows)
     median = statistics.median(left) if left else None
     go = 100 * len(left) >= MIN_PERCENT * len(rows) and median >= MIN_MEDIAN
     print(f"transitions {len(rows)} from {rows[-1]['new_created']} to {rows[0]['new_created']}")
     print(f'overlapping {len(left)} of {len(rows)} ({100 * len(left) // len(rows)}%)')
+    print(f'not overlapping: {len(rows) - len(left) - late} already finished,'
+          f' {late} pending only after the successor')
     print('median remaining_s', median, '(overlapping only)')
     print('sum remaining_s', sum(left), '(elapsed, never cost)')
     print('largest gap_s between new_created and new_start',

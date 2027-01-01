@@ -108,6 +108,8 @@ How often is an old head's RWX run still going when its successor's starts,
 and for how long? This measures it without cancelling anything. No result is
 recorded here yet; the rows above are separate evidence and do not answer it.
 
+Set `ROWS` to the CSV's path:
+
 ```sh
 python3 scripts/ci-superseded.py --input "$ROWS"      # offline report
 python3 -I -B -S scripts/test_ci_superseded.py -v     # offline, synthetic rows
@@ -134,20 +136,21 @@ it must.
 Fix the window first, then take its latest 20 transitions, whether or not
 they overlap. Fix or recollect refused input; never swap in another
 transition. The report refuses any other count, malformed values, an ID
-shared by two heads, a PR whose rows do not join up and impossible event
-order, including a successor whose RWX run was pending before its
-predecessor's. It cannot see an omitted PR, or an omitted transition before
-or after the ones listed for a PR.
+shared by two heads, a PR whose rows do not join up, and a head created or an
+RWX run ended out of order. It cannot see an omitted PR, or an omitted
+transition before or after the ones listed for a PR.
 
 The collector also refuses incomplete listings, a head without exactly one
 RWX run, an unclear PR and a PR whose earlier head may predate the window.
 Its tests use synthetic responses, not GitHub.
 
 A row overlaps when `old_start <= new_start < old_end`. The share is out of
-all 20, including runs that had finished. The median and sum of
-`old_end - new_start` cover overlapping rows only. The decision is **go** at
-20% or more overlapping **and** a median of at least 180 seconds, otherwise
-**hold**. Go means a prototype is worth proposing, not that it may cancel.
+all 20, including runs that had finished. An old run that became pending only
+after its successor stays in the 20 as not overlapping, and the report shows
+how many there were. The median and sum of `old_end - new_start` cover
+overlapping rows only. The decision is **go** at 20% or more overlapping
+**and** a median of at least 180 seconds, otherwise **hold**. Go means a
+prototype is worth proposing, not that it may cancel.
 
 Limits:
 
