@@ -223,7 +223,7 @@ def observe():
 
 def arm():
     global clock, cuts, control
-    if FAULT in ("ignore-arm", "slow-cleanup"):
+    if FAULT in ("ignore-arm", "slow-cleanup", "release-copy", "release-reused-fence"):
         return
     if "WHARFIE_TEST_CONTROL_FD" in os.environ:
         channel = socket.socket(fileno=int(os.environ.pop("WHARFIE_TEST_CONTROL_FD")))
@@ -307,6 +307,8 @@ def load():
     path = root / "peer"
     if path.exists():
         db = json.loads(path.read_bytes())
+        if FAULT == "stored-effect":
+            db.pop("undisclosed", None)
         if db["store"]["engine"] != spec["engine"] or db["store"]["revisionId"] != revision:
             fail(5, "WRONG_STORE")
         return db
@@ -320,11 +322,12 @@ def writer():
         fcntl.flock(directory, fcntl.LOCK_EX)
         data = load()
         yield data
-        with (root / "next").open("wb") as output:
+        target = root / (secrets.token_hex(12) if FAULT == "unique-transactions" else "next")
+        with target.open("wb") as output:
             output.write(encode(data))
             output.flush()
             os.fsync(output.fileno())
-        os.replace(root / "next", root / "peer")
+        os.replace(target, root / "peer")
         os.fsync(directory)
     finally:
         os.close(directory)
@@ -446,6 +449,8 @@ def start(args):
             ready(db, 0, value)
             barrier("admission-before-commit", run, 1)
     barrier("admission-committed", run, 1)
+    if replay and run["head"] == 8 and FAULT == "replay-file":
+        (root / "stray").write_bytes(b"replay")
     emit("start", name=name, workflowId="check", scope=run["scope"],
          replayed=False if FAULT == "forged-replay" else replay,
          current=run["cursor"]["current"])
@@ -613,6 +618,17 @@ def guard():
                     sys.exit(1)
             finally:
                 child.stdin.close()
+        if FAULT == "early-stale":
+            time.sleep(.25)  # Keep the original supervisor visibly alive.
+        if FAULT != "drop-exit":
+            facts = dict(leaderExitCode=0, stdoutEnded=True, groupExited=True)
+            with (root / "positive.exit").open("xb") as receipt:
+                receipt.write(encode(facts))
+                receipt.flush()
+                os.fsync(receipt.fileno())
+        if FAULT == "early-abandon":
+            with writer() as db:
+                abandon(db, 0)
         if FAULT == "drop-evidence":
             evidence.unlink()
 
@@ -673,7 +689,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         pipe.close()
         guard_process.wait(timeout=5)
         fail(6, fault or "INTEGRITY")
-    token = "ab"*32 if FAULT == "reuse-verify-fence" and i == 2 else secrets.token_hex(32)
+    reuse = FAULT in ("reuse-verify-fence", "release-reused-fence")
+    token = "ab"*32 if reuse and i == 2 else secrets.token_hex(32)
     with writer() as db:
         run = owner(db, epoch)
         if firing is not None:
@@ -752,6 +769,10 @@ def perform(epoch, session, i, firing=None, poll=None):
     withhold = bool(cuts and cuts[0]["boundary"] == "withhold-exit")
     if withhold:
         barrier("withhold-exit", run, epoch, aid)
+    if FAULT == "early-stale":
+        while (Path(os.environ[setting]) / "hold-entry").exists():
+            time.sleep(.002)
+        owner(load(), epoch)
     failed = guard_process.wait(timeout=66) != 0
     path = root / "positive.frames"
     try:
@@ -768,9 +789,13 @@ def perform(epoch, session, i, firing=None, poll=None):
     except (KeyError, ValueError):
         failed = True
     if failed or withhold:
+        if FAULT == "early-abandon":
+            return
         with writer() as db:
             owner(db, epoch)
             abandon(db, i)
+            if FAULT == "stored-effect":
+                db["undisclosed"] = [dict(effectId="effect-1", state="pending")]
         return
     head = run["head"]
     inject = barrier("reporter-ready", run, epoch, aid)
@@ -824,6 +849,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         if timer:
             with path.open("rb") as source:
                 raw = source.read(2097161)
+            if FAULT == "release-copy":
+                (root / "diagnostic").write_bytes(raw)
             if FAULT == "short-capture":
                 raw = raw[:-1]
             barrier("capture-before-cleanup", run, epoch, aid, raw)
@@ -831,6 +858,7 @@ def perform(epoch, session, i, firing=None, poll=None):
         if FAULT != "uncleaned":
             if FAULT == "slow-cleanup" and timer:
                 time.sleep(.65)
+            path.with_suffix(".exit").unlink(missing_ok=True)
             path.unlink()
     if timer:
         barrier("wait-committed", run, epoch, aid)
@@ -1067,6 +1095,8 @@ def main():
             epoch = int(args[2])
             with writer() as db:
                 if db["authority"]["epoch"] != epoch or db["authority"]["state"] != "ACTIVE":
+                    if FAULT == "signal-on-refusal":
+                        os.kill(os.getpid(), signal.SIGCONT)
                     fail(4, "STALE_EPOCH")
                 db["authority"]["state"] = "DRAINING"
             while load()["authority"] != dict(epoch=epoch, state="IDLE", sessionDigest=None):

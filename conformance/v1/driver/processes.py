@@ -295,12 +295,15 @@ class NoRequests(EntryAudit):
 
     WRITES = (1, 18, 20, 44, 46, 77, 296, 307, 328)
 
-    def __init__(self, observer, root):
-        self.observer = observer
-        self.root = str(root) + "/"
-        self.store = set()
+    def __init__(self, trial):
+        from private_facts import store_targets
+        self.trial = trial
+        self.observer = trial.observer
+        self.root = str(trial.root) + "/"
+        self.store = {self.root + name for name in store_targets(trial.build.schema)}
         self.pairs = {}
-        self.transcript = None
+        self.guards = {}
+        self.transactions = {}
         self.created = set()
         super().__init__((*self.WRITES, 2, 9, 40, 41, 42, 53, 56, 57, 58, 76, 85, 206, 257,
                           275, 276, 278, 326, 425, 426, 427, 435, 437), self.observe)
@@ -339,13 +342,6 @@ class NoRequests(EntryAudit):
             if not (args[2] & 2 and args[3] & 1) or args[3] & 32:
                 return
         if not obs.apps:
-            # Learn store write destinations during acquisition/claim/start,
-            # never from an open alone. Runtime service lookups may precede exec.
-            if number in self.WRITES or number == 9:
-                fd = args[4 if number == 9 else 0]
-                name = os.readlink(f"/proc/{pid}/fd/{fd}")
-                if name.startswith(self.root) and thread_group(pid) == obs.caller(pid):
-                    self.store.add(name)
             return
 
         app, = obs.apps
@@ -373,10 +369,13 @@ class NoRequests(EntryAudit):
                 if not flags & (os.O_CREAT | os.O_TRUNC):
                     return
             name = lookup(pid, number, args)
-            if thread_group(pid) == app.parent and name.startswith(self.root):
+            leader = thread_group(pid)
+            if leader == obs.caller(pid) and name in self.store:
+                return
+            if leader in (app.parent, obs.caller(pid)) and name.startswith(self.root):
                 self.created.add(name)
             else:
-                require(name in self.store, "effect-private-file")
+                raise Violation("effect-private-file")
             return
         require(number in self.WRITES or number == 9, "unobserved-effect-io")
         fd = args[4 if number == 9 else 0]
@@ -394,21 +393,42 @@ class NoRequests(EntryAudit):
                 return  # checked byte-for-byte through EOF
             require(self.internal(pid, name, app), "effect-external-request")
             return
-        if leader == app.parent and name.startswith(self.root):
-            # Pin even a transient which the supervisor unlinks immediately.
-            if self.transcript is None:
-                self.transcript = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-                obs.retained.append(self.transcript)
-            require(os.path.samestat(os.stat(path), os.fstat(self.transcript)), "effect-private-file")
-            self.created.discard(name)
-        else:
-            require(name in self.store, "effect-private-file")
+        if leader == obs.caller(pid) and name in self.store:
+            return
+        require(leader in (app.parent, obs.caller(pid)) and name.startswith(self.root), "effect-private-file")
+        # Keep a descriptor even if a sender renames or unlinks immediately.
+        # Check bytes after supervision, independently of the exported rows.
+        records = self.guards if leader == app.parent else self.transactions
+        info = os.stat(path)
+        key = info.st_dev, info.st_ino
+        require(stat.S_ISREG(info.st_mode), "effect-private-file")
+        if key not in records:
+            require(len(records) < 8, "effect-private-file")
+            fd = records[key] = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            obs.retained.append(fd)
+            require(os.path.samestat(info, os.fstat(fd)), "effect-private-file")
+        self.created.discard(name)
 
-    def finish(self):
+    def check(self, snapshot):
+        from private_facts import check_store, exit_record
         require(not self.created, "effect-private-file")
-        if self.transcript is not None:
-            wire = (self.observer.witness / "wire").read_bytes()
-            require(os.pread(self.transcript, len(wire)+1, 0) == wire, "effect-private-file")
+        wire = (self.observer.witness / "wire").read_bytes()
+        transcript = receipt = 0
+        for fd in self.guards.values():
+            data = os.pread(fd, max(len(wire), 4096)+1, 0)
+            if data == wire:
+                transcript += 1
+            else:
+                require(exit_record(data), "effect-private-file")
+                receipt += 1
+        require(transcript == 1 and receipt <= 1, "effect-private-file")
+        check_store(self.trial, snapshot, guard_files=self.guards)
+        # The peer writes a fresh atomic snapshot for abandonment and for
+        # release. The inodes need not share the previous writer's pathname.
+        for fd in self.transactions.values():
+            require(self.trial.build.schema == "peer-1", "effect-private-file")
+            same(decoded(os.pread(fd, 16*1024*1024+1, 0)), snapshot, "effect-record")
+        self.transactions.clear()
 
 
 SIGNAL_CALLS = (62, 200, 234, 424)
