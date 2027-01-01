@@ -12,7 +12,7 @@ import stat
 
 import blood_facts
 from contract import MIB, VERIFICATION, Violation, canonical, decoded, frames, require, same, sha
-from publication import BLOOD, Publication
+from publication import BLOOD, RUST_VERSION, Publication, rust_admission
 from trial import contents
 
 
@@ -196,7 +196,7 @@ def blood_store(t, snapshot, capture, guard_files, rule):
 
 
 def rust_records(path, snapshot, raw, rule):
-    """Closed Rust schema 102. Even a new, unexported table fails this cut."""
+    """Closed Rust schema 103. Even a new, unexported table fails this cut."""
     waiting = raw is not None
     drained = int(snapshot["authority"]["state"] == "IDLE")
     counts = dict(destination=0, runs=1, authority=1, events=4, pending=int(waiting),
@@ -205,13 +205,15 @@ def rust_records(path, snapshot, raw, rule):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        require(db.execute("PRAGMA user_version").fetchone() == (102,), rule)
+        require(db.execute("PRAGMA user_version").fetchone() == (RUST_VERSION,), rule)
         tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         require(tables == counts.keys(), rule)
         for table, count in counts.items():
             require(db.execute(f"SELECT count(*) FROM {table}").fetchone() == (count,), rule)
         records = list(db.execute("SELECT event,private,transcript FROM events ORDER BY seq"))
         same([decoded(row[0].encode()) for row in records], snapshot["runs"][0]["events"], rule)
+        digest = rust_admission(records[0][1], snapshot["store"], rule)
+        same(digest, snapshot["runs"][0]["receipt"]["admissionSessionDigest"], rule)
         require([row[2] for row in records] == [b"", b"", b"", raw or b""], rule)
         last = decoded(records[-1][1].encode())
         if waiting:

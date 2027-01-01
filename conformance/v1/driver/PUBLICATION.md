@@ -41,7 +41,7 @@ paths, sessions and private bytes can differ.
 | Schema | Physical checks at publication and READY |
 | --- | --- |
 | `peer-1` (synthetic) | One `peer` JSON image. Check the entire empty binding or independently fold the one admitted run and compare it to the observed snapshot. Allow the commit's atomic replacement. |
-| [`rust-portable-1` at 471e49d0](https://github.com/wharfie/wharfie/blob/471e49d0dbcd9f6e420b42185901ce70970d736f/sdk/rust/resident/src/ledger/portable/root.rs) | `portable-rust/` contains `binding`, `ledger` and an empty `attempts/`. Check the ready seal, recomputed catalog digest, sole identity row and IDLE authority at epoch 0 or 1. |
+| [`rust-portable-1` at 2f658c48](https://github.com/wharfie/wharfie/blob/2f658c48b7cebcd1e6fcb10815fb0bae5258570e/sdk/rust/resident/src/ledger/portable/root.rs) | `portable-rust/` contains `binding`, `ledger` and an empty `attempts/`. Require private user version 103, the ready seal, recomputed catalog digest, sole identity row and IDLE authority at epoch 0 or 1. At admission check the private decision nonce independently of the session. |
 | [`blood.m1.3` at d2faf42b](https://github.com/wharfie/wharfie/blob/d2faf42bcd7ab88e29724852843a675140f4bc32/engines/blood/transitions/lib/profile.blood) | One 0600 `blood.sqlite3`. Publication has 29 × 8192-byte pages, application ID 1464222257, user version 3 and just the READY binding. Admission may grow the database and installs IDLE 1. |
 
 For both native versions check the rollback-format header, application

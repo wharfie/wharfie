@@ -281,11 +281,11 @@ def sqlite_example(t):
         db.execute("PRAGMA auto_vacuum=NONE")
         db.executescript("""
             PRAGMA application_id=1464881744;
-            PRAGMA user_version=102;
+            PRAGMA user_version=103;
             CREATE TABLE binding(slot,identity);
             CREATE TABLE authority(slot,revision,epoch,mode,owner,session);
             CREATE TABLE runs(name PRIMARY KEY);
-            CREATE TABLE events(name,seq,epoch,event,PRIMARY KEY(name,seq));
+            CREATE TABLE events(name,seq,epoch,event,private,PRIMARY KEY(name,seq));
         """)
         for name in ("destination", "pending", "deliveries", "writers", "cancellations",
                      "drain_requests", "worker_releases", "projections"):
@@ -360,11 +360,31 @@ def admit_example(t, path):
                 db.execute(f"INSERT INTO {name} VALUES(?)", (t.ids.name,))
             db.execute("UPDATE authority SET epoch=1")
             event = canonical(dict(type="ADMITTED", body=body)).decode()
-            db.execute("INSERT INTO events VALUES(?,1,1,?)", (t.ids.name, event))
+            private = dict(action="Admit", store=t.history.store, session="a"*32, nonce="b"*32)
+            db.execute("INSERT INTO events VALUES(?,1,1,?,?)", (t.ids.name, event, json_text(private)))
         db.commit()
 
 
 class NativeMembership(unittest.TestCase):
+    def test_rust_admission_requires_its_own_identity(self):
+        with peer(options) as cfg:
+            cfg.schema = "rust-portable-1"
+            with fresh(cfg, "root-01", "after-publication") as t:
+                path = sqlite_example(t)
+                admit_example(t, path)
+                Publication(t).measure(ready=True)
+                for sql in ("PRAGMA user_version=102",
+                            "UPDATE events SET private=json_remove(private,'$.nonce')",
+                            "UPDATE events SET private=json_set(private,'$.nonce',1)",
+                            "UPDATE events SET private=json_set(private,'$.nonce',json_extract(private,'$.session'))"):
+                    saved = path.read_bytes()
+                    with self.subTest(sql=sql), closing(sqlite3.connect(path)) as db:
+                        db.execute(sql)
+                        db.commit()
+                        with self.assertRaisesRegex(Violation, "^publication-membership$"):
+                            Publication(t).measure(ready=True)
+                    path.write_bytes(saved)
+
     def test_matching_publication_then_in_place_admission(self):
         for blood in (True, False):
             with self.subTest(blood=blood), peer(options, combined=blood) as cfg:
