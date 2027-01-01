@@ -86,7 +86,10 @@ infer the scheme from a prefix.
   ordinal `stage.activate(w, index)` gives `step_id`, `continuation` and
   `target`: the timer for positive `delay_ms`, otherwise the invocation
   with `activity_id`. `stage.attempt(a, generation)` accepts only activities
-  and positive safe integer generations. A physical ID is not a fence.
+  and positive safe integer generations. It checks both projections against
+  the original private continuation and invocation IDs. Editing a label,
+  copying the other activity or disguising a timer gives `INTEGRITY`.
+  A physical ID is not a fence.
 - `stage.select_input(w, index, input, outputs)` selects one entire value.
   Supply the **verified**, rehashed output prefix in ordinal order as
   `Vec<codec.Value>`. [#496](https://github.com/wharfie/wharfie/issues/496)
@@ -129,7 +132,17 @@ python3 -I engines/blood/stage/checks.py "$root/probe" conformance/v1
 
 The [external checks](checks.py) pin the exact raw inputs and compare all
 13 byte/digest/ID triples for the anchor, six changed chains and signing
-control. Three compact arrays decode successfully and expand to canonical
+control. The `blood-stage-locks` artifact retains the exact `source`,
+`dependencies`, `runtime` and `loader` JSON files and `descriptor.json`
+under `ordinary/` and `omitted-reread/`. Hash each file as stored without
+adding a newline. Check the four digests against `descriptor.inputs` and
+the descriptor digest against the run log. The action records the commit
+and attempt outside these target-free inputs.
+
+For each offline verb the probe accepts JSON whitespace inside the
+declared body and rejects it after the frame. Short headers, wrong
+lengths, empty bodies and extra frames must exit 2 with both streams
+empty. Three compact arrays decode successfully and expand to canonical
 bodies of 1,048,575, 1,048,576 and 1,048,577 bytes. Only the last reply
 must be refused, with empty output. This exercises the reply limit even
 when the request fits. Each wrong link is checked in isolation on synthetic and real
