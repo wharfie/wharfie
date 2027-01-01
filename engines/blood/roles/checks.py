@@ -1,6 +1,7 @@
 """Independent Linux role checks. Only this external consumer imports the judge."""
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
+from ctypes import c_int
 import errno
 import fcntl
 from multiprocessing import get_context
@@ -233,6 +234,12 @@ def hold_stop(obs, task):
     obs.proceed = hold
 
 
+def read_source(pid, register):
+    # ptrace reports a full argument register. Linux read(2) uses only
+    # the low 32 bits for the descriptor, including on the final EOF read.
+    return os.readlink(f"/proc/{pid}/fd/{c_int(register).value}")
+
+
 class ExecPause(EntryAudit):
     """Hold execveat, then let exactly one observer run across exec."""
 
@@ -263,7 +270,7 @@ class ExecPause(EntryAudit):
                     hold_stop(self.obs, pid)
                 return written
             if (number == 0 and pid in self.obs.commands and self.published and args[2] == 8
-                    and os.readlink(f"/proc/{pid}/fd/{args[0]}") == self.pipe):
+                    and read_source(pid, args[0]) == self.pipe):
                 def read_back(size):
                     require(size == 8 and sample(pid, args[1], size) == self.record and
                             self.clock in self.obs.parked, "live-stamp")
@@ -564,7 +571,7 @@ def abrupt_death(build, after):
                 if args[0] == 2 and args[2] == 1 and sample(pid, args[1], 1) == b"G":
                     ack = os.readlink(f"/proc/{pid}/fd/0")
             if (number == 0 and pid in obs.commands and ack and args[2] == 1 and
-                    os.readlink(f"/proc/{pid}/fd/{args[0]}") == ack):
+                    read_source(pid, args[0]) == ack):
                 def status(size):
                     nonlocal eof
                     require(size <= 0, "unexpected-failure-byte")
@@ -601,9 +608,10 @@ def setup_boundary(build, late):
         leader = clock = ack = stamp = None
         empty, eof, signals = set(), {}, {}
         published, consumed, removed = [], [], []
+        wide_fd = False
 
         def check(pid, number, args):
-            nonlocal leader, clock, ack, stamp
+            nonlocal leader, clock, ack, stamp, wide_fd
             if number == 322:
                 require(leader is None, "setup-exec-count")
                 leader = pid
@@ -618,7 +626,8 @@ def setup_boundary(build, late):
                 return gate
             if (number == 0 and clock and args[2] in (1, 8) and
                     (pid == clock or pid in obs.commands)):
-                source = os.readlink(f"/proc/{pid}/fd/{args[0]}")
+                source = read_source(pid, args[0])
+                wide_fd |= args[0] > 0xffffffff
                 if source == ack:
                     def status(size):
                         if pid not in empty:
@@ -695,7 +704,7 @@ def setup_boundary(build, late):
             require(app.pid == leader and app.argv[1:] == [path] and not signals, "setup-handler")
             evidence = dict(late=late, forkToExecMs=int((app.at-fork)*1000),
                             firstEofMs=int((eof[first]-fork)*1000), stampWriteMs=int((written-fork)*1000),
-                            stampReadMs=int((seen-fork)*1000), accepted=True)
+                            stampReadMs=int((seen-fork)*1000), readFdHighBits=wide_fd, accepted=True)
         require(removed == [parent] and not scratch.exists(), "setup-cleanup")
         return evidence
 
