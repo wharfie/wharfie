@@ -1,0 +1,98 @@
+{
+  "kind": "wharfie.sdk.example",
+  "exampleVersion": 1,
+  "contract": {
+    "appId": "sdk-example",
+    "capabilities": [
+      "cancel",
+      "deadline",
+      "linear",
+      "logs",
+      "signal",
+      "timer",
+      "unsafe-activity"
+    ],
+    "processVersion": 1,
+    "protocolVersion": 1,
+    "roles": { "cli": "handler", "mapper": "handler", "activity": "handler" },
+    "settings": ["WHARFIE_SETTING_WITNESS"],
+    "activities": [
+      "burst",
+      "canonical",
+      "echo",
+      "fail",
+      "note",
+      "pause",
+      "write"
+    ],
+    "workflows": {
+      "flow": {
+        "steps": [
+          {
+            "id": "first",
+            "kind": "activity",
+            "activity": "echo",
+            "input": { "kind": "workflow-input" }
+          },
+          {
+            "id": "copy",
+            "kind": "activity",
+            "activity": "echo",
+            "input": { "kind": "step-output", "step": "first" }
+          },
+          { "id": "wait", "kind": "timer", "delayMs": 2000 },
+          {
+            "id": "clock",
+            "kind": "activity",
+            "activity": "echo",
+            "input": { "kind": "step-output", "step": "wait" }
+          },
+          { "id": "approved", "kind": "signal" },
+          {
+            "id": "review",
+            "kind": "activity",
+            "activity": "note",
+            "input": { "kind": "step-output", "step": "approved" }
+          },
+          {
+            "id": "done",
+            "kind": "activity",
+            "activity": "echo",
+            "input": { "kind": "literal", "value": ["ready", null] }
+          }
+        ]
+      },
+      "failure": {
+        "steps": [
+          {
+            "id": "stop",
+            "kind": "activity",
+            "activity": "fail",
+            "input": { "kind": "literal", "value": null }
+          }
+        ]
+      },
+      "interrupt": {
+        "steps": [
+          {
+            "id": "pause",
+            "kind": "activity",
+            "activity": "pause",
+            "input": { "kind": "workflow-input" },
+            "timeoutMs": 1500
+          }
+        ]
+      },
+      "publish": {
+        "steps": [
+          {
+            "id": "append",
+            "kind": "activity",
+            "activity": "write",
+            "input": { "kind": "literal", "value": "post" }
+          }
+        ]
+      }
+    }
+  }
+}
