@@ -36,9 +36,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
     } else if args[0] == "domain" || args[0] == "prefix" {
         // Pass a decoded label, including embedded NUL, without going through argv.
         if value is .String(label) {
-            let domain = if args[0] == "domain" { label } else { "test" }
-            let prefix = if args[0] == "prefix" { label } else { "wft" }
-            let _ = codec.identity(domain, prefix, .Null) ?? return 4
+            if args[0] == "domain" {
+                let _ = codec.identity(label, "wft", .Null) ?? return 4
+            } else {
+                let _ = codec.identity("test", label, .Null) ?? return 4
+            }
             return 0
         }
         return 1
