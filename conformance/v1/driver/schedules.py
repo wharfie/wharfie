@@ -4,7 +4,7 @@ import signal
 import time
 
 from boundaries import consent
-from contract import (MANIFEST, VERIFICATION, WATCHDOG, frames, measured,
+from contract import (MANIFEST, VERIFICATION, WATCHDOG, canonical, frames, measured,
                       packed, require, same, sha)
 from processes import Command, until, wall
 from trial import HISTORY, NEGATIVE, sync_dir
@@ -223,7 +223,7 @@ def verdict(code, raw, err, identity, digest, original, assertion):
     match = dict(**common, status="VERIFIED", terminal={"type": "completed", "result": original})
     mismatch = dict(**common, status="REJECTED", reason="foreign-attempt")
     # A broken transport, false digest, or generic refusal isn't a caught mutant.
-    require(replies[0] in (match, mismatch), "verifier-shape")
+    require(canonical(replies[0]) in (canonical(match), canonical(mismatch)), "verifier-shape")
     same(replies[0], match if assertion == "evidence-match" else mismatch, assertion)
 
 

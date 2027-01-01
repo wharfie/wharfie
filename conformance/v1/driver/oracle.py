@@ -6,11 +6,13 @@ import unicodedata
 from contract import (CALLER, MIB, STEPS, canonical, coordinates, decoded,
                       fingerprint, frames, integer, require, same, sha)
 
+PROBE_ERROR = dict(code="probe", name="Probe", message="failed", details={})
+
 
 def current(status, index):
     invocation = {"READY": "RUNNABLE", "WAITING": None,
                   "STARTED": "RUNNING", "CLAIMED": "RUNNING"}.get(status, status)
-    run = {"COMPLETED": "COMPLETED", "UNCERTAIN": "BLOCKED"}.get(status, "RUNNING")
+    run = {"COMPLETED": "COMPLETED", "FAILED": "FAILED", "UNCERTAIN": "BLOCKED"}.get(status, "RUNNING")
     return dict(status=status, runStatus=run, invocationStatus=invocation, **coordinates(index))
 
 
@@ -67,6 +69,8 @@ class History:
         self.admission = None
         self.schedule = None
         self.eligible = None
+        self.variant = None
+        self.live_failure = False
 
     def check(self, snapshot, authority, history, epochs):
         ids = self.ids
@@ -132,6 +136,17 @@ class History:
                 if index == 2:
                     require(observed >= timer["firedAtUnixMs"], "dispatch-order")
                     require(self.eligible is None or observed == self.eligible, "dispatch-clock")
+            elif kind == "FAILED":
+                require(status == "STARTED" and epoch == attempts[-1]["epoch"] and
+                        self.variant in ("failed", "protocol-failed") and index == 0, "failed-outcome")
+                status = attempts[-1]["status"] = invocations[-1]["status"] = "FAILED"
+                body = dict(invocationId=ids.inv[0], attemptId=attempts[-1]["attemptId"],
+                            type=self.variant, error=PROBE_ERROR)
+                reply = dict(protocol="wharfie.activity", protocolVersion=1, sequence=1,
+                             attemptId=body["attemptId"], type=self.variant, error=PROBE_ERROR)
+                attempts[-1]["settlement"] = dict(startDigest=attempts[-1]["startDigest"],
+                    framesDigest=sha(canonical([reply])), terminalDigest=sha(canonical(reply)),
+                    leaderExitCode=0, stdoutEnded=True, reporterStopped=True, groupExited=True)
             elif kind == "COMPLETED":
                 require(status == "STARTED" and epoch == attempts[-1]["epoch"], "one-outcome")
                 attempts[-1]["status"] = invocations[-1]["status"] = "COMPLETED"
@@ -169,7 +184,7 @@ class History:
                 status, index = "READY", 2
             else:
                 require(kind == "ABANDONED" and status in ("STARTED", "CLAIMED")
-                        and epoch > attempts[-1]["epoch"], "abandon")
+                        and epoch == attempts[-1]["epoch"] + int(not self.live_failure), "abandon")
                 begun = status == "STARTED"
                 body = dict(invocationId=ids.inv[index], attemptId=attempts[-1]["attemptId"],
                             started=begun)
@@ -180,7 +195,7 @@ class History:
                              epoch=epoch, **coordinates(acted), body=body), "event")
 
         work = []
-        if status not in ("COMPLETED", "UNCERTAIN"):
+        if status not in ("COMPLETED", "FAILED", "UNCERTAIN"):
             if status == "WAITING":
                 kind, target, due = "TIMER", ids.timer, timer["dueAtUnixMs"]
             elif status == "READY":
@@ -216,6 +231,8 @@ class History:
         terminal = None
         if self.current["status"] == "COMPLETED":
             terminal = dict(type="completed", result=self.verified)
+        elif self.current["status"] == "FAILED":
+            terminal = dict(type=self.variant, error=PROBE_ERROR)
         return document("output", scope=self.ids.scope, authority="none", authoritative=False,
                         disclosure="application-sensitive-unredacted", integrity={"verified": True},
                         snapshot=dict(runKind="workflow", status=self.current["runStatus"],
@@ -245,6 +262,10 @@ class History:
         starts = [event for event in self.prefix if event["type"] == "STARTED"]
         apps = observer.apps
         inits = rows("init")
+        helpers = rows("helpers")
+        same(helpers, [dict(attemptId=ids.attempt(0), pid=h.pid, pgid=h.group)
+                       for h in observer.helpers], "helper-observation")
+        require(journal("helper-ready") == b"\x01" * len(helpers), "helper-synced")
         if interruption in ("started", "released", "mid-header"):
             require(len(indices) == len(starts) and len(starts) > 0, "interrupted-start")
             indices, starts = indices[:-1], starts[:-1]
@@ -252,17 +273,24 @@ class History:
                 require(len(apps) == len(starts) + 1, "interrupted-release")
                 last, apps = apps[-1], apps[:-1]
                 require(last.pid in observer.exits and last.parent in observer.exits, "guard-exit")
-                observer.stopped(last, observer.exits[last.pid])
+                observer.stopped(last, -9)
                 if len(inits) == len(starts) + 1:
                     same(inits.pop(), dict(pid=last.pid), "interrupted-init")
             killed = False
-        if interruption == "guard-finished":
+        if interruption in ("guard-finished", "wire"):
             killed = False
         require(len(indices) == len(entries) == len(apps) == len(starts), "entry-bijection")
         same(inits, [{"pid": app.pid} for app in apps], "initializer")
         require(journal("synced") == b"\x01" * len(indices), "entry-sync")
         raw = journal("wire", 4 * (MIB + 4))
-        traffic = list(frames(raw))
+        if interruption == "wire" and self.live_failure:
+            offset = 4 + int.from_bytes(raw[:4])
+            traffic = list(frames(raw[:offset]))
+            require(len(traffic) == 1, "invalid-start")
+            self.check_fault(raw[offset:])
+            traffic.append(None)
+        else:
+            traffic = list(frames(raw))
         require(len(traffic) == 2 * len(indices) - int(held or killed), "wire-count")
         for n, (app, index, row) in enumerate(zip(apps, indices, starts)):
             attempt = row["body"]["attemptId"]
@@ -280,9 +308,37 @@ class History:
             if held:
                 require(app.pid in observer.live and app.parent in observer.live, "live-guard")
             else:
-                observer.stopped(app, -9 if killed else 0)
+                observer.stopped(app, -9 if killed else int(self.variant == "bad-exit"))
+                if interruption == "wire" and self.live_failure:
+                    continue
+                if self.variant in ("failed", "protocol-failed"):
+                    same(traffic[n*2+1], dict(**common, type=self.variant, sequence=1,
+                                              error=PROBE_ERROR), "physical-failure")
+                    continue
                 if not killed:
                     result = self.original if index == 0 else self.verified
                     same(traffic[n*2+1], dict(**common, type="completed", sequence=1,
                                              result=result), "physical-terminal")
         return raw
+
+    def check_fault(self, raw):
+        """A missing or unrelated fault is never evidence of a good rejection."""
+        mode = self.variant
+        fixed = {"zero-length": b"\0"*4, "oversize": b"\0\x10\0\x01",
+                 "short-header": b"\0\0", "short-body": b"\0\0\0\x02{",
+                 "bad-value": b"\0\0\0\x01{"}
+        if mode in fixed:
+            require(raw == fixed[mode], "fault-bytes")
+            return
+        reply = dict(protocol="wharfie.activity", protocolVersion=1, attemptId=self.ids.attempt(0),
+                     type="completed", sequence=1, result=self.original)
+        mutations = {"extra-key": dict(unknown=True), "wrong-version": dict(protocolVersion=2),
+                     "wrong-attempt": dict(attemptId="different"), "effect": dict(type="effect"),
+                     "sequence-gap": dict(sequence=2)}
+        expected = [{**reply, **mutations.get(mode, {})}]
+        if mode == "two-terminals":
+            expected.append(dict(reply, sequence=2))
+        if mode == "trailing-byte":
+            require(raw.endswith(b"\0"), "trailing-byte")
+            raw = raw[:-1]
+        same(list(frames(raw)), expected, "fault-traffic")

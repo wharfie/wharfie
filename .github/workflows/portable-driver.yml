@@ -12,7 +12,7 @@ permissions:
 jobs:
   witness:
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       GOTOOLCHAIN: local
@@ -34,13 +34,13 @@ jobs:
         if: hashFiles('conformance/v1/trials.json') == ''
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: 914fa4f046a4aee3fcd494a76c8947d82292f58a
+          ref: 9446d7a37c611bdd174e8efd54cb01d0179f1e0d
           path: contract-input
           persist-credentials: false
       - name: Assert the separate draft input
         if: hashFiles('conformance/v1/trials.json') == ''
         run: |
-          test "$(git -C contract-input rev-parse HEAD)" = 914fa4f046a4aee3fcd494a76c8947d82292f58a
+          test "$(git -C contract-input rev-parse HEAD)" = 9446d7a37c611bdd174e8efd54cb01d0179f1e0d
           echo "DRIVER_DRAFT_SUITE=$GITHUB_WORKSPACE/contract-input/conformance/v1" >> "$GITHUB_ENV"
       - name: Build the SDK-independent witness
         run: |

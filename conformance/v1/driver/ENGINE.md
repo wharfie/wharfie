@@ -23,7 +23,7 @@ its standard-library toolchain, measures the payloads, selects the engine
 and creates fresh stages per trial. For the separate uninstrumented run use
 `--release` and omit `--verifier`. `--promotion` changes the delay to 60000.
 
-## Three entry points
+## Entry points
 
 * `program`: copied as `engine` alongside `descriptor.json` and `handler`.
   The driver sets `WHARFIE_PORTABLE_DESCRIPTOR`, `WHARFIE_DATA_ROOT`,
@@ -55,7 +55,16 @@ and creates fresh stages per trial. For the separate uninstrumented run use
   The same bytes also target a separate completed run with identical IDs,
   input and generation but a different fence (`evidence-fence`). Resolve
   each start in its selected root. No expected verdict is supplied. The reader and
-  verifier can be separate test builds, never release operator verbs.
+   verifier can be separate test builds, never release operator verbs.
+* `--probe "$PROBE"` (additional instrumented-only probes): same environment
+  as the reader. `mutate TRIAL` injects only the named corruption from
+  `observation-01` or `consent-01` into a private offline copy, exits 0
+  with empty streams. Reader refusal: 6, empty stdout and the exact trial
+  or `INTEGRITY` plus LF on stderr. `decode` tests the framed body decoder
+  alone, one length-prefixed body on stdin, empty streams, exit 0 or 2.
+  `identity` takes one length-framed descriptor, emits one framed array of
+  all 13 ID strings in vector order (`check`, generation 1, both codec
+  vectors); empty stderr, exit 0. No signing or stage paths enter the IDs.
 
 ## Instrumented program only
 
@@ -105,12 +114,13 @@ The following are the only extensions to that closed exchange:
 | `timer-replay-01` | `poll-empty` | Null attempt, replacement epoch. First completed timer eligibility pass with a free slot at D−1, unchanged WAITING. Resume at D. |
 | `timer-replay-01` | `fire-committed` | Null attempt (timer boundary), replacement epoch. First eligible pass has committed the fire; before releasing verify. `nowUnixMs` is the sampled eligibility time. Keep clock fixed through dispatch. |
 | `admission-01` | `admission-before-commit`, `admission-committed` | Null attempt. Before durable decision / after durable decision before reply. Offline admission epoch is bound at acquisition (see below). |
+| `root-01` | `root-before-publication`, `root-published` | Admission run, null attempt and epoch. Immediately before publishing a binding / immediately after publication before admission. |
 | `timer-consumed-01`, `stale-owner-01` | `fire-before-commit`, `fire-committed` | Null attempt, acting worker epoch. Before the fenced decision, outside any lock that would exclude takeover / after commit before any release. |
 | `stale-owner-01` | `takeover-observed` | Null attempt, **predecessor** epoch. Pause the contender after observation but before the writer lock, then recheck the predecessor under lock. |
 | `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation` or `stale-fence`. Change only that field in a one-shot commit submission. Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
 | `pre-start-01` | `prepared`, `claimed` | Before claim with trusted guard ready (null attempt) / after claim before STARTED (capture attempt). Acting worker epoch. |
 | `lost-start-01` | `started`, `released`, `mid-header` | Capture attempt, acting epoch. After fenced commit before release / after release before delivery / after two header bytes. Serialize the delivery cut with the supervisor. |
-| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Withhold the guard's exit confirmation even if the real group exits. Keep supervision running. |
+| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held. Withhold the guard's exit confirmation even if the real group exits. Keep supervision running. |
 
 For the first offline admission only, the arm has `epoch:null` because no
 authority has yet been assigned. Return a positive acquired epoch in the

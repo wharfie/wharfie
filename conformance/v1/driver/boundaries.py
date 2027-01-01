@@ -2,48 +2,83 @@
 from copy import deepcopy
 import os
 
-from contract import MANIFEST, canonical, measured, require, same, sha
+from contract import SUITE, TRIALS, canonical, measured, require, same, sha
 from oracle import current, document
 from trial import HISTORY, auth, create, fresh
 
 
-def rejected_stages(template):
-    for change in ("descriptorVersion", "operatorVersion", "processVersion", "protocolVersion",
-                   "workloads", "capability", "profile", "mapper", "prefix", "digest",
-                   "duplicate-step", "zero-delay", "self-selection", "activity", "65-steps"):
+def declarations(template):
+    for change in TRIALS["cases"]["descriptor-01"]["both"]:
         doc = deepcopy(template)
         contract = doc["contract"]
         steps = contract["workflows"]["check"]["steps"]
-        if change == "descriptorVersion":
-            doc[change] = 2
-        elif change.endswith("Version"):
-            contract[change] = 2
+        caps = contract["capabilities"]
+        if change in ("stale-pin", "changed-handler"):
+            yield change, None, 6, "INTEGRITY"
+            continue
+        if change == "matched-malformed":
+            yield change, (SUITE / "vectors/reject/duplicate.raw").read_bytes(), 2, "DESCRIPTOR"
+            continue
+        if change == "descriptor-version":
+            doc["descriptorVersion"] = 2
+        elif change.endswith("-version"):
+            contract[change.split("-")[0] + "Version"] = 2
         elif change == "workloads":
             contract["workloads"] = []
-        elif change == "capability":
-            contract["capabilities"][1] = "signals"
-        elif change == "profile":
+        elif change == "replace-capability":
+            caps[1] = "signals"
+        elif change == "extra-capability":
+            caps.append("signals")
+        elif change == "duplicate-capability":
+            caps.append(caps[0])
+        elif change == "invalid-profile":
+            contract["profile"] = None
+        elif change in ("profile", "profile-and-workloads"):
             contract["profile"] = "local.v1"
-        elif change == "mapper":
+            if change != "profile":
+                contract["workloads"] = []
+        elif change == "mapper-role":
             contract["roles"]["mapper"] = "engine"
         elif change == "prefix":
             contract["interpreterPrefix"] = ["interpreter"]
-        elif change == "digest":
+        elif change == "missing-digest":
             del doc["payloads"]["handler"]["sha256"]
-        elif change == "duplicate-step":
+        elif change in ("duplicate-step", "capability-and-duplicate-step"):
             steps[1]["id"] = steps[0]["id"]
+            if change != "duplicate-step":
+                caps[1] = "signals"
         elif change == "zero-delay":
             steps[1]["delayMs"] = 0
-        elif change == "self-selection":
-            steps[2]["input"]["step"] = "verify"
-        elif change == "activity":
+        elif change in ("self-selector", "forward-selector"):
+            index = 2 if change == "self-selector" else 0
+            steps[index]["input"] = dict(kind="step-output", step="verify")
+        elif change == "unknown-activity":
             steps[0]["activity"] = "missing"
+        elif change.startswith("steps-"):
+            steps[:] = [dict(kind="timer", id=f"s{i}", delayMs=1) for i in range(int(change[-2:]))]
         else:
-            steps[:] = [dict(kind="timer", id=f"s{i}", delayMs=1) for i in range(65)]
-        code, reason = (5, "UNSUPPORTED") if change in ("profile", "capability") else (2, "DESCRIPTOR")
+            require(change == "valid", "unknown-declaration")
+        code, reason = 2, "DESCRIPTOR"
+        if change in ("profile", "replace-capability", "extra-capability"):
+            code, reason = 5, "UNSUPPORTED"
+        elif change in ("valid", "steps-63", "steps-64"):
+            code, reason = 3, "NOT_FOUND"
         yield change, canonical(doc), code, reason
-    yield "malformed-json", canonical(template)[:-1], 2, "DESCRIPTOR"
-    yield "simultaneous-substitution", None, 6, "INTEGRITY"
+
+
+def literals(template):
+    doc = deepcopy(template)
+    doc["contract"]["workflows"]["check"]["steps"][0]["input"] = dict(kind="literal", value=None)
+    before, after = canonical(doc).split(b"null")
+    for trial in TRIALS["cases"]["codec-01"]["both"]:
+        good = trial in ("order", "escapes", "authored-63", "authored-64")
+        if trial.startswith("authored-"):
+            n = int(trial[-2:])
+            value = b"[" * n + b"0" + b"]" * n
+        else:
+            folder = "vectors" if good else "vectors/reject"
+            value = (SUITE / folder / (trial + ".raw")).read_bytes()
+        yield trial, before + value + after, 3 if good else 2, "NOT_FOUND" if good else "DESCRIPTOR"
 
 
 def replace(path, data):
@@ -54,36 +89,51 @@ def replace(path, data):
 
 
 def stage_checks(config):
-    for change, raw, code, reason in rejected_stages(config.descriptor):
-        with fresh(config, "descriptor-01", change) as t:
-            handler = t.stage / "handler"
-            if raw is None:
-                # The replacement runs on Linux too. An exec must fail this check
-                # even if it doesn't get far enough to journal an initializer.
-                replace(handler, handler.read_bytes() + b"\0")
-                changed = deepcopy(config.descriptor)
-                changed["payloads"]["handler"] = measured(handler)
-                raw = canonical(changed)
-                require(sha(raw) != config.descriptor_hash, "tamper-setup")
-            else:
-                t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = sha(raw)
-            replace(t.descriptor, raw)
-            cmd = t.command("start")
-            t.finish(cmd, expected=code, error=reason)
-            require(t.observer.execs == [cmd.proc.pid] and not any(t.root.iterdir()),
-                    "rejected-stage-mutation")
-            t.history.physical(t.observer, [])
-            replace(t.descriptor, canonical(config.descriptor))
-            if code == 6:
-                replace(handler, config.handler.read_bytes())
-            t.note(change, exit=code)
-            yield t.trace()
-    with fresh(config, "cli-01", "ordinary") as t:
+    for case, generate in [("descriptor-01", declarations), ("codec-01", literals)]:
+        for change, raw, code, reason in generate(config.descriptor):
+            with fresh(config, case, change) as t:
+                inspect_stage(t, raw, code, reason)
+                if change == "bom":
+                    inspect_stage(t, b"\xef\xbb\xbf" + canonical(config.descriptor), 2, "DESCRIPTOR")
+                yield t.trace()
+    with fresh(config, "cli-01", "passthrough") as t:
         cmd = t.command("cli", argv=["ctl", "", "--"], data=b"ping\n")
-        require(cmd.finish() == (7, b'["ctl","","--"]\nping\n', b"cli\n"), "cli")
+        result = cmd.finish()
+        t.archive.append((cmd.argv, *result))
+        require(result == (7, b'["ctl","","--"]\nping\n', b"cli\n"), "cli")
+        require([app.argv[1:] for app in t.observer.cli] == [["ctl", "", "--"]]
+                and not any(t.root.iterdir()), "cli-launch")
         t.check()
         t.note("ordinary-argv", exit=7)
         yield t.trace()
+
+
+def inspect_stage(t, raw, code, reason):
+    config = t.build
+    handler = t.stage / "handler"
+    try:
+        if raw is None:
+            replace(handler, handler.read_bytes() + b"\0")
+            changed = deepcopy(config.descriptor)
+            if t.trial == "stale-pin":
+                changed["payloads"]["handler"] = measured(handler)
+            raw = canonical(changed)
+            require((sha(raw) != config.descriptor_hash) == (t.trial == "stale-pin"), "tamper-setup")
+        else:
+            t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = sha(raw)
+        replace(t.descriptor, raw)
+        count = len(t.observer.execs)
+        cmd = t.command("inspect")
+        t.finish(cmd, expected=code, error=reason)
+        require(t.observer.execs[count:] == [cmd.proc.pid] and not any(t.root.iterdir()),
+                "rejected-stage-mutation")
+        t.history.physical(t.observer, [])
+        t.note(t.trial, exit=code)
+    finally:
+        replace(t.descriptor, canonical(config.descriptor))
+        t.env["WHARFIE_PORTABLE_DESCRIPTOR_SHA256"] = config.descriptor_hash
+        if code == 6:
+            replace(handler, config.handler.read_bytes())
 
 
 def consent(t):
@@ -102,13 +152,14 @@ def consent(t):
 
 
 def race(t, conflict):
-    t.write("A")
+    t.write("A", record=False)
     paths = [t.path, t.other if conflict else t.path]
     # Both binaries are stopped at exec before the observer allows either to run.
     commands = [t.command("start", path=p) for p in paths]
     replies = [cmd.finish(cmd.begin+10) for cmd in commands]
     creates = []
     for i, (code, raw, err) in enumerate(replies):
+        t.archive.append((commands[i].argv, code, raw, err))
         if code:
             require(conflict and (code, raw, err) == (4, b"", b"CONFLICT\n"), "race-refusal")
             continue
@@ -129,51 +180,65 @@ def race(t, conflict):
         t.history.path = t.path
     winner = creates[0]
     t.admitted(t.read_public(commands[winner], replies[winner][1]))
-    t.note("race", winner=winner)
-    t.replay()
-    t.conflict()
+    t.mark("race-P-Q" if conflict else "race-P-P", winner=winner)
+    t.inspect()
+    t.mark("inspect-ready")
 
 
-def admission(t, after, other):
-    t.write("A")
-    cut = "admission-committed" if after else "admission-before-commit"
+def admission(t, after, root):
+    t.write("A", record=False)
+    cut = ("root-before-publication", "root-published")[after] if root else (
+        "admission-before-commit", "admission-committed")[after]
     cmd = t.command("start", cuts=[t.cut(cut, None)])
     header, _ = t.hit(cmd)
     epoch = header["hit"]["epoch"]
-    require(epoch == 1, "first-admission-epoch")
+    same(epoch, None if root else 1, "first-admission-epoch")
     require(not cmd.out and not cmd.err, "premature-reply")
+    t.mark("start-to-cut")
     cmd.kill()
     t.finish(cmd, expected=-9)
     t.mapper_count = 1
-    t.note("kill-reap")
-    if after:
+    t.mark("kill-submitter")
+    if after and not root:
         t.admission = t.epoch = epoch
         t.authority = auth(epoch, "IDLE")
         t.check(t.authority, HISTORY[:1], [epoch])
+        t.inspect()
+        t.mark("inspect-ready")
+        t.replay()
+        t.conflict()
     else:
         snapshot = t.snapshot()
         require(snapshot["store"] in (None, t.history.store), "admission-store")
+        if root and after:
+            same(snapshot["store"], t.history.store, "root-published")
         same(snapshot, dict(store=snapshot["store"], observationVersion=1, authority=None,
                             runs=[], work=[], holds=[]), "admission-rollback")
         t.call("inspect", expected=3, error="NOT_FOUND")
         same(t.snapshot(), snapshot, "admission-read")
         t.history.physical(t.observer, [])
-        if other:
+        t.mark("inspect-missing")
+        if not root:
             t.path, t.other = t.other, t.path
             t.history.path = t.path
         t.admitted(t.call("start"))
-    t.replay()
-    t.conflict()
+        t.mark("start" if root else "start-Q")
+        if not root:
+            t.replay("replay-Q")
+            t.conflict("conflict-P")
+    t.inspect()
+    t.mark("inspect-ready")
 
 
 def admission_checks(config):
     for different in [False, True]:
-        with fresh(config, "admission-01", "race-pq" if different else "race-pp") as t:
+        with fresh(config, "admission-01", "conflict-race" if different else "same-race") as t:
             race(t, different)
             yield t.trace()
     if not config.release:
-        for trial, after, other in [("before-p", False, False), ("before-q", False, True),
-                                    ("after", True, False)]:
-            with fresh(config, "admission-01", trial) as t:
-                admission(t, after, other)
-                yield t.trace()
+        for root, case in [(False, "admission-01"), (True, "root-01")]:
+            for after in (False, True):
+                trial = ("after-" if after else "before-") + ("publication" if root else "commit")
+                with fresh(config, case, trial) as t:
+                    admission(t, after, root)
+                    yield t.trace()

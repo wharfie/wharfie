@@ -166,6 +166,38 @@ CALLER = {"metadata": {}}
 STEPS = ["capture", "wait", "verify"]
 
 
+def schedule(case, trial):
+    def expand(actions, seen):
+        for action in actions:
+            if action.startswith("@"):
+                ref = action[1:]
+                require(ref in SCHEDULES["sequences"] and ref not in seen, "schedule-reference")
+                yield from expand(SCHEDULES["sequences"][ref], seen | {ref})
+            else:
+                yield action
+    return list(expand(SCHEDULES["cuts"][case][trial], set()))
+
+
+def matrix(release, promotion):
+    same(TRIALS["seeds"], [1], "seed")
+    cases = PROFILE["required"] + (PROFILE["promotion"] if promotion else [])
+    cells = set()
+    for case in cases:
+        recipe = TRIALS["cases"][case]
+        require(recipe and set(recipe) <= {"instrumented", "both"}, "case-recipe")
+        for mode, trials in recipe.items():
+            require(trials, "empty-trials")
+            if mode == "instrumented" and release:
+                continue
+            for trial in trials:
+                require((case, trial) not in cells, "duplicate-trial")
+                cells.add((case, trial))
+    for case, cut in SCHEDULES["cuts"].items():
+        for trial in cut:
+            require(schedule(case, trial), "empty-cut")
+    return cells
+
+
 def identity(name, preimage):
     row = next(v for v in VECTORS if v["name"] == name)
     raw = hashlib.sha256(row["domain"].encode() + b"\0" + canonical(preimage)).digest()

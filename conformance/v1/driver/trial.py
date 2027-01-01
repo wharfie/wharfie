@@ -6,8 +6,8 @@ import shutil
 import tempfile
 import time
 
-from contract import (HERE, IDs, MANIFEST, MIB, WATCHDOG, canonical, decoded,
-                      integer, measured, read, require, same, sha)
+from contract import (HERE, IDs, MANIFEST, MIB, SCHEDULES, WATCHDOG, canonical, decoded,
+                      integer, measured, read, require, same, schedule, sha)
 from oracle import History, current, document, public
 from processes import Command, Observer, SETTING, until, wall
 
@@ -43,7 +43,7 @@ def build(args):
         dependencies=sha(canonical(dict(stdlib=args.go, cgo=False, modules=[]))),
         runtime=measured(args.runtime_lock)["sha256"],
         loader=measured(args.loader_lock)["sha256"])
-    if args.promotion:
+    if getattr(args, "long_delay", False):
         descriptor["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = MANIFEST["promotionDelayMs"]
     descriptor["payloads"] = dict(engine=measured(args.program), handler=measured(args.handler))
     args.descriptor = descriptor
@@ -51,6 +51,8 @@ def build(args):
                   "handler": descriptor["payloads"]["handler"], "reader": measured(args.reader)}
     if not args.release:
         args.locks["verifier"] = measured(args.verifier)
+        if getattr(args, "probe", None):
+            args.locks["probe"] = measured(args.probe)
     args.descriptor_hash = sha(canonical(descriptor))
     return args
 
@@ -77,7 +79,7 @@ class Trial:
         self.root, self.stage = base / "root", base / "stage"
         for folder in (self.witness, self.root, self.stage):
             folder.mkdir(0o700)
-        for name_of_log in ("init", "entries", "wire", "synced", "helpers"):
+        for name_of_log in ("init", "entries", "wire", "synced", "helpers", "helper-ready", "header"):
             (self.witness / name_of_log).touch(0o600)
         for source, target in ((build.program, "engine"), (build.handler, "handler")):
             shutil.copyfile(source, self.stage / target)
@@ -114,11 +116,12 @@ class Trial:
     def note(self, action, **facts):
         self.log.append(dict(action=action, ms=int((time.monotonic()-self.begin)*1000), **facts))
 
-    def write(self, label):
+    def write(self, label, *, record=True):
         raw = MANIFEST["files"][label]["utf8"].encode()
         if label == "A":
             create(self.path, raw)
-            self.mark("write-A")
+            if record:
+                self.mark("write-A")
         else:
             replacement = self.path.with_name("replacement")
             create(replacement, raw)
@@ -139,11 +142,16 @@ class Trial:
                   clock=header["nowUnixMs"])
         return header, data
 
-    def command(self, op, *, epoch=None, path=None, argv=None, **kwargs):
+    def command(self, op, *, epoch=None, path=None, argv=None, overrides=None, **kwargs):
         if argv is None:
             tokens = dict(N=self.ids.name, P=str(path if path is not None else self.path), E=str(epoch))
             argv = [tokens.get(arg, arg) for arg in MANIFEST["commands"][op]]
         env = {**self.env, SETTING: str(self.witness), "OPERATOR_SENTINEL": SENTINEL}
+        for k, v in (overrides or {}).items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
         return Command(self.observer, [self.stage / "engine", *argv], env,
                        limit=64*MIB+1 if op == "output" else 65537, **kwargs)
 
@@ -218,16 +226,16 @@ class Trial:
         self.check(self.authority, HISTORY[:1], [self.admission], snapshot=snapshot)
         same(response, self.history.start(False), "creation-replay")
 
-    def replay(self):
+    def replay(self, label="start-replay"):
         result = self.call("start")
         same(result, self.history.start(True), "creation-replay")
         self.stable()
-        self.mark("start-replay")
+        self.mark(label)
 
-    def conflict(self):
+    def conflict(self, label="conflict"):
         self.call("start", path=self.other, expected=4, error="CONFLICT")
         self.stable()
-        self.mark("conflict")
+        self.mark(label)
 
     def stable(self, **kwargs):
         if self.history.current["status"] == "UNCERTAIN" and not kwargs.get("held"):
@@ -283,7 +291,8 @@ class Trial:
     def progress(self, target, end, *, after_fire=False):
         allowed = {"WAITING": [("READY", 0), ("CLAIMED", 0), ("STARTED", 0)],
                    "COMPLETED": [("WAITING", 1), ("READY", 2), ("CLAIMED", 2), ("STARTED", 2)],
-                   "UNCERTAIN": [("STARTED", 0)]}[target]
+                   "UNCERTAIN": [("STARTED", 2 if self.history.timer else 0)],
+                   "FAILED": [("READY", 0), ("CLAIMED", 0), ("STARTED", 0)]}[target]
         last = -1
         while True:
             result = self.call("inspect", end=end)
@@ -312,7 +321,11 @@ class Trial:
         return response
 
     def trace(self):
-        return dict(case=self.case, trial=self.trial, revision=self.ids.revision,
+        if self.trial in SCHEDULES["cuts"].get(self.case, {}):
+            same(self.actions, schedule(self.case, self.trial), "cut-order")
+        return dict(case=self.case, trial=self.trial, revision=self.ids.revision, seed=1,
+                    engine=self.build.engine, buildMode="release" if self.build.release else "instrumented",
+                    descriptorSha256=self.build.descriptor_hash,
                     starts=len(self.observer.apps), entries=(self.witness / "synced").stat().st_size,
                     transactions=[e["transaction"] for e in self.history.prefix],
-                    order=self.log)
+                    actions=self.actions.copy(), order=self.log.copy())

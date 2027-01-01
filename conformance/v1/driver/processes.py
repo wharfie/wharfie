@@ -68,6 +68,8 @@ class Observer:
         self.apps = []
         self.mappers = []
         self.helpers = []
+        self.cli = []
+        self.exit_times = {}
 
     def launch(self, pid):
         now, ms = time.monotonic(), wall()
@@ -93,7 +95,10 @@ class Observer:
         require(argv[0] == str(self.handler), "handler-argv")
         if mode == "cli":
             require(not {SETTING, CONTROL, "WHARFIE_DATA_ROOT", "WHARFIE_PORTABLE_DESCRIPTOR_SHA256",
-                         "WHARFIE_PORTABLE_DESCRIPTOR"}.intersection(settings), "cli-env")
+                          "WHARFIE_PORTABLE_DESCRIPTOR"}.intersection(settings), "cli-env")
+            require(scratch == Path.cwd() and settings.get("OPERATOR_SENTINEL") == "private-witness-sentinel",
+                    "cli-context")
+            self.cli.append(app)
             return
         require(mode in ("mapper", "activity"), "role")
         expected = {MODE: mode}
@@ -117,6 +122,7 @@ class Observer:
             self.live.discard(pid)
             code = os.waitstatus_to_exitcode(status)
             self.exits[pid] = code
+            self.exit_times[pid] = time.monotonic()
             if pid in self.commands:
                 self.commands[pid].proc.returncode = code
             return
@@ -270,7 +276,7 @@ class Command:
         available(4 + size)
         header = decoded(self.pending[4:4+size])
         key = self.cuts[0]
-        if key["epoch"] is None:
+        if key["case"] == "admission-01" and key["epoch"] is None:
             key = {**key, "epoch": integer(header["hit"]["epoch"], "admission-epoch")}
         now = integer(header["nowUnixMs"], "cut-time", 0)
         if expected_clock is not None:
