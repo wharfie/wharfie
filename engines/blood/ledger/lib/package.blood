@@ -4,7 +4,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "wf_db_open", "wf_db_prepare", "wf_db_commit_step", "wf_db_bind", "wf_db_copy", "wf_db_image",
-            "wf_db_file", "wf_db_reset", "wf_db_moved", "wf_db_shared", "wf_db_unlock", "wf_db_read",
+            "wf_db_file", "wf_db_reset", "wf_db_moved", "wf_db_shared", "wf_db_reserved", "wf_db_unlock", "wf_db_read",
             "sqlite3_step", "sqlite3_finalize", "sqlite3_close", "sqlite3_changes",
             "sqlite3_bind_int64", "sqlite3_column_int64", "sqlite3_column_type",
             "sqlite3_column_bytes", "sqlite3_busy_timeout", "sqlite3_db_readonly",
@@ -12,7 +12,7 @@ Package {
             "wf_dir_open", "wf_dir_stat", "wf_dir_next", "wf_dir_link",
             "wf_dir_claim", "wf_dir_held", "wf_dir_drop", "wf_dir_ms", "wf_dir_wait",
             "wf_dir_write", "wf_dir_random", "getuid", "fdopendir",
-            "closedir", "flock", "close", "fsync", "fchmod", "wf_dir_pread"
+            "closedir", "flock", "close", "fsync", "fchmod", "wf_dir_pread", "lseek"
         ]
         linux: Link {
             c_sources: ["sqlite3.c", "sqlite.c", "linux.c"]

@@ -273,6 +273,17 @@ def committed_identity(f, instrumented, change, spill):
         print(f"Interrupted {change}: physical v2, {len(segments)} synced header(s), "
               f"SQLite witness restored committed page {page} and exact prior DB")
         if change == "none":
+            # A compatible identity cannot excuse an ambiguous journal.
+            for field in ("checksum", "count", "size"):
+                damaged = shutil.copytree(root, f.base / ("journal-" + field))
+                journal = damaged / (DB + "-journal")
+                data = bytearray(journal.read_bytes())
+                index = {"checksum": -1, "count": 8, "size": 19}[field]
+                data[index] ^= 1
+                journal.write_bytes(data)
+                image = contents(damaged)
+                f.call(damaged, "inspect", error="WRONG_STORE")
+                assert contents(damaged) == image
             go(reader)
             f.receipt(finish(reader, "preopened"), state="ACTIVE", epoch=2)
             assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
@@ -294,7 +305,7 @@ def committed_identity(f, instrumented, change, spill):
 
 
 @contextmanager
-def blocker(root, exclusive=False):
+def blocker(root, exclusive=False, dirty=False):
     # The driver can open/close as many observer fds as it needs without
     # dropping the blocking process's POSIX locks. Keep its connection open
     # through the explicit rollback, with no other opens of the main inode.
@@ -302,6 +313,9 @@ def blocker(root, exclusive=False):
 import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute('BEGIN ' + sys.argv[2])
+if sys.argv[3] == 'dirty':
+    db.execute("UPDATE binding SET schema_id='blood.m1.1'")
+    db.execute("PRAGMA user_version=1")
 print('locked', flush=True)
 assert sys.stdin.buffer.read(1) == b'G'
 db.rollback()
@@ -309,7 +323,8 @@ print('rolled back', flush=True)
 assert sys.stdin.buffer.read(1) == b'G'
 db.close()
 """
-    p = subprocess.Popen([sys.executable, "-I", "-c", script, root / DB, "EXCLUSIVE" if exclusive else "IMMEDIATE"],
+    p = subprocess.Popen([sys.executable, "-I", "-c", script, root / DB, "EXCLUSIVE" if exclusive else "IMMEDIATE",
+                          "dirty" if dirty else "clean"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert select.select([p.stdout], [], [], TIMEOUT)[0] and p.stdout.readline() == b"locked\n"
@@ -335,6 +350,22 @@ def rollback_blocker(root, owner):
     go(owner)
     assert select.select([owner.stdout], [], [], TIMEOUT)[0] and owner.stdout.readline() == b"rolled back\n"
     assert reserved_by(root) is None
+
+
+def live_journal(f):
+    root = private(f.base / "live-journal")
+    f.start(root, f.p)
+    prior = (root / DB).read_bytes()
+    with blocker(root, dirty=True) as owner:
+        assert reserved_by(root) == owner.pid
+        image = contents(root)
+        journal = image[DB + "-journal"][-1]
+        assert journal[0] == 0 and len(journal) > 8192 and image[DB][-1] == prior
+        f.receipt(f.call(root, "inspect"))
+        assert contents(root) == image
+        rollback_blocker(root, owner)
+    assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
+    print("Unsynced journal with live RESERVED writer: read committed view while writer still held the lock")
 
 
 def reserved_wait(f, change):
@@ -944,6 +975,7 @@ def main(base):
     cases += [(hot_identity, normal, mode, "none", True) for mode in ("opening", "preopened", "before-writer")]
     cases += [(reserved_wait, wrapped, change) for change in ("none", "marker", "version", "padding")]
     cases += [(expired_wait, wrapped, exclusive) for exclusive in (False, True)]
+    cases += [(live_journal, normal)]
     cases += [(committed_identity, normal, wrapped, change, spill) for change, spill in
               (("version", False), ("version", True), ("binding", True), ("none", True))]
     cases += [(warm_index, normal, mode) for mode in ("ready", "release")]
@@ -952,7 +984,7 @@ def main(base):
                                                  "changed-view", "changed-replay")]
     failed = []
     for trial, fixture, *args in cases:
-        label = f"{trial.__name__} {args}"
+        label = f"{trial.__name__} {[a for a in args if not isinstance(a, Fixture)]}"
         print("Control:", label)
         try:
             trial(fixture, *args)

@@ -18,12 +18,20 @@ priv fn entry_step(db: Db, sql: str, expected: i32) -> bool needs { Sql } fails 
     true
 }
 
-priv fn enter_locked(store: Store, file: MainFile, write: bool) -> bool needs { Os, Sql } fails { Error } {
+priv fn before_deadline(deadline: i64) needs { Os } fails { Error } {
+    let now = Os.ms()
+    if now < 0 || now >= deadline { fail io() }
+}
+
+priv fn enter_locked(store: Store, file: MainFile, write: bool, deadline: i64) -> bool needs { Os, Sql } fails { Error } {
     // The actual Unix VFS SHARED lock has succeeded, including after any
     // contention. Neither a new SQL writer nor a recovery can now change
     // the file until this connection upgrades or releases that lock.
+    before_deadline(deadline)?
     same_store(store)?
     identify_locked(store, file)?
+    if !check_journal(store, file, deadline)? { return false }
+    before_deadline(deadline)?
     let db = store.db
     if write {
         if !entry_step(db, "BEGIN IMMEDIATE", 101)? { return false }
@@ -35,6 +43,7 @@ priv fn enter_locked(store: Store, file: MainFile, write: bool) -> bool needs { 
         if !entry_step(db, "PRAGMA application_id", 100)? { return false }
         if Sql.autocommit(db) != 0 || Sql.state(db, c"main") != 1 { fail io() }
     }
+    before_deadline(deadline)?
     same_store(store)?
     if Sql.timeout(db, WAIT_MS) != 0 { fail io() }
     true
@@ -61,10 +70,13 @@ priv fn enter(store: Store, write: bool) needs { Os, Sql } fails { Error } {
         // A physical edit need not update the header change counter. No
         // transaction or statement may pin pages from the prior snapshot.
         if Sql.reset(db) != 0 { fail io() }
+        // An interrupted sleep, descheduling or SIGSTOP may have consumed
+        // the entire remaining budget. Do not try even an uncontended lock.
+        before_deadline(deadline)?
         let rc = Sql.shared(file)
         if rc == 0 {
             let acquired = try {
-                enter_locked(store, file, write)?
+                enter_locked(store, file, write, deadline)?
             } catch {
                 e => {
                     abandon_entry(db, file)?

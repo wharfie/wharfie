@@ -23,6 +23,7 @@ pub extern service Sql {
     fn reset(db: Db) -> i32 = "wf_db_reset"
     fn moved(db: Db, mut moved: i32) -> i32 = "wf_db_moved"
     fn shared(file: MainFile) -> i32 = "wf_db_shared"
+    fn reserved(file: MainFile, mut held: i32) -> i32 = "wf_db_reserved"
     fn unlock(file: MainFile) -> i32 = "wf_db_unlock"
     fn read(file: MainFile, mut dst: [u8], offset: i64) -> i32 = "wf_db_read"
     fn close(db: Db) -> i32 = "sqlite3_close"
