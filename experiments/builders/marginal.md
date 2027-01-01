@@ -268,6 +268,12 @@ test measures independent-host latency or cost.
 
 ## Installed two-slot acceptance
 
+The isolated bridge trial runs both protocols. For the interrupted
+`count-words` check it requires a `stopping` reply with capacity held,
+then inspects the same ID after release. In both runs it checks the native
+settlement markers against the worker ledger, an empty `ssh list` and
+removal of staged source before discarding the paired HOME.
+
 The candidate workflow also runs [registered_proof.py](registered_proof.py)
 against the installed Linux binary and verified kit. It registers a distinct
 cold service on the image that passed both offline qualifications. After
