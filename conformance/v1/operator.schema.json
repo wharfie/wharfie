@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Portable operator 1: successful stdout documents",
+  "type": "object",
+  "required": ["schemaVersion", "kind"],
+  "properties": { "schemaVersion": { "const": 1 } },
+  "unevaluatedProperties": false,
+  "oneOf": [
+    {
+      "required": ["scope", "name", "workflowId", "replayed", "current"],
+      "properties": {
+        "kind": { "const": "wharfie.portable.start" },
+        "scope": { "$ref": "#/$defs/scope" },
+        "name": { "$ref": "#/$defs/id" },
+        "workflowId": { "$ref": "#/$defs/id" },
+        "replayed": { "type": "boolean" },
+        "current": { "$ref": "#/$defs/current" }
+      }
+    },
+    {
+      "required": ["scope", "current", "authority", "timer"],
+      "properties": {
+        "kind": { "const": "wharfie.portable.inspect" },
+        "scope": { "$ref": "#/$defs/scope" },
+        "current": { "$ref": "#/$defs/current" },
+        "authority": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["epoch", "state"],
+          "properties": {
+            "epoch": { "$ref": "#/$defs/epoch" },
+            "state": { "enum": ["ACTIVE", "DRAINING", "IDLE"] }
+          }
+        },
+        "timer": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["timerId", "dueAtUnixMs"],
+              "properties": {
+                "timerId": { "type": "string", "pattern": "^wft_[\\w-]{43}$" },
+                "dueAtUnixMs": { "$ref": "#/$defs/epoch" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "required": ["epoch"],
+      "properties": {
+        "kind": {
+          "enum": ["wharfie.portable.worker", "wharfie.portable.drain"]
+        },
+        "epoch": { "$ref": "#/$defs/epoch" }
+      }
+    },
+    {
+      "required": [
+        "scope",
+        "authority",
+        "authoritative",
+        "disclosure",
+        "integrity",
+        "snapshot",
+        "outputs",
+        "terminal"
+      ],
+      "properties": {
+        "kind": { "const": "wharfie.portable.output" },
+        "scope": { "$ref": "#/$defs/scope" },
+        "authority": { "const": "none" },
+        "authoritative": { "const": false },
+        "disclosure": { "const": "application-sensitive-unredacted" },
+        "integrity": { "const": { "verified": true } },
+        "snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["runKind", "status", "lastSequence"],
+          "properties": {
+            "runKind": { "const": "workflow" },
+            "status": { "$ref": "#/$defs/runStatus" },
+            "lastSequence": { "$ref": "#/$defs/epoch" }
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["stepId", "stepIndex", "value"],
+            "properties": {
+              "stepId": { "$ref": "#/$defs/id" },
+              "stepIndex": { "$ref": "#/$defs/index" },
+              "value": true
+            }
+          }
+        },
+        "terminal": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "result"],
+              "properties": {
+                "type": { "const": "completed" },
+                "result": true
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "error"],
+              "properties": {
+                "type": { "enum": ["failed", "protocol-failed"] },
+                "error": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["code", "name", "message", "details"],
+                  "properties": {
+                    "code": { "$ref": "#/$defs/id" },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "message": { "type": "string" },
+                    "details": { "type": "object" }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["appId", "revisionId", "runId"],
+      "properties": {
+        "appId": { "$ref": "#/$defs/id" },
+        "revisionId": { "type": "string", "pattern": "^wrv1_[\\w-]{43}$" },
+        "runId": { "type": "string", "pattern": "^wfr_[\\w-]{43}$" }
+      }
+    },
+    "epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "index": { "type": "integer", "minimum": 0, "maximum": 63 },
+    "runStatus": { "enum": ["RUNNING", "BLOCKED", "COMPLETED", "FAILED"] },
+    "current": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "runStatus",
+        "invocationStatus",
+        "stepId",
+        "stepIndex"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "READY",
+            "CLAIMED",
+            "STARTED",
+            "WAITING",
+            "UNCERTAIN",
+            "COMPLETED",
+            "FAILED"
+          ]
+        },
+        "runStatus": { "$ref": "#/$defs/runStatus" },
+        "invocationStatus": {
+          "enum": [
+            null,
+            "RUNNABLE",
+            "RUNNING",
+            "UNCERTAIN",
+            "COMPLETED",
+            "FAILED"
+          ]
+        },
+        "stepId": { "$ref": "#/$defs/id" },
+        "stepIndex": { "$ref": "#/$defs/index" }
+      }
+    }
+  }
+}

@@ -320,7 +320,7 @@ export function checkDependencies(files, report, note = () => {}) {
       if (!entry && !/^(?:[./#]|file:)/u.test(name)) {
         if (
           product &&
-          /^(?:@wharfie\/wharfie\/|[a-z]+:|(?:src|test|quarantine|experiments)\/)/iu.test(
+          /^(?:@wharfie\/wharfie\/|[a-z]+:|(?:src|test|quarantine|experiments|engines|conformance)\/)/iu.test(
             name,
           ) &&
           !name.startsWith('node:')
@@ -377,7 +377,12 @@ export function checkDependencies(files, report, note = () => {}) {
       if (!product) {
         if (
           /^(?:bin\/|packages\/aws\/|wharfie\.app\.js$)/u.test(from) &&
-          /^(?:test|quarantine|experiments)\//u.test(to)
+          /^(?:test|quarantine|experiments|engines|conformance)\//u.test(to)
+        )
+          report(from, line, 'dependency', `${kind} → ${to}`);
+        if (
+          from.startsWith('conformance/') &&
+          /^(?:src|sdk|engines|packages|experiments)\//u.test(to)
         )
           report(from, line, 'dependency', `${kind} → ${to}`);
         return;

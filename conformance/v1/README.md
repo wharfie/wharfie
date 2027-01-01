@@ -1,0 +1,153 @@
+# Portable v1 · first-proof contract (draft)
+
+[M1.01](https://github.com/wharfie/wharfie/issues/484) specifies a **staged
+experiment** on Linux glibc x64. It doesn't describe the current CLI or
+authorize a change to a released store. [ADR 0052](https://github.com/wharfie/wharfie/issues/476#issuecomment-8283938530)
+is proposed. The [charter](../../PROJECT.md) and
+[accepted decisions](../../docs/architecture/decisions/README.md) still apply.
+
+Read [the action manifest](timer-replay-01.json) with
+[the assertions and crash schedules](timer-replay-01.md),
+[the interfaces](interfaces.md) and [observation format](observations.md).
+These and the schemas, vectors and [profile registry](profiles.json) are
+normative together. Schema validation alone cannot check wire bytes, links
+or ordering. Resolve a contradiction by stopping the affected proof and
+reviewing the contract, never by adopting an implementation's answer.
+
+## Qualification unit
+
+`suiteVersion` versions this bundle. Version the descriptor, operator, process,
+Activity Protocol and test observation formats independently. Pin the Git
+commit **and** first-proof suite SHA-256. The exact membership is the
+registry's `suiteFiles` (including the registry itself) plus every tracked
+file recursively in `vectors/`. No other inputs: `guest/`, `qualification/`
+and later driver/tooling bytes are independently versioned. In ascending
+unsigned UTF-8 path-byte order relative to `conformance/v1/`, concatenate
+`relative/path`, NUL, decimal byte length without leading zeros, NUL, then
+exact blob bytes. No leading `./`, trailing separator or newline conversion.
+Hash that stream; report lowercase hex. The [Actions check](../../.github/workflows/portable-contract.yml)
+uses the verified whole-commit source snapshot. Keep old vectors; breaking
+changes require a new version. Review answers independently before engines.
+Never regenerate expected values from an engine, SDK or the Node host.
+
+For **each** engine require every `required` case and every listed trial, an
+independent judge with each `judgeControls` result, and `promotion` before
+promotion. Repeat observable schedules on uninstrumented executables. Require
+one result per (commit, suite digest, engine, target, build mode, profile,
+case, trial, seed), with toolchain and engine/handler byte digests, revision
+and minimized redacted schedule. Reject missing, duplicated, stale, skipped,
+unsupported or timed-out cells. Compare each of the three channels against
+this fixture before comparing engines. Two identical wrong answers both fail.
+No engine can supply another's transitions or reference answers.
+
+`local.v1` inherits M1; its [blocking case pairs](decisions.md) are mandatory.
+Other profiles have independent blockers and confer no implicit capabilities.
+No `blockedBy` profile is claimable. M1 rejects any other profile or capability
+before mutation. Passing this slice alone qualifies neither local v1, any SDK
+or release, nor migration or failover. The driver and witness are
+[#491](https://github.com/wharfie/wharfie/issues/491); the two-engine gate is
+[#500](https://github.com/wharfie/wharfie/issues/500).
+
+## Descriptor-01
+
+Validate the exact bounded UTF-8 bytes (1..1,048,576) against the codec below,
+then [descriptor schema 1](descriptor.schema.json), then these rules. The
+builder and engine both check; an operator adapter cannot supply missing
+fields. No coercion, inherited properties, getters, expressions, imports,
+callbacks, dynamic edges, path lookup, dropped declarations or defaults.
+Only the declared ID-keyed workflow map and literal JSON are open data.
+IDs are 1..63 ASCII characters, lower-case words and digits joined by single
+hyphens, first character a letter. Names use the same grammar for M1.
+
+* Activities are unique in ascending byte order. Each workflow is one finite
+  linear plan of 1..64 steps with unique IDs. Every activity must resolve to
+  a declared ID and the bound activity program. `workflow-input` selects the
+  whole mapped input; `literal` selects exactly `value`; `step-output` selects
+  one earlier step's entire verified output in the same workflow. Rehash
+  before use; never merge. Timer output is `{scheduledAt,dueAt,firedAt}` in
+  Unix ms. Only the next ordinal can follow. Final success returns its value.
+* `roles`, settings names, empty interpreter prefix, ordered capabilities
+  and version fields are exact. `handler` is one locked native file in three
+  modes. `engine` includes the trusted guard. No ambient interpreter. A
+  descriptor is data, not its own trust anchor: require an independent
+  trusted staging record of descriptor SHA-256, source locks, selected
+  engine, platform and both payload lengths and digests. Check against
+  the actual bytes and variant before use; see [launch](interfaces.md).
+* Positive: [descriptor.json](descriptor.json) with synthetic locks for
+  identity only. Independently mutate each version to 2, add `workloads`,
+  replace `timer` in capabilities with `signals`, point mapper at `engine`,
+  add a prefix, drop a digest, repeat a step ID, use zero delay, select
+  `verify` from itself, name an undeclared activity, or insert a 65th step.
+  Refuse each before any app code, store or marker. For size cases generate
+  distinct `s0`…`s64` timer steps of delay 1 in memory: 63 and 64 accepted,
+  65 rejected. Never commit expanded boundary inputs, downloads or traces.
+
+## Codec-01
+
+Exactly one JSON value, strict UTF-8 without BOM, JSON whitespace only.
+Reject duplicate decoded keys at every depth, unpaired surrogates in keys
+or values, nonfinite numbers, negative zero and integral values outside
+±9,007,199,254,740,991. Round to nearest binary64, ties to even; require
+the original decimal value to equal the shortest round-trip decimal **as
+a decimal**, ignoring exponent notation and insignificant zeros. Thus `1.0`
+and `1` coincide, not `0.10000000000000001` and `0.1`. Never turn a rounded
+integer into another request. Max 128 nested objects/arrays in a document;
+64 separately in each authored JSON value, counting its own outer container
+as 1. Scalars count 0.
+
+Canonical bytes are compact UTF-8, no trailing LF, no Unicode normalization.
+Arrays retain order. At every object emit canonical decimal array indices
+`0`..`4294967294` first in numeric order, then all other keys in unsigned
+UTF-16 code-unit order. `01` is not an index. Use ECMAScript JSON string and
+number spelling: escape quote, backslash and U+0000–001F (short escapes
+where available, otherwise lowercase `\u00xx`); no other escapes. Use
+shortest decimal, fixed for nonzero magnitudes in [1e−6, 1e21), otherwise
+lowercase `e`, signed exponent without padding. The unsafe-integer rule
+applies before formatting, including `1e20` and `1e21`.
+
+Feed [order.raw](vectors/order.raw) as written: its canonical answer is the
+last line of [canonical.raw](vectors/canonical.raw), including `2` before
+`10` and U+10000 before U+E000. Feed **every** [reject file](vectors/reject)
+as bytes; each must fail decoding, not merely the surrounding schema.
+`utf8.raw` is hex `22 c3 28 22 0a`. For a full negative request, replace
+the `null` token of a literal selector with those bytes verbatim. No parse
+and re-encode, replacement character or secret-bearing parser diagnostic.
+
+## Identity-01
+
+Line *i* of `canonical.raw`, excluding the LF delimiter, is the exact
+preimage JSON for row *i* in [ids.json](vectors/ids.json). Compute
+`SHA-256(UTF8(domain) || 0x00 || canonicalBytes)`; compare **both** lowercase
+hex and `prefix + "_" + unpadded base64url(raw digest)`. The prefix is the
+part before the first underscore of each answer. The last row is a codec
+test domain only. Fixed inputs must yield all rows exactly on either engine.
+
+1. The example locks are hashes of `source`, `dependencies`, `runtime`,
+   `loader`, `engine`, `handler` respectively, each followed by one LF.
+   Real trials replace the first four with SHA-256 of the exact trusted,
+   target-free lock documents for handler sources, dependencies and their
+   interpretation, engine runtime sources and loader sources respectively.
+   Include all behavior-bearing assets. Retain the documents and verify
+   against the independent build inputs. Replace the two file locks with
+   measured target bytes. Select `engine` explicitly. For promotion change
+   only the authored delay to 60000 before computing identities.
+2. Use the explicit `revisionScheme` as domain for the exact first-row
+   projection of the descriptor: `contract, descriptorVersion, engine,
+   inputs, kind:"portableRevision", schemaVersion:1`. No target, payload
+   bytes, installation, settings values, signing or path. Changing engine,
+   source, loader, dependency lock or delay changes revision; changing
+   signing alone does not. `wrv1_` is syntax, not permission to guess a
+   scheme. This is a draft new domain under ADR 0008, not an alternative
+   interpretation of either existing scheme.
+3. Substitute the resulting revision and exact workflow definition in the
+   plan row. The run row binds app and request name only. Bind the retained
+   decision separately as specified in [start](interfaces.md). Every step's
+   continuation and the timer ID use the indicated domain over the same
+   activation shape, with the exact zero-based ordinal and step ID. Use
+   each activity's continuation, step coordinates and **activity** ID in
+   its invocation. Attempts use that invocation, run and positive generation
+   (first is 1; never recycle a claim). No epoch in these IDs. Each attempt
+   also needs a distinct private fence, including epoch and generation.
+   Verify all links again on reopen. Swapped domains, sibling step IDs,
+   stale generations and a changed revision under an old request must fail.
+   Never treat matching IDs in isolated test roots as shared authority.

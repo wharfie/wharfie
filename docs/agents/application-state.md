@@ -1,5 +1,8 @@
 # Application state
 
+[Maintenance only](node-review.md): cite and reproduce the existing
+destination, recovery or integrity guarantee before repairing it.
+
 Start at `src/application-state/application-state-readiness.js` for the
 handoff between retained control and destination state. The destination's
 authority and the adopted control pin must agree before dispatch. Record

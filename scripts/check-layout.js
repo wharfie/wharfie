@@ -47,9 +47,12 @@ function inventory(root, report) {
         if (!entries.has(segment)) throw new Error('missing or wrong case');
         dir = path.join(dir, segment);
       }
-      if (!lstatSync(dir).isFile()) throw new Error('not a regular file');
+      const stat = lstatSync(dir);
+      if (!stat.isFile()) throw new Error('not a regular file');
+      if (/^conformance\/.*\.(?:raw|json)$/u.test(file) && stat.size > 65536)
+        report(file, 1, 'fixture-size', 'generate large cases from recipes');
       const text =
-        /\.(?:[cm]?[jt]s|md|json|ya?ml|py|sh|rs|toml|html|txt|ps1|bash)$/iu.test(
+        /\.(?:[cm]?[jt]s|md|json|ya?ml|py|sh|rs|toml|html|txt|ps1|bash|blood|go|mod|sum|c|h|cc|cpp|hpp|sql)$/iu.test(
           file,
         ) || file === 'bin/wharfie';
       files.set(file, text ? readFileSync(dir, 'utf8') : '');
@@ -68,6 +71,9 @@ function inventory(root, report) {
     'quarantine',
     'packages',
     'sdk',
+    'conformance',
+    'engines',
+    'experiments/blood-runtime',
   )) {
     report(file, 1, 'ignored-output', file);
   }

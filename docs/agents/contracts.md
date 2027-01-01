@@ -1,5 +1,10 @@
 # Contracts
 
+[Route Node changes](node-review.md) before editing shared acceptance.
+Portable declarations and independently reviewed answers live in
+[conformance/v1](../../conformance/v1/README.md). Keep spelling-sensitive and
+malformed inputs in `.raw`; generate large cases from bounded recipes.
+
 Start with `src/contracts/` for canonical values, typed IDs, manifest checks
 and activity frames. `assets/` describes build inputs. These modules must
 not open files, dispatch work or import other product domains.

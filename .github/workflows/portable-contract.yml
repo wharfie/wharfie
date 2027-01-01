@@ -1,0 +1,58 @@
+name: Portable contract
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, edited, reopened, ready_for_review]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-contract-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Route Node behavior against the PR merge base
+        if: github.event_name == 'pull_request'
+        run: node scripts/layout/node-routing.js
+      - name: Install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify whole-tree Git snapshot and report suite digest
+        run: node scripts/layout/source-snapshot.js
+      - name: Check source inventory
+        run: node scripts/check-layout.js
+      - name: Check fixture integrity and routing controls
+        run: |
+          npm test -- --runInBand --runTestsByPath \
+            test/scripts/portable-contract.test.js \
+            test/scripts/check-layout.test.js \
+            test/scripts/node-routing.test.js
+      - name: Report formatting differences for the checked inputs
+        if: ${{ !cancelled() }}
+        run: |
+          node_modules/.bin/prettier --write conformance/v1/*.json conformance/v1/vectors/*.json \
+            scripts/check-layout.js scripts/layout/*.js \
+            test/scripts/{check-layout,portable-contract,node-routing}.test.js
+          git diff --exit-code

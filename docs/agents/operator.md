@@ -1,5 +1,8 @@
 # Operator policy
 
+[Route by behavior](node-review.md): distinguish presentation and transport
+from a new Node decision to recover, retry or settle work.
+
 Start at `src/operator/operations/` for inspection, cancellation, recovery
 and reconciliation. `execution-ledger-operator.js` assembles commands for
 both hosts. Keep process I/O and Commander out of reusable operations.

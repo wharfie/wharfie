@@ -1,0 +1,78 @@
+{
+  "algorithm": "sha256",
+  "separatorHex": "00",
+  "vectors": [
+    {
+      "name": "revision",
+      "domain": "wharfie:portable-revision:v1",
+      "sha256": "b6a7a610c107c338d23802fad6ec18e270e33789f0eaabc0dfbab8408cdf1782",
+      "id": "wrv1_tqemEMEHwzjSOAL61uwY4nDjN4nw6qvA37q4QIzfF4I"
+    },
+    {
+      "name": "plan",
+      "domain": "wharfie:workflow-plan:v1",
+      "sha256": "ba28f651682f976d25762acfe3ac0c0ae4d00b8f48e4d8f06742e3e08d641e56",
+      "id": "wfp_uij2UWgvl20ldirP46wMCuTQC49I5NjwZ0Lj4I1kHlY"
+    },
+    {
+      "name": "run",
+      "domain": "wharfie:workflow-run:v1",
+      "sha256": "9096b6dc5e42625a81de659a0dd867d3cb47a4db9ae8fb3dbcbbbb89219a22f1",
+      "id": "wfr_kJa23F5CYlqB3mWaDdhn08tHpNua6Ps9vLu7iSGaIvE"
+    },
+    {
+      "name": "capture-continuation",
+      "domain": "wharfie:workflow-continuation:v1",
+      "sha256": "02d6a5e8d8522503e1b55f5075ce8eb18632b4a566c9c1ba133d32a48b4a744f",
+      "id": "wfc_Atal6NhSJQPhtV9Qdc6OsYYytKVmycG6Ez0ypItKdE8"
+    },
+    {
+      "name": "capture-invocation",
+      "domain": "wharfie:workflow-invocation:v1",
+      "sha256": "dcf9d953c21949a52fc3f3eae9786209dc628f6eea2ced5fb1bcaf7cf365b955",
+      "id": "wfi_3PnZU8IZSaUvw_Pq6XhiCdxij27qLO1fsbyvfPNluVU"
+    },
+    {
+      "name": "capture-attempt",
+      "domain": "wharfie:execution-ledger-attempt:v10",
+      "sha256": "7fb57ea75b29eef8a83a72a7e97c52c152f43d32331430ac777fd6307702eab2",
+      "id": "wla_f7V-p1sp7vioOnKn6XxSwVL0PTIzFDCsd3_WMHcC6rI"
+    },
+    {
+      "name": "wait-continuation",
+      "domain": "wharfie:workflow-continuation:v1",
+      "sha256": "e916b9b4cc8b65bf260fa26e6b06c57878b81ca51b5d21653a37a85767629fae",
+      "id": "wfc_6Ra5tMyLZb8mD6JuawbFeHi4HKUbXSFlOjeoV2din64"
+    },
+    {
+      "name": "timer",
+      "domain": "wharfie:workflow-timer:v1",
+      "sha256": "b052362045709524c647ae84993bbf43e1de06477b75489cecfeb71ff70984c2",
+      "id": "wft_sFI2IEVwlSTGR66EmTu_Q-HeBkd7dUic7P63H_cJhMI"
+    },
+    {
+      "name": "verify-continuation",
+      "domain": "wharfie:workflow-continuation:v1",
+      "sha256": "3523e1b556a8204df693551cd8746b7c2df35ad17fd41027e30dbd6860af28f1",
+      "id": "wfc_NSPhtVaoIE32k1Uc2HRrfC3zWtF_1BAn4w29aGCvKPE"
+    },
+    {
+      "name": "verify-invocation",
+      "domain": "wharfie:workflow-invocation:v1",
+      "sha256": "59df41d919779145e764962150a28d4b5fe8896c918c71ba966ffed97235ec6b",
+      "id": "wfi_Wd9B2Rl3kUXnZJYhUKKNS1_oiWyRjHG6lm_-2XI17Gs"
+    },
+    {
+      "name": "verify-attempt",
+      "domain": "wharfie:execution-ledger-attempt:v10",
+      "sha256": "9023bc9ac621d5adb1d46e48a1f105b4644e012d11a3bed0083d98b45f35c492",
+      "id": "wla_kCO8msYh1a2x1G5IofEFtGROAS0Ro77QCD2YtF81xJI"
+    },
+    {
+      "name": "codec",
+      "domain": "wharfie:codec-vector:v1",
+      "sha256": "c33c49f81fcce622c420625a30bc881de4573df172336164721101ecf5b3b792",
+      "id": "wcv_wzxJ-B_M5iLEIGJaMLyIHeRXPfFyM2FkchEB7PWzt5I"
+    }
+  ]
+}

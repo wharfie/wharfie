@@ -1,5 +1,9 @@
 # Executing work
 
+[Maintenance only for Node decisions](node-review.md). Transport work in
+`activities/` needs adapter evidence. Check that dispatch, retry and outcome
+decisions cannot change through a worker or shared protocol adapter.
+
 `src/execution/app-runs.js` resolves a sealed source or embedded execution.
 Verify live runtime inputs before and after an attempt, including when the
 attempt fails. `activities/` owns worker and native adapters. For effects

@@ -31,6 +31,18 @@ const alias = `
 `;
 
 describe('direct product edges', () => {
+  it('keeps the portable oracle and the product independent', () => {
+    expect(
+      graph({
+        'conformance/v1/case.js': "import '../../src/contracts/id.js';",
+        'src/contracts/id.js': "import '../../conformance/v1/case.js';",
+      }),
+    ).toEqual([
+      expect.stringContaining('case.js:1 dependency'),
+      expect.stringContaining('id.js:1 dependency'),
+    ]);
+  });
+
   it('keeps the two nested domains separate and the execution exception file-specific', () => {
     const tree = {
       'src/app.js': "import './execution/app-runs.js';",
@@ -439,6 +451,36 @@ describe('direct product edges', () => {
 });
 
 describe('checkout references', () => {
+  it('checks workflow paths for staged engines and fixture inputs', () => {
+    const files = new Map([
+      ['package.json', '{}'],
+      [
+        '.github/workflows/example.yml',
+        `run: blood build engines/blood/main.blood
+         run: go run conformance/v1/probe.go conformance/v1/ok.raw`,
+      ],
+      ['conformance/v1/ok.raw', ''],
+    ]);
+    /** @type {import('../../scripts/layout/dependencies.js').Report} */
+    const collect = () => {};
+    const report = jest.fn(collect);
+    selectors(files, report);
+    expect(report.mock.calls.filter((c) => c[2] === 'command-path')).toEqual([
+      [
+        '.github/workflows/example.yml',
+        1,
+        'command-path',
+        'engines/blood/main.blood',
+      ],
+      [
+        '.github/workflows/example.yml',
+        2,
+        'command-path',
+        'conformance/v1/probe.go',
+      ],
+    ]);
+  });
+
   it('checks duplicate slugs, fragments, case, explicit anchors and fenced examples', () => {
     const pages = new Map([
       [
@@ -646,6 +688,11 @@ describe('checkout references', () => {
       write('src/single-node-deployment.js', 'export {};');
       write('src/host/use.js', "import '../contracts/id.js';");
       write('src/contracts/id.js', 'export {};');
+      write('conformance/v1/probe.go', 'const f = "scripts/missing.py"');
+      write('engines/blood/main.blood', '"src/core/old.js"');
+      write('engines/blood/target/tool', 'output');
+      write('conformance/v1/input.raw', 'src/core/old.js');
+      write('conformance/v1/big.raw', 'x'.repeat(65537));
       write(
         'tsconfig.json',
         JSON.stringify({
@@ -662,6 +709,16 @@ describe('checkout references', () => {
         }),
       );
       execFileSync('git', ['add', '--all'], { cwd: dir });
+      expect(
+        checkLayout(dir).errors.filter((message) =>
+          /fixture-size|portable-output|stale-path|caller-path/u.test(message),
+        ),
+      ).toEqual([
+        expect.stringContaining('big.raw:1 [conformance] fixture-size'),
+        expect.stringContaining('tool:1 [engines] portable-output'),
+        expect.stringContaining('probe.go:1 [conformance] caller-path'),
+        expect.stringContaining('main.blood:1 [engines] stale-path'),
+      ]);
       const relevant = () =>
         checkLayout(dir).errors.filter((message) =>
           /implementation-root|untracked-or-wrong-case|strict-root|dependency:|ignored-output/u.test(

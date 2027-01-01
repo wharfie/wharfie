@@ -1,0 +1,111 @@
+{
+  "case": "timer-replay-01",
+  "profile": "m1.timer.v1",
+  "descriptor": "descriptor.json",
+  "workflowId": "check",
+  "name": "check",
+  "path": "input",
+  "otherPath": "other",
+  "witness": "witness",
+  "delayMs": 2000,
+  "promotionDelayMs": 60000,
+  "watchdogMs": 10000,
+  "files": {
+    "A": {
+      "utf8": "alpha\n",
+      "bytes": 6,
+      "sha256": "b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060"
+    },
+    "B": {
+      "utf8": "bravo\n",
+      "bytes": 6,
+      "sha256": "5da8f23decf397b13f4f55b6fb8a61936238bfe08ed9d901132974f1beccc45c"
+    }
+  },
+  "commands": {
+    "start": ["wharfie", "start", "check", "--name", "N", "--json", "--", "P"],
+    "inspect": ["wharfie", "inspect", "--name", "N", "--json"],
+    "worker": ["wharfie", "worker", "--slots", "1", "--json"],
+    "takeover": [
+      "wharfie",
+      "worker",
+      "--slots",
+      "1",
+      "--takeover",
+      "E",
+      "--json"
+    ],
+    "drain": ["wharfie", "drain", "--epoch", "E", "--json"],
+    "output": [
+      "wharfie",
+      "output",
+      "--name",
+      "N",
+      "--confirm-sensitive-output",
+      "--json"
+    ]
+  },
+  "trials": ["before", "after", "due-minus-one", "due", "due-plus-one"],
+  "actions": [
+    "fresh",
+    "inspect-missing",
+    "invalid-mapper",
+    "write-A",
+    "start-discard",
+    "start-replay",
+    "conflict",
+    "worker",
+    "wait-committed",
+    "kill-reap",
+    "replace-B",
+    "inspect-wait",
+    "wrong-epoch",
+    "takeover",
+    "await-terminal",
+    "output",
+    "drain",
+    "delete",
+    "start-replay",
+    "inspect-final",
+    "output",
+    "conflict"
+  ],
+  "history": [
+    "ADMITTED",
+    "CLAIMED",
+    "STARTED",
+    "COMPLETED",
+    "TIMER_FIRED",
+    "CLAIMED",
+    "STARTED",
+    "COMPLETED"
+  ],
+  "entries": ["capture", "verify"],
+  "negative": {
+    "case": "lost-start-01",
+    "name": "lost-start",
+    "actions": [
+      "fresh",
+      "write-A",
+      "start",
+      "hold-entry",
+      "worker",
+      "await-entry",
+      "kill-reap",
+      "kill-group",
+      "confirm-exit",
+      "takeover",
+      "inspect-blocked",
+      "drain",
+      "worker",
+      "start-replay",
+      "drain",
+      "matching-proof",
+      "foreign-proof",
+      "inspect-blocked",
+      "output"
+    ],
+    "history": ["ADMITTED", "CLAIMED", "STARTED", "ABANDONED"],
+    "entries": ["capture"]
+  }
+}

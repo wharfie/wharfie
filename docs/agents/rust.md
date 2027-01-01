@@ -1,5 +1,9 @@
 # Rust SDK and resident
 
+Start new portable semantics with the [independent draft](../../conformance/v1/README.md).
+Keep the Cargo path separate; [route shared JS work](node-review.md) by
+behavior. Never derive conformance answers from a resident.
+
 Work from `sdk/rust/` with the pinned toolchain. For schedule health, start
 with `resident/src/ledger/triggers/health.rs` (history and issue selection)
 and `resident/src/trigger_status.rs` (presentation). Cover empty history,
