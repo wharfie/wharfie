@@ -5,7 +5,7 @@ One tiny specific script, not a library for either engine. Snapshot facts
 and projections are saved at each transition. The reader only copies them.
 """
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import ctypes
 from decimal import Decimal
 import fcntl
@@ -20,6 +20,7 @@ import socket
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 
 FAULT = "none"
@@ -227,12 +228,19 @@ def arm():
         return
     if "WHARFIE_TEST_CONTROL_FD" in os.environ:
         channel = socket.socket(fileno=int(os.environ.pop("WHARFIE_TEST_CONTROL_FD")))
-        if FAULT in ("consume-arm", "peek-arm", "poll-arm"):
+        if FAULT in ("consume-arm", "peek-arm", "poll-arm", "wide-peek-arm"):
             with channel.dup() as alias:
                 if FAULT == "poll-arm":
                     poll = select.poll()
                     poll.register(alias, select.POLLIN)
                     poll.poll(0)
+                elif FAULT == "wide-peek-arm":
+                    # recvfrom reads a 32-bit fd. Leave the register's upper half set.
+                    spot = ctypes.create_string_buffer(1)
+                    peek = (45, 1 << 32 | alias.fileno(), ctypes.addressof(spot), 1,
+                            socket.MSG_PEEK, 0, 0)
+                    if ctypes.CDLL(None).syscall(*map(ctypes.c_long, peek)) != 1:
+                        sys.exit(1)
                 else:
                     alias.recv(1, socket.MSG_PEEK if FAULT == "peek-arm" else 0)
             return
@@ -391,6 +399,14 @@ def writer():
                 fresh = FAULT == "unique-transactions" and data["runs"][0]["head"] == 4
                 save(after, root / (secrets.token_hex(12) if fresh else "next"))
             return
+
+
+@contextmanager
+def handed_off():
+    """Leave a complete decision for the guard to publish after its grant."""
+    data = load()
+    yield data
+    (root / "pending").write_bytes(encode(data))
 
 
 def admission_barrier(name, run):
@@ -647,6 +663,8 @@ def show(args):
 
 FILE_INPUT = ("file-input", "file-repair", "file-repair-before-exec", "file-overwrite",
               "file-repair-path", "file-open-writer", "file-late-write", "file-prefix")
+# Like Rust, write the same receipt either way and confirm it with a seal.
+SEALED = ("socket-seal", "socket-seal-read", "socket-receipt-read", "socket-early-withhold")
 SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early", "socket-wrong-attempt",
                  "socket-no-grant", "socket-no-ready", "socket-before-ack", "socket-partial",
                  "socket-duplicate", "socket-stale-clock", "socket-future-clock",
@@ -654,7 +672,8 @@ SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early
                  "socket-early-spawn-ack", "socket-late-spawn-ack",
                  "socket-late-header-ack", "socket-no-header-ack",
                  "socket-early-permission", "socket-no-permission", "socket-second-permission",
-                 "socket-early-delivery", "socket-early-watchdog", "socket-paused-grant", *FILE_INPUT)
+                 "socket-early-delivery", "socket-early-watchdog", "socket-paused-grant",
+                 *SEALED, *FILE_INPUT)
 BLOOD_LAUNCH = ("blood-plain", "blood-observed", "blood-early", "blood-before-ack",
                 "blood-wrong-attempt", "blood-skip-start", "blood-swap-start", "blood-no-grant",
                 "blood-unsealed", "blood-duplicate", "blood-short", "blood-stale-clock",
@@ -751,7 +770,7 @@ def guard():
                 return
             if FAULT == "blood-duplicate":
                 pipe_read(8, size)
-            released = int.from_bytes(token[:8])/1e9
+            released = time.monotonic()  # both engines exercise a full minute from receipt
             gate = token[8] if len(token) == 9 else 0
             if FAULT in ("blood-skip-start", "blood-no-grant"):
                 request = pack(json.loads((root/"start").read_bytes()))
@@ -792,11 +811,15 @@ def guard():
                 grant = stream.read(8)
                 if len(grant) != 8:
                     return
-                released = int.from_bytes(grant)/1e9
+                released = time.monotonic()
+                if FAULT == "socket-paused-grant":
+                    released = int.from_bytes(grant)/1e9  # the sender's earlier sample
         else:
             ack(b"P")
             if stream.read(1) != b"R":
                 return
+            if FAULT == "guard-started" and (root / "pending").exists():
+                os.replace(root / "pending", root / "peer")
         if FAULT == "queued-twice" and stream.read(1) != b"R":
             sys.exit(1)
         if FAULT in EARLY_LAUNCH:
@@ -875,12 +898,16 @@ def guard():
                     child.wait()
                 return
             header += piece
+            if FAULT == "late-header" and len(header) == 2:
+                ack(b"H")
+                stream.read(1)  # sent once the hit is under way
             if FAULT == "file-prefix":
                 storage.write(piece)
             elif not storage:
                 child.stdin.write(piece)
                 child.stdin.flush()
-            if len(header) == 2 and not blood and FAULT not in ("socket-plain", "socket-no-header-ack"):
+            if len(header) == 2 and not blood and FAULT not in (
+                    "socket-plain", "socket-no-header-ack", "late-header"):
                 ack(b"H")
                 if FAULT == "socket-second-permission":
                     stream.read(1)  # leave exactly two bytes visible despite the extra permission
@@ -944,10 +971,16 @@ def guard():
                         os.mkdir(cwd, 0o700)
                     if FAULT in ("file-repair", "file-repair-path", "file-overwrite"):
                         repair()
-                    if FAULT == "drained-duplicate":
+                    if FAULT in ("drained-duplicate", "drained-copy"):
                         reader = os.open(f"/proc/self/fd/{child.stdin.fileno()}", os.O_RDONLY)
                         try:
-                            os.write(child.stdin.fileno(), header + body)
+                            if FAULT == "drained-copy":
+                                # Move the same bytes without a write syscall.
+                                with tempfile.TemporaryFile(buffering=0) as copy:
+                                    copy.write(header + body)
+                                    os.sendfile(child.stdin.fileno(), copy.fileno(), 0, len(header + body))
+                            else:
+                                os.write(child.stdin.fileno(), header + body)
                             if os.read(reader, len(header + body)) != header + body:
                                 sys.exit(1)
                         finally:
@@ -996,11 +1029,21 @@ def guard():
         if FAULT == "early-abandon":
             with writer() as db:
                 abandon(db, 0)
+        if FAULT == "early-settle":
+            # The owner abandons on the receipt. Outlive that commit.
+            while load()["runs"][0]["attempts"][-1]["status"] != "ABANDONED":
+                time.sleep(.002)
         if FAULT == "drop-evidence":
             evidence.unlink()
-        if FAULT == "socket-plain":
+        if FAULT == "socket-plain" or FAULT in SEALED:
             facts = encode(dict(leaderExitCode=0, stdoutEnded=True, groupExited=True))
-            os.write(0, hashlib.sha256(request + terminal + facts).digest())
+            with suppress(BrokenPipeError):  # the owner can already be gone
+                os.write(0, hashlib.sha256(request + terminal + facts).digest())
+    if FAULT == "plain-exit":
+        ctypes.CDLL(None).syscall(60, 0)  # exit of the last thread, not exit_group
+    if FAULT == "thread-exit":
+        threading.Thread(target=os._exit, args=(0,)).start()
+        time.sleep(10)
 
 
 def owner(db, epoch):
@@ -1049,6 +1092,11 @@ def perform(epoch, session, i, firing=None, poll=None):
     guard_argv = [sys.argv[0], "guard"]
     if cuts and cuts[0]["boundary"] == "withhold-exit":
         guard_argv.append("withhold")
+    # These workers abandon because of the cut. Only the judge can tell
+    # whether their guard had confirmed the exit to them anyway.
+    unconfirmed = "withhold" in guard_argv and FAULT in (*SEALED, "ignore-withhold", "drop-exit")
+    if unconfirmed:
+        guard_argv.pop()
     if blood:
         guard_process, pipe, sealed, proof = blood_guard()
     elif duplex:
@@ -1237,7 +1285,7 @@ def perform(epoch, session, i, firing=None, poll=None):
             guard_process.stdout.read(1)
             guard_process.wait(timeout=5)
             sys.exit(1)
-        with writer() as db:
+        with (handed_off if FAULT == "guard-started" and i == 0 else writer)() as db:
             run = owner(db, epoch)
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
             append(db, i, "STARTED", claim, observe()+1000 if FAULT == "future-start" and i == 2 else None)
@@ -1298,17 +1346,40 @@ def perform(epoch, session, i, firing=None, poll=None):
                 confirm(b"H")
             if FAULT == "socket-second-permission":
                 send(b"\x01")
-            barrier("mid-header", run, epoch, aid)
+            barrier("mid-header", run, epoch, aid,
+                    after_prefix=(lambda: send(b"!")) if FAULT == "late-header" else None)
             send(b"\x01" if duplex else request[2:])
+            if FAULT == "socket-early-withhold":
+                barrier("withhold-exit", run, epoch, aid)  # the last ACK is still unread
             if duplex:
                 confirm(None)
-    pipe.close()
+    if FAULT not in SEALED:
+        pipe.close()
     barrier("withhold-exit", run, epoch, aid)
     if FAULT == "early-stale":
         while (Path(os.environ[setting]) / "hold-entry").exists():
             time.sleep(.002)
         owner(load(), epoch)
+    if FAULT == "early-settle":
+        while not (root / "positive.exit").exists():
+            time.sleep(.002)
+        with writer() as db:
+            owner(db, epoch)
+            abandon(db, i)
+        guard_process.wait(timeout=66)
+        return
     failed = guard_process.wait(timeout=66) != 0
+    if unconfirmed:
+        # Leave the seal unread, as Rust does, or learn the outcome first.
+        if FAULT == "socket-seal-read":
+            pipe.read(32)
+        if FAULT == "socket-receipt-read":
+            (root / "positive.exit").read_bytes()
+        pipe.close()
+        with writer() as db:
+            owner(db, epoch)
+            abandon(db, i)
+        return
     receipt = root / "positive.exit"
     # Settle only from what the guard confirmed, not from the armed cut.
     withheld = receipt.exists() and not json.loads(receipt.read_bytes()).get("eligible", True)
@@ -1458,7 +1529,10 @@ def worker(args):
             abandon(db, current["stepIndex"])
         if FAULT == "reset-timer" and current["status"] == "WAITING":
             run["timer"]["dueAtUnixMs"] = observe() + definition["steps"][1]["delayMs"]
-    if FAULT not in ("no-receipt", "late-ack", "queued-before-ack", "socket-before-ack", "blood-before-ack"):
+        if FAULT == "early-receipt":
+            emit("worker", epoch=epoch)  # this transaction has not committed
+    if FAULT not in ("no-receipt", "late-ack", "queued-before-ack", "socket-before-ack", "blood-before-ack",
+                     "early-receipt"):
         emit("worker", epoch=epoch)
     poll = 0
     paused = bool(cuts and cuts[0]["boundary"] == "takeover-acquired")
