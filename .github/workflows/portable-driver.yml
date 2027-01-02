@@ -39,6 +39,8 @@ jobs:
         run: python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
       - name: Verify observation continuity across private reads
         run: python3 -B conformance/v1/driver/test_continuity.py
+      - name: Accept only the exact refusal of a standalone engine
+        run: python3 -B conformance/v1/driver/test_preflight.py
       - name: Check whole-store, reply and inventory rejection
         run: python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
       - name: Check process cuts and root contention

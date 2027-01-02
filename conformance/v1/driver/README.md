@@ -23,6 +23,7 @@ export CGO_ENABLED=0 GOTOOLCHAIN=local
 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
 python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_continuity.py
+python3 -B conformance/v1/driver/test_preflight.py
 python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_publication.py "$RUNNER_TEMP/handler"
