@@ -97,7 +97,7 @@ def restore(origin, index, inputs):
                    {CASE_SHA}, {origin["indexSha256"]}, {p["inventorySha256"] for p in index["partitions"]},
                    {r["sourceLocks"][k] for stages in measured.engine.values() for r in stages.values()
                     for k in ("source", "dependencies")},
-                   {p["payloads"]["engine"]["sha256"] for p in measured.peers})
+                   {p["payloads"][role]["sha256"] for p in measured.peers for role in ("engine", "verifier")})
     return measured
 
 

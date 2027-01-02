@@ -31,6 +31,12 @@ creation syscall to proceed.
   receipt of the guard's `01` reply for two delivered bytes. A queued
   reply or a read between fragments of the hit is too late. Neither
   exchange restarts the clock.
+  At `withhold-exit` require both permissions and the worker's read of the
+  guard's `01` for the whole start. From there record every byte the guard
+  sends, even after its owner's death, and every byte the worker reads or
+  peeks from that socket or from the guard's exit receipt. These become
+  the `Confirmation` that [private storage checks](PUBLICATION.md) compare
+  with the seal.
 * The Blood guard (`4d0610de`) re-execs as `wharfie:activity-guard`.
   `BloodChannel` pins the empty start memfd on fd 7 and identifies both
   pipes by inode. The guard writes `R` on fd 9. The worker receives it,
@@ -42,9 +48,28 @@ creation syscall to proceed.
   The last three require a matching cut. Observe the guard writing `D`
   on fd 9 and the worker reading it before the first control hit write.
 
+At the first `released` or `mid-header` hit write also freeze how many
+bytes the guard has put in each pipe or file that could be the activity's
+input. That includes writes made before we saw the child exec. The delivery
+checks require exactly zero or two at that moment. An acknowledgement sent
+before the write cannot be repaired by the time the judge reads the hit.
+
 At the first authorization write require the flushed acquisition receipt
-and reject any in-flight publication. Reject worker mutation from this
-stop through exec. Resume the send and observe its successful return or
+and reject any in-flight file mutation by the worker or its guard. Reject
+worker mutation from this stop through exec. The guard can write private
+evidence in that interval, but `guard-publication` refuses any descendant's
+change to the database, its journal or a replacement for as long as the
+worker lives. Otherwise a guard could commit STARTED after receiving its
+permission, or an abandonment that looks like the worker's. This covers
+opens, writes, copies, renames, links, unlinks, truncation and sync. It
+does not see stores through a shared mapping or asynchronous I/O.
+
+In the trials in [recovery.py](recovery.py) that hold or interrupt the first
+activity, also stop the first byte of each acquisition line and require the
+new epoch to be committed already. No clock bounds those replies. The timer
+trials keep the undelayed receipt.
+
+Resume the send and observe its successful return or
 the guard's complete receipt before starting a private reader. Synchronous
 reader startup would otherwise delay observation of both stops. An
 independent poll between batches of stops waits for the same evidence.
@@ -105,9 +130,15 @@ scheduling and tracing. It never extends cleanup. An interval too wide
 to prove both bounds fails. `guard-deadline` reports the clock
 source, send bracket, signal attempt, syscall return, death and reap.
 
-The [socket watchdog controls](test_driver.py) run `owner-stuck` with
-the original transmitted clock for a full minute each. `socket-launch`
-must pass. `socket-paused-grant` waits one second between sampling and
+In the live trials the judge reads the store while the guard is stopped
+at its last exit syscall. `judgeHoldUs` is the measured length of that one
+stop. Subtract it from the reap and reporter exit that follow it. Nothing
+else is excluded.
+
+The [socket watchdog controls](test_driver.py) run `owner-stuck` for a
+full minute each. `socket-launch` must pass. Its guard, like both engines,
+holds the group for 60 s from receipt. `socket-paused-grant` counts from
+the transmitted sample and its worker waits one second between sampling and
 sending. Its guard signals within 60.5 s of the sample, leaving less than
 60 s of exercise after authorization. Require `exercise-watchdog`.
 
@@ -125,6 +156,8 @@ the accepted count. Overwrites, truncation, ambiguous concurrent writes
 and unobserved transfers invalidate a candidate. Match the actual stdin
 at exec, at held delivery cuts and after shutdown. Check live writer
 aliases and continue observing the sealed inode through worker exit.
+For a pipe record each accepted `write` and `writev` and refuse a kernel
+copy into it, since the judge cannot sample those bytes.
 The [regression controls](test_driver.py) exercise the duplex socket
 and sealed-file peers through staging, grant and partial-delivery cuts.
 They also cover repaired files and a writer reopening the file after the

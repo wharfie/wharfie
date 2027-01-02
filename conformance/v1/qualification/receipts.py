@@ -25,6 +25,8 @@ HEADER = (*INVENTORY, "target", "profile", "command", "delayMs", "promotion", "p
           "python", "go", "witnessSha256")
 IDENTIFY = ("subject", "payloads", "descriptorSha256", "sourceLocks", "seed", "buildMode")
 PASS = ("result", "case", "trial", "seed", "schedule")
+LOST = ("lost-start-01", "after-entry")
+VERIFIERS = ("accept-all", "reject-all", "attempt-id-only")  # in the judge's order
 
 
 def checked(fn):
@@ -336,25 +338,23 @@ def probe_records(report, doc, case, trial):
 class Order:
     """Separate marks, cut hits and observations without discarding any of them."""
 
-    def __init__(self, records, actions):
+    def __init__(self, records, actions, *, epoch=1, elapsed=0):
         require(type(records) is list and records, "trial-order")
-        require(records[0]["action"] == "fresh", "trial-origin")
+        self.records, self.actions = records, actions
         self.data = defaultdict(list)
-        self.names, self.cuts, self.clocks = [], [], []
-        self.dispatches, self.after_ack = [], []
-        self.heads, self.entries = [], []
-        self.records = records
-        self.actions = actions
-        elapsed, epoch = 0, 1
+        self.tokens, self.cuts, self.clocks = [], [], []
+        self.dispatches, self.after_ack, self.brackets = [], [], []
+        self.reads = []
+        head = 0
         for event in records:
             require(type(event) is dict and type(event["action"]) is str, "trial-observation")
             elapsed = integer(event["ms"], elapsed)
             name = event["action"]
             facts = {k: v for k, v in event.items() if k not in ("action", "ms")}
-            # Keep one label per record, including physical dispatches and
+            # Keep one token per record, including physical dispatches and
             # checkpoints. A hit and an action can share the same spelling.
-            self.names.append("@" + name if "occurrence" in facts else name)
             if "occurrence" in facts:
+                self.tokens.append("@" + name)
                 fields(facts, ("occurrence", "epoch", "clock"))
                 integer(facts["occurrence"], 1, 1)
                 if facts["epoch"] is not None:
@@ -363,20 +363,22 @@ class Order:
                 self.cuts.append((name, facts["epoch"]))
             elif name == "checkpoint":
                 fields(facts, ("head", "epoch", "entries"))
-                head = integer(facts["head"], self.heads[-1] if self.heads else 0, 10)
-                self.heads.append(head)
-                self.entries.append(integer(facts["entries"], 0, 2))
+                head = integer(facts["head"], head, 10)
+                self.tokens.append(str(head))
+                self.reads.append((head, integer(facts["entries"], 0, 2)))
                 if head:
                     integer(facts["epoch"], epoch, epoch)
                 else:
                     same(facts, dict(head=0, epoch=None, entries=0), "empty-checkpoint")
             elif name == "dispatch":
+                self.tokens.append(name)
                 fields(facts, ("head", "epoch", "afterAckUs"))
                 require(epoch >= 2, "dispatch-before-worker")
                 integer(facts["epoch"], epoch, epoch)
                 self.after_ack.append(integer(facts["afterAckUs"]))
                 self.dispatches.append(integer(facts["head"], 3, 9))
             else:
+                self.tokens.append(name)
                 if name in ("worker", "takeover", "ack-takeover"):
                     require(name in actions, "extra-worker")
                     epoch += 1
@@ -384,27 +386,14 @@ class Order:
                     integer(facts["epoch"], epoch, epoch)
                     start, ack = facts["bracket"]
                     integer(ack, integer(start))
+                    self.brackets.append((start, ack))
                 elif name in ("drain", "kill-reap"):
                     require(name in actions, "extra-stop")
                     same(facts, dict(epoch=epoch), "worker-epoch")
                 else:
                     self.data[name].append(facts)
-        same([name for name in self.names if name in actions], actions, "action-order")
-        self.brackets = [e["bracket"] for e in records if e["action"] in ("takeover", "ack-takeover")]
-        # Trial.admit checks both the fresh root and the creation before
-        # marking start. A rejected replay stops before its own post-check.
-        if actions[1:3] == ["write-A", "start"]:
-            same(self.names[:5], ["fresh", "checkpoint", "write-A", "checkpoint", "start"], "admit-order")
-            same(self.heads[:2], [0, 1], "admit-heads")
-        elif "start-discard" in actions:
-            prefix = ["fresh", "checkpoint", "checkpoint", "inspect-missing", "checkpoint",
-                      "invalid-mapper", "write-A", "checkpoint", "start-discard"]
-            heads = [0, 0, 0, 1]
-            if "worker" in actions:
-                prefix.extend(["checkpoint", "start-replay", "checkpoint", "conflict", "worker"])
-                heads.extend([1, 1])
-            same(self.names[:len(prefix)], prefix, "admit-order")
-            same(self.heads[:len(heads)], heads, "admit-heads")
+        self.elapsed = elapsed
+        same([token for token in self.tokens if token in actions], actions, "action-order")
 
     def one(self, name, keys):
         record, = self.data.pop(name)
@@ -414,24 +403,24 @@ class Order:
     def expect(self, name, *values):
         same(self.data.pop(name, []), list(values), "observation-evidence")
 
-    def sequence(self, *names):
-        same([n for n in self.names if n in names], list(names), "observation-order")
+    def follow(self, script):
+        """Match the whole log against one script (see below)."""
+        require(matches(" ".join(self.tokens), script), "observation-order")
 
-    def checkpoint(self, action, offset, heads):
-        i = self.names.index(action) + offset
-        require(0 <= i < len(self.names) and self.names[i] == "checkpoint"
-                and self.records[i]["head"] in heads, "cut-checkpoint")
-        return self.records[i]["head"]
+    def synced(self, first=3, second=7):
+        """Checkpoints count logical STARTED events, at these two heads.
 
-    def capture_prefix(self, names):
-        """Match the recorded prefix and return the first worker's invocation time."""
-        start = self.names.index("worker")
-        stop = self.names.index("kill-reap") if "kill-reap" in self.actions else len(self.names)
-        same(self.names[start:stop], ["worker", *names], "schedule-order")
-        for event in self.records[start:stop]:
-            if event["action"] == "checkpoint":
-                require(event["head"] == 4 and event["entries"] == 1, "schedule-checkpoint")
-        return self.records[start]["bracket"][0]
+        A killed launch can leave such an event without a corresponding
+        physical entry in the journal.
+        """
+        for head, count in self.reads:
+            require(count == int(head >= first) + int(head >= second), "checkpoint-entries")
+
+    def watched(self):
+        """Time from the preceding mark through a watch for a retried activity."""
+        end = self.tokens.index("watch-no-retry")
+        start = max(i for i in range(end) if not self.tokens[i].isdigit())
+        return integer(self.records[end]["ms"] - self.records[start]["ms"], 10000)
 
     def finish(self, cuts):
         same(self.cuts, cuts, "cut-evidence")
@@ -439,12 +428,212 @@ class Order:
                 "extra-observation")
 
 
+# A script is the complete log of one trial. A number is a private checkpoint
+# at that head, "@" marks a cut hit and every other word is a mark or a note.
+# The driver reads the store on both sides of each operator call, so a missing
+# or displaced read is a missing check. Only these parts can vary:
+#  - the number of read pairs in a watch or while a drain starts;
+#  - a launch that no cut holds back, seen among concurrent observations.
+READY = "fresh 0 write-A 1 start "
+WAIT = "worker dispatch 4 wait-committed replace-B "
+DONE = "dispatch 8 inspect-completed "
+DELETE = DONE + "8 8 drain delete "
+IDLE = "8 output 8 8 drain 8 8 inspect-idle "
+ENTER = "worker dispatch 3 3 3 "
+RECOVER = "3 3 inspect-abandoned takeover 4 inspect-blocked "
+WATCH = "(?:4 4 )+watch-no-retry 4 4 drain 4 4 inspect-blocked 4 output"
+
+
+def first_wait(armed, *, capture=False, real=True):
+    """The first timer worker, through its death."""
+    if capture:
+        hook = ("@capture-before-cleanup 4 4 schedule-bracket wait-committed capture-ack release-capture "
+                "@wait-committed capture-cleanup cleanup-ack ")
+    else:
+        hook = "@wait-committed 4 " if armed else "4 "
+        hook += "schedule-bracket " if real else ""
+        hook += "capture-cleanup wait-committed "
+    return "worker dispatch " + hook + "kill-reap "
+
+
+def timer_script(trial, armed, *, capture, offer):
+    real = trial in ("before", "after")
+    fire = "@fire-committed dispatch " if armed else "dispatch "
+    if trial == "due-minus-one":
+        fire = "@poll-empty decisions 4 4 4 " + fire
+    elif trial == "before":
+        # Without a cut, the launch can precede the end of the last poll.
+        fire = "pre-due-inspect " + fire if armed else "(?:pre-due-inspect dispatch|dispatch pre-due-inspect) "
+    fire += "dispatch-bracket " if real else ""
+    fire += "decisions " if armed else ""
+    return ("fresh 0 0 inspect-missing 0 invalid-mapper write-A 1 start-discard 1 start-replay 1 conflict "
+            + first_wait(armed, capture=capture, real=real) + ("release-arm-ignored " if offer else "")
+            + "4 replace-B 4 inspect-wait 4 wrong-epoch 4 reinspect-wait 4 owner-active 4 reinspect-owner "
+            + ("4 4 " if trial == "after" else "") + "takeover " + fire + "8 await-terminal " + IDLE
+            + "delete 8 start-replay 8 8 inspect-final 8 output 8 conflict")
+
+
+def fire_script(trial, paused):
+    """Interrupt one controlled fire. `paused` is the head at a committed cut."""
+    waiting = READY + "worker dispatch @wait-committed 4 4 4 wait-committed replace-B "
+    if trial == "before-fire":
+        return (waiting + "set-due @fire-before-commit before-fire 4 kill-reap 4 4 inspect-wait "
+                "takeover dispatch 8 await-terminal 8 output 8 8 drain")
+    if trial == "takeover-first":
+        return (waiting + "set-due @fire-before-commit pause-before-writer 4 takeover ack-winner "
+                "@takeover-acquired pause-winner 4 4 resume-loser stale-exit 4 4 check-wait release-winner "
+                "dispatch takeover-dispatch 8 await-terminal 8 output 8 8 drain")
+    # A co-committed STARTED is abandoned without launching a second handler.
+    launched = paused != 7
+    if trial == "after-fire":
+        body = (f"set-due @fire-committed after-fire {paused} kill-reap {paused} {paused} inspect-fired "
+                "takeover " + ("dispatch " if launched else ""))
+    else:
+        body = (f"@takeover-observed pause-takeover set-due @fire-committed after-fire {paused} ack-winner "
+                "resume-takeover ack-takeover ")
+        # The successor runs while the old owner resumes and exits.
+        body += ("(?:dispatch resume-old stale-exit|resume-old dispatch stale-exit|"
+                 "resume-old stale-exit dispatch) " if launched else "resume-old stale-exit ")
+    head = 10 if paused == 6 else 8
+    return waiting + body + f"{head} check-fired-prefix {head} output {head} {head} drain"
+
+
+def recovery_script(trial):
+    held = READY + "hold-entry " + ENTER + "await-entry "
+    helper = READY + "hold-entry spawn-helper " + ENTER + "helper-ack "
+    if trial in ("stale-attempt", "stale-generation", "stale-fence", "stale-head", "stale-epoch", "stale-session"):
+        return (held + "remove-gate @reporter-ready 3 pause-reporter @stale-rejected submit-stale 3 3 "
+                "inspect-started resume-reporter @wait-committed 4 4 4 wait-committed 4 4 drain")
+    return {
+        "interrupted": READY + "1 1 takeover-idle 1 inspect-ready hold-entry " + ENTER + "await-entry "
+                       "3 3 takeover-older 3 inspect-held 3 3 drain-older 3 inspect-held request-drain "
+                       "(?:3 3 )+3 inspect-draining kill-drainer kill-reap kill-group confirm-exit "
+                       "3 3 inspect-draining wrong-epoch 3 3 inspect-draining owner-active 3 3 inspect-draining "
+                       "takeover 4 inspect-blocked remove-gate " + WATCH,
+        "delayed-reporter": held + "takeover ack-winner 4 inspect-blocked remove-gate confirm-finish stale-exit "
+                            + WATCH,
+        "prepare": READY + "1 worker @prepared 1 1 fail-prepare io-exit 1 1 inspect-ready",
+        "substitution": READY + "1 worker @prepared 1 1 substitute-handler integrity-exit restore-handler "
+                                "1 1 inspect-ready",
+        "claimed": READY + "worker @claimed 2 after-claim kill-reap 2 2 inspect-claimed takeover @prepared "
+                           "3 3 3 check-requeue dispatch @wait-committed 6 6 6 wait-committed 6 6 drain",
+        "after-entry": held + "kill-reap kill-group confirm-exit " + RECOVER
+                       + "remove-gate 4 4 drain worker 4 start-replay " + WATCH,
+        "before-release": READY + "worker @started before-release kill-reap confirm-exit " + RECOVER + WATCH,
+        # The hit and the handler's exec reach the observer independently.
+        "before-delivery": READY + "worker (?:dispatch @released|@released dispatch) before-delivery "
+                                   "kill-reap kill-group delivery confirm-exit " + RECOVER + WATCH,
+        "mid-header": READY + "worker (?:dispatch @mid-header|@mid-header dispatch) mid-header "
+                              "kill-reap kill-group delivery confirm-exit " + RECOVER + WATCH,
+        "owner-finish": held + "kill-reap remove-gate guard-evidence confirm-finish " + RECOVER + WATCH,
+        "owner-stuck": helper + "kill-reap guard-deadline watchdog confirm-exit " + RECOVER + "remove-gate " + WATCH,
+        "live-watchdog": helper + "3 guard-deadline watchdog confirm-exit 4 inspect-blocked remove-gate " + WATCH,
+        "owner-exit-unconfirmed": helper + "@withhold-exit withhold-exit kill-reap remove-gate guard-evidence "
+                                           "confirm-finish " + RECOVER + WATCH,
+        # A live owner can still hold its guard's seal unread, so the judge
+        # reads the private files only after the abandonment.
+        "live-exit-unconfirmed": helper + "3 @withhold-exit withhold-exit remove-gate confirm-finish "
+                                          "4 inspect-blocked guard-evidence " + WATCH,
+    }[trial]
+
+
+def admission_script(trial, peer_race):
+    if trial in ("same-race", "conflict-race"):
+        race = "race-P-Q" if trial == "conflict-race" else "race-P-P"
+        return "fresh " + ("@peer-mapped @peer-mapped " if peer_race else "") + race + " 1 1 1 inspect-ready"
+    # Submitter deaths. The publication cuts use the same routine.
+    later = "inspect-missing 1 start 1 1 inspect-ready"
+    return "fresh " + {
+        "before-commit": "@admission-before-commit start-to-cut admission-root-unlocked kill-submitter "
+                         "inspect-missing 1 start-Q 1 replay-Q 1 conflict-P 1 1 inspect-ready",
+        "after-commit": "@admission-committed start-to-cut admission-root-unlocked kill-submitter "
+                        "1 1 1 inspect-ready 1 start-replay 1 conflict 1 1 inspect-ready",
+        "before-publication": "@root-before-publication start-to-cut kill-submitter " + later,
+        "after-publication": "@root-published start-to-cut publication-membership kill-submitter " + later,
+    }[trial]
+
+
+def consent_script(trial, actions):
+    """Disclosure refusals and private mutations, over an empty or a completed store."""
+    completed = "worker" in actions
+    start = READY + WAIT + DELETE if completed else "fresh "
+    if "completed-copy" in actions:
+        return start + "8 physical-delta 8 completed-copy"
+    if trial == "redaction":
+        return start + "8 8 8 conflict 8 redaction"
+    head = 8 if completed else 0
+    return start + f"{head} {head} consent-refused " * actions.count("consent-refused") + f"{head} {trial}"
+
+
+def wire_script(trial, spec):
+    if trial in spec["mapperFaults"]["trials"]:
+        return "fresh 0 whole-group-exit start 0 check-unchanged"
+    start = READY + "worker dispatch "
+    if trial in spec["directStdout"]:
+        # Each partial write holds the handler at STARTED for a check and the
+        # reads around inspect. Only the last write can settle it.
+        return (start + "3 3 3 fragment "*3 + "4 schedule-bracket wait-committed replace-B " + DONE + IDLE).rstrip()
+    if trial in spec["failures"]["trials"]:
+        outcome = "4 inspect-failed "
+    else:
+        effect = "prependBody" in spec["malformed"]["trials"][trial]
+        outcome = "whole-group-exit 4 " + ("ordinary-component " if effect else "") + "inspect-blocked "
+    return start + outcome + "4 output 4 4 drain 4 4 inspect-idle"
+
+
+def script(report, case, trial, actions, *, paused=None, peer_race=False):
+    """Select the log for a trusted schedule. Never read it from the report."""
+    armed = report.mode == "instrumented"
+    if case.startswith("timer-replay-"):
+        offer = (case, trial, armed) == ("timer-replay-01", "before", False)
+        return timer_script(trial, armed, capture="capture-ack" in actions, offer=offer)
+    if case == "settings-01":
+        if trial.startswith("takeover-"):
+            return READY + first_wait(armed) + "4 replace-B 4 4 settings-refused 4 4 takeover " + DELETE + "8 output"
+        return READY + "1 1 settings-refused 1 1 " + WAIT + DELETE + "8 output"
+    if trial in ("before-fire", "after-fire", "takeover-first", "fire-first"):
+        return fire_script(trial, paused)
+    if case in ("drain-01", "stale-owner-01", "pre-start-01", "lost-start-01", "guard-01"):
+        return recovery_script(trial)
+    if case == "admission-01" or trial.endswith("-publication"):
+        return admission_script(trial, peer_race)
+    if case in ("consent-01", "observation-01"):
+        return consent_script(trial, actions)
+    if case == "wire-01":
+        return wire_script(trial, report.probes[case])
+    if case == "mapper-01":
+        if trial in report.probes[case]["accept"]:
+            return "fresh 0 invoke 1 1 1 inspect-ready " + trial
+        return "fresh 0 invoke 0 check-unchanged " + ("mapper-deadline " if trial == "timeout" else "") + trial
+    if case == "identity-01" and trial in report.probes[case]["links"]:
+        return (READY + "worker dispatch @wait-committed 4 4 wait-committed replace-B set-due " + DONE + IDLE
+                + "8 check-source copy-store check-copy physical-delta replace-link export output "
+                "check-unchanged check-source")
+    if "inspect" in actions and case in ("descriptor-01", "codec-01"):
+        # The store stays empty on both sides of each substituted stage.
+        words = {actions[1]: "0 " + actions[1], "inspect": "inspect " + trial, "check-unchanged": "0 check-unchanged"}
+        return " ".join(words.get(action, action) for action in actions)
+    return {
+        "passthrough": "fresh 0 ordinary-argv",
+        "missing": "fresh 0 not-found",
+        "first-use-race": "fresh write-A first-waiter queued-both 1 1 1 1 one-winner",
+        "other-revision": READY + "1 pin-delay 1 inspect 1 start-Q check-unchanged",
+        "other-app": READY + "wrong-store wrong-store",
+        "ambiguous": READY + "wrong-store wrong-store",
+    }.get(trial, "fresh 0 invoke 0 check-unchanged" if case == "usage-01" else " ".join(actions))
+
+
 def history(row, order, case, trial):
-    """Expected final head, launches and synced entries, including interrupted delivery."""
+    """Check transactions, launches and synced entries, including interrupted delivery.
+
+    Return the head at a committed fire cut, the only one the engine selects.
+    """
     actions = order.actions
-    head, launches, shared = 0, [], set()
-    if "check-fired-prefix" in actions:
-        paused = order.checkpoint("after-fire", 1, (5, 6, 7))
+    head, launches, shared, paused = 0, [], set(), None
+    if "after-fire" in actions:
+        paused = order.tokens[order.tokens.index("after-fire")+1]
+        require(paused in ("5", "6", "7"), "cut-checkpoint")
+        paused = int(paused)
         # A co-committed claim is abandoned and reclaimed. A co-committed
         # STARTED is abandoned without launching a second handler.
         head = 10 if paused == 6 else 8
@@ -466,36 +655,13 @@ def history(row, order, case, trial):
          "trial-launches")
     tx = row["transactions"]
     require(type(tx) is list and len(tx) == head, "trial-head")
-    if head:
-        require(order.heads and order.heads[-1] == head, "trial-head")
-        for action in ("inspect-completed", "check-fired-prefix", "await-terminal"):
-            if action in actions:
-                order.checkpoint(action, -1, (head,))
-    else:
-        # A stable empty observation is evidence too. Pure vector probes
-        # and refusals on a different store never read the trial's own root.
-        require(not any(order.heads), "trial-head")
-        if case in ("usage-01", "mapper-01", "wire-01"):
-            op = "start" if case == "wire-01" else "invoke"
-            order.sequence("checkpoint", op, "checkpoint", "check-unchanged")
-        elif case == "cli-01" or (case, trial) == ("root-01", "missing"):
-            order.sequence("checkpoint", actions[-1])
-        elif case == "consent-01":
-            checks = ["checkpoint", "checkpoint", "consent-refused"] * actions.count("consent-refused")
-            order.sequence(*checks, "checkpoint", trial)
-        elif not row["probes"].get("declarations"):
-            require(not order.heads, "extra-checkpoint")
-    # Checkpoints count logical STARTED events. A killed launch can leave
-    # such an event without a corresponding physical entry in the journal.
-    first, second = (5 if head == 6 else 3), (9 if head == 10 else 7)
-    for n, count in zip(order.heads, order.entries):
-        require(count == int(n >= first) + int(n >= second), "checkpoint-entries")
-        require(n in (0, head) or tx[n-1] != tx[n], "partial-transaction")
+    order.synced(5 if head == 6 else 3, 9 if head == 10 else 7)
     if "after-claim" not in actions:
         shared.add(3)  # First CLAIMED and STARTED may share a commit.
     previous = 0
     for i, current in enumerate(tx, 1):
         previous = integer(current, previous if i in shared else previous+1, previous+1)
+    return paused
 
 
 def original_due(order, delay):
@@ -506,36 +672,22 @@ def original_due(order, delay):
 
 
 def schedule_bracket(report, order, case, trial):
-    """Check real first-worker observations, including interrupted peer prefixes."""
-    real = case.startswith("timer-replay-") and report.timer["timing"][trial]["clock"] == "real"
-    settings = case == "settings-01" and trial.startswith("takeover-")
-    if not (real or settings) or "wait-committed" not in order.actions:
-        return  # Order.finish rejects any unconsumed bracket.
-
-    # A short capture reaches the wait mark but fails before capture-ack.
-    # Select the hook from the full trusted schedule even for that prefix.
+    """Check a real completion sample, including those in interrupted peer prefixes."""
+    if "schedule-bracket" not in order.data:
+        return  # The script already requires or excludes one.
+    # Select the hook from the full trusted schedule: a short capture fails
+    # before capture-ack. The wire trials arm no cut in either build.
     _, _, delay, schedule = report.cells[case, trial]
     capture = "capture-ack" in schedule
-    armed = report.mode == "instrumented"
+    armed = report.mode == "instrumented" and case != "wire-01"
     stamp = order.one("schedule-bracket", "captureReapedMs scheduled privateMs hitMs inspectMs "
                       "firstWaitingMs uncertaintyUs")
-    killed = "kill-reap" in order.actions
-    expected = ["dispatch"]
-    if armed:
-        expected.append("@capture-before-cleanup" if capture else "@wait-committed")
-    if capture:
-        # The paused inspect has both a pre-read and a post-read at WAITING.
-        expected.extend(["checkpoint", "checkpoint", "schedule-bracket", "wait-committed"])
-        if killed:
-            expected.extend(["capture-ack", "release-capture", "@wait-committed", "capture-cleanup",
-                             "cleanup-ack"])
-    else:
-        expected.extend(["checkpoint", "schedule-bracket", "capture-cleanup", "wait-committed"])
-    invoke = order.capture_prefix(expected)
+    invoke, _ = order.brackets[0]
     lower = integer(stamp["captureReapedMs"], invoke)
     scheduled = integer(stamp["scheduled"], lower)
-    wait, = order.data["wait-committed"]
-    same(scheduled, wait["scheduled"], "schedule-time")
+    if case != "wire-01":
+        wait, = order.data["wait-committed"]
+        same(scheduled, wait["scheduled"], "schedule-time")
     integer(stamp["uncertaintyUs"], 2001, 4001 + delay//2)
     observed = [integer(stamp["privateMs"])]
     if armed:
@@ -550,14 +702,16 @@ def schedule_bracket(report, order, case, trial):
         observed.append(integer(stamp["inspectMs"]))
     first = min(observed)
     same(stamp["firstWaitingMs"], first, "schedule-observation")
-    require(scheduled <= first and (not killed or max(observed) < scheduled + delay),
+    # Every path replaces A only after finding its clock still before D.
+    replaced = "replace-B" in order.actions
+    require(scheduled <= first and (not replaced or max(observed) < scheduled + delay),
             "schedule-bracket")
 
 
 def takeover(order, leg, delay, *, armed=True, reset=False, interrupted=False):
     """Both actual real-time legs, distinct from the retimed judge exercises."""
     due = original_due(order, delay)
-    (invoke, ack), = order.brackets
+    invoke, ack = order.brackets[-1]
     if leg == "before":
         require(due - delay//2 + 5 <= invoke <= ack <= due - delay//4, "before-takeover")
         integer(order.one("pre-due-inspect", "waiting")["waiting"])
@@ -565,25 +719,24 @@ def takeover(order, leg, delay, *, armed=True, reset=False, interrupted=False):
         require(invoke > due, "after-takeover")
     bounds = order.one("dispatch-bracket",
                        "uncertaintyUs receiptAfterInvokeUs launchAfterInvokeUs execAfterInvokeUs")
-    error = integer(bounds["uncertaintyUs"], 2001, 4001 + delay//2)
+    # D is exact. Only the offset between the two clocks is uncertain.
+    error = integer(bounds["uncertaintyUs"], 1, 2001 + delay//2)
     receipt = integer(bounds["receiptAfterInvokeUs"])
     launch = integer(bounds["launchAfterInvokeUs"], receipt)
     elapsed = integer(bounds["execAfterInvokeUs"], launch)
-    # The dispatch note is made at exec. Only the successor's launch can
-    # supply X, and the instrumented worker stays paused through the fire hit.
-    fire_hit = ["@fire-committed"] if armed else []
-    order.sequence("worker", "dispatch", "kill-reap", "takeover", *fire_hit,
-                   "dispatch", "dispatch-bracket")
-    # A reset must still be observed within the independent watchdog.
+    # A reset must still be observed within the independent watchdog. The
+    # launch can fall inside the uncertainty, but the exec never can. Both
+    # bounds allow for the fraction dropped from the invocation time.
     wait = max(0, due-invoke)
     require(elapsed <= (wait + 10000)*1000 and (elapsed >= delay*1000) == reset
-            and launch + error >= wait*1000, "dispatch-window")
+            and min(launch + error, elapsed) >= (wait - 1)*1000, "dispatch-window")
+    # The fire and STARTED samples precede the commit behind this launch.
+    latest = invoke + 1 + (launch + error)//1000
     if armed:
-        integer(order.clocks[-1], max(due, invoke), invoke + (elapsed + error)//1000)
+        integer(order.clocks[-1], invoke + delay if reset else max(due, invoke), latest)
     if leg == "before":
         # O >= D-L/2 and R <= D-L/4 on the same monotonic timeline.
         require(receipt <= delay*250 and launch - receipt >= delay*250, "dispatch-window")
-        order.sequence("takeover", "pre-due-inspect", "dispatch-bracket")
     require(abs(elapsed - receipt - order.after_ack[-1]) <= 1, "dispatch-clock")
     if reset or interrupted:
         return due, None
@@ -592,18 +745,25 @@ def takeover(order, leg, delay, *, armed=True, reset=False, interrupted=False):
     eligible = integer(terminal["releaseAfterEligibilityMs"], 0, 10000)
     require(abs(eligible + wait - elapsed//1000) <= 1, "eligibility-clock")
     fire = integer(terminal["fired"], max(invoke, due))
-    integer(terminal["started"], fire, invoke + (elapsed + error)//1000)
-    order.sequence("dispatch-bracket", "await-terminal")
+    integer(terminal["started"], fire, latest)
     return due, fire
+
+
+def real_samples(order, leg, due):
+    """Every pass from acquisition through the one the fire hit reports."""
+    samples = order.one("decisions", "samples")["samples"]
+    require(type(samples) is list and samples and (len(samples) > 1) == (leg == "before"), "timer-polls")
+    last = order.brackets[-1][0]
+    for sample in samples[:-1]:
+        last = integer(sample[0], last, due-1)
+        same(sample, [last, due, due, None], "defer-sample")
+    same(samples[-1], [order.clocks[-1], due, None, 5], "fire-sample")
 
 
 def timer_evidence(order, case, trial, mode, delay):
     real = trial in ("before", "after")
-    capture = "capture-ack" in order.actions
-    offer = (case, trial, mode) == ("timer-replay-01", "before", "release")
     order.expect("wrong-epoch", dict(refused=3))
     order.expect("capture-cleanup", dict(scratchRemoved=True, transcriptUnlinked=True))
-    order.sequence("worker", "capture-cleanup", "kill-reap", "takeover")
     if real:
         due, fire = takeover(order, trial, delay, armed=mode == "instrumented")
     else:
@@ -614,55 +774,33 @@ def timer_evidence(order, case, trial, mode, delay):
         integer(terminal["releaseAfterEligibilityMs"], 0, 10000)
         integer(terminal["takeoverToExecMs"], terminal["releaseAfterEligibilityMs"])
     if mode == "release":
-        if offer:
+        if (case, trial) == ("timer-replay-01", "before"):
             order.expect("release-arm-ignored", dict(unread=True, replyBytes=0))
-            order.sequence("kill-reap", "release-arm-ignored", "takeover")
         return []
     cuts = [("wait-committed", 2)]
-    if capture:
+    if "capture-ack" in order.actions:
         cuts.insert(0, ("capture-before-cleanup", 2))
-        order.sequence("worker", "@capture-before-cleanup", "wait-committed", "capture-ack", "release-capture",
-                       "@wait-committed", "capture-cleanup", "cleanup-ack", "kill-reap")
-    else:
-        order.sequence("worker", "@wait-committed", "capture-cleanup", "wait-committed", "kill-reap")
     if trial == "due-minus-one":
         cuts.append(("poll-empty", 3))
     cuts.append(("fire-committed", 3))
-    order.sequence("takeover", "@fire-committed", "await-terminal")
-    samples = order.data.pop("decisions")
     if real:
-        order.sequence("@fire-committed", "dispatch-bracket", "decisions", "await-terminal")
-        final, = samples
-        fields(final, ("samples",))
-        polls = final["samples"]
-        require(type(polls) is list and polls and (len(polls) > 1) == (trial == "before"), "timer-polls")
-        last = order.brackets[0][0]
-        for poll in polls[:-1]:
-            last = integer(poll[0], last, due-1)
-            same(poll, [last, due, due, None], "defer-sample")
-        same(polls[-1], [fire, due, None, 5], "fire-sample")
+        real_samples(order, trial, due)
         require(order.clocks[-1] == fire, "fire-clock")
     else:
         defer = [[due-1, due, due, None]] if trial == "due-minus-one" else []
-        early = ["@poll-empty", "decisions"] if defer else []
-        order.sequence("worker", "dispatch", "kill-reap", "takeover", *early,
-                       "@fire-committed", "dispatch", "decisions", "await-terminal")
         expected = [dict(samples=defer)] if defer else []
         expected.append(dict(samples=defer + [[fire, due, None, 5]]))
-        same(samples, expected, "controlled-samples")
+        order.expect("decisions", *expected)
         same(order.clocks, [due-delay, *([due-1] if defer else []), fire], "controlled-clocks")
     return cuts
 
 
 def mapper(order, trial, accepted):
     observed = order.one(trial, "exit elapsedMs")
-    last = "inspect-ready" if accepted else "check-unchanged"
-    order.sequence(last, trial)
     if trial != "timeout":
         same(observed["exit"], 0 if accepted else 2, "mapper-exit")
         integer(observed["elapsedMs"], 0, 4999)
         return
-    order.sequence(last, "mapper-deadline", trial)
     d = order.one("mapper-deadline", "limitMs exit forkToExecUs signalUs firstSignal signalAcceptedUs "
                   "signalBoundUs exitUs refusalUs reapedBeforeRefusal engineReapConfirmed reapedByUs operatorExitUs")
     for key in d.keys() - {"exit", "reapedBeforeRefusal", "engineReapConfirmed"}:
@@ -677,12 +815,10 @@ def mapper(order, trial, accepted):
     same(observed, dict(exit=code, elapsedMs=d["exitUs"]//1000), "mapper-timeout")
 
 
-def watchdog(order, peer):
-    death = ["kill-reap"] if "kill-reap" in order.actions else []
-    order.sequence("worker", "dispatch", "helper-ack", *death, "guard-deadline", "watchdog", "confirm-exit")
+def watchdog(order, trial, peer):
     d = order.one("guard-deadline", "releaseBracketUs clockSource releaseSendUs releaseUpperUs guardUs "
                   "releaseBeginUs releaseAcceptedUs releaseReceivedUs exerciseUs signalBoundUs cleanupBoundUs "
-                  "reapedByUs createUs forkUs execUs reporterExitUs reporterFromGuardUs members")
+                  "reapedByUs createUs forkUs execUs reporterExitUs reporterFromGuardUs judgeHoldUs members")
     for key in d.keys() - {"clockSource", "members"}:
         integer(d[key], -60_000_000 if key in ("guardUs", "releaseBeginUs") else 0)
     require(d["clockSource"] == ("send" if peer else "grant") and d["exerciseUs"] == 60_000_000
@@ -690,8 +826,13 @@ def watchdog(order, peer):
             and d["guardUs"] <= 0 and d["guardUs"] <= d["releaseBeginUs"] <= d["releaseSendUs"]
             <= d["releaseUpperUs"] == min(d["releaseAcceptedUs"], d["releaseReceivedUs"])
             and d["releaseReceivedUs"] <= d["createUs"] <= d["forkUs"] <= d["execUs"]
-            and d["reapedByUs"] <= d["reporterExitUs"] <= d["cleanupBoundUs"]
+            and d["reapedByUs"] <= d["reporterExitUs"] <= d["cleanupBoundUs"] + d["judgeHoldUs"]
             and type(d["members"]) is list and len(d["members"]) == 2, "guard-deadline")
+
+    # With a live owner the judge stops the guard at its exit syscall, for one
+    # private read. Only that time is excused, and only after both deaths.
+    require((d["judgeHoldUs"] > 0) == (trial == "live-watchdog"), "guard-hold")
+    leaving = d["reapedByUs"] - d["judgeHoldUs"]
 
     def from_guard(offset, reported):
         # The observer truncates each difference separately to microseconds.
@@ -707,7 +848,7 @@ def watchdog(order, peer):
         require(member["firstSignal"] in (9, 15) and member["exit"] == -9
                 and d["execUs"] <= member["signalUs"]
                 and member["signalUs"] >= d["releaseUpperUs"] + 60_000_000
-                and member["signalUs"] <= member["killUs"] <= member["exitUs"] <= d["reapedByUs"]
+                and member["signalUs"] <= member["killUs"] <= member["exitUs"] <= leaving
                 and member["signalUs"] <= min(member["signalAcceptedUs"], member["exitUs"]) <= 60_500_000
                 and member["killAcceptedUs"] >= member["killUs"], "guard-member")
         for event in ("signal", "kill", "exit"):
@@ -724,8 +865,9 @@ def watchdog(order, peer):
     integer(d["releaseBracketUs"], 1)
     require(d["releaseBracketUs"] - (d["releaseUpperUs"] - d["releaseSendUs"]) in (0, 1)
             and (d["clockSource"] != "send" or d["releaseSendUs"] == 0), "guard-bracket")
-    same(terminal, dict(terminal, releaseBracketUs=d["releaseBracketUs"], reapedByMs=d["reapedByUs"]//1000+1),
-         "guard-reap")
+    same(terminal["releaseBracketUs"], d["releaseBracketUs"], "guard-bracket")
+    # The hold is truncated separately, so the difference can round down.
+    integer(terminal["reapedByMs"], (leaving - int(d["judgeHoldUs"] > 0))//1000 + 1, leaving//1000 + 1)
 
 
 def wire(order, trial, spec, row):
@@ -743,7 +885,6 @@ def wire(order, trial, spec, row):
                 require(evidence["bytes"] == spec["pressureBodyBytes"]+4 and
                         (evidence["transport"] == "file" or evidence["pressure"]), "wire-pressure")
         order.expect("fragment", *(dict(transport=staged["transport"], bytes=n) for n in (1, 4, 5)))
-        order.sequence("worker", "fragment", "fragment", "fragment", "wait-committed")
         return
     if trial in spec["failures"]["trials"]:
         event = order.one("inspect-failed", "bytes exit")
@@ -753,19 +894,16 @@ def wire(order, trial, spec, row):
     else:
         integer(order.one("whole-group-exit", "elapsedUs")["elapsedUs"], 1, 5_000_001)
         if trial in spec["mapperFaults"]["trials"]:
-            order.sequence("whole-group-exit", "start")
             recipe = spec["mapperFaults"]["trials"][trial]
             event = order.one("start", "bytes exit mapperExit")
             same([event["exit"], event["mapperExit"]], [2, recipe["exit"]], "wire-mapper")
         else:
-            order.sequence("worker", "whole-group-exit", "inspect-blocked")
             recipe = spec["malformed"]["trials"][trial]
             event = order.one("inspect-blocked", "bytes exit")
             same(event["exit"], recipe["exit"], "wire-exit")
         if "hex" in recipe:
             same(event["bytes"], len(bytes.fromhex(recipe["hex"])), "wire-length")
         if "prependBody" in recipe:
-            order.sequence("whole-group-exit", "ordinary-component", "inspect-blocked")
             integer(event["bytes"], 489 if trial.endswith("-failed") else 272,
                     489 if trial.endswith("-failed") else 4096)
             order.expect("ordinary-component", dict(hostReplyBytes=0, externalRequests=0, effectRecords=0,
@@ -774,69 +912,46 @@ def wire(order, trial, spec, row):
 
 
 def recovery(order, case, trial, *, peer=False):
+    watched = order.watched() if "watch-no-retry" in order.actions else None
     if case == "drain-01":
         for name in ("takeover-idle", "takeover-older", "drain-older"):
             order.expect(name, dict(refused=1, exit=4))
     if case == "guard-01":
         if trial in ("owner-stuck", "live-watchdog"):
-            watchdog(order, peer)
-        if trial in ("owner-finish", "owner-exit-unconfirmed"):
-            order.expect("guard-evidence", dict(transcript=True, separateExitFacts=True))
-            order.sequence("kill-reap", "remove-gate", "guard-evidence", "confirm-finish")
-        if trial.endswith("-unconfirmed"):
-            order.sequence("helper-ack", "@withhold-exit", "withhold-exit", "remove-gate")
-            return [("withhold-exit", 2)]
+            watchdog(order, trial, peer)
+            return []
+        # An ordinary finish confirms the exit. Both cuts must withhold it.
+        withheld = trial.endswith("-unconfirmed")
+        order.expect("guard-evidence", dict(transcript=True, separateExitFacts=True, withheld=withheld))
+        return [("withhold-exit", 2)] if withheld else []
     if case == "lost-start-01":
         if trial == "after-entry":
-            integer(order.one("watch-no-retry", "elapsedMs")["elapsedMs"], 10000)
+            integer(order.one("watch-no-retry", "elapsedMs")["elapsedMs"], 10000, watched)
         elif trial == "before-release":
-            order.sequence("worker", "@started", trial, "kill-reap")
             return [("started", 2)]
         else:
-            cut = "mid-header" if trial == "mid-header" else "released"
-            order.sequence("worker", "dispatch", trial, "kill-reap")
-            order.sequence("worker", "@"+cut, trial, "kill-reap", "kill-group", "delivery", "confirm-exit")
             order.expect("delivery", dict(bytes=2 if trial == "mid-header" else 0,
                                           ownerReaped=True, groupReaped=True))
-            return [(cut, 2)]
+            return [("mid-header" if trial == "mid-header" else "released", 2)]
     if case == "pre-start-01":
         if trial == "claimed":
-            order.sequence("worker", "@claimed", "after-claim", "kill-reap", "takeover", "@prepared",
-                           "check-requeue", "dispatch", "@wait-committed", "wait-committed")
-            order.checkpoint("after-claim", -1, (2,))
-            order.checkpoint("@prepared", 1, (3,))
             return [("claimed", 2), ("prepared", 3), ("wait-committed", 3)]
-        order.sequence("worker", "@prepared", "fail-prepare" if trial == "prepare" else "substitute-handler")
-        order.checkpoint("@prepared", 1, (1,))
-        order.checkpoint("inspect-ready", -1, (1,))
         order.expect("inspect-ready", dict(exit=6))
         return [("prepared", 2)]
     if case == "stale-owner-01" and trial.startswith("stale-"):
-        order.sequence("remove-gate", "@reporter-ready", "pause-reporter", "@stale-rejected",
-                       "submit-stale", "resume-reporter", "@wait-committed", "wait-committed")
         order.expect("submit-stale", dict(inject=trial, expectedHead=2 if trial == "stale-head" else 3,
                                           expectedEpoch=1 if trial == "stale-epoch" else 2))
         require(len(set(order.clocks)) == 1, "reporter-clock")
         return [("reporter-ready", 2), ("stale-rejected", 2), ("wait-committed", 2)]
     if trial in ("fire-first", "takeover-first", "before-fire", "after-fire"):
         start = order.clocks[0]
-        after = trial in ("fire-first", "after-fire")
         cuts = [("wait-committed", 2)]
         clocks = [start]
         if trial == "fire-first":
             cuts.append(("takeover-observed", 2))
             clocks.append(start+2001)
-        cuts.append(("fire-committed" if after else "fire-before-commit", 2))
+        cuts.append(("fire-committed" if trial in ("fire-first", "after-fire") else "fire-before-commit", 2))
         clocks.append(start+2000)
-        mark = "after-fire" if after else ("pause-before-writer" if trial == "takeover-first" else "before-fire")
-        pause = ["@takeover-observed", "pause-takeover"] if trial == "fire-first" else []
-        order.sequence("worker", "@wait-committed", "wait-committed", *pause, "set-due", "@"+cuts[-1][0], mark)
-        if not after:
-            order.checkpoint(mark, 1, (4,))
-        successor = "ack-takeover" if trial == "fire-first" else "takeover"
-        verify = ["dispatch"] if len(order.dispatches) == 2 else []
-        order.sequence("worker", "dispatch", "@wait-committed", mark, successor, *verify,
-                       "check-fired-prefix" if after else "await-terminal")
         if trial == "takeover-first":
             cuts.append(("takeover-acquired", 3))
             clocks.append(start+2001)
@@ -844,8 +959,6 @@ def recovery(order, case, trial, *, peer=False):
             event = order.one("takeover-dispatch", "head execAfterInvokeUs")
             integer(event["head"], 7, 7)
             integer(event["execAfterInvokeUs"], 0, 1_999_999)
-            order.sequence("dispatch", "ack-winner", "@takeover-acquired", "pause-winner", "check-wait",
-                           "release-winner", "dispatch", "takeover-dispatch")
             require(order.after_ack[-1] <= event["execAfterInvokeUs"], "takeover-dispatch")
         if case == "stale-owner-01":
             order.expect("stale-exit", dict(exit=4))
@@ -859,19 +972,11 @@ def observations(report, row, case, trial, order, exits, peer_race):
         return timer_evidence(order, case, trial, report.mode, row["delayMs"])
     if exits:
         order.expect(trial, *(dict(exit=code) for code in exits))
-        calls = row["probes"].get("canonical", [])
-        order.expect("canonical", *(dict(bytes=c["inputBytes"], exit=c["exit"]) for c in calls))
-        sequence = []
-        for i in range(len(exits)):
-            sequence.extend(["checkpoint", order.actions[1], "inspect", trial, "checkpoint", "check-unchanged"])
-            if i < len(calls):
-                sequence.append("canonical")
-        order.sequence(*sequence)
+        order.expect("canonical", *(dict(bytes=c["inputBytes"], exit=c["exit"])
+                                    for c in row["probes"].get("canonical", [])))
     elif case == "codec-01":
         order.expect(trial, dict(exit=2 if trial == "document-129" else 0))
     elif case == "identity-01" and trial in report.probes[case]["links"]:
-        order.sequence("worker", "@wait-committed", "wait-committed", "set-due", "check-copy",
-                       "physical-delta", "replace-link", "export")
         order.expect("export", dict(exit=6))
         order.expect("output", {}, dict(exit=6))
         order.expect("physical-delta", dict(fields=10))
@@ -886,34 +991,24 @@ def observations(report, row, case, trial, order, exits, peer_race):
         wire(order, trial, report.probes[case], row)
     elif case == "admission-01":
         if trial.endswith("-commit"):
-            cut = "admission-committed" if trial == "after-commit" else "admission-before-commit"
-            order.sequence("@"+cut, "start-to-cut", "admission-root-unlocked", "kill-submitter")
-            order.checkpoint("inspect-ready", -1, (1,))
             order.expect("admission-root-unlocked", {})
-            return [(cut, 1)]
-        label = "race-P-Q" if trial == "conflict-race" else "race-P-P"
-        order.sequence(label, "checkpoint", "checkpoint", "checkpoint", "inspect-ready")
-        same(order.heads, [1, 1, 1], "race-heads")
-        race = order.one(label, "winner mapped")
+            return [("admission-committed" if trial == "after-commit" else "admission-before-commit", 1)]
+        race = order.one("race-P-Q" if trial == "conflict-race" else "race-P-P", "winner mapped")
         integer(race["winner"], 0, 1)
         integer(race["mapped"], 2, 2)
         if peer_race:
             return [("peer-mapped", None)]*2
     elif case == "root-01":
         members = 1 if report.complete["command"] == "controls" else ROOT_MEMBERS[report.engine]
-        if trial.endswith("-publication"):
-            if trial == "after-publication":
-                order.sequence("@root-published", "start-to-cut", "publication-membership", "kill-submitter")
-                order.expect("publication-membership", dict(members=members))
-                return [("root-published", None)]
-            order.sequence("@root-before-publication", "start-to-cut", "kill-submitter")
+        if trial == "before-publication":
             return [("root-before-publication", None)]
+        if trial == "after-publication":
+            order.expect("publication-membership", dict(members=members))
+            return [("root-published", None)]
         if trial == "first-use-race":
             other = report.contender["engine"]
             order.expect("first-waiter", dict(holder="driver", waiter=report.engine))
             order.expect("queued-both", dict(holder=report.engine, waiter=other))
-            order.sequence("write-A", "first-waiter", "queued-both", *["checkpoint"]*4, "one-winner")
-            same(order.heads, [1]*4, "race-heads")
             won = order.one("one-winner", "contender payload members")
             require(won["contender"] == other and
                     lock(won["payload"])["sha256"] == report.contender["artifactSha256"], "contender")
@@ -935,7 +1030,6 @@ def observations(report, row, case, trial, order, exits, peer_race):
     elif "completed-copy" in order.actions:
         order.expect("physical-delta", dict(fields=10))
         order.expect("completed-copy", dict(head=8, healthy=True, exactDelta=True))
-        order.sequence("physical-delta", "completed-copy")
     else:
         return recovery(order, case, trial, peer=report.complete["command"] == "controls")
     return []
@@ -974,12 +1068,10 @@ def trace(report, row, key, stage, *, result="pass", renamed=None):
         extra.append("unreleased")
         split = actions.index("completed-copy")+1
         second = Order(row["unreleased"], actions[split:])
+        second.follow(READY + "worker @started kill-reap 3 3 physical-delta 3 unreleased-copy")
+        second.synced()
         second.expect("physical-delta", dict(fields=8))
         second.expect("unreleased-copy", dict(head=3, healthy=True, exactDelta=True))
-        second.sequence("checkpoint", "checkpoint", "worker", "@started", "kill-reap",
-                        "checkpoint", "checkpoint", "physical-delta", "checkpoint", "unreleased-copy")
-        same([second.heads, second.entries], [[0, 1, 3, 3, 3], [0, 0, 1, 1, 1]], "unreleased-start")
-        require(not second.dispatches, "unreleased-start")
         second.finish([("started", 2)])
         actions = actions[:split]
     if case == "descriptor-01" and trial in ("stale-pin", "changed-handler"):
@@ -987,10 +1079,12 @@ def trace(report, row, key, stage, *, result="pass", renamed=None):
     expected["probes"], exits = probe_records(report, doc, case, trial)
     fields(row, (*expected, *extra))
     same({k: row[k] for k in expected}, expected, "trial-binding")
+    peer_race = renamed is not None
     order = Order(row["order"], actions)
-    history(row, order, case, trial)
+    paused = history(row, order, case, trial)
+    order.follow(script(report, case, trial, actions, paused=paused, peer_race=peer_race))
     schedule_bracket(report, order, case, trial)
-    order.finish(observations(report, row, case, trial, order, exits, renamed is not None))
+    order.finish(observations(report, row, case, trial, order, exits, peer_race))
 
 
 @checked
@@ -1032,103 +1126,97 @@ def engine(raw, info, batch, engine, build_kind, subjects, *, pins=None, contend
     return results
 
 
-def interrupted(report, replay, change, leg, lost):
+def verifier_calls(report, replay, change, elapsed):
+    """One replaced verifier, on the stores and transcript the valid one accepted.
+
+    The judge logs only these calls, still on the lost trial's clock.
+    """
+    fields(replay, ("case", "trial", "seed", "actions", "order"))
+    verification = report.timer["verification"]
+    proofs = verification["actions"][:3]
+    wrong, = (i for i, proof in enumerate(proofs) if verification[proof]["mutant"] == change)
+    actions = proofs[:wrong]
+    same([replay[k] for k in ("case", "trial", "seed", "actions")], [*LOST, 1, actions], "control-replay")
+    order = Order(replay["order"], actions, epoch=4, elapsed=elapsed)
+    # Stable reads surround every call, including the one whose verdict
+    # fails. Only an accepted verdict adds a mark.
+    order.follow("".join(f"4 4 {proof} " for proof in actions) + "4 4")
+    order.synced()
+    for proof in actions:
+        order.expect(proof, dict(assertion=verification[proof]["assertion"]))
+    order.finish([])
+    return order.elapsed
+
+
+# The last completed action, then the end of the log. A failure after the
+# action can leave observations behind, but never the check that it failed.
+FAILURES = {
+    "duplicate-entry": ("takeover", "decisions"),
+    "reset-timer": ("takeover", "takeover"),
+    "reset-dispatch": ("takeover", "dispatch-bracket"),
+    "session-drift": ("inspect-wait", "inspect-wait"),
+    "forged-replay": ("start-discard", "start-discard"),
+    "same-wrong-answer": ("await-terminal", "await-terminal"),
+    "leaked-fence": ("worker", "@capture-before-cleanup 4"),  # public disclosure, after the private check
+    "swapped-history": ("worker", "worker"),  # STARTED must validate before any dispatch
+    "projection-drift": ("worker", "@capture-before-cleanup"),
+    "disposition-drift": ("worker", "dispatch"),
+    "admission-drift": ("takeover", "decisions"),
+    "mixed-admission": ("race-P-Q", "race-P-Q"),
+    "wrong-cut": ("worker", "dispatch"),  # a malformed hit is never logged
+    "short-capture": ("wait-committed", "wait-committed"),
+}
+
+
+def interrupted(report, replay, change, trial):
     """The caught row records the innermost interrupted trial, not a full pass."""
     fields(replay, ("case", "trial", "seed", "actions", "order"))
-    if lost is not None:
-        proofs = report.timer["verification"]["actions"][:3]
-        first_bad = {"reject-all": 0, "accept-all": 1, "attempt-id-only": 2}[change]
-        actions = lost["actions"] + proofs[:first_bad]
-        same(replay["order"][:len(lost["order"])], lost["order"], "verifier-setup")
-        case, trial = "lost-start-01", "after-entry"
-    else:
-        case = {"disposition-drift": "wire-01", "mixed-admission": "admission-01"}.get(
-            change, "timer-replay-01")
-        trial = leg
-        last = {"mixed-admission": "race-P-Q", "forged-replay": "start-discard",
-                "short-capture": "wait-committed", "same-wrong-answer": "await-terminal",
-                "session-drift": "inspect-wait", "reset-dispatch": "takeover",
-                "reset-timer": "takeover", "duplicate-entry": "takeover",
-                "admission-drift": "takeover"}.get(change, "worker")
-        full = report.cells[case, trial][3][1:]
-        actions = full[:full.index(last)+1]
+    case = {"disposition-drift": "wire-01", "mixed-admission": "admission-01"}.get(change, "timer-replay-01")
+    action, last = FAILURES[change]
+    full = report.cells[case, trial][3][1:]
+    actions = full[:full.index(action)+1]
     same([replay[k] for k in ("case", "trial", "seed", "actions")],
          [case, trial, 1, actions], "control-replay")
     order = Order(replay["order"], actions)
+    log = script(report, case, trial, full, peer_race=change == "mixed-admission")
+    order.follow(log[:log.index(f" {last} ") + 1 + len(last)])
+    order.synced()
+    same(order.dispatches, [3, 7][:len(order.dispatches)], "interrupted-dispatch")
     schedule_bracket(report, order, case, trial)
-    if change in ("mixed-admission", "forged-replay", "swapped-history"):
-        launches = []
-    elif change in ("duplicate-entry", "admission-drift", "reset-dispatch", "same-wrong-answer"):
-        launches = [3, 7]
-    else:
-        launches = [3]
-    same(order.dispatches, launches, "interrupted-dispatch")
-    cuts = []
-    if lost is not None:
-        recovery(order, case, trial)
-        # The innermost trial records its stable read before and after
-        # *every* verifier call. Only a successful verdict adds a mark.
-        tail = []
-        for proof in proofs[:first_bad]:
-            order.expect(proof, dict(assertion=report.timer["verification"][proof]["assertion"]))
-            tail.extend(["checkpoint", "checkpoint", proof])
-        tail.extend(["checkpoint", "checkpoint"])
-        start = len(lost["order"])
-        same(order.names[start:], tail, "verifier-calls")
-        for event in order.records[start:]:
-            if event["action"] == "checkpoint":
-                same([event["head"], event["entries"]], [4, 1], "verifier-store")
-    elif change == "mixed-admission":
+    if change == "same-wrong-answer":
+        order.finish(timer_evidence(order, case, trial, report.mode, 2000))
+        return
+    cuts = [("capture-before-cleanup", 2)] if "@capture-before-cleanup" in order.tokens else []
+    if change == "mixed-admission":
         cuts = [("peer-mapped", None)]*2
-        same(order.names, ["fresh", "@peer-mapped", "@peer-mapped", "race-P-Q"], "mixed-admission")
         order.expect("race-P-Q", dict(winner=0, mapped=2))
-    elif change == "same-wrong-answer":
-        cuts = timer_evidence(order, case, trial, report.mode, 2000)
-        order.checkpoint("await-terminal", -1, (8,))
-        require(order.entries[-1] == 2 and order.names[-1] == "await-terminal", "interrupted-output")
-    elif change in ("swapped-history", "wrong-cut"):
-        # STARTED must validate before dispatch; a malformed hit is never logged.
-        order.capture_prefix(["dispatch"] if change == "wrong-cut" else [])
-    elif change in ("leaked-fence", "projection-drift", "short-capture"):
-        cuts = [("capture-before-cleanup", 2)]
-        if change == "short-capture":
-            original_due(order, 2000)
-        else:
-            # Only the public disclosure reaches inspect's private pre-check.
-            checks = ["checkpoint"] if change == "leaked-fence" else []
-            order.capture_prefix(["dispatch", "@capture-before-cleanup", *checks])
-    elif "kill-reap" in actions:
-        cuts = [("wait-committed", 2)]
-        if trial == "before":
-            cuts.insert(0, ("capture-before-cleanup", 2))
+    if "kill-reap" in actions:
+        cuts.append(("wait-committed", 2))
         order.expect("capture-cleanup", dict(scratchRemoved=True, transcriptUnlinked=True))
-        if "wrong-epoch" in actions:
-            order.expect("wrong-epoch", dict(refused=3))
-        if change in ("session-drift", "reset-timer"):
-            original_due(order, 2000)
-        else:
-            cuts.append(("fire-committed", 3))
-            reset = change == "reset-dispatch"
-            due, _ = takeover(order, trial, 2000, reset=reset, interrupted=True)
-            if not reset:
-                order.sequence("dispatch-bracket", "decisions")
-                samples = order.one("decisions", "samples")["samples"]
-                require(type(samples) is list and len(samples) >= 2, "peer-samples")
-                last = order.brackets[0][0]
-                for sample in samples[:-1]:
-                    last = integer(sample[0], last, due-1)
-                    same(sample, [last, due, due, None], "peer-defer")
-                same(samples[-1], [order.clocks[-1], due, None, 5], "peer-fire")
+    if "wrong-epoch" in actions:
+        order.expect("wrong-epoch", dict(refused=3))
+    if "dispatch-bracket" in order.tokens:
+        cuts.append(("fire-committed", 3))
+        reset = change == "reset-dispatch"
+        due, _ = takeover(order, trial, 2000, reset=reset, interrupted=True)
+        if not reset:
+            real_samples(order, trial, due)
+    elif "wait-committed" in actions:
+        original_due(order, 2000)
     order.finish(cuts)
 
 
 class Judge:
     """Keep setup and verdicts associated with their specific staged peer."""
 
-    def __init__(self, report, subjects):
+    def __init__(self, report, subjects, controls):
         self.report = report
         self.subjects = iter(subjects)
         self.selected = []
+        self.required = {c["case"]: c for c in controls if c["variants"]}
+        for name, assertion in (("wrong-cut", "cut-key"), ("short-capture", "short-frame")):
+            self.required[name] = dict(assertion=assertion,
+                                       variants=[dict(change=name, combined=False, trial="before")])
 
     def peer(self, label, *, combined=False):
         subject = next(self.subjects)
@@ -1213,7 +1301,8 @@ class Judge:
                     fields(reset, ("result", "timing", "assertion", "offsets", "samples"))
                     require(reset["result"] == "exercise" and reset["timing"] == row["trial"], "reset-leg")
             if not combined:
-                self.exercise(("lost-start-01", "after-entry"))
+                lost = self.exercise(LOST)
+                self.verifiers(lost["order"][-1]["ms"])
                 for trial in cases["evidence-pair-01"]["instrumented"]:
                     self.exercise(("evidence-pair-01", trial))
                 same(self.select(), dict(result="pass", case="valid-orderings", trial="verifier", seed=1,
@@ -1226,37 +1315,53 @@ class Judge:
                 self.exercise(("timer-consumed-01", "after-fire"))
         return role
 
-    def mutants(self, controls):
-        required = {c["case"]: c for c in controls if c["variants"]}
-        for name, assertion in (("wrong-cut", "cut-key"), ("short-capture", "short-frame")):
-            required[name] = dict(assertion=assertion, variants=[dict(change=name, combined=False, trial="before")])
+    def catch(self, name, variant):
+        """The driver restores the one named fault before it emits this row."""
+        cell = self.required[name]
+        row = self.select()
+        same(row, dict(result="caught", control=name, assertion=cell["assertion"], change=variant["change"],
+                       timing=variant["trial"], combined=variant["combined"], matrix="case" in cell,
+                       isolated=True, replay=row["replay"]), "caught-peer")
+        return row["replay"]
+
+    def summary(self, name, digests):
+        cell = self.required.pop(name)
+        if "case" not in cell:
+            return
+        assertion = cell["assertion"]
+        variants = [dict(v, descriptorSha256=d) for v, d in zip(cell["variants"], digests)]
+        same(self.select(), dict(result="pass", case=name, seed=1, trial=assertion, assertion=assertion,
+                                 variants=variants, schedule=["trial:"+assertion]), "peer-summary")
+
+    def verifiers(self, elapsed):
+        """Three substitutions within the separate peer's own paired run."""
+        valid = self.current
+        images = {valid["payloads"]["verifier"]["sha256"]}
+        for name in VERIFIERS:
+            variant, = self.required[name]["variants"]
+            subject = next(self.subjects)
+            image = lock(subject["payloads"]["verifier"])
+            require(image["sha256"] not in images, "shared-verifier")
+            images.add(image["sha256"])
+            same(subject, dict(valid, subject=variant["change"],
+                               payloads=dict(valid["payloads"], verifier=image)), "verifier-stage")
+            same(next(self.report.rows), subject, "peer-identify")
+            elapsed = verifier_calls(self.report, self.catch(name, variant), variant["change"], elapsed)
+            self.summary(name, [self.digest])
+
+    def mutants(self):
         # The peer run order differs from trials.json. Keep repeated labels
         # (two restart delays, two wrong answers) in their original positions.
         for name in ("duplicate-entry", "reset-timer", "reset-dispatch", "session-drift",
                      "forged-replay", "same-wrong-answer", "leaked-fence", "swapped-history",
-                     "projection-drift", "accept-all", "reject-all", "attempt-id-only",
-                     "mixed-admission", "wrong-cut", "short-capture"):
-            cell = required.pop(name)
-            assertion = cell["assertion"]
-            variants = []
-            for v in cell["variants"]:
+                     "projection-drift", "mixed-admission", "wrong-cut", "short-capture"):
+            digests = []
+            for v in self.required[name]["variants"]:
                 self.peer(v["change"], combined=v["combined"])
-                lost = None
-                if assertion.startswith("evidence-"):
-                    for leg in ("before", "after"):
-                        self.exercise(("timer-replay-01", leg))
-                    lost = self.exercise(("lost-start-01", "after-entry"))
-                row = self.select()
-                same(row, dict(result="caught", control=name, assertion=assertion, change=v["change"],
-                               timing=v["trial"], combined=v["combined"], matrix="case" in cell,
-                               replay=row["replay"]), "caught-peer")
-                interrupted(self.report, row["replay"], v["change"], v["trial"], lost)
-                variants.append(dict(v, descriptorSha256=self.digest))
-            if "case" in cell:
-                same(self.select(), dict(result="pass", case=name, seed=1, trial=assertion,
-                                         assertion=assertion, variants=variants, schedule=["trial:"+assertion]),
-                     "peer-summary")
-        require(not required and next(self.subjects, None) is None, "peer-coverage")
+                interrupted(self.report, self.catch(name, v), v["change"], v["trial"])
+                digests.append(self.digest)
+            self.summary(name, digests)
+        require(not self.required and next(self.subjects, None) is None, "peer-coverage")
 
 
 @checked
@@ -1264,9 +1369,9 @@ def controls(raw, info, batch, subjects, *, pins=None):
     """Return only the 22 passes, 19 catches and two timed exercises for Batch.check."""
     require(type(subjects) is list and len(subjects) == 22, "peer-count")
     report = Report(raw, info, batch, subjects, pins, "controls")
-    judge = Judge(report, subjects)
+    judge = Judge(report, subjects, batch.controls)
     role = judge.positive()
-    judge.mutants(batch.controls)
+    judge.mutants()
     # recovery_checks uses a fresh unannounced copy of the original peer.
     judge.current = role
     recovery_cases = ("drain-01", "stale-owner-01", "pre-start-01", "lost-start-01",

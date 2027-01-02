@@ -1,12 +1,13 @@
 """Fresh roots for interrupted transactions and stale, still-live owners."""
 from contextlib import closing, nullcontext
 import os
+from pathlib import Path
 import signal
 import time
 
 from boundaries import replace
 from contract import SCHEDULES, TRIALS, WATCHDOG, canonical, require, same
-from processes import EntryAudit, until, wall
+from processes import EntryAudit, ReceiptReads, compose, thread_group, until, wall
 from schedules import Transcripts, blocked, waiting
 from trial import HISTORY, NEGATIVE, auth, contents, fresh
 
@@ -115,8 +116,23 @@ def watch_blocked(t, worker):
     blocked(t)
 
 
+def ordered_receipts(t):
+    """Hold each acquisition line until a private read finds its epoch.
+
+    Install this only where no clock bounds the command's reply, since the
+    read delays it. The order within an engine is the same in every trial.
+    """
+    def committed(worker):
+        authority = t.snapshot()["authority"]
+        require(authority is not None and authority["epoch"] == t.epoch+1
+                and authority["state"] == "ACTIVE", "acquisition-commit")
+
+    t.observer.check_receipt = committed
+
+
 def lost_delivery(t, boundary):
     t.admit()
+    ordered_receipts(t)
     (t.witness / "observe-header").touch(0o600)
     t.observer.watch_input = boundary != "started"
     epoch = t.epoch + 1
@@ -174,6 +190,7 @@ def refuse_stale(t, action):
 
 def held(t, boundaries=(), *, helper=False, clock=None, audit=None):
     t.admit()
+    ordered_receipts(t)
     if t.case == "drain-01":
         refuse_stale(t, "takeover-idle")
     (t.witness / "hold-entry").touch(0o600)
@@ -203,19 +220,29 @@ def remove_gate(t):
     t.mark("remove-gate")
 
 
-def finish_app(t, app, files=None):
+def private_evidence(t, app, files, raw, reads=None):
+    """Check the guard's own files, by the descriptors pinned at its writes."""
+    live = t.observer.caller(app.parent) in t.observer.live
+    # A live owner may unlink the pair after its abandonment but need not.
+    # A dead one cannot have touched it, so there it must still be linked.
+    source = files.match(app, raw, retained=None if live else "guard-evidence")
+    files.exit_facts(app, source, raw, withheld=reads is not None,
+                     confirmation=reads.confirmation(app, source) if reads else None)
+    t.note("guard-evidence", transcript=True, separateExitFacts=True, withheld=reads is not None)
+
+
+def finish_app(t, app, files=None, reads=None):
     remove_gate(t)
     t.observer.wait(lambda: app.parent in t.observer.exits, until())
     t.interruption = "guard-finished"
     raw = t.history.physical(t.observer, [0])
     if files is not None:
-        source = files.match(app, raw, retained="guard-evidence")
-        files.exit_facts(app, source, raw, withheld=t.trial == "owner-exit-unconfirmed")
-        t.note("guard-evidence", transcript=True, separateExitFacts=True)
+        private_evidence(t, app, files, raw, reads)
     for child in t.observer.helpers:
         require(t.observer.exits.get(child.pid) == 0 and
                 t.observer.exit_times[child.pid] <= t.observer.exit_times[app.pid], "helper-exit")
     t.mark("confirm-finish")
+    return raw
 
 
 def guard(t):
@@ -223,21 +250,33 @@ def guard(t):
     withheld = t.trial.endswith("-unconfirmed")
     live = t.trial.startswith("live-")
     stuck = helper and not withheld
-    retained = not live and not stuck
     stopped = False
+    leaving = set()
 
     def before_exit(pid, number, args):
-        # The command is still running at the guard's exit_group syscall.
+        # The command is still running at the syscall that ends its guard.
+        # Any thread may make it: exit_group, or the last remaining exit.
         # Only the external judge can see this pause. An early ABANDONED
         # remains observable even if the worker then waits for a real reap.
         nonlocal stopped
-        if t.observer.apps and pid == t.observer.apps[0].parent:
-            require(not stopped and not t.observer.reading, "reporter-stop")
-            same(t.snapshot(), started, "live-before-stop")
-            stopped = True
+        obs = t.observer
+        if stopped or not obs.apps or thread_group(pid) != obs.apps[0].parent:
+            return
+        reporter = obs.apps[0].parent
+        if number == 60:
+            leaving.add(pid)
+            if {int(task.name) for task in Path(f"/proc/{reporter}/task").iterdir()} - leaving:
+                return  # another thread still runs the guard
+        require(not obs.reading, "reporter-stop")
+        at = time.monotonic()
+        same(t.snapshot(), started, "live-before-stop")
+        obs.judge_holds[reporter] = time.monotonic() - at
+        stopped = True
 
-    with (closing(Transcripts(t)) if retained else nullcontext()) as files:
-        audit = EntryAudit((231,), before_exit) if live else files
+    # An expired guard has no complete evidence to check.
+    with (nullcontext() if stuck else closing(Transcripts(t))) as files:
+        reads = ReceiptReads(files) if withheld else None
+        audit = compose(files, EntryAudit((60, 231), before_exit) if live else None, reads)
         started = None
         worker, app = held(t, ["withhold-exit"] if withheld else [], helper=helper, audit=audit)
         if live:
@@ -248,6 +287,8 @@ def guard(t):
             if live:
                 worker.resume()
         if not live:
+            # Reap the owner while the application is still held. Its side
+            # of the channel is then closed before the guard can finish.
             t.kill(worker)
             require(app.parent in t.observer.live and app.pid in t.observer.live, "guard-survival")
         if stuck:
@@ -255,13 +296,19 @@ def guard(t):
             t.mark("watchdog", **t.observer.watchdog(worker, app, child, t.note))
             t.mark("confirm-exit")
         else:
-            finish_app(t, app, files)
-    require(not live or stopped, "reporter-stop")
+            raw = finish_app(t, app, None if live else files, reads)
+        require(not live or stopped, "reporter-stop")
+        if live:
+            observe_blocked(t, worker, live=True)
+            if withheld:
+                # Rust reaps its guard before it reads the seal. Until the
+                # abandonment is committed, an unread seal proves nothing.
+                private_evidence(t, app, files, raw, reads)
     if not live:
         t.inspect(killed=stuck)
         t.mark("inspect-abandoned")
         worker = t.acquire(takeover=True)
-    observe_blocked(t, worker, live=live)
+        observe_blocked(t, worker)
     if stuck:
         remove_gate(t)
     watch_blocked(t, worker)

@@ -298,10 +298,24 @@ class Cuts(unittest.TestCase):
                 self.assertEqual(caught.exception.replay["actions"][-2:], ["kill-reap", "remove-gate"])
 
     def test_guard_facts_and_live_settlement(self):
-        for fault, trial, rule in [("none", "owner-exit-unconfirmed", None),
-                                   ("none", "live-exit-unconfirmed", None),
-                                   ("drop-exit", "owner-finish", "guard-exit-evidence"),
-                                   ("early-abandon", "live-exit-unconfirmed", "live-before-stop")]:
+        owner, live = "owner-exit-unconfirmed", "live-exit-unconfirmed"
+        for fault, trial, rule in [
+                ("none", owner, None), ("none", live, None),
+                # Rust instead leaves a seal unread and keeps one receipt.
+                ("socket-seal", owner, None), ("socket-seal", live, None),
+                # The last thread can use either exit syscall, from any thread.
+                ("plain-exit", live, None), ("thread-exit", live, None),
+                ("drop-exit", "owner-finish", "guard-exit-evidence"),
+                ("drop-exit", live, "guard-exit-evidence"),
+                # The abandonment and the physical exit are both right. Only
+                # the confirmation that reached the worker is wrong.
+                ("ignore-withhold", owner, "guard-exit-evidence"),
+                ("ignore-withhold", live, "guard-exit-evidence"),
+                ("socket-seal-read", live, "guard-exit-evidence"),
+                ("socket-receipt-read", live, "guard-exit-evidence"),
+                ("socket-early-withhold", live, "guard-delivery"),
+                ("early-settle", live, "live-before-stop"),
+                ("early-abandon", live, "guard-publication")]:
             with self.subTest(fault=fault, trial=trial), peer(options, fault) as cfg:
                 if rule:
                     with self.assertRaisesRegex(Violation, f"^{rule}$"):
