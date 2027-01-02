@@ -628,6 +628,18 @@ def torn_runs(f):
           "a whole record of the first writer that differs from main: refused")
 
 
+def stale_bytes(f, fill):
+    # A power loss can leave zeros where records were never written. Equal
+    # bytes also repeat one seed, but name page 0 or one past the end.
+    root, prior, journal, raw, _, _ = abandoned(f, f"stale-bytes-{fill}")
+    journal.write_bytes(raw + bytes([fill]) * (3 * 4104))
+    image = contents(root)
+    f.receipt(f.call(root, "inspect"))
+    f.refused_prefix(root, "start", "MAPPER", raw="{")
+    assert contents(root) == image and (root / DB).read_bytes() == prior
+    print(f"Three record slots of byte {fill} after an abandoned journal: accepted unchanged")
+
+
 def bare_magic(f, instrumented, hot):
     # Page data can hold the eight magic bytes alone on a sector boundary.
     if hot:
@@ -1926,6 +1938,7 @@ def main(base):
               (smaller_original, normal, wrapped), (foreign_tail, wrapped), (repeated_journal, wrapped),
               (reused_record, wrapped), (reused_trailer, wrapped), (longer_main, normal),
               (rolled_back, wrapped), (torn_runs, normal), (lost_magic, normal)]
+    cases += [(stale_bytes, normal, fill) for fill in (0, 120)]
     cases += [(bare_magic, normal, wrapped, hot) for hot in (False, True)]
     cases += [(live_body, normal, kind) for kind in ("record", "header")]
     cases += [(short_original, normal, wrapped, original) for original in (20, 0)]

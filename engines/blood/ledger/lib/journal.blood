@@ -87,7 +87,8 @@ priv fn original_size(page: [u8], original: u64) fails { Error } {
 
 // A hot growth commit may already advertise pages it hasn't written.
 // Only the old extent must exist. With a cold or empty journal, the main
-// file itself must still be the complete, committed image.
+// file itself must still be the complete, committed image. Refuse a short
+// length before reading: for zero pages, offset -1 crashes SQLite's VFS.
 priv fn journal_extent(file: MainFile, original: u64, cold: bool) needs { Sql } fails { Error } {
     if original * PAGE < IMAGE_BYTES { fail wrong() }
     let last: Vec<u8> = [0]
@@ -137,7 +138,8 @@ priv fn unwritten(file: MainFile, record: [u8]) needs { Sql } fails { Error } {
 // main as well: a difference shows a synced header that lost its seed too.
 // A writer killed between its three writes leaves a new page number over old
 // data, but only at the start of an older run. Compare a record only if the
-// one before it was given the same seed.
+// one before it was given the same seed. Zeros or other bytes that no
+// writer put there can look like a run too, but name no page of main.
 priv fn older_records(fd: i32, size: u64, start: u64, original: u64, file: MainFile, deadline: i64) needs { Os, Sql } fails { Error } {
     let record: Vec<u8> = Vec.filled(PAGE + 8, 0)
     let previous: u64 = 4294967296 // not a 32-bit seed
