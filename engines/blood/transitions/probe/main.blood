@@ -65,7 +65,7 @@ priv fn handoff(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger
                 0 => { let _ = ledger.preflight(root, app)? }
                 1 => { ledger.unlock(ledger.initialize(root, app, item)?) }
                 2 => { ledger.close(ledger.open("$root/absent", app, false)?) }
-                3 => { let _ = ledger.poll_work(store, app, token)? }
+                3 => { let _ = ledger.poll_work(store, app, token, 0)? }
                 4 => { let _ = ledger.inspect_json(store, app, "check")? }
                 _ => { let _ = ledger.output_json(store, app, "check")? }
             }
@@ -220,7 +220,7 @@ priv fn reopened(root: str, app: stage.Stage, now: i64) needs { ledger.Os, ledge
     let closed = false
     defer { if !closed { ledger.close(store) } }
     let token = ledger.observe(store, app)?
-    let work = ledger.poll_work(store, app, token)?
+    let work = ledger.poll_work(store, app, token, now)?
     let h = guard.prepare(app, ledger.spool(store, app, token)?, guard.settings()?)?
     defer { let _ = guard.cleanup(mut h) }
     let claim = ledger.claim(store, app, token, work, h, now)?
@@ -243,12 +243,12 @@ priv fn reopened(root: str, app: stage.Stage, now: i64) needs { ledger.Os, ledge
 }
 
 priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: str, now: i64) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files, std.sys.Stdio } fails { ledger.Error, stage.Error, std.sys.IoError } {
-    let work = ledger.poll_work(store, app, token)?
+    let work = ledger.poll_work(store, app, token, now)?
     if mode == "work" {
         std.sys.Stdio.write_out("${work.kind} ${work.head.sequence} ${work.due}\n")?
         return
     }
-    if mode == "fire" || mode == "eligible" || mode == "candidates" || mode == "draining-fire" {
+    if mode == "fire" || mode == "eligible" || mode == "candidates" || mode == "draining-fire" || mode == "stepped" {
         if mode != "fire" && (work.kind != "TIMER" || work.due > now) { fail bad() }
         pause(mode, "eligible")?
         if mode == "candidates" {
@@ -260,7 +260,9 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
             refused_fire(store, app, draining(store, app, token)?, work, now)?
             return
         }
-        ledger.fire(store, app, token, work, now)?
+        // The clock can step back between the poll and the fire.
+        let sample = if mode == "stepped" { now - 1 } else { now }
+        ledger.fire(store, app, token, work, sample)?
         return
     }
     if work.kind != "ACTIVITY" { fail bad() }
@@ -359,7 +361,7 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         ledger.abort(store)?
     } else if mode == "retained" {
         once(store, app, token, "run", now)?
-        let timer = ledger.poll_work(store, app, token)?
+        let timer = ledger.poll_work(store, app, token, now)?
         ledger.fire(store, app, token, timer, timer.due)?
         once(store, app, token, "duplicate", timer.due)?
     } else if mode == "acquire" || mode == "observed-acquire" || mode == "replace" ||
@@ -374,7 +376,7 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         if owner.state == "DRAINING" {
             // Validate the returned capability directly. A separate finish
             // call keeps this fault probe to exactly one COMMIT.
-            if ledger.poll_work(store, app, owner)?.kind != "DRAINING" { fail bad() }
+            if ledger.poll_work(store, app, owner, now)?.kind != "DRAINING" { fail bad() }
         }
     } else if mode == "drain" || mode == "observed-drain" || mode == "drain-session" {
         ledger.request_drain(store, app, token, now)?
@@ -383,7 +385,7 @@ priv fn run(args: Vec<str>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql
         // operator's drain. Only finish may refuse an occupied slot.
         if token.state != "ACTIVE" { fail bad() }
         pause(mode, "active-drain")?
-        let work = ledger.poll_work(store, app, token) ?? fail bad()
+        let work = ledger.poll_work(store, app, token, now) ?? fail bad()
         if work.kind != "DRAINING" || work.head.sequence != 0 || work.due != -1 { fail bad() }
         ledger.finish_drain(store, app, token)?
     } else if mode == "finish" || mode == "observed-finish" || mode == "finish-session" || mode == "finish-at" {

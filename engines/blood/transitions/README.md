@@ -66,12 +66,17 @@ worker's POSIX locks. The guard child drops the database descriptor before exec.
    recovers the latest verified prefix in the acquisition transaction.
    Acknowledge the returned epoch before dispatch. Even on lost-result
    readback, honor a returned DRAINING state.
-2. `poll_work(store, app, token)` returns `EMPTY`, `DRAINING`, `TIMER` or
+2. `poll_work(store, app, token, now)` returns `EMPTY`, `DRAINING`, `TIMER` or
    `ACTIVITY` in `work.kind`. A draining owner observes `DRAINING` even
    with an occupied slot. For an active owner, any `RECOVERY` row returns
    `STALE_EPOCH` before selection, including when a live admission has
-   queued an activity on another run. The indexed selection includes the exact
-   `head`, `target_id` and `due` (−1 outside a timer). Wait outside SQLite.
+   queued an activity on another run. Timers due by the sample `now` come
+   first, earliest due time first, then runnable activities by run ID.
+   Only when nothing is runnable does it return a later timer, the earliest,
+   to wait for. The result includes the exact `head`, `target_id` and `due`
+   (−1 outside a timer). Wait outside SQLite, and poll again at intervals:
+   another run can become runnable first. Polling changes nothing and the
+   sample carries no authority.
    On the first eligible sample call `fire(store, app, token, work, now)`.
    The original due time, head, continuation and timer must still match.
    Fire commits the timer value and the selected successor together.
@@ -277,6 +282,12 @@ candidate for the first timer once the second is active, survives takeover,
 completes and drains. A lost second COMMIT needs its exact event. The
 [profile controls](PROFILES.md) also exercise writable opens, journal
 damage and read-only spool refusal.
+
+Two runs share one store to check [selection order](lib/ownership.blood).
+A due timer fires while another run stays runnable. A future one never
+holds up that activity, and is returned to wait for afterwards. Two overdue
+timers fire in due order, against their run IDs. A clock that steps back
+between poll and fire cannot fire early, and the next poll still proceeds.
 
 Altered calls isolate one check each: a single field of a polled timer
 candidate, the start on a ticket at release and at settlement, or a caller

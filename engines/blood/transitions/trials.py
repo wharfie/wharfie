@@ -380,8 +380,9 @@ def occupied(c, mode):
 
 
 def occupied_candidate(c, operation, slot):
-    # Poll while there is just one run. A later admission sorts ahead of
-    # this candidate by run ID for two activities, or by kind for a timer.
+    # Poll while there is just one run. A later admission is then selected
+    # ahead of this candidate: by run ID for two activities, or for a timer
+    # by another sample from before it was due.
     if operation == "claim":
         first, second = sorted(("check", "peer"), key=lambda name: ids(c.spec, name)[2], reverse=True)
         admit_named(c, first)
@@ -398,7 +399,7 @@ def occupied_candidate(c, operation, slot):
     witness = contents(c.witness)
     with c.paused(cut, D) as retained:
         admit_named(c, second)
-        with c.paused(slot, D) as displaced:
+        with c.paused(slot, S) as displaced:
             waiting, busy = paired(c, first, second)
             assert waiting == original and busy["cursor"]["current"]["status"] == slot.upper()
             assert c.rows("SELECT r.name,w.kind FROM receipts r JOIN work w ON w.run=r.run ORDER BY r.rowid") == [
@@ -443,6 +444,63 @@ def published(c):
     c.refused("finish")
     assert c.admit() == "false READY"
     assert c.call("inspect") == "READY 1 IDLE 1"
+
+
+def due_timer(c):
+    # One run waits while another is runnable throughout. Only the sample
+    # decides which goes first.
+    c.waiting()
+    key, peer = ids(c.spec)[2], admit_named(c, "peer")["scope"]["runId"]
+    for now in (S, D - 1):
+        assert c.call("work", now) == "ACTIVITY 1 -1"
+    for now in (D, D + 1):
+        assert c.call("work", now) == f"TIMER 4 {D}"
+    c.refused("stepped", D)  # due when polled, fired with a sample before it
+    assert c.call("work", D - 1) == "ACTIVITY 1 -1"
+    c.call("fire", D)
+    assert c.rows("SELECT run,fired FROM timers") == [(key, D)]
+    assert c.rows("SELECT run,status,head FROM cursors ORDER BY rowid") == [(key, "READY", 5), (peer, "READY", 1)]
+    assert sorted(c.rows("SELECT run,kind,head FROM work")) == sorted([(key, "ACTIVITY", 5), (peer, "ACTIVITY", 1)])
+
+
+def future_timer(c):
+    c.waiting()
+    key, peer = ids(c.spec)[2], admit_named(c, "peer")["scope"]["runId"]
+    assert c.call("run", D - 1) == "WAITING 4"
+    later = D - 1 + (D - S)
+    assert c.rows("SELECT run,due,fired FROM timers ORDER BY rowid") == [(key, D, None), (peer, later, None)]
+    # Nothing is runnable now. Poll still names the first timer to wait for.
+    for now in (S, D - 1):
+        assert c.call("work", now) == f"TIMER 4 {D}"
+    c.refused("fire", D - 1)
+    c.call("fire", D)
+    assert c.call("work", D) == "ACTIVITY 5 -1"  # the other is still not due
+    assert c.call("run", D) == "COMPLETED 8"
+    assert c.call("work", D) == f"TIMER 4 {later}"
+
+
+def overdue_timers(c):
+    # The run with the larger ID is due first, against the ID order.
+    first, second = sorted(("check", "peer"), key=lambda name: ids(c.spec, name)[2], reverse=True)
+    keys = [ids(c.spec, name)[2] for name in (first, second)]
+    admit_named(c, first)
+    assert c.call("acquire") == "ACTIVE 2" and c.call("run", S) == "WAITING 4"
+    admit_named(c, second)
+    assert c.call("run", S + 1) == "WAITING 4"
+    now = D + 1
+    assert c.rows("SELECT run,due FROM timers ORDER BY rowid") == [(keys[0], D), (keys[1], now)]
+    for sample in (S, now):
+        assert c.call("work", sample) == f"TIMER 4 {D}"
+    c.call("fire", now)
+    assert c.rows("SELECT run,fired FROM timers ORDER BY rowid") == [(keys[0], now), (keys[1], None)]
+    # The first run is runnable again. A timer due at this very sample ties
+    # with it and still goes first.
+    assert c.call("work", now) == f"TIMER 4 {now}"
+    c.call("fire", now)
+    assert c.rows("SELECT run,fired FROM timers ORDER BY rowid") == [(key, now) for key in keys]
+    for _ in keys:
+        assert c.call("run", now) == "COMPLETED 8"
+    assert c.call("work", now) == "EMPTY 0 -1"
 
 
 def authority_refusals(c):
@@ -2184,6 +2242,9 @@ if __name__ == "__main__":
         for operation in ("claim", "fire"):
             exercise(f"fence pre-polled {operation} and preserve its run on takeover at {mode}",
                      occupied_candidate, operation, mode)
+    exercise("due timer fires ahead of a runnable activity", due_timer)
+    exercise("future timer never holds up a runnable activity", future_timer)
+    exercise("overdue timers fire in due order against run IDs", overdue_timers)
     exercise("death before start", recovery)
     for mode in ("started", "reported"):
         exercise(f"drain and replace at {mode}", replaced, mode)
