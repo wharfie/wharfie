@@ -982,6 +982,9 @@ def guard():
             time.sleep(.25)  # Keep the original supervisor visibly alive.
         if FAULT != "drop-exit":
             facts = dict(leaderExitCode=0, stdoutEnded=True, groupExited=True)
+            if (gate == 3) if blood else (sys.argv[2:] == ["withhold"]):
+                # The group is gone. Deny only its confirmation to settlement.
+                facts.update(group=False, eligible=False)
             with (root / "positive.exit").open("xb") as receipt:
                 receipt.write(encode(facts))
                 receipt.flush()
@@ -1036,19 +1039,23 @@ def perform(epoch, session, i, firing=None, poll=None):
         barrier("prepared", load()["runs"][0], epoch)
     duplex = FAULT in SOCKET_LAUNCH
     blood = FAULT in BLOOD_LAUNCH
+    # Blood's guard instead reads this from its private grant.
+    guard_argv = [sys.argv[0], "guard"]
+    if cuts and cuts[0]["boundary"] == "withhold-exit":
+        guard_argv.append("withhold")
     if blood:
         guard_process, pipe, sealed, proof = blood_guard()
     elif duplex:
         sender, receiver = socket.socketpair()
         sender.sendall((time.monotonic_ns()+60_000_000_000).to_bytes(8))
-        guard_process = sp.Popen([sys.argv[0], "guard"], stdin=receiver, stdout=sp.DEVNULL,
+        guard_process = sp.Popen(guard_argv, stdin=receiver, stdout=sp.DEVNULL,
                                  start_new_session=True, stderr=sp.DEVNULL)
         receiver.close()
         pipe = sender.makefile("rwb")
         reply_fd = sender.fileno()  # kept open by the duplex file until pipe.close()
         sender.close()
     else:
-        guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
+        guard_process = sp.Popen(guard_argv, stdin=sp.PIPE, stdout=sp.PIPE,
                                  start_new_session=True, stderr=sp.DEVNULL)
         pipe = guard_process.stdin
 
@@ -1077,7 +1084,7 @@ def perform(epoch, session, i, firing=None, poll=None):
     if FAULT == "switch-guard":
         pipe.close()
         guard_process.wait(timeout=5)
-        guard_process = sp.Popen([sys.argv[0], "guard"], stdin=sp.PIPE, stdout=sp.PIPE,
+        guard_process = sp.Popen(guard_argv, stdin=sp.PIPE, stdout=sp.PIPE,
                                  start_new_session=True, stderr=sp.DEVNULL)
         pipe = guard_process.stdin
         if guard_process.stdout.read(1) != b"P":
@@ -1286,14 +1293,15 @@ def perform(epoch, session, i, firing=None, poll=None):
             if duplex:
                 confirm(None)
     pipe.close()
-    withhold = bool(cuts and cuts[0]["boundary"] == "withhold-exit")
-    if withhold:
-        barrier("withhold-exit", run, epoch, aid)
+    barrier("withhold-exit", run, epoch, aid)
     if FAULT == "early-stale":
         while (Path(os.environ[setting]) / "hold-entry").exists():
             time.sleep(.002)
         owner(load(), epoch)
     failed = guard_process.wait(timeout=66) != 0
+    receipt = root / "positive.exit"
+    # Settle only from what the guard confirmed, not from the armed cut.
+    withheld = receipt.exists() and not json.loads(receipt.read_bytes()).get("eligible", True)
     if FAULT == "post-guard-effect":
         os.write(2, b"effect-1")
     if FAULT == "file-open-writer":
@@ -1321,7 +1329,7 @@ def perform(epoch, session, i, firing=None, poll=None):
                 failed = True
     except (KeyError, ValueError):
         failed = True
-    if failed or withhold:
+    if failed or withheld:
         if FAULT == "early-abandon":
             return
         with writer() as db:
@@ -1329,6 +1337,10 @@ def perform(epoch, session, i, firing=None, poll=None):
             abandon(db, i)
             if FAULT == "stored-effect":
                 db["undisclosed"] = [dict(effectId="effect-1", state="pending")]
+        if failed:
+            # Rejected traffic can never settle. Keep a withheld pair.
+            receipt.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         return
     head = run["head"]
     inject = barrier("reporter-ready", run, epoch, aid)
