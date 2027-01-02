@@ -11,12 +11,14 @@ import sys
 import tempfile
 import traceback
 
-from contract import (HERE, MANIFEST, PROFILE, TRIALS, VERIFICATION, Violation, canonical,
-                      inventory, matrix, measured, require, same, validate_inputs)
+from contract import (HERE, MANIFEST, PROFILE, TRIALS, VERIFICATION, Violation, canonical, decoded, frames,
+                      inventory, matrix, measured, packed, require, same, sha, validate_inputs)
 from boundaries import admission_checks, race, stage_checks, usage_checks
 from probes import consent_checks, corruption_checks, identity_checks, settings_checks
+from processes import until
+from publication import Publication
 from roots import root_checks
-from schedules import blocked, check_fences, decisions, dispatch, lose, success, verify
+from schedules import blocked, check_fences, completion, decisions, dispatch, lose, success, verify
 from recovery import fire_cut, recovery_checks
 from trial import build, fresh
 from wire import hostile, mapper_checks, variant, wire_checks
@@ -37,6 +39,24 @@ MUTANTS = {
     "mixed-admission": "admission-winner",
     "wrong-cut": "cut-key",
     "short-capture": "short-frame",
+}
+
+# The last action completed before each change can first be observed.
+SITES = {
+    "duplicate-entry": "takeover",
+    "reset-timer": "takeover",
+    "reset-dispatch": "takeover",
+    "session-drift": "inspect-wait",
+    "forged-replay": "start-discard",
+    "same-wrong-answer": "await-terminal",
+    "leaked-fence": "worker",
+    "swapped-history": "worker",
+    "projection-drift": "worker",
+    "disposition-drift": "worker",
+    "admission-drift": "takeover",
+    "mixed-admission": "race-P-Q",
+    "wrong-cut": "worker",
+    "short-capture": "wait-committed",
 }
 
 
@@ -128,7 +148,164 @@ def peer(args, fault="none", combined=False):
         yield build(options)
 
 
-def paired(config, record=exercise, timeline=None):
+def undo(record, key, changed, original):
+    require(canonical(changed) != canonical(original), "mutant-delta")
+    same(record[key], changed, "mutant-delta")
+    record[key] = original
+
+
+def restore(t, change):
+    """Restore the named fact in the rejected observation, then judge it again.
+
+    Every earlier check passed on these same roots, sessions and fences. If
+    the restored copy passes too, the change was the only fault. Use the
+    rejected bytes themselves; a second read could differ for other reasons.
+    """
+    history, delay = t.history, t.ids.delay
+    if change == "mixed-admission":
+        # P's reply names no input. Q must be the whole physical decision
+        # and its export, not an export that contradicts the stored bytes.
+        t.select_other()
+        Publication(t).measure(ready=True, snapshot=t.observed)
+        t.admitted(decoded(t.archive[0][2]), snapshot=t.observed)
+    elif change == "duplicate-entry":
+        require(len(history.prefix) == 8, "mutant-delta")
+        path = t.witness / "entries"
+        rows = path.read_bytes().splitlines(keepends=True)
+        require(len(rows) == 3 and rows[1] == rows[2], "mutant-delta")
+        path.write_bytes(rows[0] + rows[1])
+        history.physical(t.observer, [0, 2])
+    elif change == "short-capture":
+        header, raw = t.received
+        wire = history.physical(t.observer, [0])
+        same([header["bytes"], header["sha256"]], [len(raw), sha(raw)], "mutant-delta")
+        require(raw == wire[:-1] and len(list(frames(wire))) == 2, "mutant-delta")
+    elif change == "wrong-cut":
+        worker, = t.observer.commands.values()
+        size = 4 + int.from_bytes(worker.pending[:4])
+        header = decoded(worker.pending[4:size])
+        undo(header["hit"], "occurrence", 2, 1)
+        worker.pending[:size] = packed(header)
+        t.hit(worker)
+    elif change == "reset-dispatch":
+        # Keep D and finish the run. Only a fresh wait from acquisition may
+        # explain the late exec, which the shared assertion ID cannot show.
+        worker, = t.observer.commands.values()
+        timing, = (row for row in t.log if row["action"] == "dispatch-bracket")
+        (sampled, *_), = worker.samples
+        require(timing["execAfterInvokeUs"] >= delay*1000 and sampled >= worker.unix_ms+delay,
+                "mutant-delta")
+        t.progress("COMPLETED", until())
+        completion(t, t.epoch-1)
+    elif change in ("forged-replay", "leaked-fence", "same-wrong-answer"):
+        reply = decoded(t.archive[-1][2])
+        if change == "forged-replay":
+            undo(reply, "replayed", False, True)
+            expected = history.start(True)
+        elif change == "leaked-fence":
+            same(sha(reply.pop("fence").encode()), history.attempts[0]["fenceDigest"], "mutant-delta")
+            expected = history.inspect(t.authority)
+        else:
+            for value in (reply["outputs"][2]["value"], reply["terminal"]["result"]):
+                undo(value, "current", history.original, history.verified["current"])
+            expected = history.output()
+        same(reply, expected, "mutant-delta")
+    else:
+        snapshot = deepcopy(t.observed)
+        run, = snapshot["runs"]
+        if change == "reset-timer":
+            worker, = t.observer.commands.values()
+            due = run["timer"]["dueAtUnixMs"]
+            require(worker.unix_ms+delay <= due <= worker.receipt_ms+delay, "mutant-delta")
+            undo(run["timer"], "dueAtUnixMs", due, history.anchor["runs"][0]["timer"]["dueAtUnixMs"])
+        elif change == "session-drift":
+            digest = snapshot["authority"]["sessionDigest"]
+            require(re.fullmatch("[0-9a-f]{64}", digest) and digest not in history.sessions.values(),
+                    "mutant-delta")
+            undo(snapshot["authority"], "sessionDigest", digest, history.sessions[t.epoch])
+            same(snapshot, history.anchor, "mutant-delta")
+        elif change == "swapped-history":
+            events = run["events"]
+            same([[e["type"], e["sequence"]] for e in events[1:3]], [["STARTED", 3], ["CLAIMED", 2]],
+                 "mutant-delta")
+            events[1:3] = events[2], events[1]
+        elif change == "admission-drift":
+            require(run["head"] == 8 and t.epoch == 3, "mutant-delta")
+            undo(run["receipt"], "admissionSessionDigest", snapshot["authority"]["sessionDigest"],
+                 history.admission_session)
+        else:
+            require(run["head"] == 4, "mutant-delta")
+            if change == "projection-drift":
+                undo(run["invocations"][0], "generation", 2, 1)
+            else:
+                require(change == "disposition-drift", "mutant-delta")
+                undo(run["cursor"], "disposition", "FAILED", "PROTOCOL_FAILED")
+        deepcopy(history).observe(snapshot, t.authority)
+
+
+def calibrate(config, change, trial, expected):
+    """Credit a rejection only for the named change, where it was specified."""
+    case = {"mixed-admission": "admission-01", "disposition-drift": "wire-01"}.get(change, "timer-replay-01")
+    with fresh(config, case, trial) as t:
+        try:
+            if case == "admission-01":
+                race(t, True, peer_first=0)
+            elif case == "wire-01":
+                hostile(t)
+            else:
+                success(t, collect=trial == "before")
+        except Violation as failure:
+            if str(failure) == expected:
+                failure.replay = t.interrupted()
+                require(t.actions[-1] == SITES[change], "mutant-site")
+                try:
+                    restore(t, change)
+                except (Violation, LookupError, TypeError, ValueError) as error:
+                    raise Violation("mutant-delta") from error
+            raise
+    raise Violation("mutant-escaped")
+
+
+def verifier_controls(args, accept, good, lost, other, transcript):
+    """Replace only the verifier, after it accepted this transcript and all three stores.
+
+    The mutants need no new runs: their paired calls are the whole change.
+    """
+    config = good.build
+    require(config is lost.build is other.build, "mutant-delta")
+    saved = config.verifier, config.locks, lost.actions, lost.log
+    for change, expected in MUTANTS.items():
+        if not expected.startswith("evidence-"):
+            continue
+        with peer(args, change) as mutant:
+            config.verifier = mutant.verifier
+            config.locks = dict(config.locks, verifier=mutant.locks["verifier"])
+            lost.actions, lost.log = [], []
+            try:
+                identify(config, change)
+                verify(good, lost, other, transcript)
+            except Violation as failure:
+                if str(failure) != expected:
+                    raise
+                # verdict() admits only the two exact replies. The calls
+                # already accepted therefore identify the one wrong answer.
+                calls = VERIFICATION["actions"][:3]
+                site, = (n for n, call in enumerate(calls) if VERIFICATION[call]["mutant"] == change)
+                same(lost.actions, calls[:site], "mutant-site")
+                accept(change, [caught(config, change, change, False, "before", lost.interrupted())])
+            else:
+                raise Violation("mutant-escaped")
+            finally:
+                config.verifier, config.locks, lost.actions, lost.log = saved
+
+
+def caught(config, fault, change, combined, trial, replay):
+    emit(control=fault, assertion=MUTANTS[fault], result="caught", combined=combined,
+         timing=trial, change=change, matrix=fault in TRIALS["controls"], isolated=True, replay=replay)
+    return dict(change=change, combined=combined, trial=trial, descriptorSha256=config.descriptor_hash)
+
+
+def paired(config, record=exercise, timeline=None, mutants=None):
     with fresh(config, "timer-replay-01", "before") as good:
         evidence = success(good, collect=not config.release)
         record(good.trace())
@@ -149,6 +326,8 @@ def paired(config, record=exercise, timeline=None):
                     split = len(lost.actions)
                     verify(good, lost, other, evidence)
                     blocked(lost)
+                    if mutants:
+                        mutants(good, lost, other, evidence)
                     evidence = None
                     lost.mark("discard-capture")
                     same(lost.actions[split:], VERIFICATION["actions"], "proof-order")
@@ -249,6 +428,12 @@ def dispatch_controls(t, cells):
 def controls(args):
     require(set(PROFILE["judgeControls"]) == set(TRIALS["controls"]), "control-inventory")
     cells = Inventory((case, trial) for case, trials in TRIALS["controls"].items() for trial in trials)
+
+    def accept(fault, variants):
+        if fault in TRIALS["controls"]:
+            expected = MUTANTS[fault]
+            cells.accept(dict(case=fault, trial=expected, seed=1, variants=variants, assertion=expected))
+
     with peer(args) as valid:
         identify(valid, "role-peer")
         for index, name in enumerate(("admission-p", "admission-q")):
@@ -272,7 +457,8 @@ def controls(args):
                     cells.accept(dict(row, case="valid-orderings", trial=name))
 
             if not combined:
-                paired(valid, ordering, lambda t: dispatch_controls(t, cells))
+                paired(valid, ordering, lambda t: dispatch_controls(t, cells),
+                       lambda *proof: verifier_controls(args, accept, *proof))
                 cells.accept(dict(case="valid-orderings", trial="verifier", seed=1,
                                   descriptorSha256=valid.descriptor_hash, order=VERIFICATION["actions"]))
             else:
@@ -287,6 +473,8 @@ def controls(args):
                         fire_cut(t, after=True, live=live)
                         exercise(t.trace())
     for fault, expected in MUTANTS.items():
+        if expected.startswith("evidence-"):
+            continue  # accepted with the valid verifier's own paired stores
         variants = []
         variants_to_run = [(fault, False, "before")]
         if fault == "same-wrong-answer":
@@ -304,28 +492,12 @@ def controls(args):
                     mutant = variant(mutant, Path(directory), trial)
                 identify(mutant, change)
                 try:
-                    if change == "disposition-drift":
-                        with fresh(mutant, "wire-01", trial) as t:
-                            hostile(t)
-                    elif change == "mixed-admission":
-                        with fresh(mutant, "admission-01", trial) as t:
-                            race(t, True, peer_first=0)
-                    elif expected.startswith("evidence-"):
-                        paired(mutant)
-                    else:
-                        one(mutant, trial)
+                    calibrate(mutant, change, trial, expected)
                 except Violation as failure:
                     if str(failure) != expected:
                         raise
-                    variants.append(dict(change=change, combined=combined, trial=trial,
-                                         descriptorSha256=mutant.descriptor_hash))
-                    emit(control=fault, assertion=expected, result="caught", combined=combined,
-                         timing=trial, change=change, matrix=fault in TRIALS["controls"],
-                         replay=failure.replay)
-                else:
-                    raise Violation("mutant-escaped")
-        if fault in TRIALS["controls"]:
-            cells.accept(dict(case=fault, trial=expected, seed=1, variants=variants, assertion=expected))
+                    variants.append(caught(mutant, fault, change, combined, trial, failure.replay))
+        accept(fault, variants)
     # Additional driver exercises are not candidate engine results or extra
     # cells of the versioned controls matrix.
     with peer(args) as valid:

@@ -23,8 +23,10 @@ export CGO_ENABLED=0 GOTOOLCHAIN=local
 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
 python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_continuity.py
+python3 -B conformance/v1/driver/test_preflight.py
 python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
+python3 -B conformance/v1/driver/test_schedules.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_publication.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_probes.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler"
@@ -35,8 +37,8 @@ case-bundle files against the reviewed SHA-256
 `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
 The [schedule controls](CUTS.md) check guard exit, capture retention,
 timer observations and both first-use lock orders before the peer run.
-Allow 25 minutes for the entire hosted job including the serial process
-tests, both one-minute watchdog exercises and artifact upload. Each trial
+Allow 40 minutes for the entire hosted job including the serial process
+tests, four one-minute watchdog exercises and artifact upload. Each trial
 retains its own deadline.
 
 ## Replay a result

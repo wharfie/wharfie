@@ -41,6 +41,20 @@ subject for the opposite winner. No FIFO assumption. Missing inputs leave explic
 cells and a failing exit; development without the counterpart cannot
 produce a complete engine result.
 
+Until the counterpart exists, an engine branch can check everything else
+with [preflight.py](preflight.py). Pass the saved JSONL report, the judge's
+exit status and the build mode:
+
+```sh
+status=0
+python3 -B conformance/v1/driver/run.py engine "${inputs[@]}" >"$RUNNER_TEMP/rust-test.jsonl" || status=$?
+python3 -B conformance/v1/driver/preflight.py "$RUNNER_TEMP/rust-test.jsonl" "$status" instrumented
+```
+
+It succeeds only if all other required cells passed and the judge then
+refused the run for exactly the six `root-01` trials that need shared
+inputs. The judge still fails, and the result is not a qualification.
+
 ## Entry points
 
 * `program`: copied as `engine` alongside `descriptor.json` and `handler`.
