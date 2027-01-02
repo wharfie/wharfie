@@ -1,0 +1,77 @@
+name: Portable foreign root inputs
+
+on:
+  pull_request:
+    branches: ['master']
+    paths: &fixture-inputs
+      - 'conformance/v1/qualification/foreign/**'
+      - '.github/workflows/portable-foreign-roots.yml'
+      - 'src/contracts/**'
+      - 'src/host/**'
+      - 'src/storage/**'
+      - 'test/fixtures/local-store-host-*.js'
+      - 'test/fixtures/lmdb-open-recorder.cjs'
+      - 'sdk/rust/**'
+      - '.nvmrc'
+      - 'package.json'
+      - 'package-lock.json'
+  push:
+    branches: ['master']
+    paths: *fixture-inputs
+
+permissions:
+  contents: read
+
+jobs:
+  foreign-inputs:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    env:
+      EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || github.event.pull_request.head.sha }}
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+      - name: Check exact head and host
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(uname -m)" = x86_64
+          getconf GNU_LIBC_VERSION
+          python3 -I -B -S -c 'import sqlite3, sys; print(sys.version, sqlite3.sqlite_version)'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - name: Install the existing LMDB adapter dependencies
+        run: |
+          node --version
+          npm --version
+          npm ci --no-audit --no-fund
+      - name: Confirm the Node control path against the packaged application layout
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createLocalAppStorageLayout } from './src/host/local-app-storage.js';
+          const dataRoot = process.env.RUNNER_TEMP;
+          const layout = createLocalAppStorageLayout({ appId: 'steady-file', dataRoot });
+          assert.equal(layout.controlPath, `${dataRoot}/applications/steady-file/state/control`);
+          NODE
+      - name: Build the unchanged resident-apps example
+        working-directory: sdk/rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          cargo --version
+          cargo build --locked --package resident-apps --bin fixture-steady-file --target-dir "$RUNNER_TEMP/foreign-target"
+      - name: Check real legacy stores and offline portable images
+        run: |
+          export FOREIGN_NODE="$(node --print process.execPath)"
+          export FOREIGN_CARGO="$RUNNER_TEMP/foreign-target/debug/fixture-steady-file"
+          sha256sum "$FOREIGN_NODE" "$FOREIGN_CARGO"
+          python3 -I -B -S conformance/v1/qualification/foreign/tests/test_foreign.py -v
+          git diff --exit-code HEAD
