@@ -8,6 +8,7 @@ from multiprocessing import get_context
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess as sp
 import sys
 from tempfile import TemporaryDirectory
@@ -118,6 +119,7 @@ def trial(build, case, label):
             proc = Path(f"/proc/{pid}")
             with (proc/"exe").open("rb") as image:
                 require(fcntl.fcntl(image, fcntl.F_GET_SEALS) & 15 == 15, "unsealed-image")
+                require(stat.S_IMODE(os.fstat(image.fileno()).st_mode) == 0o500, "image-mode")
             require(sorted(p.name for p in (proc/"fd").iterdir()) == ["0", "1", "2"], "extra-fd")
             if obs.cli:
                 env = (proc/"environ").read_bytes().split(b"\0")[:-1]
