@@ -63,7 +63,7 @@ jobs:
           python3 -I -B engines/blood/portable/tests/operator.py "${common[@]}" --program "$root/release" --release
           python3 -I -B engines/blood/portable/verifier/checks.py "${instrumented[@]}"
       - name: Drive both Blood operators with the independent judge
-        if: ${{ !cancelled() && steps.builds.outcome == 'success' && github.head_ref == 'dual/496-blood-portable' }}
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' && (github.event_name != 'push' || github.ref == 'refs/heads/master') }}
         shell: bash # pipefail: keep the judge's exit through tee
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
