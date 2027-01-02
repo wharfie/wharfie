@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 from boundaries import admission
 from contract import Violation
-from processes import EntryAudit, until
+from processes import EntryAudit, ReceiptReads, RustChannel, until
 from recovery import delayed_reporter, finish_app, fire_cut, guard, held, interrupted_drain, prepared_exit
 from roots import race
 from run import paired, peer
@@ -204,6 +205,20 @@ class Cuts(unittest.TestCase):
                 order = [event["action"] for event in t.log]
                 self.assertLess(order.index("capture-cleanup"), order.index("kill-reap"))
                 self.assertIn("release-arm-ignored", order)
+        # A thread idle in its own one-byte read never returns. It must not
+        # hold up this cleanup, nor count as unfinished when its process is
+        # killed or simply exits.
+        with peer(options, "idle-reader") as cfg:
+            with fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                worker = t.acquire(clock=1)
+                t.progress("WAITING", until())
+                self.assertTrue(t.observer.receiving - {worker.proc.pid})
+                t.drain(worker)
+            cfg.release = True
+            with fresh(cfg, "timer-replay-01", "after") as t:
+                t.admit()
+                first_worker(t, None, False)
         # No offered control in 'after': this isolates a missing unlink.
         with peer(options, "uncleaned") as cfg:
             cfg.release = True
@@ -298,10 +313,28 @@ class Cuts(unittest.TestCase):
                 self.assertEqual(caught.exception.replay["actions"][-2:], ["kill-reap", "remove-gate"])
 
     def test_guard_facts_and_live_settlement(self):
-        for fault, trial, rule in [("none", "owner-exit-unconfirmed", None),
-                                   ("none", "live-exit-unconfirmed", None),
-                                   ("drop-exit", "owner-finish", "guard-exit-evidence"),
-                                   ("early-abandon", "live-exit-unconfirmed", "live-before-stop")]:
+        owner, live = "owner-exit-unconfirmed", "live-exit-unconfirmed"
+        for fault, trial, rule in [
+                ("none", owner, None), ("none", live, None),
+                # Rust instead leaves a seal unread and keeps one receipt.
+                ("socket-seal", owner, None), ("socket-seal", live, None),
+                # The last thread can use either exit syscall, from any thread.
+                ("plain-exit", live, None), ("thread-exit", live, None),
+                ("drop-exit", "owner-finish", "guard-exit-evidence"),
+                ("drop-exit", live, "guard-exit-evidence"),
+                # The abandonment and the physical exit are both right. Only
+                # the confirmation that reached the worker is wrong.
+                ("ignore-withhold", owner, "guard-exit-evidence"),
+                ("ignore-withhold", live, "guard-exit-evidence"),
+                ("socket-seal-read", live, "guard-exit-evidence"),
+                ("socket-seal-preadv2", live, "unobserved-confirmation"),
+                ("socket-seal-fork", live, "unobserved-confirmation"),
+                # Its seal still has a reader after the owner's death.
+                ("socket-leaked-end", owner, "guard-exit-evidence"),
+                ("socket-receipt-read", live, "guard-exit-evidence"),
+                ("socket-early-withhold", live, "guard-delivery"),
+                ("early-settle", live, "live-before-stop"),
+                ("early-abandon", live, "guard-publication")]:
             with self.subTest(fault=fault, trial=trial), peer(options, fault) as cfg:
                 if rule:
                     with self.assertRaisesRegex(Violation, f"^{rule}$"):
@@ -310,6 +343,42 @@ class Cuts(unittest.TestCase):
                 else:
                     with fresh(cfg, "guard-01", trial) as t:
                         guard(t)
+
+    def test_a_hidden_read_cannot_pass_for_an_unread_confirmation(self):
+        pid = os.getpid()  # stands in for a worker at each syscall entry
+        gate = RustChannel.__new__(RustChannel)
+        gate.confirmation = bytes
+        gate.reading = set()
+        near, far = socket.socketpair()
+        with near, far, tempfile.TemporaryFile() as receipt, tempfile.TemporaryFile() as frames:
+            name = os.readlink(f"/proc/self/fd/{near.fileno()}")
+            audit = SimpleNamespace(responses={name: gate}, channels={7: gate})
+            observer = SimpleNamespace(caller=lambda _: pid, launchers={pid: audit})
+            sources = {(info.st_dev, info.st_ino): (0, None)
+                       for info in (os.fstat(f.fileno()) for f in (receipt, frames))}
+            files = SimpleNamespace(observer=observer, sources=sources)
+            app = SimpleNamespace(parent=7)
+            # Each syscall with the index of the descriptor it reads.
+            copies = [(9, 4), (40, 1), (275, 0), (276, 0), (326, 0)]
+            # An ordinary receive is no better if RustChannel did not record
+            # it, for example because another process of the worker made it.
+            receives = [(0, 0), (19, 0), (45, 0), (47, 0), (275, 0), (276, 0), (299, 0), (327, 0)]
+            for source, calls in [(near, receives), (receipt, copies), (frames, copies)]:
+                for number, index in calls:
+                    reads = ReceiptReads(files)
+                    args = [0]*6
+                    args[index] = source.fileno()
+                    with self.subTest(number=number, transcript=source is frames):
+                        self.assertIsNone(reads.observe(pid, number, args))
+                        if source is frames:  # says nothing about the group
+                            self.assertEqual(reads.confirmation(app, frames.fileno()), b"")
+                            continue
+                        with self.assertRaisesRegex(Violation, "^unobserved-confirmation$"):
+                            reads.confirmation(app, frames.fileno())
+            gate.reading.add(pid)  # as LaunchAudit's response leaves it at this stop
+            reads = ReceiptReads(files)
+            self.assertIsNone(reads.observe(pid, 45, [near.fileno()] + [0]*5))
+            self.assertFalse(reads.opaque)
 
     def test_unchanged_replay_and_no_private_release_copy(self):
         for fault, rule in [("release-copy", "release-capture"), ("replay-file", "deleted-replay")]:

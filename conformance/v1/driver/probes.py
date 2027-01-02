@@ -13,13 +13,18 @@ IDENTITY = SCHEDULES["probes"]["identity-01"]
 
 def finish_run(t, settings=None):
     """Complete the same A/B plan, optionally refusing a specific acquisition."""
+    if settings:
+        # Admission, inspection, drain and output must all work with the same
+        # missing or relative value that refuses a worker. Only the accepted
+        # workers in this cell receive the real directory.
+        value = None if settings.endswith("missing") else "witness"
+        t.operator_env = {SETTING: value}
     t.admit()
     takeover = settings and settings.startswith("takeover")
     if takeover:
         first_worker(t, None, False)
         t.write("B")
     if settings:
-        value = None if settings.endswith("missing") else "witness"
         t.inspect()
         t.call("takeover" if takeover else "worker", epoch=t.epoch,
                overrides={SETTING: value}, expected=2, error="SETTINGS")

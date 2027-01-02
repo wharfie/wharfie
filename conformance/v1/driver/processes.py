@@ -26,12 +26,15 @@ from contract import (MIB, VERIFICATION, WATCHDOG, Violation, canonical, decoded
                       packed, require, same, sha)
 
 libc = ctypes.CDLL(None, use_errno=True)
-TRACEME, CONT, SETOPTIONS, GETEVENTMSG = 0, 7, 0x4200, 0x4201
+TRACEME, CONT, SETOPTIONS, GETEVENTMSG, GETSIGINFO = 0, 7, 0x4200, 0x4201, 0x4202
 TRACE_FORK_VFORK_CLONE_EXEC = 2 | 4 | 8 | 16
 TRACEEXIT, EVENT_EXIT = 64, 6
 TRACESECCOMP, EVENT_SECCOMP = 0x80, 7
 SYSCALL, GET_SYSCALL_INFO, TRACESYSGOOD = 24, 0x420e, 1
 EXITKILL = 1 << 20
+# read, pread64, readv, recvfrom, recvmsg, preadv, recvmmsg, preadv2. These
+# only return bytes to their caller. Linux x86-64, like every number here.
+RECEIVE = frozenset((0, 17, 19, 45, 47, 295, 299, 327))
 CONTROL = "WHARFIE_TEST_CONTROL_FD"
 MODE = "WHARFIE_NATIVE_MODE"
 SETTING = "WHARFIE_SETTING_WITNESS"
@@ -41,6 +44,15 @@ def wall():
     return time.time_ns() // 1_000_000
 
 
+def int32(value):
+    """An int argument, from the 64-bit register that carries it.
+
+    A caller may leave anything in the upper half. The kernel ignores it, so
+    an audit must too. Pointers, sizes and offsets use the whole register.
+    """
+    return ctypes.c_int(value).value
+
+
 def until():
     return time.monotonic() + WATCHDOG
 
@@ -48,6 +60,36 @@ def until():
 def traced_child():
     if libc.ptrace(TRACEME, 0, 0, 0) != 0:
         os._exit(125)
+
+
+class ClosedDescriptor(FileNotFoundError):
+    """A stopped call names a descriptor that its task has not opened."""
+
+
+def opened(path, look=os.readlink):
+    """Look through a stopped task's descriptor link in /proc."""
+    try:
+        return look(path)
+    except FileNotFoundError:
+        raise ClosedDescriptor(errno.ENOENT, "descriptor is not open") from None
+
+
+def left_stop(pid):
+    """Has a task left a stop that we never resumed? Only dying does that.
+
+    It may be on its way out or already wait at its exit event. The observer
+    still needs the kernel's own reports of the death.
+    """
+    info = (ctypes.c_int * 32)()  # siginfo_t: signal, errno, code, ...
+    if libc.ptrace(GETSIGINFO, pid, 0, ctypes.byref(info)) != 0:
+        return ctypes.get_errno() == errno.ESRCH
+    return info[2] == EVENT_EXIT << 8 | signal.SIGTRAP
+
+
+def refused(result):
+    # A sibling could still open that number before the call runs. Only the
+    # kernel's refusal shows that the call had nothing to act on.
+    require(result < 0, "closed-descriptor")
 
 
 class Filter(ctypes.Structure):
@@ -64,7 +106,15 @@ class EntryAudit:
     """
 
     def __init__(self, numbers, check):
-        self.check = check
+        def checked(pid, number, args):
+            try:
+                return check(pid, number, args)
+            except ClosedDescriptor:
+                if left_stop(pid):
+                    raise  # a dying task's empty table says nothing about its call
+                return refused
+
+        self.check = checked
         self.numbers = frozenset(numbers)
         # Linux x86_64 seccomp_data.nr, classic BPF sock_filter instructions.
         ops = [(0x20, 0, 0, 0)]  # LD W ABS
@@ -113,23 +163,25 @@ def compose(*audits):
     return EntryAudit(set().union(*(a.numbers for a in active)), check)
 
 
-class LostEntry(Violation):
-    """The kernel reported a pre-execution stop but the task disappeared."""
+class LostStop(Violation):
+    """The kernel reported this stop but the task had left it."""
 
 
 def syscall_stop(pid, audit):
     # Linux ptrace_syscall_info: u8 op, u32 arch, union at offset 24.
     info = (ctypes.c_uint64 * 12)()
+    role = "audit-stop-" if audit else "writer-stop-"
     length = libc.ptrace(GET_SYSCALL_INFO, pid, ctypes.sizeof(info), ctypes.byref(info))
     if length < 0:
         error = ctypes.get_errno()
-        if audit and error == errno.ESRCH:
-            raise LostEntry("audit-stop-lost")
-        reason = {errno.ESRCH: "lost", errno.EINTR: "interrupted"}.get(error, "unavailable")
-        raise Violation(("audit-stop-" if audit else "writer-stop-") + reason)
+        if error == errno.ESRCH:
+            raise LostStop(role + "lost")
+        raise Violation(role + ("interrupted" if error == errno.EINTR else "unavailable"))
     require(length >= 24, "syscall-header-short")
     require(info[0] >> 32 == 0xc000003e, "syscall-architecture")
     op = info[0] & 255
+    if op == 0 and left_stop(pid):
+        raise LostStop(role + "lost")  # no call at an exit event
     if audit:
         require(op == 3 and length >= 84, "audit-entry-incomplete")
         require(info[3] == info[10] & 0xffffffff, "audit-tag")
@@ -142,7 +194,12 @@ def syscall_stop(pid, audit):
 def sample(pid, address, size):
     """Read a bounded syscall argument at a stop of our own test child."""
     with open(f"/proc/{pid}/mem", "rb", buffering=0) as memory:
-        return os.pread(memory.fileno(), size, address)
+        data = os.pread(memory.fileno(), size, address)
+    if size and not data:
+        # An unmapped address is an I/O error. Only a task whose memory is
+        # already gone reads as empty.
+        raise ProcessLookupError(errno.ESRCH, "task memory is gone")
+    return data
 
 
 def thread_group(pid):
@@ -152,15 +209,22 @@ def thread_group(pid):
     raise Violation("missing-tgid")
 
 
+def open_flags(pid, number, args):
+    """Flags of open, openat or openat2. The last has a 64-bit field in memory."""
+    if number == 437:
+        return struct.unpack("Q", sample(pid, args[2], 8))[0]
+    return int32(args[1 if number == 2 else 2])
+
+
 def buffers(pid, number, args):
-    if number in (0, 1, 18, 44, 45):  # read, write, pwrite, sendto, recvfrom
+    if number in (0, 1, 17, 18, 44, 45):  # read, write, pread, pwrite, sendto, recvfrom
         return [args[1:3]]
     if number in (46, 47):  # sendmsg, recvmsg
         header = sample(pid, args[1], 56)
         require(len(header) == 56, "channel-message")
         address, count = struct.unpack_from("QQ", header, 16)
     else:
-        require(number in (19, 20, 296, 328), "channel-write")
+        require(number in (19, 20, 295, 296, 327, 328), "channel-write")
         address, count = args[1:3]
     require(count <= 1024, "channel-vector")
     rows = sample(pid, address, count*16)
@@ -196,6 +260,7 @@ class Release:
     spawn_ack: float = None
     delivery: float = None
     gate: int = None
+    cut: dict = None  # bytes in each possible input at the first delivery hit write
 
     @property
     def upper(self):
@@ -205,7 +270,7 @@ class Release:
 
 
 def channel_buffers(pid, number, args):
-    flags = args[3] if number == 45 else args[2] if number == 47 else 0
+    flags = int32(args[3] if number == 45 else args[2] if number == 47 else 0)
     require(not flags & socket.MSG_PEEK, "guard-peek")
     return buffers(pid, number, args)
 
@@ -220,6 +285,34 @@ class GuardChannel:
         self.read = bytearray()
         self.release = None
         self.verified = False
+        self.fed = {}
+
+    def feed(self, name, pid, number, args):
+        """Record what the guard puts in each pipe until its child's exec.
+
+        The guard can fill the input before we see that exec, so the pipe
+        cannot be recognized yet. Keep every candidate by kernel name. Then
+        `Observer.adopt` takes over the input's record and `channel_write`
+        extends it, so a write still in flight at the exec counts once.
+        `buffers` refuses a kernel copy, whose bytes we could not record.
+        """
+        if self.release and self.release.app is not None:
+            return
+        vectors = buffers(pid, number, args)
+        data = self.fed.setdefault(name, bytearray())
+
+        def accepted(size):
+            if size > 0:
+                data.extend(accepted_bytes(pid, vectors, size, MIB+4-len(data)))
+
+        return accepted
+
+    def delivered(self):
+        """Accepted length of each candidate input, by pipe name or file inode."""
+        found = {name: len(data) for name, data in self.fed.items()}
+        files = self.worker.observer.file_inputs.files
+        found.update({key: history.length for key, history in files.items() if history is not None})
+        return found
 
     def prepare(self, size):
         require(size == 1, "guard-release")
@@ -307,6 +400,8 @@ class GuardChannel:
 class RustChannel(GuardChannel):
     """The canonical start is staged. Only the later clock grant releases."""
 
+    TAIL = 1 + 32  # the full-delivery acknowledgement, then the seal
+
     def __init__(self, worker, guard, source, deadline):
         super().__init__(worker, guard, source)
         self.prefix = deadline + b"\x01"*3  # handshake, CLAIMED and STARTED challenges
@@ -318,6 +413,12 @@ class RustChannel(GuardChannel):
         self.permissions = 0
         self.header_sent = None
         self.header_ack = False
+        # After the second permission of a withhold-exit trial: the guard's
+        # writes, the worker's reads up to the hit, and its reads from there.
+        self.answers = self.heard = None
+        self.received = bytearray()
+        self.withheld = False
+        self.reading = set()  # tasks whose current read of the worker's end we record
 
     def grant(self, audit, pid, vectors, sending):
         if sending in self.complete:
@@ -348,7 +449,7 @@ class RustChannel(GuardChannel):
                 self.ready_sent = True
             return
         if self.permissions == 2:
-            return
+            return self.answer(pid, number, args)
         vectors = buffers(pid, number, args)
         ack = (sum(n for _, n in vectors) == 1 and accepted_bytes(pid, vectors, 1, 1) == b"\x01")
         if self.permissions == 0:
@@ -360,33 +461,71 @@ class RustChannel(GuardChannel):
         else:
             self.header_sent = self.header_sent is None and ack
 
-    @dataclass
-    class HeaderReply:
-        gate: "RustChannel"
-        pid: int
-        vectors: list
+    def answer(self, pid, number, args):
+        """Follow the guard to the end of the channel, even past its owner's death."""
+        if self.answers is None:
+            return
+        vectors = buffers(pid, number, args)
 
-        def __call__(self, size):
+        def accepted(size):
             if size > 0:
-                self.gate.header_ack = (self.gate.header_sent is True and size == 1
-                                        and accepted_bytes(self.pid, self.vectors, size, 1) == b"\x01")
+                self.answers.extend(accepted_bytes(pid, vectors, size, self.TAIL-len(self.answers)))
 
-        def optional_on_kill(self):
-            # With one accepted permission the next read could be waiting
-            # for a plain guard's final seal. No reply has even been sent.
-            gate = self.gate
-            return (gate.worker.control is None and gate.permissions == 1 and gate.header_sent is None
-                    and gate.release.delivery is not None and gate.release.app is not None
-                    and any(length for _, length in self.vectors))
+        return accepted
+
+    def hear(self, pid, number, args):
+        if self.heard is None:
+            return
+        # Past the hit a peek tells the worker as much as a read does.
+        vectors = (buffers if self.withheld else channel_buffers)(pid, number, args)
+
+        def returned(size):
+            if size > 0:
+                # Decide at the return. Another thread may have been waiting
+                # here since before the hit.
+                data = self.received if self.withheld else self.heard
+                data.extend(accepted_bytes(pid, vectors, size, self.TAIL))
+
+        return returned
+
+    def confirmation(self, receipt):
+        """What this worker could know of its guard's exit, from accepted syscalls.
+
+        `receipt` is what it read from the guard's separate exit file.
+        """
+        from private_facts import Confirmation
+        # The worker had read exactly this acknowledgement at the hit. Any
+        # later byte on the ordered stream was still to come.
+        require(self.withheld and self.answers[:1] == b"\x01", "guard-delivery")
+        times = self.worker.observer.exit_times
+        return Confirmation(sent=bytes(self.answers[1:]), received=bytes(self.received) + receipt,
+                            live=times.get(self.worker.proc.pid, float("inf")) > times[self.guard])
 
     def response(self, pid, number, args):
         # Read the guard's actual replies at the worker. The launch ACK
         # can be pending while the guard is parked at process creation.
-        if self.permissions == 2:
+        record = self.reply(pid, number, args)
+        if record is None:
             return
+        self.reading.add(pid)  # anything else is opaque to ReceiptReads
+
+        def returned(size):
+            self.reading.remove(pid)
+            record(size)
+
+        return returned
+
+    def reply(self, pid, number, args):
+        if self.permissions == 2:
+            return self.hear(pid, number, args)
         vectors = channel_buffers(pid, number, args)
         if self.permissions == 1:
-            return self.HeaderReply(self, pid, vectors)
+            def header(size):
+                if size > 0:
+                    self.header_ack = (self.header_sent is True and size == 1
+                                       and accepted_bytes(pid, vectors, size, 1) == b"\x01")
+
+            return header
 
         def received(size):
             if size <= 0:
@@ -410,6 +549,12 @@ class RustChannel(GuardChannel):
         elif boundary == "mid-header":
             require(self.permissions == 1 and self.release.delivery is not None and self.header_ack,
                     "guard-delivery")
+        elif boundary == "withhold-exit":
+            # The application has its whole start, and the worker has read
+            # the guard's word for that. Only the seal is still to come.
+            require(self.permissions == 2 and self.release.delivery is not None and self.header_ack
+                    and self.heard == b"\x01", "guard-delivery")
+            self.withheld = True
 
     def prepare(self, size):
         # Initial hello, stage ACK, framed cleanup names, two challenge
@@ -435,6 +580,9 @@ class RustChannel(GuardChannel):
         require(accepted_bytes(pid, vectors, 1, 1) == b"\x01", "guard-delivery")
         at = time.monotonic()
         self.permissions += 1
+        cuts = self.worker.cuts
+        if self.permissions == 2 and cuts and cuts[0]["boundary"] == "withhold-exit":
+            self.answers, self.heard = bytearray(), bytearray()
 
         def delivered(size):
             require(size == 1 and accepted_bytes(pid, vectors, size, 1) == b"\x01", "guard-delivery")
@@ -467,11 +615,11 @@ class BloodChannel(GuardChannel):
 
     def replying(self, pid, number, args):
         if self.release is None:
-            require(not self.announced and args[0] == 9 and number == 1
+            require(not self.announced and int32(args[0]) == 9 and number == 1
                     and args[2] == 1 and sample(pid, args[1], 1) == b"R", "guard-ready")
             self.announced = True
         elif self.release.gate and not self.reported:
-            require(self.verified and args[0] == 9 and number == 1
+            require(self.verified and int32(args[0]) == 9 and number == 1
                     and args[2] == 1 and sample(pid, args[1], 1) == b"D", "guard-delivery")
             self.reported = True
 
@@ -603,11 +751,12 @@ class LaunchAudit(EntryAudit):
         self.channels = {}
         self.starts = {}
         self.mutating = set()
+        self.members = None
         super().__init__((*self.CREATE, *self.READ, *self.SEND, *self.COPY, *self.MUTATE,
                           2, 53, 72, 257, 437), self.observe)
 
     def pair(self, pid, args):
-        if args[0] != socket.AF_UNIX or args[1] & 15 != socket.SOCK_STREAM:
+        if int32(args[0]) != socket.AF_UNIX or int32(args[1]) & 15 != socket.SOCK_STREAM:
             return
 
         def accepted(result):
@@ -679,21 +828,67 @@ class LaunchAudit(EntryAudit):
         obs.launch_calls[pid] = time.monotonic()
         return False
 
+    def target(self, pid, number, args):
+        return f"/proc/{pid}/fd/{int32(args[self.COPY.get(number, 0)])}"
+
+    def store(self, worker):
+        # Any layout's committed files, whichever engine this is. The
+        # synthetic peer publishes by renaming a whole image onto `peer`.
+        if self.members is None:
+            from publication import DATABASE, MARKER
+            self.members = set()
+            if worker.root:
+                root = os.path.realpath(worker.root)
+                self.members = {os.path.join(root, name + suffix) for name in DATABASE.values()
+                                for suffix in ("", "-journal")} | {os.path.join(root, MARKER)}
+        return self.members
+
+    def publishes(self, worker, pid, number, args):
+        """Would this call change the store? A guard may only write its own evidence."""
+        members = self.store(worker)
+        if number in (2, 76, 82, 85, 86, 87, 257, 263, 264, 265, 316, 437):
+            names = [lookup(pid, number, args)]
+            if number in (82, 86):  # rename, link: also the destination
+                names.append(lookup(pid, 2, args[1:]))
+            elif number in (264, 265, 316):  # renameat*, linkat
+                names.append(lookup(pid, 257, args[2:]))
+            # Exchanging a directory above a member replaces the member too.
+            return any(member == name or member.startswith(name + "/")
+                       for member in members for name in names)
+        info = opened(self.target(pid, number, args), os.stat)
+        for name in members:
+            with suppress(FileNotFoundError, NotADirectoryError):
+                if os.path.samestat(info, os.stat(name)):
+                    return True
+        return False
+
+    def acquiring(self, worker, pid, number, args):
+        """Hold the first byte of the acquisition line for a private read."""
+        if self.observer.check_receipt is None or worker.acquired:
+            return False
+        if number not in self.COPY and not any(n for _, n in buffers(pid, number, args)):
+            return False
+        worker.acquired = True
+        self.observer.pending_receipts.append((pid, worker))
+        return True
+
     def observe(self, pid, number, args):
         obs = self.observer
-        if number == 72 and (not self.starts or args[1] != fcntl.F_ADD_SEALS):
+        if number == 72 and (not self.starts or int32(args[1]) != fcntl.F_ADD_SEALS):
             return
-        if number in self.WRITE:
+        if number in self.WRITE or number in self.COPY:
             obs.channel_write(pid, number, args)
         if number in (2, 257, 437):
-            flags = args[1 if number == 2 else 2]
-            if number == 437:
-                flags, = struct.unpack("Q", sample(pid, flags, 8))
-            if not flags & (os.O_CREAT | os.O_TRUNC):
+            if not open_flags(pid, number, args) & (os.O_CREAT | os.O_TRUNC):
                 return
         owner = obs.caller(pid)
         worker = obs.commands.get(owner)
         if not worker:
+            # The guard outlives a killed owner. Keep following its channel.
+            if self.responders and (number in self.SEND or number in self.COPY):
+                gate = self.responders.get(opened(self.target(pid, number, args)))
+                if isinstance(gate, RustChannel):
+                    return gate.answer(pid, number, args)
             return
         if number in self.READ:
             # The worker can start reading before we see the guard exec.
@@ -703,8 +898,9 @@ class LaunchAudit(EntryAudit):
             if not self.channels and not candidate:
                 return
             leader = thread_group(pid)
+            fd = int32(args[0])
             if leader == owner and (self.responses or candidate):
-                name = os.readlink(f"/proc/{pid}/fd/{args[0]}")
+                name = opened(f"/proc/{pid}/fd/{fd}")
                 gate = self.responses.get(name)
                 if gate:
                     return gate.response(pid, number, args)
@@ -719,18 +915,18 @@ class LaunchAudit(EntryAudit):
                     return pending
             gate = self.channels.get(leader)
             if gate and not gate.verified:
-                if isinstance(gate, BloodChannel) and args[0] == 7:
+                if isinstance(gate, BloodChannel) and fd == 7:
                     return gate.read_start(pid, number, args)
-                if os.readlink(f"/proc/{pid}/fd/{args[0]}") == gate.source:
+                if opened(f"/proc/{pid}/fd/{fd}") == gate.source:
                     return gate.transfer(self, pid, number, args, False)
             return
         leader = thread_group(pid)
         if number == 72:
-            info = os.stat(f"/proc/{pid}/fd/{args[0]}")
+            info = opened(f"/proc/{pid}/fd/{int32(args[0])}", os.stat)
             gate = self.starts.get((info.st_dev, info.st_ino))
             if gate:
                 require(leader == owner, "dispatch-owner")
-                return gate.seal(args[2])
+                return gate.seal(int32(args[2]))
             return
         if number in self.CREATE:
             return self.create(worker, pid, number, args, leader)
@@ -739,8 +935,10 @@ class LaunchAudit(EntryAudit):
                 return self.pair(pid, args)
             return
         if number in self.SEND or number in self.COPY:
-            fd = f"/proc/{pid}/fd/{args[self.COPY.get(number, 0)]}"
-            name = os.readlink(fd)
+            fd = self.target(pid, number, args)
+            name = opened(fd)
+            if name == worker.reply and self.acquiring(worker, pid, number, args):
+                return False
             if worker.cuts and name == worker.control_name:
                 # A proof still queued on the channel at the first hit write
                 # cannot justify the worker's claim that delivery stopped.
@@ -755,6 +953,8 @@ class LaunchAudit(EntryAudit):
                         require(release.gate == code and release.delivery is not None, "guard-delivery")
                     elif isinstance(gate, RustChannel):
                         gate.check_hit(key["boundary"])
+                    if key["boundary"] != "withhold-exit" and release.cut is None:
+                        release.cut = gate.delivered()
             if name in self.destinations:
                 require(leader == owner, "dispatch-owner")
                 return self.destinations[name].transfer(self, pid, number, args, True)
@@ -774,6 +974,9 @@ class LaunchAudit(EntryAudit):
                 return queued
             if name.startswith(("pipe:", "socket:")):
                 self.queued[name] = None
+                gate = self.channels.get(leader)
+                if gate and name.startswith("pipe:"):
+                    return gate.feed(name, pid, number, args)
                 return
             if not stat.S_ISREG(os.stat(fd).st_mode):
                 return
@@ -781,9 +984,14 @@ class LaunchAudit(EntryAudit):
         # a concurrent commit nor an in-flight publication may turn an
         # early authorization into a later, apparently valid observation.
         if leader != owner:
+            require(not self.publishes(worker, pid, number, args), "guard-publication")
             require(obs.proving is not worker or leader == obs.launch_guard, "dispatch-start")
-            return
-        require(obs.proving is not worker, "dispatch-start")
+            if leader not in self.channels:
+                return
+        else:
+            require(obs.proving is not worker, "dispatch-start")
+        # Count a guard's private writes too. One that spans the permission
+        # has no order against it, whatever file it turns out to change.
         self.mutating.add(pid)
         return lambda result: self.mutating.remove(pid)
 
@@ -802,7 +1010,7 @@ class RequestInput(EntryAudit):
         super().__init__((0, 19), self.read)
 
     def read(self, pid, number, args):
-        if os.readlink(f"/proc/{pid}/fd/{args[0]}") != self.pipe:
+        if opened(f"/proc/{pid}/fd/{int32(args[0])}") != self.pipe:
             return
         require(pid not in self.observer.io_stops, "input-read-stop")
         if number == 0:
@@ -837,8 +1045,10 @@ def unused_arm(receiver):
 
     def check(pid, number, args):
         def unrelated(fd):
+            # A register's upper half would otherwise name no open fd, and a
+            # missing one counts as unrelated.
             try:
-                return os.readlink(f"/proc/{pid}/fd/{fd}") != target
+                return os.readlink(f"/proc/{pid}/fd/{int32(fd)}") != target
             except FileNotFoundError:
                 return True
 
@@ -847,16 +1057,16 @@ def unused_arm(receiver):
         elif number in (1, 18, 20, 44, 46, 48, 296, 307, 328):  # writes, sends, shutdown
             require(unrelated(args[0]), "release-control")
         elif number in (7, 271):  # poll, ppoll
-            count = args[1]
-            require(count <= 65536, "poll-bound")
+            count = int32(args[1])
+            require(0 <= count <= 65536, "poll-bound")
             if count:
                 rows = sample(pid, args[0], count*8)
                 require(len(rows) == count*8, "poll-observation")
                 for fd, in struct.iter_unpack("<i4x", rows):
                     require(fd < 0 or unrelated(fd), "release-arm-wait")
         elif number in (23, 270):  # select, pselect6
-            count = args[0]
-            require(count <= 65536, "select-bound")
+            count = int32(args[0])
+            require(0 <= count <= 65536, "select-bound")
             for address in args[1:4]:
                 if address and count:
                     size = (count+7)//8
@@ -870,7 +1080,7 @@ def unused_arm(receiver):
         elif number in (275, 276):  # splice, tee
             require(unrelated(args[0]) and unrelated(args[2 if number == 275 else 1]),
                     "release-arm-read")
-        elif number == 16 and args[1] == 0x541b:  # FIONREAD
+        elif number == 16 and int32(args[1]) == 0x541b:  # FIONREAD
             require(unrelated(args[0]), "release-arm-read")
         elif number in (425, 426, 427):
             # The synchronous fd checks cannot witness asynchronous submission.
@@ -890,7 +1100,7 @@ PATH_FD = (5, 77, 78, 81, 91, 93, 138, 190, 193, 196, 199, 217)  # fd metadata, 
 def lookup(pid, number, args, *, resolve=True):
     """Resolve a stopped lookup in the child's actual cwd or directory fd."""
     if number in PATH_FD:
-        return os.readlink(f"/proc/{pid}/fd/{args[0]}")
+        return opened(f"/proc/{pid}/fd/{int32(args[0])}")
     at = number in PATH_AT
     address = args[int(at)]
     # Linux also permits a null pathname for some AT_EMPTY_PATH calls.
@@ -899,10 +1109,11 @@ def lookup(pid, number, args, *, resolve=True):
     require(b"\0" in raw, "resolver-observation")
     name = os.fsdecode(raw.split(b"\0", 1)[0])
     if not os.path.isabs(name):
-        fd = ctypes.c_int(args[0]).value if at else -100
+        fd = int32(args[0]) if at else -100  # AT_FDCWD
         source = "cwd" if fd == -100 else f"fd/{fd}"
         base = f"/proc/{pid}/{source}"
-        name = os.path.join(os.readlink(base) if resolve else base, name)
+        target = os.readlink(base) if fd == -100 else opened(base)
+        name = os.path.join(target if resolve else base, name)
     for prefix in ("/proc/self/", "/proc/thread-self/"):
         if name.startswith(prefix):
             name = f"/proc/{pid}/" + name[len(prefix):]
@@ -972,10 +1183,7 @@ class FileInputs(EntryAudit):
             return
         if number in (2, 76, 85, 257, 437):
             if number not in (76, 85):
-                flags = args[1 if number == 2 else 2]
-                if number == 437:
-                    flags, = struct.unpack("Q", sample(pid, flags, 8))
-                if not flags & os.O_TRUNC:
+                if not open_flags(pid, number, args) & os.O_TRUNC:
                     return
             path = lookup(pid, number, args, resolve=False)
             try:
@@ -987,11 +1195,11 @@ class FileInputs(EntryAudit):
         else:
             if number == 9 and (not args[3] & 1 or args[3] & 32):  # shared, file-backed
                 return
-            if number == 16 and args[1] not in (0x40049409, 0x4020940d):  # FICLONE, FICLONERANGE
+            if number == 16 and int32(args[1]) not in (0x40049409, 0x4020940d):  # FICLONE, FICLONERANGE
                 return
             index = 4 if number == 9 else self.OTHER.get(number, 0)
-            path = f"/proc/{pid}/fd/{ctypes.c_int(args[index]).value}"
-            info = os.stat(path)
+            path = f"/proc/{pid}/fd/{int32(args[index])}"
+            info = opened(path, os.stat)
         if not stat.S_ISREG(info.st_mode):
             return
         key = info.st_dev, info.st_ino
@@ -1050,6 +1258,70 @@ class FileInputs(EntryAudit):
                         fields = Path(f"/proc/{pid}/fdinfo/{alias.name}").read_text().splitlines()
                         flags, = [int(s.split()[1], 8) for s in fields if s.startswith("flags:")]
                         require(not flags & os.O_ACCMODE, "host-channel-open")
+
+
+class ReceiptReads(EntryAudit):
+    """Record what a worker reads of its guard's files while exit is withheld.
+
+    Recognize a file by the inode pinned at the guard's own write. By the time
+    of a read its name can be new, reused or gone.
+    """
+
+    READS = (0, 17, 19, 295, 327)  # read, pread and their vectored forms
+    # Socket receives, mmap and kernel copies, with the index of the source fd.
+    OTHER = {45: 0, 47: 0, 299: 0, 9: 4, 40: 1, 275: 0, 276: 0, 326: 0}
+
+    def __init__(self, files):
+        self.files, self.observer = files, files.observer
+        self.data = {}
+        self.opaque = set()  # inodes read without showing us the bytes
+        super().__init__((*self.READS, *self.OTHER), self.observe)
+
+    def observe(self, pid, number, args):
+        if number == 9 and args[3] & 32:  # MAP_ANONYMOUS
+            return
+        path = f"/proc/{pid}/fd/{int32(args[self.OTHER.get(number, 0)])}"
+        info = opened(path, os.stat)
+        obs = self.observer
+        key = info.st_dev, info.st_ino
+        if stat.S_ISSOCK(info.st_mode):
+            # LaunchAudit sees each stop first. RustChannel records only the
+            # worker's own ordinary reads, so a fork's read, or a preadv2 at
+            # the current position, would take the seal without a trace.
+            audit = obs.launchers.get(obs.caller(pid))
+            gate = audit.responses.get(opened(path)) if audit else None
+            if isinstance(gate, RustChannel) and pid not in gate.reading:
+                self.opaque.add(key)
+            return
+        source = self.files.sources.get(key)
+        if source is None or thread_group(pid) == source[0]:
+            return  # not guard evidence, or the guard itself
+        if number not in self.READS:
+            self.opaque.add(key)
+            return
+        vectors = buffers(pid, number, args)
+        data = self.data.setdefault(key, bytearray())
+
+        def accepted(size):
+            if size > 0:
+                data.extend(accepted_bytes(pid, vectors, size, size))
+
+        return accepted
+
+    def confirmation(self, app, transcript):
+        """What the worker could learn of the exit, or None without Rust's seal.
+
+        Any other guard must deny the confirmation in the receipt itself.
+        Reading the transcript says nothing about the group, so leave it out.
+        """
+        obs = self.observer
+        gate = obs.launchers[obs.caller(app.parent)].channels[app.parent]
+        if not isinstance(gate, RustChannel):
+            return None
+        info = os.fstat(transcript)
+        other = info.st_dev, info.st_ino
+        require(self.opaque <= {other}, "unobserved-confirmation")
+        return gate.confirmation(b"".join(data for key, data in self.data.items() if key != other))
 
 
 class NoRequests(EntryAudit):
@@ -1122,35 +1394,37 @@ class NoRequests(EntryAudit):
             require(flags & 0x10000, "effect-dispatch")  # threads only
             return
         if number == 41:
-            require(args[0] == socket.AF_UNIX, "effect-request-socket")
+            require(int32(args[0]) == socket.AF_UNIX, "effect-request-socket")
             return
         if number == 42 or number == 44 and args[4]:
             raise Violation("effect-external-request")
         if number in (46, 307):
-            count = 1 if number == 46 else args[2]
-            require(count <= 1024, "effect-message-count")
+            count = 1 if number == 46 else int32(args[2])
+            require(0 <= count <= 1024, "effect-message-count")
             for i in range(count):
                 require(sample(pid, args[1]+64*i, 8) == bytes(8), "effect-external-request")
         if number in (2, 76, 85, 257, 437):  # open*, truncate, creat
             if number in (2, 257, 437):
-                flags = args[1 if number == 2 else 2]
-                if number == 437:
-                    flags, = struct.unpack("Q", sample(pid, flags, 8))
-                if not flags & (os.O_CREAT | os.O_TRUNC):
+                if not open_flags(pid, number, args) & (os.O_CREAT | os.O_TRUNC):
                     return
             name = lookup(pid, number, args)
             leader = thread_group(pid)
             if leader == obs.caller(pid) and name in self.store:
                 return
-            if leader in (app.parent, obs.caller(pid)) and name.startswith(self.root):
-                self.created.add(name)
-            else:
-                raise Violation("effect-private-file")
-            return
+            require(leader in (app.parent, obs.caller(pid)) and name.startswith(self.root),
+                    "effect-private-file")
+
+            def made(result):
+                # An exclusive create can find the name taken. That call made
+                # nothing, so there is no file to account for.
+                if result >= 0:
+                    self.created.add(name)
+
+            return made
         require(number in self.WRITES or number == 9, "unobserved-effect-io")
-        fd = args[4 if number == 9 else 0]
+        fd = int32(args[4 if number == 9 else 0])
         path = f"/proc/{pid}/fd/{fd}"
-        name = os.readlink(path)
+        name = opened(path)
         if name == "/dev/null":
             return
         leader = thread_group(pid)
@@ -1216,11 +1490,13 @@ SIGNAL_WINDOW = .5
 
 def signal_target(pid, number, args):
     if number == 424:  # pidfd_send_signal
-        fields = Path(f"/proc/{pid}/fdinfo/{args[0]}").read_text().splitlines()
+        fields = opened(f"/proc/{pid}/fdinfo/{int32(args[0])}",
+                        lambda path: Path(path).read_text()).splitlines()
         target, = [int(line.split()[1]) for line in fields if line.startswith("Pid:")]
-        return -target if args[3] & 4 else target, args[1]  # PIDFD_SIGNAL_PROCESS_GROUP
+        # PIDFD_SIGNAL_PROCESS_GROUP
+        return -target if int32(args[3]) & 4 else target, int32(args[1])
     # kill (including killpg), *sigqueueinfo, tkill, tgkill
-    return ctypes.c_int(args[0]).value, args[2 if number in (234, 297) else 1]
+    return int32(args[0]), int32(args[2 if number in (234, 297) else 1])
 
 
 def guard_signals(observer):
@@ -1286,7 +1562,7 @@ class MapperTimeout(EntryAudit):
                 return
             command = obs.commands.get(obs.caller(pid))
             require(command is not None, "mapper-timeout-reap-order")
-            output = os.stat(f"/proc/{pid}/fd/{ctypes.c_int(args[0]).value}")
+            output = opened(f"/proc/{pid}/fd/{int32(args[0])}", os.stat)
             if not os.path.samestat(output, os.fstat(command.proc.stderr.fileno())):
                 return
             self.refusal = now
@@ -1430,7 +1706,7 @@ class ScratchAudit(EntryAudit):
     def removal(self, pid, number, args):
         if self.closed or len(self.pins) == len(self.cleaned):
             return
-        if number == 263 and not args[2] & 512:  # unlinkat without AT_REMOVEDIR
+        if number == 263 and not int32(args[2]) & 512:  # unlinkat without AT_REMOVEDIR
             return
         if number == 82:
             number, args = 2, args[1:]
@@ -1500,6 +1776,7 @@ class Observer:
         self.live = set()
         self.audited = {}
         self.io_stops = {}
+        self.receiving = set()  # io_stops whose call can only return bytes
         self.commands = {}
         self.parked = set()
         self.initial = set()
@@ -1516,6 +1793,9 @@ class Observer:
         self.check_start = None
         self.proving = self.launch_guard = self.pending_launch = None
         self.pending_release = None
+        self.check_receipt = None
+        self.pending_receipts = []
+        self.judge_holds = {}
         self.launchers = {}
         self.launch_calls = {}
         self.pending_dispatch = None
@@ -1587,11 +1867,14 @@ class Observer:
         # Identify the actual pipe, including dup aliases and writes made
         # after the recipient exited. Merely checking FIONREAD would miss
         # extra bytes that the host itself consumed before the next cut.
+        # A kernel copy hides its bytes from a register sample. Refuse one
+        # into an activity channel rather than lose it from the history.
+        fd = int32(args[LaunchAudit.COPY.get(number, 0)])
         output = None
         if self.host_pipes:
-            name = os.readlink(f"/proc/{pid}/fd/{args[0]}")
+            name = opened(f"/proc/{pid}/fd/{fd}")
             output = self.host_pipes.get(name)
-        if output is None and args[0] == 1 and self.stdout:
+        if output is None and fd == 1 and self.stdout:
             # An ordinary Go activity may migrate from its exec thread.
             output = self.stdout.get(thread_group(pid))
         if output is None:
@@ -1606,10 +1889,22 @@ class Observer:
 
         self.io_stops[pid] = accepted
 
+    def adopt(self, fd, fed):
+        """Continue the guard's record of this input pipe from the exec stop."""
+        name = os.readlink(f"/proc/self/fd/{fd}")
+        require(name not in self.host_pipes, "shared-host-channel")
+        # The queue can already hold a write whose return stop is still to
+        # come. Count queued bytes only if the guard never wrote here.
+        self.prefilled[name] = 0
+        if name not in fed:
+            self.prefilled[name], = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))
+        self.host_pipes[name] = fed.setdefault(name, bytearray())
+
     def host_bytes(self, fd, expected, rule):
         name = os.readlink(f"/proc/self/fd/{fd}")
-        # A prefilled prefix at the exec stop is bound by the exact journal
-        # (or the held unread queue). Every later write is observed directly.
+        # The guard's own writes are all recorded, even before the exec. Any
+        # other prefix queued at the exec stop is bound by the exact journal
+        # (or the held unread queue).
         first = self.prefilled[name]
         require(first <= len(expected) and self.host_pipes[name] == expected[first:], rule)
 
@@ -1647,6 +1942,13 @@ class Observer:
         # before and after owner death, then consume it only after group exit.
         require(self.input_fd is not None, "delivery-channel")
         info = os.fstat(self.input_fd)
+        # The guard keeps running after the hit. Only the count taken at the
+        # hit write can show that the worker reported a finished delivery.
+        app, = self.apps
+        cut = self.release_info[app.pid].cut
+        key = ((info.st_dev, info.st_ino) if stat.S_ISREG(info.st_mode)
+               else os.readlink(f"/proc/self/fd/{self.input_fd}"))
+        require(cut is not None and cut.get(key, 0) == len(expected), "delivery-cut")
         if stat.S_ISREG(info.st_mode):
             self.file_inputs.verify(self.input_fd, expected, "delivery-cut", final)
             return
@@ -1719,8 +2021,16 @@ class Observer:
                         killAcceptedUs=offset(returned.get(signal.SIGKILL)), exit=self.exits.get(member.pid),
                         exitUs=offset(exit_time), exitFromGuardUs=from_guard(exit_time))
 
+        def hold():
+            # The guard had finished and was leaving when we stopped it for
+            # our own read. That time is ours, not part of its cleanup.
+            return self.judge_holds.get(app.parent, 0)
+
+        def over():
+            return app.parent in self.exits or time.monotonic()-hold() > cleanup
+
         try:
-            self.wait(lambda: app.parent in self.exits, cleanup, "group-watchdog")
+            self.wait(over, float("inf"))
         finally:
             end = self.exit_times.get(app.parent)
             reap = self.guard_reaped_at.get(app.pid)
@@ -1733,8 +2043,10 @@ class Observer:
                  cleanupBoundUs=65_000_000, reapedByUs=offset(reap),
                  createUs=offset(create), forkUs=offset(self.fork_times[app.pid]),
                  execUs=offset(app.at), reporterExitUs=offset(end), reporterFromGuardUs=from_guard(end),
+                 judgeHoldUs=int(hold()*1e6),
                  members=[timing(p) for p in members])
-        require(reap is not None and reap <= end <= cleanup, "group-watchdog")
+        require(reap is not None and end is not None and reap <= end and end-hold() <= cleanup,
+                "group-watchdog")
         for p in members:
             signals = self.signals.get(p.pid, {})
             require(signal.SIGKILL in signals, "guard-escalation")
@@ -1750,7 +2062,7 @@ class Observer:
             self.stopped(p, -signal.SIGKILL)
         return dict(elapsedMs=int((self.exit_times[app.pid]-last)*1000),
                     releaseBracketUs=bracket,
-                    reapedByMs=int((reap-first)*1000)+1)
+                    reapedByMs=int((reap-hold()-first)*1000)+1)
 
     def launch(self, pid):
         now, ms = time.monotonic(), wall()
@@ -1834,11 +2146,7 @@ class Observer:
             kind = os.fstat(self.inputs[pid]).st_mode
             require(stat.S_ISFIFO(kind) or stat.S_ISREG(kind), "host-channel")
             if stat.S_ISFIFO(kind):
-                name = os.readlink(proc / "fd/0")
-                require(name not in self.host_pipes, "shared-host-channel")
-                self.host_pipes[name] = bytearray()
-                self.prefilled[name], = struct.unpack("i", fcntl.ioctl(
-                    self.inputs[pid], termios.FIONREAD, bytes(4)))
+                self.adopt(self.inputs[pid], self.launchers[worker.proc.pid].channels[app.parent].fed)
             else:
                 self.file_inputs.bind(self.inputs[pid])
             if self.watch_input:
@@ -1881,12 +2189,13 @@ class Observer:
             self.early_stop.discard(pid)
             self.audited.pop(pid, None)
             code = os.waitstatus_to_exitcode(status)
-            pending = self.io_stops.get(pid)
-            if (code == -signal.SIGKILL and isinstance(pending, RustChannel.HeaderReply)
-                    and pending.pid == pid and pending.optional_on_kill()):
-                # SIGKILL can bypass the syscall-exit stop. A combined
-                # callback, write or required receipt must still fail closed.
-                del self.io_stops[pid]
+            if pid in self.receiving:
+                # SIGKILL, also from a sibling's exit_group, can bypass the
+                # syscall-exit stop. The task never ran again, so it learned
+                # nothing from this read. Credit no bytes: a proof that needs
+                # them still fails. A write may have taken effect, so it stays.
+                self.receiving.remove(pid)
+                self.io_stops.pop(pid, None)
             self.exits[pid] = code
             self.exit_times[pid] = time.monotonic()
             if pid in self.commands:
@@ -1951,18 +2260,29 @@ class Observer:
             require(audit is not None, "audit-unbound")
             try:
                 _, info = syscall_stop(pid, True)
-            except LostEntry:
+            except LostStop:
                 # This seccomp entry has never been resumed. Do not execute
                 # it. The only acceptable next reports are death reports.
                 self.lost_task(pid, "audit-stop-lost")
                 return
             require(info[3] in audit.numbers, "audit-syscall")
-            result = audit.check(pid, info[3], info[4:10])
+            try:
+                result = audit.check(pid, info[3], info[4:10])
+            except OSError:
+                # The task can also die while the audits read its /proc files.
+                # Its call will never run, so expect no return from it.
+                if not left_stop(pid):
+                    raise
+                self.io_stops.pop(pid, None)
+                self.lost_task(pid, "audit-stop-lost")
+                return
             if result is False:
                 self.parked.add(pid)
                 return
             if callable(result):
                 self.io_stops[pid] = combine([self.io_stops.get(pid), result])
+            if pid in self.io_stops and info[3] in RECEIVE:
+                self.receiving.add(pid)
             if self.pending_release and self.pending_release[0].at is None:
                 # Timestamp the entry stop after all independent audits have
                 # sampled the arguments, just before allowing the real send.
@@ -1973,11 +2293,20 @@ class Observer:
             # the next exec. Its exit must reach both independent checks.
             accept = self.io_stops.pop(pid, None)
             require(accept or pid in self.writers, "unexpected-writer")
-            op, info = syscall_stop(pid, False)
-            if accept:
-                require(op == 2, "io-exit-stop")
-                accept(ctypes.c_int64(info[3]).value)
-            if op == 1 and info[3] == 1 and info[4] == 1:
+            optional = pid in self.receiving and pid not in self.writers
+            self.receiving.discard(pid)
+            try:
+                op, info = syscall_stop(pid, False)
+                if accept:
+                    require(op == 2, "io-exit-stop")
+                    accept(ctypes.c_int64(info[3]).value)
+            except (LostStop, OSError):
+                # As at its death, a read needs no result. A write does.
+                if not optional or not left_stop(pid):
+                    raise
+                self.lost_task(pid, "writer-stop-lost")
+                return
+            if op == 1 and info[3] == 1 and int32(info[4]) == 1:
                 require(pid not in self.writing, "writer-stop-incomplete")
                 self.first_write.setdefault(pid, time.monotonic())
                 self.writing[pid] = info[5], info[6]
@@ -2025,6 +2354,12 @@ class Observer:
         self.proceed(pid, 0)
 
     def release_dispatch(self):
+        while self.pending_receipts and not self.reading:
+            # Still unwritten. A commit after this point would come too late
+            # for the epoch that the line announces.
+            pid, worker = self.pending_receipts.pop(0)
+            self.check_receipt(worker)
+            self.unpark(pid)
         if self.pending_release and not self.reading:
             release, worker = self.pending_release
             # Starting the reader blocks waitpid for both endpoints. First
@@ -2086,12 +2421,17 @@ class Observer:
 
     def running(self, command):
         pid = command.proc.pid
-        if self.commands.get(pid) is not command or pid not in self.live or pid in self.exiting:
+        if self.commands.get(pid) is not command:
             return False
-        # A trace stop in /proc can be a pending PTRACE_EVENT_EXIT. Consume
-        # just this task's queued report, without advancing a new drainer.
-        found, status = os.waitpid(pid, os.WNOHANG)
-        if found:
+        # A trace stop in /proc can be a pending PTRACE_EVENT_EXIT, possibly
+        # behind an ordinary stop. Consume this task's reports until none is
+        # queued, without advancing a new drainer.
+        for _ in range(256):
+            if pid not in self.live or pid in self.exiting:
+                return False
+            found, status = os.waitpid(pid, os.WNOHANG | 0x40000000)  # __WALL
+            if not found:
+                break
             self.event(found, status)
         return pid in self.live and pid not in self.exiting and command.proc.returncode is None
 
@@ -2123,6 +2463,7 @@ class Observer:
         self.scratch.closed = True
         self.pending_dispatch = self.pending_release = None
         self.pending_launch = self.proving = self.launch_guard = None
+        self.pending_receipts.clear()
         for fd in self.outputs.values():
             os.close(fd)
         self.outputs.clear()
@@ -2176,6 +2517,8 @@ class Command:
         self.samples = []
         self.control = None
         self.releases = []
+        self.root = env.get("WHARFIE_DATA_ROOT")
+        self.acquired = False
         self.unread = None
         self.pending = bytearray()
         self.out, self.err = bytearray(), bytearray()
@@ -2224,17 +2567,22 @@ class Command:
         self.audit = audit
         if self.request:
             self.request.pipe = os.readlink(f"/proc/self/fd/{self.proc.stdin.fileno()}")
+        self.reply = os.readlink(f"/proc/self/fd/{self.proc.stdout.fileno()}")
         for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             if pipe:
                 os.set_blocking(pipe.fileno(), False)
 
     def pump(self):
-        if self.input:
-            with suppress(BlockingIOError):
+        if self.input and not self.proc.stdin.closed:
+            try:
                 sent = os.write(self.proc.stdin.fileno(), self.input)
                 self.input = self.input[sent:]
-                if not self.input:
-                    self.proc.stdin.close()
+            except BlockingIOError:
+                pass
+            except BrokenPipeError:
+                self.proc.stdin.close()  # finish() reports the unread rest
+            if not self.input:
+                self.proc.stdin.close()
         if not self.out_end:
             self.out_end = receive(self.proc.stdout.fileno(), self.out, self.limit)
             if self.out and self.stdout_ms is None:
@@ -2331,8 +2679,9 @@ class Command:
         require(all(not r.gate or r.delivery is not None for r in self.releases), "guard-delivery")
         self.close()
         require(not self.cuts and not self.pending, "missed-cut")
+        require(not self.input, "input-unconsumed")
         if self.request:
-            require(not self.input and not self.request.unread, "input-unconsumed")
+            require(not self.request.unread, "input-unconsumed")
             require(self.request.eof, "input-eof")
         return self.proc.returncode, bytes(self.out), bytes(self.err)
 

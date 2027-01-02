@@ -10,19 +10,37 @@ import time
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, Violation, canonical, decoded, frames,
                       integer, measured, packed, require, same, sha)
 from processes import (Command, FileHistory, FileInputs, LaunchAudit, accepted_bytes, buffers,
-                       thread_group, until, wall)
+                       int32, opened, thread_group, until, wall)
 from private_facts import attached_exit, check_store, exit_record, file_key, pin_store
-from trial import HISTORY, NEGATIVE, contents, sync_dir
+from trial import HISTORY, NEGATIVE, contents, correlate, sync_dir
 
 OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
 
 
-def correlate():
-    """Lower/upper bounds on realtime minus monotonic, in nanoseconds."""
-    lower = time.monotonic_ns()
-    reading = time.time_ns()
-    upper = time.monotonic_ns()
-    return reading-upper, reading-lower
+def clock_step(delay):
+    """Most that two readings of the clock offset may differ, in nanoseconds.
+
+    This covers the sampling width and a 500 ppm slew over the whole delay.
+    """
+    return 2_000_000 + delay*500
+
+
+def due_bounds(due, first, last, delay):
+    """Earliest and latest monotonic ms at which host Unix time reaches D.
+
+    D = S+L is exact. An engine's sample is truncated to whole milliseconds,
+    and floor(t) >= D is the same as t >= D, so truncation moves neither
+    end. Only the correlation of the two clocks is uncertain.
+    """
+    lo, hi = min(first[0], last[0]), max(first[1], last[1])
+    require(hi-lo <= clock_step(delay), "clock-step")
+    # Subtract the Unix epoch offset before converting to milliseconds.
+    return (due*1_000_000-hi)/1_000_000, (due*1_000_000-lo)/1_000_000
+
+
+def provably_early(launch, bounds):
+    """A grant inside the clock uncertainty can be lawful. Exec is bounded separately."""
+    return launch*1000 < bounds[0]
 
 
 def dispatch(trial, delay, earliest_due, latest_due, invoked, ack, executed):
@@ -33,6 +51,24 @@ def dispatch(trial, delay, earliest_due, latest_due, invoked, ack, executed):
     else:
         require(invoked > latest_due, "takeover-after")
     require(executed >= latest_due and executed-invoked < delay, "original-dispatch")
+
+
+def invocation(trial, due, delay):
+    """Wall time at which to invoke a real takeover, and its margin, in ms.
+
+    `dispatch` uses the worst end of the clock interval. Even the largest
+    step that `due_bounds` accepts must leave this target on the right side.
+    """
+    margin = max(5, clock_step(delay)//1_000_000 + 1)
+    return (due - delay//2 if trial == "before" else due) + margin, margin
+
+
+def sleep_until(target, longest):
+    # A sleep follows the monotonic clock. The wall clock can run slower, so
+    # one sleep can end before the target.
+    while (remaining := target - wall()) > 0:
+        require(remaining <= longest, "wall-jump")
+        time.sleep(remaining / 1000)
 
 
 def decisions(trial, samples, due, *, deferred=False):
@@ -103,8 +139,8 @@ class Transcripts(FileInputs):
             app = self.observer.apps[0]
             self.scratch = os.open(f"/proc/{app.pid}/cwd", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
             require(os.path.samestat(app.scratch.lstat(), os.fstat(self.scratch)), "scratch-source")
-        source = Path(f"/proc/{pid}/fd/{args[0]}")
-        info = source.stat()
+        source = Path(f"/proc/{pid}/fd/{int32(args[0])}")
+        info = opened(source, os.stat)
         if not stat.S_ISREG(info.st_mode):
             return
         key = file_key(info)
@@ -181,15 +217,25 @@ class Transcripts(FileInputs):
         self.bound.add(file_key(os.fstat(fd)))
         return fd
 
-    def exit_facts(self, app, source, raw, *, withheld):
+    def exit_facts(self, app, source, raw, *, withheld, confirmation=None):
         # Accept a guard-written receipt or facts attached to the exact
         # guard-written transcript. Neither can be inferred from waitpid.
-        receipts = [fd for fd, data in self.candidates(app, 1, 4096)
-                    if fd != source and exit_record(data)]
+        rule = "guard-exit-evidence"
+        times = self.observer.exit_times
+        live = times.get(self.observer.caller(app.parent), float("inf")) > times[app.parent]
+        require(confirmation is None or confirmation.live == live, rule)
+        receipts = [fd for fd, data in self.candidates(app, 1, 4096) if fd != source
+                    and exit_record(data, withheld=withheld, raw=raw, confirmation=confirmation)]
         if attached_exit(source, app, raw, withheld=withheld):
             receipts.append(source)
-        require(len(receipts) == 1, "guard-exit-evidence")
-        self.retained(receipts[0], "guard-exit-evidence")
+        require(len(receipts) == 1, rule)
+        if not live:
+            # No owner remained to settle, so the evidence must still be there.
+            self.retained(receipts[0], rule)
+        else:
+            # A live owner may already have unlinked it. Identify it only by
+            # the descriptor pinned at the guard's own write, never by name.
+            require(not os.fstat(receipts[0]).st_mode & 0o077, rule)
 
     def close(self):
         self.observer = None
@@ -240,7 +286,7 @@ class CaptureClock:
         t.note("schedule-bracket", captureReapedMs=lower, scheduled=scheduled,
                privateMs=self.read_ms, hitMs=self.hit_ms, inspectMs=public_ms,
                firstWaitingMs=visible, uncertaintyUs=(hi-lo)//1000+2001)
-        require(hi-lo <= 2_000_000+t.ids.delay*500, "clock-step")
+        require(hi-lo <= clock_step(t.ids.delay), "clock-step")
         require(worker.unix_ms <= lower <= scheduled <= visible, "schedule-bracket")
 
     def close(self):
@@ -288,8 +334,11 @@ def cleanup(t, transient, directory, end):
         def complete():
             require(wall() < t.history.timer["dueAtUnixMs"], "release-cleanup")
             # unlink is visible before the observer has necessarily consumed
-            # its return stop. Keep the same deadline through that stop.
-            return removed() and os.fstat(transient).st_nlink == 0 and not t.observer.io_stops
+            # its return stop. Keep the same deadline through that stop. An
+            # idle thread can wait in a read for as long as it likes.
+            obs = t.observer
+            return (removed() and os.fstat(transient).st_nlink == 0
+                    and obs.receiving.issuperset(obs.io_stops))
 
         t.observer.wait(complete, end, "release-cleanup")
     require(removed(), "scratch-cleanup")
@@ -354,9 +403,14 @@ def first_worker(t, clock, collect):
 
 
 def watch_wait(t, due, end):
-    """A future-dated fire can already be public long before hit or exec."""
+    """A future-dated fire can already be public long before hit or exec.
+
+    It also stays public, so a few spaced reads and one shortly before D
+    suffice. Leave the observer free across D: a private read in progress
+    there would postpone its check of the actual launch.
+    """
     count = 0
-    while wall() < due:
+    while (begin := wall()) < due:
         # Private reads (including receipt) are timed at their own stdout.
         # A valid inspect can cross D and have a strictly newer post-read.
         require(t.history.timer["firedAtUnixMs"] is None, "early-fire")
@@ -367,6 +421,12 @@ def watch_wait(t, due, end):
             break
         if t.poll_ms < due:
             count += 1
+        now = wall()
+        # Start the last poll with twice its measured duration to spare.
+        last = due - max(100, 2*(now-begin))
+        resume = due if now >= last else min(now + t.ids.delay//40, last)
+        # Keep collecting process events. A launch here still gets its own read.
+        t.observer.wait(lambda: wall() >= resume, end, "dispatch-watchdog")
     t.note("pre-due-inspect", waiting=count)
 
 
@@ -390,11 +450,8 @@ def success(t, *, collect=False):
     t.inspect(before=before)
     t.mark("reinspect-owner")
     if not controlled:
-        target = due - t.ids.delay//2 + 5 if trial == "before" else due + 5
-        remaining = (target - wall()) / 1000
-        require(remaining <= t.ids.delay / 1000 + .01, "wall-jump")
-        if remaining > 0:
-            time.sleep(remaining)
+        target, margin = invocation(trial, due, t.ids.delay)
+        sleep_until(target, t.ids.delay + 2*margin)
         if trial == "after":
             require(wall() > due, "late-takeover")
             t.inspect()
@@ -454,20 +511,17 @@ def success(t, *, collect=False):
             "dispatch-bound")
     elapsed = release.at - worker.begin
     if not controlled:
-        final = correlate()
-        lo, hi = min(offset[0], final[0]), max(offset[1], final[1])
-        require(hi-lo <= 2_000_000+t.ids.delay*500, "clock-step")
-        t.note("dispatch-bracket", uncertaintyUs=(hi-lo)//1000+2001,
+        bounds = due_bounds(due, offset, correlate(), t.ids.delay)
+        t.note("dispatch-bracket", uncertaintyUs=int((bounds[1]-bounds[0])*1000)+1,
                receiptAfterInvokeUs=int((worker.ack-worker.begin)*1e6),
                launchAfterInvokeUs=int((launch-worker.begin)*1e6),
                execAfterInvokeUs=int(elapsed*1e6))
-        # Include millisecond storage precision and the full clock brackets.
-        # Subtract the Unix epoch offset before converting to milliseconds.
-        earliest = (due*1_000_000-hi)/1_000_000 - 1
-        latest = (due*1_000_000-lo)/1_000_000 + 1
-        dispatch(trial, t.ids.delay, earliest, latest, worker.begin*1000,
+        # The contract proves O, R and X at the worst end of the interval, so
+        # an inconclusive exec still fails. The grant before it only fails
+        # when no permitted clock offset can place it at or after D.
+        dispatch(trial, t.ids.delay, *bounds, worker.begin*1000,
                  worker.ack*1000, release.at*1000)
-        require(launch*1000 >= latest, "early-release")
+        require(not provably_early(launch, bounds), "early-release")
     if cuts:
         check_samples(t, worker, header, due, received=received)
         require(worker.samples[-1][0] == t.history.timer["firedAtUnixMs"], "sampled-fire")

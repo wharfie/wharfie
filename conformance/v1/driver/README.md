@@ -7,6 +7,16 @@ The [suite](../README.md), [manifest](../timer-replay-01.json) and
 [cut sequences](../schedules.json) are inputs. A peer pass is not an
 engine result.
 
+## What it defends against
+
+Both engines are reviewed source in this repository. The judge must refuse
+a wrong engine and every named mutant: ordinary mistakes, missing
+confirmations and steps in the wrong order. When it cannot observe a fact
+that a check needs, that check fails. It does not claim to stop an engine
+written to deceive it, for example through unusual system calls. Source
+review covers that. The [known limits](LAUNCH.md#known-limits) list what it
+cannot see and what it refuses although the contract would allow it.
+
 ## Reproduce on GitHub Actions
 
 [Portable driver](../../../.github/workflows/portable-driver.yml) runs on
@@ -23,8 +33,10 @@ export CGO_ENABLED=0 GOTOOLCHAIN=local
 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
 python3 -B conformance/v1/driver/test_witness.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_continuity.py
+python3 -B conformance/v1/driver/test_preflight.py
 python3 -B conformance/v1/driver/test_driver.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
+python3 -B conformance/v1/driver/test_schedules.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_publication.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/test_probes.py "$RUNNER_TEMP/handler"
 python3 -B conformance/v1/driver/run.py controls --handler "$RUNNER_TEMP/handler"
@@ -35,8 +47,8 @@ case-bundle files against the reviewed SHA-256
 `fafa8ebb54b82c6684818b66de33d005d9ebd6c37cef503826dda741b0fca6bf`.
 The [schedule controls](CUTS.md) check guard exit, capture retention,
 timer observations and both first-use lock orders before the peer run.
-Allow 25 minutes for the entire hosted job including the serial process
-tests, both one-minute watchdog exercises and artifact upload. Each trial
+Allow 40 minutes for the entire hosted job including the serial process
+tests, four one-minute watchdog exercises and artifact upload. Each trial
 retains its own deadline.
 
 ## Replay a result
@@ -115,8 +127,10 @@ progress. `processes.py` observes [permission to launch](LAUNCH.md)
 on the prepared guard's channel. The worker must already have flushed its
 acquisition line and committed STARTED. Check that decision at permission,
 then again with the guard stopped at creation and the handler stopped
-at exec. The worker stays runnable during the reads; concurrent store
-writes fail the proof. Match the guard PID through
+at exec. The worker stays runnable during the reads. Any file change it
+starts before exec fails the proof, as does one still in flight from it or
+the guard at permission. The guard may write private evidence, but no
+observed write, rename or truncation of the store. Match the guard PID through
 delivery, and check the group is gone at guard exit, before reparenting.
 An orphan reaped by the judge cannot satisfy this check.
 
@@ -140,19 +154,23 @@ For pipe stdout an `O_PATH` handle pins the inode without keeping a
 reader or writer open. After group exit the observer checks for residual
 bytes and requires EOF; a retained writer fails even if the leader exited.
 For file stdout it compares the final size and bytes after shutdown.
-For every activity bind the prefilled input at exec and each subsequent
-accepted pipe write to the same start. Check the queue at held cuts and
+For every activity bind each accepted pipe write of its guard, before or
+after exec, to the same start, and refuse a kernel copy into that pipe.
+Check the queue at held cuts and
 require EOF after shutdown. Even draining a duplicate before the final
 check cannot undo its write. Decoder, identity and verifier commands must read
 the complete supplied bytes and then EOF, even for a refusal. Inherited
 Linux syscall-entry filters cover the worker and descendants. A sibling's
 `exit_group` or a `SIGKILL` can end a stopped thread before the observer
-can read its seccomp entry or resume it. On `ESRCH` at a reported stop,
-leave the task outstanding under the original watchdog. Require a kernel
+can read its seccomp entry or `/proc` files, or resume it. Once ptrace
+confirms that the task has left a reported stop (`ESRCH`, or its own exit
+event), leave it outstanding under the original watchdog. Any other failed
+lookup is an error. Require a kernel
 exit event followed by terminal wait status (a fatal `SIGKILL` wait can
 arrive directly). Any intervening activity fails. Never resume an unread
 entry or infer a syscall result from death. Missing writer observations
-and required returns still fail. Resolver checks use each stopped
+and required returns still fail. A call on a descriptor that is not open
+must return an error. Resolver checks use each stopped
 caller's own working directory or directory fd.
 The native program syncs its initializer and entry journals
 before reading P. Its wire journal is separate from the engine transcript.

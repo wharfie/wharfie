@@ -32,8 +32,9 @@ through the blocked inspection.
 ## Drain and worker exit
 
 Check the acknowledged worker at the current epoch before invoking drain
-and again while the drainer is stopped at exec. Process any pending worker
-stop without blocking. A ptrace exit event already disqualifies the worker,
+and again while the drainer is stopped at exec. Process every queued worker
+stop without blocking, since an ordinary one can precede the exit event.
+A ptrace exit event already disqualifies the worker,
 even if the final wait status is still pending. The interrupted drain uses
 the same liveness check.
 
@@ -93,9 +94,10 @@ repairs the file and supplies the correct hook bytes.
   At `wait-committed` require zero links on that source, plus removal of
   both the pinned scratch directory and its original path. Renaming the
   source fails; a separate settlement with identical bytes is allowed.
-* On release the ordinary unlink may follow the first WAITING read.
-  Keep observing **before** killing the worker, within both its original
-  watchdog and D. The armed instrumented cleanup hit gets no such wait.
+* On release the ordinary unlink may follow the first WAITING read. Keep
+  observing **before** killing the worker, within both its original watchdog
+  and D. A thread idle in a read does not hold this up. The armed
+  instrumented cleanup hit gets no such wait.
 * At dead-owner `confirm-finish`, require the opposite: the same guard's
   complete evidence must still be linked privately under the root.
   Check actual leader exit 0, stdout EOF, reporter stop and group exit
@@ -113,9 +115,20 @@ repairs the file and supplies the correct hook bytes.
   retention from a successful app exit or publish any of these bytes.
 * With a live worker, stop the guard immediately before exit and read
   the whole STARTED snapshot again. ABANDONED must follow supervision.
+  Accept `exit_group` from any thread, or `exit` by the last one.
   A stale worker reporting a genuine result must outlive its guard.
   In the interrupted drain trial, audit the refusing process for signal
   attempts, including nonfatal sends that leave no journal change.
+* In `live-exit-unconfirmed` check the same evidence after ABANDONED is
+  committed. Rust reaps its guard before it would read the seal, so an
+  unread seal proves nothing until then. The worker may already have
+  unlinked the pair. Use the descriptors pinned at the guard's writes and
+  never look for the files by name.
+* ABANDONED and a correct physical exit cannot show that confirmation was
+  withheld. In both `-unconfirmed` trials require the
+  [settlement input](PUBLICATION.md) itself. The peers `ignore-withhold`,
+  `socket-seal-read` and `socket-receipt-read` have the right history and
+  exit but a worker that could have known.
 
 ## Eligibility and fencing
 
@@ -126,8 +139,10 @@ latest plausible Unix millisecond using clock samples bracketing capture.
 Require S at or after that bound and no later than the first observed byte
 of any WAITING private read, public inspect or armed post-commit hit.
 `schedule-bracket` records those bounds and the clock uncertainty, including
-millisecond precision. Neither cleanup nor a later inspect can extend the
-interval. A fixed workflow clock still requires the exact supplied S.
+millisecond precision. An engine can schedule within a millisecond of that
+stop, so each correlation keeps the tightest of eight consecutive samples.
+Neither cleanup nor a later inspect can extend the interval. A fixed
+workflow clock still requires the exact supplied S.
 
 For real `before`, bracket each progress inspect by whole private reads
 until D or a transition. A reply may cross D. Bind visibility to the
@@ -135,8 +150,19 @@ first observed byte of each private read, public reply and instrumented
 fire hit. A fire visible before D still fails if its stored timestamp is
 D and dispatch waits until D. Check the samples against the independent
 hit time. Apply the [O/R/X inequalities](../timer-replay-01.md#real-dispatch-proof)
-at the worst ends of the clock interval, including timestamp precision.
-Check the earlier launch syscall as well as image exec. Compare all five
+at the worst ends of the clock interval. Whole-millisecond truncation does
+not move D. Check the earlier launch syscall as well as image exec: the
+grant fails only when it is provably before D, while an inconclusive exec
+still fails. Refuse a real STARTED time later than its launch grant.
+
+Space the public reads. Start the last one at least 100 ms, or twice the
+previous one's duration, before D. Nothing observes the store from its end
+until D. A fire committed in that gap but dated D fails only if something
+visible also comes early: the instrumented hit before D, a grant provably
+before D or an exec not provably after it. An engine that commits early and
+then waits for D before all three passes this trial in either build. The
+controlled trials check the decision itself: no fire at D−1, then the
+sampled time and its decision at the hit. Compare all five
 physical-to-committed fence bindings across the three paired runs; a
 collision only at verify must also fail.
 

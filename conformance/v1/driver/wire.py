@@ -1,4 +1,5 @@
 """Standalone role probes and independently bound, single-fault executables."""
+from contextlib import closing
 from copy import copy
 import fcntl
 import os
@@ -13,7 +14,7 @@ from contract import (CALLER, HERE, MANIFEST, MIB, SCHEDULES, TRIALS, actions, c
 from oracle import History, wire_bytes
 from private_facts import pin_store
 from processes import MODE, SETTING, MapperTimeout, NoRequests, traced_child, until, wall
-from schedules import completion, correlate, waiting
+from schedules import CaptureClock, completion, correlate, due_bounds, provably_early, waiting
 from trial import HISTORY, NEGATIVE, build, contents, fresh
 
 WIRE = SCHEDULES["probes"]["wire-01"]
@@ -151,27 +152,31 @@ def good_wire(t):
     t.actions.insert(0, "direct-handler")
     t.admit()
     arm_fragments(t)
-    worker = t.acquire()
-    fragments(t)
-    result = t.progress("WAITING", until())
-    waiting(t, t.epoch)
-    same(result, t.history.inspect(t.authority), "wire-wait")
+    with closing(CaptureClock(t, None)) as bracket:
+        worker = t.acquire()
+        fragments(t)
+        result = t.progress("WAITING", until())
+        waiting(t, t.epoch)
+        same(result, t.history.inspect(t.authority), "wire-wait")
+        # As on replay, S is the observed completion and never the claim.
+        # A consistent but earlier D could otherwise pass everything below.
+        bracket.check(worker, t.poll_ms)
     wire = (t.witness / "wire").read_bytes()
     transport = written(t, wire[4+int.from_bytes(wire[:4]):])
     t.mark("wait-committed", **transport)
     t.write("B")
-    lower, upper = correlate()
-    require(wall() < t.history.timer["dueAtUnixMs"], "wire-replacement")
+    offset = correlate()
+    due = t.history.timer["dueAtUnixMs"]
+    require(wall() < due, "wire-replacement")
     result = t.progress("COMPLETED", until()+t.ids.delay/1000)
     completion(t, t.epoch)
     same(result, t.history.inspect(t.authority), "wire-complete")
-    final = correlate()
-    lo, hi = min(lower, final[0]), max(upper, final[1])
-    require(hi-lo <= 2_000_000+t.ids.delay*500, "clock-step")
+    bounds = due_bounds(due, offset, correlate(), t.ids.delay)
     verify = t.observer.apps[1]
-    due = t.history.timer["dueAtUnixMs"]
-    require(verify.unix_ms >= due and t.observer.releases[verify.pid] >= (due*1_000_000-lo)/1e9,
-            "early-wire-release")
+    # As for a real takeover, an exec that one permitted clock offset places
+    # before D proves nothing, and a grant fails only when all of them do.
+    require(verify.unix_ms >= due and verify.at*1000 >= bounds[1]
+            and not provably_early(t.observer.releases[verify.pid], bounds), "early-wire-release")
     t.mark("inspect-completed")
     t.output()
     t.drain(worker)

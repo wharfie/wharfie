@@ -41,23 +41,29 @@ paths, sessions and private bytes can differ.
 | Schema | Physical checks at publication and READY |
 | --- | --- |
 | `peer-1` (synthetic) | One `peer` JSON image. Check the entire empty binding or independently fold the one admitted run and compare it to the observed snapshot. Allow the commit's atomic replacement. |
-| [`rust-portable-1` at 2f658c48](https://github.com/wharfie/wharfie/blob/2f658c48b7cebcd1e6fcb10815fb0bae5258570e/sdk/rust/resident/src/ledger/portable/root.rs) | `portable-rust/` contains `binding`, `ledger` and an empty `attempts/`. Require private user version 103, the ready seal, recomputed catalog digest, sole identity row and IDLE authority at epoch 0 or 1. At admission check the private decision nonce independently of the session. |
+| [`rust-portable-1` at 84d6f168](https://github.com/wharfie/wharfie/blob/84d6f168375e9f14fbaede81c5279a21a907a563/sdk/rust/resident/src/ledger/portable/root.rs) | `portable-rust/` contains `binding`, `ledger` and an empty `attempts/`. Require application ID 1464881744, user version 103, the reviewed catalog, the ready marker and its digest of that catalog, sole identity row and IDLE authority at epoch 0 or 1. At READY rebuild the whole observation from the rows, including the admitting session. |
 | [`blood.m1.3` at 4514b935](https://github.com/wharfie/wharfie/blob/4514b935a5624cbe454aa4580759166adabc0a74/engines/blood/transitions/lib/profile.blood) | One 0600 `blood.sqlite3`. Publication has 29 × 8192-byte pages, application ID 1464222257, user version 3 and just the READY binding. Admission may grow the database and installs IDLE 1. |
 
 For both native versions check the rollback-format header, application
-and user versions, table and explicit index names, engine, app, revision,
-schema and row counts for every table. At READY match the sole ADMITTED
-event to the winning name, plan, caller and mapped input. In a same-engine
-race check `admission-winner` before comparing the complete projections.
+and user versions, complete catalog, engine, app, revision, schema and
+row counts for every table. At READY match the sole ADMITTED event to the
+winning name, plan, caller and mapped input. In a same-engine race check
+`admission-winner` before comparing the complete projections. At every
+READY sample that follows a reader, compare the physical admission to
+that reader's snapshot, even if an earlier sample had none. This binds
+the recorded session to the public `admissionSessionDigest`.
 
-SQLite operates on detached copies read from the pinned files. The runner
-needs Python's `sqlite3.Connection.deserialize` and support for the Rust
-index on `json_extract` with `trusted_schema=OFF`. Both native versions
-use DELETE journaling on Linux. A rollback journal can exist during the
-pending transaction. The membership checks sample the quiescent publication
-and committed images. Neither state has a journal, a second database or
-attempt files. The engine reader and history checks remain responsible
-for the complete projections across all schedules.
+The judge never opens a subject database. It reads the pinned inode and
+loads a detached `:memory:` copy with `trusted_schema=OFF`. It checks
+integrity and compares the catalog to its own reviewed declarations
+before reading any row. The runner needs SQLite 3.37, Python's
+`sqlite3.Connection.deserialize` and `setlimit`, and support for the Rust
+index on `json_extract`. Both native versions use DELETE journaling on
+Linux. A rollback journal can exist during the pending transaction. The
+membership checks sample the quiescent publication and committed images.
+Neither state has a journal, a second database or attempt files. The
+engine reader and history checks remain responsible for the complete
+projections across all schedules.
 
 An unknown engine/schema combination or missing deserialize support for
 a native store fails `publication-unqualified`. A membership mismatch
@@ -122,6 +128,88 @@ confirmation must set both `group` and `eligible` false while preserving
 the physical proof. The ordinary clean finish requires both flags true.
 The independent process observations are still required.
 
+## Rust execution evidence
+
+The [adapter](rust_facts.py) declares the final tables, indexes and
+constraints of schema 103 from the [embedded ledger](https://github.com/wharfie/wharfie/blob/84d6f168375e9f14fbaede81c5279a21a907a563/sdk/rust/resident/src/ledger.rs)
+and the [portable columns](https://github.com/wharfie/wharfie/blob/84d6f168375e9f14fbaede81c5279a21a907a563/sdk/rust/resident/src/ledger/portable/root.rs).
+The `binding` marker carries the store's own digest of its catalog. A
+store can reseal that digest after adding a column, so it never replaces
+the reviewed declarations. Only spacing between SQL tokens may differ.
+
+Read every row of all 12 tables. Each cell must equal a value that the
+judge derived or one that it then checks against the snapshot:
+
+* **Run and authority:** the exact serialized request under the winning
+  name, and the revision, epoch, mode and session. The live session's
+  digest must match the public owner. After drain the one request and one
+  release must carry the digest pinned at the ACTIVE observation.
+* **Events:** the owning name, sequence, epoch, step and time columns must
+  repeat the public event. Private actions are exactly Admit, Claim, Start
+  and Settle or Abandon, with no other field. Claim's nonce must produce
+  the physical start's fence. Only Settle has a transcript, equal to the
+  complete physical wire. Recompute the [chain](https://github.com/wharfie/wharfie/blob/84d6f168375e9f14fbaede81c5279a21a907a563/sdk/rust/resident/src/ledger/portable/history.rs)
+  across every event, action and transcript.
+* **Projection and work:** rebuild Observation 1 from these rows, check it
+  with the independent history model and compare it to the reader. An
+  effect or other record stored in any existing column fails, including
+  when the store reseals its own chain and the reader omits the record.
+
+Call `private_facts.pin_store(t)` at offline READY, as for Blood. Later
+samples must keep the same root, database, marker and admission.
+
+## Separate guard receipts
+
+`peer-1` and `rust-portable-1` keep `.frames` and `.exit` files outside the
+store. Guard writes identify them by descriptor. While the worker is ACTIVE
+only those original inodes may stay linked, under their exact names for
+this attempt. At IDLE the spool must be empty, including after an
+abandonment. No process is left to read or remove it. Blood follows the
+same rule.
+
+`groupExited` always records the physical exit. `withhold-exit` withholds
+the confirmation from settlement and never changes that fact. ABANDONED
+alone cannot prove the withholding, since any other failure gives the same
+history. `private_facts.exit_record(data, withheld=True, ...)` accepts:
+
+* A receipt with the three physical facts plus `group:false` and
+  `eligible:false`. A guard whose worker settles from the receipt must
+  write this form. It applies to the peer.
+* The ordinary three facts, only with `raw` and an observed `Confirmation`.
+  This applies to Rust. Its [worker](https://github.com/wharfie/wharfie/blob/84d6f168375e9f14fbaede81c5279a21a907a563/sdk/rust/resident/src/native/guard/portable.rs)
+  settles from a 32-byte seal on the guard's socket, and its guard writes
+  the same receipt in both cases.
+
+Without that observation the ordinary receipt fails. Build `Confirmation`
+from accepted syscall results after the `withhold-exit` hit:
+
+| Field | Value |
+| --- | --- |
+| `sent` | Every byte accepted from the guard's writes to its end of the socket. |
+| `received` | Every byte returned by the worker's reads of its end, including peeks, or of the `.exit` file. Any byte fails. |
+| `live` | Whether the worker outlived the guard. |
+
+Any other read fails `unobserved-confirmation`. On the socket that is every
+read that the judge did not record, whatever the call: `preadv2`,
+`recvmmsg`, a kernel copy, or an ordinary read by a fork of the worker. On
+the `.exit` file it is a mapping or a kernel copy.
+
+For `live-exit-unconfirmed` sample after the ABANDONED transaction. The Rust
+worker reaps its guard before it reads a seal, so a sample at the reap would
+also accept an engine that withholds nothing. `sent` must be the complete
+SHA-256 of `raw` and the canonical receipt. For `owner-exit-unconfirmed` the
+worker must be reaped before the guard can write, and `sent` must be empty.
+
+The owner trial cannot prove that Rust withholds anything. The seal has no
+reader once the owner is dead, so an engine without any withholding logic
+gives the same evidence. That trial proves recovery after the owner's
+death. Only the live trial proves the withholding.
+
+The caller passes `withheld`, `raw` and `confirmation` for both trials. In
+the live trial, select the files by their retained descriptors. The worker
+may already have unlinked them. Also require both permissions, the header
+reply and a recorded delivery at the `withhold-exit` hit.
+
 ## Hosted integration for #491
 
 On the Linux glibc x64 runner, after the [witness build](README.md#reproduce-on-github-actions):
@@ -134,6 +222,8 @@ Run alongside `test_driver.py`, `test_cuts.py` and `run.py controls`.
 The focused tests stage both peer winner orders and all ten `root-01`
 both-build cases. Disposable SQLite controls cover old Blood versions,
 changed private rows, extra captures and effects, same-byte inode swaps,
-guard receipts and cleanup. They exercise the judge without adding
-qualification cells. The two-engine gate still needs both real builds
-and its own foreign stores.
+guard receipts and cleanup. The Rust fixture applies the engine's own
+initialization order to a complete schema 103 store. Its controls cover
+READY, WAITING, ABANDONED and IDLE, with stores that reseal a false record.
+They exercise the judge without adding qualification cells. The two-engine
+gate still needs both real builds and its own foreign stores.

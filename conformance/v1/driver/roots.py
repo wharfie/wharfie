@@ -141,11 +141,12 @@ def contender(config, inputs):
     args.reader = Path(inputs["reader"])
     args.runtime_lock = Path(inputs["runtimeLock"])
     args.loader_lock = Path(inputs["loaderLock"])
+    paths = [args.program, args.reader, args.runtime_lock, args.loader_lock]
     if not args.release:
         args.verifier = Path(inputs["verifier"])
+        paths.append(args.verifier)
         args.probe = None
-    require(all(p.is_absolute() for p in [args.program, args.reader, args.runtime_lock,
-                                          args.loader_lock]), "contender-path")
+    require(all(p.is_absolute() for p in paths), "contender-path")
     return build(args)
 
 

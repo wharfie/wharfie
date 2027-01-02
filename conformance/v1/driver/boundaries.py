@@ -5,7 +5,7 @@ import os
 
 from contract import MIB, SCHEDULES, SUITE, TRIALS, WATCHDOG, canonical, measured, require, same, sha
 from oracle import current, document
-from processes import Command, EntryAudit, thread_group, unresolved
+from processes import Command, EntryAudit, int32, opened, thread_group, unresolved
 from publication import Publication
 from trial import HISTORY, auth, contents, create, fresh, layout
 
@@ -280,8 +280,8 @@ def race(t, conflict, *, peer_first=None):
 
 
 def root_exclusive(info, pid, args):
-    return (args[1] == fcntl.LOCK_EX and
-            os.path.samestat(info, os.stat(f"/proc/{pid}/fd/{args[0]}")))
+    return (int32(args[1]) == fcntl.LOCK_EX and
+            os.path.samestat(info, opened(f"/proc/{pid}/fd/{int32(args[0])}", os.stat)))
 
 
 def publication_audit(store):
@@ -296,10 +296,11 @@ def publication_audit(store):
             return
         if owner is None:
             if number == flock and root_exclusive(store.info, pid, args):
-                owner = thread_group(pid), args[0]
-        elif (args[0] == owner[1] and (number == close or args[1] == fcntl.LOCK_UN)
+                owner = thread_group(pid), int32(args[0])
+        elif (int32(args[0]) == owner[1] and (number == close or int32(args[1]) == fcntl.LOCK_UN)
               and thread_group(pid) == owner[0]):
-            require(os.path.samestat(store.info, os.stat(f"/proc/{pid}/fd/{args[0]}")), "root-lock")
+            info = opened(f"/proc/{pid}/fd/{owner[1]}", os.stat)
+            require(os.path.samestat(store.info, info), "root-lock")
             owner = None
             # Blood takes a separate read-only preflight lock before mapping.
             if len(store.t.observer.mappers) == prior:
