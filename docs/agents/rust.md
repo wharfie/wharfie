@@ -86,7 +86,9 @@ receives the framed start and confirms its last stage check. The worker
 then releases it by writing eight big-endian `CLOCK_MONOTONIC` nanosecond
 bytes to the private guard socket in one operation. A partial write grants
 nothing. Reject a grant if more than 250 ms elapsed between the sample
-and guard receipt, before spawning. Pin the empty 0700 scratch directory,
+and guard receipt, before spawning. Also refuse to spawn five seconds after
+the sample, when the worker stops waiting for the launch ACK and drops its
+reader. Pin the empty 0700 scratch directory,
 recheck it at the challenges and launch, and confirm its original inode
 was removed after reap. The worker retains the read lock through the launch ACK, then
 drops it before input delivery. Takeover winning before release prevents even
@@ -229,10 +231,10 @@ after building. Supply their absolute paths as `--runtime-lock` and
 `--loader-lock` to the independent driver. It measures each actual payload
 separately. Pass `--probe` only for instrumented runs and use the matching
 contender and fixtures from the joint gate for `--root-inputs`.
-On the Rust draft branch the focused workflow also invokes both independent
-engine commands once `conformance/v1/driver/run.py` is in the candidate.
-Without the joint inputs expect missing cells and a failing exit. Use the
-driver's redacted schedules to distinguish them from failed assertions.
+On every matching pull request and push to master the focused workflow also
+invokes both independent engine commands. Without the joint inputs the judge
+must exit 1 for exactly the missing shared-root trials. `driver/preflight.py`
+accepts only that refusal and fails the job on any other missing or failed cell.
 
 `resident/tests/portable.rs` and `resident/tests/portable/cuts.rs` exercise
 the native witness and real process deaths. `resident/tests/portable/storage.rs`
