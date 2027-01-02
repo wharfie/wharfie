@@ -87,6 +87,16 @@ impl Controls {
         }
     }
 
+    /// A portable host that has already sent a valid start.
+    #[cfg(test)]
+    pub(crate) fn portable(input: File) -> Self {
+        Self {
+            input,
+            portable: true,
+            ..Self::silent()
+        }
+    }
+
     /// Whether the host has begun a frame that has not fully arrived.
     pub(crate) fn partial(&self) -> bool {
         !self.pending.is_empty()
@@ -141,12 +151,11 @@ impl Controls {
         Ok(self.cancelled)
     }
 
-    /// [`send`], but keep what the host writes meanwhile for the next check.
-    pub(crate) fn exchange(&mut self, output: &File, payload: &[u8]) -> io::Result<()> {
-        let frame = frame(payload);
-        let mut rest = frame.as_slice();
+    /// Wait until `output` takes another write, and keep what the host writes
+    /// meanwhile for the next check.
+    pub(crate) fn wait_writable(&mut self, output: &File) -> io::Result<()> {
         let mut open = true;
-        while !rest.is_empty() {
+        loop {
             let mut pipes = [
                 PollFd::new(output, PollFlags::OUT),
                 PollFd::new(&self.input, PollFlags::IN),
@@ -164,13 +173,23 @@ impl Controls {
                 open = n > 0;
             }
             if writable {
-                let next = &rest[..rest.len().min(PIPE_BUF)];
-                let n = retry_on_intr(|| write(output, next))?;
-                if n == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-                rest = &rest[n..];
+                return Ok(());
             }
+        }
+    }
+
+    /// [`send`], but keep what the host writes meanwhile for the next check.
+    pub(crate) fn exchange(&mut self, output: &File, payload: &[u8]) -> io::Result<()> {
+        let frame = frame(payload);
+        let mut rest = frame.as_slice();
+        while !rest.is_empty() {
+            self.wait_writable(output)?;
+            let next = &rest[..rest.len().min(PIPE_BUF)];
+            let n = retry_on_intr(|| write(output, next))?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            rest = &rest[n..];
         }
         Ok(())
     }
@@ -327,6 +346,19 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 
 pub(crate) fn send(mut output: &File, payload: &[u8]) -> io::Result<()> {
     output.write_all(&frame(payload))
+}
+
+/// Leave no room in an empty pipe, and count the bytes that it took.
+#[cfg(test)]
+pub(crate) fn fill(mut output: &File) -> usize {
+    let mut filled = 0;
+    loop {
+        let mut pipe = [PollFd::new(output, PollFlags::OUT)];
+        if retry_on_intr(|| poll(&mut pipe, Some(&Timespec::default()))).unwrap() == 0 {
+            return filled;
+        }
+        filled += output.write(&[0; PIPE_BUF]).unwrap();
+    }
 }
 
 #[cfg(test)]

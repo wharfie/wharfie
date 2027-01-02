@@ -521,6 +521,16 @@ impl Context {
         self.encode(outcome.body()?)
     }
 
+    /// Wait until a portable host has room for the start of a frame. Look for
+    /// an interruption afterwards: until then no byte of the frame is sent, and
+    /// the host can cancel or the deadline can pass.
+    fn wait_for_room(&self) -> io::Result<()> {
+        if self.portable {
+            self.controls.borrow_mut().wait_writable(&self.output)?;
+        }
+        Ok(())
+    }
+
     fn send(&self, payload: &[u8]) -> io::Result<()> {
         if self.portable {
             self.controls.borrow_mut().exchange(&self.output, payload)
@@ -577,6 +587,15 @@ impl Context {
             .is_some()
     }
 
+    /// [`Self::checkpoint`], except that a portable handler can still log its
+    /// cleanup after a cancellation.
+    fn check_log(&self) -> Result<(), ActivityError> {
+        if self.portable && self.interruption() == Some(Interruption::Cancelled) {
+            return Ok(());
+        }
+        self.checkpoint()
+    }
+
     /// Record an ordered log entry. `fields` must serialize to a JSON object;
     /// pass `()` for none.
     ///
@@ -591,10 +610,7 @@ impl Context {
         message: &str,
         fields: impl Serialize,
     ) -> Result<(), ActivityError> {
-        let cleanup = self.portable && self.interruption() == Some(Interruption::Cancelled);
-        if !cleanup {
-            self.checkpoint()?;
-        }
+        self.check_log()?;
         let fields = match json::to_value(fields) {
             Some(Value::Null) => Some(json!({})),
             fields => fields.filter(|fields| {
@@ -613,11 +629,16 @@ impl Context {
         if self.log_count.get() >= MAX_LOGS || total > MAX_NONTERMINAL_BYTES {
             return Err(ActivityError::new("log-limit", "Too many activity logs."));
         }
-        self.send(&bytes).map_err(|_| {
+        let undelivered = |_: io::Error| {
             self.broken_output.set(true);
             self.stop.set(Some(Interruption::ProtocolFailed));
             ActivityError::new("log-undelivered", "Activity log delivery failed.")
-        })?;
+        };
+        if self.portable {
+            self.wait_for_room().map_err(undelivered)?;
+            self.check_log()?;
+        }
+        self.send(&bytes).map_err(undelivered)?;
         self.transcript_bytes.set(total);
         self.log_count.set(self.log_count.get() + 1);
         self.sequence.set(self.sequence.get() + 1);
@@ -632,7 +653,9 @@ impl Context {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let candidate = self.encode_outcome(outcome);
-        // Encoding a large result takes time, so look only afterwards.
+        // Encoding a large result and waiting for the host both take time, so
+        // look only afterwards.
+        self.wait_for_room()?;
         let bytes = match self.interruption() {
             Some(Interruption::Cancelled) => self.encode_outcome(Outcome::Cancelled),
             Some(Interruption::ProtocolFailed) => None,
@@ -652,8 +675,32 @@ mod tests {
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::thread;
+    use std::time::Duration;
 
     use super::*;
+
+    fn invocation(deadline_unix_ms: Option<u64>) -> Invocation {
+        Invocation {
+            revision_id: "revision".into(),
+            activity_id: "activity".into(),
+            run_id: "run".into(),
+            invocation_id: "manual".into(),
+            // The envelope can need escapes too.
+            attempt_id: "\"é\n".into(),
+            fencing_token: "fence".into(),
+            deadline_unix_ms,
+        }
+    }
+
+    fn split_frames(mut rest: &[u8]) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        while let Some((length, tail)) = rest.split_first_chunk() {
+            let (frame, tail) = tail.split_at(u32::from_be_bytes(*length) as usize);
+            frames.push(frame.to_vec());
+            rest = tail;
+        }
+        frames
+    }
 
     /// Run a handler in an attempt without a host, and return its raw frames.
     fn attempt(handler: impl FnOnce(&Context) -> Outcome) -> Vec<Vec<u8>> {
@@ -666,31 +713,62 @@ mod tests {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).map(|_| bytes)
         });
-        let invocation = Invocation {
-            revision_id: "revision".into(),
-            activity_id: "activity".into(),
-            run_id: "run".into(),
-            invocation_id: "manual".into(),
-            // The envelope can need escapes too.
-            attempt_id: "\"é\n".into(),
-            fencing_token: "fence".into(),
-            deadline_unix_ms: None,
-        };
         let output = File::from(OwnedFd::from(writer));
         let controls = wire::Controls::silent();
-        let ctx = Context::new(invocation, Map::new(), controls, output, false, portable);
+        let id = invocation(None);
+        let ctx = Context::new(id, Map::new(), controls, output, false, portable);
         let outcome = handler(&ctx);
         ctx.finish(outcome).unwrap();
+        split_frames(&sent.join().unwrap().unwrap())
+    }
 
-        let bytes = sent.join().unwrap().unwrap();
-        let mut rest = bytes.as_slice();
-        let mut frames = Vec::new();
-        while let Some((length, tail)) = rest.split_first_chunk() {
-            let (frame, tail) = tail.split_at(u32::from_be_bytes(*length) as usize);
-            frames.push(frame.to_vec());
-            rest = tail;
+    #[test]
+    fn a_portable_frame_that_waits_for_room_notices_an_interruption() {
+        let cancel = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "cancel",
+            "attemptId": invocation(None).attempt_id,
+            "reason": {"code": "stop", "name": "Stop", "message": "", "details": {}},
+        });
+        let pause = Duration::from_millis(200);
+        for (cancelled, logs, expected) in [
+            (true, false, vec!["cancelled"]),
+            (true, true, vec!["log", "cancelled"]),
+            (false, false, vec!["deadline-exceeded"]),
+            (false, true, vec!["deadline-exceeded"]),
+        ] {
+            let (mut reader, writer) = io::pipe().unwrap();
+            let (input, host) = io::pipe().unwrap();
+            let output = File::from(OwnedFd::from(writer));
+            let host = File::from(OwnedFd::from(host));
+            let filled = wire::fill(&output);
+            let deadline = (SystemTime::now() + pause / 2).duration_since(UNIX_EPOCH);
+            let deadline = deadline.unwrap().as_millis() as u64;
+            let control = cancelled.then(|| cancel.to_string());
+            let sent = thread::spawn(move || {
+                // Interrupt the attempt while it waits, and only then read.
+                thread::sleep(pause);
+                if let Some(control) = control {
+                    wire::send(&host, control.as_bytes()).unwrap();
+                }
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).unwrap();
+                bytes.split_off(filled)
+            });
+            let controls = wire::Controls::portable(File::from(OwnedFd::from(input)));
+            let id = invocation((!cancelled).then_some(deadline));
+            let ctx = Context::new(id, Map::new(), controls, output, false, true);
+            if logs {
+                let logged = ctx.log(LogLevel::Info, "", ());
+                assert_eq!(logged.is_ok(), cancelled);
+            }
+            ctx.finish(Outcome::completed("finished").unwrap()).unwrap();
+            let frames = split_frames(&sent.join().unwrap());
+            let kind = |frame: &Vec<u8>| json::decode(frame).unwrap()["type"].clone();
+            let sent: Vec<_> = frames.iter().map(kind).collect();
+            assert_eq!(sent, expected);
         }
-        frames
     }
 
     #[test]

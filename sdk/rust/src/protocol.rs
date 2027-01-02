@@ -361,4 +361,21 @@ mod tests {
             assert!(accepts(&frame, false), "{field}");
         }
     }
+
+    #[test]
+    fn only_a_portable_cancel_limits_its_details() {
+        let nested = |depth: usize| (1..depth).fold(json!({}), |value, _| json!({"a": value}));
+        for (portable, depth, valid) in [(true, 64, true), (true, 65, false), (false, 65, true)] {
+            let details = nested(depth);
+            let frame = json!({
+                "protocol": PROTOCOL,
+                "protocolVersion": 1,
+                "type": "cancel",
+                "attemptId": "attempt",
+                "reason": {"code": "stop", "name": "Stop", "message": "", "details": details},
+            });
+            let text = frame.to_string();
+            assert_eq!(cancel(text.as_bytes(), "attempt", portable), valid);
+        }
+    }
 }

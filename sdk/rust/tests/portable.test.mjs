@@ -33,3 +33,17 @@ test('a portable mapper that panics does not look like a refusal', async () => {
   assert.equal(status, 101);
   assert.equal(stdout.length, 0);
 });
+
+test("a portable program refuses the modes that only today's hosts use", async () => {
+  for (const mode of ['map', 'activity-effects']) {
+    const { child, exited } = launch('portable-mapper', [], {
+      WHARFIE_NATIVE_MODE: mode,
+    });
+    child.stdin.end();
+    // The mapper would panic without arguments, and an activity would refuse
+    // the missing start with its own status.
+    const { status, stdout } = await exited;
+    assert.equal(status, 1, mode);
+    assert.equal(stdout.length, 0);
+  }
+});
