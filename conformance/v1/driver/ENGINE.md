@@ -51,10 +51,11 @@ python3 -B conformance/v1/driver/run.py engine "${inputs[@]}" >"$RUNNER_TEMP/rus
 python3 -B conformance/v1/driver/preflight.py "$RUNNER_TEMP/rust-test.jsonl" "$status" instrumented
 ```
 
-It reads each line strictly and requires this build mode on every cell.
-It succeeds only if all other required cells passed and the judge then
-refused the run for exactly the six `root-01` trials that need shared
-inputs. The judge still fails, and the result is not a qualification.
+It reads each line strictly. Every cell must have this build mode and the
+run's own engine build. It succeeds only if all other required cells passed
+and the judge then refused the run for exactly the six `root-01` trials that
+need shared inputs. The judge still fails, and the result is not a
+qualification.
 
 ## Entry points
 

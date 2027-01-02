@@ -1,6 +1,7 @@
 """Linux schedule regressions, outside the versioned qualification inventory."""
 import argparse
 from contextlib import closing
+import ctypes
 import os
 from pathlib import Path
 import socket
@@ -369,6 +370,7 @@ class Cuts(unittest.TestCase):
                     args = [0]*6
                     args[index] = source.fileno()
                     with self.subTest(number=number, transcript=source is frames):
+                        self.assertIn(number, reads.numbers)  # else it never stops
                         self.assertIsNone(reads.observe(pid, number, args))
                         if source is frames:  # says nothing about the group
                             self.assertEqual(reads.confirmation(app, frames.fileno()), b"")
@@ -379,6 +381,54 @@ class Cuts(unittest.TestCase):
             reads = ReceiptReads(files)
             self.assertIsNone(reads.observe(pid, 45, [near.fileno()] + [0]*5))
             self.assertFalse(reads.opaque)
+            # The guard can first write a file while a read of it is under way.
+            info, memory = os.fstat(receipt.fileno()), ctypes.create_string_buffer(4)
+            files.sources = {}
+            returned = reads.observe(pid, 0, [receipt.fileno(), ctypes.addressof(memory), 4, 0, 0, 0])
+            self.assertEqual(reads.confirmation(app, frames.fileno()), b"")
+            files.sources[info.st_dev, info.st_ino] = 0, None
+            with self.assertRaisesRegex(Violation, "^unobserved-confirmation$"):
+                reads.confirmation(app, frames.fileno())
+            ctypes.memmove(memory, b"exit", 4)
+            returned(4)
+            self.assertEqual(reads.confirmation(app, frames.fileno()), b"exit")
+
+    def test_a_read_that_waited_across_a_permission_is_recorded(self):
+        # Three worker threads wait on the socket after the first permission.
+        # The first gets the header, and the others get what follows it.
+        pid, seal = os.getpid(), bytes(range(32))
+        buffer = ctypes.create_string_buffer(64)
+        observer = SimpleNamespace(exit_times={7: 1.0}, io_stops={})
+        gate = RustChannel(SimpleNamespace(observer=observer, proc=SimpleNamespace(pid=pid)),
+                           7, "socket:[1]", bytes(8))
+        gate.permissions, gate.header_sent = 1, True
+        header, early, late = [gate.reply(pid, 0, [0, ctypes.addressof(buffer), 64, 0, 0, 0])
+                               for _ in range(3)]
+
+        def returns(read, data):
+            ctypes.memmove(buffer, data, len(data))
+            read(len(data))
+
+        returns(header, b"\x01")
+        self.assertTrue(gate.header_ack)
+        # As the second permission and the guard's acknowledgement leave them.
+        gate.permissions, gate.answers, gate.heard = 2, bytearray(b"\x01"), bytearray()
+        returns(early, b"\x01")
+        self.assertEqual((gate.heard, gate.received), (b"\x01", b""))
+        gate.withheld = True  # as the hit leaves it
+        gate.answers.extend(seal)
+        # Nobody can tell what a read under way has already stored. Once its
+        # task is dead the observer expects no return.
+        gate.reading.add(pid)
+        observer.io_stops[pid] = late
+        with self.assertRaisesRegex(Violation, "^unobserved-confirmation$"):
+            gate.confirmation(b"")
+        observer.io_stops.clear()
+        self.assertEqual(gate.confirmation(b"").received, b"")
+        returns(late, seal)
+        self.assertTrue(gate.header_ack)
+        facts = gate.confirmation(b"")
+        self.assertEqual((facts.sent, facts.received, facts.live), (seal, seal, True))
 
     def test_unchanged_replay_and_no_private_release_copy(self):
         for fault, rule in [("release-copy", "release-capture"), ("replay-file", "deleted-replay")]:

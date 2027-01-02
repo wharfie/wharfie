@@ -21,9 +21,9 @@ from boundaries import (admission, codec_inputs, inspect_stage, private_codec, r
 from contract import MANIFEST, TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
-from processes import (Command, EntryAudit, EVENT_EXIT, EVENT_SECCOMP, GET_SYSCALL_INFO, GuardChannel,
-                       LaunchAudit, MapperTimeout, Observer, SIGNAL_CALLS, compose, int32, pipe_end, refused,
-                       signal_target, syscall_stop, unresolved, until)
+from processes import (ClosedDescriptor, Command, EntryAudit, EVENT_EXIT, EVENT_SECCOMP, GET_SYSCALL_INFO,
+                       GuardChannel, LaunchAudit, MapperTimeout, Observer, SIGNAL_CALLS, compose, int32,
+                       pipe_end, refused, signal_target, syscall_stop, unresolved, until)
 from recovery import delayed_reporter, fire_cut, guard, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
@@ -283,6 +283,49 @@ class Judge(unittest.TestCase):
                 obs.event(pid, signal.SIGKILL)
                 self.assertFalse(obs.live or obs.io_stops or obs.receiving)
 
+        def unreadable(_):
+            raise OSError(errno.EIO, "task memory")
+
+        def returning(dead, writer=False):
+            obs = Observer(Path("handler"), None, None)
+            obs.io_stops[pid] = unreadable
+            obs.receiving.add(pid)
+            if writer:
+                obs.writers.add(pid)
+            with patch("processes.syscall_stop", return_value=(2, info)), \
+                    patch("processes.left_stop", return_value=dead):
+                obs.event(pid, returned)
+            return obs
+
+        self.assertEqual(returning(True).exiting, {pid})
+        for state in ((False,), (True, True)):  # still there, or owing us its own output
+            with self.subTest(state=state), self.assertRaises(OSError):
+                returning(*state)
+
+    def test_a_task_can_die_before_its_audited_call_is_resumed(self):
+        pid = 12345  # replay wait statuses only; no process control
+        entry = (EVENT_SECCOMP << 16) | (signal.SIGTRAP << 8) | 0x7f
+        exiting = (EVENT_EXIT << 16) | (signal.SIGTRAP << 8) | 0x7f
+        info = [0]*12
+        info[3] = 1
+        # It waits at its exit event, or dies between that check and our
+        # resume. Resuming it in the first case would lose the exit event.
+        for waiting in (True, False):
+            obs = Observer(Path("handler"), None, None)
+            obs.audited[pid] = EntryAudit((1,), lambda *_: lambda _: self.fail("this call never ran"))
+            with self.subTest(waiting=waiting), patch("processes.syscall_stop", return_value=(3, info)), \
+                    patch("processes.left_stop", return_value=waiting), \
+                    patch("processes.ctypes.get_errno", return_value=errno.ESRCH), \
+                    patch("processes.libc.ptrace", return_value=-1) as ptrace:
+                obs.event(pid, entry)
+                self.assertEqual(ptrace.call_count, int(not waiting))
+                self.assertEqual((obs.live, obs.exiting, obs.io_stops), ({pid}, {pid}, {}))
+            with patch("processes.libc.ptrace", return_value=0) as ptrace:
+                obs.event(pid, exiting)
+                self.assertEqual(ptrace.call_count, 1)  # its exit event is ours to resume
+            obs.event(pid, 0)
+            self.assertEqual((obs.exits, obs.live), ({pid: 0}, set()))
+
     def test_only_the_kernel_can_dismiss_a_call_on_a_closed_descriptor(self):
         # Arguments after the descriptor of write, ftruncate, fsync, fstat,
         # sendfile, sendmsg and a relative openat.
@@ -299,10 +342,22 @@ class Judge(unittest.TestCase):
             cmd = Command(t.observer, [sys.executable, "-I", "-c", script], {}, audit=audit)
             self.assertEqual(cmd.finish(), (0, b"", b""))
             self.assertFalse(launch.mutating)
+            with self.assertRaises(ClosedDescriptor):  # a guard's fsync, which the script cannot make
+                launch.publishes(cmd, os.getpid(), 74, (900, 0, 0, 0, 0, 0))
         refused(-errno.EBADF)
         for result in (0, 3):  # a sibling opened it in between
             with self.assertRaisesRegex(Violation, "^closed-descriptor$"):
                 refused(result)
+
+        def closed(*_):
+            raise ClosedDescriptor
+
+        audit = EntryAudit((1,), closed)
+        with patch("processes.left_stop", return_value=False):
+            self.assertIs(audit.check(1, 1, ()), refused)
+        # A dying task's empty table says nothing. Its call never runs.
+        with patch("processes.left_stop", return_value=True), self.assertRaises(ClosedDescriptor):
+            audit.check(1, 1, ())
 
     def test_running_consumes_every_report_queued_before_an_exit(self):
         pid = 12345  # replay wait statuses only; no process control

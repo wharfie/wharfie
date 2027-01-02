@@ -174,7 +174,8 @@ first final check.
 
 These are outside the [threat model](README.md#what-it-defends-against).
 The observer does not see a store changed through a shared mapping,
-asynchronous I/O or an extent clone (`FICLONE`, `FICLONERANGE`).
+asynchronous I/O or an extent clone (`FICLONE`, `FICLONERANGE`). It does not
+see a receipt read through a mapping made before the guard first wrote it.
 
 It refuses these although the contract would allow them. Neither engine
 does any of them. Extend the judge before an engine starts to.
@@ -183,6 +184,10 @@ does any of them. Extend the judge before an engine starts to.
   the store at the first call (`reporter-stop`).
 * A Blood worker that reads its first `R` with a buffer larger than one
   byte or with `readv`, before the judge sees the guard's exec.
+* A Rust worker that is already reading its guard's socket when it sends
+  the first permission (`guard-spawn-ack`).
 * A guard whose one-byte acknowledgement gets `EAGAIN` and is sent again.
+* A worker or guard that exits while the judge is still checking a call from
+  another of its threads. What the first checks recorded for it can remain.
 * A worker or guard that wakes its own threads through an eventfd or a
   self-pipe during the effect trials.
