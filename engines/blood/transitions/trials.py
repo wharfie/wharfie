@@ -734,7 +734,11 @@ def retried_start(c, mode, takeover=False):
             resume("STALE_EPOCH")
             assert contents(c.root)[DB] == before
         else:
+            if mode == "fresh-guard":
+                c.call("drain", 2)  # the claimed slot may still finish
             assert resume() == "COMPLETED 8"
+            if mode == "fresh-guard":
+                c.call("finish")
     assert not list((c.root / "guard").iterdir())
     assert (c.witness / "synced").read_bytes() == (b"\1" if takeover else b"\1\1")
     if takeover:
@@ -2363,7 +2367,7 @@ if __name__ == "__main__":
     exercise("clock behind a fire at start after takeover: lost slot reported first", behind_start, True)
     exercise("replay refuses an early STARTED and keeps an early CLAIMED", behind_history)
     exercise("same ticket and guard start once the clock catches up", retried_start, "retry")
-    exercise("same ticket starts with a replacement guard", retried_start, "fresh-guard")
+    exercise("same ticket starts with a replacement guard during a drain", retried_start, "fresh-guard")
     exercise("takeover fences a start that was waiting for the clock", retried_start, "retry", True)
     for delta in (-1, 0):
         exercise(f"timer due at MAX_SAFE{delta:+d} survives takeover and fires", overflow_boundary, delta)

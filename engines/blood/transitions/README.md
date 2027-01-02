@@ -98,7 +98,8 @@ worker's POSIX locks. The guard child drops the database descriptor before exec.
    - From `start_attempt`, the same ticket still holds the slot, also during
      a drain. Retry with a fresh sample at least every 50 ms. A guard lasts
      60 s from preparation and STARTED cannot be undone. While waiting,
-     replace an ageing guard with a newly prepared one before the next try.
+     replace an ageing guard before the next try. Prepare the new one on the
+     path already returned by `spool`, which itself refuses during a drain.
      A takeover ends the wait with `STALE_EPOCH`.
 4. **Keep that connection open** through `launch(store, app, ticket, mut h)`.
    Supply the unbound handle once. STARTED also installs a
@@ -301,8 +302,8 @@ between poll and fire cannot fire early, and the next poll still proceeds.
 
 With the clock behind a fire, poll offers another run's work, or nothing.
 Claim and start leave the database bytes alone. The same ticket then starts
-with a later sample, using its first guard or a replacement. A takeover
-still fences it. Replay refuses a STARTED event from before the fire even
+with a later sample, using its first guard or, during a drain, a
+replacement. A takeover still fences it. Replay refuses a STARTED event from before the fire even
 with a matching seal. It accepts such a CLAIMED event, which an earlier
 store can hold.
 

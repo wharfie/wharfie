@@ -277,7 +277,8 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
         return
     }
     if work.kind != "ACTIVITY" { fail bad() }
-    let h = guard.prepare(app, ledger.spool(store, app, token)?, guard.settings()?)?
+    let path = ledger.spool(store, app, token)?
+    let h = guard.prepare(app, path, guard.settings()?)?
     defer { let _ = guard.cleanup(mut h) }
     pause(mode, "prepared")?
     let sample = if mode == "early-claim" { now - 1 } else { now }
@@ -291,9 +292,10 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
         early_start(store, app, claim, now - 1)?
     }
     if mode == "fresh-guard" {
-        // A long wait outlives the guard. Until STARTED another can replace it.
+        // A long wait outlives the guard. Until STARTED another can replace
+        // it, on the path already held: spool refuses once a drain begins.
         if !guard.cleanup(mut h) { fail bad() }
-        h = guard.prepare(app, ledger.spool(store, app, token)?, guard.settings()?)?
+        h = guard.prepare(app, path, guard.settings()?)?
     }
     let start = ledger.start_attempt(store, app, claim, now)?
     pause(mode, "started")?
