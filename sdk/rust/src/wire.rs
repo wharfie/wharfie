@@ -15,8 +15,10 @@ use rustix::stdio::{dup2_stdin, dup2_stdout};
 
 use crate::{ActivityError, json::MAX_BYTES, protocol};
 
-/// Every POSIX system accepts this much without blocking once `poll` says that
-/// a pipe is ready.
+/// Once `poll` says that a pipe is ready, its only writer can add this much
+/// without blocking. Linux then has a free page, and macOS at least 512 bytes.
+/// macOS counts on growing the pipe, so a write there can still block when all
+/// the system's pipes together have used up their memory.
 const PIPE_BUF: usize = 512;
 
 pub(crate) enum EffectWait {
@@ -57,6 +59,10 @@ pub(crate) struct Controls {
     pending: Vec<u8>,
     cancelled: bool,
     portable: bool,
+    /// Whether a blocked write still takes in stdin.
+    reading: bool,
+    /// Whether a blocked write couldn't read stdin or keep what it read.
+    failed: bool,
 }
 
 impl Controls {
@@ -72,6 +78,8 @@ impl Controls {
             pending: Vec::new(),
             cancelled: false,
             portable,
+            reading: true,
+            failed: false,
         };
         Ok((controls, bytes))
     }
@@ -84,6 +92,8 @@ impl Controls {
             pending: Vec::new(),
             cancelled: false,
             portable: false,
+            reading: true,
+            failed: false,
         }
     }
 
@@ -110,6 +120,9 @@ impl Controls {
 
     /// Consume what has arrived. Closing stdin is not a cancellation.
     pub(crate) fn poll_cancel(&mut self, attempt: &str) -> io::Result<bool> {
+        if self.failed {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut buf = [0; 8192];
         loop {
             while let Some((header, payload)) = self.pending.split_first_chunk() {
@@ -152,25 +165,19 @@ impl Controls {
     }
 
     /// Wait until `output` takes another write, and keep what the host writes
-    /// meanwhile for the next check.
+    /// meanwhile for the next check. An error is never about stdin.
     pub(crate) fn wait_writable(&mut self, output: &File) -> io::Result<()> {
-        let mut open = true;
         loop {
             let mut pipes = [
                 PollFd::new(output, PollFlags::OUT),
                 PollFd::new(&self.input, PollFlags::IN),
             ];
-            // One frame is all that a host may still send.
-            let reading = open && self.pending.len() < 4 + MAX_BYTES;
-            let pipes = &mut pipes[..1 + usize::from(reading)];
+            let pipes = &mut pipes[..1 + usize::from(self.reading)];
             retry_on_intr(|| poll(pipes, None))?;
             let writable = !pipes[0].revents().is_empty();
-            let readable = reading && !pipes[1].revents().is_empty();
+            let readable = self.reading && !pipes[1].revents().is_empty();
             if readable {
-                let mut buf = [0; 8192];
-                let n = retry_on_intr(|| read(&self.input, &mut buf))?;
-                self.pending.extend_from_slice(&buf[..n]);
-                open = n > 0;
+                self.take_in();
             }
             if writable {
                 return Ok(());
@@ -178,20 +185,43 @@ impl Controls {
         }
     }
 
-    /// [`send`], but keep what the host writes meanwhile for the next check.
-    pub(crate) fn exchange(&mut self, output: &File, payload: &[u8]) -> io::Result<()> {
-        let frame = frame(payload);
-        let mut rest = frame.as_slice();
-        while !rest.is_empty() {
-            self.wait_writable(output)?;
+    /// Read stdin once. One frame is all that a host may still send, so more
+    /// than that fails the attempt at its next check. Discard it, but keep
+    /// reading: the host may not take our frame until it has written its own.
+    fn take_in(&mut self) {
+        let mut buf = [0; 8192];
+        let taken = retry_on_intr(|| read(&self.input, &mut buf));
+        match taken {
+            Ok(0) => self.reading = false,
+            Ok(n) if self.pending.len() + n <= 4 + MAX_BYTES => {
+                self.pending.extend_from_slice(&buf[..n]);
+            }
+            Ok(_) => self.failed = true,
+            Err(_) => {
+                self.failed = true;
+                self.reading = false;
+            }
+        }
+    }
+
+    /// Send a whole frame after [`Self::wait_writable`] and a last check for an
+    /// interruption. The first write doesn't look at stdin, so it can't take in
+    /// a cancellation and then ignore it. One that arrives after that check is
+    /// too late: a frame that has started must be finished.
+    pub(crate) fn exchange(&mut self, output: &File, frame: &[u8]) -> io::Result<()> {
+        let mut rest = frame;
+        loop {
             let next = &rest[..rest.len().min(PIPE_BUF)];
             let n = retry_on_intr(|| write(output, next))?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             rest = &rest[n..];
+            if rest.is_empty() {
+                return Ok(());
+            }
+            self.wait_writable(output)?;
         }
-        Ok(())
     }
 
     fn poll_timeout(&self, deadline_unix_ms: Option<u64>) -> Result<Option<Timespec>, EffectWait> {
@@ -337,7 +367,8 @@ impl Controls {
     }
 }
 
-fn frame(payload: &[u8]) -> Vec<u8> {
+/// Put its length before a payload.
+pub(crate) fn frame(payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(payload);

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -514,11 +514,13 @@ impl Context {
         component(&self.invocation.attempt_id, self.sequence.get(), body)
     }
 
+    /// The outcome's whole frame.
     fn encode_outcome(&self, outcome: Outcome) -> Option<Vec<u8>> {
         if self.portable && !outcome.within_depth(protocol::MAX_PORTABLE_DEPTH) {
             return None;
         }
-        self.encode(outcome.body()?)
+        let payload = self.encode(outcome.body()?)?;
+        Some(wire::frame(&payload))
     }
 
     /// Wait until a portable host has room for the start of a frame. Look for
@@ -531,11 +533,11 @@ impl Context {
         Ok(())
     }
 
-    fn send(&self, payload: &[u8]) -> io::Result<()> {
+    fn send(&self, frame: &[u8]) -> io::Result<()> {
         if self.portable {
-            self.controls.borrow_mut().exchange(&self.output, payload)
+            self.controls.borrow_mut().exchange(&self.output, frame)
         } else {
-            wire::send(&self.output, payload)
+            (&self.output).write_all(frame)
         }
     }
 
@@ -631,6 +633,7 @@ impl Context {
         if self.log_count.get() >= MAX_LOGS || total > MAX_NONTERMINAL_BYTES {
             return Err(ActivityError::new("log-limit", "Too many activity logs."));
         }
+        let frame = wire::frame(&bytes);
         let undelivered = |_: io::Error| {
             self.broken_output.set(true);
             self.stop.set(Some(Interruption::ProtocolFailed));
@@ -640,7 +643,7 @@ impl Context {
             self.wait_for_room().map_err(undelivered)?;
             self.check_log()?;
         }
-        self.send(&bytes).map_err(undelivered)?;
+        self.send(&frame).map_err(undelivered)?;
         self.transcript_bytes.set(total);
         self.log_count.set(self.log_count.get() + 1);
         self.sequence.set(self.sequence.get() + 1);
@@ -658,7 +661,7 @@ impl Context {
         // Encoding a large result and waiting for the host both take time, so
         // look only afterwards.
         self.wait_for_room()?;
-        let bytes = match self.interruption() {
+        let frame = match self.interruption() {
             Some(Interruption::Cancelled) => self.encode_outcome(Outcome::Cancelled),
             Some(Interruption::ProtocolFailed) => None,
             _ if self.controls.borrow().partial() => None,
@@ -667,7 +670,7 @@ impl Context {
         }
         .or_else(|| self.encode_outcome(Outcome::ProtocolFailed))
         .ok_or(io::ErrorKind::InvalidData)?;
-        self.send(&bytes)
+        self.send(&frame)
     }
 }
 
