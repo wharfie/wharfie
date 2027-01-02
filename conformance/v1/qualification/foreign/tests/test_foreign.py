@@ -132,7 +132,7 @@ class AdmissionControls(unittest.TestCase):
         self.reject("Rust work", "UPDATE pending SET work=json_set(work,'$.head',json('true'))")
 
     def test_rust_integer_tokens_are_exact(self):
-        for token in ("-0", "0.0", "0e0", "NaN", "Infinity"):
+        for token in ("-0", "0.0", "0e0", "NaN", "Infinity", "9007199254740992"):
             self.reject("invalid JSON integer",
                         """UPDATE events SET event=replace(event,'"stepIndex":0',?)""",
                         '"stepIndex":' + token)
@@ -329,11 +329,16 @@ class Producer(unittest.TestCase):
             with self.subTest(change=after), self.assertRaisesRegex(ValueError, f"^{reason}$"):
                 self.legacy_probe(disturb)
 
-    def test_node_cold_read_cannot_replace_data_or_change_its_timestamp(self):
-        for change in ("replace", "retime"):
+    def test_cold_reads_cannot_replace_data_or_change_its_timestamp(self):
+        for reader, member, change, reason in (
+            (READER, DATA, "replace", "LMDB data drift"),
+            (READER, DATA, "retime", "LMDB data drift"),
+            ("inspect", CARGO_DB, "replace", "Cargo cold read"),
+            ("inspect", CARGO_DB, "retime", "Cargo cold read"),
+        ):
             def disturb(step, work, result):
-                if step == READER:
-                    data = work / "store" / DATA
+                if step == reader:
+                    data = work / "store" / member
                     if change == "replace":
                         copy = work / "replacement"
                         shutil.copy2(data, copy)
@@ -342,8 +347,9 @@ class Producer(unittest.TestCase):
                         info = data.stat()
                         os.utime(data, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
 
-            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "^LMDB data drift$"):
-                self.legacy_probe(disturb)
+            with self.subTest(reader=reader, change=change):
+                with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                    self.legacy_probe(disturb)
 
     def test_node_preserves_the_closed_copy_even_when_the_native_lock_changes(self):
         closed = {}
@@ -446,6 +452,9 @@ class Producer(unittest.TestCase):
             with self.subTest(changed=list(changed)):
                 with self.assertRaises((ValueError, OSError)), prepare(**(args | changed)):
                     self.fail("aliased output")
+        # This spelling reaches the private root itself, so only the path check refuses it.
+        with self.assertRaisesRegex(ValueError, "^expected a canonical absolute path$"):
+            capture(args["ready"] / "portable-rust" / "..")
         self.assertFalse((self.base / "escaped").exists())
         self.assertEqual(measured(args["ready"]), args["members"])
 
@@ -470,6 +479,47 @@ class Producer(unittest.TestCase):
         marker.chmod(0o644)
         with self.assertRaisesRegex(ValueError, "non-private"):
             capture(args["ready"])
+        marker.chmod(0o600)
+        marker.parent.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "non-private"):
+            capture(args["ready"])
+        marker.parent.chmod(0o700)
+        args["ready"].chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "^expected a private directory$"):
+            capture(args["ready"])
+        args["ready"].chmod(0o700)
+        self.assertEqual(capture(args["ready"]).members, args["members"])
+
+    def test_tree_limits_are_inclusive(self):
+        wide = self.base / "wide"
+        wide.mkdir(0o700)
+        for index in range(95):
+            (wide / str(index)).mkdir(0o700)
+        self.assertEqual(len(capture(wide).stamps), 96)
+        (wide / "95").mkdir(0o700)
+        with self.assertRaisesRegex(ValueError, "^fixture membership limit$"):
+            capture(wide)
+
+        deep = leaf = self.base / "deep"
+        deep.mkdir(0o700)
+        for _ in range(10):
+            leaf = leaf / "d"
+            leaf.mkdir(0o700)
+        self.assertEqual(len(capture(deep).stamps), 11)
+        (leaf / "d").mkdir(0o700)
+        with self.assertRaisesRegex(ValueError, "^fixture membership limit$"):
+            capture(deep)
+
+        large = self.base / "large"
+        large.mkdir(0o700)
+        (large / "a").touch(0o600)
+        os.truncate(large / "a", 16 * 1024 * 1024)
+        self.assertEqual(len(capture(large).files["a"]), 16 * 1024 * 1024)
+        # The limit applies to the tree, not to each file.
+        (large / "b").touch(0o600)
+        (large / "b").write_bytes(b"x")
+        with self.assertRaisesRegex(ValueError, "^fixture byte limit$"):
+            capture(large)
 
     def test_live_sqlite_reader_prevents_preparation(self):
         args = self.inputs()
@@ -542,7 +592,10 @@ sys.exit(1)
         def source(out, ready):
             (ready / MARKER).write_bytes(b"drift")
 
-        for change in (swap, identical, content, member, link, source):
+        def extra(out, ready):
+            (out / "unexpected").mkdir(0o700)
+
+        for change in (swap, identical, content, member, link, source, extra):
             with self.subTest(change=change.__name__):
                 with TemporaryDirectory(dir=self.base) as tmp:
                     args = self.inputs(parent=Path(tmp))
@@ -551,6 +604,16 @@ sys.exit(1)
                             change(args["out"], args["ready"])
                             with self.assertRaises(ValueError):
                                 _ = batch.fixtures
+
+    def test_postcheck_runs_even_when_the_consumer_fails(self):
+        args = self.inputs()
+        with self.assertRaisesRegex(ValueError, "^legacy-node changed$") as caught:
+            with prepare(**args) as batch:
+                (args["out"] / "legacy-node" / DATA).write_bytes(b"changed")
+                raise RuntimeError("driver failed")
+        self.assertIsInstance(caught.exception.__context__, RuntimeError)
+        with self.assertRaisesRegex(ValueError, "^expired fixture batch$"):
+            batch.verify()
 
 
 if __name__ == "__main__":

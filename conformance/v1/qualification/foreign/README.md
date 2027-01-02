@@ -145,7 +145,8 @@ that disagree with the store. Fresh images isolate Rust versions 102 and
 with correct final values, counter types and observation time boundaries.
 All three handoffs retain `O_PATH` pins. A separate process checks that
 refusing a local SQLite reader preserved its lock. Other controls alter
-the observed legacy replies or exit codes, replace `data.mdb` with an
-identical copy or change its timestamp after the read.
+the observed legacy replies or exit codes, replace `data.mdb` or the Cargo
+database with an identical copy or change its timestamp after the read.
+Capture controls cover both sides of the tree limits and public directories.
 These images cannot establish a valid engine history. The gate must supply
 the actual checked admission for each invocation.
