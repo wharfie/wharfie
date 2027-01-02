@@ -2,8 +2,8 @@
 from copy import deepcopy
 import unittest
 
-from contract import Violation, matrix
-from preflight import SHARED, standalone
+from contract import Violation, canonical, matrix
+from preflight import SHARED, parse, standalone
 
 
 def report(release):
@@ -39,12 +39,19 @@ class Standalone(unittest.TestCase):
             "other-missing": [drop_and_report,
                               lambda r: r[-2]["missing"].pop(),
                               lambda r: r.pop(-2)],
-            "other-ending": [lambda r: r.insert(4, failure), lambda r: r.insert(4, complete)],
+            "other-ending": [lambda r: r.insert(4, failure), lambda r: r.insert(4, complete),
+                             # Neither an engine run's own result nor one we know.
+                             lambda r: r.insert(4, dict(r[4], result="exercise")),
+                             lambda r: r.insert(4, dict(r[4], result="refused")),
+                             lambda r: r.insert(4, dict(subject="blood", buildMode="instrumented")),
+                             lambda r: edit(r, 0, result="failed"), lambda r: r.pop(1)],
             # The judge's list alone is not evidence that the rest passed.
             "standalone-cells": [lambda r: r.pop(2),
                                  lambda r: r.insert(2, deepcopy(r[2])),
                                  lambda r: r.insert(2, dict(r[2], case="root-01", trial="other-engine"))],
-            "build-mode": [lambda r: edit(r, 2, buildMode="release")],
+            "build-mode": [lambda r: edit(r, 2, buildMode="release"), lambda r: r[2].pop("buildMode"),
+                           lambda r: [row.pop("buildMode") for row in r[2:-2]],
+                           lambda r: edit(r, 1, buildMode="release")],
             "report-command": [lambda r: edit(r, 0, command="controls"),
                                lambda r: edit(r, 0, promotion=True)],
         }
@@ -63,6 +70,15 @@ class Standalone(unittest.TestCase):
                 standalone(report(False), status, False)
         with self.assertRaisesRegex(Violation, "^standalone-cells$"):
             standalone(report(False), 1, True)
+
+    def test_report_lines_are_strict_objects(self):
+        lines = [canonical(row) for row in report(False)]
+        self.assertEqual(standalone(parse(b"\n".join(lines) + b"\n"), 1, False), 183 - 6)
+        for rule, line in [("report-row", b"[]"), ("report-row", b"null"), ("bad-json", b""),
+                           ("bad-json", lines[2][:-1]), ("bad-json", b"\xff"),
+                           ("duplicate-key", b'{"result":"failed",' + lines[2][1:])]:
+            with self.subTest(line=line), self.assertRaisesRegex(Violation, f"^{rule}$"):
+                parse(b"\n".join([*lines[:3], line, *lines[3:]]))
 
 
 if __name__ == "__main__":

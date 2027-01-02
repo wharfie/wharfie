@@ -205,6 +205,20 @@ class Cuts(unittest.TestCase):
                 order = [event["action"] for event in t.log]
                 self.assertLess(order.index("capture-cleanup"), order.index("kill-reap"))
                 self.assertIn("release-arm-ignored", order)
+        # A thread idle in its own one-byte read never returns. It must not
+        # hold up this cleanup, nor count as unfinished when its process is
+        # killed or simply exits.
+        with peer(options, "idle-reader") as cfg:
+            with fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                worker = t.acquire(clock=1)
+                t.progress("WAITING", until())
+                self.assertTrue(t.observer.receiving - {worker.proc.pid})
+                t.drain(worker)
+            cfg.release = True
+            with fresh(cfg, "timer-replay-01", "after") as t:
+                t.admit()
+                first_worker(t, None, False)
         # No offered control in 'after': this isolates a missing unlink.
         with peer(options, "uncleaned") as cfg:
             cfg.release = True
@@ -314,6 +328,7 @@ class Cuts(unittest.TestCase):
                 ("ignore-withhold", live, "guard-exit-evidence"),
                 ("socket-seal-read", live, "guard-exit-evidence"),
                 ("socket-seal-preadv2", live, "unobserved-confirmation"),
+                ("socket-seal-fork", live, "unobserved-confirmation"),
                 # Its seal still has a reader after the owner's death.
                 ("socket-leaked-end", owner, "guard-exit-evidence"),
                 ("socket-receipt-read", live, "guard-exit-evidence"),
@@ -333,6 +348,7 @@ class Cuts(unittest.TestCase):
         pid = os.getpid()  # stands in for a worker at each syscall entry
         gate = RustChannel.__new__(RustChannel)
         gate.confirmation = bytes
+        gate.reading = set()
         near, far = socket.socketpair()
         with near, far, tempfile.TemporaryFile() as receipt, tempfile.TemporaryFile() as frames:
             name = os.readlink(f"/proc/self/fd/{near.fileno()}")
@@ -344,8 +360,10 @@ class Cuts(unittest.TestCase):
             app = SimpleNamespace(parent=7)
             # Each syscall with the index of the descriptor it reads.
             copies = [(9, 4), (40, 1), (275, 0), (276, 0), (326, 0)]
-            for source, calls in [(near, [(275, 0), (276, 0), (299, 0), (327, 0)]),
-                                  (receipt, copies), (frames, copies)]:
+            # An ordinary receive is no better if RustChannel did not record
+            # it, for example because another process of the worker made it.
+            receives = [(0, 0), (19, 0), (45, 0), (47, 0), (275, 0), (276, 0), (299, 0), (327, 0)]
+            for source, calls in [(near, receives), (receipt, copies), (frames, copies)]:
                 for number, index in calls:
                     reads = ReceiptReads(files)
                     args = [0]*6
@@ -357,6 +375,10 @@ class Cuts(unittest.TestCase):
                             continue
                         with self.assertRaisesRegex(Violation, "^unobserved-confirmation$"):
                             reads.confirmation(app, frames.fileno())
+            gate.reading.add(pid)  # as LaunchAudit's response leaves it at this stop
+            reads = ReceiptReads(files)
+            self.assertIsNone(reads.observe(pid, 45, [near.fileno()] + [0]*5))
+            self.assertFalse(reads.opaque)
 
     def test_unchanged_replay_and_no_private_release_copy(self):
         for fault, rule in [("release-copy", "release-capture"), ("replay-file", "deleted-replay")]:

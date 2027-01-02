@@ -54,16 +54,16 @@ input. That includes writes made before we saw the child exec. The delivery
 checks require exactly zero or two at that moment. An acknowledgement sent
 before the write cannot be repaired by the time the judge reads the hit.
 
-At the first authorization write require the flushed acquisition receipt
-and reject any in-flight file mutation by the worker or its guard. Reject
-worker mutation from this stop through exec. The guard can write private
-evidence in that interval, but `guard-publication` refuses any descendant's
-change to the database, its journal or a replacement for as long as the
-worker lives. Otherwise a guard could commit STARTED after receiving its
-permission, or an abandonment that looks like the worker's. This covers
-opens, writes, copies, renames, links, unlinks, truncation and sync, and
-path calls on a directory above the store. It does not see stores through
-a shared mapping or asynchronous I/O.
+At the first authorization write require the flushed acquisition receipt and
+reject any in-flight file mutation by the worker or its guard. Reject worker
+mutation from this stop through exec. The guard can write private evidence
+in that interval, but `guard-publication` refuses any descendant's change to
+the database, its journal, Rust's `binding` marker or a replacement for as
+long as the worker lives. Otherwise a guard could commit STARTED after
+receiving its permission, or an abandonment that looks like the worker's.
+This covers opens, writes, copies, renames, links, unlinks, truncation and
+sync, and path calls on a directory above the store. See the
+[limits](#known-limits).
 
 In the trials in [recovery.py](recovery.py) that hold or interrupt the first
 activity, also stop the first byte of each acquisition line and require the
@@ -113,12 +113,15 @@ In Rust `a345a4b2`, `Prepared::attempt` calls `finish` to wait for guard
 exit before `finished` reads the 32-byte seal and EOF. The `socket-plain`
 peer starts that read immediately after one delivery permission. Killing
 its worker at held entry can therefore leave a read with no syscall-exit
-stop. Only on observed SIGKILL of the reading task, with no control channel,
-one accepted permission, an executed app and no guard reply yet attempted,
-may the observer retire that single pending receive. It credits no bytes
-or acknowledgement. A write, required receipt, EOF check following seal
-traffic or combined callback still needs its own return stop. The held
-entry, exact input, final EOF, group reap and no-retry checks still apply.
+stop. So can any thread idle on its own wake pipe, on SIGKILL or a
+sibling's `exit_group`.
+
+Retire a pending **read** when the kernel reports that its task died. The
+task never ran again, so it learned nothing. Credit no bytes and no
+acknowledgement: a proof that needs them still fails. Until then an idle
+read does not delay the release cleanup check. A pending write may have
+taken effect, so it always needs its own return stop. The held entry,
+exact input, final EOF, group reap and no-retry checks still apply.
 
 ## Independent bounds
 
@@ -158,9 +161,28 @@ the accepted count. Overwrites, truncation, ambiguous concurrent writes
 and unobserved transfers invalidate a candidate. Match the actual stdin
 at exec, at held delivery cuts and after shutdown. Check live writer
 aliases and continue observing the sealed inode through worker exit.
-For a pipe record each accepted `write` and `writev` and refuse a kernel
-copy into it, since the judge cannot sample those bytes.
+For a pipe record each accepted `write` and `writev` of the guard, from
+before the exec on, and refuse a kernel copy into it, since the judge
+cannot sample those bytes. A write still in flight at the exec stop counts
+once. Count bytes already queued there only if the guard never wrote them.
 The [regression controls](test_driver.py) exercise the duplex socket
 and sealed-file peers through staging, grant and partial-delivery cuts.
 They also cover repaired files and a writer reopening the file after the
 first final check.
+
+## Known limits
+
+These are outside the [threat model](README.md#what-it-defends-against).
+The observer does not see a store changed through a shared mapping,
+asynchronous I/O or an extent clone (`FICLONE`, `FICLONERANGE`).
+
+It refuses these although the contract would allow them. Neither engine
+does any of them. Extend the judge before an engine starts to.
+
+* Two guard threads that call `exit_group` at once, while the judge reads
+  the store at the first call (`reporter-stop`).
+* A Blood worker that reads its first `R` with a buffer larger than one
+  byte or with `readv`, before the judge sees the guard's exec.
+* A guard whose one-byte acknowledgement gets `EAGAIN` and is sent again.
+* A worker or guard that wakes its own threads through an eventfd or a
+  self-pipe during the effect trials.
