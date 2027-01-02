@@ -43,8 +43,12 @@ priv fn unsynced(header: [u8]) -> bool {
 // Another writer can reserve and reuse an abandoned file after we checked
 // for a reservation. It replaces the header, with a new random seed, before
 // any record. Each record is three writes, so for a moment an old checksum
-// covers old data under a new page number.
+// covers old data under a new page number. A writer that reserved earlier
+// can instead roll back before that check: SQLite deletes the file first,
+// then gives up the reservation. Without a link its bytes prove nothing.
 priv fn reused(fd: i32, first: [u8], deadline: i64) -> bool needs { Os } fails { Error } {
+    let (_, _, links) = metadata(fd, c"", 4096)?
+    if links == 0 { return true }
     let now: Vec<u8> = Vec.filled(28, 0)
     if journal_read(fd, 0, mut now, deadline)? != now.len() { return true }
     for i in 0..now.len() {
