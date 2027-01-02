@@ -166,7 +166,7 @@ fn an_effect_request_alone_starts_shutdown_while_stdout_is_still_open() -> Resul
     let mut bytes = Vec::new();
     write(&mut bytes, &canonical(&effect_request(&start["attemptId"])))?;
     assert_eq!(bytes.len(), 271);
-    rejected_exchange(&start, &bytes, Sender::HoldOpen)
+    rejected_exchange(&start, &bytes, Sender::HoldOpen).map(drop)
 }
 
 #[test]
@@ -207,7 +207,9 @@ fn ordinary_traffic_cannot_request_an_effect_then_complete_or_fail() -> Result<(
 fn rejection_closes_input_and_drains_a_blocked_sender_without_resetting_grace() -> Result<()> {
     // A zero-length header is immediately fatal. This sender checks stdin
     // for EOF before writing more than a pipe can hold and exiting normally.
-    rejected_exchange(&start_frame()?, &[0; 4], Sender::AfterEof(1 << 20))
+    let reason = rejected_exchange(&start_frame()?, &[0; 4], Sender::AfterEof(1 << 20))?;
+    assert_eq!(reason, "bad header");
+    Ok(())
 }
 
 #[test]

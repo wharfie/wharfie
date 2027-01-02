@@ -300,7 +300,11 @@ impl Pipes {
         })
     }
 
-    fn run(self, launch: Option<(Duration, Delivery<'_>)>) -> Result<(Vec<u8>, Value)> {
+    fn run(
+        self,
+        launch: Option<(Duration, Delivery<'_>)>,
+        reply: Option<&Value>,
+    ) -> Result<(Vec<u8>, Value)> {
         let Self {
             input,
             mut output,
@@ -324,7 +328,7 @@ impl Pipes {
             (child, started, None)
         };
         let result = match started {
-            Ok(at) => exchange(&mut child, input, &mut output, delivery, at),
+            Ok(at) => exchange(&mut child, input, &mut output, delivery, reply, at),
             Err(error) => reap_group(&mut child, Instant::now() + GRACE).map(|group| Report {
                 response: Err(error.context(Refusal::Io)),
                 status: group.status,
@@ -368,6 +372,8 @@ struct Response {
     bytes: Vec<u8>,
     end: usize,
     traffic: evidence::Traffic,
+    // The only body a mapper may send. None refuses them all.
+    reply: Option<Value>,
     terminal: Option<Instant>,
 }
 
@@ -395,7 +401,10 @@ impl Response {
             let terminal = match attempt {
                 Some(id) => self.traffic.accept(id, body)?["type"] != "log",
                 None => {
-                    codec::parse(body)?;
+                    // A complete wrong answer is invalid traffic already,
+                    // not a terminal that still has five seconds to exit.
+                    let answer = codec::parse(body)?;
+                    ensure!(self.reply == Some(answer), "wrong mapper answer");
                     true
                 }
             };
@@ -423,6 +432,22 @@ struct Report {
     response: Result<(Vec<u8>, bool)>,
     status: ExitStatus,
     alone: bool,
+}
+
+struct Rejection {
+    at: Instant,
+    // Losing the owner at a delivery barrier must not send even EOF.
+    // Keep that writer until the group has been accounted for.
+    _held_input: Option<File>,
+}
+
+impl Rejection {
+    fn traffic(at: Instant) -> Self {
+        Self {
+            at,
+            _held_input: None,
+        }
+    }
 }
 
 // After shutdown begins a writer may still be finishing a write. Never parse
@@ -472,20 +497,30 @@ fn exchange(
     input: Option<File>,
     output: &mut File,
     mut delivery: Option<Delivery<'_>>,
+    reply: Option<&Value>,
     started: Duration,
 ) -> Result<Report> {
     let limit = if delivery.is_some() { PATIENCE } else { GRACE };
     let end = started + limit;
     let mut rejected = None;
-    // Returning from transfer closes *both* forms of the input writer,
-    // including the one held by Watch after delivery.
-    let response = transfer(child, input, output, delivery.as_mut(), end, &mut rejected);
+    // Returning from transfer closes the writer (including Watch's copy)
+    // except when the delivery barrier must remain closed through reap.
+    let response = transfer(
+        child,
+        input,
+        output,
+        delivery.as_mut(),
+        reply,
+        end,
+        &mut rejected,
+    );
     let detected = Instant::now();
     // Keep the cross-process deadline in CLOCK_MONOTONIC throughout.
     // Even a clock failure must reach reap, without a timely outcome.
     let now = monotonic().unwrap_or(Duration::MAX);
     let latest = detected + (end + GRACE).saturating_sub(now);
-    let deadline = (rejected.unwrap_or(detected) + GRACE).min(latest);
+    let since = rejected.as_ref().map_or(detected, |r| r.at);
+    let deadline = (since + GRACE).min(latest);
     if rejected.is_some() {
         // Reserve part of this same grace period for SIGKILL and reap.
         let until = (detected + end.saturating_sub(now)).min(deadline - Duration::from_secs(1));
@@ -542,23 +577,28 @@ fn transfer(
     input: Option<File>,
     output: &mut File,
     mut delivery: Option<&mut Delivery<'_>>,
+    reply: Option<&Value>,
     end: Duration,
-    rejected: &mut Option<Instant>,
+    rejected: &mut Option<Rejection>,
 ) -> Result<(Vec<u8>, bool)> {
     let attempt = delivery.as_ref().map(|d| d.attempt);
     let pipe = Input::new();
     let mut input = input;
     let mut sent = 0;
-    let mut response = Response::default();
+    let mut response = Response {
+        reply: reply.cloned(),
+        ..Response::default()
+    };
     let mut eof = false;
-    let mut progress = Instant::now();
     let mut leader_exited = false;
     let mut watch = if let Some(d) = &mut delivery {
-        synchronize(d.channel, child)?;
+        synchronize(d.channel, end, &mut input, rejected)?;
         Some(Watch::observing(&pipe, d.attempt, None, || false))
     } else {
         None
     };
+    // The pipe can stall only while we have permission to write it.
+    let mut progress = Instant::now();
     let mapper = delivery
         .is_none()
         .then(|| pidfd_open(Pid::from_child(child), PidfdFlags::empty()))
@@ -590,7 +630,7 @@ fn transfer(
         let read = match output.read(&mut buffer) {
             Ok(0) => {
                 if response.terminal.is_none() {
-                    *rejected = Some(Instant::now());
+                    *rejected = Some(Rejection::traffic(Instant::now()));
                     bail!("premature stdout end");
                 }
                 eof = true;
@@ -610,21 +650,21 @@ fn transfer(
                 d.transcript.write_all(&buffer[..read.min(left)])?;
             }
             if input.is_some() {
-                *rejected = Some(observed);
+                *rejected = Some(Rejection::traffic(observed));
                 bail!("unexpected bytes");
             }
             if incomplete && progress.elapsed() >= GRACE {
-                *rejected = Some(progress + GRACE);
+                *rejected = Some(Rejection::traffic(progress + GRACE));
                 bail!("stalled transfer");
             }
             progress = read_at;
             if let Err(error) = response.append(&buffer[..read], attempt, read_at) {
-                *rejected = Some(response.terminal.unwrap_or(progress));
+                *rejected = Some(Rejection::traffic(response.terminal.unwrap_or(progress)));
                 return Err(error);
             }
             continue;
         }
-        if let (Some(d), Some(mut writer)) = (&mut delivery, input.take()) {
+        if let (Some(d), Some(writer)) = (&mut delivery, input.as_mut()) {
             let rest = &d.frame[sent..];
             #[cfg(all(feature = "portable-test", debug_assertions))]
             let rest = if sent < 2 { &rest[..2 - sent] } else { rest };
@@ -638,20 +678,24 @@ fn transfer(
                     progress = write_at;
                     #[cfg(all(feature = "portable-test", debug_assertions))]
                     if sent == 2 {
-                        synchronize(d.channel, child)?;
+                        synchronize(d.channel, end, &mut input, rejected)?;
+                        progress = Instant::now();
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e.into()),
             }
             if sent == d.frame.len() {
+                let writer = input.take().context("missing input")?;
                 let _ = pipe.set(Mutex::new(writer));
                 // Losing this notification after delivery never stops the
                 // independent supervisor or initiates a second write.
                 #[cfg(all(feature = "portable-test", debug_assertions))]
-                let _ = d.channel.write_all(&[1]);
-            } else {
-                input = Some(writer);
+                let _ = Handshake {
+                    channel: d.channel,
+                    until: end,
+                }
+                .write_all(&[1]);
             }
         }
         let exited = if mapper.is_some() {
@@ -709,8 +753,12 @@ pub(crate) fn mapper(stage: &Stage, args: &[impl AsRef<std::ffi::OsStr>]) -> Res
     crate::portable::control::process("mapper-before-command", 0)?;
     let mut cmd = stage.command("mapper")?;
     cmd.args(args);
-    let (raw, _) = Pipes::new(cmd, false)?.run(None).map_err(mapper_error)?;
-    mapper_reply(&raw, args).context(Refusal::Mapper)
+    let reply = mapper_answer(args);
+    Pipes::new(cmd, false)?
+        .run(None, reply.as_ref())
+        .map_err(mapper_error)?;
+    // The exchange accepted exactly this reply, and nothing else.
+    Ok(reply.context(Refusal::Mapper)?["input"].clone())
 }
 
 fn mapper_error(error: anyhow::Error) -> anyhow::Error {
@@ -723,37 +771,39 @@ fn mapper_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn mapper_reply(raw: &[u8], args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Value> {
-    let mut reader = raw;
-    let reply = codec::parse(&codec::read(&mut reader, MAX_BYTES)?)?;
-    let [path] = args else {
-        bail!("expected one path")
-    };
-    let path = path.as_ref().to_str().context("non-UTF-8 path")?;
-    ensure!(
-        reader.is_empty()
-            && Path::new(path).is_absolute()
-            && path.len() <= 4096
-            && reply == json!({"processVersion":1, "input":{"path":path}}),
-        "wrong mapper answer"
-    );
-    Ok(reply["input"].clone())
+// One absolute UTF-8 path has one valid answer. The mapper also runs for
+// any other suffix, but then no reply at all can be accepted.
+fn mapper_answer(args: &[impl AsRef<std::ffi::OsStr>]) -> Option<Value> {
+    let [path] = args else { return None };
+    let path = path.as_ref().to_str()?;
+    let valid = Path::new(path).is_absolute() && path.len() <= 4096;
+    valid.then(|| json!({"processVersion":1, "input":{"path":path}}))
 }
 
-fn synchronize(channel: &mut UnixStream, child: &Child) -> Result<()> {
-    let since = Instant::now();
-    channel.set_read_timeout(Some(GRACE))?;
-    let result = channel
+fn synchronize(
+    channel: &UnixStream,
+    end: Duration,
+    input: &mut Option<File>,
+    rejected: &mut Option<Rejection>,
+) -> Result<()> {
+    // Only the owner knows when a control exchange actually starts.
+    // Permission, like spawn, spends the original exercise budget.
+    let mut barrier = Handshake {
+        channel,
+        until: end,
+    };
+    let result = barrier
         .write_all(&[1])
         .map_err(Into::into)
-        .and_then(|_| acknowledge(channel));
-    if result.is_err() {
-        // The owner disappeared while the delivery barrier was closed.
-        // Keep it closed through shutdown: neither more input nor an EOF
-        // can be mistaken for a release. A lost owner cannot disable reap.
-        await_shutdown(child, since + GRACE);
+        .and_then(|_| read_ack(&mut barrier));
+    if result.is_err() && monotonic()? < end {
+        // Start the one shutdown window at loss of permission. At expiry
+        // leave termination to the exercise watchdog in exchange instead.
+        *rejected = Some(Rejection {
+            at: Instant::now(),
+            _held_input: input.take(),
+        });
     }
-    ensure!(since.elapsed() < GRACE, "late release acknowledgement");
     result
 }
 
@@ -839,16 +889,6 @@ impl Write for Handshake<'_> {
     }
 }
 
-#[cfg(all(feature = "portable-test", debug_assertions))]
-fn delivered(channel: &UnixStream) -> Result<()> {
-    // Only exchange can observe a stalled pipe. One large frame can keep
-    // making progress for longer than GRACE before the final ACK arrives.
-    channel.set_read_timeout(Some(PATIENCE))?;
-    acknowledge(channel)?;
-    channel.set_read_timeout(Some(GRACE))?;
-    Ok(())
-}
-
 pub(crate) fn guard() -> Result<()> {
     let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     // The owner queues the deadline before spawning this trusted process.
@@ -868,7 +908,8 @@ pub(crate) fn guard() -> Result<()> {
             Ok((stage, cmd))
         }),
     )?;
-    cmd.env(SETTING, env::var(SETTING)?);
+    let setting = env::var(SETTING)?;
+    cmd.env(SETTING, &setting);
     let pipes = Pipes::new(cmd, true)?;
     let transcript = tempfile::Builder::new()
         .prefix("unclaimed-")
@@ -885,14 +926,18 @@ pub(crate) fn guard() -> Result<()> {
     };
     let paths = [name(&pipes.scratch.path)?, name(transcript.path())?];
     codec::write(&mut preparation, &serde_json::to_vec(&paths)?)?;
+    let check = || -> Result<()> {
+        stage.recheck()?;
+        stage::private(Path::new(&setting))?;
+        pipes.scratch.ready()
+    };
     for _ in 0..2 {
         read_ack(&mut preparation)?;
-        let checked = stage.recheck().and_then(|()| pipes.scratch.ready());
-        ready(&mut preparation, checked)?;
+        ready(&mut preparation, check())?;
     }
-    channel.set_read_timeout(Some(GRACE))?;
-    channel.set_write_timeout(Some(GRACE))?;
-    let body = codec::read(&mut channel, MAX_BYTES)?;
+    // STARTED must still commit and the owner must re-acquire a reader.
+    // The second challenge did not end preparation or start the exercise.
+    let body = codec::read(&mut preparation, MAX_BYTES)?;
     let start = codec::parse(&body)?;
     let attempt = start["attemptId"].as_str().context("missing attempt ID")?;
     let fence = start["fencingToken"].as_str().context("missing fence")?;
@@ -907,12 +952,12 @@ pub(crate) fn guard() -> Result<()> {
     let mut frame = Vec::new();
     codec::write(&mut frame, &body)?;
     let observed = Sha256::new().chain_update(&frame);
-    // Merely receiving a start cannot release code. The last stage
-    // check precedes a distinct, single-use grant from the fenced owner.
-    let checked = stage.recheck().and_then(|()| pipes.scratch.ready());
-    ready(&mut channel, checked)?;
+    // Merely receiving a start cannot release code. The last check of the
+    // stage, settings and scratch precedes a distinct, single-use grant
+    // from the fenced owner. Without it STARTED blocks, but never runs.
+    ready(&mut preparation, check())?;
     let mut grant = [0; 8];
-    channel.read_exact(&mut grant)?;
+    preparation.read_exact(&mut grant)?;
     let release = Duration::from_nanos(u64::from_be_bytes(grant));
     let delivery = Delivery {
         received: monotonic()?,
@@ -921,7 +966,7 @@ pub(crate) fn guard() -> Result<()> {
         transcript: &mut transcript,
         attempt,
     };
-    let result = pipes.run(Some((release, delivery)));
+    let result = pipes.run(Some((release, delivery)), None);
     transcript.sync_all()?;
     let (response, exit) = result?;
     // The exchange returned only after writing the entire start, seeing
@@ -938,7 +983,11 @@ pub(crate) fn guard() -> Result<()> {
     File::open(".")?.sync_all()?;
     // A dead owner cannot receive the seal. Its replacement never accepts
     // the loose copy, even with an apparently successful exit receipt.
-    let _ = channel.write_all(&seal);
+    let _ = Handshake {
+        channel: &channel,
+        until: release + PATIENCE + GRACE,
+    }
+    .write_all(&seal);
     Ok(())
 }
 
@@ -947,7 +996,17 @@ pub(crate) fn guard() -> Result<()> {
 // delivery after the scheduler has dropped its release transaction.
 struct Gate {
     channel: UnixStream,
-    launched: Mutex<Option<Result<Instant>>>,
+    prepare_by: Duration,
+    launched: Mutex<Option<Result<Duration>>>,
+}
+
+impl Gate {
+    fn preparation(&self) -> Handshake<'_> {
+        Handshake {
+            channel: &self.channel,
+            until: self.prepare_by,
+        }
+    }
 }
 
 /// One in-process slot in each direction, each consumed once.
@@ -962,17 +1021,24 @@ impl Handoff {
         let gate = std::mem::take(&mut *self.pending.lock().unwrap())
             .upgrade()
             .context("missing prepared guard")?;
-        let mut channel = &gate.channel;
+        let mut channel = gate.preparation();
         // A failed or ambiguous send still goes through supervision and
         // fenced abandonment. Never retry the release.
-        let sent = (|| -> Result<Instant> {
+        let sent = (|| -> Result<Duration> {
+            // The caller's reader excludes every writer until the launch
+            // ACK. Never hold it for the rest of preparation or exercise:
+            // a live guard has five seconds to answer each of the two.
+            channel.until = channel.until.min(monotonic()? + GRACE);
             codec::write(&mut channel, &codec::canonical(start))?;
-            acknowledge(channel)?;
-            let deadline = Instant::now() + PATIENCE + GRACE;
-            let grant = u64::try_from(monotonic()?.as_nanos())?.to_be_bytes();
+            read_ack(&mut channel)?;
+            let release = monotonic()?;
+            let grant = u64::try_from(release.as_nanos())?.to_be_bytes();
             ensure!(channel.write(&grant)? == grant.len(), "partial release");
-            acknowledge(channel)?;
-            Ok(deadline)
+            // Only the grant changes clocks. Spawn, delivery permissions
+            // and the final delivery ACK all spend this same minute.
+            channel.until = release + GRACE;
+            read_ack(&mut channel)?;
+            Ok(release + PATIENCE)
         })();
         *gate.launched.lock().unwrap() = Some(sent);
         Ok(())
@@ -994,7 +1060,7 @@ struct Prepared<'a> {
     host: &'a External,
     child: Child,
     gate: Arc<Gate>,
-    prepare_by: Duration,
+    cleanup_by: Option<Instant>,
     cleanup: Option<(Scratch, PathBuf)>,
     reaped: bool,
 }
@@ -1054,7 +1120,7 @@ impl Prepared<'_> {
         ensure!(
             !self.stopped()
                 && poll(&mut fds, Some(&Timespec::default()))? == 0
-                && monotonic()? < self.prepare_by,
+                && monotonic()? < self.gate.prepare_by,
             Refusal::Io
         );
         Ok(())
@@ -1107,7 +1173,8 @@ impl Drop for Prepared<'_> {
     fn drop(&mut self) {
         let _ = self.gate.channel.shutdown(std::net::Shutdown::Both);
         if !self.reaped {
-            let _ = self.finish(Instant::now() + GRACE);
+            let until = Instant::now() + GRACE;
+            let _ = self.finish(self.cleanup_by.unwrap_or(until).min(until));
         }
     }
 }
@@ -1145,18 +1212,16 @@ impl Runner for External {
         let mut launch = Prepared {
             host: self,
             child,
-            prepare_by,
             gate: Arc::new(Gate {
                 channel,
+                prepare_by,
                 launched: Mutex::new(None),
             }),
+            cleanup_by: None,
             cleanup: None,
             reaped: false,
         };
-        let mut channel = Handshake {
-            channel: &launch.gate.channel,
-            until: prepare_by,
-        };
+        let mut channel = launch.gate.preparation();
         read_ack(&mut channel)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         crate::portable::control::process("guard-before-paths", 0)?;
@@ -1185,7 +1250,7 @@ impl Runner for External {
     }
 }
 
-fn finished(directory: &Path, fence: &str, mut channel: &UnixStream) -> Result<(Vec<u8>, Value)> {
+fn finished(directory: &Path, fence: &str, channel: &mut impl Read) -> Result<(Vec<u8>, Value)> {
     let mut seal = [0; 32];
     channel.read_exact(&mut seal)?;
     ensure!(channel.read(&mut [0])? == 0, "extra guard traffic");
@@ -1219,38 +1284,46 @@ impl Launch for Prepared<'_> {
         self.host.stage.recheck()?;
         stage::private(Path::new(&self.host.setting))?;
         self.prepared()?;
-        let mut challenge = Handshake {
-            channel: &self.gate.channel,
-            until: self.prepare_by.min(monotonic()? + GRACE),
-        };
+        let mut challenge = self.gate.preparation();
+        // Bound the live challenge under the writer lock. Once the ACK
+        // arrives, the original preparation deadline still governs commit.
+        challenge.until = challenge.until.min(monotonic()? + GRACE);
         challenge.write_all(&[1])?;
         read_ack(&mut challenge)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         crate::portable::control::process("guard-acknowledged", 0)?;
-        challenge.left()?;
-        self.gate.channel.set_read_timeout(Some(GRACE))?;
-        self.gate.channel.set_write_timeout(Some(GRACE))?;
+        // An ACK describes the past. Look again at the commit boundary,
+        // at the live guard last of all.
+        stage::private(Path::new(&self.host.setting))?;
         self.prepared()
     }
 
     fn attempt(mut self: Box<Self>, start: &Value, _: Effects) -> Result<Event> {
-        let deadline = self
+        let end = self
             .gate
             .launched
             .lock()
             .unwrap()
             .take()
             .context("guard not released")??;
-        let mut channel = &self.gate.channel;
+        let deadline = Instant::now() + (end + GRACE).saturating_sub(monotonic()?);
+        self.cleanup_by = Some(deadline);
+        let mut channel = Handshake {
+            channel: &self.gate.channel,
+            until: end,
+        };
+        channel.left()?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         crate::portable::control::delivery("released", start)?;
         channel.write_all(&[1])?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         {
-            acknowledge(channel)?;
+            read_ack(&mut channel)?;
             crate::portable::control::delivery("mid-header", start)?;
             channel.write_all(&[1])?;
-            delivered(channel)?;
+            // Only the guard can observe a stall. A large frame can keep
+            // making progress for longer than GRACE before its final ACK.
+            read_ack(&mut channel)?;
         }
         #[cfg(all(feature = "portable-test", debug_assertions))]
         let withheld = crate::portable::control::withhold(start)?;
@@ -1258,7 +1331,11 @@ impl Launch for Prepared<'_> {
         #[cfg(all(feature = "portable-test", debug_assertions))]
         ensure!(!withheld, "unconfirmed exit");
         let fence = start["fencingToken"].as_str().context("missing fence")?;
-        let (bytes, exit) = finished(&self.host.directory, fence, &self.gate.channel)?;
+        let mut proof = Handshake {
+            channel: &self.gate.channel,
+            until: end + GRACE,
+        };
+        let (bytes, exit) = finished(&self.host.directory, fence, &mut proof)?;
         ensure!(Instant::now() < deadline, "late guard proof");
         let event = evidence::verify(start, &bytes, &exit)?
             .context("foreign evidence")?
@@ -1394,6 +1471,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_expired_preparation_cannot_send_a_start_or_grant() -> Result<()> {
+        let (channel, mut guard) = UnixStream::pair()?;
+        let gate = Arc::new(Gate {
+            channel,
+            prepare_by: monotonic()?,
+            launched: Mutex::new(None),
+        });
+        let handoff = Handoff::default();
+        *handoff.pending.lock().unwrap() = Arc::downgrade(&gate);
+        guard.write_all(&[1, 1])?;
+        handoff.release(&json!({"attemptId":"a"}))?;
+        let result = gate.launched.lock().unwrap().take().unwrap();
+        let error = result.unwrap_err().downcast::<io::Error>()?;
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        guard.set_nonblocking(true)?;
+        let error = guard.read(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_second_permission_cannot_restart_the_exercise() -> Result<()> {
+        let (mut owner, channel) = UnixStream::pair()?;
+        owner.write_all(&[1])?;
+        let end = monotonic()? + Duration::from_millis(250);
+        let mut rejected = None;
+        synchronize(&channel, end, &mut None, &mut rejected)?;
+        acknowledge(&owner)?;
+        // Leave the socket open. Expiry must take the normal watchdog
+        // path, without adding an owner-loss wait before termination.
+        ensure!(synchronize(&channel, end, &mut None, &mut rejected).is_err());
+        ensure!(rejected.is_none());
+        ensure!((end..end + Duration::from_secs(1)).contains(&monotonic()?));
+        acknowledge(&owner)?;
+        Ok(())
+    }
+
+    #[test]
     fn early_output_retains_the_first_chunk_and_the_blocked_tail_in_order() -> Result<()> {
         let (mut controller, mut channel) = UnixStream::pair()?;
         controller.write_all(&[1, 1])?;
@@ -1431,6 +1546,7 @@ pub(crate) mod tests {
                 transcript: transcript.as_file_mut(),
                 attempt: "a",
             }),
+            None,
             monotonic()?,
         )?;
         ensure!(report.response.unwrap_err().to_string() == "unexpected bytes");
@@ -1476,6 +1592,7 @@ pub(crate) mod tests {
                     transcript: transcript.as_file_mut(),
                     attempt: "a",
                 }),
+                None,
                 monotonic()?,
             )?;
             ensure!(report.response.unwrap_err().to_string() == "unexpected bytes");
@@ -1516,7 +1633,7 @@ pub(crate) mod tests {
         };
         let path = pipes.scratch.path.clone();
         let start = Instant::now();
-        let error = pipes.run(None).unwrap_err();
+        let error = pipes.run(None, None).unwrap_err();
         let elapsed = start.elapsed();
         ensure!(error.to_string() == "supervision timeout");
         ensure!(!path.try_exists()?);
@@ -1556,7 +1673,7 @@ pub(crate) mod tests {
                 scratch: Scratch::new()?,
             };
             let path = pipes.scratch.path.clone();
-            let error = pipes.run(None).unwrap_err();
+            let error = pipes.run(None, Some(&json!({}))).unwrap_err();
             ensure!(error.to_string() == "supervision timeout");
             ensure!(!path.try_exists()?);
             return Ok(());
@@ -1587,6 +1704,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_wrong_mapper_reply_starts_shutdown_while_the_mapper_lives() -> Result<()> {
+        assert!(mapper_answer(&["relative"]).is_none() && mapper_answer(&["/a", "/b"]).is_none());
+        let expected = mapper_answer(&["/input"]).context("missing answer")?;
+        for (wrong, reply) in [
+            (json!({}), Some(&expected)),
+            (
+                json!({"processVersion":2, "input":{"path":"/input"}}),
+                Some(&expected),
+            ),
+            // No answer could repair an invalid suffix.
+            (expected.clone(), None),
+        ] {
+            let mut frame = tempfile::NamedTempFile::new()?;
+            codec::write(&mut frame, &codec::canonical(&wrong))?;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-ec")
+                .arg(r#"cat "$1"; exec sleep 30"#)
+                .arg("held-mapper")
+                .arg(frame.path());
+            let pipes = Pipes::new(cmd, false)?;
+            let path = pipes.scratch.path.clone();
+            let start = Instant::now();
+            let error = pipes.run(None, reply).unwrap_err();
+            // The sender keeps stdout open. Waiting for its exit would
+            // instead end at the mapper deadline as a supervision timeout.
+            ensure!(start.elapsed() < GRACE);
+            ensure!(error.to_string() == "wrong mapper answer", "{error:#}");
+            let error = mapper_error(error);
+            let class = error.downcast_ref::<Refusal>();
+            ensure!(matches!(class, Some(Refusal::Mapper)));
+            ensure!(!path.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn late_mapper_reaps_cannot_admit_or_strand_scratch() -> Result<()> {
         use rustix::process::{test_kill_process, test_kill_process_group};
 
@@ -1612,7 +1765,15 @@ pub(crate) mod tests {
             if live {
                 end = monotonic()? - GRACE;
             }
-            let reply = transfer(&child, None, &mut output, None, end, &mut None);
+            let reply = transfer(
+                &child,
+                None,
+                &mut output,
+                None,
+                Some(&json!({})),
+                end,
+                &mut None,
+            );
             ensure!(reply.is_ok() != live);
             if !live {
                 thread::sleep(end.saturating_sub(monotonic()?));
@@ -1693,6 +1854,7 @@ pub(crate) mod tests {
                 transcript: transcript.as_file_mut(),
                 attempt: "a",
             }),
+            None,
             released,
         )?;
         let reaped = start.elapsed();
@@ -1710,19 +1872,29 @@ pub(crate) mod tests {
     pub(crate) enum Sender {
         Orderly,
         HoldOpen,
+        CloseOutput,
         AfterEof(usize),
     }
 
     /// Give a sender time to finish its own shutdown after writing a
     /// forbidden component. Observe the exit, not just a rejected decoder.
-    pub(crate) fn rejected_exchange(start: &Value, traffic: &[u8], sender: Sender) -> Result<()> {
+    /// It always consumes the whole start first. Return the reason.
+    pub(crate) fn rejected_exchange(
+        start: &Value,
+        traffic: &[u8],
+        sender: Sender,
+    ) -> Result<String> {
         use std::{io::Seek, os::unix::process::ExitStatusExt};
 
         let tail = match sender {
             Sender::AfterEof(n) => n,
             _ => 0,
         };
-        let held = matches!(sender, Sender::HoldOpen);
+        let mode = match sender {
+            Sender::HoldOpen => "hold",
+            Sender::CloseOutput => "close",
+            _ => "exit",
+        };
         let mut reply = tempfile::NamedTempFile::new()?;
         reply.write_all(traffic)?;
         let mut frame = Vec::new();
@@ -1740,6 +1912,7 @@ pub(crate) mod tests {
                 r#"dd bs="$1" count=1 iflag=fullblock of=/dev/null status=none
                    dd if="$2" bs=4096 count=1 status=none
                    if test "$4" = hold; then exec sleep 30; fi
+                   if test "$4" = close; then exec sleep 30 >&-; fi
                    if test "$3" -gt 0; then
                        test "$(wc -c)" -eq 0
                        head -c "$3" /dev/zero
@@ -1750,7 +1923,7 @@ pub(crate) mod tests {
             .arg(frame.len().to_string())
             .arg(reply.path())
             .arg(tail.to_string())
-            .arg(if held { "hold" } else { "exit" })
+            .arg(mode)
             .stdin(reader)
             .stdout(writer)
             .process_group(0);
@@ -1770,13 +1943,14 @@ pub(crate) mod tests {
                 transcript: &mut transcript,
                 attempt: start["attemptId"].as_str().unwrap(),
             }),
+            None,
             released,
         )?;
         ensure!(report.response.is_err() && report.alone);
-        if held {
-            ensure!(report.status.signal() == Some(libc::SIGKILL));
-        } else {
+        if mode == "exit" {
             ensure!(report.status.code() == Some(0));
+        } else {
+            ensure!(report.status.signal() == Some(libc::SIGKILL));
         }
         ensure!(started.elapsed() < GRACE && remaining.read(&mut [0])? == 0);
         transcript.rewind()?;
@@ -1785,7 +1959,7 @@ pub(crate) mod tests {
         let mut raw = observed.as_slice();
         ensure!(codec::read(&mut raw, MAX_BYTES)? == codec::canonical(start));
         ensure!(raw.strip_prefix(traffic) == Some(vec![0; tail].as_slice()));
-        Ok(())
+        Ok(report.response.unwrap_err().to_string())
     }
 
     #[cfg(all(feature = "portable-test", debug_assertions))]
@@ -1796,8 +1970,7 @@ pub(crate) mod tests {
             "attemptId":"a","type":"completed","sequence":1,"result":null});
         codec::write(&mut reply, &codec::canonical(&body))?;
         for stall in [false, true] {
-            let (mut owner, mut channel) = UnixStream::pair()?;
-            owner.set_read_timeout(Some(GRACE))?;
+            let (owner, mut channel) = UnixStream::pair()?;
             let (reader, input) = io::pipe()?;
             let (out, writer) = io::pipe()?;
             nonblocking(&input)?;
@@ -1822,15 +1995,20 @@ pub(crate) mod tests {
                     .arg(reply.path());
                 cmd
             };
+            let release = monotonic()?;
             let mut child = cmd.stdin(reader).stdout(writer).process_group(0).spawn()?;
             drop(cmd);
             let ack = thread::spawn(move || -> Result<Duration> {
+                let mut permission = Handshake {
+                    channel: &owner,
+                    until: release + PATIENCE,
+                };
                 for _ in 0..2 {
-                    acknowledge(&owner)?;
-                    owner.write_all(&[1])?;
+                    read_ack(&mut permission)?;
+                    permission.write_all(&[1])?;
                 }
                 let start = Instant::now();
-                delivered(&owner)?;
+                read_ack(&mut permission)?;
                 Ok(start.elapsed())
             });
             let start = Instant::now();
@@ -1839,13 +2017,14 @@ pub(crate) mod tests {
                 Some(File::from(OwnedFd::from(input))),
                 &mut File::from(OwnedFd::from(out)),
                 Some(Delivery {
-                    received: monotonic()?,
+                    received: release,
                     channel: &mut channel,
                     frame: vec![0; 8 * 65536],
                     transcript: &mut tempfile::tempfile()?,
                     attempt: "a",
                 }),
-                monotonic()?,
+                None,
+                release,
             )?;
             drop(channel);
             let elapsed = ack.join().unwrap();
@@ -1862,48 +2041,85 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "portable-test", debug_assertions))]
     #[test]
-    fn invalid_log_or_early_eof_cannot_buy_a_silent_handler_another_minute() -> Result<()> {
-        for eof in [true, false] {
-            let (mut controller, mut channel) = UnixStream::pair()?;
-            controller.write_all(&[1, 1])?;
+    fn losing_the_owner_at_a_long_pause_leaves_one_full_shutdown_window() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        for permissions in [0, 1] {
+            let (mut owner, mut channel) = UnixStream::pair()?;
             let (reader, input) = io::pipe()?;
-            let (out, mut writer) = io::pipe()?;
+            let (out, writer) = io::pipe()?;
+            nonblocking(&input)?;
             nonblocking(&out)?;
-            if !eof {
-                codec::write(
-                    &mut writer,
-                    &codec::canonical(&json!({"type":"log","level":"info","message":"",
-                        "fields":{},"protocol":"wharfie.activity","protocolVersion":1,
-                        "attemptId":"a","sequence":2})),
-                )?;
-            }
-            let mut cmd = Command::new("/bin/sleep");
-            cmd.arg("30").stdin(reader).process_group(0);
-            if eof {
-                drop(writer);
-            } else {
-                cmd.stdout(writer);
-            }
-            let mut transcript = tempfile::tempfile()?;
+            let received = tempfile::NamedTempFile::new()?;
+            let mut cmd = Command::new("/bin/sh");
+            // Any EOF ends this reader with status 0 before the kill.
+            // Descriptor 3 keeps the supervised output pipe open.
+            cmd.arg("-ec")
+                .arg(r#"exec cat 3>&1 > "$1""#)
+                .arg("paused-reader")
+                .arg(received.path())
+                .stdin(reader)
+                .stdout(writer)
+                .process_group(0);
+            let release = monotonic()?;
             let mut child = cmd.spawn()?;
             drop(cmd);
-            let start = Instant::now();
+            let lost = thread::spawn(move || -> Result<Instant> {
+                acknowledge(&owner)?;
+                for _ in 0..permissions {
+                    owner.write_all(&[1])?;
+                    acknowledge(&owner)?;
+                }
+                // Longer than the shutdown window, within the ten-second
+                // control watchdog. None of it is charged to the guard.
+                thread::sleep(GRACE + Duration::from_millis(200));
+                Ok(Instant::now())
+            });
+            let mut transcript = tempfile::NamedTempFile::new()?;
             let report = exchange(
                 &mut child,
                 Some(File::from(OwnedFd::from(input))),
                 &mut File::from(OwnedFd::from(out)),
                 Some(Delivery {
-                    received: monotonic()?,
+                    received: release,
                     channel: &mut channel,
-                    frame: vec![0, 0],
-                    transcript: &mut transcript,
+                    frame: vec![0; 64],
+                    transcript: transcript.as_file_mut(),
                     attempt: "a",
                 }),
-                monotonic()?,
+                None,
+                release,
             )?;
-            ensure!(report.alone && !report.status.success() && report.response.is_err());
-            ensure!(start.elapsed() < GRACE);
+            let elapsed = lost.join().unwrap()?.elapsed();
+            ensure!((GRACE - Duration::from_secs(1)..GRACE).contains(&elapsed));
+            ensure!(report.response.is_err() && report.alone);
+            ensure!(report.status.signal() == Some(libc::SIGKILL));
+            let expected = vec![0; 2 * permissions];
+            ensure!(fs::read(received.path())? == expected);
+            ensure!(fs::read(transcript.path())? == expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_log_or_early_eof_cannot_buy_a_silent_handler_another_minute() -> Result<()> {
+        let start = json!({"attemptId":"a","type":"start"});
+        let mut log = Vec::new();
+        codec::write(
+            &mut log,
+            &codec::canonical(&json!({"type":"log","level":"info","message":"",
+                "fields":{},"protocol":"wharfie.activity","protocolVersion":1,
+                "attemptId":"a","sequence":2})),
+        )?;
+        // Each sender reads the entire start, then stays alive. Output
+        // before that point would only prove the premature-bytes check.
+        for (traffic, sender, reason) in [
+            (b"".as_slice(), Sender::CloseOutput, "premature stdout end"),
+            (&log[..], Sender::HoldOpen, "mismatched activity frame"),
+        ] {
+            assert_eq!(rejected_exchange(&start, traffic, sender)?, reason);
         }
         Ok(())
     }

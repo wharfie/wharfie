@@ -13,37 +13,57 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WATCHDOG: Duration = Duration::from_secs(10);
+
 struct Exchange<'a>(&'a mut UnixStream, Instant);
 
 impl Exchange<'_> {
-    fn left(&self) -> io::Result<Option<Duration>> {
-        let left = Duration::from_secs(10).saturating_sub(self.1.elapsed());
+    fn left(&self) -> io::Result<Duration> {
+        let left = WATCHDOG.saturating_sub(self.1.elapsed());
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        Ok(Some(left))
+        Ok(left)
+    }
+
+    fn timed<T>(
+        &mut self,
+        operation: impl FnOnce(&mut UnixStream, Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        // The timeout limits a blocking syscall. A stopped command can
+        // still find a complete reply queued when it finally runs again.
+        let left = self.left()?;
+        let value = operation(self.0, left)?;
+        self.left()?;
+        Ok(value)
     }
 
     fn receive(&mut self) -> Result<Value> {
-        codec::parse(&codec::read(self, 65536)?)
+        let reply = codec::parse(&codec::read(self, 65536)?)?;
+        self.left()?;
+        Ok(reply)
     }
 }
 
 impl Read for Exchange<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.set_read_timeout(self.left()?)?;
-        self.0.read(buf)
+        self.timed(|stream, left| {
+            stream.set_read_timeout(Some(left))?;
+            stream.read(buf)
+        })
     }
 }
 
 impl Write for Exchange<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.set_write_timeout(self.left()?)?;
-        self.0.write(buf)
+        self.timed(|stream, left| {
+            stream.set_write_timeout(Some(left))?;
+            stream.write(buf)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.timed(|stream, _| stream.flush())
     }
 }
 
@@ -151,7 +171,8 @@ pub fn init() -> Result<()> {
     );
     let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
     stream.peer_addr()?;
-    let initial = Exchange(&mut stream, Instant::now()).receive()?;
+    let mut channel = Exchange(&mut stream, Instant::now());
+    let initial = channel.receive()?;
     keys(&initial, &["version", "clockUnixMs", "cuts"])?;
     ensure!(initial["version"] == 1, "invalid protocol");
     let cuts = initial["cuts"].as_array().context("missing cuts")?;
@@ -179,9 +200,11 @@ pub fn init() -> Result<()> {
             "invalid cut"
         );
     }
+    let clock = clock(&initial["clockUnixMs"])?;
+    channel.left()?;
     let state = Control {
         stream,
-        clock: clock(&initial["clockUnixMs"])?,
+        clock,
         cuts: cuts.clone().into(),
         counts: BTreeMap::new(),
         decisions: Vec::new(),
@@ -300,7 +323,8 @@ fn exchange(
     let Some(state) = CONTROL.get() else {
         return Ok(false);
     };
-    let mut state = state.lock().unwrap();
+    let mut guard = state.lock().unwrap();
+    let state = &mut *guard;
     ensure!(!state.failed, "failed barrier");
     let occurrence = state.counts.entry(boundary.into()).or_default();
     *occurrence += 1;
@@ -313,6 +337,7 @@ fn exchange(
     }
     let mut key = state.cuts.pop_front().unwrap();
     state.failed = true;
+    let mut channel = Exchange(&mut state.stream, Instant::now());
     if key["epoch"].is_null() && boundary.starts_with("admission-") {
         key["epoch"] = json!(epoch);
     }
@@ -334,7 +359,6 @@ fn exchange(
         header["pass"] = json!(state.decisions.len());
         header["decisions"] = json!(state.decisions);
     }
-    let mut channel = Exchange(&mut state.stream, Instant::now());
     let body = serde_json::to_vec(&header)?;
     ensure!(body.len() <= 65536, "oversized hit");
     codec::write(&mut channel, &body)?;
@@ -358,6 +382,7 @@ fn exchange(
         let check = state.first_fire.as_mut().context("unarmed fire")?;
         check.release(now)?;
     }
+    channel.left()?;
     state.failed = false;
     Ok(true)
 }
@@ -380,4 +405,31 @@ pub fn delivery(boundary: &str, start: &Value) -> Result<bool> {
         &[],
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_successful_final_read_after_the_watchdog_cannot_release_a_cut() -> Result<()> {
+        let (mut worker, mut driver) = UnixStream::pair()?;
+        let reply = br#"{"clockUnixMs":3000}"#;
+        codec::write(&mut driver, reply)?;
+        let elapsed = WATCHDOG - Duration::from_millis(250);
+        let mut channel = Exchange(&mut worker, Instant::now() - elapsed);
+        let mut header = [0; 4];
+        channel.read_exact(&mut header)?;
+        let mut body = vec![0; u32::from_be_bytes(header) as usize];
+        let result = channel.timed(|stream, left| {
+            stream.set_read_timeout(Some(left))?;
+            // Descheduled after setting SO_RCVTIMEO. The queued body
+            // still satisfies the syscall without ever blocking.
+            std::thread::sleep(left);
+            stream.read_exact(&mut body)
+        });
+        assert_eq!(body, reply);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
 }
