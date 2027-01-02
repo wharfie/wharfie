@@ -1,5 +1,6 @@
 """Linux bounds and calibration regressions, outside the qualification inventory."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -11,12 +12,13 @@ from unittest.mock import patch
 
 from contract import Violation, canonical
 from oracle import public
+from private_facts import Confirmation
 from probes import finish_run
 from processes import until
 from recovery import fire_cut
 from run import calibrate, peer
-from schedules import dispatch, due_bounds, provably_early, success, watch_wait
-from trial import HISTORY, Trial, fresh
+from schedules import Transcripts, dispatch, due_bounds, provably_early, success, watch_wait
+from trial import HISTORY, Trial, create, fresh
 from wire import good_wire, variant
 
 
@@ -175,6 +177,46 @@ class Schedules(unittest.TestCase):
                     finish_run(t, trial)
                     t.output()
                 self.assertEqual(caught.exception.replay["actions"][-1], last)
+
+    def test_withheld_receipt_needs_its_descriptor_and_confirmation(self):
+        physical = dict(leaderExitCode=0, stdoutEnded=True, groupExited=True)
+        ordinary, denied = canonical(physical), canonical(dict(physical, group=False, eligible=False))
+        raw = b"complete guard transcript"
+        seal = hashlib.sha256(raw + ordinary).digest()
+        kept, lost = Confirmation(seal, b"", True), Confirmation(b"", b"", False)
+        app = SimpleNamespace(pid=3, parent=4)
+        alive, dead = {4: 1.0}, {4: 1.0, 5: .5}
+        for data, linked, times, withheld, confirmation, valid in [
+                (ordinary, False, alive, True, kept, True), (ordinary, True, alive, True, kept, True),
+                (ordinary, False, {4: 1.0, 5: 2.0}, True, kept, True),  # it drained afterwards
+                (denied, False, alive, True, None, True), (ordinary, False, alive, True, None, False),
+                (ordinary, False, alive, True, lost, False), (ordinary, True, dead, True, lost, True),
+                (ordinary, False, dead, True, lost, False), (ordinary, True, dead, True, kept, False),
+                (denied, True, dead, True, None, True), (ordinary, True, dead, False, None, True),
+                (denied, True, dead, False, None, False)]:
+            with self.subTest(denied=data == denied, linked=linked, times=times, withheld=withheld,
+                              confirmation=confirmation), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                fds = []
+                try:
+                    for name, body in (("frames", raw), ("receipt", data)):
+                        create(base / name, body)
+                        fds.append(os.open(base / name, os.O_PATH | os.O_CLOEXEC))
+                    if not linked:
+                        (base / "receipt").unlink()
+                    files = Transcripts.__new__(Transcripts)
+                    files.root = base
+                    files.observer = SimpleNamespace(exit_times=times, caller=lambda pid: 5)
+                    with patch.object(files, "candidates", return_value=list(zip(fds, (raw, data)))):
+                        if valid:
+                            files.exit_facts(app, fds[0], raw, withheld=withheld, confirmation=confirmation)
+                        else:
+                            with self.assertRaisesRegex(Violation, "^guard-exit-evidence$"):
+                                files.exit_facts(app, fds[0], raw, withheld=withheld,
+                                                 confirmation=confirmation)
+                finally:
+                    for fd in fds:
+                        os.close(fd)
 
     def test_fire_and_claim_can_precede_started(self):
         with peer(options, "fire-claim", combined=True) as cfg:

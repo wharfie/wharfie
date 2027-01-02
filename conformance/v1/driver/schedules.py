@@ -191,15 +191,25 @@ class Transcripts(FileInputs):
         self.bound.add(file_key(os.fstat(fd)))
         return fd
 
-    def exit_facts(self, app, source, raw, *, withheld):
+    def exit_facts(self, app, source, raw, *, withheld, confirmation=None):
         # Accept a guard-written receipt or facts attached to the exact
         # guard-written transcript. Neither can be inferred from waitpid.
-        receipts = [fd for fd, data in self.candidates(app, 1, 4096)
-                    if fd != source and exit_record(data)]
+        rule = "guard-exit-evidence"
+        times = self.observer.exit_times
+        live = times.get(self.observer.caller(app.parent), float("inf")) > times[app.parent]
+        require(confirmation is None or confirmation.live == live, rule)
+        receipts = [fd for fd, data in self.candidates(app, 1, 4096) if fd != source
+                    and exit_record(data, withheld=withheld, raw=raw, confirmation=confirmation)]
         if attached_exit(source, app, raw, withheld=withheld):
             receipts.append(source)
-        require(len(receipts) == 1, "guard-exit-evidence")
-        self.retained(receipts[0], "guard-exit-evidence")
+        require(len(receipts) == 1, rule)
+        if not live:
+            # No owner remained to settle, so the evidence must still be there.
+            self.retained(receipts[0], rule)
+        else:
+            # A live owner may already have unlinked it. Identify it only by
+            # the descriptor pinned at the guard's own write, never by name.
+            require(not os.fstat(receipts[0]).st_mode & 0o077, rule)
 
     def close(self):
         self.observer = None
