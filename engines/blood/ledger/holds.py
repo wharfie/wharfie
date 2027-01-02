@@ -814,8 +814,8 @@ def later_header(f, instrumented):
           "intact journal restored exact prior DB")
 
 
-def spill_suffix(f, instrumented):
-    root = private(f.base / "spill-suffix")
+def spill_suffix(f, instrumented, stale):
+    root = private(f.base / f"spill-suffix-{stale}")
     f.start(root, f.p)
     prior = (root / DB).read_bytes()
     interrupted(instrumented, root, "spill-only")
@@ -826,9 +826,16 @@ def spill_suffix(f, instrumented):
     assert raw[at:at + 12] == bytes(12) and raw[at + 16:at + 28] == raw[16:28]
     assert raw[at + sector:at + sector + 4] == (2).to_bytes(4, "big")
     assert (root / DB).read_bytes() != prior
+    if stale:
+        # Two whole records from an older writer, for a page that this writer
+        # has changed in main since. Its synced first header allows that.
+        old = logged(3, page_of(prior, 3), int.from_bytes(raw[at + 12:at + 16], "big") ^ 1)
+        assert (len(raw) - at - sector) % 4104 == 0 and page_of((root / DB).read_bytes(), 3) != page_of(prior, 3)
+        with (root / (DB + "-journal")).open("ab") as journal:
+            journal.write(old + old)
     f.receipt(f.call(root, "inspect"))
     assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
-    print("Synced spill followed by a real unsynced header and binding record: exact rollback")
+    print(f"Synced spill followed by a real unsynced header and binding record, older records={stale}: exact rollback")
 
 
 def journal_deadline(f, instrumented):
@@ -1914,7 +1921,7 @@ def main(base):
     cases += [(header_edges, normal, wrapped, kind) for kind in ("foreign", "first", "next", "super")]
     cases += [(interrupted_header, normal, wrapped, kind) for kind in ("first", "seed", "next")]
     cases += [(at_initialization, normal, wrapped), (initialize_proof, normal, wrapped),
-              (later_header, normal, wrapped), (spill_suffix, normal, wrapped),
+              (later_header, normal, wrapped), *((spill_suffix, normal, wrapped, stale) for stale in (False, True)),
               (journal_deadline, normal, wrapped), (second_growth, normal),
               (smaller_original, normal, wrapped), (foreign_tail, wrapped), (repeated_journal, wrapped),
               (reused_record, wrapped), (reused_trailer, wrapped), (longer_main, normal),
