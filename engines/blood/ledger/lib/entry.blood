@@ -30,11 +30,14 @@ priv fn enter_locked(store: Store, file: MainFile, write: bool, proof_only: bool
     before_deadline(deadline)?
     same_store(store)?
     let prefix = identify_locked(store, file)?
+    // A matching physical prefix alone does not establish which length
+    // or identity is committed. Prove both before allowing pager entry.
     if !check_journal(store, file, prefix, deadline)? { return false }
     before_deadline(deadline)?
     if proof_only {
         // No transaction, SQL or pager recovery on the read-only handle.
         same_store(store)?
+        before_deadline(deadline)?
         if Sql.unlock(file) != 0 { fail io() }
         return true
     }

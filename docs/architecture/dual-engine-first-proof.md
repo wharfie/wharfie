@@ -38,7 +38,7 @@ adapters under the [program gates](dual-engine-plan.md#release-and-transition).
   or spelling-sensitive JSON in `.raw` fixtures, out of the repository-wide
   [JSON formatter](../../package.json). Generate large cases from small recipes.
 - The [AWS source snapshot](../../scripts/aws-host-retained-storage-host-preflight-sea-source.js)
-  covers the **whole tree**: 36 MiB expanded, 40 MiB tar, 2 MiB per file,
+  covers the **whole tree**: 38 MiB expanded, 40 MiB tar, 2 MiB per file,
   4,096 entries, regular files only. At `2830ea99` the 1,867 tracked blobs
   already total 32.73 MiB. Track remaining headroom in Actions. Keep compiler,
   SQLite distribution, SDK caches, executables and generated traces outside Git.

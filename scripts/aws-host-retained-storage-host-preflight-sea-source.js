@@ -13,11 +13,12 @@ import { extract as extractTar, list as listTar } from 'tar';
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_ARCHIVE_FORMAT =
   'git-archive-tar-v1';
 // This is the entire Git tree, including tests and historical evidence.
-// Reserve separate room for tar headers, directory records and padding.
+// The archive ceiling is also the artifact receipt limit. Enforce it
+// independently: headers, directory records and padding count there.
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_ARCHIVE_BYTES =
   40 * 1024 * 1024;
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_EXPANDED_BYTES =
-  36 * 1024 * 1024;
+  38 * 1024 * 1024;
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_FILE_BYTES =
   2 * 1024 * 1024;
 export const AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_ENTRIES = 4096;
