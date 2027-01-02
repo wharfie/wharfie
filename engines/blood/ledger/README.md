@@ -521,3 +521,7 @@ on the same connection.
   and [push](https://github.com/wharfie/wharfie/actions/runs/53205898090/job/164763440214)
   at `44838326` passed all 128 controls, including the five regressions,
   publication overlap, pending reentry and stale and cross-thread cleanup.
+- [Removed guards](https://github.com/wharfie/wharfie/actions/runs/53228655162):
+  library `ce9b389d` passed all 167 controls. Eighteen other builds each
+  removed or moved one journal, deadline, name or root lock guard, and the
+  intended control failed in every one. They ran from a temporary branch.
