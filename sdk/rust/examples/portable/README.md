@@ -77,17 +77,21 @@ without an engine. It needs Python 3.11 or later, and copies of the programs
 that Cargo hasn't hard-linked elsewhere. From the root of the repository:
 
 ```sh
+recorded=$(mktemp -d)
+(cd sdk/rust/examples/portable && cargo build --locked --release --target-dir "$recorded")
+digest() { sha256sum < "$recorded/release/$1" | cut -d' ' -f1; }
 programs=$(mktemp -d)
 install -m 0755 sdk/rust/examples/portable/target/release/{declare,handler} "$programs"
 python3 -ISB conformance/v1/sdk/kit.py check --sdk rust \
   --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" \
-  --compiler "$programs/declare" --compiler-sha256 "$DECLARE_SHA256" \
-  --handler "$programs/handler" --handler-sha256 "$HANDLER_SHA256"
+  --compiler "$programs/declare" --compiler-sha256 "$(digest declare)" \
+  --handler "$programs/handler" --handler-sha256 "$(digest handler)"
 ```
 
-Take the two digests from a separate build, not from the files you are
-checking. [CI](../../../../.github/workflows/portable-sdk-rust.yml) builds
-twice for this. It also checks that neither program contains anything from
+The two digests come from a separate build, not from the files you are
+checking. Run both builds in the same directory.
+[CI](../../../../.github/workflows/portable-sdk-rust.yml) builds twice for
+this. It also checks that neither program contains anything from
 `wharfie-resident`.
 
 The kit doesn't start an engine. It says nothing about durable timers,
