@@ -141,6 +141,7 @@ of any WAITING private read, public inspect or armed post-commit hit.
 `schedule-bracket` records those bounds and the clock uncertainty, including
 millisecond precision. An engine can schedule within a millisecond of that
 stop, so each correlation keeps the tightest of eight consecutive samples.
+Two samples that exclude each other show a clock step and fail `clock-step`.
 Neither cleanup nor a later inspect can extend the interval. A fixed
 workflow clock still requires the exact supplied S.
 
@@ -153,7 +154,8 @@ hit time. Apply the [O/R/X inequalities](../timer-replay-01.md#real-dispatch-pro
 at the worst ends of the clock interval. Whole-millisecond truncation does
 not move D. Check the earlier launch syscall as well as image exec: the
 grant fails only when it is provably before D, while an inconclusive exec
-still fails. Refuse a real STARTED time later than its launch grant.
+still fails. Refuse a real STARTED time later than its launch grant, using
+clock samples from the worker's receipt and after the grant.
 
 Space the public reads. Aim to start the last one 100 ms before D, or twice
 the previous one's duration if that is longer. It can start a little later

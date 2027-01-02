@@ -62,17 +62,72 @@ class Schedules(unittest.TestCase):
                 good_wire(t)
         self.assertEqual(t.history.current["status"], "COMPLETED")
 
+    def test_wire_exec_is_compared_in_the_unit_of_its_bound(self):
+        # The latest possible D is exactly at the exec, then 1 us after it.
+        with peer(options) as cfg, tempfile.TemporaryDirectory() as directory:
+            selected = variant(cfg, Path(directory), "split")
+            for late in (0, .001):
+                def bounds(*_):
+                    return 0, t.observer.apps[1].at*1000 + late
+
+                with self.subTest(late=late), patch("wire.due_bounds", bounds):
+                    if late:
+                        with self.assertRaisesRegex(Violation, "^early-wire-release$"), \
+                                fresh(selected, "wire-01", "split") as t:
+                            good_wire(t)
+                    else:
+                        with fresh(selected, "wire-01", "split") as t:
+                            good_wire(t)
+
     def test_correlation_keeps_the_tightest_sample(self):
-        # A 2 ms pause falls before or after every clock reading but one.
-        offset, readings = 7_000_000_000, []
-        for n in range(8):
-            before, after = (100, 200) if n == 5 else (2_000_000, 0) if n % 2 else (0, 2_000_000)
-            start = n*10_000_000
-            readings += [start, start+before+offset, start+before+after]
-        clock = iter(readings)
-        fake = SimpleNamespace(monotonic_ns=lambda: next(clock), time_ns=lambda: next(clock))
-        with patch("trial.time", fake):
-            self.assertEqual(correlate(), (offset-200, offset+100))
+        def sampled(offsets):
+            # A 2 ms pause falls before or after every clock reading but one.
+            readings = []
+            for n, offset in enumerate(offsets):
+                before, after = (100, 200) if n == 5 else (2_000_000, 0) if n % 2 else (0, 2_000_000)
+                start = n*10_000_000
+                readings += [start, start+before+offset, start+before+after]
+            clock = iter(readings)
+            fake = SimpleNamespace(monotonic_ns=lambda: next(clock), time_ns=lambda: next(clock))
+            with patch("trial.time", fake):
+                return correlate()
+
+        offset = 7_000_000_000
+        self.assertEqual(sampled([offset]*8), (offset-200, offset+100))
+        for step in (-50_000_000, 50_000_000):
+            with self.subTest(step=step), self.assertRaisesRegex(Violation, "^clock-step$"):
+                sampled([offset]*3 + [offset+step]*5)
+
+    def test_real_takeover_waits_for_its_own_target(self):
+        chosen = 123_456, 7  # no calculation in success() itself gives these
+        with peer(options) as cfg, patch("schedules.invocation", return_value=chosen) as calculated, \
+                patch("schedules.sleep_until", side_effect=Violation("waited")) as waited, \
+                self.assertRaisesRegex(Violation, "^waited$"), \
+                fresh(cfg, "timer-replay-01", "after") as t:
+            success(t)
+        calculated.assert_called_once_with("after", t.history.timer["dueAtUnixMs"], t.ids.delay)
+        waited.assert_called_once_with(chosen[0], t.ids.delay + 2*chosen[1])
+
+    def test_a_clock_step_can_use_up_the_takeover_margin(self):
+        # Invoked at D - L/2 by the stepped clock is still lawful. One
+        # millisecond before it is not.
+        acquire = Trial.acquire
+
+        def stepped(early):
+            def acquired(t, **given):
+                worker = acquire(t, **given)
+                if given.get("takeover"):
+                    worker.unix_ms = t.history.timer["dueAtUnixMs"] - t.ids.delay//2 - early
+                return worker
+
+            return patch.object(Trial, "acquire", acquired)
+
+        with peer(options) as cfg:
+            with stepped(0), fresh(cfg, "timer-replay-01", "before") as t:
+                success(t)
+            with stepped(1), self.assertRaisesRegex(Violation, "^takeover-before$"), \
+                    fresh(cfg, "timer-replay-01", "before") as t:
+                success(t)
 
     def test_takeover_target_survives_the_largest_accepted_clock_step(self):
         due = 1_000_000
@@ -107,13 +162,18 @@ class Schedules(unittest.TestCase):
         last = t.history.prefix[-1]
         self.assertEqual((last["type"], last["stepIndex"]), ("STARTED", 2))
         self.assertEqual(len(t.observer.apps), 1)  # verify never reached exec
-        worker = SimpleNamespace(clock=None, releases=[SimpleNamespace(at=1.5)])
+        trial = SimpleNamespace(ids=SimpleNamespace(delay=2000))
+        worker = SimpleNamespace(clock=None, offset=(0, 400_000), releases=[SimpleNamespace(at=1.5)])
         with patch("trial.correlate", return_value=(0, 400_000)):
-            Trial.check_grant(None, worker, dict(observedAtUnixMs=1500))
+            Trial.check_grant(trial, worker, dict(observedAtUnixMs=1500))
             with self.assertRaisesRegex(Violation, "^future-start$"):
-                Trial.check_grant(None, worker, dict(observedAtUnixMs=1501))
+                Trial.check_grant(trial, worker, dict(observedAtUnixMs=1501))
+        # After the grant the clock steps forward past the future stamp.
+        with patch("trial.correlate", return_value=(50_000_000, 50_400_000)):
+            with self.assertRaisesRegex(Violation, "^clock-step$"):
+                Trial.check_grant(trial, worker, dict(observedAtUnixMs=1540))
             worker.clock = 9000  # a workflow clock is not host time
-            Trial.check_grant(None, worker, dict(observedAtUnixMs=9000))
+            Trial.check_grant(trial, worker, dict(observedAtUnixMs=9000))
 
     def test_due_interval_has_no_rounding_allowance(self):
         exact = due_bounds(2000, (0, 0), (0, 0), 2000)

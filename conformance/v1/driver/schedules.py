@@ -467,7 +467,10 @@ def success(t, *, collect=False):
         cuts.append(t.cut("fire-committed", epoch + 1))
     worker = t.acquire(takeover=True, cuts=cuts, clock=now)
     if trial == "before":
-        require(target <= worker.unix_ms <= worker.receipt_ms <= due - t.ids.delay//4, "takeover-before")
+        # Not `target`: its margin is for a clock that steps back before the
+        # invocation. `dispatch` checks the order on the monotonic clock.
+        require(due - t.ids.delay//2 <= worker.unix_ms and worker.receipt_ms <= due - t.ids.delay//4,
+                "takeover-before")
     if trial == "after":
         require(worker.unix_ms > due, "takeover-after")
     dispatch_from = worker.begin

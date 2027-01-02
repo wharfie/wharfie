@@ -1,6 +1,7 @@
 """Linux schedule regressions, outside the versioned qualification inventory."""
 import argparse
 from contextlib import closing
+import ctypes
 import os
 from pathlib import Path
 import socket
@@ -379,6 +380,31 @@ class Cuts(unittest.TestCase):
             reads = ReceiptReads(files)
             self.assertIsNone(reads.observe(pid, 45, [near.fileno()] + [0]*5))
             self.assertFalse(reads.opaque)
+
+    def test_a_read_that_waited_across_a_permission_is_recorded(self):
+        # Three worker threads wait on the socket after the first permission.
+        # The first gets the header, and the others get what follows it.
+        pid, seal = os.getpid(), bytes(range(32))
+        buffer = ctypes.create_string_buffer(64)
+        gate = RustChannel.__new__(RustChannel)
+        gate.permissions, gate.header_sent, gate.header_ack = 1, True, False
+        gate.heard, gate.received, gate.withheld = None, bytearray(), False
+        header, early, late = [gate.reply(pid, 0, [0, ctypes.addressof(buffer), 64, 0, 0, 0])
+                               for _ in range(3)]
+
+        def returns(read, data):
+            ctypes.memmove(buffer, data, len(data))
+            read(len(data))
+
+        returns(header, b"\x01")
+        self.assertTrue(gate.header_ack)
+        gate.permissions, gate.heard = 2, bytearray()  # as the second permission leaves them
+        returns(early, b"\x01")
+        self.assertEqual((gate.heard, gate.received), (b"\x01", b""))
+        gate.withheld = True  # as the hit leaves it
+        returns(late, seal)
+        self.assertEqual((gate.heard, gate.received), (b"\x01", seal))
+        self.assertTrue(gate.header_ack)
 
     def test_unchanged_replay_and_no_private_release_copy(self):
         for fault, rule in [("release-copy", "release-capture"), ("replay-file", "deleted-replay")]:

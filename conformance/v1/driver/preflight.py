@@ -27,10 +27,10 @@ def standalone(rows, status, release):
     same(status, 1, "judge-status")
     require(len(rows) > 3, "short-report")
     header, subject, *cells, incomplete, failed = rows
-    same([header["command"], header["promotion"]], ["engine", False], "report-command")
-    same([failed["result"], failed["assertion"], failed["error"]],
+    same([header.get("command"), header.get("promotion")], ["engine", False], "report-command")
+    same([failed.get(key) for key in ("result", "assertion", "error")],
          ["failed", "missing-cells", "Violation"], "other-failure")
-    same([incomplete["result"], sorted(map(tuple, incomplete["missing"]))],
+    same([incomplete.get("result"), sorted(map(tuple, incomplete.get("missing", [])))],
          ["incomplete", sorted(SHARED)], "other-missing")
     # The judge's own refusal is the only ending, and passed cells are all that
     # can precede it. A result we do not know might be another failure.

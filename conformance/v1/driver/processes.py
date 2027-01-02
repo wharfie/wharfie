@@ -478,15 +478,14 @@ class RustChannel(GuardChannel):
             return
         # Past the hit a peek tells the worker as much as a read does.
         vectors = (buffers if self.withheld else channel_buffers)(pid, number, args)
+        return lambda size: self.overheard(pid, vectors, size)
 
-        def returned(size):
-            if size > 0:
-                # Decide at the return. Another thread may have been waiting
-                # here since before the hit.
-                data = self.received if self.withheld else self.heard
-                data.extend(accepted_bytes(pid, vectors, size, self.TAIL))
-
-        return returned
+    def overheard(self, pid, vectors, size):
+        # Decide at the return. Another thread may have been waiting since
+        # before the hit, or even since before the second permission.
+        if size > 0 and self.heard is not None:
+            data = self.received if self.withheld else self.heard
+            data.extend(accepted_bytes(pid, vectors, size, self.TAIL))
 
     def confirmation(self, receipt):
         """What this worker could know of its guard's exit, from accepted syscalls.
@@ -521,7 +520,9 @@ class RustChannel(GuardChannel):
         vectors = channel_buffers(pid, number, args)
         if self.permissions == 1:
             def header(size):
-                if size > 0:
+                if self.permissions == 2:  # so another read had the header
+                    self.overheard(pid, vectors, size)
+                elif size > 0:
                     self.header_ack = (self.header_sent is True and size == 1
                                        and accepted_bytes(pid, vectors, size, 1) == b"\x01")
 

@@ -186,7 +186,7 @@ from accepted syscall results after the `withhold-exit` hit:
 | Field | Value |
 | --- | --- |
 | `sent` | Every byte accepted from the guard's writes to its end of the socket. |
-| `received` | Every byte returned by the worker's reads of its end, including peeks, or of the `.exit` file. Any byte fails. |
+| `received` | Every byte returned by the worker's reads of its end, including peeks and reads already waiting before the hit, or of the `.exit` file. Any byte fails. |
 | `live` | Whether the worker outlived the guard. |
 
 Any other read fails `unobserved-confirmation`. On the socket that is every

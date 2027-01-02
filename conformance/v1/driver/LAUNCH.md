@@ -183,6 +183,8 @@ does any of them. Extend the judge before an engine starts to.
   the store at the first call (`reporter-stop`).
 * A Blood worker that reads its first `R` with a buffer larger than one
   byte or with `readv`, before the judge sees the guard's exec.
+* A Rust worker that is already reading its guard's socket when it sends
+  the first permission (`guard-spawn-ack`).
 * A guard whose one-byte acknowledgement gets `EAGAIN` and is sent again.
 * A worker or guard that wakes its own threads through an eventfd or a
   self-pipe during the effect trials.

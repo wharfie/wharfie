@@ -51,6 +51,8 @@ def correlate():
         reading = time.time_ns()
         upper = time.monotonic_ns()
         samples.append((reading-upper, reading-lower))
+    # Only a step of the wall clock can make two of them exclude each other.
+    require(max(lo for lo, _ in samples) <= min(hi for _, hi in samples), "clock-step")
     return min(samples, key=lambda sample: sample[1]-sample[0])
 
 
@@ -313,11 +315,11 @@ class Trial:
         """A real STARTED sample precedes its commit, hence the grant's send entry."""
         if worker.clock is not None:
             return  # a fixed workflow clock need not follow host time
+        from schedules import due_bounds, provably_early
         # Use the latest plausible Unix time of that stop. Waiting for the
         # exec would let a slow guard turn a future stamp into a past one.
-        _, offset = correlate()
-        granted = (int(worker.releases[-1].at*1e9) + offset) // 1_000_000
-        require(started["observedAtUnixMs"] <= granted, "future-start")
+        bounds = due_bounds(started["observedAtUnixMs"], worker.offset, correlate(), self.ids.delay)
+        require(not provably_early(worker.releases[-1].at, bounds), "future-start")
 
     def dispatch(self, app, worker):
         # Repeat the launch-time proof before allowing the new image to run.
@@ -396,6 +398,7 @@ class Trial:
             # commit. Fail it instead of skipping the check.
             require(self.observer.check_receipt is None or command.acquired, "acquisition-commit")
             command.line = bytes(command.out)
+            command.offset = correlate()  # no grant can precede this receipt
             command.epoch = self.epoch + 1
             same(self.read_public(command, command.line), document("worker", epoch=command.epoch),
                  "worker-epoch")
