@@ -9,6 +9,9 @@ from continuity import check_observation
 
 PROBE_ERROR = dict(code="probe", name="Probe", message="failed", details={})
 
+# A shorter opaque token can occur by chance inside an ordinary public word.
+EMBEDDED_BYTES = 16
+
 
 def wire_bytes(trial, path, attempt):
     """Derive the exact native stdout independently, before any launch."""
@@ -61,7 +64,36 @@ def document(kind, **fields):
     return dict(schemaVersion=1, kind="wharfie.portable." + kind, **fields)
 
 
-def public(raw, secrets=()):
+def strings(value):
+    """Every decoded key and string, in document order."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield key
+            yield from strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from strings(child)
+    elif isinstance(value, str):
+        yield value
+
+
+def discloses(text, fence, known=()):
+    """Match one whole opaque token, not a fragment it happens to share.
+
+    The contract allows any 1..512 UTF-8 bytes. A complete string equal to
+    the token is a disclosure at every length. Within a longer string only
+    a token of EMBEDDED_BYTES or more is distinguishable: a fence of `e` is
+    also in `schemaVersion`. Nor does a word that a correct reply must print
+    show anything about a fence spelled the same way. These cases are not
+    attributed to redaction. The exact comparison of every public document
+    still rejects a short embedded token under that document's own rule.
+    """
+    if text in known:
+        return False
+    return text == fence or len(fence.encode()) >= EMBEDDED_BYTES and fence in text
+
+
+def public(raw, secrets=(), fences=(), known=()):
     require(raw.endswith(b"\n") and raw.count(b"\n") == 1, "public-line")
     quoted = escape = False
     for char in raw[:-1].decode("utf8"):
@@ -76,19 +108,20 @@ def public(raw, secrets=()):
             require(not char.isspace(), "public-compact")
     obj = decoded(raw)
 
-    def scan(value):
+    def names(value):
         if isinstance(value, dict):
-            for k, v in value.items():
-                require(k not in ("fence", "fencingToken", "fenceDigest", "actor", "sessionDigest",
-                                  "admissionSessionDigest", "transcript", "input", "caller"), "redaction")
-                scan(k)
-                scan(v)
-        elif isinstance(value, list):
-            for child in value:
-                scan(child)
-        elif isinstance(value, str):
-            require(not any(s in value for s in secrets if s), "redaction")
-    scan(obj)
+            require(not value.keys() & {"fence", "fencingToken", "fenceDigest", "actor", "sessionDigest",
+                                        "admissionSessionDigest", "transcript", "input", "caller"},
+                    "redaction")
+        for child in value.values() if isinstance(value, dict) else value:
+            if isinstance(child, (dict, list)):
+                names(child)
+
+    if isinstance(obj, (dict, list)):
+        names(obj)
+    for text in strings(obj):
+        require(not any(s in text for s in secrets), "redaction")
+        require(not any(discloses(text, f, known) for f in fences), "redaction")
     return obj
 
 
@@ -354,6 +387,14 @@ class History:
                         snapshot=dict(runKind="workflow", status=self.current["runStatus"],
                                       lastSequence=len(self.prefix)),
                         outputs=self.outputs, terminal=terminal)
+
+    def words(self, authority):
+        """Strings a correct reply from this run may print, whatever the fence says."""
+        states = [current(status, i) for i in range(len(STEPS)) for status in
+                  ("READY", "CLAIMED", "STARTED", "WAITING", "COMPLETED", "FAILED", "UNCERTAIN")]
+        return set(strings([self.start(True), self.inspect(authority), self.output(), states,
+                            dict(timerId=self.ids.timer, dueAtUnixMs=0), ["ACTIVE", "DRAINING", "IDLE"],
+                            document("worker", epoch=0), document("drain", epoch=0)]))
 
     def physical(self, observer, indices, *, held=False, killed=False, interruption=None):
         """Bind each actual app start to the independent journal AND ledger."""
