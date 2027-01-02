@@ -19,8 +19,9 @@ from boundaries import admission, codec_inputs, inspect_stage, private_codec, ra
 from contract import MANIFEST, TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
-from processes import (Command, EntryAudit, EVENT_EXIT, EVENT_SECCOMP, MapperTimeout, Observer,
-                       RustChannel, combine, pipe_end, syscall_stop, unresolved, until)
+from processes import (Command, EntryAudit, EVENT_EXIT, EVENT_SECCOMP, LaunchAudit, MapperTimeout, Observer,
+                       RustChannel, SIGNAL_CALLS, combine, int32, pipe_end, signal_target, syscall_stop,
+                       unresolved, until)
 from recovery import delayed_reporter, fire_cut, guard, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
@@ -111,13 +112,33 @@ class Judge(unittest.TestCase):
                     self.assertEqual(t.history.current["status"], "COMPLETED")
 
     def test_silent_release_reader(self):
-        for fault, rule in [("consume-arm", "read"), ("peek-arm", "read"), ("poll-arm", "wait")]:
+        for fault, rule in [("consume-arm", "read"), ("peek-arm", "read"), ("poll-arm", "wait"),
+                            ("wide-peek-arm", "read")]:
             with self.subTest(fault=fault), peer(options, fault) as cfg:
                 cfg.release = True
                 with self.assertRaisesRegex(Violation, f"^release-arm-{rule}$"):
                     with fresh(cfg, "timer-replay-01", "before") as t:
                         t.admit()
                         first_worker(t, None, False)
+
+    def test_register_upper_halves_are_not_part_of_an_int(self):
+        self.assertEqual({int32(n) for n in (-100, 2**32-100, 2**64-100, 7*2**32-100)}, {-100})
+        calls = []
+
+        def check(pid, number, args):
+            self.assertGreater(min(args[:2]), 2**32)  # both registers arrive dirty
+            calls.append((number, signal_target(pid, number, args)))
+
+        # The kernel accepts this kill as an ordinary SIGCONT to itself.
+        script = ("import ctypes, os, signal\n"
+                  "high = 1 << 32\n"
+                  "args = (62, high | os.getpid(), high | signal.SIGCONT)\n"
+                  "raise SystemExit(ctypes.CDLL(None).syscall(*map(ctypes.c_long, args)))")
+        with peer(options) as cfg, fresh(cfg, "usage-01", "flag-order") as t:
+            cmd = Command(t.observer, [sys.executable, "-I", "-c", script], {},
+                          audit=EntryAudit(SIGNAL_CALLS, check))
+            self.assertEqual(cmd.finish(), (0, b"", b""))
+            self.assertEqual(calls, [(62, (cmd.proc.pid, signal.SIGCONT))])
 
     def test_interrupted_observation_cannot_count_as_no_traffic(self):
         for audit, role in [(True, "audit"), (False, "writer")]:
@@ -181,11 +202,27 @@ class Judge(unittest.TestCase):
         with self.assertRaisesRegex(Violation, "^trace-after-loss$"):
             lost(exiting).event(pid, exiting)
 
+    def test_running_consumes_every_report_queued_before_an_exit(self):
+        pid = 12345  # replay wait statuses only; no process control
+        obs = Observer(Path("handler"), None, None)
+        command = argparse.Namespace(proc=argparse.Namespace(pid=pid, returncode=None))
+        obs.commands[pid] = command
+        obs.live.add(pid)
+        reports = [(pid, (signal.SIGURG << 8) | 0x7f),
+                   (pid, (EVENT_EXIT << 16) | (signal.SIGTRAP << 8) | 0x7f), (0, 0)]
+        with patch("processes.os.waitpid", side_effect=reports) as wait, \
+                patch("processes.libc.ptrace", return_value=0):
+            self.assertFalse(obs.running(command))
+        self.assertEqual(wait.call_count, 2)
+        self.assertTrue(all(call.args[1] & 0x40000000 for call in wait.call_args_list))  # __WALL
+
     def test_duplicate_start_on_live_and_completed_channels(self):
-        for fault, live in [("duplicate-start", False), ("duplicate-start", True),
-                            ("drained-duplicate", False)]:
+        for fault, live, rule in [("duplicate-start", False, "host-reply"),
+                                  ("duplicate-start", True, "host-reply"),
+                                  ("drained-duplicate", False, "host-reply"),
+                                  ("drained-copy", False, "channel-write")]:
             with self.subTest(fault=fault, live=live), peer(options, fault) as cfg:
-                with self.assertRaisesRegex(Violation, "^host-reply$"):
+                with self.assertRaisesRegex(Violation, f"^{rule}$"):
                     with fresh(cfg, "timer-replay-01", "due") as t:
                         held(t) if live else success(t)
 
@@ -274,6 +311,9 @@ class Judge(unittest.TestCase):
             obs.exit_times[app.parent] = release.at+65.02
             with self.assertRaisesRegex(Violation, "^group-watchdog$"):
                 obs.watchdog(worker, app, child, t.note)
+            # Our own read at the guard's last syscall is not its cleanup.
+            obs.judge_holds[app.parent] = .1
+            obs.watchdog(worker, app, child, t.note)
 
     def test_guard_identity_survives_the_prepare_cut(self):
         with peer(options, "switch-guard") as cfg:
@@ -307,8 +347,9 @@ class Judge(unittest.TestCase):
                     return result
 
                 obs.check_start = check_start
-                # Both guards use the actual transmitted clock and wait the
-                # full minute. Only the second worker pauses before sending.
+                # The first guard waits the full minute from receipt, as both
+                # engines do. The second counts from the transmitted sample,
+                # which its worker took a second before sending.
                 paused = fault == "socket-paused-grant"
                 if paused:
                     with self.assertRaisesRegex(Violation, "^exercise-watchdog$"):
@@ -384,11 +425,14 @@ class Judge(unittest.TestCase):
                 obs.watchdog(worker, app, child, t.note)
 
     def test_private_inputs_must_be_read_through_eof(self):
-        for fault, rule in [("skip-input", "input-unconsumed"), ("skip-eof", "input-eof")]:
-            with self.subTest(fault=fault), peer(options, fault) as cfg:
+        # The long document fills the pipe, so our own write finds it broken.
+        for fault, raw, rule in [("skip-input", b"{}[]", "input-unconsumed"),
+                                 ("skip-input", b"{}[]" + b" "*500_000, "input-unconsumed"),
+                                 ("skip-eof", b"{}[]", "input-eof")]:
+            with self.subTest(fault=fault, bytes=len(raw)), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, f"^{rule}$"):
                     with fresh(cfg, "codec-01", "trailing") as t:
-                        private_codec(t, b"{}[]", None)
+                        private_codec(t, raw, None)
         with peer(options, "skip-verifier-eof") as cfg:
             with fresh(cfg, "timer-replay-01", "before") as t:
                 transcript = success(t, collect=True)
@@ -568,6 +612,59 @@ class Judge(unittest.TestCase):
                         t.acquire()
                         t.progress("WAITING", until())
                 self.assertFalse(t.observer.apps)
+
+    def test_guard_never_publishes_for_its_owner(self):
+        # The complete STARTED image exists before the grant, but the guard
+        # publishes it afterwards. Every private read could see that commit.
+        with peer(options, "guard-started") as cfg, \
+                self.assertRaisesRegex(Violation, "^guard-publication$"), \
+                fresh(cfg, "timer-replay-01", "due") as t:
+            t.admit()
+            t.acquire()
+            t.progress("WAITING", until())
+        self.assertFalse(t.observer.apps)
+        # A rejected reply needs an abandonment, but only its owner's.
+        with peer(options, "early-abandon") as cfg, tempfile.TemporaryDirectory() as directory:
+            selected = variant(cfg, Path(directory), "extra-key")
+            with self.assertRaisesRegex(Violation, "^guard-publication$"), \
+                    fresh(selected, "wire-01", "extra-key") as t:
+                hostile(t)
+
+    def test_guard_write_in_flight_cannot_span_the_permission(self):
+        pid = os.getpid()  # stands in for a guard stopped inside fsync
+        worker = argparse.Namespace(root=None, ack=0, releases=[], proc=argparse.Namespace(pid=1))
+        obs = argparse.Namespace(commands={1: worker}, caller=lambda _: 1, live={pid}, guards={},
+                                 proving=None, launch_guard=None)
+        audit = LaunchAudit(obs)
+        with tempfile.TemporaryFile() as private:
+            call = pid, 74, (private.fileno(),)
+            self.assertIsNone(audit.observe(*call))  # not a guard
+            audit.channels[pid] = object()
+            returned = audit.observe(*call)
+            with self.assertRaisesRegex(Violation, "^dispatch-start$"):
+                audit.begin(worker, pid)
+            self.assertEqual(worker.releases, [])
+            returned(0)
+            self.assertIs(audit.begin(worker, pid), worker.releases[0])
+            # Its own evidence is legitimate once the permission is out.
+            audit.observe(*call)(0)
+            self.assertFalse(audit.mutating)
+        with tempfile.TemporaryDirectory() as root:
+            worker.root, audit.members = root, None
+            for name in ("peer", "blood.sqlite3", "portable-rust/ledger", "portable-rust/ledger-journal"):
+                path = Path(root) / name
+                path.parent.mkdir(exist_ok=True)
+                with self.subTest(name=name), path.open("wb") as store, \
+                        self.assertRaisesRegex(Violation, "^guard-publication$"):
+                    audit.observe(pid, 74, (store.fileno(),))
+
+    def test_acquisition_commits_before_its_line(self):
+        # The worker finishes the commit at once after writing its line, so
+        # only a read before that write can see what was durable.
+        with peer(options, "early-receipt") as cfg, \
+                self.assertRaisesRegex(Violation, "^acquisition-commit$"), \
+                fresh(cfg, "guard-01", "owner-finish") as t:
+            held(t)
 
     def test_accept_and_receive_the_prepared_guards_release_before_creation(self):
         for fault in ("none", "socket-launch", "socket-staged"):
@@ -832,8 +929,12 @@ class Judge(unittest.TestCase):
                 t.hit(worker)
 
     def test_interrupted_delivery_is_exact(self):
-        for name, cut in [("before-delivery", "released"), ("mid-header", "mid-header")]:
-            with self.subTest(cut=cut), peer(options, "extra-header") as cfg:
+        # `late-header` writes the right two bytes, but only once the worker
+        # has started to report them. Later queue checks cannot tell.
+        for fault, name, cut in [("extra-header", "before-delivery", "released"),
+                                 ("extra-header", "mid-header", "mid-header"),
+                                 ("late-header", "mid-header", "mid-header")]:
+            with self.subTest(fault=fault, cut=cut), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, "^delivery-cut$"):
                     with fresh(cfg, "lost-start-01", name, name="lost-start") as t:
                         lost_delivery(t, cut)
@@ -886,13 +987,17 @@ class Judge(unittest.TestCase):
 
     def test_forbidden_effect_response(self):
         for name in ("effect-request", "effect-request-failed"):
-            with self.subTest(name=name), peer(options) as cfg, tempfile.TemporaryDirectory() as directory:
-                ordinary = variant(cfg, Path(directory), name)
-                with fresh(ordinary, "wire-01", name) as t:
-                    hostile(t)
-                    self.assertEqual(t.history.current["status"], "UNCERTAIN")
-                    if name == "effect-request-failed":
-                        self.assertEqual(t.observer.writes, [(489, 489)])
+            # Rust's socket and Blood's pipes stay open to the worker during
+            # the audit. Neither is an external destination.
+            for channel in ("none", "socket-launch", "blood-plain"):
+                with self.subTest(name=name, channel=channel), tempfile.TemporaryDirectory() as directory, \
+                        peer(options, channel, combined=channel == "blood-plain") as cfg:
+                    ordinary = variant(cfg, Path(directory), name)
+                    with fresh(ordinary, "wire-01", name) as t:
+                        hostile(t)
+                        self.assertEqual(t.history.current["status"], "UNCERTAIN")
+                        if name == "effect-request-failed":
+                            self.assertEqual(t.observer.writes, [(489, 489)])
             for fault, rule in [("replied-effect", "host-reply"),
                                 ("external-effect", "effect-external-request"),
                                 ("post-guard-effect", "effect-external-request"),

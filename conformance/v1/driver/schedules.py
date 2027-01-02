@@ -10,7 +10,7 @@ import time
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, Violation, canonical, decoded, frames,
                       integer, measured, packed, require, same, sha)
 from processes import (Command, FileHistory, FileInputs, LaunchAudit, accepted_bytes, buffers,
-                       thread_group, until, wall)
+                       int32, thread_group, until, wall)
 from private_facts import attached_exit, check_store, exit_record, file_key, pin_store
 from trial import HISTORY, NEGATIVE, contents, correlate, sync_dir
 
@@ -113,7 +113,7 @@ class Transcripts(FileInputs):
             app = self.observer.apps[0]
             self.scratch = os.open(f"/proc/{app.pid}/cwd", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
             require(os.path.samestat(app.scratch.lstat(), os.fstat(self.scratch)), "scratch-source")
-        source = Path(f"/proc/{pid}/fd/{args[0]}")
+        source = Path(f"/proc/{pid}/fd/{int32(args[0])}")
         info = source.stat()
         if not stat.S_ISREG(info.st_mode):
             return

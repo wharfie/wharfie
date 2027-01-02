@@ -12,7 +12,7 @@ from contract import (HERE, IDs, MANIFEST, MIB, SCHEDULES, WATCHDOG, canonical, 
                       integer, measured, read, require, same, schedule, sha)
 from oracle import History, document, public
 from processes import (Command, EntryAudit, Observer, SETTING, SIGNAL_CALLS, accepted_bytes, buffers,
-                       compose, guard_signals, launch_audit, signal_target, until)
+                       compose, guard_signals, int32, launch_audit, signal_target, until)
 
 HISTORY = MANIFEST["history"]
 NEGATIVE = MANIFEST["negative"]["history"]
@@ -195,7 +195,7 @@ class Trial:
             # process tree intact. Observe attempted sends by the old command.
             def refusal(pid, number, args):
                 if number in (129, 297):  # rt_sigqueueinfo, rt_tgsigqueueinfo
-                    sig = args[1 if number == 129 else 2]
+                    sig = int32(args[1 if number == 129 else 2])
                 else:
                     _, sig = signal_target(pid, number, args)
                 require(sig == 0, "stale-signal")
@@ -424,7 +424,7 @@ class Trial:
         accepted = bytearray()
 
         def reply(pid, number, args):
-            target = os.stat(f"/proc/{pid}/fd/{args[0]}")
+            target = os.stat(f"/proc/{pid}/fd/{int32(args[0])}")
             if not os.path.samestat(target, os.fstat(command.proc.stdout.fileno())):
                 return
             vectors = buffers(pid, number, args)
