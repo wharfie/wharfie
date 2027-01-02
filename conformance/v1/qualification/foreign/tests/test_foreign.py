@@ -65,7 +65,7 @@ class AdmissionControls(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, "^invalid identity$"):
                             Admission(**changed)
-            for bad in (None, value[:-1], value + "=", "x" + value[1:]):
+            for bad in (None, value[:-1], value + "=", value + "\n", "x" + value[1:]):
                 with self.subTest(key=key, bad=bad):
                     with self.assertRaisesRegex(ValueError, "^invalid identity$"):
                         Admission(**(self.values | {key: bad}))
@@ -173,11 +173,31 @@ class AdmissionControls(unittest.TestCase):
                 ("Blood receipt", "UPDATE receipts SET session=(SELECT release_id FROM acquisitions)"),
                 ("Blood receipt", "UPDATE receipts SET session_digest=(SELECT release_id FROM acquisitions)"),
                 ("Blood receipt", "UPDATE receipts SET event_seal='different'"),
+                ("Blood invocation input", """UPDATE invocations SET input='{"path":"/wrong"}'"""),
+                ("duplicate key", """UPDATE invocations SET input='{"path":"/x",' || substr(input,2)"""),
             ):
                 with self.subTest(schema=schema, sql=sql):
                     files = image(values, sql)
                     with self.assertRaisesRegex(ValueError, f"^{reason}$"):
                         variants(files, admission)
+
+    def test_blood_work_identities_are_nonempty_text_even_when_they_agree(self):
+        for schema in ("blood.m1.2", "blood.m1.3"):
+            values = selection(schema, "/input")
+            for column, tables in (("continuation", ("cursors", "invocations", "work")),
+                                   ("invocation", ("invocations", "work"))):
+                for bad in (None, "", 7, b"first"):
+                    with self.subTest(schema=schema, column=column, bad=bad):
+                        files = image(values)
+                        with closing(sqlite3.connect(":memory:")) as db:
+                            db.deserialize(files[BLOOD])
+                            for table in tables:
+                                name = "target" if (table, column) == ("work", "invocation") else column
+                                db.execute(f"UPDATE {table} SET {name}=?", (bad,))
+                            db.commit()
+                            files[BLOOD] = db.serialize()
+                        with self.assertRaisesRegex(ValueError, "^Blood work identity$"):
+                            variants(files, Admission(**values))
 
 
 class Producer(unittest.TestCase):
@@ -317,6 +337,7 @@ class Producer(unittest.TestCase):
     def test_node_requires_the_real_shutdown_and_cold_read_replies(self):
         for script, before, after, reason in (
             (WRITER, b'"stopped":true', b'"stopped":1', "LMDB writer shutdown"),
+            (WRITER, b'"endpoint":"/', b'"endpoint":"', "LMDB writer shutdown"),
             (READER, b'"ready":true', b'"ready":1', "LMDB cold read"),
             (READER, b'"found":2', b'"found":1', "LMDB cold read"),
             (READER, b'"ready":true', b'"ready":false,"ready":true', "duplicate key"),
@@ -441,6 +462,15 @@ class Producer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "measurements"), prepare(**args):
             self.fail("accepted drift")
         self.assertFalse(args["out"].exists())
+
+    def test_refuses_unusable_executable_paths_before_any_creation(self):
+        args = self.inputs()
+        for changed in (dict(node="node"), dict(cargo="../fixture-steady-file")):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(ValueError, "^expected a canonical absolute path$"), \
+                        prepare(**(args | changed)):
+                    self.fail("accepted a relative executable")
+                self.assertFalse(args["out"].exists())
 
     def test_no_ancestor_links_nested_output_or_existing_destination(self):
         args = self.inputs()

@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .files import absolute, capture, create, materialize, require
+from .files import capture, create, materialize, require
 from .portable import decode, detached, one, same_json
 
 
@@ -47,6 +47,7 @@ def node_store(work, executable, target):
     writer, pid = run("local-store-host-child.js", "0", b"stop\n", False)
     require(len(writer) == 2 and writer[0]["ready"] is True and same_json(writer[0]["pid"], pid)
             and same_json(writer[1], {"stopped": True}) and type(writer[0]["endpoint"]) is str
+            and os.path.isabs(writer[0]["endpoint"])
             and not os.path.lexists(writer[0]["endpoint"]),
             "LMDB writer shutdown")
     original = capture(work / "store")
@@ -107,5 +108,5 @@ def legacy(out, node, cargo):
             work = Path(scratch)
             create(work / "empty")
             create(work / "store")
-            roots[name] = make(work, absolute(executable), out / name)
+            roots[name] = make(work, executable, out / name)
     return roots

@@ -219,9 +219,11 @@ def blood(db, a, schema):
                      "invocation_status,disposition FROM cursors")
     require(cursor[:3] == (a.run, 1, a.plan) and cursor[4:] == (
         "capture", 0, "READY", "RUNNING", "RUNNABLE", "ACTIVITY_RUNNABLE"), "Blood cursor")
-    inv = one(db, "SELECT run,invocation,activity,step,ordinal,continuation,status,generation "
-                  "FROM invocations")
-    require(inv[0] == a.run and inv[2:] == ("capture", "capture", 0, cursor[3], "RUNNABLE", 0)
+    inv = one(db, "SELECT run,invocation,activity,step,ordinal,continuation,status,generation,"
+                  "input FROM invocations")
+    require(all(type(v) is str and v for v in (cursor[3], inv[1])), "Blood work identity")
+    require(same_json(decode(inv[8]), a.body["input"]), "Blood invocation input")
+    require(inv[0] == a.run and inv[2:8] == ("capture", "capture", 0, cursor[3], "RUNNABLE", 0)
             and one(db, "SELECT run,app,revision,head,continuation,kind,target,due FROM work")
             == (a.run, a.app, a.revision, 1, cursor[3], "ACTIVITY", inv[1], None), "Blood work")
 
