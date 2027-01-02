@@ -306,6 +306,13 @@ proof, full schedules and release qualification remain separate. The
 [standalone admission gate](../../../.github/workflows/blood-ledger.yml)
 continues to exercise its own `blood.m1.2` profile.
 
+[Removed guards](https://github.com/wharfie/wharfie/actions/runs/53233574805):
+library `cf8a80af` with ledger library `4a5537e7` passed all 113 controls.
+Twenty-two other builds each removed or changed one timer, candidate,
+ticket, evidence, row, spool or journal guard. Two source edits bypassed
+checked entry. The intended control failed for every one. They ran from a
+temporary branch.
+
 At `93843322` the [integrated run](https://github.com/wharfie/wharfie/actions/runs/53213328716/job/164786998798)
 checked the updated guard and M6 ledger, including recovery after denied
 SHARED access and two one-use launch permissions on one connection.
