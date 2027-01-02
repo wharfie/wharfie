@@ -1,0 +1,161 @@
+namespace ledger
+
+// One physical schema. Only the empty image constructor changes it. Compare
+// the actual catalog (including explicit indexes) on every subsequent open.
+priv fn schema() -> Vec<str> {
+    let ddl: Vec<str> = [
+        "CREATE TABLE binding(engine TEXT NOT NULL, app TEXT NOT NULL, revision TEXT NOT NULL, schema_id TEXT NOT NULL, phase TEXT NOT NULL) STRICT",
+        "CREATE TABLE authority(slot INTEGER PRIMARY KEY CHECK(slot=1), state TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT) STRICT",
+        "CREATE TABLE acquisitions(epoch INTEGER PRIMARY KEY, session TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, predecessor TEXT NOT NULL, drain_id TEXT, release_id TEXT) STRICT",
+        "CREATE TABLE runs(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL) STRICT",
+        "CREATE TABLE plans(run TEXT PRIMARY KEY, plan TEXT NOT NULL, definition TEXT NOT NULL) STRICT",
+        "CREATE TABLE events(run TEXT NOT NULL, seq INTEGER NOT NULL, txn INTEGER NOT NULL, kind TEXT NOT NULL, observed INTEGER NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, body TEXT NOT NULL, seal TEXT NOT NULL, PRIMARY KEY(run,seq)) STRICT",
+        "CREATE TABLE receipts(run TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, workflow TEXT NOT NULL, plan TEXT NOT NULL, input TEXT NOT NULL, caller TEXT NOT NULL, epoch INTEGER NOT NULL, session TEXT NOT NULL, session_digest TEXT NOT NULL, event_seal TEXT NOT NULL, request TEXT NOT NULL, admission_id TEXT NOT NULL) STRICT",
+        "CREATE TABLE cursors(run TEXT PRIMARY KEY, head INTEGER NOT NULL, plan TEXT NOT NULL, continuation TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, status TEXT NOT NULL, run_status TEXT NOT NULL, invocation_status TEXT, disposition TEXT NOT NULL) STRICT",
+        "CREATE TABLE invocations(run TEXT NOT NULL, invocation TEXT NOT NULL, activity TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, continuation TEXT NOT NULL, input TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(run,invocation)) STRICT",
+        "CREATE TABLE work(run TEXT PRIMARY KEY, app TEXT NOT NULL, revision TEXT NOT NULL, head INTEGER NOT NULL, continuation TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, due INTEGER) STRICT",
+        "CREATE INDEX eligible ON work(app,revision,kind,due,run)"
+    ]
+    extend_schema(mut ddl)
+    move ddl
+}
+
+priv fn binding(db: Db, app: stage.Stage) needs { Sql } fails { Error } {
+    if scalar(db, "PRAGMA application_id", [])? != 1464222257 ||
+        scalar(db, "PRAGMA user_version", [])? != FORMAT { fail wrong() }
+    let catalog = query(db, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid", [])?
+    defer { let _ = Sql.finish(catalog) }
+    let expected = schema()
+    for i in 0..expected.len() {
+        if !row(catalog)? || text(catalog, 0)? != expected[i] { fail wrong() }
+    }
+    if row(catalog)? { fail wrong() }
+    let s = query(db, "SELECT engine,app,revision,schema_id,phase FROM binding", [])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? || text(s, 0)? != "blood" || text(s, 1)? != app.app_id ||
+        text(s, 2)? != app.revision_id || text(s, 3)? != SCHEMA ||
+        text(s, 4)? != "READY" || row(s)? { fail wrong() }
+}
+
+// Physical layout pinned per build in profile.blood. No main-schema DDL,
+// VACUUM, auto-vacuum or binding updates are allowed after publication.
+priv const IMAGE_BYTES: u64 = PAGES * PAGE
+
+priv fn empty_image(app: stage.Stage) -> Vec<u8> needs { Sql } fails { Error } {
+    let db = database(":memory:", 6)? // CREATE applies only in memory
+    defer { let _ = Sql.close(db) }
+    exec(db, "PRAGMA page_size=$PAGE")?
+    exec(db, "BEGIN IMMEDIATE")?
+    exec(db, "PRAGMA application_id=1464222257")?
+    exec(db, "PRAGMA user_version=$FORMAT")?
+    let declarations = schema()
+    for i in 0..declarations.len() { exec(db, declarations[i])? }
+    change(db, "INSERT INTO binding VALUES('blood',?1,?2,?3,'READY')",
+        [t(app.app_id), t(app.revision_id), t(SCHEMA)])?
+    exec(db, "COMMIT")?
+    binding(db, app)?
+    // All non-catalog pages are distinct roots. Thus no interior or
+    // overflow pages can hide any part of sqlite_schema or binding elsewhere.
+    if scalar(db, "SELECT count(DISTINCT rootpage) FROM sqlite_schema WHERE rootpage BETWEEN 2 AND $PAGES", [])? != PAGES.to_i64() - 1 ||
+        scalar(db, "SELECT rootpage FROM sqlite_schema WHERE name='binding'", [])? != 2 { fail io() }
+    let bytes: Vec<u8> = Vec.filled(IMAGE_BYTES, 0)
+    if Sql.serialize(db, c"main", mut bytes) != IMAGE_BYTES.to_i64() ||
+        bytes[16].to_u64() * 256 != PAGE || bytes[17] != 0 || bytes[18] != 1 || bytes[19] != 1 ||
+        bytes[100] != 13 || bytes[PAGE] != 13 { fail io() } // table leaves
+    move bytes
+}
+
+// Never open a live file with immutable=1. During a growing rollback-mode
+// COMMIT, page 1 can already advertise pages the writer hasn't written yet.
+// Compare the actual catalog (including implicit indexes) and binding to
+// the exact publication recipe, without consulting the pager or journal.
+priv fn identify_existing(fd: i32, dir: i32, app: stage.Stage) -> Vec<u8> needs { Os, Sql } fails { Error } {
+    let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
+    let last: Vec<u8> = [0]
+    // Only EOF proves a partial marker. Advance both the destination and
+    // file offset on every positive read, including across page boundaries.
+    let used: u64 = 0
+    while used < actual.len() {
+        let count = Os.pread(fd, mut actual, used, used.to_i64())
+        if count == -4 { continue }
+        if count < 0 { fail io() }
+        if count == 0 { fail wrong() }
+        used += count.to_u64()
+    }
+    // Collect the two bounded reads together. A tail error cannot override
+    // an already incompatible catalog or binding.
+    let tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1)
+    match_prefix(actual, empty_image(app)?)?
+    while tail == -4 { tail = Os.pread(fd, mut last, 0, IMAGE_BYTES.to_i64() - 1) }
+    if tail < 0 { fail io() }
+    if tail != 1 {
+        // No valid rollback can start with less than the published base.
+        // Even matching physical pages 1 and 2 could be uncommitted. Only
+        // check the name here; journal bytes require the VFS SHARED lock.
+        if dir >= 0 && has_journal(dir)? { fail wrong() }
+        fail corrupt()
+    }
+    move actual
+}
+
+// The anonymous publication candidate has no rollback journal.
+priv fn identify(fd: i32, app: stage.Stage) -> Vec<u8> needs { Os, Sql } fails { Error } {
+    identify_existing(fd, -1, app)?
+}
+
+priv fn match_prefix(actual: [u8], expected: [u8]) fails { Error } {
+    if actual.len() != 2 * PAGE || expected.len() < actual.len() { fail io() }
+    for i in 0..actual.len() {
+        // Only the change counter, page count, freelist, version-valid-for
+        // and last writer version are mutable. Include rollback versions,
+        // schema cookie, user/application versions and both entire b-trees.
+        if (i >= 24 && i < 40) || (i >= 92 && i < 100) { continue }
+        if actual[i] != expected[i] { fail wrong() }
+    }
+}
+
+// Read the VFS file directly, before the pager can restore page 1 from
+// a journal. Compare to the two pages proved against empty_image at open.
+priv fn identify_locked(store: Store, file: MainFile) -> Vec<u8> needs { Sql } fails { Error } {
+    let moved: i32 = 0
+    if Sql.moved(store.db, mut moved) != 0 { fail io() }
+    if moved != 0 { fail wrong() }
+    let actual: Vec<u8> = Vec.filled(2 * PAGE, 0)
+    let rc = Sql.read(file, mut actual, 0)
+    if rc == 522 { fail wrong() } // SQLITE_IOERR_SHORT_READ
+    if rc != 0 { fail sql_error(rc) }
+    match_prefix(actual, store.prefix)?
+    move actual
+}
+
+// Only a journal-free image is known to be the committed one at this
+// point. With a journal, check the appropriate extent in journal.blood.
+priv fn committed_base(file: MainFile) needs { Sql } fails { Error } {
+    let last: Vec<u8> = [0]
+    let tail = Sql.read(file, mut last, IMAGE_BYTES.to_i64() - 1)
+    if tail == 522 { fail corrupt() }
+    if tail != 0 { fail sql_error(tail) }
+}
+
+priv fn configure(store: Store, app: stage.Stage, writable: bool) needs { Os, Sql } fails { Error } {
+    let db = store.db
+    if Sql.readonly(db, c"main") != 0 { fail io() }
+    // These flags are connection-local. Force the first pager read,
+    // including all schema-dependent PRAGMAs, through the same entry gate.
+    exec(db, "PRAGMA trusted_schema=OFF")?
+    if !writable { exec(db, "PRAGMA query_only=ON")? }
+    // Set this once on a fresh connection, before the guard profile can
+    // create its volatile permission table inside the STARTED transaction.
+    if writable && GUARD_SPOOL { exec(db, "PRAGMA temp_store=MEMORY")? }
+    begin_read(store, app)?
+    defer { rollback(db) }
+    // The pinned amalgamation defaults to FULL. Refuse any other setting;
+    // changing synchronous would require leaving this checked transaction.
+    let query_only: i64 = if writable { 0 } else { 1 }
+    if scalar(db, "PRAGMA trusted_schema", [])? != 0 ||
+        scalar(db, "PRAGMA query_only", [])? != query_only ||
+        scalar(db, "PRAGMA synchronous", [])? != 2 ||
+        scalar(db, "PRAGMA busy_timeout", [])? != WAIT_MS.to_i64() { fail io() }
+    expect(db, "PRAGMA journal_mode", "delete")?
+    binding(db, app)?
+}

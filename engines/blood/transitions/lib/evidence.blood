@@ -1,0 +1,104 @@
+namespace ledger
+
+priv fn field(v: codec.Value, name: str) -> codec.Value fails { Error } {
+    if v is .Object(fields) {
+        for i in 0..fields.len() {
+            if fields[i].key == name { return fields[i].value.clone() }
+        }
+    }
+    fail corrupt()
+}
+
+priv fn label(v: codec.Value, name: str) -> str fails { Error } {
+    let value = field(v, name)?
+    if value is .String(s) { return s.clone() }
+    fail corrupt()
+}
+
+priv fn flag(v: codec.Value, name: str) -> bool fails { Error } {
+    let value = field(v, name)?
+    if value is .Boolean(b) { return b }
+    fail corrupt()
+}
+
+priv fn exit_json(facts: guard.Exit) -> str fails { Error } {
+    // Only clean exits can reach this table. Raw wait status zero is
+    // unambiguous; neither a signal nor an unobserved exit encodes zero.
+    if facts.leader_status != 0 { fail corrupt() }
+    "{\"groupExited\":${facts.group_exited},\"leaderExitCode\":0,\"reporterStopped\":${facts.reporter_stopped},\"stdoutEnded\":${facts.stdout_ended}}"
+}
+
+priv fn read_exit(raw: str) -> guard.Exit fails { Error } {
+    let v = codec.decode(raw) ?? fail corrupt()
+    let code = field(v, "leaderExitCode")?
+    let status: i32 = -1
+    if code is .Number(x) {
+        if x == 0.0 { status = 0 }
+    }
+    let observed = guard.Exit {
+        leader_status: status, stdout_ended: flag(v, "stdoutEnded")?,
+        reporter_stopped: flag(v, "reporterStopped")?, group_exited: flag(v, "groupExited")?
+    }
+    if raw != exit_json(observed)? { fail corrupt() }
+    move observed
+}
+
+priv struct Evidence { proof: guard.Verified, raw_digest: str }
+
+// Materialize the attempt projection in the terminal transaction. Keep
+// this independent of the underlying exit and wire bytes: losing either
+// must be detectable even if the projection is still intact.
+priv fn settlement_projection(db: Db, run: str, a: Attempt) -> str needs { Sql } fails { Error } {
+    if a.status != "COMPLETED" && a.status != "FAILED" { return "" }
+    let q = query(db, "SELECT start_digest,frames_digest,terminal_digest,exit FROM settlements WHERE run=?1 AND attempt=?2",
+        [t(run), t(a.id)])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { fail corrupt() }
+    let start = text(q, 0)?
+    let frames = text(q, 1)?
+    let terminal = text(q, 2)?
+    let facts = text(q, 3)?
+    let _ = read_exit(facts)?
+    if row(q)? || start != a.digest { fail corrupt() }
+    let fields = facts[1..facts.len() - 1]
+    let raw = "{\"startDigest\":\"$start\",\"framesDigest\":\"$frames\",\"terminalDigest\":\"$terminal\",$fields}"
+    canonical(codec.decode(raw) ?? fail corrupt())?
+}
+
+priv fn verify_bytes(start: str, data: [u8], observed: guard.Exit) -> Evidence fails { Error } {
+    let expected = codec.decode(start) ?? fail corrupt()
+    let proof = guard.verify(expected, data, observed) ?? fail corrupt()
+    Evidence { proof: move proof, raw_digest: codec.sha256_hex(data) }
+}
+
+priv fn retain(db: Db, run: str, attempt: str, report: guard.Report, start: str) -> Evidence needs { Sql } fails { Error } {
+    let candidate = report.verified ?? fail corrupt()
+    let actual = verify_bytes(start, report.bytes, report.observed)?
+    if candidate.start_digest != actual.proof.start_digest ||
+        candidate.frames_digest != actual.proof.frames_digest ||
+        candidate.terminal_digest != actual.proof.terminal_digest ||
+        canonical(candidate.terminal)? != canonical(actual.proof.terminal)? ||
+        label(report.facts, "sha256")? != actual.raw_digest { fail corrupt() }
+    let s = query(db, "INSERT INTO settlements VALUES(?1,?2,?8,?3,?4,?5,?6,?7)",
+        [t(run), t(attempt), t(exit_json(report.observed)?), t(actual.proof.start_digest),
+         t(actual.proof.frames_digest), t(actual.proof.terminal_digest), t(actual.raw_digest)])?
+    defer { let _ = Sql.finish(s) }
+    if Sql.bind_blob(s, 8, report.bytes) != 0 || row(s)? || Sql.changes(db) != 1 { fail io() }
+    move actual
+}
+
+priv fn evidence(db: Db, run: str, attempt: str, start: str) -> Evidence needs { Sql } fails { Error } {
+    let s = query(db, "SELECT transcript,exit,start_digest,frames_digest,terminal_digest,raw_digest FROM settlements WHERE run=?1 AND attempt=?2",
+        [t(run), t(attempt)])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? || Sql.kind(s, 0) != 4 { fail corrupt() }
+    let size = Sql.bytes(s, 0)
+    if size <= 0 || size.to_u64() > guard.MAX_TRANSCRIPT { fail corrupt() }
+    let bytes: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    if Sql.copy(s, 0, mut bytes) != size { fail io() }
+    let checked = verify_bytes(start, bytes, read_exit(text(s, 1)?)?)?
+    if text(s, 2)? != checked.proof.start_digest || text(s, 3)? != checked.proof.frames_digest ||
+        text(s, 4)? != checked.proof.terminal_digest || text(s, 5)? != checked.raw_digest ||
+        row(s)? { fail corrupt() }
+    move checked
+}

@@ -1,0 +1,6 @@
+namespace controls
+
+priv fn launch_and_collect(store: ledger.Store, app: stage.Stage, start: ledger.Ticket, mut h: guard.Handle, _mode: str) -> guard.Report needs { guard.Os, ledger.Os, ledger.Sql, stage.Files } fails { ledger.Error } {
+    if !ledger.launch(store, app, start, mut h)? { fail bad() }
+    guard.collect(mut h)
+}

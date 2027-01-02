@@ -1,0 +1,23 @@
+namespace guard
+
+// Release build: a single atomic token and the entire sealed start.
+@derive(Copy, Eq)
+priv enum Gate { Full }
+
+priv const TOKEN_SIZE: u64 = 8
+priv struct Token { since: i64, upper: i64 }
+
+priv fn send_token(h: Handle, now: i64) -> bool needs { Os } {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_be(now.to_u64())
+    Os.write(h.writer, data) == 8
+}
+
+priv fn decode_token(data: [u8], upper: i64) -> Token fails { stage.Error } {
+    if data.len() != TOKEN_SIZE { fail invalid() }
+    Token { since: std.bytes.load_u64_be(data, 0).to_i64(), upper }
+}
+
+priv fn delivery_size(_token: Token, size: u64) -> u64 { size }
+priv fn delivered(_token: Token) -> bool needs { Os } { true }
+priv fn confirms(_token: Token) -> bool { true }
