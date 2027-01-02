@@ -57,7 +57,8 @@ pub enum Interruption {
     /// The deadline passed first. Later logs are dropped. Becomes `Cancelled` if a cancel that the
     /// host accepted in time arrives late.
     Expired
-    /// The host or the activity broke the protocol. Later logs are dropped.
+    /// The host or the activity broke the protocol. Later logs are dropped. Becomes `Expired` at the
+    /// deadline if the fault was the activity's and the host hasn't cancelled.
     Broken
 }
 
@@ -76,7 +77,10 @@ pub struct Attempt {
     priv eof: bool
     priv sequence: u64
     priv log_bytes: u64
+    // `.Broken` here is a fault in what the host sent.
     priv stopped: Option<Interruption>
+    // Whether the activity broke the protocol.
+    priv misused: bool
 }
 
 // Bytes in a frame's length prefix.
@@ -103,7 +107,7 @@ pub fn serve(
     let attempt = Attempt {
         input, output, chunk: std.bytes.Bytes.zeroed(CHUNK),
         id: "", deadline: .None, inbox: std.bytes.Bytes.new(), eof: false,
-        sequence: 0, log_bytes: 0, stopped: .None
+        sequence: 0, log_bytes: 0, stopped: .None, misused: false
     }
     let end: u64 = loop {
         if attempt.frame_end()? is .Some(n) { break n }
@@ -127,7 +131,8 @@ pub fn serve(
     let stop = attempt.wait(0)
     // Part of a cancel is here, so the host has accepted it. No result or deadline may cross it.
     if !attempt.inbox.is_empty() { stop = .Some(.Broken) }
-    // An undeclared activity or an unencodable result leaves no reply.
+    // An undeclared activity or an unencodable result leaves no reply. Like a bad log, that is the
+    // activity's own fault, so a passed deadline comes first.
     let bytes = match stop {
         .Some(why) => attempt.interrupted(why)?
         .None => reply ?? attempt.interrupted(.Broken)?
@@ -150,6 +155,8 @@ pub fn Attempt.wait(mut a: Attempt, ms: u64) -> Option<Interruption> needs { std
             timeout = 0
             continue
         }
+        // Only an accepted cancel keeps the activity's own fault ahead of the deadline.
+        if a.misused && a.stopped is .Some(.Cancelled) { a.stopped = .Some(.Broken) }
         if a.stopped is .Some(_) { return a.stopped }
         // Look at least once a second, in case someone steps the wall clock.
         timeout = std.num.min(until.saturating_sub(std.sys.Clock.now() / 1000000), 1000)
@@ -162,13 +169,14 @@ pub fn Attempt.wait(mut a: Attempt, ms: u64) -> Option<Interruption> needs { std
             }
             timeout = std.num.min(timeout, deadline - now)
         }
+        if a.misused { return .Some(.Broken) }
         if timeout == 0 { return .None }
     }
 }
 
 /// Sends one structured log, and waits while the host isn't reading. `fields` is an object. A log
 /// that can't be encoded or that exceeds the protocol's limits is not sent, and the attempt ends as
-/// `protocol-failed`.
+/// `protocol-failed`, or as `deadline-exceeded` if the deadline passes first.
 pub fn Attempt.log(
     mut a: Attempt, level: Level, message: str, fields: std.json.Value,
 ) needs { std.os.Libc, std.sys.Clock } {
@@ -183,7 +191,7 @@ pub fn Attempt.log(
             return
         }
     }
-    a.stopped = .Some(.Broken)
+    a.misused = true
 }
 
 priv fn Attempt.log_record(a: Attempt, level: Level, message: str, fields: std.json.Value) -> std.bytes.Bytes fails { Invalid } {

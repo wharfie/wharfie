@@ -130,7 +130,8 @@ Inside an activity:
   empty and anything printed goes to stderr, which the host discards.
 - An attempt can send 256 logs and 8 MiB of them. Each log, result or failure
   must fit in a 1 MiB frame. One that is invalid or over a limit ends the attempt
-  as `protocol-failed`, even if its work is done.
+  as `protocol-failed`, even if its work is done. Without a cancel, it ends as
+  `deadline-exceeded` instead if the deadline passes before you return.
 - Keep child processes in the same process group, and end them before you return.
   A program that they run can't reach the host's pipes.
 - If this process is lost, the host can't tell whether an effect happened. Another
