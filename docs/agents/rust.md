@@ -162,6 +162,11 @@ final `diagnostic` applies the same rule to an unclassified query. Never
 attach `Refusal::Stale` as context to a query. The stale-binding cuts count
 a rejection only when that comparison is its root cause.
 
+Drain and takeover also return `4 STALE_EPOCH` when there is nothing to
+compare yet: the store does not exist, or no start has committed and the
+reader shows `"authority":null`. The authority row itself is there from
+publication on. A store without it is `5 WRONG_STORE`.
+
 When a step succeeds but the next one can never start,
 `History::activate_successor` fails the run in that same event. The output
 and the cursor stay at the step that succeeded, and nothing is created for
