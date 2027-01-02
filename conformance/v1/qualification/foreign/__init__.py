@@ -55,6 +55,7 @@ def prepare(out, *, ready, members, engine, schema, app, revision, run, plan, pa
     ready, out = absolute(ready), absolute(out)
     require(out != ready and ready not in out.parents and out not in ready.parents,
             "overlapping input and output")
+    node, cargo = absolute(node), absolute(cargo)
     admission = Admission(engine, schema, app, revision, run, plan, str(absolute(path)))
     original = capture(ready)
     require(original.members == members, "READY measurements differ")

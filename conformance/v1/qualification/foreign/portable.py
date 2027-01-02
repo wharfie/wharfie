@@ -13,6 +13,7 @@ RUST = "rust-portable-1"
 LEDGER = "portable-rust/ledger"
 MARKER = "portable-rust/binding"
 BLOOD = "blood.sqlite3"
+MAX_SAFE = (1 << 53) - 1
 # user_version, page size, base page count, additional (empty) transition tables
 PROFILES = {
     "blood.m1.2": (2, 4096, 21, set()),
@@ -84,8 +85,32 @@ def decode(raw):
         require(len(result) == len(pairs), "duplicate key")
         return result
 
+    def number(text):
+        # The selected READY stores and legacy replies use only unsigned
+        # integer tokens. Reject -0, fractions, exponents and nonfinite values.
+        require(re.fullmatch("[0-9]{1,16}", text) and int(text) <= MAX_SAFE, "invalid JSON integer")
+        return int(text)
+
     return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw,
-                      object_pairs_hook=unique)
+                      object_pairs_hook=unique, parse_int=number, parse_float=number,
+                      parse_constant=number)
+
+
+def same_json(actual, expected):
+    # Python's container equality accepts true for 1 and false for 0.
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(actual, dict):
+        return actual.keys() == expected.keys() and all(
+            same_json(actual[key], value) for key, value in expected.items())
+    if isinstance(actual, list):
+        return len(actual) == len(expected) and all(
+            same_json(left, right) for left, right in zip(actual, expected))
+    return actual == expected
+
+
+def observed_ms(value):
+    return type(value) is int and 0 <= value <= MAX_SAFE
 
 
 def catalog(db, occupied, empty, indexes):
@@ -108,10 +133,10 @@ def rust(db, marker, a, schema):
                      {"pending_by_phase", "held_writer", "uncertain_attempts"})
     store = a.store | {"schema": schema}
     require(isinstance(marker, bytes) and len(marker) <= 4096
-            and decode(marker) == dict(identity=store, schemaDigest=digest, state="ready"),
+            and same_json(decode(marker), dict(identity=store, schemaDigest=digest, state="ready")),
             "Rust marker")
     slot, identity = one(db, "SELECT slot,identity FROM binding")
-    require(slot == 1 and decode(identity) == store, "Rust binding")
+    require(slot == 1 and same_json(decode(identity), store), "Rust binding")
     require(one(db, "SELECT slot,revision,epoch,mode,owner,session FROM authority")
             == (1, a.revision, 1, "IDLE", None, None), "Rust authority")
 
@@ -119,14 +144,16 @@ def rust(db, marker, a, schema):
     scope = dict(appId=a.app, revisionId=a.revision, runId=a.run)
     request = decode(request)
     expected = scope | dict(planId=a.plan, workflowId="check", input=a.body["input"])
-    require(name == "check" and all(request[k] == v for k, v in expected.items()), "Rust request")
+    require(name == "check" and all(same_json(request[k], v) for k, v in expected.items()),
+            "Rust request")
     row = one(db, "SELECT name,seq,epoch,step,observed_ms,event,private,transcript,chain FROM events")
+    require(observed_ms(row[4]), "Rust observation time")
     event, private = decode(row[5]), decode(row[6])
+    admitted = dict(sequence=1, transaction=1, type="ADMITTED", observedAtUnixMs=row[4],
+                    stepId="capture", stepIndex=0, epoch=1, body=a.body)
     require(row[:4] == ("check", 1, 1, 0) and row[7] == b""
-            and event == dict(sequence=1, transaction=1, type="ADMITTED", observedAtUnixMs=row[4],
-                              stepId="capture", stepIndex=0, epoch=1, body=a.body)
-            and set(private) == {"action", "store", "session", "nonce"}
-            and private["action"] == "Admit" and private["store"] == a.store
+            and same_json(event, admitted) and set(private) == {"action", "store", "session", "nonce"}
+            and private["action"] == "Admit" and same_json(private["store"], a.store)
             and all(type(private[k]) is str and re.fullmatch("[0-9a-f]{32}", private[k])
                     for k in ("session", "nonce"))
             and private["session"] != private["nonce"], "Rust admission")
@@ -134,21 +161,26 @@ def rust(db, marker, a, schema):
     data = decode(raw)
     receipt = dict(a.body, admissionEpoch=1, admissionSessionDigest=sha(private["session"].encode()))
     del receipt["planId"]
-    require(name == "check" and chain == row[8] and data["head"] == 1
-            and data["scope"] == scope and data["planId"] == a.plan and data["receipt"] == receipt
+    current = dict(status="READY", runStatus="RUNNING", invocationStatus="RUNNABLE",
+                   stepId="capture", stepIndex=0)
+    continuation = data["cursor"]["continuationId"]
+    require(name == "check" and chain == row[8] and same_json(data["head"], 1)
+            and same_json(data["scope"], scope) and data["planId"] == a.plan
+            and same_json(data["receipt"], receipt)
             and data["attempts"] == [] and data["outputs"] == [] and data["timer"] is None
+            and type(continuation) is str and continuation
             and data["cursor"]["disposition"] == "ACTIVITY_RUNNABLE"
-            and data["cursor"]["current"] == dict(status="READY", runStatus="RUNNING",
-                invocationStatus="RUNNABLE", stepId="capture", stepIndex=0), "Rust projection")
+            and same_json(data["cursor"]["current"], current), "Rust projection")
     target = request["steps"][0]["invocationId"]
-    require(data["invocations"] == [dict(invocationId=target, activityId="capture", stepId="capture",
-                                         input=a.body["input"], status="RUNNABLE", generation=0)],
+    invocation = dict(invocationId=target, activityId="capture", stepId="capture",
+                      input=a.body["input"], status="RUNNABLE", generation=0)
+    require(type(target) is str and target and same_json(data["invocations"], [invocation]),
             "Rust invocation")
     pending = one(db, "SELECT name,seq,phase,due_ms,work FROM pending")
+    work = dict(runId=a.run, revisionId=a.revision, head=1, continuationId=continuation,
+                kind="ACTIVITY", targetId=target, dueAtUnixMs=None)
     require(pending[:4] == ("check", 1, "READY", None)
-            and decode(pending[4]) == dict(runId=a.run, revisionId=a.revision, head=1,
-                continuationId=data["cursor"]["continuationId"], kind="ACTIVITY",
-                targetId=target, dueAtUnixMs=None), "Rust work")
+            and same_json(decode(pending[4]), work), "Rust work")
 
 
 def blood(db, a, schema):
@@ -169,24 +201,29 @@ def blood(db, a, schema):
             "Blood authority")
     owner = one(db, "SELECT epoch,session,origin,predecessor,drain_id,release_id FROM acquisitions")
     require(owner[0] == 1 and owner[2:5] == ("OFFLINE", "ABSENT", None) and owner[1] != owner[5]
-            and all(re.fullmatch("[0-9a-f]{64}", v) for v in (owner[1], owner[5])), "Blood owner")
+            and all(type(v) is str and re.fullmatch("[0-9a-f]{64}", v) for v in (owner[1], owner[5])),
+            "Blood owner")
     require(one(db, "SELECT run,app,revision,head FROM runs") == (a.run, a.app, a.revision, 1)
             and one(db, "SELECT run,plan FROM plans") == (a.run, a.plan), "Blood scope")
-    row = one(db, "SELECT run,seq,txn,kind,epoch,session,step,ordinal,body,seal FROM events")
+    row = one(db, "SELECT run,seq,txn,kind,epoch,session,step,ordinal,body,seal,observed FROM events")
+    require(observed_ms(row[10]), "Blood observation time")
     require(row[:8] == (a.run, 1, 1, "ADMITTED", 1, owner[1], "capture", 0)
-            and decode(row[8]) == a.body, "Blood admission")
+            and same_json(decode(row[8]), a.body), "Blood admission")
     receipt = one(db, "SELECT run,name,workflow,plan,epoch,session,session_digest,event_seal,"
                       "input,caller FROM receipts")
     require(receipt[:8] == (a.run, "check", "check", a.plan, 1, owner[1], sha(owner[1].encode()), row[9])
-            and decode(receipt[8]) == a.body["input"] and decode(receipt[9]) == a.body["caller"],
+            and same_json(decode(receipt[8]), a.body["input"])
+            and same_json(decode(receipt[9]), a.body["caller"]),
             "Blood receipt")
     cursor = one(db, "SELECT run,head,plan,continuation,step,ordinal,status,run_status,"
                      "invocation_status,disposition FROM cursors")
     require(cursor[:3] == (a.run, 1, a.plan) and cursor[4:] == (
         "capture", 0, "READY", "RUNNING", "RUNNABLE", "ACTIVITY_RUNNABLE"), "Blood cursor")
-    inv = one(db, "SELECT run,invocation,activity,step,ordinal,continuation,status,generation "
-                  "FROM invocations")
-    require(inv[0] == a.run and inv[2:] == ("capture", "capture", 0, cursor[3], "RUNNABLE", 0)
+    inv = one(db, "SELECT run,invocation,activity,step,ordinal,continuation,status,generation,"
+                  "input FROM invocations")
+    require(all(type(v) is str and v for v in (cursor[3], inv[1])), "Blood work identity")
+    require(same_json(decode(inv[8]), a.body["input"]), "Blood invocation input")
+    require(inv[0] == a.run and inv[2:8] == ("capture", "capture", 0, cursor[3], "RUNNABLE", 0)
             and one(db, "SELECT run,app,revision,head,continuation,kind,target,due FROM work")
             == (a.run, a.app, a.revision, 1, cursor[3], "ACTIVITY", inv[1], None), "Blood work")
 

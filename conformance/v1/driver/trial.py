@@ -12,7 +12,7 @@ from contract import (HERE, IDs, MANIFEST, MIB, SCHEDULES, WATCHDOG, canonical, 
                       integer, measured, read, require, same, schedule, sha)
 from oracle import History, document, public
 from processes import (Command, EntryAudit, Observer, SETTING, SIGNAL_CALLS, accepted_bytes, buffers,
-                       compose, guard_signals, launch_audit, signal_target, until)
+                       compose, guard_signals, int32, launch_audit, signal_target, until)
 
 HISTORY = MANIFEST["history"]
 NEGATIVE = MANIFEST["negative"]["history"]
@@ -36,6 +36,14 @@ def create(path, data):
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+
+
+def correlate():
+    """Lower/upper bounds on realtime minus monotonic, in nanoseconds."""
+    lower = time.monotonic_ns()
+    reading = time.time_ns()
+    upper = time.monotonic_ns()
+    return reading-upper, reading-lower
 
 
 def build(args):
@@ -79,8 +87,7 @@ def fresh(build, case, trial, *, name="check", path=None):
             # Do not call trace(): its complete-schedule check would mask the
             # first failure of a deliberately incomplete execution.
             if not hasattr(failure, "replay"):
-                failure.replay = dict(case=case, trial=trial, seed=1, actions=t.actions.copy(),
-                                      order=t.log.copy())
+                failure.replay = t.interrupted()
             raise
         finally:
             t.observer.close()
@@ -119,6 +126,10 @@ class Trial:
         self.case, self.trial = case, trial
         self.log = []
         self.archive = []  # exact private calls; only `log` is exported
+        # The last private read and hit, before any check. Calibration must
+        # compare what the judge actually rejected, never a second sample.
+        self.observed = self.received = None
+        self.operator_env = {}
         self.actions = []
         self.mapper_count = 0
         self.interruption = None
@@ -138,6 +149,11 @@ class Trial:
 
     def note(self, action, **facts):
         self.log.append(dict(action=action, ms=int((time.monotonic()-self.begin)*1000), **facts))
+
+    def interrupted(self):
+        """The redacted order so far, without requiring a complete schedule."""
+        return dict(case=self.case, trial=self.trial, seed=1, actions=self.actions.copy(),
+                    order=self.log.copy())
 
     def write(self, label, *, record=True):
         raw = MANIFEST["files"][label]["utf8"].encode()
@@ -167,7 +183,7 @@ class Trial:
                     occurrence=1, attemptId=attempt, epoch=epoch)
 
     def hit(self, proc, *, clock=None, end=None):
-        header, data = proc.hit(end or until(), clock)
+        header, data = self.received = proc.hit(end or until(), clock)
         key = header["hit"]
         self.note(key["boundary"], occurrence=key["occurrence"], epoch=key["epoch"],
                   clock=header["nowUnixMs"])
@@ -179,7 +195,7 @@ class Trial:
             # process tree intact. Observe attempted sends by the old command.
             def refusal(pid, number, args):
                 if number in (129, 297):  # rt_sigqueueinfo, rt_tgsigqueueinfo
-                    sig = args[1 if number == 129 else 2]
+                    sig = int32(args[1 if number == 129 else 2])
                 else:
                     _, sig = signal_target(pid, number, args)
                 require(sig == 0, "stale-signal")
@@ -194,7 +210,9 @@ class Trial:
             tokens = dict(N=self.ids.name, P=str(path if path is not None else self.path), E=str(epoch))
             argv = [tokens.get(arg, arg) for arg in MANIFEST["commands"][op]]
         env = {**self.env, SETTING: str(self.witness), "OPERATOR_SENTINEL": SENTINEL}
-        for k, v in (overrides or {}).items():
+        # Only executing work may depend on an activity setting.
+        idle = self.operator_env if op in ("start", "inspect", "output", "drain") else {}
+        for k, v in {**idle, **(overrides or {})}.items():
             if v is None:
                 env.pop(k, None)
             else:
@@ -203,10 +221,11 @@ class Trial:
                        limit=64*MIB+1 if op == "output" else 65537, **kwargs)
 
     def read_public(self, cmd, raw, output=False):
-        secrets = [SENTINEL, "alpha\n", "bravo\n", *self.history.fences]
+        secrets = [SENTINEL, "alpha\n", "bravo\n"]
         if output:
             secrets.remove(SENTINEL)  # expected only as part of the exact application path
-        value = public(raw, secrets)
+        fences = self.history.fences
+        value = public(raw, secrets, fences, self.history.words(self.authority) if fences else ())
         require(not cmd.err, "public-stderr")
         return value
 
@@ -252,7 +271,7 @@ class Trial:
         finally:
             self.observer.reading = False
         require(status == 0 and not err, "reader")
-        snapshot = decoded(raw)
+        snapshot = self.observed = decoded(raw)
         if self.real_timer():
             for run in snapshot["runs"]:
                 timer = run["timer"]
@@ -275,11 +294,22 @@ class Trial:
         self.observe()
         last = self.history.prefix[-1]
         require(last["type"] == "STARTED" and last["epoch"] == worker.epoch, "dispatch-start")
+        self.check_grant(worker, last)
         if with_digest:
             # History has independently derived the complete masked start
             # and matched it against the reader's authenticated attempt.
             return last["body"]["attemptId"], self.history.attempts[-1]["startDigest"]
         return last["body"]["attemptId"]
+
+    def check_grant(self, worker, started):
+        """A real STARTED sample precedes its commit, hence the grant's send entry."""
+        if worker.clock is not None:
+            return  # a fixed workflow clock need not follow host time
+        # Use the latest plausible Unix time of that stop. Waiting for the
+        # exec would let a slow guard turn a future stamp into a past one.
+        _, offset = correlate()
+        granted = (int(worker.releases[-1].at*1e9) + offset) // 1_000_000
+        require(started["observedAtUnixMs"] <= granted, "future-start")
 
     def dispatch(self, app, worker):
         # Repeat the launch-time proof before allowing the new image to run.
@@ -394,7 +424,7 @@ class Trial:
         accepted = bytearray()
 
         def reply(pid, number, args):
-            target = os.stat(f"/proc/{pid}/fd/{args[0]}")
+            target = os.stat(f"/proc/{pid}/fd/{int32(args[0])}")
             if not os.path.samestat(target, os.fstat(command.proc.stdout.fileno())):
                 return
             vectors = buffers(pid, number, args)

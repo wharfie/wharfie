@@ -81,7 +81,22 @@ class Tree:
                            sha256=digest) for name, (mode, digest) in self.members.items()}
 
 
+def _open_files():
+    # F_GETLK ignores our own POSIX locks. Even closing a second descriptor
+    # for the same inode releases them. Check before open in the serial gate.
+    # The driver's O_PATH pins cannot hold a record lock or access the data.
+    opened = set()
+    with os.scandir("/proc/self/fd") as entries:
+        for entry in entries:
+            fd = int(entry.name)
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and not (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH):
+                opened.add((info.st_dev, info.st_ino))
+    return opened
+
+
 def capture(path):
+    opened = _open_files()
     tree = Tree({}, {})
     remaining = 16 * 1024 * 1024
 
@@ -102,6 +117,7 @@ def capture(path):
                 before = os.stat(part, dir_fd=fd, follow_symlinks=False)
                 require(stat.S_ISDIR(before.st_mode) or stat.S_ISREG(before.st_mode),
                         "unexpected file type")
+                require((before.st_dev, before.st_ino) not in opened, "open fixture member")
                 child = os.open(part, FLAGS | os.O_RDONLY, dir_fd=fd)
                 try:
                     require(stamp(before) == stamp(os.fstat(child)), "member replaced")

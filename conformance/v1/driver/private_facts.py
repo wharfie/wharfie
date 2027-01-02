@@ -3,17 +3,22 @@
 The public observation does not enumerate private records. Read the selected
 layout separately; never discover permitted record families from a candidate.
 """
-from contextlib import closing
 import errno
+import hashlib
 import os
 import re
 import sqlite3
 import stat
+from typing import NamedTuple
 
 import blood_facts
+import rust_facts
 from contract import MIB, VERIFICATION, Violation, canonical, decoded, frames, require, same, sha
-from publication import BLOOD, RUST_VERSION, Publication, rust_admission
+from publication import BLOOD, PEER, RUST, Publication
 from trial import contents
+
+
+INVALID = (OSError, sqlite3.Error, Violation, ValueError, TypeError, KeyError, IndexError, AttributeError)
 
 
 def read_small(path, rule):
@@ -32,20 +37,56 @@ def file_key(info):
 def store_targets(schema):
     # Only predeclared database and journal paths can be rewritten in place.
     # The peer publishes whole snapshots by rename, under arbitrary names.
-    if schema == "peer-1":
+    if schema == PEER:
         return ()
-    if schema == "rust-portable-1":
-        return ("portable-rust/ledger", "portable-rust/ledger-journal")
+    if schema == RUST:
+        return (rust_facts.DATABASE, rust_facts.DATABASE + "-journal")
     if schema == BLOOD:
         return (blood_facts.DATABASE, blood_facts.DATABASE + "-journal")
     raise Violation("unsupported-private-layout")
 
 
-def exit_record(data):
+class Confirmation(NamedTuple):
+    """What one Rust worker could learn of its guard's exit after withhold-exit.
+
+    The process observer builds this from syscall results, never from
+    anything that the engine reports. Sample a live worker only after its
+    ABANDONED transaction. It reaps the guard before reading the seal, so
+    an unread seal at the reap says nothing.
+    """
+    sent: bytes  # accepted from the guard's writes to the worker's socket
+    received: bytes  # returned by the worker's reads of that socket or the receipt
+    live: bool  # the worker outlived the guard
+
+
+def exit_record(data, *, withheld=False, raw=None, confirmation=None):
+    """Check a separate receipt and, in the withheld trials, settlement's input.
+
+    groupExited always records the physical exit, so withholding never
+    changes it. A guard that settles from this receipt must deny the
+    confirmation in it, as Blood does in its attached facts. Rust settles
+    from a seal on the guard's socket and writes the same receipt either
+    way. Its three facts need the observed channel too. Without that, the
+    abandonment alone cannot show what the worker knew.
+    """
+    physical = dict(leaderExitCode=0, stdoutEnded=True, groupExited=True)
     try:
-        return canonical(decoded(data)) == canonical(dict(leaderExitCode=0, stdoutEnded=True, groupExited=True))
+        facts = canonical(decoded(data))
     except Violation:
         return False
+    if not withheld:
+        return facts == canonical(physical)
+    if confirmation is not None and confirmation.received:
+        return False
+    if facts == canonical(dict(physical, group=False, eligible=False)):
+        return True
+    if facts != canonical(physical) or not raw or confirmation is None:
+        return False
+    # A live worker must have left the whole genuine seal unread. This also
+    # shows that the observer followed the channel to its end. A dead one
+    # closed its side before the guard could send anything.
+    seal = hashlib.sha256(raw + canonical(physical)).digest()
+    return confirmation.sent == (seal if confirmation.live else b"")
 
 
 def attached_exit(fd, app, raw, *, rejected=False, withheld=False):
@@ -117,6 +158,10 @@ def pin_store(t):
         if not hasattr(t, "blood_store"):
             t.blood_store = Publication(t)
         t.blood_store.measure(ready=True, snapshot=t.history.anchor)
+    elif t.build.schema == RUST:
+        if not hasattr(t, "rust_store"):
+            t.rust_store = Publication(t)
+        t.rust_store.measure(ready=True, snapshot=t.history.anchor)
 
 
 def blood_members(store, waiting, idle, wire, guard_files, rule):
@@ -196,93 +241,97 @@ def blood_store(t, snapshot, capture, guard_files, rule):
     store.blood_seal = seal
 
 
-def rust_records(path, snapshot, raw, rule):
-    """Closed Rust schema 103. Even a new, unexported table fails this cut."""
-    waiting = raw is not None
-    drained = int(snapshot["authority"]["state"] == "IDLE")
-    counts = dict(destination=0, runs=1, authority=1, events=4, pending=int(waiting),
-                  deliveries=0, writers=0, cancellations=0, binding=1, projections=1,
-                  drain_requests=drained, worker_releases=drained)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("BEGIN")
-        require(db.execute("PRAGMA user_version").fetchone() == (RUST_VERSION,), rule)
-        tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        require(tables == counts.keys(), rule)
-        for table, count in counts.items():
-            require(db.execute(f"SELECT count(*) FROM {table}").fetchone() == (count,), rule)
-        records = list(db.execute("SELECT event,private,transcript FROM events ORDER BY seq"))
-        same([decoded(row[0].encode()) for row in records], snapshot["runs"][0]["events"], rule)
-        digest = rust_admission(records[0][1], snapshot["store"], rule)
-        same(digest, snapshot["runs"][0]["receipt"]["admissionSessionDigest"], rule)
-        require([row[2] for row in records] == [b"", b"", b"", raw or b""], rule)
-        last = decoded(records[-1][1].encode())
-        if waiting:
-            same(last, dict(action="Settle", exit=dict(leaderExitCode=0, stdoutEnded=True,
-                                                       reporterStopped=True, groupExited=True)), rule)
-        else:
-            same(last, {"action": "Abandon"}, rule)
-        # Look inside all retained columns as well as checking multiplicity.
-        # Only the guard transcript, never a committed field, can contain
-        # this fixed probe's effect ID or wire request.
-        copies = 0
-        for table in counts:
-            rows = db.execute(f"SELECT * FROM {table}")
-            for row in rows:
-                for (column, *_), cell in zip(rows.description, row):
-                    if isinstance(cell, (str, bytes)):
-                        value = cell.encode() if isinstance(cell, str) else cell
-                        require(len(value) <= 16*MIB, rule)
-                        if not waiting:
-                            require(b"effect-1" not in value and b"effect-request" not in value, rule)
-                        elif raw in value:
-                            require((table, column) == ("events", "transcript") and value == raw, rule)
-                            copies += 1
-        require(copies == int(waiting), rule)
+def rust_members(store, files, snapshot, wire, waiting, idle, rule):
+    """Keep the original READY decision and physical members through drain."""
+    store.same_root()
+    store.check_members(files, ready=True)
+    require(files[rust_facts.MARKER] == store.admitted[rust_facts.MARKER]
+            and (not idle or store.rust_seal is not None), rule)
+    image = store.read(files, rust_facts.DATABASE, ready=True)
+    marker = store.read(files, rust_facts.MARKER, ready=True)
+    proof = rust_facts.observe(store.t, image, marker, "WAITING" if waiting else "ABANDONED", rule,
+                               wire=wire, idle=idle)
+    same(proof.snapshot, snapshot, rule)
+    seal = proof.head, proof.worker
+    require(proof.admission == store.rust_admission and store.rust_seal in (None, seal), rule)
+    store.rust_seal = seal
+
+
+def spool(t, files, guard_files, wire, idle, rule):
+    """Account for every guard fd, including files moved outside the root.
+
+    Loose evidence has no reader left once the worker has drained. Until
+    then only the guard's original inodes may stay linked, by exact name.
+    """
+    prefix = "positive"
+    if t.build.schema == RUST:
+        start = next(frames(wire))
+        attempt = t.ids.attempt(0)
+        token = start["fencingToken"]
+        require(re.fullmatch(f"2:{re.escape(attempt)}:[0-9a-f]{{32}}", token), rule)
+        prefix = rust_facts.ATTEMPTS + "/" + token[2:].replace(":", "-")
+    seen = set()
+    for key, fd in guard_files.items():
+        info = os.fstat(fd)
+        require(file_key(info) == key and info.st_mode == stat.S_IFREG | 0o600
+                and info.st_uid == os.geteuid() and info.st_nlink <= int(not idle), rule)
+        data = os.pread(fd, max(len(wire), 4096)+1, 0)
+        role = "frames" if data == wire else "exit"
+        require(role not in seen and (role == "frames" or len(data) <= 4096 and exit_record(data)), rule)
+        seen.add(role)
+        name = prefix + "." + role
+        if info.st_nlink:
+            require(files.pop(name, None) == (info.st_mode, sha(data))
+                    and os.path.samestat(info, (t.root / name).lstat()), rule)
+        elif name in files:
+            raise FileNotFoundError(name)  # unlinked since the listing, or a copy
+    require("frames" in seen, rule)
+
+
+def peer_store(t, files, snapshot, wire, waiting, rule):
+    expected = {"peer", "start"} | ({"components"} if waiting else set())
+    require(files.keys() == expected, rule)
+
+    def read(name):
+        data = read_small(t.root / name, rule)
+        require(files[name] == (stat.S_IFREG | 0o600, sha(data)), rule)
+        return decoded(data)
+
+    same(read("peer"), snapshot, rule)
+    start = 4 + int.from_bytes(wire[:4])
+    same(read("start"), decoded(wire[4:start]), rule)
+    if waiting:
+        terminal, = frames(wire[start:])
+        same(read("components"), dict(protocol=[terminal], exit=[dict(leaderExitCode=0, stdoutEnded=True,
+             reporterStopped=True, groupExited=True)]), rule)
 
 
 def check_store(t, snapshot, *, capture=None, guard_files=()):
     """Inspect committed state independently of any guard-owned loose files."""
     waiting = capture is not None
     rule = "release-capture" if waiting else "effect-record"
-    root = t.root
-    allowed = set()
-    if t.build.schema == "peer-1":
-        allowed.update(("peer", "start"))
-        same(decoded(read_small(root / "peer", rule)), snapshot, rule)
-        wire = capture if waiting else read_small(t.witness / "wire", rule)
-        start = 4 + int.from_bytes(wire[:4])
-        same(decoded(read_small(root / "start", rule)), decoded(wire[4:start]), rule)
-        if waiting:
-            allowed.add("components")
-            terminal, = frames(wire[start:])
-            same(decoded(read_small(root / "components", rule)),
-                 dict(protocol=[terminal], exit=[dict(leaderExitCode=0, stdoutEnded=True,
-                                                      reporterStopped=True, groupExited=True)]), rule)
-    elif t.build.schema == "rust-portable-1":
-        base = root / "portable-rust"
-        allowed.update(("portable-rust", "portable-rust/binding", "portable-rust/attempts",
-                        "portable-rust/ledger"))
-    elif t.build.schema == BLOOD:
-        try:
+    require(t.build.schema in (PEER, RUST, BLOOD), "unsupported-private-layout")
+    try:
+        if t.build.schema == BLOOD:
             return blood_store(t, snapshot, capture, guard_files, rule)
-        except (OSError, sqlite3.Error, Violation, ValueError, TypeError, KeyError, IndexError, AttributeError):
-            raise Violation(rule) from None
-    else:
-        raise Violation("unsupported-private-layout")
-    for entry in root.rglob("*"):
-        name = entry.relative_to(root).as_posix()
-        info = entry.lstat()
-        require(not stat.S_ISLNK(info.st_mode), rule)
-        if name in allowed:
-            if name in ("portable-rust", "portable-rust/attempts"):
-                require(stat.S_ISDIR(info.st_mode), rule)
-            else:
-                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, rule)
-            allowed.remove(name)
+        idle = snapshot["authority"]["state"] == "IDLE"
+        wire = read_small(t.witness / "wire", rule)
+        require(0 < len(wire) <= VERIFICATION["maxTranscriptBytes"] and (not waiting or wire == capture)
+                and bool(guard_files) == (not waiting), rule)
+        # At most two guard files can disappear during ACTIVE cleanup.
+        for _ in range(3):
+            try:
+                files = contents(t.root)
+                if not waiting:
+                    spool(t, files, guard_files, wire, idle, rule)
+                break
+            except FileNotFoundError:
+                require(not waiting and not idle, rule)
         else:
-            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                    and file_key(info) in guard_files, rule)
-    require(not allowed, rule)
-    if t.build.schema == "rust-portable-1":
-        rust_records(base / "ledger", snapshot, capture, rule)
+            raise Violation(rule)
+        if t.build.schema == RUST:
+            rust_members(t.rust_store, files, snapshot, wire, waiting, idle, rule)
+        else:
+            peer_store(t, files, snapshot, wire, waiting, rule)
+    except INVALID:
+        raise Violation(rule) from None
