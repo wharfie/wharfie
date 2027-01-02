@@ -405,6 +405,7 @@ pub struct Context {
     controls: RefCell<wire::Controls>,
     output: File,
     effects_available: bool,
+    portable: bool,
     stop: Cell<Option<Interruption>>,
     sequence: Cell<u64>,
     log_count: Cell<u64>,
@@ -422,6 +423,7 @@ impl Context {
         controls: wire::Controls,
         output: File,
         effects_available: bool,
+        portable: bool,
     ) -> Self {
         Self {
             invocation,
@@ -429,6 +431,7 @@ impl Context {
             controls: RefCell::new(controls),
             output,
             effects_available,
+            portable,
             stop: Cell::new(None),
             sequence: Cell::new(1),
             log_count: Cell::new(0),
@@ -512,7 +515,18 @@ impl Context {
     }
 
     fn encode_outcome(&self, outcome: Outcome) -> Option<Vec<u8>> {
+        if self.portable && !outcome.within_depth(protocol::MAX_PORTABLE_DEPTH) {
+            return None;
+        }
         self.encode(outcome.body()?)
+    }
+
+    fn send(&self, payload: &[u8]) -> io::Result<()> {
+        if self.portable {
+            self.controls.borrow_mut().exchange(&self.output, payload)
+        } else {
+            wire::send(&self.output, payload)
+        }
     }
 
     /// Whether the SDK can send `result` as this attempt's `completed` outcome.
@@ -569,16 +583,25 @@ impl Context {
     /// This fails after an interruption, if the entry isn't valid JSON of at
     /// most 1 MiB, or once the attempt has logged 256 entries or 8 MiB.
     /// A rejected entry isn't sent, so a handler may ignore the error.
+    /// A [portable](crate::App::portable) handler can still log its cleanup
+    /// after a cancellation.
     pub fn log(
         &self,
         level: LogLevel,
         message: &str,
         fields: impl Serialize,
     ) -> Result<(), ActivityError> {
-        self.checkpoint()?;
+        let cleanup = self.portable && self.interruption() == Some(Interruption::Cancelled);
+        if !cleanup {
+            self.checkpoint()?;
+        }
         let fields = match json::to_value(fields) {
             Some(Value::Null) => Some(json!({})),
-            fields => fields.filter(Value::is_object),
+            fields => fields.filter(|fields| {
+                fields.is_object()
+                    && (!self.portable
+                        || json::within_depth(fields, protocol::MAX_PORTABLE_DEPTH))
+            }),
         };
         let bytes = fields
             .and_then(|fields| {
@@ -591,7 +614,7 @@ impl Context {
         if self.log_count.get() >= MAX_LOGS || total > MAX_NONTERMINAL_BYTES {
             return Err(ActivityError::new("log-limit", "Too many activity logs."));
         }
-        wire::send(&self.output, &bytes).map_err(|_| {
+        self.send(&bytes).map_err(|_| {
             self.broken_output.set(true);
             self.stop.set(Some(Interruption::ProtocolFailed));
             ActivityError::new("log-undelivered", "Activity log delivery failed.")
@@ -620,7 +643,7 @@ impl Context {
         }
         .or_else(|| self.encode_outcome(Outcome::ProtocolFailed))
         .ok_or(io::ErrorKind::InvalidData)?;
-        wire::send(&self.output, &bytes)
+        self.send(&bytes)
     }
 }
 
@@ -652,7 +675,7 @@ mod tests {
         };
         let output = File::from(OwnedFd::from(writer));
         let controls = wire::Controls::silent();
-        let ctx = Context::new(invocation, Map::new(), controls, output, false);
+        let ctx = Context::new(invocation, Map::new(), controls, output, false, false);
         let outcome = handler(&ctx);
         ctx.finish(outcome).unwrap();
 

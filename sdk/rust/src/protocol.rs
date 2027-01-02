@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::ExitCode;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -12,6 +13,12 @@ use crate::{ActivityError, Context, Invocation, Registered, json, report};
 
 const PROTOCOL: &str = "wharfie.activity";
 type Object = Map<String, Value>;
+
+/// The portable contract's nesting limit for one authored value.
+pub(crate) const MAX_PORTABLE_DEPTH: usize = 64;
+/// A portable process that never received a valid start has no attempt to
+/// answer for, so it says nothing and exits with this status.
+const INVALID_START: u8 = 64;
 
 /// Whether this can name an application, activity, workflow or step.
 pub fn logical_id(id: &str) -> bool {
@@ -25,7 +32,11 @@ pub fn logical_id(id: &str) -> bool {
 }
 
 fn revision_id(id: &str) -> bool {
-    let Some(digest) = id.strip_prefix("wrv1_") else {
+    digest_id(id, "wrv1_")
+}
+
+fn digest_id(id: &str, prefix: &str) -> bool {
+    let Some(digest) = id.strip_prefix(prefix) else {
         return false;
     };
     // Exactly 32 bytes in unpadded base64url: final two pad bits must be zero.
@@ -47,8 +58,13 @@ fn take(object: &mut Object, key: &str, validate: fn(&str) -> bool) -> Option<St
     }
 }
 
-fn envelope(bytes: &[u8], kind: &str) -> Option<Object> {
-    let Value::Object(mut fields) = json::decode(bytes)? else {
+fn envelope(bytes: &[u8], kind: &str, portable: bool) -> Option<Object> {
+    let decode = if portable {
+        json::decode_exact
+    } else {
+        json::decode
+    };
+    let Value::Object(mut fields) = decode(bytes)? else {
         return None;
     };
     if fields.remove("protocol")? != PROTOCOL
@@ -60,8 +76,8 @@ fn envelope(bytes: &[u8], kind: &str) -> Option<Object> {
     Some(fields)
 }
 
-fn start(bytes: &[u8]) -> Option<(Invocation, Object, Value)> {
-    let mut fields = envelope(bytes, "start")?;
+fn start(bytes: &[u8], portable: bool) -> Option<(Invocation, Object, Value)> {
+    let mut fields = envelope(bytes, "start", portable)?;
     let invocation = Invocation {
         revision_id: take(&mut fields, "revisionId", revision_id)?,
         activity_id: take(&mut fields, "activityId", logical_id)?,
@@ -81,11 +97,17 @@ fn start(bytes: &[u8]) -> Option<(Invocation, Object, Value)> {
     let Value::Object(metadata) = caller.remove("metadata")? else {
         return None;
     };
-    (fields.is_empty() && caller.is_empty()).then_some((invocation, metadata, input))
+    let valid = !portable
+        || digest_id(&invocation.run_id, "wfr_")
+            && digest_id(&invocation.invocation_id, "wfi_")
+            && digest_id(&invocation.attempt_id, "wla_")
+            && metadata.is_empty()
+            && json::within_depth(&input, MAX_PORTABLE_DEPTH);
+    (valid && fields.is_empty() && caller.is_empty()).then_some((invocation, metadata, input))
 }
 
-pub(crate) fn cancel(bytes: &[u8], attempt: &str) -> bool {
-    let Some(fields) = envelope(bytes, "cancel") else {
+pub(crate) fn cancel(bytes: &[u8], attempt: &str, portable: bool) -> bool {
+    let Some(fields) = envelope(bytes, "cancel", portable) else {
         return false;
     };
     let Some(Value::Object(reason)) = fields.get("reason") else {
@@ -103,7 +125,9 @@ pub(crate) fn cancel(bytes: &[u8], attempt: &str) -> bool {
             .and_then(Value::as_str)
             .is_some_and(opaque)
         && reason.get("message").is_some_and(Value::is_string)
-        && reason.get("details").is_some_and(Value::is_object)
+        && reason.get("details").is_some_and(|details| {
+            details.is_object() && (!portable || json::within_depth(details, MAX_PORTABLE_DEPTH))
+        })
 }
 
 fn parse_error(value: Value) -> Option<ActivityError> {
@@ -163,7 +187,7 @@ pub(crate) fn put_if_absent_result(
     attempt: &str,
     effect_id: &str,
 ) -> Option<Result<bool, ActivityError>> {
-    let mut fields = envelope(bytes, "effect-result")?;
+    let mut fields = envelope(bytes, "effect-result", false)?;
     if fields.remove("attemptId")? != attempt || fields.remove("effectId")? != effect_id {
         return None;
     }
@@ -216,6 +240,18 @@ impl Outcome {
         json::to_value(result).map(Self::Completed)
     }
 
+    /// Whether what the author supplied stays within `max_depth` levels.
+    pub(crate) fn within_depth(&self, max_depth: usize) -> bool {
+        match self {
+            Self::Completed(result) => json::within_depth(result, max_depth),
+            Self::Failed(error) => error
+                .details
+                .values()
+                .all(|detail| json::within_depth(detail, max_depth - 1)),
+            _ => true,
+        }
+    }
+
     pub(crate) fn body(self) -> Option<Value> {
         let (kind, error) = match self {
             Self::Completed(result) => return Some(json!({"type":"completed", "result":result})),
@@ -245,15 +281,32 @@ impl Outcome {
 pub(crate) fn run(
     mut activities: HashMap<String, Registered>,
     host_supports_effects: bool,
-) -> io::Result<()> {
+    portable: bool,
+) -> io::Result<ExitCode> {
     let output = wire::take_stdout()?;
-    let (controls, bytes) = Controls::start()?;
-    let (invocation, metadata, input) = start(&bytes).ok_or(io::ErrorKind::InvalidData)?;
+    let started = Controls::start(portable).and_then(|(controls, bytes)| {
+        let started = start(&bytes, portable).ok_or(io::ErrorKind::InvalidData)?;
+        Ok((controls, started))
+    });
+    let (controls, (invocation, metadata, input)) = match started {
+        Err(error) if portable => {
+            report(error);
+            return Ok(ExitCode::from(INVALID_START));
+        }
+        started => started?,
+    };
     let activity = activities.remove(&invocation.activity_id);
     let effects_available = host_supports_effects
         && invocation.invocation_id == "manual"
         && activity.as_ref().is_some_and(|entry| entry.effects);
-    let ctx = Context::new(invocation, metadata, controls, output, effects_available);
+    let ctx = Context::new(
+        invocation,
+        metadata,
+        controls,
+        output,
+        effects_available,
+        portable,
+    );
     let outcome = match activity {
         // An attempt that is already over must not begin any work.
         _ if ctx.interruption().is_some() => Outcome::ProtocolFailed,
@@ -264,5 +317,5 @@ pub(crate) fn run(
         Some(entry) => catch_unwind(AssertUnwindSafe(|| (entry.handler)(input, &ctx)))
             .unwrap_or(Outcome::ProtocolFailed),
     };
-    ctx.finish(outcome)
+    ctx.finish(outcome).map(|()| ExitCode::SUCCESS)
 }

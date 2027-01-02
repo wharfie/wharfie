@@ -1,17 +1,23 @@
 //! The reserved pipes. There is no reader thread: a checkpoint polls for a
 //! cancellation, keeps an incomplete frame, and never waits for the rest. A
 //! synchronous managed effect blocks on stdin until the host answers, cancels
-//! or closes the pipe, or the deadline passes.
+//! or closes the pipe, or the deadline passes. A portable host can wait for
+//! its cancellation to be read while it isn't reading, so in that mode a
+//! blocked write keeps taking in stdin.
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::retry_on_intr;
+use rustix::io::{read, retry_on_intr, write};
 use rustix::stdio::{dup2_stdin, dup2_stdout};
 
 use crate::{ActivityError, json::MAX_BYTES, protocol};
+
+/// Every POSIX system accepts this much without blocking once `poll` says that
+/// a pipe is ready.
+const PIPE_BUF: usize = 512;
 
 pub(crate) enum EffectWait {
     Applied { inserted: bool, bytes: usize },
@@ -50,11 +56,12 @@ pub(crate) struct Controls {
     input: File,
     pending: Vec<u8>,
     cancelled: bool,
+    portable: bool,
 }
 
 impl Controls {
     /// Take stdin and wait for the first frame.
-    pub(crate) fn start() -> io::Result<(Self, Vec<u8>)> {
+    pub(crate) fn start(portable: bool) -> io::Result<(Self, Vec<u8>)> {
         let mut input = take_stdin()?;
         let mut header = [0; 4];
         input.read_exact(&mut header)?;
@@ -64,6 +71,7 @@ impl Controls {
             input,
             pending: Vec::new(),
             cancelled: false,
+            portable,
         };
         Ok((controls, bytes))
     }
@@ -75,6 +83,7 @@ impl Controls {
             input: File::open("/dev/null").unwrap(),
             pending: Vec::new(),
             cancelled: false,
+            portable: false,
         }
     }
 
@@ -101,7 +110,7 @@ impl Controls {
                 if payload.len() < len {
                     break;
                 }
-                let valid = protocol::cancel(&payload[..len], attempt);
+                let valid = protocol::cancel(&payload[..len], attempt, self.portable);
                 self.pending.drain(..4 + len);
                 if !valid {
                     return Err(io::ErrorKind::InvalidData.into());
@@ -130,6 +139,37 @@ impl Controls {
             self.pending.extend_from_slice(&buf[..n]);
         }
         Ok(self.cancelled)
+    }
+
+    /// [`send`], but keep what the host writes meanwhile for the next check.
+    pub(crate) fn exchange(&mut self, output: &File, payload: &[u8]) -> io::Result<()> {
+        let frame = frame(payload);
+        let mut rest = frame.as_slice();
+        let mut open = true;
+        while !rest.is_empty() {
+            let mut pipes = [
+                PollFd::new(output, PollFlags::OUT),
+                PollFd::new(&self.input, PollFlags::IN),
+            ];
+            // One frame is all that a host may still send.
+            let reading = open && self.pending.len() < 4 + MAX_BYTES;
+            let pipes = &mut pipes[..1 + usize::from(reading)];
+            retry_on_intr(|| poll(pipes, None))?;
+            let writable = !pipes[0].revents().is_empty();
+            let readable = reading && !pipes[1].revents().is_empty();
+            if readable {
+                let mut buf = [0; 8192];
+                let n = retry_on_intr(|| read(&self.input, &mut buf))?;
+                self.pending.extend_from_slice(&buf[..n]);
+                open = n > 0;
+            }
+            if writable {
+                let next = &rest[..rest.len().min(PIPE_BUF)];
+                let n = retry_on_intr(|| write(output, next))?;
+                rest = &rest[n..];
+            }
+        }
+        Ok(())
     }
 
     fn poll_timeout(&self, deadline_unix_ms: Option<u64>) -> Result<Option<Timespec>, EffectWait> {
@@ -181,7 +221,7 @@ impl Controls {
                     return Some(EffectWait::ProtocolFailed);
                 };
                 if payload.len() >= len {
-                    let valid = protocol::cancel(&payload[..len], attempt);
+                    let valid = protocol::cancel(&payload[..len], attempt, self.portable);
                     self.pending.drain(..4 + len);
                     if !valid || !self.pending.is_empty() {
                         return Some(EffectWait::ProtocolFailed);
@@ -230,7 +270,7 @@ impl Controls {
                 if payload.len() >= len {
                     let frame = self.pending[4..4 + len].to_vec();
                     self.pending.drain(..4 + len);
-                    if protocol::cancel(&frame, attempt) {
+                    if protocol::cancel(&frame, attempt, self.portable) {
                         self.cancelled = true;
                         return EffectWait::Cancelled;
                     }
@@ -275,11 +315,15 @@ impl Controls {
     }
 }
 
-pub(crate) fn send(mut output: &File, payload: &[u8]) -> io::Result<()> {
+fn frame(payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(payload);
-    output.write_all(&frame)
+    frame
+}
+
+pub(crate) fn send(mut output: &File, payload: &[u8]) -> io::Result<()> {
+    output.write_all(&frame(payload))
 }
 
 #[cfg(test)]

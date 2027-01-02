@@ -1,0 +1,27 @@
+[package]
+name = "portable-example"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+default-run = "handler"
+
+[[bin]]
+name = "handler"
+path = "src/main.rs"
+
+[[bin]]
+name = "declare"
+path = "src/declare.rs"
+
+# An application has its own lock. It isn't part of the SDK's workspace.
+[workspace]
+
+[dependencies]
+# `--terminate` sends this program a signal.
+rustix = { version = "1", features = ["process"] }
+serde = { version = "1", features = ["derive"] }
+# raw_value: `declare` replaces fields without rewriting their numbers.
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+wharfie-app = { path = "../.." }

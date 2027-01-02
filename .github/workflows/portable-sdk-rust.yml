@@ -1,0 +1,127 @@
+name: Portable SDK Rust
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/portable-sdk-rust.yml'
+      - 'conformance/v1/**'
+      - 'sdk/rust/**'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/portable-sdk-rust.yml'
+      - 'conformance/v1/**'
+      - 'sdk/rust/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-sdk-rust-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  RUSTUP_TOOLCHAIN: '1.100.1'
+
+jobs:
+  handler:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          echo "Candidate: $CANDIDATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
+      - name: Export only the committed Rust SDK, outside the checkout
+        run: |
+          mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/programs"
+          git archive "$CANDIDATE_SHA" sdk/rust | tar -x -C "$RUNNER_TEMP/source"
+          echo "EXAMPLE=$RUNNER_TEMP/source/sdk/rust/examples/portable" >> "$GITHUB_ENV"
+      - name: Build both programs twice from the lock
+        shell: bash
+        run: |
+          cd "$EXAMPLE"
+          grep -Fx "channel = \"$RUSTUP_TOOLCHAIN\"" rust-toolchain.toml
+          rustc --version --verbose
+          cargo fmt --check
+          cargo fetch --locked
+          for build in recorded checked; do
+            cargo build --locked --offline --release --target-dir "$RUNNER_TEMP/$build"
+          done
+          cargo clippy --locked --offline --all-targets -- -D warnings
+          for program in declare handler; do
+            # Cargo hard-links its output. Record one build and check the other.
+            sha256sum < "$RUNNER_TEMP/recorded/release/$program" | cut -d' ' -f1 > "$RUNNER_TEMP/$program.sha256"
+            install -m 0755 "$RUNNER_TEMP/checked/release/$program" "$RUNNER_TEMP/programs/$program"
+            echo "$program: $(cat "$RUNNER_TEMP/$program.sha256")" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "Cargo.lock: $(sha256sum < Cargo.lock | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check that the handler contains no resident
+        shell: bash
+        run: |
+          crates() {
+            cargo tree --locked --target all --edges normal,build --prefix none --format '{p}' "$@" \
+              | cut -d' ' -f1 | sort -u
+          }
+          crates --manifest-path "$EXAMPLE/Cargo.toml" > "$RUNNER_TEMP/handler-crates"
+          crates --manifest-path sdk/rust/Cargo.toml --package steady-file-example \
+            --features resident > "$RUNNER_TEMP/resident-crates"
+          nm -C "$RUNNER_TEMP/programs/handler" > "$RUNNER_TEMP/handler-symbols"
+          # Both queries must find what is there before an absence means anything.
+          grep -Fx wharfie-resident "$RUNNER_TEMP/resident-crates"
+          grep -Fx wharfie-app "$RUNNER_TEMP/handler-crates"
+          grep -m 1 wharfie_app "$RUNNER_TEMP/handler-symbols"
+          if grep -i -E 'wharfie.resident|sqlite' "$EXAMPLE/Cargo.lock" \
+            "$RUNNER_TEMP/handler-crates" "$RUNNER_TEMP/handler-symbols"; then
+            exit 1
+          fi
+      - name: Run the SDK kit on both programs
+        shell: bash
+        run: |
+          python3 -ISB conformance/v1/sdk/kit.py check --sdk rust \
+            --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" \
+            --compiler "$RUNNER_TEMP/programs/declare" \
+            --compiler-sha256 "$(cat "$RUNNER_TEMP/declare.sha256")" \
+            --handler "$RUNNER_TEMP/programs/handler" \
+            --handler-sha256 "$(cat "$RUNNER_TEMP/handler.sha256")" | tee "$RUNNER_TEMP/results"
+          grep -Fx 'ok 191 cases; 0 mutants' "$RUNNER_TEMP/results"
+          sed 's/^/    /' "$RUNNER_TEMP/results" >> "$GITHUB_STEP_SUMMARY"
+
+  cargo-path:
+    name: existing Cargo consumer, transcripts and identities
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - run: npm ci
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Compare transcripts and identities with Wharfie's own
+        working-directory: sdk/rust
+        run: |
+          cargo build --locked --package conformance-guest --package resident-apps
+          node --test --test-timeout=60000 tests/protocol.test.mjs apps/identity.test.mjs
+      - name: Build and run a separate Cargo project on the resident
+        run: |
+          cargo fetch --locked --manifest-path sdk/rust/Cargo.toml
+          python3 -B sdk/rust/tests/consumer.py
