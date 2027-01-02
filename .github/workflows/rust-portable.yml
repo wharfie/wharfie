@@ -99,7 +99,7 @@ jobs:
       # witness. The joint gate owns the other engine and foreign fixtures,
       # so the judge must still refuse each build. Accept only that refusal.
       - name: Drive both Rust builds with the integrated independent judge
-        if: ${{ !cancelled() && steps.builds.outcome == 'success' && github.head_ref == 'dual/493-rust-portable' }}
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' && (github.event_name != 'push' || github.ref == 'refs/heads/master') }}
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
